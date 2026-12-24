@@ -1538,7 +1538,7 @@ typedef enum {
 #define SCRIPT_DETERMINISTIC_ENTROPY_CONTRACT \
     "splitmix64-url-scope-v1"
 #define SCRIPT_DETERMINISTIC_PERFORMANCE_ENTRIES \
-    "normalized-empty-v1"
+    "normalized-navigation-v2"
 #define SCRIPT_DETERMINISTIC_INTL_SURFACE "bounded-en-us-utc-v1"
 
 typedef enum {
@@ -2849,8 +2849,10 @@ bool script_runtime_take_refresh_meta_mutation(ScriptRuntime *runtime);
 bool script_runtime_has_pending_mutations(const ScriptRuntime *runtime);
 /* What the next relayout will consume, for its owner to look at; NULL when
    nothing was journaled or the journal could not be allocated (the next
-   consume then reports an overflowed journal). */
-const ScriptMutationJournal *script_runtime_pending_journal(
+   consume then reports an overflowed journal). Its records stay pending;
+   only their marks of what the layout cache has taken may be written
+   (navigation_prepare_layout_reuse). */
+ScriptMutationJournal *script_runtime_pending_journal(
     const ScriptRuntime *runtime);
 /* Resource-completion callbacks can enqueue another resource pass after
    the current layout was built; attachment must not consume that work. */

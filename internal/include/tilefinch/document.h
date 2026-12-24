@@ -146,6 +146,8 @@ typedef struct {
     /* Conservative 256-codepoint page bloom from the same visible-text
        census. Used only to prioritize bounded web-font subset admission. */
     uint64_t font_text_pages;
+    /* The page most of that text is on, as the bloom's bit number. */
+    uint8_t font_primary_page;
     /* The same pass's usage census, for the in-page language-pack offer. */
     DocumentGlyphCensus glyph_census;
     /* Existing parser-census fact that keeps ordinary LTR pages out of the
@@ -586,8 +588,25 @@ bool document_nonce_clone_subtree(lxb_dom_node_t *source,
 bool document_cssom_sheet_set_text(PocDocument *document, lxb_dom_node_t *node,
                                    const char *text, size_t length,
                                    bool constructed, bool *active);
+/* The text the cascade reads in place of the element's own: the edited
+   text, "" while the sheet is disabled, or NULL when script changed
+   neither. */
 const char *document_cssom_sheet_text(const lxb_dom_node_t *node,
                                      size_t *length);
+/* The edited text itself, disabled or not; NULL when there is none. */
+const char *document_cssom_sheet_edited_text(const lxb_dom_node_t *node,
+                                             size_t *length);
+/* StyleSheet.disabled of a <style>, <link> or constructed sheet, apart from
+   a link's own `disabled` attribute. It belongs to the sheet, so replacing
+   the element's text, or a link's href, starts an enabled one. False only
+   when memory refuses; `*active` reports whether the cascade may change. */
+bool document_cssom_sheet_disabled(const lxb_dom_node_t *node);
+bool document_cssom_sheet_set_disabled(PocDocument *document,
+                                       lxb_dom_node_t *node, bool disabled,
+                                       bool constructed, bool *active);
+/* An element inserted anew has a new sheet: enables those within `root`. */
+void document_cssom_enable_subtree(PocDocument *document,
+                                   const lxb_dom_node_t *root);
 uint32_t document_cssom_sheet_revision(const lxb_dom_node_t *node);
 void document_cssom_sheet_reset(const lxb_dom_node_t *node);
 void document_cssom_discard_subtree(PocDocument *document,
@@ -933,6 +952,18 @@ bool document_shadow_trees_present(void);
 lxb_dom_node_t *document_flat_first_child(lxb_dom_node_t *node);
 lxb_dom_node_t *document_flat_next_sibling(lxb_dom_node_t *node);
 lxb_dom_node_t *document_flat_parent(lxb_dom_node_t *node);
+/* The <summary> that labels a <details>: its first. NULL for none. */
+lxb_dom_node_t *document_details_summary(const lxb_dom_node_t *details);
+/* Text directly in a closed <details> is not shown (its elements get
+   display:none). */
+bool document_text_in_closed_details(const lxb_dom_node_t *text);
+/* The slot that `node`, or the nearest light ancestor of it that has one, is
+   assigned to; NULL outside slotted content. */
+lxb_dom_node_t *document_flat_slot_above(lxb_dom_node_t *node);
+/* document_node_within, and through slots as well: whether `node`'s box is
+   generated inside `ancestor`'s. */
+bool document_flat_node_within(const lxb_dom_node_t *node,
+                               const lxb_dom_node_t *ancestor);
 /* Explicit inertness follows the flat tree; an active modal dialog escapes
    ancestor inertness but not its own inert attribute. Bounded, no allocation. */
 bool document_node_is_inert(lxb_dom_node_t *node);

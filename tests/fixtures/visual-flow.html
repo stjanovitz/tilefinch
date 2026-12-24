@@ -1,0 +1,121 @@
+<!doctype html>
+<meta name="viewport" content="width=device-width">
+<title>Visual flow</title>
+<style>
+body { margin: 0; font: 16px/20px sans-serif; background: #fff }
+.at { position: absolute }
+.k { background: #00f }
+#stage { position: absolute; left: 0; top: 300px; width: 480px }
+.gen { left: 0; width: 200px; height: 10px; font: 10px/10px sans-serif }
+.gen::before { content: "abcdefgh"; display: block; height: 10px; margin: 0 auto; background: #00f; color: #00f }
+</style>
+<!-- Clip shapes the box's own insets and corners cannot hold. -->
+<div class="at k" style="left:0;top:0;width:60px;height:60px;clip-path:inset(calc(10% + 10px))"></div>
+<div class="at k" style="left:70px;top:0;width:60px;height:60px;clip-path:circle(calc(50% - 10px) at	30px 30px)"></div>
+<div class="at k" style="left:140px;top:0;width:60px;height:60px;clip-path:inset(0 30px 0 0);rotate:90deg"></div>
+<div class="at k" style="left:210px;top:0;width:60px;height:60px;clip-path:polygon(50% 0,100% 100%,0 100%);rotate:180deg"></div>
+<div class="at k" style="left:280px;top:0;width:60px;height:60px;clip-path:circle(15px at 15px 15px);rotate:90deg"></div>
+<div class="at k" style="left:350px;top:0;width:60px;height:60px;clip-path:inset(10px round banana)"></div>
+<div class="at k" style="left:-200px;top:70px;width:880px;height:20px;clip-path:inset(0 300px)"></div>
+<!-- Outlines that cross a row more than once, or leave the box. -->
+<div class="at k" style="left:0px;top:170px;width:60px;height:60px;clip-path:polygon(50% 0%,61% 35%,98% 35%,68% 57%,79% 91%,50% 70%,21% 91%,32% 57%,2% 35%,39% 35%)"></div>
+<div class="at k" style="left:70px;top:170px;width:60px;height:60px;clip-path:polygon(evenodd,50% 0%,79% 91%,2% 35%,98% 35%,21% 91%)"></div>
+<div class="at k" style="left:140px;top:170px;width:60px;height:60px;clip-path:polygon(0 0,75% 0,100% 50%,75% 100%,0 100%,25% 50%)"></div>
+<div class="at k" style="left:210px;top:170px;width:60px;height:60px;clip-path:polygon(50% 0%,61% 35%,98% 35%,68% 57%,79% 91%,50% 70%,21% 91%,32% 57%,2% 35%,39% 35%);rotate:90deg"></div>
+<div class="at k" style="left:280px;top:170px;width:60px;height:60px;clip-path:polygon(-20% -20%,120% -20%,50% 120%)"></div>
+<!-- A block inside a link ends the line its background began on. -->
+<div class="at" style="left:0;top:100px;width:200px;text-align:right;font:10px/12px sans-serif"><a style="background:#ff0"><b style="display:block">b</b>cdefgh</a></div>
+<!-- Boxes as wide as their generated text share the rest as margins. -->
+<div class="at gen" id="gen1" style="top:130px"></div>
+<style>#gen1::before { width: fit-content } #gen2::before { width: max-content }</style>
+<div class="at gen" id="gen2" style="top:145px"></div>
+<!-- Only an <svg> element makes an SVG document. -->
+<img class="at" id="group" style="left:240px;top:100px" width="40" height="40" alt="">
+<img class="at" id="spaces" style="left:300px;top:100px" width="180" height="40" alt="">
+<script>
+const picture = (id, svg) => {
+    document.getElementById(id).src = 'data:image/svg+xml;base64,' + btoa(svg);
+};
+picture('group', '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="40" height="40">' +
+    '<image width="40" height="40" xlink:href="data:image/svg+xml;base64,' +
+    btoa('<g xmlns="http://www.w3.org/2000/svg"><path d="M0 0h40v40H0z"/></g>') + '"/></svg>');
+picture('spaces', '<svg xmlns="http://www.w3.org/2000/svg" width="180" height="40">' +
+    '<text x="0" y="30" font-size="30" font-family="sans-serif" fill="#f00"><tspan>I</tspan><tspan>      </tspan><tspan fill="#00f">I</tspan></text></svg>');
+
+/* Name, markup, and the boxes Chromium gives the elements with ids: left, top,
+   width and height from the stage's corner. */
+const flex = (style, items) => '<div style="display:flex;' + style + '">' + items + '</div>';
+const item = (id, style) => '<b id=' + id + ' style="width:8px;' + style + '"></b>';
+const tall = '<div style="height:100px;width:10px"></div>';
+globalThis.CASES = [
+    ['safe start in a reversed row',
+     flex('flex-direction:row-reverse;justify-content:safe flex-start;width:50px', item('a', 'flex:none;width:80px;height:5px')),
+     'a 0 0 80 5'],
+    ['safe start in a reversed column',
+     flex('flex-direction:column-reverse;justify-content:safe flex-start;height:20px', item('a', 'flex:none;height:50px')),
+     'a 0 0 8 50'],
+    ['flex-start in a reversed column',
+     '<div style="padding-top:60px">' + flex('flex-direction:column-reverse;height:20px', item('a', 'flex:none;height:50px')) + '</div>',
+     'a 0 30 8 50'],
+    ['items centred on a row of no height',
+     '<div style="padding-top:60px">' + flex('align-items:center;height:0', item('a', 'height:50px') + item('b', 'height:20px')) + '</div>',
+     'a 0 35 8 50, b 8 50 8 20'],
+    ['percentage margin in a stretched row',
+     flex('width:200px', tall + flex('align-items:flex-end;width:100px;flex:none', item('a', 'height:20px;margin-bottom:10%'))),
+     'a 10 70 8 20'],
+    ['percentage margin in a centred stretched row',
+     flex('width:200px', tall + flex('align-items:center;width:100px;flex:none', item('a', 'height:20px;margin-top:20%'))),
+     'a 10 50 8 20'],
+    ['percentage margins in a row of a set height',
+     flex('width:200px;align-items:center;height:100px', item('a', 'height:20px;margin-top:20%') + item('b', 'margin:10% 0;align-self:stretch')),
+     'a 0 60 8 20, b 8 20 8 60'],
+    ['percentage margin in reversed lines',
+     flex('flex-wrap:wrap-reverse;width:100px;height:100px;align-content:flex-start', item('a', 'width:60px;height:20px;margin-top:10%') + item('b', 'width:60px;height:10px')),
+     'a 0 80 60 20, b 0 60 60 10'],
+    ['percentage margin in wrapped columns',
+     flex('flex-flow:column wrap;width:100px;height:50px;align-content:flex-start', item('a', 'width:20px;height:20px;margin:10%') + item('b', 'width:20px;height:20px')),
+     'a 10 10 20 20, b 40 0 20 20'],
+    ['percentage margins in a reversed column',
+     flex('flex-direction:column-reverse;width:100px;height:90px', item('a', 'width:20px;height:20px;margin-top:20%') + item('b', 'width:20px;height:20px;margin-bottom:10%')),
+     'a 0 70 20 20, b 0 20 20 20'],
+    ['positioned child of a stretched row with percentage padding',
+     flex('width:200px', tall + flex('width:100px;flex:none;position:relative;padding-top:10%;align-items:center', item('a', 'position:absolute;height:20px'))),
+     'a 10 50 8 20'],
+    ['percentage edges of stretched grid items',
+     '<div style="display:grid;grid-template-columns:50px 100px;width:150px"><i style="height:80px"></i>' +
+     flex('align-items:flex-end;padding-bottom:10%', item('a', 'height:20px')) + '<i id=b style="margin-top:20%;grid-column:2"></i><i style="height:60px"></i></div>',
+     'a 50 50 8 20, b 50 100 100 0'],
+    ['positioned child of an overflowing column',
+     '<div style="position:relative;width:100px">' + flex('flex-direction:column;justify-content:center;height:20px;width:50px', '<i style="flex:none;height:60px"></i>' + item('a', 'position:absolute;height:10px')) + '</div>',
+     'a 0 5 8 10'],
+    ['positioned child of an overflowing row',
+     '<div style="position:relative;width:100px">' + flex('align-items:center;height:20px;width:50px', '<i style="height:60px"></i>' + item('a', 'position:absolute;height:10px;margin-left:10%')) + '</div>',
+     'a 10 5 8 10'],
+    ['percentage margin of a positioned child of a column',
+     '<div style="position:relative;width:200px">' + flex('flex-direction:column;height:20px;width:50px', item('a', 'position:absolute;height:10px;margin-left:10%')) + '</div>',
+     'a 20 0 8 10'],
+    ['percentage height placed by one offset',
+     '<div style="position:relative;width:100px">' + item('a', 'position:absolute;height:50%;top:5px') + '<i style="display:block;height:60px"></i></div>',
+     'a 0 5 8 30'],
+    ['positioned text pulled out of its box',
+     '<div id=a style="position:absolute;text-indent:-9999px;height:9px">hello</div>',
+     'a 0 0 0 9'],
+];
+globalThis.flowFailures = () => {
+    const stage = document.createElement('div'), wrong = [];
+    stage.id = 'stage';
+    document.body.append(stage);
+    for (const [name, markup, expected] of CASES) {
+        stage.innerHTML = markup;
+        const from = stage.getBoundingClientRect(), boxes = [];
+        for (const element of stage.querySelectorAll('[id]')) {
+            const box = element.getBoundingClientRect();
+            boxes.push([element.id, ...[box.left - from.left, box.top - from.top,
+                box.width, box.height].map(Math.round)].join(' '));
+        }
+        if (boxes.join(', ') !== expected) wrong.push(name + ': ' + boxes.join(', '));
+    }
+    stage.remove();
+    return CASES.length + ' cases; ' + wrong.join('; ');
+};
+</script>

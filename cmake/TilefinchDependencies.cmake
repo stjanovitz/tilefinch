@@ -224,6 +224,10 @@ set(PSP_BROWSER_LEXBOR_ATTRIBUTE_LIFETIME_PATCH
     "${CMAKE_CURRENT_SOURCE_DIR}/patches/lexbor-v3.0.0-attribute-value-lifetime.patch")
 set(PSP_BROWSER_LEXBOR_MRAW_ADOPT_PATCH
     "${CMAKE_CURRENT_SOURCE_DIR}/patches/lexbor-v3.0.0-mraw-adopt.patch")
+set(PSP_BROWSER_LEXBOR_FOREIGN_DESTROY_PATCH
+    "${CMAKE_CURRENT_SOURCE_DIR}/patches/lexbor-v3.0.0-foreign-namespace-destroy.patch")
+set(PSP_BROWSER_LEXBOR_TEXT_TERMINATOR_PATCH
+    "${CMAKE_CURRENT_SOURCE_DIR}/patches/lexbor-v3.0.0-character-data-terminator.patch")
 set(PSP_BROWSER_STB_JPEG_SCALE_PATCH
     "${CMAKE_CURRENT_SOURCE_DIR}/patches/stb-31c1ad37-jpeg-scaled-idct.patch")
 set(PSP_BROWSER_STB_TRUETYPE_REFUSAL_PATCH
@@ -368,7 +372,9 @@ foreach(lexbor_patch IN ITEMS
         "${PSP_BROWSER_LEXBOR_PARSER_REFUSAL_PATCH}"
         "${PSP_BROWSER_LEXBOR_STATIC_TABLES_PATCH}"
         "${PSP_BROWSER_LEXBOR_ATTRIBUTE_LIFETIME_PATCH}"
-        "${PSP_BROWSER_LEXBOR_MRAW_ADOPT_PATCH}")
+        "${PSP_BROWSER_LEXBOR_MRAW_ADOPT_PATCH}"
+        "${PSP_BROWSER_LEXBOR_FOREIGN_DESTROY_PATCH}"
+        "${PSP_BROWSER_LEXBOR_TEXT_TERMINATOR_PATCH}")
     execute_process(
         COMMAND "${CMAKE_COMMAND}"
             -DPATCH_SOURCE_DIR=${PSP_BROWSER_LEXBOR_SOURCE_DIR}
@@ -419,7 +425,7 @@ endif()
 # updates the two pins in the same commit.
 set(tilefinch_quickjs_vendor_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/quickjs")
 set(tilefinch_quickjs_vendor_c_sha256
-        "738a9e78e25c281a003a783aed2a0f5a0859f7ead258f434329437dbba297c1a")
+        "d78c758f76f11696d4280d81f27b4eae7825e7025b54c998e7d30f8de859abe4")
 set(tilefinch_quickjs_vendor_h_sha256
         "b05dc13159b4931cb80487d8a488ce5da8071d898731c4c10c243ec61721203b")
 file(SHA256 "${tilefinch_quickjs_vendor_dir}/quickjs.c" tilefinch_quickjs_c_sha256)
@@ -956,7 +962,10 @@ set(nanosvg_patches
     "${PSP_BROWSER_NANOSVG_COVERAGE_PATCH}"
     "${PSP_BROWSER_NANOSVG_NUMBER_PATCH}" "${PSP_BROWSER_NANOSVG_ROWS_PATCH}"
     "${PSP_BROWSER_NANOSVG_STYLE_PATCH}" "${PSP_BROWSER_NANOSVG_COLOR_PATCH}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/nanosvg-239e102-current-color.patch")
+    "${CMAKE_CURRENT_SOURCE_DIR}/patches/nanosvg-239e102-current-color.patch"
+    "${CMAKE_CURRENT_SOURCE_DIR}/patches/nanosvg-239e102-text-spaces.patch"
+    "${CMAKE_CURRENT_SOURCE_DIR}/patches/nanosvg-239e102-edges-past-border.patch"
+    "${CMAKE_CURRENT_SOURCE_DIR}/patches/nanosvg-239e102-bare-empty-element.patch")
 # The NanoSVG patches form a chain (the row-bounds patch rewrites the
 # bounded-fixed-edges limit), so they go to cmake/apply_patch.cmake as one
 # ordered list: an earlier patch the tree has no record of is checked with

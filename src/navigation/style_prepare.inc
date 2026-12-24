@@ -150,6 +150,7 @@ static bool navigation_stream_style_prepare_take_head(
     sheet->noscript_rendered = document->noscript_rendered;
     sheet->noscript_images = document->noscript_images;
     sheet->font_text_pages = document->font_text_pages;
+    sheet->font_primary_page = document->font_primary_page;
     if (head_inputs != 0)
         memcpy(prefix, inputs, head_inputs * sizeof(*prefix));
     navigation_stream_replace_stylesheet_inputs(

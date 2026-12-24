@@ -40,11 +40,11 @@ struct StyleImageSources {
     size_t retained_base_bytes;
 };
 
-/* ComputedStyle continues to expose a plain NUL-terminated pointer. The two
-   bytes immediately before it retain the source slot and bounded length. */
+/* ComputedStyle continues to expose a plain NUL-terminated pointer. The
+   bytes immediately before it retain the bounded length and source slot. */
 typedef struct {
+    uint16_t length;
     uint8_t source_slot;
-    uint8_t length;
     char reference[];
 } StyleImageReference;
 
@@ -224,8 +224,21 @@ struct StyleMathProgram {
 
 #define STYLE_TEXT_DECORATION_OWN UINT16_C(0x0001)
 #define STYLE_TEXT_DECORATION_ANCESTOR UINT16_C(0x0002)
+/* Properties that `inherit` copies from the parent's computed value field for
+   field; the others with an inherit bit have their own rule. */
+#define S_INHERIT_COPIED \
+    (S_MARGIN_TOP | S_MARGIN_RIGHT | S_MARGIN_BOTTOM | S_MARGIN_LEFT \
+     | S_PADDING_TOP | S_PADDING_RIGHT | S_PADDING_BOTTOM | S_PADDING_LEFT \
+     | S_GAP | S_ROW_GAP | S_FLEX_DIRECTION | S_FLEX_WRAP | S_FLEX_GROW \
+     | S_FLEX_SHRINK | S_FLEX_BASIS | S_WIDTH | S_HEIGHT | S_MIN_WIDTH \
+     | S_MIN_HEIGHT | S_MAX_WIDTH | S_MAX_HEIGHT | S_POSITION | S_TOP \
+     | S_RIGHT | S_BOTTOM | S_LEFT | S_OVERFLOW_X | S_OVERFLOW_Y \
+     | S_ALIGN_ITEMS | S_JUSTIFY_CONTENT | S_ASPECT_RATIO \
+     | S_VERTICAL_ALIGN | S_OBJECT_FIT | S_GRID_COLUMNS)
 /* Declaration-only CSS-wide value; resolved before publication. */
 #define STYLE_TEXT_DECORATION_INHERIT UINT16_C(0x1000)
+#define STYLE_TEXT_STRUCK_OWN UINT16_C(0x2000)
+#define STYLE_TEXT_STRUCK_ANCESTOR UINT16_C(0x4000)
 #define STYLE_TEXT_OFFSET_SHIFT 2
 #define STYLE_TEXT_OFFSET_MASK UINT16_C(0x007c)
 #define STYLE_ANCESTOR_TEXT_OFFSET_SHIFT 7
@@ -322,6 +335,23 @@ static inline void style_set_text_underline(ComputedStyle *style,
     } else {
         style->text_decoration_state &= ~STYLE_TEXT_DECORATION_OWN;
     }
+}
+
+static inline void style_set_text_struck(ComputedStyle *style, bool struck)
+{
+    if (style == NULL) return;
+    if (struck) {
+        style->text_decoration_state |= STYLE_TEXT_STRUCK_OWN;
+    } else {
+        style->text_decoration_state &= ~STYLE_TEXT_STRUCK_OWN;
+    }
+}
+
+static inline void style_inherit_text_struck(ComputedStyle *style,
+                                             const ComputedStyle *parent)
+{
+    if (computed_style_text_struck(parent))
+        style->text_decoration_state |= STYLE_TEXT_STRUCK_ANCESTOR;
 }
 
 static inline void style_set_ancestor_text_decoration(ComputedStyle *style,
@@ -436,10 +466,19 @@ _Static_assert(sizeof(StyleGridAreas) == 4355,
 #define STYLE_FONT_MIN_PX 6
 #define STYLE_FONT_MAX_PX 128
 
+/* The used size of a 26.6 computed one. Zero is a size of its own: the text
+   has no ink and no advance, while a child can set its own size. */
+static inline int style_used_font_size_fixed(int fixed)
+{
+    if (fixed <= 0) return 0;
+    if (fixed < STYLE_FONT_MIN_PX * 64) return STYLE_FONT_MIN_PX * 64;
+    return fixed > STYLE_FONT_MAX_PX * 64 ? STYLE_FONT_MAX_PX * 64 : fixed;
+}
+
 /* ComputedStyle is retained per cached node; its packing is a PSP memory
    commitment (see the field comments in tilefinch/style.h). */
 _Static_assert(STYLE_LAYER_CAPACITY < UINT8_MAX && SELECTOR_ID < 4
-               && PSEUDO_COUNT <= 4, "check packed rule fields");
+               && PSEUDO_COUNT <= 8, "check packed rule fields");
 #if UINTPTR_MAX == UINT64_MAX
 _Static_assert(sizeof(ComputedStyle) == 376,
                "ComputedStyle packing changed; update the PSP budget notes");
@@ -498,15 +537,19 @@ bool style_math_resolve_media_length(const char *text, size_t length,
                                       int width, int height, int32_t *pixels_q8);
 bool style_parse_letter_spacing(const Stylesheet *sheet, const char *text,
                                size_t length, int16_t *fixed);
+/* A margin or inset side: whole pixels, a whole percentage, or the packed
+   length that resolve_margin settles against the containing width. */
+bool style_parse_margin_length(const Stylesheet *sheet, const char *text,
+                               size_t length, int *value, bool *percent);
 int style_parse_length(const Stylesheet *sheet, const char *text,
                        size_t length, int fallback, bool *percent);
 
 /* style_values.c */
 bool style_length_is_auto(const Stylesheet *sheet, const char *text, size_t length);
-uint64_t style_parse_border(
-    const Stylesheet *sheet, const char *text, size_t length,
-    int *width, uint32_t *color, uint8_t *alpha, unsigned *line_style,
-    uint64_t edge_mask);
+/* A border color; `currentcolor` gives UINT32_MAX, resolved when used. */
+bool style_parse_border_color(const Stylesheet *sheet, const char *text,
+                              size_t length, uint32_t *color, uint8_t *alpha);
+
 /* The one <line-width> keyword map (thin 1, medium 3, thick 5 px, as
    Chrome draws them), shared by border-width, outline-width and the
    border and outline shorthands; ASCII case-insensitive. */
@@ -537,7 +580,12 @@ bool style_parse_angle_degrees(const char *text, size_t length,
    them (NUL-terminated values): quarter turns about z, and one uniform
    factor in Q14. @supports asks the same functions. */
 bool style_rotate_value_quadrants(const char *value, uint8_t *quadrants);
-bool style_scale_value_q14(const char *value, uint16_t *scale_q14);
+/* Any angle of a `rotate` value, in 1/64 degree within half a turn. */
+bool style_rotate_value_q6(const char *value, int16_t *rotation_q6);
+bool style_scale_value_q14(const char *value, uint16_t *scale_q14,
+                           bool mirror[2]);
+/* Mirrors a style's transform left to right (x), upside down (y) or both. */
+void style_transform_mirror(ComputedStyle *style, bool x, bool y);
 int style_font_size_from_fixed(int fixed, uint8_t *fraction);
 const char *style_store_generated_text(Stylesheet *sheet, const char *text, size_t length);
 uint8_t style_store_counter_operations(
@@ -546,6 +594,18 @@ const StyleCounterOperations *style_counter_operations(
     const Stylesheet *sheet, uint8_t id);
 bool style_parse_padding_pair(Stylesheet *sheet, const char *text, size_t length, int *first, int *second);
 bool style_parse_image_url(Stylesheet *sheet, const char *text, size_t length, const char **output);
+/* A value this long has its addresses replaced by tokens. */
+#define STYLE_IMAGE_SHORTEN_LENGTH 200u
+/* Rewrites a value holding url() addresses into `buffer` with each address
+   kept by the sheet and a token (a control byte and four hex digits) in its
+   place, quoted as it was; style_parse_image_url reads one back. False, with
+   *text unchanged, when there is none to replace, an address is malformed or
+   cannot be kept, or the rest does not fit. */
+bool style_shorten_image_urls(Stylesheet *sheet, const char **text,
+                              size_t *length, char *buffer, size_t size);
+/* `text` as it was written, its tokens replaced by their addresses, in
+   storage of the sheet's budget; NULL when it has none or memory is short. */
+char *style_expand_image_urls(const Stylesheet *sheet, const char *text);
 /* Shared paren/quote-aware top-level list iterator; *cursor starts at zero. */
 bool style_next_top_level(const char *text, size_t length, char separator, size_t *cursor, size_t *start, size_t *end);
 /* The same scan for whitespace-separated shorthand components: the next
@@ -560,12 +620,14 @@ bool style_parse_box_shadow(const Stylesheet *sheet, const char *text, size_t le
 bool style_parse_text_shadow(const Stylesheet *sheet, const char *text,
                              size_t length, StyleBoxShadow *shadows,
                              uint8_t *count);
+/* The first name of a font-family list that a platform face stands for. */
+bool style_platform_font_family(const char *text, size_t length, FontFamily *family);
 bool style_parse_font_weight_component(const char *text, size_t length, uint16_t *weight);
 bool stylesheet_select_image_source_slot(Stylesheet *sheet, uint8_t slot);
 bool stylesheet_current_image_source_slot(Stylesheet *sheet, uint8_t *slot);
 void style_parse_transform_translation(Stylesheet *sheet, const char *text, size_t length, ComputedStyle *style);
 bool style_parse_text_underline_offset(const Stylesheet *sheet, const char *text, size_t length, unsigned *offset_code);
-bool style_parse_text_decoration_underline(const Stylesheet *sheet, const char *text, size_t length, bool *underline, bool *inherit);
+bool style_parse_text_decoration_lines(const Stylesheet *sheet, const char *text, size_t length, bool *underline, bool *struck, bool *inherit);
 uint64_t style_parse_padding_box(Stylesheet *sheet, const char *text, size_t length, StyleEdges *edges);
 uint64_t style_parse_margin_box(const Stylesheet *sheet, const char *text, size_t length, ComputedStyle *style);
 int style_parse_line_height(const Stylesheet *sheet, const char *text, size_t length);
@@ -585,6 +647,9 @@ bool style_parse_grid_area_name(
 int style_parse_font_size(const Stylesheet *sheet, const char *text, size_t length, uint8_t *unit, uint8_t *fraction);
 bool style_parse_color(const Stylesheet *sheet, const char *text, size_t length, uint32_t *color);
 bool style_parse_background_size(const Stylesheet *sheet, const char *text, size_t length, ComputedStyle *style);
+/* Whether a layer before the last holds a color, which makes the whole
+   (substituted) background shorthand invalid. */
+bool style_background_layers_invalid(const Stylesheet *sheet, const char *text, size_t length);
 bool style_parse_background_shorthand_color(const Stylesheet *sheet, const char *text, size_t length, uint32_t *color, uint8_t *alpha, bool *transparent, bool *current_color);
 bool style_parse_background_position(const Stylesheet *sheet, const char *text, size_t length, ComputedStyle *style);
 bool style_parse_background_shorthand_image(Stylesheet *sheet,
@@ -623,9 +688,15 @@ typedef enum {
     STYLE_PAINT_INTERN_OOM
 } StylePaintInternResult;
 StylePaintInternResult style_intern_paint_stack(
-    Stylesheet *sheet, const StylePaintStack *stack, uint8_t *id);
-StylePaintInternResult style_intern_text_shadow(
-    Stylesheet *sheet, const StylePaintStack *source, uint8_t *id);
+    Stylesheet *sheet, const StylePaintStack *stack, uint16_t *id);
+/* Whether a paint stack holds text paint that descendants inherit, and that
+   part of it as a retained stack of its own. */
+bool style_paint_inherits(const StylePaintStack *paint);
+StylePaintInternResult style_intern_inherited_paint(
+    Stylesheet *sheet, const StylePaintStack *source, uint16_t *id);
+/* A number, or a percentage as its fraction. */
+bool style_parse_number_or_percent(const char *text, size_t length,
+                                   double *number);
 StylePaintStack style_paint_stack_copy(
     const Stylesheet *sheet, const ComputedStyle *style);
 bool style_apply_paint_stack(

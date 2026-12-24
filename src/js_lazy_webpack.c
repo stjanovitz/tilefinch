@@ -870,6 +870,18 @@ static bool lazy_factory_prepare_compile_working_set(
         js_rt_saturating_add_size(
             &runtime->result.lazy_webpack_compile_pressure_collections, 1);
     }
+    /* A module is not refused while optional caches hold the room. This
+       factory's text stays: its call is counted in active_calls. */
+    if (page_pressure || heap_pressure) {
+        size_t before = budget_remaining(runtime->budget);
+        js_rt_make_room_for_compile(runtime, heap_required, page_required);
+        size_t after = budget_remaining(runtime->budget);
+        js_rt_saturating_add_size(&reclaimed,
+                                  after > before ? after - before : 0);
+        page_pressure = after < page_required;
+        heap_pressure =
+            script_runtime_heap_available(runtime) < heap_required;
+    }
     if (!page_pressure && !heap_pressure) {
         if (reclaimed != 0) {
             budget_record_pressure(runtime->budget,
@@ -1444,8 +1456,12 @@ static JSValue js_lazy_function_to_string(JSContext *context,
                 JSValue source_text = lazy_factory_source_string(
                     context, runtime, bundle, factory);
                 if (!JS_IsUndefined(source_text)) return source_text;
+                /* Counted as a call, so making room keeps its text. */
+                bool counted = factory->active_calls < UINT16_MAX;
+                if (counted) factory->active_calls++;
                 JSValue callable = lazy_factory_compile(
                     context, runtime, bundle, i);
+                if (counted) factory->active_calls--;
                 if (JS_IsException(callable)) {
                     runtime->lazy_factory_recovery_pending = true;
                     return callable;

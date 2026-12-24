@@ -36,6 +36,21 @@ ScriptMutationJournal *js_rt_bridge_journal(DomBridge *bridge)
     return bridge->mutations;
 }
 
+/* Before a parent's children are replaced: the caller's note says that
+   content changed, not that a stylesheet left with it. (A <style>'s own
+   text is the note's to classify.) */
+static void bridge_note_children_styles(DomBridge *bridge,
+                                        const lxb_dom_node_t *parent)
+{
+    if (parent->local_name == LXB_TAG_STYLE
+        || !bridge_node_is_connected(parent)
+        || !stylesheet_style_source_within(bridge->stylesheet, parent)) return;
+    ScriptMutationJournal *journal = js_rt_bridge_journal(bridge);
+    if (journal == NULL) return;
+    journal->resource_rebuild_required = true;
+    journal->stylesheet_rebuild_required = true;
+}
+
 static void bridge_detach_and_discard_children(
     DomBridge *bridge, lxb_dom_node_t *parent)
 {
@@ -44,6 +59,7 @@ static void bridge_detach_and_discard_children(
     /* A removed subtree a wrapper keeps may hold rooted event state that
        must move to its wrappers, as for bridge_note_removal. */
     if (parent->first_child != NULL) bridge_arm_wrapper_sweep(bridge);
+    bridge_note_children_styles(bridge, parent);
     while (parent->first_child != NULL) {
         lxb_dom_node_t *child = parent->first_child;
         unsigned child_type = (unsigned) child->type;
@@ -443,6 +459,12 @@ static BridgeMutationResourceFlags bridge_mutation_resource_attribute(
                    || bridge_mutation_name_equal(name, length, "crossorigin")
                    || bridge_mutation_name_equal(name, length, "integrity")
                    || bridge_mutation_name_equal(name, length, "disabled"))
+            ? BRIDGE_MUTATION_RESOURCE_STYLESHEET
+            : BRIDGE_MUTATION_RESOURCE_NONE;
+    }
+    if (bridge_mutation_node_name_is(node, "style")) {
+        return (bridge_mutation_name_equal(name, length, "media")
+                || bridge_mutation_name_equal(name, length, "type"))
             ? BRIDGE_MUTATION_RESOURCE_STYLESHEET
             : BRIDGE_MUTATION_RESOURCE_NONE;
     }
@@ -899,6 +921,12 @@ static void bridge_mutated_summarized(
     if (bridge == NULL) return;
     if (kind == SCRIPT_MUTATION_TEXT || kind == SCRIPT_MUTATION_INNER_HTML)
         document_cssom_sheet_reset(node);
+    /* A link's new address is a new sheet. */
+    if (kind == SCRIPT_MUTATION_ATTRIBUTE && node != NULL
+        && node->local_name == LXB_TAG_LINK
+        && bridge_mutation_name_equal(attribute, attribute_length, "href"))
+        (void) document_cssom_sheet_set_disabled(bridge->document, node,
+                                                 false, false, NULL);
     /* Every script mutation, connected or not, invalidates DOM-derived
        caches kept in the realm (attribute lists). */
     bridge->dom_version++;
@@ -1450,6 +1478,7 @@ JSValue js_dom_clone(JSContext *context, JSValueConst this_value,
     lxb_dom_node_t *node = argc > 0
         ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
     bool deep = argc > 1 && JS_ToBool(context, argv[1]) > 0;
+    if (node != NULL) js_dom_bridge_reclaim_detached(bridge, node);
     if (deep && node != NULL) {
         lxb_dom_node_t *at = node;
         size_t depth = 0, visited = 0;
@@ -1520,6 +1549,8 @@ JSValue js_dom_attributes(JSContext *context,
     DomBridge *bridge = JS_GetContextOpaque(context);
     lxb_dom_node_t *node = argc > 0
         ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
+    /* The names alone, or {name, value} objects. */
+    bool names_only = argc > 1 && JS_ToBool(context, argv[1]) > 0;
     JSValue array = JS_NewArray(context);
     if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT
         || JS_IsException(array)) return array;
@@ -1531,16 +1562,32 @@ JSValue js_dom_attributes(JSContext *context,
         size_t name_length = 0, value_length = 0;
         const lxb_char_t *name = lxb_dom_attr_qualified_name(attr,
                                                             &name_length);
+        /* An atom's string: every element's "class" is the same one. */
+        JSAtom atom = JS_NewAtomLen(context, (const char *) name, name_length);
+        JSValue text = atom == JS_ATOM_NULL
+            ? JS_EXCEPTION : JS_AtomToString(context, atom);
+        JS_FreeAtom(context, atom);
+        if (JS_IsException(text)) goto failed;
+        if (names_only) {
+            (void) js_rt_define_index(context, array, index++, text);
+            continue;
+        }
         const lxb_char_t *value = lxb_dom_attr_value(attr, &value_length);
         JSValue item = JS_NewObject(context);
-        if (JS_IsException(item)) break;
-        (void) js_rt_define_field(context, item, "name",
-            JS_NewStringLen(context, (const char *) name, name_length));
+        if (JS_IsException(item)) {
+            JS_FreeValue(context, text);
+            goto failed;
+        }
+        (void) js_rt_define_field(context, item, "name", text);
         (void) js_rt_define_field(context, item, "value",
             JS_NewStringLen(context, (const char *) value, value_length));
         (void) js_rt_define_index(context, array, index++, item);
     }
     return array;
+failed:
+    /* A short list would read as attributes the element does not have. */
+    JS_FreeValue(context, array);
+    return JS_EXCEPTION;
 }
 
 /* The DOM standard's valid element local name, on UTF-8 bytes (every rule
@@ -1606,6 +1653,7 @@ JSValue js_dom_create(JSContext *context, JSValueConst this_value,
     }
     bool html = has_namespace
         && strcmp(namespace_uri, "http://www.w3.org/1999/xhtml") == 0;
+    js_dom_bridge_reclaim_detached(bridge, NULL);
     const char *local_name = tag;
     size_t local_length = length;
     const char *prefix = NULL;
@@ -1703,6 +1751,7 @@ JSValue js_dom_create_fragment(JSContext *context,
 {
     (void) this_value; (void) argc; (void) argv;
     DomBridge *bridge = JS_GetContextOpaque(context);
+    js_dom_bridge_reclaim_detached(bridge, NULL);
     lxb_dom_document_fragment_t *fragment =
         lxb_dom_document_create_document_fragment(
             &bridge->document->html->dom_document);
@@ -1721,6 +1770,7 @@ JSValue js_dom_create_text(JSContext *context,
     size_t length = 0;
     const char *data = JS_ToCStringLen(context, &length, argv[0]);
     if (data == NULL) return JS_EXCEPTION;
+    js_dom_bridge_reclaim_detached(bridge, NULL);
     /* Any length, as in Chromium: the budget bounds the copy, and a page
        that loads its CSS late appends one Text of several hundred KiB to a
        <style>. A refused allocation throws rather than returning null,
@@ -1846,6 +1896,7 @@ JS_RT_GUARDED_NATIVE(, js_dom_set_text)(JSContext *context, JSValueConst this_va
             /* As bridge_detach_and_discard_children: the sweep hands the
                event state of a retained removed subtree to its wrappers. */
             if (node->first_child != NULL) bridge_arm_wrapper_sweep(bridge);
+            bridge_note_children_styles(bridge, node);
             while (node->first_child != NULL) {
                 lxb_dom_node_t *removed = node->first_child;
                 document_style_quiet_begin();
@@ -1885,7 +1936,7 @@ JS_RT_GUARDED_NATIVE(, js_dom_set_text)(JSContext *context, JSValueConst this_va
 typedef struct {
     Budget *budget;
     char *data;
-    size_t length;
+    size_t length, capacity;
     bool failed;
 } InnerHTMLBuffer;
 
@@ -1893,17 +1944,28 @@ static lxb_status_t inner_html_receive(const lxb_char_t *data, size_t length,
                                        void *opaque)
 {
     InnerHTMLBuffer *buffer = opaque;
-    if (buffer->failed || buffer->length + length > DOM_INNER_HTML_LIMIT) {
+    if (buffer->failed
+        || length > DOM_INNER_HTML_READ_LIMIT - buffer->length) {
         buffer->failed = true;
         return LXB_STATUS_ERROR;
     }
-    char *resized = budget_realloc(buffer->budget, buffer->data,
-                                   buffer->length + length + 1);
-    if (resized == NULL) {
-        buffer->failed = true;
-        return LXB_STATUS_ERROR_MEMORY_ALLOCATION;
+    size_t needed = buffer->length + length + 1u;
+    if (needed > buffer->capacity) {
+        /* Tags arrive a few bytes at a time: grow by half again, or to just
+           what is needed when the budget is tight. */
+        size_t capacity = needed + needed / 2u;
+        char *resized = budget_realloc(buffer->budget, buffer->data, capacity);
+        if (resized == NULL) {
+            capacity = needed;
+            resized = budget_realloc(buffer->budget, buffer->data, capacity);
+        }
+        if (resized == NULL) {
+            buffer->failed = true;
+            return LXB_STATUS_ERROR_MEMORY_ALLOCATION;
+        }
+        buffer->data = resized;
+        buffer->capacity = capacity;
     }
-    buffer->data = resized;
     memcpy(buffer->data + buffer->length, data, length);
     buffer->length += length;
     buffer->data[buffer->length] = '\0';
@@ -2007,6 +2069,8 @@ static lxb_status_t bridge_serialize_page_tree(
     }
 }
 
+/* __tilefinchGetInnerHTML(handle, self): the node's children, or with a true
+   `self` (outerHTML) the element itself, without cloning it. */
 JSValue js_dom_get_inner_html(JSContext *context,
                               JSValueConst this_value,
                               int argc, JSValueConst *argv)
@@ -2020,8 +2084,9 @@ JSValue js_dom_get_inner_html(JSContext *context,
         return JS_NULL;
     }
     InnerHTMLBuffer buffer = {.budget = bridge->document->budget};
-    for (lxb_dom_node_t *child = node->first_child; child != NULL;
-         child = child->next) {
+    bool self = argc > 1 && JS_ToBool(context, argv[1]) > 0;
+    for (lxb_dom_node_t *child = self ? node : node->first_child;
+         child != NULL; child = self ? NULL : child->next) {
         if (bridge_serialize_page_tree(child, inner_html_receive, &buffer)
             != LXB_STATUS_OK) {
             buffer.failed = true;
@@ -2092,6 +2157,13 @@ static bool bridge_replace_inner_html(
     size_t context_name_length = sizeof(div_name) - 1u;
     const char *context_name = div_name;
     lxb_dom_node_t *named = context_element != NULL ? context_element : node;
+    /* A template's markup goes into its content but parses in the template's
+       context, where rows and cells need no table around them. */
+    if (context_element == NULL && context_override == NULL
+        && node->type == LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT
+        && lxb_dom_interface_document_fragment(node)->host != NULL)
+        named = lxb_dom_interface_node(
+            lxb_dom_interface_document_fragment(node)->host);
     if (context_override != NULL) {
         context_name = context_override;
         context_name_length = context_override_length;
@@ -2850,6 +2922,11 @@ JS_RT_GUARDED_NATIVE(, js_style_get)(JSContext *context, JSValueConst this_value
     return result;
 }
 
+/* The longest style attribute a script's property writes may build. It
+   holds one long picture address (STYLE_IMAGE_LONG_URL_CAPACITY) beside
+   other declarations. */
+#define INLINE_STYLE_WRITE_LIMIT (64u * 1024u)
+
 JS_RT_GUARDED_NATIVE(, js_style_set)(JSContext *context, JSValueConst this_value,
                      int argc, JSValueConst *argv)
 {
@@ -2862,15 +2939,27 @@ JS_RT_GUARDED_NATIVE(, js_style_set)(JSContext *context, JSValueConst this_value
     const char *wanted = JS_ToCStringLen(context, &wanted_length, argv[1]);
     const char *value = JS_ToCStringLen(context, &value_length, argv[2]);
     if (wanted == NULL || value == NULL || wanted_length == 0
-        || wanted_length > 96 || value_length > 512) {
+        || wanted_length > 96 || value_length >= INLINE_STYLE_WRITE_LIMIT) {
         if (wanted != NULL) JS_FreeCString(context, wanted);
         if (value != NULL) JS_FreeCString(context, value);
         return JS_FALSE;
     }
     size_t old_length = 0;
     const char *old = document_attribute(node, "style", &old_length);
-    char updated[1024];
-    size_t used = 0;
+    char local[1024];
+    char *updated = local;
+    /* Every kept declaration is followed by `;`, which the last one may
+       lack; the new one adds `: ` and `;`. */
+    size_t used = 0, needed = value_length + wanted_length + 5u;
+    if (needed > INLINE_STYLE_WRITE_LIMIT
+        || old_length > INLINE_STYLE_WRITE_LIMIT - needed)
+        goto style_too_large;
+    needed += old_length;
+    if (needed > sizeof(local)) {
+        updated = bridge == NULL ? NULL : budget_malloc_category(
+            bridge->budget, BUDGET_CATEGORY_DOM, needed);
+        if (updated == NULL) goto style_too_large;
+    }
     InlineDeclaration declaration;
     for (size_t at = 0;
          inline_declaration_next(old, old_length, &at, &declaration);) {
@@ -2878,14 +2967,10 @@ JS_RT_GUARDED_NATIVE(, js_style_set)(JSContext *context, JSValueConst this_value
                                      wanted, wanted_length)
             || declaration.end == declaration.start) continue;
         size_t span = declaration.end - declaration.start;
-        if (used + span + 1 >= sizeof(updated)) goto style_too_large;
         memcpy(updated + used, old + declaration.start, span); used += span;
         updated[used++] = ';';
     }
     if (value_length != 0) {
-        if (used + wanted_length + value_length + 3 >= sizeof(updated)) {
-            goto style_too_large;
-        }
         memcpy(updated + used, wanted, wanted_length); used += wanted_length;
         updated[used++] = ':';
         updated[used++] = ' ';
@@ -2898,6 +2983,7 @@ JS_RT_GUARDED_NATIVE(, js_style_set)(JSContext *context, JSValueConst this_value
        newly authorize an inline style blocked by the document policy. */
     if (old != NULL && old_length == used && memcmp(old, updated, used) == 0
         && document_style_attribute_cssom_authorized(node)) {
+        if (updated != local) budget_free(bridge->budget, updated);
         JS_FreeCString(context, value);
         JS_FreeCString(context, wanted);
         return JS_TRUE;
@@ -2943,6 +3029,7 @@ JS_RT_GUARDED_NATIVE(, js_style_set)(JSContext *context, JSValueConst this_value
         else if (preserve_hidden_geometry)
             js_rt_geometry_hidden_write_end(bridge);
     }
+    if (updated != local) budget_free(bridge->budget, updated);
     JS_FreeCString(context, value);
     JS_FreeCString(context, wanted);
     return JS_NewBool(context, status == LXB_STATUS_OK);
@@ -3109,6 +3196,7 @@ static void bridge_child_inserted(
        Reset only the actual insertion parent, not a style's unchanged Text
        descendants when its owner disconnects/reconnects. */
     if (node != NULL) document_cssom_sheet_reset(node->parent);
+    document_cssom_enable_subtree(bridge->document, node);
     /* A successful move into a detached construction tree still removes
        content from the live page: journaled as a removal before the move
        (bridge_note_departure), or, unclassified, as its old owner's. */

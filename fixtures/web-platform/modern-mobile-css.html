@@ -46,7 +46,7 @@ setTimeout(()=>{
     && CSS.supports('background','radial-gradient(circle,lab(60% 30 20),#fff)')
     && CSS.supports('text-wrap','pretty')
     && CSS.supports('isolation','isolate')
-    && !CSS.supports('rotate','45deg');
+    && CSS.supports('rotate','45deg');
   globalThis.pocSummary='wp-modern-mobile-css:'+(pass?'PASS':'FAIL')
     +':user-select='+policy.getPropertyValue('user-select')
     +':touch-action='+policy.getPropertyValue('touch-action')

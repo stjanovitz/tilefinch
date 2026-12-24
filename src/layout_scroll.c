@@ -224,7 +224,7 @@ static size_t scroll_box_index(const LayoutDocument *layout,
 static int scroll_container_for_node(const LayoutDocument *layout,
                                      lxb_dom_node_t *node)
 {
-    for (lxb_dom_node_t *at = node; at != NULL; at = at->parent) {
+    for (lxb_dom_node_t *at = node; at != NULL; at = document_flat_parent(at)) {
         size_t box_index = scroll_box_index(layout, at);
         if (box_index == SIZE_MAX) continue;
         int index = scroll_container_index_for_box(layout, box_index);
@@ -258,7 +258,7 @@ static bool scroll_add_candidate(LayoutDocument *layout,
         ? block : snap_alignment(parts[1], lengths[1]);
     if (block == 0 && inline_axis == 0) return true;
     int container_index = scroll_container_for_node(
-        layout, box->node == NULL ? NULL : box->node->parent);
+        layout, document_flat_parent(box->node));
     if (container_index < 0) return true;
     const LayoutScrollContainer *container =
         &layout->scroll_containers[container_index];
@@ -351,8 +351,8 @@ static void scroll_hidden_verify(const Stylesheet *stylesheet,
     ComputedStyle parent_style = layout_initial_root_style();
     lxb_dom_node_t *ancestors[64];
     size_t depth = 0, elements = 0;
-    for (lxb_dom_node_t *at = box->node->parent;
-         at != NULL && elements < 65536u; at = at->parent) {
+    for (lxb_dom_node_t *at = document_flat_parent(box->node);
+         at != NULL && elements < 65536u; at = document_flat_parent(at)) {
         if (at->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
         if (depth < sizeof(ancestors) / sizeof(ancestors[0]))
             ancestors[depth++] = at;
@@ -398,9 +398,9 @@ bool layout_build_scroll_metadata(LayoutDocument *layout,
         || layout->node_box_count == 0) return true;
     for (size_t i = 0; i < layout->sticky_count; i++) {
         StickyRange *range = &layout->sticky_ranges[i];
-        const lxb_dom_node_t *node = range->node;
+        lxb_dom_node_t *node = range->node;
         for (unsigned depth = 0; node != NULL && depth < 256u; depth++) {
-            node = node->parent;
+            node = document_flat_parent(node);
             const LayoutNodeBox *box = layout_box_for_node(layout, node);
             if (box != NULL && box->clips_y && !box->clip_only_y
                 && !document_node_is_tag(node, LXB_TAG_HTML)
@@ -514,9 +514,9 @@ int layout_node_sticky_offset(const LayoutDocument *layout,
         if (node != range->node && box != NULL
             && (box->command_start < range->command_start
                 || box->command_end > range->command_end)) continue;
-        const lxb_dom_node_t *at = node;
+        lxb_dom_node_t *at = (lxb_dom_node_t *) node;
         for (unsigned depth = 0; at != NULL && depth < 256u;
-             depth++, at = at->parent) {
+             depth++, at = document_flat_parent(at)) {
             if (at != range->node) continue;
             int candidate = layout_sticky_offset(
                 layout, range, viewport_scroll, viewport_height);
@@ -552,7 +552,7 @@ bool layout_scroll_node_chain(LayoutDocument *layout, lxb_dom_node_t *node,
     int rest_x = delta_x, rest_y = delta_y;
     bool changed = false;
     for (lxb_dom_node_t *at = node; at != NULL
-         && (rest_x != 0 || rest_y != 0); at = at->parent) {
+         && (rest_x != 0 || rest_y != 0); at = document_flat_parent(at)) {
         size_t box_index = scroll_box_index(layout, at);
         int container_index = box_index == SIZE_MAX ? -1
             : scroll_container_index_for_box(layout, box_index);
@@ -613,8 +613,9 @@ bool layout_scroll_node_chain(LayoutDocument *layout, lxb_dom_node_t *node,
    Only viewport-fixed ranges count; sticky bars stick only inside their
    container and leave with it. A bar is a range that spans at least half
    the viewport width and is no taller than two thirds of the viewport
-   (taller ones are dialogs, menus or app shells, left alone), not bound to
-   a scrolling scene or a clip-path ancestor. A top stack starts with a bar
+   (taller ones are dialogs, menus or app shells, left alone, as are modal
+   dialogs and popovers of any height), not bound to a scrolling scene or a
+   clip-path ancestor. A top stack starts with a bar
    in the top quarter and grows by bars touching what it covers; the bottom
    stack is its mirror image, as for page steps (controller.c). The top
    stack is unpinned when both stacks together cover more than half the
@@ -725,6 +726,9 @@ void layout_unpin_tall_fixed_stacks(LayoutDocument *layout,
         bar[i] = range->height > 0
             && range->height <= viewport_height - viewport_height / 3
             && range->scroll_end == INT_MAX && range->clip_node == NULL
+            && (range->command_start >= layout->count
+                || layout->commands[range->command_start].z_index
+                       < STYLE_TOP_LAYER_Z_INDEX)
             && bottoms[i] > 0 && tops[i] < viewport_height
             && !unpin_range_nested(layout, i)
             && unpin_range_spans_width(layout, range, layout->width);
@@ -912,7 +916,7 @@ static bool scroll_reveal_from(LayoutDocument *layout, lxb_dom_node_t *parent,
     unsigned steps = 0;
     for (lxb_dom_node_t *at = parent;
          at != NULL && steps < SCROLL_ANCESTOR_LIMIT;
-         at = at->parent, steps++) {
+         at = document_flat_parent(at), steps++) {
         size_t box_index = scroll_box_index(layout, at);
         LayoutNodeBox *box = box_index == SIZE_MAX
             ? NULL : &layout->node_boxes[box_index];
@@ -985,7 +989,8 @@ static bool scroll_reveal_from(LayoutDocument *layout, lxb_dom_node_t *parent,
 bool layout_scroll_rect_reveal(LayoutDocument *layout, lxb_dom_node_t *node,
                                int x, int y, int width, int height)
 {
-    return layout && node && scroll_reveal_from(layout, node->parent,
+    return layout && node && scroll_reveal_from(layout,
+        document_flat_parent(node),
         layout_box_for_node(layout, node), x, y, width, height);
 }
 
@@ -1081,9 +1086,10 @@ static bool scroll_placement_walk(LayoutBoxLookup lookup, const void *boxes,
     unsigned skip = include_self ? 0 : scroll_escape_span(lookup(boxes, node));
     unsigned steps = 0;
     bool below_root = true, in_root = root == NULL;
-    for (const lxb_dom_node_t *at = include_self ? node : node->parent;
+    for (lxb_dom_node_t *at = include_self ? (lxb_dom_node_t *) node
+             : document_flat_parent((lxb_dom_node_t *) node);
          at != NULL && steps < SCROLL_ANCESTOR_LIMIT;
-         at = at->parent, steps++) {
+         at = document_flat_parent(at), steps++) {
         const LayoutNodeBox *box = lookup(boxes, at);
         if (at == root) {
             in_root = skip == 0;
@@ -1167,9 +1173,10 @@ bool layout_node_scroll_placement(const LayoutDocument *layout,
         if (!index->count) return false;
         bool enclosed = false;
         unsigned steps = 0;
-        for (const lxb_dom_node_t *at = node->parent;
+        for (lxb_dom_node_t *at = document_flat_parent(
+                 (lxb_dom_node_t *) node);
              at != NULL && !enclosed && steps < SCROLL_ANCESTOR_LIMIT;
-             at = at->parent, steps++) {
+             at = document_flat_parent(at), steps++) {
             for (size_t i = 0; i < index->count; i++) {
                 if (index->containers[i] != at) continue;
                 enclosed = true;
@@ -1245,7 +1252,7 @@ LayoutCursor layout_cursor_for_node(const Stylesheet *stylesheet,
         return LAYOUT_CURSOR_AUTO;
     }
     char value[96];
-    for (lxb_dom_node_t *at = node; at != NULL; at = at->parent) {
+    for (lxb_dom_node_t *at = node; at != NULL; at = document_flat_parent(at)) {
         if (!scroll_retained(
                 stylesheet, at, "cursor", value, sizeof(value))) continue;
         if (strcasecmp(value, "none") == 0) return LAYOUT_CURSOR_HIDDEN;

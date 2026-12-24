@@ -544,6 +544,9 @@ typedef struct {
        style_subject_adopted_scope), found on first need. */
     uint64_t adopted_scope;
     bool adopted_scope_known;
+    /* Whether the element is inside a shadow tree, found on first need. */
+    bool shadow_tree_known;
+    bool in_shadow_tree;
 } StyleMatchSubject;
 
 void style_match_subject_prepare(lxb_dom_node_t *node,
@@ -781,12 +784,24 @@ static inline void style_rule_set_container_query(StyleRule *rule,
         | ((uint16_t) query << STYLE_RULE_CONTAINER_QUERY_SHIFT));
 }
 
+/* Whether the character at `at` is part of an escape: behind a backslash, or
+   the space that ends a numeric one ("\31 a"). */
+bool style_selector_escaped(const char *text, size_t at);
+
 /* Finds the last top-level combinator of a complex selector: outside []
-   and (), ignoring backslash-escaped spaces. On success *split indexes the
+   and (), ignoring escaped characters. On success *split indexes the
    combinator character (for a descendant combinator, the whitespace before
    the rightmost compound) and *combinator is '>', '+', '~' or ' '. Returns
    false, leaving both untouched, when text is a single compound. Inline:
    selector matching splits on every non-prepared match. */
+/* An @scope with a limit is written into its rules' subjects as
+   `:where(MARK:where(START),:where(LIMIT),:where(START) *,:where(LIMIT) *)`.
+   The mark's option matches nothing, and no author list starts with it. The
+   others name everything the answer depends on, and one of them matches
+   whatever the condition does, so code that only reads the list stays
+   right; matching it walks up to whichever comes first. */
+#define STYLE_SCOPE_LIMIT_MARK ":not(*):not(*):not(*),"
+
 static inline bool style_selector_last_combinator(
     const char *text, size_t length, size_t *split, char *combinator)
 {
@@ -800,18 +815,13 @@ static inline bool style_selector_last_combinator(
         else if (value == '(' && round > 0) round--;
         else if (square == 0 && round == 0
                  && (value == '>' || value == '+' || value == '~')) {
+            if (style_selector_escaped(text, i - 1)) continue;
             *split = i - 1;
             *combinator = value;
             return true;
         } else if (square == 0 && round == 0
                    && isspace((unsigned char) value)) {
-            size_t escaped = i - 1;
-            size_t backslashes = 0;
-            while (escaped != 0 && text[escaped - 1] == '\\') {
-                escaped--;
-                backslashes++;
-            }
-            if ((backslashes & 1u) != 0) continue;
+            if (style_selector_escaped(text, i - 1)) continue;
             size_t right = i;
             while (right < length
                    && isspace((unsigned char) text[right])) right++;
@@ -821,7 +831,8 @@ static inline bool style_selector_last_combinator(
                        && isspace((unsigned char) text[left - 1])) left--;
                 if (left != 0 && (text[left - 1] == '>'
                                   || text[left - 1] == '+'
-                                  || text[left - 1] == '~')) {
+                                  || text[left - 1] == '~')
+                    && !style_selector_escaped(text, left - 1)) {
                     *split = left - 1;
                     *combinator = text[left - 1];
                 } else {

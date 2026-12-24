@@ -1,0 +1,25 @@
+<!doctype html>
+<title>List items that start with a block</title>
+<style>
+  body { font: 14px/20px sans-serif; margin: 4px }
+  .c { float: left; width: 220px; margin-right: 8px }
+  ul, ol { margin: 4px 0; padding-left: 24px }
+  p { margin: 6px 0 }
+</style>
+<!-- An outside marker shares the first line of the block its item starts
+     with, whose margin still collapses through the item. An item without a
+     line there is still as high as its marker. -->
+<div class="c">
+  <ul><li>plain</li><li><article>article</article></li><li><p>paragraph</p></li>
+    <li><div><div>nested blocks</div></div></li><li><div></div></li>
+    <li>after an empty block</li><li><div style="height: 5px"></div></li>
+    <li>after a low block</li></ul>
+</div>
+<div class="c">
+  <ul><li><ul><li>nested list</li></ul></li><li>text<ul><li>nested</li></ul></li>
+    <li><div><img width="40" height="30" style="display: block" alt="" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"></div></li>
+    <li><div style="display: flex"><b>flex</b></div></li></ul>
+  <ol><li><p>one</p></li><li><div>two</div></li>
+    <li><a href="#"><div>a card's title</div><div>and price in one link</div></a></li>
+    <li><a href="#">text<div>before a block</div></a></li></ol>
+</div>

@@ -1277,6 +1277,22 @@ void script_runtime_reclaim_heap_headroom(ScriptRuntime *runtime,
     (void) js_rt_reclaim_cached_responses_for_heap(runtime, wanted);
 }
 
+void js_rt_make_room_for_compile(ScriptRuntime *runtime, size_t heap_bytes,
+                                 size_t budget_bytes)
+{
+    size_t needed = js_rt_heap_budget_needed(runtime, heap_bytes);
+    if (needed == SIZE_MAX) return;
+    size_t free_bytes = budget_remaining(runtime->budget);
+    bool budget_short = free_bytes < budget_bytes;
+    if (needed < budget_bytes) needed = budget_bytes;
+    if (needed > free_bytes
+        && script_runtime_admission_reclaimable(runtime, budget_short)
+               >= needed - free_bytes)
+        (void) script_runtime_reclaim_for_admission(
+            runtime, needed - free_bytes, budget_short);
+    (void) js_rt_reclaim_cached_responses_for_heap(runtime, heap_bytes);
+}
+
 size_t script_runtime_heap_admission_available(const ScriptRuntime *runtime)
 {
     size_t available = script_runtime_heap_available(runtime);

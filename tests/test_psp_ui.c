@@ -8746,6 +8746,83 @@ static bool test_playlist_player_controls(void)
     return true;
 }
 
+/* One video's own suggestions add the Queue tab and change no button. */
+static bool test_suggestions_keep_player_buttons(void)
+{
+    PspUiMediaState media; PspUiMediaPresentation p = {0};
+    psp_ui_media_init(&media); media.presentation = &p;
+    psp_ui_media_set(&media, true, true, false, 90000000, 300000000, "Video");
+    media.seek_enabled = true;
+    p.queue_active = p.queue_suggested = p.queue_next = true;
+    p.queue_position = 1; p.queue_count = 3;
+    PspUiInput input = {.pressed = PSP_UI_BUTTON_PAGE_DOWN};
+    PspUiMediaIntent intent = psp_ui_media_update(&media, &input);
+    CHECK(intent.action == PSP_UI_MEDIA_ACTION_PREVIEW_SEEK
+        && intent.seek_time_us > 90000000);
+    psp_ui_media_cancel_seek_preview(&media);
+    /* With nothing else to show, Triangle opens Queue; otherwise the tab
+       an ordinary video opens, with Queue beside it. */
+    input.pressed = PSP_UI_BUTTON_TOOLBAR; (void) psp_ui_media_update(&media, &input);
+    CHECK(p.track_menu_open && p.track_menu_tab == PSP_UI_MEDIA_TAB_QUEUE);
+    p.track_menu_open = false; p.audio_track_count = 1;
+    (void) psp_ui_media_update(&media, &input);
+    CHECK(p.track_menu_open && p.track_menu_tab == PSP_UI_MEDIA_TAB_AUDIO);
+    input.pressed = PSP_UI_BUTTON_PAGE_UP; (void) psp_ui_media_update(&media, &input);
+    CHECK(p.track_menu_tab == PSP_UI_MEDIA_TAB_QUEUE
+        && p.track_menu_selection == PSP_UI_MEDIA_QUEUE_CONTROL_ROWS + 1u);
+    /* A failure keeps the single video's own recovery. */
+    p.track_menu_open = false;
+    psp_ui_media_set_error(&media, "Fixture failure");
+    media.audio_only_recovery_available = true;
+    input.pressed = PSP_UI_BUTTON_TOOLBAR;
+    CHECK(psp_ui_media_update(&media, &input).action == PSP_UI_MEDIA_ACTION_AUDIO_ONLY
+        && !p.track_menu_open);
+    input.pressed = PSP_UI_BUTTON_PAGE_DOWN;
+    CHECK(psp_ui_media_update(&media, &input).action == PSP_UI_MEDIA_ACTION_NONE);
+    return true;
+}
+
+/* The Video tab: what is in use is marked, only offered rows can be chosen,
+   and L and R step through the tabs in the order they are painted. */
+static bool test_video_choices(void)
+{
+    PspUiMediaState media; PspUiMediaPresentation p = {0};
+    psp_ui_media_init(&media); media.presentation = &p;
+    psp_ui_media_set(&media, true, true, false, 0, 300000000, "Video");
+    PspUiInput input = {.pressed = PSP_UI_BUTTON_TOOLBAR};
+    (void) psp_ui_media_update(&media, &input);
+    CHECK(!p.track_menu_open);
+    p.video_choice_count = 3; p.selected_video = PSP_UI_MEDIA_VIDEO_240P;
+    (void) psp_ui_media_update(&media, &input);
+    CHECK(p.track_menu_open && p.track_menu_tab == PSP_UI_MEDIA_TAB_VIDEO
+        && p.track_menu_selection == 1);
+    input.pressed = PSP_UI_BUTTON_UP; (void) psp_ui_media_update(&media, &input);
+    input.pressed = PSP_UI_BUTTON_CONFIRM;
+    PspUiMediaIntent intent = psp_ui_media_update(&media, &input);
+    CHECK(intent.action == PSP_UI_MEDIA_ACTION_SELECT_VIDEO && !p.track_menu_open
+        && intent.track_index == PSP_UI_MEDIA_VIDEO_360P);
+    /* Without 360p the rows start at 240p. */
+    p.video_choice_count = 2;
+    input.pressed = PSP_UI_BUTTON_TOOLBAR; (void) psp_ui_media_update(&media, &input);
+    CHECK(p.track_menu_open && p.track_menu_selection == 0);
+    input.pressed = PSP_UI_BUTTON_CONFIRM; intent = psp_ui_media_update(&media, &input);
+    CHECK(intent.action == PSP_UI_MEDIA_ACTION_SELECT_VIDEO
+        && intent.track_index == PSP_UI_MEDIA_VIDEO_240P);
+    p.track_menu_open = true; p.track_menu_selection = 1;
+    intent = psp_ui_media_update(&media, &input);
+    CHECK(intent.track_index == PSP_UI_MEDIA_VIDEO_AUDIO_ONLY);
+    p.audio_track_count = 1; p.queue_active = p.queue_suggested = p.queue_next = true;
+    p.queue_count = 3; p.track_menu_open = true; p.track_menu_tab = PSP_UI_MEDIA_TAB_AUDIO;
+    static const uint8_t order[] = {PSP_UI_MEDIA_TAB_SUBTITLES, PSP_UI_MEDIA_TAB_VIDEO,
+        PSP_UI_MEDIA_TAB_QUEUE, PSP_UI_MEDIA_TAB_AUDIO};
+    input.pressed = PSP_UI_BUTTON_PAGE_DOWN;
+    for (unsigned at = 0; at < sizeof(order); at++) {
+        (void) psp_ui_media_update(&media, &input);
+        CHECK(p.track_menu_tab == order[at]);
+    }
+    return true;
+}
+
 static bool test_queue_square_is_modal(void)
 {
     PspUiMediaState media; PspUiMediaPresentation p = {0};
@@ -8947,6 +9024,24 @@ static bool test_menu_feedback_reuses_only_covered_pixels(void)
     CHECK(psp_ui_media_menu_feedback_key(&media) == 0); media.resolving = false;
     media.failed = true;
     CHECK(psp_ui_media_menu_feedback_key(&media) == 0);
+    return true;
+}
+
+/* A queue menu that opens by itself when a video ends has no row chosen
+   yet: the first frame moves to the next video and repaints. */
+static bool test_queue_menu_first_row_repaints(void)
+{
+    PspUiMediaState media; PspUiMediaPresentation p = {0};
+    psp_ui_media_init(&media); media.presentation = &p;
+    psp_ui_media_set(&media, true, true, false, 0, 60000000, "Queue");
+    p.queue_active = true; p.queue_count = 6; p.track_menu_open = true;
+    p.track_menu_tab = PSP_UI_MEDIA_TAB_QUEUE;
+    PspUiInput input = {.elapsed_ms = 16, .analog_x = 128, .analog_y = 128};
+    PspUiMediaIntent intent = psp_ui_media_update(&media, &input);
+    CHECK(p.track_menu_selection == PSP_UI_MEDIA_QUEUE_CONTROL_ROWS + 1u
+          && intent.visual_changed);
+    intent = psp_ui_media_update(&media, &input);
+    CHECK(!intent.visual_changed);
     return true;
 }
 
@@ -10648,10 +10743,13 @@ int main(void)
     if (!test_opaque_video_bars_match_scalar()
         || !test_title_reuses_the_opaque_menu_storage()
         || !test_menu_feedback_reuses_only_covered_pixels()) return 1;
+    if (!test_queue_menu_first_row_repaints()) return 1;
     if (!test_track_focus_retains_header_ink()) return 1;
     if (!test_queue_taller_cache_and_selection()) return 1;
     if (!test_menu_cache_only_tracks_visible_catalogs()) return 1;
     if (!test_playlist_player_controls()) return 1;
+    if (!test_suggestions_keep_player_buttons()) return 1;
+    if (!test_video_choices()) return 1;
     if (!test_website_font_setting()) return 1;
     if (!test_paywall_scripts_setting()) return 1;
     if (!test_settings_table_and_profile_sync()) return 1;

@@ -99,6 +99,11 @@ typedef struct YoutubeLiteLoadJob YoutubeLiteLoadJob;
 size_t youtube_lite_copy_chapters(BrowserSession *session, const char *url,
                                  MediaChapter *chapters, size_t capacity);
 
+/* The same cached page's video, then the videos it suggests after it, as a
+   queue's only page. False when the page is not cached or suggests none. */
+bool youtube_lite_copy_suggestions(BrowserSession *session, const char *url,
+                                  YoutubePlaylistPage *page);
+
 /* Preserve a typed query in a locally generated Home document before its
    first layout. Transactional and bounded; failure leaves HTML unchanged. */
 bool youtube_lite_home_set_search_value(YoutubeLiteDocument *document,

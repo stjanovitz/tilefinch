@@ -2,8 +2,8 @@
 """The lab's --dump-layout bold column reports the face paint uses.
 
 A text command selects the bold face at the shared boundary
-(draw_uses_bold_face, TILEFINCH_FONT_BOLD_FACE_WEIGHT), so semibold text
-is painted with the regular face and must not be reported as bold.
+(draw_uses_bold_face, TILEFINCH_FONT_BOLD_FACE_WEIGHT): with a regular and a
+bold face, CSS font matching paints 600 bold and 500 regular.
 
 Usage: test_lab_layout_dump.py <psp-browser-lab>
 """
@@ -18,11 +18,11 @@ from pathlib import Path
 FIXTURE = (
     "<!doctype html><style>body{margin:0;font:16px sans-serif}</style>"
     "<p style=font-weight:400>Regular</p>"
+    "<p style=font-weight:500>Medium</p>"
     "<p style=font-weight:600>Semibold</p>"
-    "<p style=font-weight:650>Boundary</p>"
     "<p style=font-weight:700>Bold</p>"
 )
-EXPECTED = {"Regular": "0", "Semibold": "0", "Boundary": "1", "Bold": "1"}
+EXPECTED = {"Regular": "0", "Medium": "0", "Semibold": "1", "Bold": "1"}
 
 
 def main() -> int:

@@ -998,6 +998,58 @@ static bool test_modern_bundler_and_reclaim_paths(void)
     return true;
 }
 
+/* Runs globalThis.__lazyLargeFactory with its compile `short_bytes` short
+   of page Budget to grow the heap with, `growable` bytes below the heap's
+   ceiling, while a cached response holds `cached_bytes`. Returns whether it
+   compiled; the cache goes only when that lets it. */
+static bool compiles_beside_cached_response(
+    ScriptRuntime *runtime, BrowserSession *session, ScriptResult *result,
+    size_t factory_bytes, size_t cached_bytes, size_t short_bytes,
+    size_t growable)
+{
+    static const char url[] = "https://example.test/optional-response.bin";
+    static const char schedule[] =
+        "globalThis.__lazyOptionalModule={exports:{}};"
+        "setTimeout(()=>{globalThis.__lazyLargeFactory("
+        "globalThis.__lazyOptionalModule)},0)";
+    static const char verify[] =
+        "globalThis.pocSummary=String("
+        "globalThis.__lazyOptionalModule.exports===99)";
+    CHECK(script_runtime_evaluate_diagnostic(
+        runtime, schedule, "<schedule-lazy-optional>", result));
+    browser_session_cache_clear(session);
+    unsigned char *response = calloc(1, cached_bytes);
+    CHECK(response != NULL && browser_session_cache_put_response(
+        session, url, response, cached_bytes, NULL, NULL,
+        "application/octet-stream"));
+    free(response);
+    (void) script_runtime_collect_and_trim(runtime);
+    size_t needed = script_admission_compile_peak(factory_bytes);
+    size_t base_limit = runtime->base_memory_limit;
+    size_t remaining = script_runtime_heap_remaining(runtime);
+    const size_t spare = 256u * 1024u; /* the callback itself fits */
+    CHECK(remaining > spare);
+    runtime->base_memory_limit -= remaining - spare;
+    JS_SetMemoryLimit(runtime->runtime, runtime->base_memory_limit);
+    script_runtime_enable_heap_growth(
+        runtime, runtime->base_memory_limit + growable,
+        budget_remaining(session->budget) - (needed - short_bytes));
+    CHECK(script_runtime_heap_available(runtime) < needed);
+    size_t rejections = result->lazy_webpack_compile_admission_rejections;
+    CHECK(script_runtime_advance(runtime, 0, 1, result));
+    bool compiled =
+        result->lazy_webpack_compile_admission_rejections == rejections;
+    CHECK((session->cache_bytes == 0) == compiled);
+    runtime->base_memory_limit = base_limit;
+    JS_SetMemoryLimit(runtime->runtime, base_limit);
+    script_runtime_enable_heap_growth(runtime, 0, 0);
+    browser_session_cache_clear(session);
+    CHECK(script_runtime_evaluate_diagnostic(
+        runtime, verify, "<verify-lazy-optional>", result));
+    CHECK(strcmp(result->summary, compiled ? "true" : "false") == 0);
+    return compiled;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1) return inspect_files(argc, argv);
@@ -1794,6 +1846,18 @@ int main(int argc, char **argv)
                   runtime, verify_measured, "<verify-lazy-measured>",
                   &result)
               && strcmp(result.summary, "LAZY-MEASURED-ADMITTED") == 0);
+        /* A heap that cannot grow for want of page Budget takes back what
+           is cached before the module is refused, but not when that could
+           not cover it, nor when the heap's ceiling is what refuses. */
+        CHECK(compiles_beside_cached_response(
+            runtime, &runtime_session, &result, factory_bytes, 384u * 1024u,
+            320u * 1024u, 4u * 1024u * 1024u));
+        CHECK(!compiles_beside_cached_response(
+            runtime, &runtime_session, &result, factory_bytes, 384u * 1024u,
+            512u * 1024u, 4u * 1024u * 1024u));
+        CHECK(!compiles_beside_cached_response(
+            runtime, &runtime_session, &result, factory_bytes, 384u * 1024u,
+            320u * 1024u, 64u * 1024u));
     }
 
     test_factory_text_outside_heap(runtime, script, &runtime_budget,

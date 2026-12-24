@@ -484,6 +484,27 @@ static void freetype_web_destroy(FreeTypeWebFace *state)
     budget_free(budget, state);
 }
 
+/* Whether what the opened face retains, and the working memory its glyphs
+   need, fit its ceiling. A variable face builds each instance and its moved
+   outlines in that memory, after a table of every glyph's variation offset:
+   without room for them each glyph would be blank. `released` is what the
+   face is about to give back. */
+#define FONT_VARIABLE_GLYPH_BYTES (16u * 1024u)
+/* What describing the axes adds before that. */
+#define FONT_VARIABLE_SETUP_BYTES (8u * 1024u)
+static bool freetype_face_fits(const FreeTypeWebFace *state, size_t maximum,
+                               size_t released)
+{
+    size_t needed = sizeof(*state);
+    if (FT_HAS_MULTIPLE_MASTERS(state->face)) {
+        needed += FONT_VARIABLE_GLYPH_BYTES
+            + (size_t) state->face->num_glyphs * sizeof(FT_ULong);
+        if (state->variations == NULL) needed += FONT_VARIABLE_SETUP_BYTES;
+    }
+    return released <= state->current_bytes && needed <= maximum
+        && state->current_bytes - released <= maximum - needed;
+}
+
 static bool freetype_prepare_variations(FreeTypeWebFace *state)
 {
     if (!FT_HAS_MULTIPLE_MASTERS(state->face)) return true;
@@ -569,9 +590,15 @@ static bool face_adopt_web(FontFace *output, Budget *budget,
        compressed response is small. Pack only that otherwise-refused case;
        ordinary faces keep their zero-copy memory stream. Reopening releases
        all FreeType views of the old stream before it can be freed. */
-    if (state->current_bytes > maximum_backend_bytes
-        || sizeof(*state) > maximum_backend_bytes - state->current_bytes) {
-        state->packed = font_packed_create(&state->memory, state->face->stream);
+    if (!freetype_face_fits(state, maximum_backend_bytes, 0)) {
+        FT_Stream source = state->face->stream;
+        state->packed = font_packed_create(&state->memory, source, true);
+        /* Kerning is the next thing to give up, before the face itself. */
+        if (state->packed != NULL
+            && !freetype_face_fits(state, maximum_backend_bytes, source->size)) {
+            font_packed_destroy(state->packed);
+            state->packed = font_packed_create(&state->memory, source, false);
+        }
         if (state->packed != NULL) {
             FT_Done_Face(state->face);
             state->face = NULL;
@@ -589,8 +616,7 @@ static bool face_adopt_web(FontFace *output, Budget *budget,
         return false;
     }
     state->opening = false;
-    if (maximum_backend_bytes < sizeof(*state)
-        || state->current_bytes > maximum_backend_bytes - sizeof(*state)) {
+    if (!freetype_face_fits(state, maximum_backend_bytes, 0)) {
         freetype_web_destroy(state);
         return false;
     }
@@ -757,6 +783,8 @@ size_t font_set_loaded_bytes(const FontSet *fonts)
         + fonts->metric_sans_bold.data_length;
 }
 
+static const FontSet *published_font_set;
+
 static bool font_set_load_one(FontFace *face, Budget *budget,
                               const char *path, size_t maximum_total_bytes,
                               size_t loaded_bytes)
@@ -830,9 +858,26 @@ void font_face_destroy(FontFace *face)
     memset(face, 0, sizeof(*face));
 }
 
+
+void font_set_publish(const FontSet *fonts)
+{
+    published_font_set = fonts;
+}
+
+void font_set_withdraw(const FontSet *fonts)
+{
+    if (published_font_set == fonts) published_font_set = NULL;
+}
+
+const FontSet *font_set_published(void)
+{
+    return published_font_set;
+}
+
 void font_set_destroy(FontSet *fonts)
 {
     if (fonts == NULL) return;
+    font_set_withdraw(fonts);
     font_face_destroy(&fonts->metric_sans_bold);
     font_face_destroy(&fonts->metric_sans);
     font_face_destroy(&fonts->serif_bold);
@@ -855,7 +900,7 @@ void web_font_set_destroy(WebFontSet *fonts)
 bool font_family_web(unsigned slot, FontFamily fallback, FontFamily *family)
 {
     if (family == NULL || slot >= TILEFINCH_WEB_FONT_FAMILY_LIMIT
-        || fallback > FONT_SYSTEM_SANS) return false;
+        || fallback > FONT_METRIC_SERIF) return false;
     *family = (FontFamily) (TILEFINCH_WEB_FONT_BASE
                + slot * TILEFINCH_WEB_FONT_FAMILY_STRIDE + (unsigned) fallback);
     return true;
@@ -1031,11 +1076,10 @@ static bool font_context_face_is_bold(
 bool font_face_needs_synthetic_bold(const FontSet *fonts,
     const WebFontSet *web_fonts, const FontFace *face, unsigned weight)
 {
-    return weight >= TILEFINCH_FONT_SYNTHETIC_WEIGHT
+    return weight >= TILEFINCH_FONT_BOLD_FACE_WEIGHT
         && (face == NULL || face->authored_weight == 0
             || face->authored_weight < weight)
-        && (weight < TILEFINCH_FONT_BOLD_FACE_WEIGHT
-            || !font_context_face_is_bold(fonts, web_fonts, face));
+        && !font_context_face_is_bold(fonts, web_fonts, face);
 }
 
 const FontFace *font_set_face(const FontSet *fonts, FontFamily family)
@@ -1045,7 +1089,8 @@ const FontFace *font_set_face(const FontSet *fonts, FontFamily family)
         && fonts->metric_sans.loaded) {
         return &fonts->metric_sans;
     }
-    if (family == FONT_SERIF && fonts->serif.loaded) return &fonts->serif;
+    if ((family == FONT_SERIF || family == FONT_METRIC_SERIF)
+        && fonts->serif.loaded) return &fonts->serif;
     if (fonts->sans.loaded) return &fonts->sans;
     return fonts->serif.loaded ? &fonts->serif : NULL;
 }
@@ -1064,10 +1109,9 @@ const FontFace *font_set_face_variant(const FontSet *fonts, FontFamily family,
             && fonts->metric_sans_bold.loaded) {
             return &fonts->metric_sans_bold;
         }
-        if (family == FONT_SERIF && fonts->serif_bold.loaded) {
-            return &fonts->serif_bold;
-        }
-        if (!italic && family != FONT_SERIF && fonts->sans_bold.loaded) {
+        bool serif = family == FONT_SERIF || family == FONT_METRIC_SERIF;
+        if (serif && fonts->serif_bold.loaded) return &fonts->serif_bold;
+        if (!italic && !serif && fonts->sans_bold.loaded) {
             return &fonts->sans_bold;
         }
     }
@@ -1203,6 +1247,8 @@ static FreeTypeWebFace *freetype_info(const FontFace *face)
             return NULL;
         }
         v->active_weight = face->authored_weight;
+        gpos_select_instance(&state->gpos, state->face, v->axes,
+                             v->active_weight, true);
         if (v->optical_axis < v->axes) v->optical_active = v->coordinates[v->optical_axis];
         /* The next size selection reconciles the ASCII advance cache. */
         state->selected_pixel_height_fixed = 0;
@@ -1232,6 +1278,8 @@ static bool freetype_set_pixel_height_fixed(FreeTypeWebFace *state,
                 return false;
             }
             v->optical_active = optical;
+            gpos_select_instance(&state->gpos, state->face, v->axes,
+                                 v->active_weight, false);
             state->selected_pixel_height_fixed = 0;
         }
     }
@@ -2198,29 +2246,27 @@ static bool builtin_bitmap_glyph(const FontFace *face, unsigned codepoint,
     if (height < 1) height = 1;
     if (height > TILEFINCH_FONT_RASTER_PIXEL_LIMIT)
         height = TILEFINCH_FONT_RASTER_PIXEL_LIMIT;
-    int width = (int) ((bitmap.source_width * (unsigned) height + 8u) / 16u);
+    /* The rows as bytes, to read them like an installed pack's glyph. */
+    uint8_t cell[32];
+    for (unsigned y = 0; y < 16u; y++) {
+        cell[y * 2u] = (uint8_t) (rows[y] >> 8);
+        cell[y * 2u + 1u] = (uint8_t) rows[y];
+    }
+    TilefinchGlyphSource source = {
+        .pixels = cell, .width = bitmap.source_width + (bold ? 1u : 0u),
+        .height = 16u, .kind = TILEFINCH_GLYPH_COMPONENT_MONO
+    };
+    int width = (int) ((source.width * (unsigned) height + 8u) / 16u);
     if (width < 1) width = 1;
     size_t bytes = (size_t) width * (size_t) height;
     unsigned char *pixels = budget_calloc(face->budget, bytes, 1);
     if (pixels == NULL) return false;
-    for (int y = 0; y < height; y++) {
-        unsigned source_y = (unsigned) y * 16u / (unsigned) height;
-        for (int x = 0; x < width; x++) {
-            unsigned source_x =
-                (unsigned) x * bitmap.source_width / (unsigned) width;
-            uint16_t source = rows[source_y];
-            if ((source & (uint16_t) (UINT16_C(0x8000) >> source_x)) != 0)
-                pixels[(size_t) y * (size_t) width + (size_t) x] = 255;
-        }
-    }
-    if (bold && width > 1) {
-        for (int y = 0; y < height; y++) {
-            unsigned char *row = pixels + (size_t) y * (size_t) width;
-            for (int x = width - 1; x > 0; x--) {
-                if (row[x] == 0 && row[x - 1] != 0) row[x] = row[x - 1];
-            }
-        }
-    }
+    for (int y = 0; y < height; y++)
+        for (int x = 0; x < width; x++)
+            pixels[(size_t) y * (size_t) width + (size_t) x] =
+                optional_mono_coverage(&source, bold, (unsigned) width,
+                                       (unsigned) height, (unsigned) x,
+                                       (unsigned) y);
     glyph->pixels = pixels;
     glyph->budget = face->budget;
     glyph->width = width;
@@ -2381,12 +2427,89 @@ static int font_width_round_ratio(int64_t numerator, int64_t denominator)
     return (int) quotient;
 }
 
+/* The application face that draws a character FACE, another of them, lacks: a
+   symbol the metric family has, or the regular sans with its blank .notdef
+   rather than the box of a bold or italic one. NULL keeps FACE. Only the two
+   faces loaded at startup lend glyphs, so widths and glyphs cached under
+   FACE's serial stay right when a deferred face arrives. */
+static const FontFace *application_substitute_face(const FontFace *face,
+                                                   unsigned codepoint)
+{
+    const FontSet *fonts = published_font_set;
+    if (codepoint < 128u || fonts == NULL
+        || (face != &fonts->sans && face != &fonts->sans_bold
+            && face != &fonts->sans_italic && face != &fonts->serif
+            && face != &fonts->serif_bold && face != &fonts->metric_sans
+            && face != &fonts->metric_sans_bold)) return NULL;
+    const FontFace *lenders[] = { &fonts->sans, &fonts->metric_sans };
+    for (size_t i = 0; i < sizeof(lenders) / sizeof(lenders[0]); i++) {
+        const stbtt_fontinfo *info = font_info(lenders[i]);
+        if (lenders[i] != face && info != NULL
+            && stbtt_FindGlyphIndex(info, (int) codepoint) != 0)
+            return lenders[i];
+    }
+    return face != &fonts->sans && font_info(&fonts->sans) != NULL
+        ? &fonts->sans : NULL;
+}
+
+/* The advance the glyph loader will report for a substitute's glyph. */
+static bool substitute_advance_fixed(
+    const FontFace *substitute, unsigned codepoint, int pixel_height_fixed,
+    bool bold, int *advance)
+{
+    if (substitute == NULL) return false;
+    const stbtt_fontinfo *info = font_info(substitute);
+    int units = 0, units_per_em = stb_units_per_em(info);
+    if (units_per_em <= 0) return false;
+    stbtt_GetCodepointHMetrics(info, (int) codepoint, &units, NULL);
+    *advance = font_width_round_ratio(
+        (int64_t) units * pixel_height_fixed, units_per_em)
+        + (bold ? 22 : 0);
+    return true;
+}
+
+static bool application_substitute_advance_fixed(
+    const FontFace *face, unsigned codepoint, int pixel_height_fixed,
+    bool bold, int *advance)
+{
+    return substitute_advance_fixed(
+        application_substitute_face(face, codepoint), codepoint,
+        pixel_height_fixed, bold, advance);
+}
+
+#ifdef TILEFINCH_HAVE_FREETYPE
+/* The application face that draws a character a page's font lacks, as the
+   next family in a font-family list does. NULL when none has it. A font
+   often covers one script only, or arrives as one subset of several. */
+static __attribute__((noinline)) const FontFace *web_substitute_face(
+    unsigned codepoint)
+{
+    const FontSet *fonts = published_font_set;
+    if (fonts == NULL) return NULL;
+    const FontFace *lenders[] = { &fonts->metric_sans, &fonts->sans };
+    for (size_t i = 0; i < sizeof(lenders) / sizeof(lenders[0]); i++) {
+        const stbtt_fontinfo *info = font_info(lenders[i]);
+        if (info != NULL
+            && stbtt_FindGlyphIndex(info, (int) codepoint) != 0)
+            return lenders[i];
+    }
+    return NULL;
+}
+
+/* A lender has the regular weight only. */
+static bool web_substitute_bold(const FontFace *face, bool bold)
+{
+    return bold || face->authored_weight >= TILEFINCH_FONT_BOLD_FACE_WEIGHT;
+}
+#endif
+
 int font_text_width_at_size_fixed_mode(
     const FontFace *face, const char *text, size_t length,
     int pixel_height_fixed, bool bold, bool kerning)
 {
     const stbtt_fontinfo *info = font_info(face);
-    if (text == NULL || pixel_height_fixed <= 0) return -1;
+    if (text == NULL || pixel_height_fixed < 0) return -1;
+    if (pixel_height_fixed == 0) return 0;
 #ifdef TILEFINCH_HAVE_FREETYPE
     FreeTypeWebFace *freetype = freetype_info(face);
     if (freetype != NULL) {
@@ -2425,6 +2548,10 @@ int font_text_width_at_size_fixed_mode(
                         &fallback_advance)
                     || builtin_fallback_advance_fixed(
                         codepoint, pixel_height_fixed, bold,
+                        &fallback_advance)
+                    || substitute_advance_fixed(
+                        web_substitute_face(codepoint), codepoint,
+                        pixel_height_fixed, web_substitute_bold(face, bold),
                         &fallback_advance))) {
                 width += fallback_advance;
                 previous = 0;
@@ -2514,6 +2641,17 @@ int font_text_width_at_size_fixed_mode(
            and the next pair can reuse it. Keep the codepoint sentinel:
            U+0000 and fallback sequences intentionally break kerning. */
         int glyph = stbtt_FindGlyphIndex(info, (int) codepoint);
+        if (glyph == 0 && application_substitute_advance_fixed(
+                face, codepoint, pixel_height_fixed, bold,
+                &fallback_advance)) {
+            if (!font_width_accumulate(
+                    &numerator, (int64_t) fallback_advance * denominator)) {
+                return numerator < 0 ? INT_MIN : INT_MAX;
+            }
+            previous = 0;
+            at += used;
+            continue;
+        }
         if (kerning && previous != 0) {
             int kerning = stbtt_GetGlyphKernAdvance(
                 info, previous_glyph, glyph);
@@ -2633,7 +2771,79 @@ static const uint16_t system_sans_small_advances[2][95] = {
     }
 };
 
+/* Advances of the common narrow serif, regular then bold, in 2048ths of an
+   em. The bundled serif outlines are a quarter wider. */
+static const uint16_t metric_serif_advances[2][95] = {
+    {
+        512, 682, 836, 1024, 1024, 1706, 1593, 369, 682, 682,
+        1024, 1155, 512, 682, 512, 569, 1024, 1024, 1024, 1024,
+        1024, 1024, 1024, 1024, 1024, 1024, 569, 569, 1155, 1155,
+        1155, 909, 1886, 1479, 1366, 1366, 1479, 1251, 1139, 1479,
+        1479, 682, 797, 1479, 1251, 1821, 1479, 1479, 1139, 1479,
+        1366, 1139, 1251, 1479, 1479, 1933, 1479, 1479, 1251, 682,
+        569, 682, 961, 1024, 682, 909, 1024, 909, 1024, 909,
+        682, 1024, 1024, 569, 569, 1024, 569, 1593, 1024, 1024,
+        1024, 1024, 682, 797, 569, 1024, 1024, 1479, 1024, 1024,
+        909, 983, 410, 983, 1108
+    }, {
+        512, 682, 1137, 1024, 1024, 2048, 1706, 569, 682, 682,
+        1024, 1167, 512, 682, 512, 569, 1024, 1024, 1024, 1024,
+        1024, 1024, 1024, 1024, 1024, 1024, 682, 682, 1167, 1167,
+        1167, 1024, 1905, 1479, 1366, 1479, 1479, 1366, 1251, 1593,
+        1593, 797, 1024, 1593, 1366, 1933, 1479, 1593, 1251, 1593,
+        1479, 1139, 1366, 1479, 1479, 2048, 1479, 1479, 1366, 682,
+        569, 682, 1190, 1024, 682, 1024, 1139, 909, 1139, 909,
+        682, 1024, 1139, 569, 682, 1139, 569, 1706, 1139, 1024,
+        1139, 1139, 909, 797, 682, 1139, 1024, 1479, 1024, 1024,
+        909, 807, 451, 807, 1065
+    }
+};
+
 #include "font_system_pairs.inc"
+
+unsigned font_family_fit(FontFamily family, bool bold)
+{
+    return family == FONT_SERIF ? FONT_FIT_SERIF
+        : family == FONT_MONOSPACE ? FONT_FIT_MONOSPACE
+        : family == FONT_METRIC_SERIF
+            ? (bold ? FONT_FIT_METRIC_SERIF_BOLD : FONT_FIT_METRIC_SERIF) : 0;
+}
+
+/* The fitted advance of a glyph `native` units wide, in the same 2048-unit
+   em. A combining mark keeps having none. */
+static int font_fit_advance(unsigned fit, unsigned codepoint, int native)
+{
+    if (native <= 0) return native;
+    if (fit == FONT_FIT_MONOSPACE) return 1229;
+    if (fit == FONT_FIT_SERIF) return (native * 87 + 50) / 100;
+    if (codepoint >= 32 && codepoint <= 126)
+        return metric_serif_advances[fit == FONT_FIT_METRIC_SERIF_BOLD]
+                                    [codepoint - 32];
+    return (native * 80 + 50) / 100;
+}
+
+/* The scales and shift that fit an outline to its advance: serifs at their
+   face's usual lower-case height, fixed-width letters centered and no wider
+   than their cell. */
+static void font_fit_outline(const stbtt_fontinfo *info, unsigned fit,
+                             unsigned codepoint, int native, float *scale_x,
+                             float *scale_y, float *shift_x)
+{
+    int advance = font_fit_advance(fit, codepoint, native);
+    if (advance <= 0) return;
+    if (fit != FONT_FIT_MONOSPACE) {
+        *scale_x *= (float) advance / native;
+        *scale_y *= fit == FONT_FIT_SERIF ? 0.93f : 0.88f;
+        return;
+    }
+    int left = 0, right = 0;
+    if (!stbtt_GetCodepointBox(info, (int) codepoint, &left, NULL, &right,
+                               NULL) || right <= left) return;
+    float scale = *scale_x;
+    if ((right - left) * 20 > advance * 19)
+        *scale_x = scale * advance * 0.95f / (right - left);
+    *shift_x = (advance * scale - (left + right) * *scale_x) / 2.0f;
+}
 
 /* The system sans small advances and pair adjustments were measured at
    13 px and the ordinary tables at 22 px. Sizes in between interpolate
@@ -2660,6 +2870,10 @@ static bool family_compatible_kerning(FontFamily family, unsigned left,
                                       unsigned right, int size_fixed,
                                       bool bold, int *units)
 {
+    if (font_family_fit(family, bold) != 0) {
+        *units = 0;
+        return true;
+    }
     if (family != FONT_SYSTEM_SANS || left < 32 || left > 126
         || right < 32 || right > 126) return false;
     size_t lo = system_pair_starts[left - 32];
@@ -2714,8 +2928,10 @@ int font_text_width_for_family_at_size_fixed_mode(
     const char *text, size_t length, int pixel_height_fixed,
     bool synthetic_bold, bool metric_bold, bool kerning)
 {
+    unsigned fit = stb_units_per_em(font_info(face)) == 2048
+        ? font_family_fit(metric_family, metric_bold) : 0;
     if (metric_family != FONT_HUMANIST_SANS
-        && metric_family != FONT_SYSTEM_SANS) {
+        && metric_family != FONT_SYSTEM_SANS && fit == 0) {
         return font_text_width_at_size_fixed_mode(
             face, text, length, pixel_height_fixed, synthetic_bold, kerning);
     }
@@ -2724,7 +2940,8 @@ int font_text_width_for_family_at_size_fixed_mode(
         return font_text_width_at_size_fixed_mode(
             face, text, length, pixel_height_fixed, synthetic_bold, kerning);
     }
-    if (text == NULL || pixel_height_fixed <= 0) return -1;
+    if (text == NULL || pixel_height_fixed < 0) return -1;
+    if (pixel_height_fixed == 0) return 0;
     pixel_height_fixed = bounded_pixel_height_fixed(pixel_height_fixed);
     int units_per_em = stb_units_per_em(info);
     if (units_per_em <= 0) return -1;
@@ -2784,6 +3001,18 @@ int font_text_width_for_family_at_size_fixed_mode(
         }
         int glyph = kerning || !compatible
             ? stbtt_FindGlyphIndex(info, (int) codepoint) : 0;
+        if (glyph == 0 && !compatible
+            && application_substitute_advance_fixed(
+                   face, codepoint, pixel_height_fixed, synthetic_bold,
+                   &fallback_advance)) {
+            if (!font_width_accumulate(
+                    &numerator, (int64_t) fallback_advance * denominator)) {
+                return numerator < 0 ? INT_MIN : INT_MAX;
+            }
+            previous = 0;
+            at += used;
+            continue;
+        }
         if (kerning && previous != 0) {
             int kerning = 0;
             bool profile = family_compatible_kerning(metric_family, previous,
@@ -2807,6 +3036,8 @@ int font_text_width_for_family_at_size_fixed_mode(
         } else {
             int native_units = 0;
             stbtt_GetGlyphHMetrics(info, glyph, &native_units, NULL);
+            if (fit != 0)
+                native_units = font_fit_advance(fit, codepoint, native_units);
             if (!font_width_accumulate(
                     &numerator,
                     (int64_t) native_units * pixel_height_fixed
@@ -2814,7 +3045,7 @@ int font_text_width_for_family_at_size_fixed_mode(
                 return numerator < 0 ? INT_MIN : INT_MAX;
             }
         }
-        if (synthetic_bold
+        if (synthetic_bold && fit != FONT_FIT_MONOSPACE
             && !font_width_accumulate(
                    &numerator,
                    (int64_t) 112 * units_per_em * 2048)) {
@@ -2872,7 +3103,7 @@ int font_metric_height_fixed_at_size(const FontFace *face,
                                      int pixel_height_fixed)
 {
     const stbtt_fontinfo *info = font_info(face);
-    if (pixel_height_fixed <= 0) return -1;
+    if (pixel_height_fixed <= 0) return pixel_height_fixed < 0 ? -1 : 0;
     pixel_height_fixed = bounded_pixel_height_fixed(pixel_height_fixed);
 #ifdef TILEFINCH_HAVE_FREETYPE
     FreeTypeWebFace *freetype = freetype_info(face);
@@ -2926,7 +3157,7 @@ int font_metric_height(const FontFace *face, int pixel_height)
 int font_line_height_fixed_at_size(const FontFace *face,
                                    int pixel_height_fixed)
 {
-    if (pixel_height_fixed <= 0) return -1;
+    if (pixel_height_fixed <= 0) return pixel_height_fixed < 0 ? -1 : 0;
     pixel_height_fixed = bounded_pixel_height_fixed(pixel_height_fixed);
     int metric_height = font_metric_height_fixed_at_size(
         face, pixel_height_fixed);
@@ -2951,6 +3182,24 @@ int font_line_height_fixed_at_size(const FontFace *face,
     return metric_height < normal_floor ? normal_floor : metric_height;
 }
 
+int font_normal_line_height_fixed(const FontFace *face, FontFamily family,
+                                  int pixel_height_fixed)
+{
+    /* Ascent, descent and gap of Arial and of Times, in 2048ths of an em:
+       desktop engines round each to a pixel, and pages are laid out against
+       that box rather than the roomier fallback one. */
+    static const uint16_t parts[2][3] = {{1854, 434, 67}, {1825, 443, 87}};
+    bool sans = family == FONT_METRIC_SANS;
+    if ((!sans && family != FONT_METRIC_SERIF) || pixel_height_fixed <= 0
+        || face == NULL || face->backend == FONT_FACE_BACKEND_FREETYPE_WEB)
+        return font_line_height_fixed_at_size(face, pixel_height_fixed);
+    int64_t size = bounded_pixel_height_fixed(pixel_height_fixed);
+    int64_t pixels = 0;
+    for (size_t i = 0; i < 3; i++)
+        pixels += (size * parts[!sans][i] + 32 * 2048) / (64 * 2048);
+    return pixels < 1 ? 64 : (int) (pixels * 64);
+}
+
 int font_line_height_at_size(const FontFace *face, int pixel_height_fixed)
 {
     int fixed = font_line_height_fixed_at_size(face, pixel_height_fixed);
@@ -2967,7 +3216,7 @@ int font_line_height(const FontFace *face, int pixel_height)
 int font_ascent_at_size(const FontFace *face, int pixel_height_fixed)
 {
     const stbtt_fontinfo *info = font_info(face);
-    if (pixel_height_fixed <= 0) return -1;
+    if (pixel_height_fixed <= 0) return pixel_height_fixed < 0 ? -1 : 0;
     pixel_height_fixed = bounded_pixel_height_fixed(pixel_height_fixed);
 #ifdef TILEFINCH_HAVE_FREETYPE
     FreeTypeWebFace *freetype = freetype_info(face);
@@ -2988,6 +3237,39 @@ int font_ascent_at_size(const FontFace *face, int pixel_height_fixed)
     return (int) ceil(ascent * css_font_scale_fixed(info, pixel_height_fixed));
 }
 
+bool font_content_area_at_size(const FontFace *face, int pixel_height_fixed,
+                               int *ascent, int *height)
+{
+    if (face == NULL || pixel_height_fixed <= 0) return false;
+    pixel_height_fixed = bounded_pixel_height_fixed(pixel_height_fixed);
+    double above, below;
+#ifdef TILEFINCH_HAVE_FREETYPE
+    FreeTypeWebFace *freetype = freetype_info(face);
+    if (freetype != NULL) {
+        if (freetype->face->units_per_EM <= 0) return false;
+        double scale = (double) pixel_height_fixed
+            / freetype->face->units_per_EM / 64.0;
+        above = freetype->face->ascender * scale;
+        below = -freetype->face->descender * scale;
+    } else
+#endif
+    {
+        const stbtt_fontinfo *info = font_info(face);
+        int ascender = 0, descender = 0;
+        if (info == NULL) return false;
+        stbtt_GetFontVMetrics(info, &ascender, &descender, NULL);
+        double scale = css_font_scale_fixed(info, pixel_height_fixed);
+        above = ascender * scale;
+        below = -descender * scale;
+    }
+    /* The negated tests also refuse a NaN. */
+    if (!(above >= 0.0 && above < 16384.0)
+        || !(below >= 0.0 && below < 16384.0)) return false;
+    *ascent = (int) (above + 0.5);
+    *height = *ascent + (int) (below + 0.5);
+    return *height > 0;
+}
+
 int font_ascent(const FontFace *face, int pixel_height)
 {
     return font_ascent_at_size(
@@ -2998,6 +3280,8 @@ int font_line_baseline_at_size(const FontFace *face,
                                int pixel_height_fixed,
                                int used_line_height)
 {
+    /* Text of no size sits in the middle of its leading. */
+    if (pixel_height_fixed == 0) return used_line_height / 2;
 #ifdef TILEFINCH_HAVE_FREETYPE
     FreeTypeWebFace *freetype = freetype_info(face);
     if (freetype != NULL && used_line_height > 0) {
@@ -3139,6 +3423,14 @@ bool font_glyph_load_at_size_phase(const FontFace *face, unsigned codepoint,
                 if (loaded) glyph->provider_pending = provider_pending;
                 return loaded;
             }
+            const FontFace *substitute = web_substitute_face(codepoint);
+            if (substitute != NULL) {
+                bool loaded = font_glyph_load_at_size_phase(
+                    substitute, codepoint, pixel_height_fixed,
+                    web_substitute_bold(face, bold), 0, x_phase, glyph);
+                if (loaded) glyph->provider_pending = provider_pending;
+                return loaded;
+            }
         }
         if (FT_Load_Glyph(freetype->face, index,
                           freetype_outline_load_flags()) != 0) return false;
@@ -3233,11 +3525,29 @@ bool font_glyph_load_at_size_phase(const FontFace *face, unsigned codepoint,
         if (loaded) glyph->provider_pending = provider_pending;
         return loaded;
     }
+    if (codepoint >= 128u
+        && stbtt_FindGlyphIndex(info, (int) codepoint) == 0) {
+        const FontFace *substitute =
+            application_substitute_face(face, codepoint);
+        if (substitute != NULL) {
+            face = substitute;
+            info = font_info(face);
+            humanist_profile = 0;
+        }
+    }
     float scale = css_font_scale_fixed(info, pixel_height_fixed);
     int advance = 0;
     stbtt_GetCodepointHMetrics(info, (int) codepoint, &advance, NULL);
-    float scale_x = scale;
+    float scale_x = scale, scale_y = scale;
     float shift_x = 0.0f;
+    float scaled_advance = advance * scale + (bold ? 0.35f : 0.0f);
+    if (humanist_profile >= FONT_FIT_SERIF && stb_units_per_em(info) == 2048) {
+        font_fit_outline(info, humanist_profile, codepoint, advance,
+                         &scale_x, &scale_y, &shift_x);
+        scaled_advance = font_fit_advance(humanist_profile, codepoint, advance)
+            * scale
+            + (bold && humanist_profile != FONT_FIT_MONOSPACE ? 0.35f : 0.0f);
+    }
     if (humanist_profile >= 1 && humanist_profile <= 3
         && codepoint >= 32 && codepoint <= 126
         && !bold && stb_units_per_em(info) == 2048) {
@@ -3272,7 +3582,7 @@ bool font_glyph_load_at_size_phase(const FontFace *face, unsigned codepoint,
        after refusing an internal allocation. A Budget is single-owner here;
        reject the entire synchronous cold load if any stage refused memory. */
     size_t failures_before = face->budget->failure_count;
-    glyph->pixels = stbtt_GetCodepointBitmapSubpixel(info, scale_x, scale,
+    glyph->pixels = stbtt_GetCodepointBitmapSubpixel(info, scale_x, scale_y,
                                               shift_x, 0.0f,
                                               (int) codepoint,
                                               &glyph->width, &glyph->height,
@@ -3283,7 +3593,6 @@ bool font_glyph_load_at_size_phase(const FontFace *face, unsigned codepoint,
         memset(glyph, 0, sizeof(*glyph));
         return false;
     }
-    float scaled_advance = advance * scale + (bold ? 0.35f : 0.0f);
     glyph->advance = (int) lround(scaled_advance);
     glyph->advance_fixed = (int) lround(scaled_advance * 64.0f);
     glyph->budget = face->budget;

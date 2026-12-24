@@ -9,7 +9,8 @@ globalThis.__tilefinchEventInterfaces.claimHooks()?.("__tilefinchDOMAttributesFa
     namespaceMirrorRef,
     derefReference, createAttributeState, emptyNamespaceAttributes,
     cloneDepthLimit, ShadowRoot, Attr,
-    attributeState, attributeKey, attributeRecord,
+    attributeState, findAttribute, releaseAttribute,
+    attributeRecord,
     nativeSetAttribute, nativeRemoveAttribute,
     invalidateInlineEventHandler, HTMLIFrameElement, HTMLDetailsElement,
     HTMLInputElement, domShared, enforceDetailsGroup,
@@ -144,16 +145,15 @@ globalThis.__tilefinchEventInterfaces.claimHooks()?.("__tilefinchDOMAttributesFa
             64 - mirrors.length)
           throw new RangeError("attribute limit exceeded");
 
-        const state = attributeState(owner, true),
-          record = supplied || existing || attributeRecord(owner, name, value, namespace, prefix);
+        const record = supplied || existing || attributeRecord(owner, name, value, namespace, prefix);
         if (supplied) {
-          const order = (state.order ||= []), at = order.indexOf(existing);
-          if (at >= 0) order[at] = supplied;
-          else order.push(supplied);
-          (state.objects ||= new Map()).set(attributeKey(namespace, localName), supplied);
+          const state = attributeState(owner, true),
+            records = state.records ? state.records.slice() : [],
+            at = records.indexOf(findAttribute(owner, namespace, localName));
+          records[at >= 0 ? at : records.length] = supplied;
+          state.records = records;
+          if (existing) releaseAttribute(existing);
           supplied.__tilefinchAttributeOwner = owner;
-          supplied.__tilefinchAttributeOwnerDocument = owner.ownerDocument;
-          if (existing) existing.__tilefinchAttributeOwner = null;
         } else {
           record.__tilefinchAttributeValue = value;
         }
@@ -167,7 +167,7 @@ globalThis.__tilefinchEventInterfaces.claimHooks()?.("__tilefinchDOMAttributesFa
           if (conflict) values.sort((a, b) =>
             attributes.indexOf(a) - attributes.indexOf(b));
         }
-        state.memo = null;
+        attributeState(owner, true).version = -1;
         if (oldHostName && oldHostName !== hostName)
           projectAttribute(owner, oldHostName, attributes);
         projectAttribute(owner, hostName, attributes);
@@ -212,7 +212,7 @@ globalThis.__tilefinchEventInterfaces.claimHooks()?.("__tilefinchDOMAttributesFa
           if (existing === attribute) return attribute;
           if (existing) {
             detached[index] = attribute;
-            existing.__tilefinchAttributeOwner = null;
+            releaseAttribute(existing);
           } else {
             detached.push(attribute);
           }

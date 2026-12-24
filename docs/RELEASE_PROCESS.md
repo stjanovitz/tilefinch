@@ -580,6 +580,19 @@ directory. The probe uses disposable signing keys, compares the installed
 files byte-for-byte and checks that the first-install-only startup PRX stays
 out of the update. It does not boot the pending slot.
 
+## Optional page comparison
+
+Before a release that changes layout, styles or painting, compare the small
+pages in `tests/page-cases/` with Chromium's recorded layout, and with its
+screens when they have been recorded on this machine:
+
+```sh
+python3 benchmarks/run-page-cases.py
+```
+
+It uses the Release host build and is not a release requirement. See
+[Page cases](FIDELITY.md#page-cases) for reading its result.
+
 ## Optional device investigations
 
 The deterministic host, PSP cross-build, package, and emulator gates above are

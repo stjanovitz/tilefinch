@@ -581,7 +581,7 @@ bool script_runtime_has_pending_mutations(const ScriptRuntime *runtime)
         || (journal != NULL && (journal->count != 0 || journal->overflowed));
 }
 
-const ScriptMutationJournal *script_runtime_pending_journal(
+ScriptMutationJournal *script_runtime_pending_journal(
     const ScriptRuntime *runtime)
 {
     return runtime == NULL || runtime->bridge.mutations_unrecorded ? NULL

@@ -240,7 +240,7 @@
         &face_rule_layout, find_id(face_rule_root, "plain-rule"));
     CHECK(inline_face != NULL && inline_face->height == 36
           && authored_rule != NULL && authored_rule->height == 1
-          && plain_rule != NULL && plain_rule->height == 8);
+          && plain_rule != NULL && plain_rule->height == 2);
     bool authored_rule_color = false;
     for (size_t i = authored_rule->command_start;
          i < authored_rule->command_end && i < face_rule_layout.count; i++) {
@@ -591,7 +591,7 @@
         {"family-unset", "FAMILYUNSET", FONT_MONOSPACE},
         {"family-initial", "FAMILYINITIAL", FONT_SANS},
         {"family-deferred", "FAMILYDEFERRED", FONT_MONOSPACE},
-        {"family-override", "FAMILYOVERRIDE", FONT_SERIF}
+        {"family-override", "FAMILYOVERRIDE", FONT_METRIC_SERIF}
     };
     CHECK(family_parent != NULL
           && family_parent_style.font_family == FONT_MONOSPACE);
@@ -611,17 +611,17 @@
           && font_html_style.font_family == FONT_SANS);
     CHECK(font_parent_style.font_size == 20
           && font_parent_style.line_height == 30
-          && font_parent_style.font_family == FONT_SANS
+          && font_parent_style.font_family == FONT_METRIC_SANS
           && font_parent_style.font_weight == 700
           && font_parent_style.font_italic && font_parent_style.font_bold);
     CHECK(font_child_style.font_size == 20
           && font_child_style.line_height == 30
-          && font_child_style.font_family == FONT_SANS
+          && font_child_style.font_family == FONT_METRIC_SANS
           && font_child_style.font_weight == 700
           && font_child_style.font_italic && font_child_style.font_bold);
     CHECK(font_reset_style.font_size == 12
           && font_reset_style.line_height == 0
-          && font_reset_style.font_family == FONT_SERIF
+          && font_reset_style.font_family == FONT_METRIC_SERIF
           && font_reset_style.font_weight == 400
           && !font_reset_style.font_italic && !font_reset_style.font_bold);
     CHECK(font_malformed_style.font_size == 18
@@ -724,13 +724,13 @@
     CHECK(large_font_command != NULL && semi_font_command != NULL
           && small_font_command != NULL
           && large_font_command->font_size == 24
-          && large_font_command->font_family == FONT_SANS
+          && large_font_command->font_family == FONT_METRIC_SANS
           && large_font_command->font_weight == 70
           && semi_font_command->font_size == 24
-          && semi_font_command->font_family == FONT_SANS
+          && semi_font_command->font_family == FONT_METRIC_SANS
           && semi_font_command->font_weight == 60
           && small_font_command->font_size == 12
-          && small_font_command->font_family == FONT_SERIF
+          && small_font_command->font_family == FONT_METRIC_SERIF
           && small_font_command->font_weight == 40
           && large_font_command->height > small_font_command->height);
     layout_destroy(&font_shorthand_layout);
@@ -1283,6 +1283,15 @@
     CHECK(glyph.width == 16 && glyph.height == 16
           && glyph.advance == 16 && hangul_ink > 20);
     font_glyph_destroy(sans, &glyph);
+    /* Below its drawn size a glyph keeps every stroke, some as partial ink. */
+    for (unsigned bold = 0; bold < 2u; bold++) {
+        CHECK(font_glyph_load(sans, 0x8a9eu, 11, bold != 0, &glyph));
+        size_t partial = 0;
+        for (int at = 0; at < glyph.width * glyph.height; at++)
+            partial += glyph.pixels[at] != 0 && glyph.pixels[at] != 255;
+        CHECK(partial > 10u);
+        font_glyph_destroy(sans, &glyph);
+    }
     /* Common Japanese/Chinese and emoji use a generated 16-pixel bitmap
        subset only when the selected face has no authored glyph. */
     static const char japanese_fallback[] =
@@ -1438,7 +1447,7 @@
     puts("test: fractional normal line heights accumulate before rounding");
     static const char fractional_line_page[] =
         "<!doctype html><style>html,body{margin:0;padding:0}"
-        "body{font-family:Arial,sans-serif;font-size:11pt}"
+        "body{font-family:'DejaVu Sans';font-size:11pt}"
         "div{width:1px}</style><body><div>W W W</div></body>";
     PocDocument fractional_line_document;
     Stylesheet fractional_line_sheet;
@@ -1462,7 +1471,7 @@
         }
     }
     int accumulated_line_height = font_line_height_fixed_at_size(
-        metric_sans, 939);
+        font_set_face(&fonts, FONT_SANS), 939);
     CHECK(fractional_line_count == 3 && accumulated_line_height > 0
           && accumulated_line_height % 64 != 0
           && fractional_line_runs[1]->y - fractional_line_runs[0]->y
@@ -1478,7 +1487,7 @@
     puts("test: atomic inlines honor fractional line boundaries");
     static const char atomic_boundary_page[] =
         "<!doctype html><style>html,body{margin:0;padding:0}"
-        "body{font-family:Arial,sans-serif;font-size:11pt}"
+        "body{font-family:'DejaVu Sans';font-size:11pt}"
         ".host{width:160px}.atomic-child{display:inline-block}"
         ".child{width:160px}</style><body>"
         "<div id=block-host class=host>x<div id=block-child class=child>"

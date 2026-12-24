@@ -463,6 +463,17 @@ to about 16 MiB, past the 1 MiB input bound.
 An operation over any of these limits is an
 `OperationError`, and key data over 1 MiB a `DataError`.
 
+## String ordering
+
+`String.prototype.localeCompare` and `Intl.Collator` share one comparison,
+`src/js_collation.c`: letters first, then accents, then case, with
+punctuation and digits before letters. Every realm gets it in place of the
+engine's code-point comparison, before author code runs. It approximates the
+CLDR root order for Latin, Greek, Cyrillic, kana and common punctuation; other
+scripts sort by code point, and no language has its own tailoring.
+`numeric`, `sensitivity`, `caseFirst` and `ignorePunctuation` are honoured, as
+are the `kn` and `kf` keys of a locale's `-u-` extension.
+
 ## Platform object identity
 
 ### Web IDL receiver checks

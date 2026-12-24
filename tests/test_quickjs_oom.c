@@ -3767,6 +3767,64 @@ static int run_engine_bounds(void)
     return failed;
 }
 
+/* Compact arrays (small integers, single characters) give up and take in
+   their first element in place, as other dense arrays do: a queue drained
+   with shift() must cost its length, not its square. */
+static int run_compact_array_queue(void)
+{
+    static const struct { const char *source, *expected; } cases[] = {
+        { "(()=>{const a=[];a.push(-1,-100,5);"
+          "return [a.shift(),a.shift(),a.shift(),a.shift(),a.length].join()"
+          "})()", "-1,-100,5,,0" },
+        { "(()=>{const a=[];a.push(1,2);a.unshift(-5);a.unshift(1000);"
+          "a.unshift(1e6);a.unshift('x');return JSON.stringify(a)})()",
+          "[\"x\",1000000,1000,-5,1,2]" },
+        { "(()=>{const a=[...'abcdef'],s=a.join('');a.shift();a.unshift('y');"
+          "a.push('z');return s+a.join('')+s})()", "abcdefybcdefzabcdef" },
+        { "(()=>{const a=[];for(let i=0;i<10;i++)a.push(i);"
+          "return [a.splice(2,3),a.splice(1,0,50,51),a.splice(1,2,-7),a]"
+          ".join('|')})()", "2,3,4||50,51|0,-7,1,5,6,7,8,9" },
+        { "(()=>{const a=[];a.push(1,2,3);Object.freeze(a);let r='';"
+          "for(const f of ['shift','unshift','pop'])try{a[f](4)}"
+          "catch(e){r+=e.name}return r+a})()",
+          "TypeErrorTypeErrorTypeError1,2,3" },
+        { "(()=>{const a=[];a.push(1,2,3);a.length=5;"
+          "return [a.shift(),a.length,0 in a,3 in a,a.unshift(9),a].join('|')"
+          "})()", "1|4|true|false|5|9,2,3,," },
+        { "(()=>{const a=[];let sum=0;for(let i=0;i<60000;i++)a.push(i%200);"
+          "while(a.length)sum+=a.shift();return String(sum)})()", "5970000" },
+    };
+    JSRuntime *runtime = JS_NewRuntime();
+    JSContext *context = runtime != NULL ? JS_NewContext(runtime) : NULL;
+    if (context == NULL) return 1;
+    JS_SetMaxStackSize(runtime, test_stack_limit());
+    bool okay = true;
+    clock_t started = clock();
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        JSValue value = JS_Eval(context, cases[i].source,
+                                strlen(cases[i].source), "<compact-queue>",
+                                JS_EVAL_TYPE_GLOBAL);
+        const char *text = JS_ToCString(context, value);
+        if (text == NULL || strcmp(text, cases[i].expected) != 0) {
+            fprintf(stderr, "compact array queue %zu: %s, not %s\n", i,
+                    text != NULL ? text : "(exception)", cases[i].expected);
+            okay = false;
+        }
+        JS_FreeCString(context, text);
+        JS_FreeValue(context, value);
+    }
+    /* Moving every element for each shift takes tens of seconds. */
+    double seconds = (double) (clock() - started) / CLOCKS_PER_SEC;
+    if (seconds > 3.0) {
+        fprintf(stderr, "compact array queue took %.1f s\n", seconds);
+        okay = false;
+    }
+    JS_FreeContext(context);
+    JS_FreeRuntime(runtime);
+    if (okay) puts("QuickJS compact array queue: PASS");
+    return okay ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 1 || (argc == 2 && !strcmp(argv[1], "--engine-bounds-only"))) {
@@ -3797,6 +3855,8 @@ int main(int argc, char **argv)
         return run_function_metadata_refusals();
     if (argc == 2 && strcmp(argv[1], "--backtrace-refusal-only") == 0)
         return run_backtrace_refusal();
+    if (argc == 2 && strcmp(argv[1], "--compact-queue-only") == 0)
+        return run_compact_array_queue();
     if (argc == 2 && strcmp(argv[1], "--closure-hash-only") == 0)
         return run_closure_hash_refusals();
     if (argc == 2) {
@@ -3806,6 +3866,7 @@ int main(int argc, char **argv)
         return run_failure_boundary((size_t) requested);
     }
     if (argc != 1) return 2;
+    if (run_compact_array_queue() != 0) return 1;
     if (run_set_prototype_refusals() != 0) return 1;
     if (run_single_capture_refusals() != 0) return 1;
     if (run_capture_spare_pressure() != 0) return 1;

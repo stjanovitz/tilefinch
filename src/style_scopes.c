@@ -15,6 +15,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* A `[slot="…"]` test; a rule for a longer slot name is dropped. */
+#define STYLE_SHADOW_SLOT_TEST_CAPACITY 96u
+
 /* The adopted sources of the nearest shadow tree. An outer adopting root
    does not style descendants inside a nested tree, even if that tree has
    no adopted sheets of its own. Host/slotted subjects pass their carrier
@@ -267,6 +270,62 @@ bool style_subject_near_shadow_tree(const StyleMatchSubject *subject)
                 && document_shadow_carrier_of_host(node->parent) != NULL));
 }
 
+static bool style_adopted_shadow_boundary_admits(
+    const Stylesheet *sheet, uint64_t bit, StyleShadowRuleKind kind,
+    const lxb_dom_node_t *node)
+{
+    const lxb_dom_node_t *host = kind == STYLE_SHADOW_RULE_HOST
+        ? node : (node == NULL ? NULL : node->parent);
+    const lxb_dom_node_t *carrier = document_shadow_carrier_of_host(host);
+    /* The carrier stands for the shadow root; it is no child of the host. */
+    if (carrier == NULL || carrier == node) return false;
+    if (kind == STYLE_SHADOW_RULE_SLOTTED
+        && !document_shadow_light_child_rendered(
+               carrier, (lxb_dom_node_t *) node)) return false;
+    return (style_node_adopted_scope(sheet, carrier) & bit) != 0;
+}
+
+bool style_document_rule_admits(const Stylesheet *sheet, unsigned order,
+                                const char *selector, size_t selector_length,
+                                const lxb_dom_node_t *node,
+                                const StyleMatchSubject *subject)
+{
+    bool inside;
+    if (subject != NULL && subject->node == node) {
+        /* The subject is the caller's, prepared for this one element. */
+        StyleMatchSubject *memo = (StyleMatchSubject *) subject;
+        if (!memo->shadow_tree_known) {
+            memo->in_shadow_tree =
+                document_shadow_carrier_containing(node) != NULL;
+            memo->shadow_tree_known = true;
+        }
+        inside = memo->in_shadow_tree;
+    } else {
+        inside = document_shadow_carrier_containing(node) != NULL;
+    }
+    /* An adopted source names the trees it reaches, the document's own
+       among them, and a shadow tree's <style> its carrier. */
+    uint64_t bit = style_adopted_source_bit(sheet, order);
+    if (bit != 0) {
+        if ((sheet->scopes.adopted_shadow_only_mask & bit) != 0)
+            return true;
+        StyleShadowRuleKind kind =
+            selector != NULL && memchr(selector, ':', selector_length) != NULL
+            ? style_shadow_rule_kind(selector, selector_length)
+            : STYLE_SHADOW_RULE_INSIDE;
+        if (kind == STYLE_SHADOW_RULE_INSIDE) {
+            return !inside
+                || (style_subject_adopted_scope(sheet, subject, node) & bit)
+                    != 0;
+        }
+        if (style_adopted_scopes_document_only(sheet)) return false;
+        return style_adopted_shadow_boundary_admits(sheet, bit, kind, node);
+    }
+    if (!inside) return true;
+    return sheet->scopes.shadow_scope_count != 0
+        && style_shadow_scope_for_order(sheet, order) != NULL;
+}
+
 bool style_shadow_scope_admits(const Stylesheet *sheet, unsigned order,
                                const char *selector, size_t selector_length,
                                const lxb_dom_node_t *node,
@@ -297,7 +356,8 @@ bool style_shadow_scope_admits(const Stylesheet *sheet, unsigned order,
     const lxb_dom_node_t *host = kind == STYLE_SHADOW_RULE_HOST
         ? node : (node == NULL ? NULL : node->parent);
     const lxb_dom_node_t *carrier = document_shadow_carrier_of_host(host);
-    if (carrier == NULL) return false;
+    /* The carrier stands for the shadow root; it is no child of the host. */
+    if (carrier == NULL || carrier == node) return false;
     if (kind == STYLE_SHADOW_RULE_SLOTTED
         && !document_shadow_light_child_rendered(
                carrier, (lxb_dom_node_t *) node)) return false;
@@ -378,6 +438,39 @@ static size_t style_shadow_group_end(const char *text, size_t length,
     return length + 1;
 }
 
+/* What the slot part of `P::slotted(X)` asks of the assigned child: a slot
+   named N holds the children with slot="N", and slot:not([name]) those with
+   none. Written as a test on the child, or "" when P does not say. P's other
+   conditions (a class of the slot, what it is inside) are not checked. */
+static bool style_shadow_slot_test(const char *slot, size_t length,
+                                   char *output, size_t capacity)
+{
+    static const char unnamed[] = ":not([name])";
+    output[0] = '\0';
+    size_t start = length;
+    while (start != 0 && !isspace((unsigned char) slot[start - 1u])
+           && slot[start - 1u] != '>') start--;
+    slot += start;
+    length -= start;
+    size_t unnamed_length = sizeof(unnamed) - 1u;
+    int written = 0;
+    for (size_t at = 0; at < length; at++) {
+        if (length - at >= unnamed_length
+            && memcmp(slot + at, unnamed, unnamed_length) == 0) {
+            written = snprintf(output, capacity, ":not([slot])");
+            break;
+        }
+        if (slot[at] == ':') break;
+        if (length - at < 7 || memcmp(slot + at, "[name=", 6) != 0) continue;
+        const char *close = memchr(slot + at, ']', length - at);
+        if (close == NULL) return false;
+        written = snprintf(output, capacity, "[slot=%.*s",
+                           (int) (close - slot - at - 5), slot + at + 6);
+        break;
+    }
+    return written >= 0 && (size_t) written < capacity;
+}
+
 bool style_shadow_selector_rewrite(const Stylesheet *sheet,
                                    const char *selector, size_t length,
                                    char *output, size_t capacity,
@@ -393,16 +486,19 @@ bool style_shadow_selector_rewrite(const Stylesheet *sheet,
     const char *text = selector;
     size_t text_length = length;
     if (slotted) {
-        /* `P::slotted(X)`: the assigned light child matching X. The slot
-           part P is not kept: Tilefinch assigns by name only to decide
-           whether a child renders, so X names the child directly. */
+        /* `P::slotted(X)`: the assigned light child matching X, of the
+           slot P names. */
         size_t at = 0;
         while (at + 10 <= length && memcmp(selector + at, "::slotted(", 10))
             at++;
         size_t end = style_shadow_group_end(selector, length, at + 9);
         if (at + 10 > length || end != length) return false;
-        int written = snprintf(output, capacity, ":host > :is(%.*s)",
-                               (int) (end - at - 11), selector + at + 10);
+        char slot[STYLE_SHADOW_SLOT_TEST_CAPACITY];
+        if (!style_shadow_slot_test(selector, at, slot, sizeof(slot)))
+            return false;
+        int written = snprintf(output, capacity, ":host > :is(%.*s)%s",
+                               (int) (end - at - 11), selector + at + 10,
+                               slot);
         if (written < 0 || (size_t) written >= capacity) return false;
         *rewritten = true;
         return true;
@@ -628,7 +724,7 @@ static bool stylesheet_set_tracked_adopted_scopes(Stylesheet *sheet,
         }
         /* Removal is not an append. Fall back if the caller cannot prove
            that all previously scoped sources still exist, unless it removed
-           this one with its rules (stylesheet_remove_adopted_sources_tracked):
+           this one with its rules (stylesheet_remove_sources_tracked):
            its bit then simply leaves the old masks. */
         bool dropped = false;
         for (size_t r = 0; remap[i] == UINT8_MAX && !dropped

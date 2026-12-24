@@ -294,9 +294,13 @@ that renders nothing (the hidden-only test above), or an attribute or inline
 style write that layout sees only through computed styles: `class`, `style`,
 `data-*` (not `data-tilefinch*` or `data-placeholder`) and `aria-*`, with no
 attribute selector naming it outside its element's own compound, and no
-`attr()` reading it unless the proof re-checks that element's style. A record
-that a build already saw and that has since turned transient, a relational
-record, an overflowed journal, a retirement the journal did not observe, a
+`attr()` reading it unless the proof re-checks that element's style. Layout
+reads a few properties off the sheet instead (the multicolumn and anchor
+positioning ones and `contain-intrinsic-size`, `style_layout_reads_property`),
+so equal styles say nothing about them: an inline write of one refuses, and
+where a rule or style attribute sets one, so does any write that selects rules.
+A record that a build already saw and that has since turned transient (asked
+before the journal is applied, which forgets it), a relational record, an overflowed journal, a retirement the journal did not observe, a
 queued resource or stylesheet rebuild, shadow trees and container queries all
 refuse. So does a journal with no record the snapshot has not seen, since the
 document then changed without one, and an image table that differs from the
@@ -315,8 +319,9 @@ detached or under a `display:none` ancestor, when it is `display:none` itself
 and the row was too, or when its style and parent style hash are byte-equal
 to the row and each `::before`/`::after` a build resolved generated nothing
 then and generates nothing on the second resolution (`pseudo_resolved`,
-`pseudo_absent`). Equal rows go back into
-the table. A style the table could not keep (a full probe window at the size
+`pseudo_absent`). A custom property only the pseudo-element reads counts as
+read by the element's entry, so writing it drops the row. Equal rows go back
+into the table. A style the table could not keep (a full probe window at the size
 limit) is held apart instead, up to 16 (`LAYOUT_REUSE_PROOF_HELD_LIMIT`), and
 every proof re-checks it.
 

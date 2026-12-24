@@ -582,6 +582,7 @@ static BrowserEngine *create_engine(const BrowserConfig *config, Budget *shared,
     if (!browser_engine_configure_navigation(engine)) goto failed;
     BROWSER_ENGINE_CREATE_MARK(navigation_ready_us);
 
+    if (config->fonts.enabled) font_set_publish(&engine->fonts);
     if (config->fonts.enabled && !config->fonts.staged_loading) {
         const BrowserFontConfig *fonts = &config->fonts;
         if (!font_set_load(
@@ -764,6 +765,7 @@ bool browser_engine_shutdown(BrowserEngine *engine)
     }
     engine->navigation_ready = false;
     browser_engine_discard_staged_fonts(engine);
+    font_set_withdraw(&engine->fonts);
     if (font_set_loaded_bytes(&engine->fonts) != 0)
         font_set_destroy(&engine->fonts);
     engine->fonts_ready = false;
@@ -792,6 +794,8 @@ bool browser_engine_shutdown(BrowserEngine *engine)
         engine->shared = NULL;
         budget_set_reclaim_hook(ENGINE_MEMORY(active_engine),
                                 browser_engine_reclaim_accelerators, active_engine);
+        if (active_engine->config.fonts.enabled)
+            font_set_publish(&active_engine->fonts);
         return true;
     }
 #endif

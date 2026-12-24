@@ -3558,6 +3558,10 @@
         "&&Intl.getCanonicalLocales(['en_US'])[0]==='en-US'"
         "&&new Intl.Collator('en-US',{sensitivity:'base'}).compare('A','a')===0"
         "&&new Intl.RelativeTimeFormat('en-US',{numeric:'auto'}).format(-1,'day')==='yesterday'"
+        "&&new Intl.RelativeTimeFormat('en',{style:'narrow'}).format(-5,'minute')==='5m ago'"
+        "&&new Intl.RelativeTimeFormat('en',{style:'short'}).format(3,'hour')==='in 3 hr.'"
+        "&&new Intl.RelativeTimeFormat('en').formatToParts(-5,'minute')"
+        ".map(p=>p.type+p.value).join('|')==='integer5|literal minutes ago'"
         "&&new Intl.ListFormat('en-US').format(['a','b'])==='a and b'"
         "&&new Intl.DisplayNames('en-US',{type:'region'}).of('US')==='United States';"
         "const sources=Function.prototype.toString.call(Date).includes('[native code]')"
@@ -4028,7 +4032,7 @@
         "animation.finished.then(()=>{globalThis.pocSummary="
         "transitionTarget&&transitionIntermediate&&batchedFrames&&initial"
         "&&animation.playState==='finished'"
-        "&&box.style.opacity==='1'?'BOUNDED-ANIMATION-OK':"
+        "&&box.style.opacity===''?'BOUNDED-ANIMATION-OK':"
         "'BOUNDED-ANIMATION-FAILED:'+"
         "[transitionTarget,transitionIntermediate,batchedFrames,initial,"
         "animation.playState,box.style.opacity,"
@@ -5089,12 +5093,16 @@
         "for(let i=0;i<40;i++){const box=document.createElement('div');"
         "box.style.opacity='0';document.body.appendChild(box);last=box;"
         "animations.push(box.animate([{opacity:'0'},{opacity:'1'}],"
-        "{duration:1000}));}"
-        "globalThis.pocSummary=last.style.opacity==='1'"
+        "{duration:1000,fill:'forwards'}));}"
+        /* No stylesheet is attached here, so computed style reads the
+           page's own declaration: check the drawn one. */
+        "const drawn=/opacity: ?1/.test(last.getAttribute('style'));"
+        "globalThis.pocSummary=drawn"
         "&&animations[39].playState==='finished'"
         "?'MOTION-SATURATION-REVEALS-FINAL'"
         ":'MOTION-SATURATION-HID-CONTENT:'"
-        "+[last.style.opacity,animations[39].playState].join(',');"
+        "+[last.getAttribute('style'),"
+        "animations[39].playState].join(',');"
         "for(const animation of animations)animation.cancel();})()";
     CHECK(script_runtime_evaluate_diagnostic(
               stylesheet_animation_runtime, saturated_animation_source,

@@ -3925,11 +3925,23 @@ static bool test_confined_style_append_keeps_selector_cache(void)
     layout_reuse_cache_stats(navigation.page.layout_reuse, &after);
     ok = ok && navigation.performance.mutation_style_appends == appends + 1
         && before.full_resets == after.full_resets
-        && after.matched_hits > before.matched_hits
         && append_order_text_color(&navigation.page.layout, "Outside") == 0x010203
         && append_order_text_color(&navigation.page.layout, "InsideA") == 0x223344
         && append_order_text_color(&navigation.page.layout, "InsideC") == 0x334455
-        && append_order_text_color(&navigation.page.layout, "Host") == 0x556677
+        && append_order_text_color(&navigation.page.layout, "Host") == 0x556677;
+    /* hc's tree inherits another style now, so its boxes are resolved again.
+       hc has a new attribute and b's rule could select InsideC: those two
+       match afresh. The box between them, which b cannot reach, must still
+       have the selector answer from before the append. */
+    before = after;
+    ok = ok && append_order_mutate(&navigation,
+        "document.getElementById('hc').style.fontStyle='italic'",
+        "<confined-append-inherit>");
+    layout_reuse_cache_stats(navigation.page.layout_reuse, &after);
+    ok = ok && before.full_resets == after.full_resets
+        && after.matched_hits > before.matched_hits
+        && after.matched_misses - before.matched_misses <= 2
+        && append_order_text_color(&navigation.page.layout, "InsideC") == 0x334455
         && append_order_matches_rebuild(&navigation, "confined middle append");
     /* A real scope transfer still invalidates both roots, even though no
        source is new and the confined-source mask itself is unchanged. */

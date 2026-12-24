@@ -103,7 +103,8 @@
       const path = [];
       let containing = "";
       for (let at = element, steps = 0; at && steps < 256;
-           at = at.parentElement, steps++) {
+           at = at.assignedSlot || at.parentElement || at.parentNode?.host,
+           steps++) {
         let info = ancestors.get(at);
         if (!info) {
           const style = at === element ? own : getComputedStyle(at),
@@ -203,6 +204,8 @@
       return a.phase - b.phase || a.z - b.z ||
         (a.node.compareDocumentPosition(b.node) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
     });
+    /* The root is under every point of the viewport. */
+    if (owner.documentElement) hits.unshift({element: owner.documentElement});
     return [...new Set(hits.reverse().map(hit => hit.element))];
   };
   {

@@ -1,0 +1,16 @@
+<!doctype html><meta name=viewport content="width=device-width"><style>body{margin:0;font:14px/18px Arial}.r{position:relative;width:24px;height:40px;margin:0 0 4px 200px;border:1px solid #ddd}.t{position:absolute;right:0;top:4px;background:#000;color:#fff;display:flex}button{font:inherit;color:inherit;background:none;border:0;padding:10px;text-align:left}.x{padding:4px}</style>
+<div class=r><div class=t><button style="width:228px;display:inline-block;flex-grow:1">Longer words in a small bubble that must wrap over some lines</button><span class=x>x</span></div></div>
+<div class=r><div class=t><span style="width:100px">aa bb</span><span class=x>x</span></div></div>
+<div class=r><div class=t><span style="width:100px;flex-shrink:0">aa bb</span><span class=x>x</span></div></div>
+<div class=r><div class=t><span style="flex:0 0 100px">aa bb</span><span class=x>x</span></div></div>
+<div class=r><div class=t><span style="flex:0 1 100px">aa bb</span><span class=x>x</span></div></div>
+<div class=r><div class=t><span style="max-width:100px">aa bb cccc</span><span class=x>x</span></div></div>
+<div class=r><div class=t><span style="min-width:100px">aa bb cccc</span><span class=x>x</span></div></div>
+<div class=r><div class=t><span style="width:50%">aa bb cccc</span><span class=x>x</span></div></div>
+<div class=r><div class=t style="flex-wrap:wrap"><span style="width:100px">aa bb</span><span class=x>x</span></div></div>
+<div class=r><div class=t style="flex-direction:column"><span style="width:100px">aa bb</span><span class=x>x</span></div></div>
+<div class=r><div class=t style="display:grid"><span style="width:100px">aa bb</span><span class=x>x</span></div></div>
+<div class=r><div class=t><span style="width:100px;overflow:hidden">aa bb</span><span class=x>x</span></div></div>
+<div class=r><div class=t><img style="width:100px;height:9px" src=pic.png><span class=x>x</span></div></div>
+<div class=r><div class=t><div style="width:100px;min-width:0">aa bb</div><span class=x>x</span></div></div>
+<script>Object.defineProperty(window,'R',{get:function(){return [].map.call(document.querySelectorAll('.r'),function(r,i){var a=r.firstChild.getBoundingClientRect(),b=r.firstChild.firstChild.getBoundingClientRect();return i+' = '+[a.width,a.height,b.width].map(Math.round)}).join('\n')}})</script>

@@ -193,9 +193,9 @@ static bool lite_html_chapters(YoutubeLiteHtml *html, const YoutubeLiteWatch *wa
     for (unsigned i = 0; ok && i < watch->chapter_count; i++) {
         const YoutubeLiteChapter *chapter = &watch->chapters[i];
         ok = youtube_lite_html_format(html,
-            "<a class=chapter data-tilefinch-provider-media href=\"https://www.youtube.com/watch?v=%s&amp;t=%u\">%u:%02u &mdash; ",
+            "<a class=chapter data-tilefinch-provider-media href=\"https://www.youtube.com/watch?v=%s&amp;t=%u\">%s &mdash; ",
             watch->video.id, (unsigned) chapter->seconds,
-            (unsigned) (chapter->seconds / 60u), (unsigned) (chapter->seconds % 60u))
+            lite_clock((char[16]) {0}, chapter->seconds))
             && youtube_lite_html_escape(html, chapter->title) && youtube_lite_html_text(html, "</a>");
     }
     return ok && youtube_lite_html_text(html, "</details>");

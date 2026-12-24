@@ -14,7 +14,8 @@ bool layout_block_replaced_section(LayoutContext *context,
                                    const ComputedStyle *parent,
                                    const ComputedStyle *style,
                                    LineState *line, int content_x,
-                                   int content_width, int containing_height,
+                                   int content_width, int percentage_width,
+                                   int containing_height, bool assigned_width,
                                    int border_radius_code, bool *replaced_box)
 {
     LayoutReplacedInfo replaced;
@@ -32,6 +33,7 @@ bool layout_block_replaced_section(LayoutContext *context,
                           || audio_controls
                           || node->local_name == LXB_TAG_VIDEO
                           || node->local_name == LXB_TAG_IFRAME
+                          || (image_width > 0 && image_height > 0)
                           || (style->has_width && style->has_height);
     int ratio_width = 0, ratio_height = 0;
     if (!replaced_image
@@ -62,10 +64,17 @@ bool layout_block_replaced_section(LayoutContext *context,
                 image_width = styled_width;
             }
         }
+        /* A width the flex line or grid area gave the picture stands; an
+           automatic height follows it. */
+        if (assigned_width && content_width > 0 && image_width > 0) {
+            if (!fallback_dimensions) image_height = layout_scale_dimension(
+                image_height, content_width, image_width);
+            image_width = content_width;
+        }
         int styled_height = layout_block_style_resolved_height(
             context->sheet, style, image_width, containing_height);
         if (styled_height > 0) {
-            if (!style->has_width && image_height > 0 && !fallback_dimensions) {
+            if (!style->has_width && !assigned_width && image_height > 0 && !fallback_dimensions) {
                 image_width = style->aspect_width > 0
                               && style->aspect_height > 0
                     ? layout_scale_dimension(
@@ -85,9 +94,11 @@ bool layout_block_replaced_section(LayoutContext *context,
             && image_height > intrinsic_image_height) {
             image_height = intrinsic_image_height;
         }
+        /* The content box already carries a percentage limit, so its width is
+           no basis for one. */
         constrain_replaced_content_size(
-            context, node, parent, style, content_width, containing_height,
-            style->has_width && !style->width_max_content,
+            context, node, parent, style, percentage_width, containing_height,
+            assigned_width || (style->has_width && !style->width_max_content),
             style->has_height, !fallback_dimensions,
             &image_width, &image_height);
         bool definite_replaced_width = style->has_width
@@ -96,6 +107,22 @@ bool layout_block_replaced_section(LayoutContext *context,
             if (!fallback_dimensions) image_height = layout_scale_dimension(
                 image_height, content_width, image_width);
             image_width = content_width;
+        }
+        /* An inline SVG that a flex row shrank below its declared width fits
+           its picture into the box it got, as preserveAspectRatio does. */
+        uint8_t object_fit = style->object_fit;
+        if (image_width > content_width && definite_replaced_width
+            && document_node_is_tag(node, LXB_TAG_SVG)) {
+            image_width = content_width;
+            size_t length = 0;
+            const char *aspect = document_attribute(
+                node, "preserveaspectratio", &length);
+            if (aspect == NULL)
+                aspect = document_attribute(
+                    node, "preserveAspectRatio", &length);
+            if (aspect == NULL || length != 4
+                || memcmp(aspect, "none", 4) != 0)
+                object_fit = STYLE_OBJECT_FIT_CONTAIN;
         }
         if (image_width < 1) image_width = 1;
         if (image_height < 1) image_height = 1;
@@ -109,7 +136,7 @@ bool layout_block_replaced_section(LayoutContext *context,
                 .type = DRAW_IMAGE, .x = content_x, .y = line->y,
                 .width = image_width, .height = image_height,
                 .image = image_available ? block_image : NULL,
-                .image_fit = style->object_fit,
+                .image_fit = object_fit,
                 .text = fixed_image_slot || ratio_image_slot
                     ? (const char *) node : NULL,
                 .font_family = ratio_image_slot ? LAYOUT_IMAGE_SLOT_RATIO : 0,

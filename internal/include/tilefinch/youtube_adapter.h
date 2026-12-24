@@ -61,6 +61,8 @@ bool tilefinch_media_resolve_now(TilefinchMediaAccess *access,
     void *opaque, YoutubeStream *stream, char *error, size_t error_size);
 YoutubePlaylistQueue *tilefinch_media_playlist(TilefinchMediaAccess *access,
     const char *url, size_t index, bool all, const char *expected_video);
+YoutubePlaylistQueue *tilefinch_media_suggestions(TilefinchMediaAccess *access,
+    const char *url);
 size_t tilefinch_media_chapters(TilefinchMediaAccess *access,
     const char *url, MediaChapter *chapters, size_t limit);
 

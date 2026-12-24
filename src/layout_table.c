@@ -459,7 +459,7 @@ static void table_measure_row(LayoutContext *context, lxb_dom_node_t *row,
                CSS cell widths include the full border box, while the table
                reserves the two outward halves as its outer gutters. */
             int outward = cell_style.border.left / 2
-                          + cell_style.border.right / 2;
+                          + (cell_style.border.right + 1) / 2;
             wanted = wanted > outward ? wanted - outward : 0;
             floor = floor > outward ? floor - outward : 0;
         }
@@ -521,7 +521,7 @@ static void table_collapsed_row_boundaries(
         if (top > *row_top) *row_top = top;
         if (bottom > *row_bottom) *row_bottom = bottom;
         int left = left_width / 2;
-        int right = right_width / 2;
+        int right = (right_width + 1) / 2;
         if (left > boundaries[column]) boundaries[column] = left;
         if (right > boundaries[column + span]) {
             boundaries[column + span] = right;
@@ -705,6 +705,154 @@ static void table_merge_row(const int row_preferred[16],
     }
     if (row_column_count > *column_count) {
         *column_count = row_column_count;
+    }
+}
+
+/* A row whose own height or a cell's holds it back while others can take a
+   tall table's extra height. */
+static bool table_row_height_declared(LayoutContext *context,
+                                      const FlatItem *row)
+{
+    if (row->style.has_height && !row->style.height_percent) return true;
+    for (lxb_dom_node_t *cell = row->node->first_child; cell != NULL;
+         cell = cell->next) {
+        if (cell->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
+        ComputedStyle own = layout_style_for_node(context, cell, &row->style);
+        if (own.has_height && !own.height_percent) return true;
+    }
+    return false;
+}
+
+/* The rows of one display group: -1 headers, 0 bodies, 1 footers. */
+static bool table_next_group_row(FlatItemIterator *rows, int group,
+                                 FlatItem *row)
+{
+    while (flat_iterator_next(rows, row)) {
+        if (row->anonymous_text || row->style.display != DISPLAY_TABLE_ROW)
+            continue;
+        int own = row->style.order < 0 ? -1 : row->style.order > 0;
+        if (own == group) return true;
+    }
+    return false;
+}
+
+__attribute__((noinline))
+int table_share_height(LayoutContext *context, lxb_dom_node_t *table,
+                       const ComputedStyle *table_style, int extra)
+{
+    int captions = 0;
+    unsigned visited = 0;
+    for (lxb_dom_node_t *child = table->first_child;
+         child != NULL && visited++ < 16u; child = child->next) {
+        const LayoutNodeBox *box = document_node_is_tag(child,
+                                                        LXB_TAG_CAPTION)
+            ? layout_box_for_node(context->layout, child) : NULL;
+        if (box != NULL) captions = layout_add_coordinate(captions,
+                                                          box->height);
+    }
+    extra = layout_add_coordinate(extra, captions);
+    if (extra <= 0) return captions;
+    /* First count, then move: auto rows of the bodies share the height by
+       their own heights, else all rows of the bodies, else all rows. */
+    int64_t heights[3] = {0, 0, 0};
+    int counts[3] = {0, 0, 0};
+    int kind = 2, moved = 0;
+    int64_t seen = 0;
+    for (int step = 0; step < 6; step++) {
+        FlatItemIterator rows;
+        FlatItem row;
+        int group = step % 3 - 1;
+        if (step == 3) {
+            if (counts[2] == 0) return captions;
+            kind = counts[0] != 0 ? 0 : counts[1] != 0 ? 1 : 2;
+        }
+        flat_iterator_init(&rows, context, table, table_style);
+        while (table_next_group_row(&rows, group, &row)) {
+            const LayoutNodeBox *box = layout_box_for_node(context->layout,
+                                                           row.node);
+            if (box == NULL) continue;
+            if (!layout_cooperate(context, row.node)) return captions;
+            int first = group != 0 ? 2
+                : table_row_height_declared(context, &row) ? 1 : 0;
+            int height = box->height;
+            if (step < 3) {
+                for (int at = first; at < 3; at++) {
+                    heights[at] += height;
+                    counts[at]++;
+                }
+                continue;
+            }
+            if (moved != 0) {
+                translate_node_subtree(context->layout, row.node, 0, moved);
+                layout_keep_anchored(context, row.node, false, 0, moved);
+            }
+            if (first > kind) continue;
+            seen += heights[kind] != 0 ? height : 1;
+            int64_t total = heights[kind] != 0 ? heights[kind] : counts[kind];
+            int grown = (int) (extra * seen / total) - moved;
+            if (grown <= 0) continue;
+            moved += grown;
+            for (lxb_dom_node_t *cell = row.node->first_child; cell != NULL;
+                 cell = cell->next) {
+                box = cell->type == LXB_DOM_NODE_TYPE_ELEMENT
+                    && table_cell_row_span(cell) <= 1
+                    ? layout_box_for_node(context->layout, cell) : NULL;
+                if (box == NULL) continue;
+                ComputedStyle own = layout_style_for_node(context, cell,
+                                                          &row.style);
+                if (own.display == DISPLAY_TABLE_CELL)
+                    layout_expand_table_cell(context, cell, &own,
+                                             box->height + grown);
+            }
+            row.style.vertical_align = VERTICAL_BASELINE;
+            layout_expand_table_cell(context, row.node, &row.style,
+                                     height + grown);
+        }
+    }
+    return captions;
+}
+
+/* The outer half of a collapsed table's border is shared with its outer
+   cells: only what is wider than theirs stays with the table, whose padding
+   does not apply. */
+__attribute__((noinline))
+void table_collapse_outer_edges(LayoutContext *context, lxb_dom_node_t *table,
+                                ComputedStyle *style)
+{
+    if (!style->table_border_collapse || style->display != DISPLAY_TABLE)
+        return;
+    style->padding = (StyleEdges) {0, 0, 0, 0};
+    StyleEdges *border = &style->border;
+    if ((border->top | border->right | border->bottom | border->left) == 0)
+        return;
+    FlatItemIterator rows;
+    FlatItem row;
+    flat_iterator_init(&rows, context, table, style);
+    while (flat_iterator_next(&rows, &row)) {
+        if (row.anonymous_text || row.style.display != DISPLAY_TABLE_ROW)
+            continue;
+        StyleEdges cells = {0, 0, 0, 0};
+        bool any = false;
+        for (lxb_dom_node_t *cell = row.node->first_child; cell != NULL;
+             cell = cell->next) {
+            if (cell->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
+            ComputedStyle own = layout_style_for_node(context, cell,
+                                                      &row.style);
+            if (own.display != DISPLAY_TABLE_CELL) continue;
+            if (!any) {
+                cells = own.border;
+                any = true;
+            }
+            cells.right = own.border.right;
+        }
+        if (!any) continue;
+        border->left -= cells.left < border->left ? cells.left : border->left;
+        border->right -= cells.right < border->right
+            ? cells.right : border->right;
+        border->top -= cells.top < border->top ? cells.top : border->top;
+        border->bottom -= cells.bottom < border->bottom
+            ? cells.bottom : border->bottom;
+        return;
     }
 }
 
@@ -915,13 +1063,10 @@ static bool table_measure_rows(LayoutContext *context, lxb_dom_node_t *table,
                                const TableCellPlacement *placements,
                                size_t placement_count, bool has_row_spans)
 {
-    unsigned spacing_x = 0;
-    const StylePaintStack *paint = stylesheet_paint_stack(
-        context->sheet, computed_style_paint_stack_id(table_style));
-    if (!collapsed_geometry && paint != NULL
-        && (paint->components & STYLE_PAINT_COMPONENT_TABLE_SPACING) != 0) {
-        spacing_x = paint->table_spacing_x;
-    }
+    int spacing_x = 0, spacing_y = 0;
+    if (!collapsed_geometry)
+        style_table_spacing(context->sheet, table, table_style, &spacing_x,
+                            &spacing_y);
     FlatItemIterator rows;
     FlatItem row;
     size_t measured_rows = 0;
@@ -950,7 +1095,7 @@ static bool table_measure_rows(LayoutContext *context, lxb_dom_node_t *table,
             uint32_t counter_reads = context->counter_reads;
             table_measure_row(
                 context, row.node, &row.parent_style, available_width,
-                collapsed_geometry, spacing_x, placements, placement_count,
+                collapsed_geometry, (unsigned) spacing_x, placements, placement_count,
                 row_preferred, row_minimum, &row_floors, &row_column_count);
             if (context->cancelled) return false;
             if (!has_row_spans) {
@@ -970,7 +1115,7 @@ static bool table_measure_rows(LayoutContext *context, lxb_dom_node_t *table,
             if (cell.span > limit - cell.column) {
                 cell.span = (uint8_t) (limit - cell.column);
             }
-            int internal = (int) spacing_x * (cell.span - 1);
+            int internal = spacing_x * (cell.span - 1);
             cell.minimum = cell.minimum > internal
                 ? cell.minimum - internal : 0;
             cell.maximum = cell.maximum > internal
@@ -991,7 +1136,6 @@ static bool table_measure_rows(LayoutContext *context, lxb_dom_node_t *table,
         starts |= 1u << placements[i].column;
     }
     for (size_t i = 0; i < *column_count; i++) {
-        if (((starts >> i) & 1u) && minimum[i] < 8) minimum[i] = 8;
         if (preferred[i] < minimum[i]) preferred[i] = minimum[i];
     }
     return true;
@@ -1039,7 +1183,7 @@ static void table_measure_anonymous_row(
             }
             if (authored > wanted) wanted = authored;
         }
-        widths[cells++] = wanted < 8 ? 8 : wanted;
+        widths[cells++] = wanted;
     }
     for (size_t i = 0; i < cells; i++) preferred[i] = widths[i];
     *column_count = cells;
@@ -1092,20 +1236,26 @@ int table_intrinsic_width(LayoutContext *context, lxb_dom_node_t *table,
             budget_free(context->layout->budget, placements);
             return 0;
         }
+        /* Row groups made blocks: one anonymous cell holds them all. */
+        for (lxb_dom_node_t *child = count == 0 ? table->first_child : NULL;
+             child != NULL; child = child->next) {
+            if (child->type != LXB_DOM_NODE_TYPE_ELEMENT
+                || document_node_is_tag(child, LXB_TAG_CAPTION)) continue;
+            int wanted = intrinsic_text_width(context, child, table_style,
+                                              available_width);
+            if (wanted > preferred[0]) preferred[0] = wanted;
+        }
+        if (preferred[0] != 0 && count == 0) count = 1;
     }
     int width = table_style->border.left + table_style->border.right
                 + table_style->padding.left + table_style->padding.right;
     if (collapsed_geometry && count != 0) {
         width += boundaries[0] + boundaries[count];
     } else {
-        const StylePaintStack *paint = stylesheet_paint_stack(
-            context->sheet, computed_style_paint_stack_id(table_style));
-        if (paint != NULL
-            && (paint->components
-                & STYLE_PAINT_COMPONENT_TABLE_SPACING) != 0) {
-            width = layout_add_coordinate(
-                width, (int) paint->table_spacing_x * ((int) count + 1));
-        }
+        int spacing_x, spacing_y;
+        style_table_spacing(context->sheet, table, table_style, &spacing_x,
+                            &spacing_y);
+        width = layout_add_coordinate(width, spacing_x * ((int) count + 1));
     }
     long long grid = table_grid_maximum(preferred, &floors, count,
                                         available_width);
@@ -1123,6 +1273,64 @@ int table_intrinsic_width(LayoutContext *context, lxb_dom_node_t *table,
     return width > available_width ? available_width : width;
 }
 
+/* Spread `room` over `count` columns in proportion to `weight` (cumulative,
+   so the parts sum to `room`), adding each part to `widths`. */
+static void table_spread(int room, const long long weight[16], size_t count,
+                         int widths[16])
+{
+    long long total = 0;
+    for (size_t i = 0; i < count; i++) total += weight[i];
+    if (room <= 0 || total <= 0) return;
+    /* Weights can each approach INT_MAX; keep room * seen in range. */
+    int shift = 0;
+    while ((total >> shift) > INT_MAX) shift++;
+    total = 0;
+    for (size_t i = 0; i < count; i++) total += weight[i] >> shift;
+    if (total <= 0) return;
+    long long seen = 0;
+    int given = 0;
+    for (size_t i = 0; i < count; i++) {
+        seen += weight[i] >> shift;
+        int part = (int) ((long long) room * seen / total);
+        widths[i] = layout_add_coordinate(widths[i], part - given);
+        given = part;
+    }
+}
+
+/* Fits the first row's columns to a fixed table (Chromium's order):
+   percentages shrink to what the other widths leave, and room left over goes
+   to the columns without a width, else to the fixed ones, else to the
+   percentages, in proportion. */
+static void table_fixed_fit(int widths[16], unsigned specified,
+                            unsigned percent, size_t count, int available)
+{
+    long long weight[16] = {0};
+    int fixed = 0, share = 0;
+    unsigned all = (1u << count) - 1u;
+    for (size_t i = 0; i < count; i++) {
+        if (!((specified >> i) & 1u)) continue;
+        int *sum = ((percent >> i) & 1u) != 0 ? &share : &fixed;
+        *sum = layout_add_coordinate(*sum, widths[i]);
+    }
+    int left = available > fixed ? available - fixed : 0;
+    if (share > left) {
+        for (size_t i = 0; i < count; i++) {
+            if (!((percent >> i) & 1u)) continue;
+            weight[i] = widths[i];
+            widths[i] = 0;
+        }
+        table_spread(left, weight, count, widths);
+        return;
+    }
+    unsigned grow = all & ~specified;
+    bool even = grow != 0;
+    if (!even) grow = (specified & ~percent) != 0 ? specified & ~percent
+                                                  : specified;
+    for (size_t i = 0; i < count; i++)
+        weight[i] = !((grow >> i) & 1u) ? 0 : even ? 1 : widths[i];
+    table_spread(left - share, weight, count, widths);
+}
+
 static bool table_fixed_first_row_tracks(
     LayoutContext *context, lxb_dom_node_t *table,
     const ComputedStyle *table_style, int available_width,
@@ -1131,9 +1339,14 @@ static bool table_fixed_first_row_tracks(
     int column_preferred[16] = {0};
     int column_minimum[16] = {0};
     size_t column_constraints = 0;
+    TableColumnFloors floors = {0};
     table_measure_columns(
         context, table, table_style, available_width,
-        column_preferred, column_minimum, NULL, &column_constraints);
+        column_preferred, column_minimum, &floors, &column_constraints);
+    for (size_t i = 0; i < column_constraints && i < 16; i++)
+        if ((floors.percent_columns >> i) & 1u)
+            column_preferred[i] = tilefinch_mul_div_int(
+                available_width, floors.percent[i], 10000);
     FlatItemIterator rows;
     FlatItem row;
     flat_iterator_init(&rows, context, table, table_style);
@@ -1141,12 +1354,12 @@ static bool table_fixed_first_row_tracks(
         if (row.anonymous_text
             || row.style.display != DISPLAY_TABLE_ROW) continue;
         size_t column = 0;
-        bool specified[16] = {false};
+        unsigned specified = 0, percent = floors.percent_columns;
         memset(tracks->widths, 0, sizeof(tracks->widths));
         for (size_t i = 0; i < column_constraints && i < 16; i++) {
             if (column_preferred[i] <= 0) continue;
             tracks->widths[i] = column_preferred[i];
-            specified[i] = true;
+            specified |= 1u << i;
         }
         ComputedStyle row_style = layout_style_for_node(
             context, row.node, &row.parent_style);
@@ -1180,9 +1393,11 @@ static bool table_fixed_first_row_tracks(
                 for (size_t i = 0; i < span; i++) {
                     int next = tilefinch_mul_div_int(
                         authored, (int) i + 1, (int) span);
-                    if (!specified[column + i]) {
+                    unsigned bit = 1u << (column + i);
+                    if ((specified & bit) == 0) {
                         tracks->widths[column + i] = next - seen;
-                        specified[column + i] = true;
+                        specified |= bit;
+                        if (cell_style.width_percent) percent |= bit;
                     }
                     seen = next;
                 }
@@ -1191,35 +1406,8 @@ static bool table_fixed_first_row_tracks(
         }
         if (column_constraints > column) column = column_constraints;
         if (column == 0) return false;
-        int reserved = 0;
-        size_t automatic = 0;
-        for (size_t i = 0; i < column; i++) {
-            if (specified[i]) reserved += tracks->widths[i];
-            else automatic++;
-        }
-        int remaining = available_width > reserved
-                        ? available_width - reserved : 0;
-        int automatic_seen = 0;
-        int pixels_seen = 0;
-        for (size_t i = 0; i < column; i++) {
-            if (specified[i]) continue;
-            automatic_seen++;
-            int pixels = automatic != 0
-                ? tilefinch_mul_div_int(
-                      remaining, automatic_seen, (int) automatic)
-                : 0;
-            tracks->widths[i] = pixels - pixels_seen;
-            pixels_seen = pixels;
-        }
-        if (automatic == 0 && remaining > 0) {
-            int seen = 0;
-            for (size_t i = 0; i < column; i++) {
-                int pixels = tilefinch_mul_div_int(
-                    remaining, (int) i + 1, (int) column);
-                tracks->widths[i] += pixels - seen;
-                seen = pixels;
-            }
-        }
+        table_fixed_fit(tracks->widths, specified, percent & specified,
+                        column, available_width);
         for (size_t i = 0; i < column; i++) {
             if (tracks->widths[i] < 1) tracks->widths[i] = 1;
         }
@@ -1227,30 +1415,6 @@ static bool table_fixed_first_row_tracks(
         return true;
     }
     return false;
-}
-
-/* Spread `room` over `count` columns in proportion to `weight` (cumulative,
-   so the parts sum to `room`), adding each part to `widths`. */
-static void table_spread(int room, const long long weight[16], size_t count,
-                         int widths[16])
-{
-    long long total = 0;
-    for (size_t i = 0; i < count; i++) total += weight[i];
-    if (room <= 0 || total <= 0) return;
-    /* Weights can each approach INT_MAX; keep room * seen in range. */
-    int shift = 0;
-    while ((total >> shift) > INT_MAX) shift++;
-    total = 0;
-    for (size_t i = 0; i < count; i++) total += weight[i] >> shift;
-    if (total <= 0) return;
-    long long seen = 0;
-    int given = 0;
-    for (size_t i = 0; i < count; i++) {
-        seen += weight[i] >> shift;
-        int part = (int) ((long long) room * seen / total);
-        widths[i] = layout_add_coordinate(widths[i], part - given);
-        given = part;
-    }
 }
 
 /* Column percentages cut at 100% in column order (Chromium): a column
@@ -1447,7 +1611,7 @@ const TableTracks *table_tracks_for_table(
     LayoutContext *context, lxb_dom_node_t *table,
     const ComputedStyle *table_style, int available_width)
 {
-    if (table == NULL || table_style == NULL || available_width < 8) {
+    if (table == NULL || table_style == NULL || available_width < 1) {
         return NULL;
     }
     for (size_t i = 0; i < context->table_track_count; i++) {
@@ -1469,13 +1633,12 @@ const TableTracks *table_tracks_for_table(
         .table = table, .available_width = available_width,
         .last_use = ++context->table_track_clock
     };
-    const StylePaintStack *table_paint = stylesheet_paint_stack(
-        context->sheet, computed_style_paint_stack_id(table_style));
-    if (!table_style->table_border_collapse && table_paint != NULL
-        && (table_paint->components
-            & STYLE_PAINT_COMPONENT_TABLE_SPACING) != 0) {
-        tracks->spacing_x = table_paint->table_spacing_x;
-        tracks->spacing_y = table_paint->table_spacing_y;
+    if (!table_style->table_border_collapse) {
+        int spacing_x, spacing_y;
+        style_table_spacing(context->sheet, table, table_style, &spacing_x,
+                            &spacing_y);
+        tracks->spacing_x = (uint8_t) (spacing_x > 255 ? 255 : spacing_x);
+        tracks->spacing_y = (uint8_t) (spacing_y > 255 ? 255 : spacing_y);
     }
     if (!table_build_placements(
             context, table, table_style, &tracks->placements,
@@ -1531,6 +1694,21 @@ const TableTracks *table_tracks_for_table(
     table_distribute(minimum, preferred, &floors, count, grid_available,
                      tracks->widths, &tracks->squeezed);
     return tracks;
+}
+
+/* Rows directly in an ordinary block, such as a `display: block` table: the
+   anonymous table around them is as wide as its columns need. */
+__attribute__((noinline))
+const TableTracks *table_tracks_for_rows(
+    LayoutContext *context, lxb_dom_node_t *node, const ComputedStyle *style,
+    int available_width)
+{
+    ComputedStyle table = *style;
+    table.display = DISPLAY_TABLE;
+    table.padding = table.border = (StyleEdges) {0, 0, 0, 0};
+    table.has_width = table.table_layout_fixed = false;
+    int width = table_intrinsic_width(context, node, &table, available_width);
+    return table_tracks_for_table(context, node, &table, width);
 }
 
 static const TableTracks *table_tracks_for_cell(

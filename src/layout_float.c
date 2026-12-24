@@ -10,6 +10,7 @@ void update_float_band(LineState *line)
     line->layout->performance.float_band_queries++;
     int left = line->base_left;
     int right = line->base_right;
+    line->start_fraction = line->right_fraction = 0;
     for (size_t i = 0; i < line->float_count; i++) {
         line->layout->performance.float_exclusion_probes++;
         const FloatExclusion *exclusion = &line->floats[i];
@@ -18,9 +19,11 @@ void update_float_band(LineState *line)
         if (exclusion->side == FLOAT_LEFT
             && exclusion->right > left) {
             left = exclusion->right;
+            line->start_fraction = exclusion->fraction;
         } else if (exclusion->side == FLOAT_RIGHT
                    && exclusion->x < right) {
             right = exclusion->x;
+            line->right_fraction = exclusion->fraction;
         }
     }
     line->start_x = left;
@@ -120,10 +123,20 @@ void make_float_slot(LineState *line)
     update_float_bounds(line);
 }
 
+/* The open line starts after what is painted so far: a float is not one of
+   its items, and stays in place when text-align moves them. */
+void layout_line_leave_painted(LineState *line)
+{
+    line->command_start = line->layout->count;
+    line->link_start = line->layout->link_count;
+    line->control_start = line->layout->control_count;
+    line->node_box_start = line->layout->node_box_count;
+}
+
 bool layout_place_float(LayoutContext *context, lxb_dom_node_t *node,
                         const ComputedStyle *parent,
                         const ComputedStyle *style, LineState *line,
-                        int containing_height)
+                        int containing_height, int margin_fraction)
 {
     if (context == NULL || node == NULL || parent == NULL || style == NULL
         || line == NULL || style->float_mode == FLOAT_NONE) return false;
@@ -131,7 +144,7 @@ bool layout_place_float(LayoutContext *context, lxb_dom_node_t *node,
     int preceding_line_space = line->right - line->x;
     bool preceding_line = line->line_height != 0 || line->line_height_fixed != 0;
     bool may_share_preceding_line = preceding_line
-        && style->float_mode == FLOAT_RIGHT && style->clear_mode == CLEAR_NONE
+        && style->clear_mode == CLEAR_NONE
         && line->float_count < ACTIVE_FLOAT_LIMIT;
     for (size_t i = 0; may_share_preceding_line && i < line->float_count; i++) {
         if (line->floats[i].top > preceding_line_y) may_share_preceding_line = false;
@@ -146,6 +159,18 @@ bool layout_place_float(LayoutContext *context, lxb_dom_node_t *node,
         && !line->bidi_pipeline_expected && line->bidi_flow == NULL
         && !line->inline_overflow_ellipsis && line->clamp_limit == 0
         && line->atomics != NULL && line->atomics->count < LINE_ATOMIC_LIMIT;
+    if (style->float_mode == FLOAT_LEFT) {
+        /* A left float moves what the open line holds over. Its commands
+           are one range until a float is among them, and the block's own
+           unless an inline element around the float is still open. */
+        continue_line = continue_line && parent->display != DISPLAY_INLINE;
+        for (size_t i = 0; continue_line && i < line->atomics->count; i++)
+            if (line->atomics->entries[i].mode == LINE_ATOMIC_FLOAT)
+                continue_line = false;
+        may_share_preceding_line = continue_line;
+    }
+    bool open_line = preceding_line || line->x != line->start_x;
+    int saved_start = line->start_x;
     int saved_cursor = line->x;
     int saved_cursor_fixed = line->x_fixed;
     bool saved_cursor_valid = line->x_fixed_valid;
@@ -196,12 +221,17 @@ bool layout_place_float(LayoutContext *context, lxb_dom_node_t *node,
         intrinsic_text_widths(
             context, node, parent, containing_width,
             &desired_width, &minimum_width);
+        int filled = layout_ratio_only_item_width(
+            context, node, parent, style, containing_width);
+        if (filled > desired_width) desired_width = filled;
     } else {
         minimum_width = intrinsic_min_text_width(
             context, node, parent, containing_width);
     }
     if (desired_width < minimum_width) desired_width = minimum_width;
-    if (!definite_float_width && desired_width < 8) desired_width = 8;
+    if (!definite_float_width)
+        desired_width = layout_add_coordinate(desired_width,
+            layout_own_margin_extra(context, node, parent, style));
     if (!definite_float_width && desired_width > containing_width) {
         desired_width = containing_width;
     }
@@ -219,8 +249,9 @@ bool layout_place_float(LayoutContext *context, lxb_dom_node_t *node,
         layout_flush_line(line);
         normal_flow_y = line->y;
         continue_line = false;
+        if (style->float_mode == FLOAT_LEFT) may_share_preceding_line = false;
     }
-    /* A right float that fits beside content already on the line belongs
+    /* A float that fits beside content already on the line belongs
        at that line's top (CSS 2.1 9.5.1), not below it. Finalize the inline
        commands first so their alignment cannot move the float's subtree;
        keep the finalized flow cursor for subsequent normal content. */
@@ -229,7 +260,14 @@ bool layout_place_float(LayoutContext *context, lxb_dom_node_t *node,
         update_float_band(line);
     }
     int available = line->right - line->start_x;
-    while (desired_width > available) {
+    int fraction = margin_fraction;
+    if (definite_float_width)
+        fraction += layout_width_fraction(
+            context->sheet, style, style->width, style->width_percent,
+            containing_width, desired_width);
+    while (desired_width > available
+           && (int64_t) (desired_width - available) * 64 + fraction
+                  + line->start_fraction + line->right_fraction > 0) {
         int next_bottom = INT_MAX;
         for (size_t i = 0; i < line->float_count; i++) {
             line->layout->performance.float_exclusion_probes++;
@@ -248,11 +286,13 @@ bool layout_place_float(LayoutContext *context, lxb_dom_node_t *node,
     if (!definite_float_width && desired_width > available) {
         desired_width = available;
     }
-    if (!definite_float_width && desired_width < 8) desired_width = 8;
     int float_x = style->float_mode == FLOAT_RIGHT
         ? line->right - desired_width : line->start_x;
     int float_top = line->y;
     int float_bottom = float_top;
+    if (continue_line && style->float_mode == FLOAT_LEFT) {
+        layout_line_shift(line, desired_width);
+    }
     lxb_dom_node_t *saved_basis_node = context->percentage_basis_node;
     int saved_basis_width = context->percentage_basis_width;
     context->percentage_basis_node = node;
@@ -278,9 +318,16 @@ bool layout_place_float(LayoutContext *context, lxb_dom_node_t *node,
         };
     }
     if (float_bottom <= float_top) float_bottom = float_top + 1;
+    int width = desired_width;
+    fraction = layout_carry_fraction(
+        &width, fraction + (style->float_mode == FLOAT_RIGHT
+                                ? line->right_fraction : line->start_fraction));
     line->floats[line->float_count++] = (FloatExclusion) {
-        .x = float_x,
-        .right = float_x + desired_width,
+        .x = style->float_mode == FLOAT_RIGHT
+            ? float_x + desired_width - width : float_x,
+        .right = style->float_mode == FLOAT_RIGHT
+            ? float_x + desired_width : float_x + width,
+        .fraction = (int8_t) fraction,
         .top = float_top,
         .bottom = float_bottom,
         .side = style->float_mode
@@ -288,9 +335,18 @@ bool layout_place_float(LayoutContext *context, lxb_dom_node_t *node,
     line->y = normal_flow_y;
     update_float_band(line);
     if (continue_line) {
-        line->x = saved_cursor;
-        line->x_fixed = saved_cursor_fixed;
+        int moved = line->start_x - saved_start;
+        line->x = layout_add_coordinate(saved_cursor, moved);
+        line->x_fixed = layout_add_coordinate(saved_cursor_fixed, moved * 64);
         line->x_fixed_valid = saved_cursor_valid;
+    } else {
+        layout_line_leave_painted(line);
+    }
+    /* A float is out of flow: the margins before and after it still collapse
+       (CSS 2.1 8.3.1), unless a line it ended or its row keeps them apart. */
+    if (open_line || line->y != preceding_line_y) {
+        line->first_inline_block_collapses_top = false;
+        if (line->block_margin != NULL) line->block_margin->valid = false;
     }
     return true;
 }

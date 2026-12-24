@@ -1,0 +1,15 @@
+diff --git a/source/lexbor/html/interface.c b/source/lexbor/html/interface.c
+--- a/source/lexbor/html/interface.c
++++ b/source/lexbor/html/interface.c
+@@ -146,6 +146,11 @@ lxb_html_interface_destroy(lxb_dom_interface_t *intrfc)
+                     return lxb_dom_element_interface_destroy(intrfc);
+                 }
+             }
++            else if (node->ns >= LXB_NS__LAST_ENTRY) {
++                /* A namespace the document interned: its ID is a pointer,
++                   not a column of the table. The create path agrees. */
++                return lxb_dom_element_interface_destroy(intrfc);
++            }
+             else {
+                 return lxb_html_interface_res_destructor[node->local_name][node->ns](intrfc);
+             }

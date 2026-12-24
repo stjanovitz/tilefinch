@@ -23,6 +23,10 @@ typedef struct {
     const char *source;
     uint32_t source_length;
     uint32_t paragraph_byte_start;
+    /* Every element's generated text is one retained string, so its words
+       are told apart by the order they are laid out in: up to `noted`. */
+    uint32_t noted;
+    bool generated;
 } LayoutBidiSourceSpan;
 
 typedef struct {
@@ -44,6 +48,7 @@ typedef struct {
     int32_t logical_end_fixed;
     int32_t pending_dx;
     uint16_t unit;
+    uint8_t pseudo;
     uint8_t laid_out;
     uint8_t pending_translate;
 } LayoutBidiAtomic;
@@ -226,6 +231,38 @@ static bool bidi_append_control(LayoutBidiFlow *flow, uint32_t codepoint)
     return length != 0 && bidi_append_bytes(flow, encoded, length, false);
 }
 
+static bool bidi_append_atomic(LayoutBidiFlow *flow, lxb_dom_node_t *node,
+                               PseudoElement pseudo)
+{
+    if (flow->atomic_count == LAYOUT_BIDI_ATOMIC_LIMIT
+        || flow->byte_count > UINT32_MAX) {
+        flow->truncated = true;
+        return false;
+    }
+    LayoutBidiAtomic *atomic = &flow->atomics[flow->atomic_count++];
+    atomic->node = node;
+    atomic->pseudo = (uint8_t) pseudo;
+    atomic->paragraph_byte_start = (uint32_t) flow->byte_count;
+    return bidi_append_control(flow, 0xfffcu);
+}
+
+/* The bullet or bracket a rule puts beside the text is part of the line.
+   Left out, its width was shared among the line's spaces. */
+static bool bidi_append_generated(LayoutBidiFlow *flow, lxb_dom_node_t *node,
+                                  const ComputedStyle *style,
+                                  PseudoElement pseudo)
+{
+    size_t length = 0;
+    bool atomic = false;
+    const char *text = layout_generated_line_text(
+        flow->context, node, style, pseudo, &length, &atomic);
+    if (atomic) return bidi_append_atomic(flow, node, pseudo);
+    if (text == NULL || length == 0) return true;
+    if (!bidi_append_bytes(flow, text, length, true)) return false;
+    flow->spans[flow->span_count - 1u].generated = true;
+    return true;
+}
+
 static bool bidi_flatten(LayoutBidiFlow *flow, lxb_dom_node_t *node,
                          const ComputedStyle *parent, bool root,
                          unsigned depth)
@@ -285,21 +322,17 @@ static bool bidi_flatten(LayoutBidiFlow *flow, lxb_dom_node_t *node,
     if ((first != 0 && !bidi_append_control(flow, first))
         || (second != 0 && !bidi_append_control(flow, second))) return false;
     if (!root && bidi_atomic_inline_node(node, &style)) {
-        if (flow->atomic_count == LAYOUT_BIDI_ATOMIC_LIMIT
-            || flow->byte_count > UINT32_MAX) {
-            flow->truncated = true;
-            return false;
-        }
-        LayoutBidiAtomic *atomic = &flow->atomics[flow->atomic_count++];
-        atomic->node = node;
-        atomic->paragraph_byte_start = (uint32_t) flow->byte_count;
-        if (!bidi_append_control(flow, 0xfffcu)) return false;
+        if (!bidi_append_atomic(flow, node, PSEUDO_NONE)) return false;
     } else {
+        if (!bidi_append_generated(flow, node, &style, PSEUDO_BEFORE))
+            return false;
         for (lxb_dom_node_t *child = node->first_child; child != NULL;
              child = child->next) {
             if (!bidi_flatten(flow, child, &style, false, depth + 1u))
                 return false;
         }
+        if (!bidi_append_generated(flow, node, &style, PSEUDO_AFTER))
+            return false;
     }
     return (second_last == 0 || bidi_append_control(flow, second_last))
         && (last == 0 || bidi_append_control(flow, last));
@@ -585,6 +618,7 @@ static void bidi_charge_us(LayoutContext *context, uint64_t started_us,
 LayoutBidiFlow *layout_bidi_flow_create(LayoutContext *context,
                                          lxb_dom_node_t *node,
                                          const ComputedStyle *style,
+                                         const char *text, size_t length,
                                          bool *attempted)
 {
     if (attempted != NULL) *attempted = false;
@@ -598,7 +632,9 @@ LayoutBidiFlow *layout_bidi_flow_create(LayoutContext *context,
             && context->sheet->has_bidi_declarations);
     if (!authored_bidi && !possible_bidi)
         return NULL;
-    if (!authored_bidi && context->bidi_prepared
+    if (!authored_bidi && text != NULL
+        && !text_bidi_maybe_needed(text, length)) return NULL;
+    if (!authored_bidi && text == NULL && context->bidi_prepared
         && !context->bidi_direction_change_possible
         && !bidi_node_contains_rtl_text(context, node))
         return NULL;
@@ -607,8 +643,9 @@ LayoutBidiFlow *layout_bidi_flow_create(LayoutContext *context,
     size_t budget_before = context->layout->budget->current;
     size_t nodes = 0, bytes = 0;
     bool limited = false;
-    if (!authored_bidi) context->layout->performance.bidi_subtree_scans++;
-    if (!authored_bidi
+    if (!authored_bidi && text == NULL)
+        context->layout->performance.bidi_subtree_scans++;
+    if (!authored_bidi && text == NULL
         && !bidi_scan_inline_subtree(
                context, node, style, true, 0, &nodes, &bytes, &limited)) {
         if (limited) {
@@ -628,7 +665,10 @@ LayoutBidiFlow *layout_bidi_flow_create(LayoutContext *context,
     }
     flow->budget = context->layout->budget;
     flow->context = context;
-    if (!bidi_flatten(flow, node, style, true, 0) || flow->truncated
+    bool gathered = text != NULL
+        ? bidi_append_bytes(flow, text, length, true)
+        : bidi_flatten(flow, node, style, true, 0);
+    if (!gathered || flow->truncated
         || flow->byte_count == 0) {
         if (flow->truncated)
             context->layout->performance.bidi_limit_degradations++;
@@ -1131,11 +1171,15 @@ void layout_bidi_note_text_command(LineState *line, size_t command_index,
     uintptr_t wanted = (uintptr_t) text;
     if (wanted > UINTPTR_MAX - length) return;
     for (size_t i = 0; i < flow->span_count; i++) {
-        const LayoutBidiSourceSpan *span = &flow->spans[i];
+        LayoutBidiSourceSpan *span = &flow->spans[i];
         uintptr_t start = (uintptr_t) span->source;
         if (start > UINTPTR_MAX - span->source_length
             || wanted < start || wanted + length > start + span->source_length)
             continue;
+        if (span->generated) {
+            if (wanted - start < span->noted) continue;
+            span->noted = (uint32_t) (wanted - start + length);
+        }
         size_t paragraph_byte = span->paragraph_byte_start + wanted - start;
         size_t unit_start = bidi_unit_at_byte(flow, paragraph_byte);
         size_t unit_end = bidi_unit_at_byte(flow, paragraph_byte + length);
@@ -1153,6 +1197,7 @@ void layout_bidi_note_text_command(LineState *line, size_t command_index,
 }
 
 void layout_bidi_note_atomic(LineState *line, lxb_dom_node_t *node,
+                             PseudoElement pseudo,
                              size_t command_start, size_t link_start,
                              size_t control_start, size_t node_box_start,
                              size_t previous_line_command_start,
@@ -1160,10 +1205,13 @@ void layout_bidi_note_atomic(LineState *line, lxb_dom_node_t *node,
 {
     if (line == NULL || line->bidi_flow == NULL || line->layout == NULL
         || node == NULL) return;
+    /* Generated text broken across lines cannot move as one piece. */
+    if (pseudo != PSEUDO_NONE && command_start < line->command_start) return;
     LayoutBidiFlow *flow = line->bidi_flow;
     for (size_t i = 0; i < flow->atomic_count; i++) {
         LayoutBidiAtomic *atomic = &flow->atomics[i];
-        if (atomic->node != node || atomic->laid_out) continue;
+        if (atomic->node != node || atomic->pseudo != pseudo
+            || atomic->laid_out) continue;
         if (command_start > UINT32_MAX || line->layout->count > UINT32_MAX
             || link_start > UINT32_MAX
             || line->layout->link_count > UINT32_MAX
@@ -1419,6 +1467,26 @@ static void bidi_command_insert(LayoutDocument *layout,
     layout->bidi_command_count++;
 }
 
+/* Whether the space `unit` between commands has a width: the ones after the
+   first of a run, even from other elements, collapse into it. */
+static bool bidi_gap_takes_room(const LayoutBidiFlow *flow,
+                                size_t line_command_start,
+                                size_t line_command_end, size_t unit_start,
+                                size_t unit)
+{
+    const TextBidiUnit *units = text_bidi_paragraph_units(flow->paragraph);
+    if (bidi_command_for_unit(flow, line_command_start, line_command_end,
+                              unit) != NULL) return false;
+    while (unit-- > unit_start) {
+        uint32_t codepoint = units[unit].codepoint;
+        if (font_codepoint_default_ignorable(codepoint)) continue;
+        return codepoint != ' '
+            || bidi_command_for_unit(flow, line_command_start,
+                                     line_command_end, unit) != NULL;
+    }
+    return true;
+}
+
 bool layout_bidi_resolve_line(LineState *line)
 {
     if (line == NULL || line->bidi_flow == NULL || line->layout == NULL
@@ -1464,6 +1532,10 @@ bool layout_bidi_resolve_line(LineState *line)
     (void) run_count;
     const TextBidiUnit *units = text_bidi_paragraph_units(flow->paragraph);
     int pen_fixed = layout_fixed_from_integer(line->start_x);
+    int marker_fixed = line->marker_start >= line->command_start
+        ? layout_fixed_from_integer(line->marker_room) : 0;
+    if (!line->direction_rtl)
+        pen_fixed = layout_fixed_add(pen_fixed, marker_fixed);
     int old_end = line->x_fixed_valid ? line->x_fixed
         : layout_fixed_from_integer(line->x);
     int64_t mapped_width_fixed = 0;
@@ -1478,24 +1550,30 @@ bool layout_bidi_resolve_line(LineState *line)
         LayoutBidiAtomic *atomic = &flow->atomics[i];
         atomic->pending_translate = 0;
         int left = 0, right = 0;
+        int advance = atomic->logical_end_fixed
+                      - atomic->logical_start_fixed;
         if (bidi_atomic_for_unit(
-                flow, line->command_start, line_end, atomic->unit) == atomic
-            && bidi_atomic_bounds(line->layout, atomic, &left, &right)) {
-            int advance = atomic->logical_end_fixed
-                          - atomic->logical_start_fixed;
+                flow, line->command_start, line_end, atomic->unit) != atomic)
+            continue;
+        if (bidi_atomic_bounds(line->layout, atomic, &left, &right)) {
             mapped_width_fixed += advance > 0
                 ? advance : (int64_t) (right - left) * 64;
+        } else if (atomic->pseudo != PSEUDO_NONE && advance > 0) {
+            mapped_width_fixed += advance;
         }
     }
     int64_t original_spacing_fixed = (int64_t) old_end - pen_fixed
                                      - mapped_width_fixed;
+    if (line->direction_rtl) original_spacing_fixed -= marker_fixed;
     if (original_spacing_fixed < 0) original_spacing_fixed = 0;
     int64_t spacing_weight_total = 0;
     size_t spacing_count = 0;
     for (size_t i = 0; i < unit_count; i++) {
         size_t logical = flow->visual_order[i];
         uint32_t codepoint = units[logical].shaped_codepoint;
-        if (codepoint != ' ' && codepoint != 0x00a0u) continue;
+        if ((codepoint != ' ' && codepoint != 0x00a0u)
+            || !bidi_gap_takes_room(flow, line->command_start, line_end,
+                                    unit_start, logical)) continue;
         const LayoutBidiFlowCommand *spacing_map =
             bidi_nearest_command_for_unit(
                 flow, line->command_start, line_end, unit_start,
@@ -1516,10 +1594,14 @@ bool layout_bidi_resolve_line(LineState *line)
             flow, line->command_start, line_end, logical);
         if (atomic != NULL) {
             int left = 0, right = 0;
-            if (!bidi_atomic_bounds(line->layout, atomic, &left, &right))
-                continue;
             int advance = atomic->logical_end_fixed
                           - atomic->logical_start_fixed;
+            if (!bidi_atomic_bounds(line->layout, atomic, &left, &right)) {
+                /* Generated blanks paint nothing and still take room. */
+                if (atomic->pseudo != PSEUDO_NONE && advance > 0)
+                    pen_fixed = layout_fixed_add(pen_fixed, advance);
+                continue;
+            }
             int leading = layout_fixed_from_integer(left)
                           - atomic->logical_start_fixed;
             if (advance <= 0) {
@@ -1540,7 +1622,9 @@ bool layout_bidi_resolve_line(LineState *line)
         uint32_t codepoint = units[logical].shaped_codepoint;
         if (font_codepoint_default_ignorable(codepoint)) continue;
         if (map == NULL) {
-            if (codepoint == ' ' || codepoint == 0x00a0u) {
+            if ((codepoint == ' ' || codepoint == 0x00a0u)
+                && bidi_gap_takes_room(flow, line->command_start, line_end,
+                                       unit_start, logical)) {
                 const LayoutBidiFlowCommand *spacing_map =
                     bidi_nearest_command_for_unit(
                         flow, line->command_start, line_end, unit_start,
@@ -1654,6 +1738,8 @@ bool layout_bidi_resolve_line(LineState *line)
         last_map = map;
         i += sequence_units - 1u;
     }
+    if (line->direction_rtl)
+        pen_fixed = layout_fixed_add(pen_fixed, marker_fixed);
     int difference = pen_fixed - old_end;
     if (!flow->shaped_width_free
         && (difference > 2 * 64 || difference < -2 * 64)) {
@@ -1742,6 +1828,8 @@ bool layout_bidi_resolve_line(LineState *line)
     line->x_fixed = pen_fixed;
     line->x = layout_fixed_ceil(pen_fixed);
     line->x_fixed_valid = true;
+    if (line->direction_rtl && !line->marker_outside)
+        layout_line_marker_mirror(line, line->x);
     line->layout->performance.bidi_us +=
         tilefinch_platform_monotonic_time_us() - started_us;
     return true;

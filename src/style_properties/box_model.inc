@@ -87,9 +87,7 @@ static bool style_parse_margin_component(const Stylesheet *sheet,
     *automatic = style_length_is_auto(sheet, text, length);
     *percentage = false;
     if (*automatic) { *value = 0; return true; }
-    *value = style_parse_length(
-        sheet, text, length, INT_MIN, percentage);
-    return *value != INT_MIN;
+    return style_parse_margin_length(sheet, text, length, value, percentage);
 }
 
 static bool style_property_margin(const StylePropertyParse *parse)
@@ -530,8 +528,8 @@ static bool style_property_border_color(const StylePropertyParse *parse)
         size_t length = strlen(resolved);
         while (count < 4 && style_next_top_level_token(
                    resolved, length, &cursor, &at, &end)) {
-            if (!style_parse_color_with_alpha(sheet, resolved + at, end - at,
-                                              &colors[count], &alphas[count]))
+            if (!style_parse_border_color(sheet, resolved + at, end - at,
+                                          &colors[count], &alphas[count]))
                 return true;
             count++;
         }
@@ -553,7 +551,7 @@ static bool style_property_border_color(const StylePropertyParse *parse)
     }
             uint32_t color = 0;
         uint8_t alpha = 255;
-        if (style_parse_color_with_alpha(
+        if (style_parse_border_color(
                 sheet, value, value_length, &color, &alpha)) {
             uint64_t visuals = 0;
             if (span_equal(name, name_length, "border-top-color")) {
@@ -708,30 +706,34 @@ static bool style_property_border_style(const StylePropertyParse *parse)
     const char *name = parse->name;
     size_t name_length = parse->name_length;
     uint64_t visual_mask = 0;
-    bool shorthand = span_equal(name, name_length, "border-style");
-    if (!shorthand && count != 1) return true;
-    if (span_equal(name, name_length, "border-top-style")) {
+    /* The tail of the name picks the sides; the logical ones follow the
+       physical mapping of the logical widths. */
+    static const struct { const char *name; uint8_t sides, count; } targets[] = {
+        {"border-style", 15u, 4u}, {"border-top-style", 1u, 1u},
+        {"border-right-style", 2u, 1u}, {"border-bottom-style", 4u, 1u},
+        {"border-left-style", 8u, 1u}, {"border-block-style", 5u, 2u},
+        {"border-inline-style", 10u, 2u}, {"border-block-start-style", 1u, 1u},
+        {"border-block-end-style", 4u, 1u}, {"border-inline-start-style", 8u, 1u},
+        {"border-inline-end-style", 2u, 1u}
+    };
+    size_t target = 0, targets_count = sizeof(targets) / sizeof(targets[0]);
+    while (target < targets_count
+           && !span_equal(name, name_length, targets[target].name)) target++;
+    if (target == targets_count || count > targets[target].count) return true;
+    if (targets[target].sides == 10u) {
+        /* Written start then end: left then right. */
+        sides[STYLE_BORDER_LEFT] = values[0];
+        sides[STYLE_BORDER_RIGHT] = values[count - 1];
+    } else if (targets[target].sides == 5u) {
+        sides[STYLE_BORDER_BOTTOM] = values[count - 1];
+    } else if (targets[target].count == 1u) {
+        for (unsigned side = 0; side < 4u; side++) sides[side] = values[0];
+    }
+    for (unsigned side = 0; side < STYLE_BORDER_SIDE_COUNT; side++) {
+        if ((targets[target].sides & (1u << side)) == 0) continue;
         computed_style_set_border_line(
-            parse->style, STYLE_BORDER_TOP, sides[0]);
-        visual_mask = S2_BORDER_LINE_TOP;
-    } else if (span_equal(name, name_length, "border-right-style")) {
-        computed_style_set_border_line(
-            parse->style, STYLE_BORDER_RIGHT, sides[0]);
-        visual_mask = S2_BORDER_LINE_RIGHT;
-    } else if (span_equal(name, name_length, "border-bottom-style")) {
-        computed_style_set_border_line(
-            parse->style, STYLE_BORDER_BOTTOM, sides[0]);
-        visual_mask = S2_BORDER_LINE_BOTTOM;
-    } else if (span_equal(name, name_length, "border-left-style")) {
-        computed_style_set_border_line(
-            parse->style, STYLE_BORDER_LEFT, sides[0]);
-        visual_mask = S2_BORDER_LINE_LEFT;
-    } else {
-        for (unsigned side = 0; side < STYLE_BORDER_SIDE_COUNT; side++) {
-            computed_style_set_border_line(
-                parse->style, (StyleBorderSide) side, sides[side]);
-        }
-        visual_mask = S2_BORDER_LINE_ALL;
+            parse->style, (StyleBorderSide) side, sides[side]);
+        visual_mask |= S2_BORDER_LINE_TOP << side;
     }
     *parse->mask_high |= visual_mask;
     return true;

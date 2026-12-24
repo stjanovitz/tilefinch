@@ -177,8 +177,9 @@ endif()
 # nested CMake cache otherwise remembers arguments removed by the parent.
 set(_curl_zlib_args "-UZLIB_INCLUDE_DIR" "-UZLIB_LIBRARY")
 if(TILEFINCH_PSP_SECTIONED_ZLIB)
-    # Match zlib 1.3.1-8 from PSPDEV, including Release optimization.
-    # Only section placement changes; the linker drops unreferenced APIs.
+    # Match zlib 1.3.1-8 from PSPDEV, including Release optimization, but
+    # for the compressor (PspZlibEncoderSize.cmake) and section placement;
+    # the linker drops unreferenced APIs.
     set(_zlib_prefix "${CMAKE_CURRENT_BINARY_DIR}/psp-transport/zlib")
     set(ZLIB_INCLUDE_DIR "${_zlib_prefix}/include")
     set(ZLIB_LIBRARY "${_zlib_prefix}/build/libz.a")
@@ -192,6 +193,7 @@ if(TILEFINCH_PSP_SECTIONED_ZLIB)
         CMAKE_ARGS
             "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}"
             "-DCMAKE_BUILD_TYPE=Release"
+            "-DCMAKE_PROJECT_INCLUDE=${CMAKE_CURRENT_SOURCE_DIR}/cmake/PspZlibEncoderSize.cmake"
             "-DCMAKE_C_FLAGS=-ffunction-sections -fdata-sections${_transport_prefix_map_flags}"
             "-DBUILD_SHARED_LIBS=OFF"
             "-DZLIB_BUILD_EXAMPLES=OFF"

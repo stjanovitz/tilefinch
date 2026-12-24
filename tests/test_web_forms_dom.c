@@ -299,6 +299,7 @@ int main(int argc, char **argv)
         const char *body;
     } probes[] = {
         {"custom-element-connection", "<div id=host></div>"},
+        {"custom-element-define", "<div id=host></div>"},
         {"control-state-capacity", "<div id=host></div>"},
         {"secondary-documents", "<div id=host></div>"},
         {"document-names", "<div id=host></div>"},
@@ -345,6 +346,15 @@ int main(int argc, char **argv)
         {"source-url", "<base href='/assets/'><div id=host></div>"
          "<script src='data:text/javascript,globalThis.scriptSource%3D"
          "document.currentScript.src'></script>"},
+        /* Elements the parser adds after their definition are upgraded no
+           later than the next definition of any name. */
+        {"parsed-after-define",
+         "<div id=host></div><script>globalThis.seen=[];"
+         "customElements.define('y-a',class extends HTMLElement{"
+         "connectedCallback(){seen.push(this.id)}})</script>"
+         "<y-a id=a1></y-a><section><y-a id=a2></y-a></section>"
+         "<script>customElements.define('y-z',class extends HTMLElement{});"
+         "globalThis.afterDefine=seen.join()</script><y-a id=a3></y-a>"},
         {"removed-body",
          "<div id=a>before</div><script>globalThis.removedBody = document.body;"
          "document.body.remove();globalThis.afterRemove = String(document.body)"

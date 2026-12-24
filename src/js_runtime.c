@@ -364,6 +364,11 @@ static bool runtime_create_engine(ScriptRuntime *host, Budget *budget,
                  "could not initialize WebAssembly bindings");
         return false;
     }
+    if (!js_collation_install(host->context)) {
+        snprintf(result->error, sizeof(result->error),
+                 "could not initialize string collation");
+        return false;
+    }
     clock->context_ready_ns = js_rt_monotonic_time_ns();
     return true;
 }

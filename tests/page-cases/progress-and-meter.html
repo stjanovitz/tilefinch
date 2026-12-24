@@ -1,0 +1,5 @@
+<!doctype html><meta name=viewport content="width=device-width"><style>body{margin:8px;font:16px Arial}p{margin:6px 0}.c{appearance:none;height:8px;width:100%;background:#eee;border:0;border-radius:4px}.d{width:120px;height:20px}.b{display:block;width:100%}</style>
+<p>a <progress id=a value=.4></progress> b <progress id=b max=100 value=70>70%</progress> c <progress id=c>loading</progress></p>
+<p>m <meter id=d value=.6></meter> <meter id=e min=0 max=10 low=3 high=7 optimum=9 value=2>2</meter> <meter id=f max=10 low=3 high=7 optimum=9 value=5></meter> <meter id=g value=0></meter></p>
+<p><progress id=h class=c value=.5></progress></p><p><progress id=i class=d value=.5></progress> <progress id=j style="accent-color:red" value=1></progress></p><progress id=k class=b max=0 value=3></progress><div style="display:flex"><progress id=l style="flex:1" value=.25></progress><b>x</b></div>
+<script>R=[].map.call(document.querySelectorAll('[id]'),function(e){var r=e.getBoundingClientRect();return [e.id,r.x,r.y,r.width,r.height,e.value,e.max,e.position].map(function(v){return typeof v=='number'?Math.round(v*100)/100:v}).join(' ')}).join('\n')</script>

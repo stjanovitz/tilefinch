@@ -369,10 +369,10 @@ static bool navigation_viewport_images_due(const NavigationSession *session)
         && (page->deferred_image_targets == NULL
             || (page->deferred_images_from_viewport
                 && page->viewport_images_moved)
-            /* A queue at rest, holding what has no box yet, can wait for the
-               reader for as long as the page is open. */
-            || ((page->image_reveal_look || page->noscript_look)
-                && !page->image_continuation_pending))
+            /* A queue at rest, holding what has no box yet or what the
+               bounds refused, can wait for the reader for as long as the
+               page is open. */
+            || !page->image_continuation_pending)
         && !script_runtime_has_pending_mutations(page->runtime)
         && (page->image_reveal_look || page->noscript_look
             || images_admission_scarce(&page->images, session->maximum_images,
@@ -1394,6 +1394,17 @@ static void navigation_replan_retired_document_images(
     page->image_continuation_pending = true;
 }
 
+/* Whether an element got a picture since the counts were taken. A further
+   element of a picture the page already holds joins the table as an alias
+   and loads nothing. */
+static bool navigation_images_arrived(const ImageResources *images,
+                                      size_t loaded_before,
+                                      size_t count_before)
+{
+    return images->stats.loaded > loaded_before
+        || images->count > count_before;
+}
+
 static bool navigation_run_deferred_image(NavigationSession *session)
 {
     NavigationPage *page = &session->page;
@@ -1576,7 +1587,8 @@ static bool navigation_run_deferred_image(NavigationSession *session)
     session->images = &page->images;
     navigation_ensure_layout_reuse(session);
     layout_reuse_cache_update_images(page->layout_reuse, &page->images);
-    if (added != 0) {
+    if (navigation_images_arrived(&page->images, loaded_before,
+                                  image_count)) {
         navigation_image_event(session, "deferred-added", added,
                                (size_t) status);
         if (page->deferred_image_publication_age == 0)
@@ -1644,11 +1656,42 @@ static size_t navigation_image_quota_room(size_t maximum)
     return maximum - maximum / 4u;
 }
 
+/* How far below its place in the document the reader sees paint [start, end)
+   of `layout`: a fixed layer shows at its place on the screen, however far
+   down the document it was laid out, and a sticky one at its offset. */
+static int64_t navigation_shown_shift(const NavigationSession *session,
+                                      const LayoutDocument *layout,
+                                      size_t start, size_t end)
+{
+    if (layout->fixed_count == 0 && layout->sticky_count == 0) return 0;
+    const NavigationEntry *entry = navigation_current(session);
+    int scroll_y = entry == NULL ? 0 : entry->scroll_y;
+    for (size_t r = 0; r < layout->fixed_count; r++) {
+        const FixedRange *range = &layout->fixed_ranges[r];
+        if (start < range->command_start || end > range->command_end) continue;
+        int64_t top = range->from_bottom
+            ? (int64_t) session->viewport.css_height - range->inset
+                - range->height
+            : range->inset;
+        return scroll_y + top - range->origin_y;
+    }
+    int shift = 0;
+    for (size_t r = 0; r < layout->sticky_count; r++) {
+        const StickyRange *range = &layout->sticky_ranges[r];
+        if (start < range->command_start || end > range->command_end) continue;
+        int offset = layout_sticky_offset(layout, range, scroll_y,
+                                          session->viewport.css_height);
+        if (offset > shift || (shift <= 0 && offset < shift)) shift = offset;
+    }
+    return shift;
+}
+
 /* Removes tracked images far from the reader to make room for `slots` entries
    and for bytes. Only an image whose box does not depend on its resource is
    removed (a slot naming its node), so the page cannot shift under the reader,
-   and none of a fixed layer, which paints at any scroll. Entries of retired
-   elements have no use at all and go first. */
+   and none of a fixed layer, which paints at any scroll; a sticky layer's
+   count where the reader sees them. Entries of retired elements have no use
+   at all and go first. */
 void navigation_evict_far_images(
     NavigationSession *session, int64_t band_top, int64_t band_bottom,
     size_t slots)
@@ -1671,7 +1714,9 @@ void navigation_evict_far_images(
             || command->image < images->items
             || command->image >= images->items + previous_count) continue;
         size_t at = (size_t) (command->image - images->items);
-        int64_t top = command->y, bottom = top + command->height;
+        int64_t top = command->y + navigation_shown_shift(
+            session, layout, i, i + 1u);
+        int64_t bottom = top + command->height;
         bool fixed = false;
         for (size_t r = 0; !fixed && r < layout->fixed_count; r++)
             fixed = i >= layout->fixed_ranges[r].command_start
@@ -1732,8 +1777,10 @@ static void navigation_queue_revealed_visuals(
                                             target->source, target->pseudo);
         if (held != NULL) continue;
         const LayoutNodeBox *box = layout_box_for_node(layout, target->node);
-        if (box == NULL || (int64_t) box->y + box->height <= band_top
-            || box->y >= band_bottom) continue;
+        if (box == NULL) continue;
+        int64_t top = box->y + navigation_shown_shift(
+            session, layout, box->command_start, box->command_end);
+        if (top + box->height <= band_top || top >= band_bottom) continue;
         if (count == NAVIGATION_VIEWPORT_IMAGE_BATCH) {
             *more = true;
             break;
@@ -1823,10 +1870,16 @@ static void navigation_admit_viewport_images(NavigationSession *session)
             place.x = fragment->x;
             place.y = fragment->y;
         }
-        int64_t top = box->y, bottom = top + box->height;
-        if (box->node == NULL || bottom <= band_top || top >= band_bottom
+        if (box->node == NULL
             || box->node->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
         bool document_image = document_node_is_tag(box->node, LXB_TAG_IMG);
+        int64_t top = box->y;
+        if (i < boxes && (document_image
+                || document_node_is_tag(box->node, LXB_TAG_SVG)))
+            top += navigation_shown_shift(session, &page->layout,
+                                          box->command_start, box->command_end);
+        int64_t bottom = top + box->height;
+        if (bottom <= band_top || top >= band_bottom) continue;
         /* An unfilled placeholder's <noscript> image, an <img> taking one
            or an empty box painting one, only once the reader has settled
            (navigation_noscript_images_advance). */
@@ -2047,7 +2100,8 @@ static NavigationBackgroundWorkOutcome navigation_load_visual_batch(
     session->images = &page->images;
     navigation_ensure_layout_reuse(session);
     layout_reuse_cache_update_images(page->layout_reuse, &page->images);
-    if (loaded && page->images.stats.loaded > loaded_before) {
+    if (loaded && navigation_images_arrived(&page->images, loaded_before,
+                                            image_count)) {
         session->performance.background_images_loaded +=
             page->images.stats.loaded - loaded_before;
         page->visual_image_publication_pending = true;
@@ -2223,7 +2277,7 @@ static NavigationBackgroundWorkOutcome navigation_image_scan_turn(NavigationSess
     } else {
         session->performance.background_images_loaded = SIZE_MAX;
     }
-    if (added != 0) {
+    if (navigation_images_arrived(images, loaded_before, image_count)) {
         navigation_image_trigger_note(session, "scan");
         session->page.relayout_dom_unchanged = true;
         bool relaid = navigation_relayout(session);

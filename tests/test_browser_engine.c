@@ -628,7 +628,8 @@ int main(int argc, char **argv)
         return test_embedder_canvas_2d_limits(false)
             || test_embedder_canvas_2d_limits(true);
     if (argc == 2 && strcmp(argv[1], "--dynamic-map-only") == 0)
-        return test_dynamic_map_surface() || test_pointer_transparent_map_layer();
+        return test_dynamic_map_surface() || test_pointer_transparent_map_layer()
+            || test_hidden_layer_passes_presses();
     if (argc == 2 && strcmp(argv[1], "--scroll-after-growth-only") == 0)
         return test_scroll_after_document_growth();
     if (argc == 2 && strcmp(argv[1], "--layout-jump-only") == 0)
@@ -760,6 +761,7 @@ int main(int argc, char **argv)
             || test_youtube_interrupted_details()
             || test_youtube_results_player_handoff()
             || test_youtube_interrupted_playlist()
+            || test_youtube_suggestion_queue()
             || test_youtube_signout_retires_ready_recommendations() || test_youtube_provider_layout_states()
             || test_youtube_system_language()
             || test_youtube_filters_and_chapters() || test_youtube_watch_timestamps();
@@ -988,6 +990,7 @@ int main(int argc, char **argv)
     CHECK(test_page_arrow_default_action() == 0);
     CHECK(test_dynamic_map_surface() == 0);
     CHECK(test_pointer_transparent_map_layer() == 0);
+    CHECK(test_hidden_layer_passes_presses() == 0);
     CHECK(test_text_content_does_not_retain_scratch() == 0);
     CHECK(test_script_focus_adoption() == 0);
     CHECK(test_late_script_text_focus_adoption() == 0);
@@ -1084,6 +1087,7 @@ int main(int argc, char **argv)
     CHECK(test_stylesheet_admission_takes_reuse_memory() == 0);
     CHECK(test_inert_attribute_geometry_snapshot_reuse() == 0);
     CHECK(test_hidden_subtree_geometry_snapshot_reuse() == 0);
+    CHECK(test_boxless_and_split_element_geometry() == 0);
     CHECK(test_geometry_read_proofs() == 0);
     CHECK(test_generated_expression_attribute_invalidates_geometry() == 0);
     CHECK(test_counter_class_toggle_geometry() == 0);
@@ -1162,6 +1166,7 @@ int main(int argc, char **argv)
     CHECK(test_youtube_interrupted_details() == 0);
     CHECK(test_youtube_results_player_handoff() == 0);
     CHECK(test_youtube_interrupted_playlist() == 0);
+    CHECK(test_youtube_suggestion_queue() == 0);
     CHECK(test_youtube_history_reordered_results() == 0);
     CHECK(test_youtube_history_keeps_duplicate_playlist_occurrence() == 0);
     CHECK(test_youtube_refresh_does_not_own_a_later_search_edit() == 0);

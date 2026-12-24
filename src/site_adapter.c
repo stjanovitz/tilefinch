@@ -515,7 +515,7 @@ bool site_adapter_reader_css(
     }
 
     const char *family = font == SITE_ADAPTER_READER_FONT_SERIF
-        ? "serif" : "sans-serif";
+        ? "Georgia,serif" : "DejaVu Sans,sans-serif";
     char base[3072];
     int length = snprintf(
         base, sizeof(base),
@@ -594,7 +594,7 @@ bool site_adapter_reader_css(
         "{content:\"-\\a0\"!important}"
         "[data-tilefinch-reader-root] details:not([open])>:not(summary)"
         "{display:none!important}"
-        "[data-tilefinch-reader-root]>header{display:block!important;"
+        "[data-tilefinch-reader-root]>header:first-child{display:block!important;"
         "margin:0 0 12px!important;padding:0 0 7px!important;"
         "font-size:.78rem!important;color:#665f57!important;"
         "background:transparent!important;border-bottom:1px solid #b8aa98!important}";
@@ -665,6 +665,20 @@ bool site_adapter_reader_css(
         "[data-tilefinch-reader-root=watch]>h2{clear:both!important;"
         "margin-top:16px!important;padding-top:8px!important;"
         "border-top:2px solid #8f775f!important}"
+        /* A line of a list stays close to the next one. An item that opens
+           with a heading or picture is a card, without a bullet. */
+        "[data-tilefinch-reader-root=basic] li{margin-bottom:.3em!important}"
+        "li[data-tilefinch-basic-card]{list-style:none!important;"
+        "margin-bottom:.8em!important}"
+        "li[data-tilefinch-basic-card]>:first-child{margin-top:0!important}"
+        /* A picture fits on the screen with some of its story. */
+        "[data-tilefinch-reader-root=basic] img{max-height:220px!important;"
+        "margin:6px 0!important;object-fit:contain!important;object-position:left!important}"
+        /* A small one sits on the line of its label. */
+        "[data-tilefinch-reader-root=basic] "
+        "img[data-tilefinch-reader-compact-image]{display:inline!important;"
+        "vertical-align:middle!important;max-height:64px!important;"
+        "margin:2px 0!important}"
         "[data-tilefinch-reader-root=basic] form{display:block!important;"
         "width:100%!important;margin:10px 0!important;padding:8px!important;"
         "background:#ece5d9!important;border:1px solid #b8aa98!important}"

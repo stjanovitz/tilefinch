@@ -82,8 +82,11 @@ bool layout_block_flexrow_section(LayoutContext *context,
     bool reverse_row = frame->reverse_row != computed_style_direction_rtl(style);
     JustifyContent justify = style_align_content_in_axis(style->justify_content,
                                                         frame->reverse_row);
+    const JustifyContent justify_flags = justify & JUSTIFY_FLAGS;
+    justify &= (JustifyContent) ~JUSTIFY_FLAGS;
     if (justify == JUSTIFY_LEFT) justify = reverse_row ? JUSTIFY_END : JUSTIFY_START;
     if (justify == JUSTIFY_RIGHT) justify = reverse_row ? JUSTIFY_START : JUSTIFY_END;
+    justify |= justify_flags;
     size_t flex_children = 0;
     size_t css_table_auto_children = 0;
     size_t total_main_auto_margins = 0;
@@ -344,9 +347,6 @@ bool layout_block_flexrow_section(LayoutContext *context,
         if (table_tracks != NULL && table_tracks->border_collapse) {
             cursor_x = layout_add_coordinate(
                 cursor_x, table_tracks->collapsed_left_gutter);
-        } else if (table_tracks != NULL) {
-            cursor_x = layout_add_coordinate(
-                cursor_x, table_tracks->spacing_x);
         }
         if (css_table_spacing) {
             cursor_x = layout_add_coordinate(cursor_x, css_spacing_x);
@@ -361,11 +361,7 @@ bool layout_block_flexrow_section(LayoutContext *context,
             cursor_x = layout_add_coordinate(cursor_x, layout_content_offset(
                 justify, remaining, (int) flex_children, &flex_gap));
         int cursor_y = line->y;
-        if (table_row && table_tracks != NULL
-            && !table_tracks->border_collapse) {
-            cursor_y = layout_add_coordinate(
-                cursor_y, table_tracks->spacing_y);
-        } else if (css_table_spacing) {
+        if (css_table_spacing) {
             cursor_y = layout_add_coordinate(cursor_y, css_spacing_y);
         }
         int anonymous_cursor_fixed = layout_fixed_from_integer(cursor_x);
@@ -468,7 +464,7 @@ bool layout_block_flexrow_section(LayoutContext *context,
                     content_x,
                     table_tracks->border_collapse
                         ? table_tracks->collapsed_left_gutter
-                        : table_tracks->spacing_x);
+                        : 0);
                 for (size_t i = 0;
                      i < placed_column && i < table_tracks->count; i++) {
                     cursor_x = layout_add_coordinate(
@@ -675,6 +671,10 @@ bool layout_block_flexrow_section(LayoutContext *context,
                         && !child_style->margin_bottom_auto
                         && flex_item_alignment(style, child_style)
                            == ALIGN_STRETCH) {
+                        resolve_margin(context->sheet, &item->style,
+                                       content_width);
+                        resolve_padding(context->sheet, &item->style,
+                                        content_width);
                         int height = child_containing_height
                             - child_style->margin.top
                             - child_style->margin.bottom;
@@ -723,6 +723,10 @@ bool layout_block_flexrow_section(LayoutContext *context,
                 }
             }
             if (child_bottom > row_bottom) row_bottom = child_bottom;
+            int natural = layout_item_natural_height(
+                context, item, child_bottom - cursor_y);
+            if (!style->flex_wrap && natural > scratch->natural_content)
+                scratch->natural_content = natural;
             int painted_right = layout_add_coordinate(
                 cursor_x, child_width);
             for (size_t command_index = command_start;
@@ -772,10 +776,11 @@ bool layout_block_flexrow_section(LayoutContext *context,
         int stretch_free = 0;
         size_t stretch_lines = 0;
         int cross_height = distribute_flex_rows(
-            context, node, style, row_order, declared_content_height,
-            &stretch_free, &stretch_lines);
+            context, node, style, row_order, content_width,
+            declared_content_height, &stretch_free, &stretch_lines);
         align_flex_row_items(context, node, style, row_order,
-                             declared_content_height, stretch_free,
+                             content_width, declared_content_height,
+                             frame->definite_height, stretch_free,
                              stretch_lines);
         FlexItemIterator *aligned_items = &scratch->traversal.flex.iterator;
         FlatItem *aligned_item = &scratch->traversal.flex.item;
@@ -783,9 +788,12 @@ bool layout_block_flexrow_section(LayoutContext *context,
         while (flex_iterator_next(aligned_items, aligned_item)) {
             if (aligned_item->style.out_of_flow
                 || aligned_item->style.fixed_position) continue;
-            const LayoutNodeBox *aligned_box = flex_item_box(
-                context->layout, aligned_item);
+            LayoutNodeBox plain;
+            const LayoutNodeBox *aligned_box = flex_item_flow_box(
+                context, aligned_item, &plain);
             if (aligned_box == NULL) continue;
+            resolve_margin(context->sheet, &aligned_item->style,
+                           content_width);
             int aligned_bottom = layout_add_coordinate(
                 layout_add_coordinate(aligned_box->y, aligned_box->height),
                 aligned_item->style.margin.bottom);
@@ -797,7 +805,7 @@ bool layout_block_flexrow_section(LayoutContext *context,
             row_bottom = cross_bottom;
         }
         reverse_flex_cross_items(
-            context, node, style, row_order, flex_flow_top,
+            context, node, style, row_order, content_width, flex_flow_top,
             cross_height > 0 ? cross_height : row_bottom - flex_flow_top);
         line->y = css_table_spacing
             ? layout_add_coordinate(row_bottom, css_spacing_y) : row_bottom;

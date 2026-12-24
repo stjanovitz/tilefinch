@@ -28,6 +28,58 @@ static int test_dynamic_map_nub_drag(BrowserEngine *engine)
     return 0;
 }
 
+/* CSS UI: a box hidden from sight takes no press, but a descendant that is
+   visible again does, and so does the box once it is shown. */
+static int test_hidden_layer_passes_presses(void)
+{
+    static const char html[] =
+        "<!doctype html><meta name=viewport content='width=device-width'>"
+        "<style>body{margin:0}#mask{position:absolute;inset:0;z-index:2;"
+        "visibility:hidden}#shown{position:absolute;left:100px;top:0;"
+        "width:50px;height:50px;visibility:visible}#under{width:200px;"
+        "height:60px}</style><div id=mask><div id=shown></div></div>"
+        "<div id=under></div><script>var hits=[];"
+        "document.addEventListener('click',e=>{hits.push(e.target.id)})"
+        "</script>";
+    BrowserDeviceProfile profile;
+    browser_device_profile_psp3000(&profile);
+    BrowserConfig config;
+    browser_config_init(&config, &profile);
+    CHECK(browser_config_apply_psp_app_defaults(&config));
+    char error[256] = {0};
+    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    CHECK(engine != NULL && browser_engine_commit_html(engine,
+        "https://hidden-layer.test/", html, sizeof(html) - 1, true));
+    NavigationSession *nav = browser_engine_navigation(engine);
+    static const char *const expected[] = {
+        "under", "under/shown", "under/shown/mask"
+    };
+    for (unsigned i = 0; i < 3; ++i) {
+        bool activate = false, changed = false;
+        int x = i == 1 ? 120 : 30, y = 20;
+        ScriptResult result = {0};
+        if (i == 2) {
+            CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
+                "document.getElementById('mask').style.visibility='visible';"
+                "pocSummary='done'", "<show-layer>", &result));
+            CHECK(browser_engine_advance_runtime(engine, 20, 16, NULL));
+        }
+        CHECK(browser_engine_pointer_event(engine, CONTROLLER_POINTER_DOWN,
+            x, y, &activate, &changed)
+            && browser_engine_pointer_event(engine, CONTROLLER_POINTER_UP,
+                x, y, &activate, &changed)
+            && browser_engine_pointer_commit_click(engine));
+        CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
+            "pocSummary=hits.join('/')", "<layer-hits>", &result));
+        if (strcmp(result.summary, expected[i]) != 0)
+            fprintf(stderr, "layer hits: got %s, expected %s\n",
+                    result.summary, expected[i]);
+        CHECK(strcmp(result.summary, expected[i]) == 0);
+    }
+    browser_engine_destroy(engine);
+    return 0;
+}
+
 static int test_pointer_transparent_map_layer(void)
 {
     static const char html[] =

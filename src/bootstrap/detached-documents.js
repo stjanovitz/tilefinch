@@ -398,8 +398,30 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
       };
       doc.createDocumentFragment = () => {
         const node = makeElement("fragment", "");
-        Object.defineProperty(node, "nodeType", {
-          value: Node.DOCUMENT_FRAGMENT_NODE,
+        /* Insertion takes a fragment apart by its interface. */
+        Object.setPrototypeOf(node, DocumentFragment.prototype);
+        Object.defineProperties(node, {
+          nodeType: { value: Node.DOCUMENT_FRAGMENT_NODE },
+          nodeName: { value: "#document-fragment" },
+          getElementById: {
+            value(id) {
+              const text = String(id);
+              return text
+                ? below(this, (node) => node.getAttribute("id") === text, true)
+                : null;
+            },
+          },
+          cloneNode: {
+            configurable: true,
+            writable: true,
+            value: function cloneNode(deep = false) {
+              const clone = this.__detachedOwner.createDocumentFragment();
+              if (deep)
+                for (const child of this.__detachedChildren)
+                  clone.appendChild(child.cloneNode(true));
+              return clone;
+            },
+          },
         });
         return node;
       };
@@ -431,10 +453,25 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
         for (const child of [...doc.__detachedChildren]) doc.removeChild(child);
         for (const item of items) doc.insertBefore(item, null);
       };
-      doc.querySelector = (selector) => select(doc, selector, true);
-      doc.querySelectorAll = (selector) => select(doc, selector, false);
-      doc.getElementById = (id) => doc.querySelector("#" + String(id));
-      doc.getElementsByTagName = (tag) => byTagCollection(doc, tag);
+      /* One document's lookup called on another looks in that one:
+         sanitizers hold a template document's and call it on what they
+         parsed. */
+      const lookups = {
+        querySelector: (selector) => select(doc, selector, true),
+        querySelectorAll: (selector) => select(doc, selector, false),
+        getElementById: (id) => {
+          const text = String(id);
+          return text
+            ? below(doc, (node) => node.getAttribute("id") === text, true)
+            : null;
+        },
+        getElementsByTagName: (tag) => byTagCollection(doc, tag),
+      };
+      for (const name in lookups)
+        doc[name] = function (value) {
+          return this !== doc && this instanceof Document
+            ? this[name](value) : lookups[name](value);
+        };
       doc.adoptNode = (node) => {
         if (node instanceof Document)
           throw new DOMException("Documents cannot be adopted", "NotSupportedError");

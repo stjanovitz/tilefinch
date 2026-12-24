@@ -1,0 +1,19 @@
+<!doctype html><meta name=viewport content="width=device-width"><style>body{margin:0;font:14px/20px Arial}.r{position:relative;width:200px;margin:2px;border:1px solid #ddd}.f{display:flex}.a{position:absolute;right:0;width:20px;height:100%;background:rgba(255,0,0,.4)}.h{height:44px;background:#ccf;width:50px}</style>
+<div class="r f"><div class=h></div><div><i class=a></i></div></div>
+<div class="r f"><div class=h></div><i class=a></i></div>
+<div class="r f"><div><i class=a></i></div><div class=h></div></div>
+<div class="r"><div class=h></div><div><i class=a></i></div></div>
+<div class="r"><div class=h></div><i class=a></i></div>
+<div class="r"><i class=a></i><div class=h></div></div>
+<div class="r"><div><i class=a></i></div><div class=h></div></div>
+<div class="r" style="display:grid"><div><i class=a></i></div><div class=h></div></div>
+<div class="r f"><div class=h></div><div><i class=a style="display:flex;align-items:center"><b>x</b></i></div></div>
+<div class="r f"><div class=h></div><div><i class=a style="height:50%"></i></div></div>
+<div class="r f" style="align-items:center"><div class=h></div><div><i class=a style="top:0"></i></div></div>
+<div class="r"><div class=f><div class=h></div><div><i class=a></i></div></div></div>
+<div class="r f"><div class=h></div><div><div><i class=a style="display:flex;align-items:center"><button style="height:50%">b</button></i></div></div></div>
+<div class="r"><span>text<br>two<i class=a></i></span></div>
+<div class="r" style="display:inline-block"><div class=h></div><div><i class=a></i></div></div>
+<div class="r"><div class=h></div><div style="overflow:hidden;height:9px"><i class=a></i></div></div>
+<div class=r><div class=h></div><i class=a style="top:0"></i></div><div class=r><div class=h></div><i class=a style="bottom:0"></i></div>
+<script>Object.defineProperty(window,'R',{get:function(){return [].map.call(document.querySelectorAll('.r'),function(r,i){var a=r.querySelector('.a').getBoundingClientRect(),b=r.getBoundingClientRect(),c=r.querySelector('b,button');c=c&&c.getBoundingClientRect();return i+' = '+[a.left-b.left,a.top-b.top,a.width,a.height].map(Math.round)+(c?' in '+[c.top-b.top,c.height].map(Math.round):'')}).join('\n')}})</script>

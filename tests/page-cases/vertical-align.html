@@ -1,0 +1,8 @@
+<!doctype html><meta name=viewport content="width=device-width"><style>body{margin:8px;font:14px/20px Arial}div{background:#eee;margin-bottom:6px}i{display:inline-block;width:12px;height:12px;background:#00f}svg{width:1em;height:1em}span{background:#fd8}</style>
+<div>ab<i style="vertical-align:-3px"></i><i></i><i style="vertical-align:4px"></i>cd</div>
+<div>ab <svg viewBox="0 0 10 10" style="vertical-align:-.125em"><rect width=10 height=10 fill=red /></svg> <svg viewBox="0 0 10 10"><rect width=10 height=10 fill=red /></svg> cd</div>
+<div>ab<span style="vertical-align:5px">up</span><span style="vertical-align:-5px">down</span><span>flat</span></div>
+<div>ab<i style="vertical-align:50%"></i><i style="vertical-align:-20%"></i><i style="vertical-align:calc(1em - 10px)"></i>cd</div>
+<div>ab<span style="vertical-align:4px;font-size:10px">1 <i></i></span>cd <sup>s</sup></div>
+<div>ab<i style="vertical-align:baseline;vertical-align:bogus"></i>cd</div>
+<pre id=o></pre><script>o.textContent=[...document.querySelectorAll('[style]')].map(e=>getComputedStyle(e).verticalAlign).join(' ')</script>

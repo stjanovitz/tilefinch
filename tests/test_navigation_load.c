@@ -765,6 +765,80 @@ static bool test_svg_sprite_sheet_is_not_an_image(void)
     return ok && clean;
 }
 
+/* Loads a page with one 8 px inline SVG and copies its first row's first and
+   last pixels. */
+static bool load_inline_svg_pixels(const char *html, unsigned char first[4],
+                                   unsigned char last[4])
+{
+    Budget budget;
+    budget_init(&budget, 16 * MIB);
+    bool installed = budget_install_lexbor(&budget);
+    NavigationSession navigation = {0};
+    bool ready = installed && navigation_init(&navigation, &budget, 4);
+    if (ready) {
+        navigation_enable_external_resources(
+            &navigation, 2, 32 * 1024, 16 * 1024,
+            8, 32 * 1024, 16 * 1024, 64 * 1024, 1000);
+        (void) setenv("TILEFINCH_DISABLE_BOUNDED_LAYOUT_PREVIEW", "1", 1);
+    }
+    uint64_t generation = ready ? navigation_begin(&navigation) : 0;
+    bool committed = ready && navigation_commit_html(
+        &navigation, generation, "https://sprite.test/page",
+        html, strlen(html), 480, NULL, NULL, true);
+    size_t pumps = 0;
+    while (committed && navigation_background_resources_pending(&navigation)
+           && pumps++ < 16u) {
+        if (!navigation_run_background_resources(&navigation)) break;
+    }
+    const ImageResources *images = &navigation.page.images;
+    const unsigned char *pixels = committed && images->count == 1
+        ? images->items[0].pixels : NULL;
+    bool ok = pixels != NULL && images->items[0].width == 8;
+    if (ok) {
+        memcpy(first, pixels, 4);
+        memcpy(last, pixels + 7u * 4u, 4);
+    }
+    (void) unsetenv("TILEFINCH_DISABLE_BOUNDED_LAYOUT_PREVIEW");
+    if (installed) navigation_destroy(&navigation);
+    bool clean = budget.current == 0
+        && budget_active_allocations(&budget, NULL) == 0
+        && budget_categories_reconcile(&budget);
+    if (installed) clean = budget_uninstall_lexbor(&budget) && clean;
+    return ok && clean;
+}
+
+/* The serializer writes <lineargradient>; the rasterizer must know it. */
+static bool test_inline_svg_gradient_is_painted(void)
+{
+    unsigned char first[4], last[4];
+    return load_inline_svg_pixels(
+            "<!doctype html><title>Gradient</title><body>"
+            "<svg width=8 height=8>"
+            "<g><defs><linearGradient id=a><stop stop-color=#ff0000 offset=0%>"
+            "</stop><stop stop-color=#ff0000 offset=100%></stop>"
+            "</linearGradient><radialGradient id=b><stop stop-color=#0000ff "
+            "offset=0%></stop></radialGradient></defs>"
+            "<rect width=4 height=8 fill='url(#a)'/>"
+            "<rect x=4 width=4 height=8 fill='url(#b)'/></g></svg></body>",
+            first, last)
+        && first[0] == 255u && first[2] == 0u && first[3] == 255u
+        && last[0] == 0u && last[2] == 255u;
+}
+
+/* currentColor inherits as a keyword: a shape reads its own color. */
+static bool test_inline_svg_shape_reads_own_color(void)
+{
+    unsigned char first[4], last[4];
+    return load_inline_svg_pixels(
+            "<!doctype html><title>Color</title><style>body{color:#0000ff}"
+            ".r{color:#ff0000}</style><body>"
+            "<svg width=8 height=8 fill=currentColor>"
+            "<g><rect class=r width=4 height=8 />"
+            "<rect x=4 width=4 height=8 /></g></svg></body>", first, last)
+        && first[0] == 255u && first[2] == 0u
+        && last[0] == 0u && last[2] == 255u;
+}
+
 static bool test_background_images_continue_after_useful_paint(void)
 {
     Budget budget;

@@ -228,3 +228,91 @@ static int test_youtube_interrupted_playlist(void)
     }
     return 0;
 }
+
+/* A video played from its own page is followed by that page's suggestions:
+   offered when it ends, with nothing requested or started until chosen. */
+static int test_youtube_suggestion_queue(void)
+{
+    static const char watch[] = "<script>var ytInitialData='{\"contents\":["
+        "{\"videoWithContextRenderer\":{\"videoId\":\"TFTEST00002\",\"headline\":{\"runs\":[{\"text\":\"First suggestion\"}]}}},"
+        "{\"compactPlaylistRenderer\":{\"playlistId\":\"PLfixturelist\",\"title\":{\"simpleText\":\"Suggested list\"}}},"
+        "{\"videoWithContextRenderer\":{\"videoId\":\"TFTEST00005\",\"headline\":{\"runs\":[{\"text\":\"Not started yet\"}]},"
+        "\"upcomingEventData\":{\"startTime\":\"4102444800\"}}},"
+        "{\"compactVideoRenderer\":{\"videoId\":\"TFTEST00003\",\"title\":{\"simpleText\":\"Second suggestion\"}}}]}';</script>"
+        "<script>ytcfg.set({\"INNERTUBE_API_KEY\":\"fixture-key\","
+        "\"INNERTUBE_CONTEXT_CLIENT_VERSION\":\"2.20260724.00.00\",\"VISITOR_DATA\":\"fixture-visitor\"});"
+        "var ytInitialPlayerResponse={\"videoDetails\":{\"videoId\":\"TFTEST00001\","
+        "\"title\":\"Watched\",\"lengthSeconds\":\"200\"}};</script>";
+    static const char player[] = "{\"playabilityStatus\":{\"status\":\"OK\"},"
+        "\"videoDetails\":{\"videoId\":\"TFTEST00003\",\"title\":\"Second suggestion\"},"
+        "\"streamingData\":{\"formats\":[{\"itag\":18,\"width\":320,\"height\":240,\"bitrate\":200,"
+        "\"contentLength\":\"2000\",\"approxDurationMs\":\"18950\","
+        "\"mimeType\":\"video/mp4; codecs=\\\"avc1.42001e, mp4a.40.2\\\"\","
+        "\"url\":\"https://rr2.googlevideo.com/videoplayback?expire=4102444800&itag=18&id=3\"}]}}";
+    static const char url[] = "https://www.youtube.com/watch?v=TFTEST00001";
+    const YoutubeReplayRecord records[] = {
+        {"GET", "https://m.youtube.com/watch?v=TFTEST00001&bpctr=9999999999&has_verified=1",
+         "text/html", watch, sizeof(watch) - 1u},
+        {"POST", "https://www.youtube.com/youtubei/v1/player?key=fixture-key&prettyPrint=false",
+         "application/json", player, sizeof(player) - 1u}};
+    char directory[128], error[256] = {0};
+    CHECK(write_youtube_records_replay(directory, records, 2u)
+        && fetch_trace_replay_begin_response_keyed(directory, error, sizeof(error)));
+    BrowserDeviceProfile profile;
+    BrowserConfig config;
+    browser_device_profile_psp3000(&profile);
+    browser_config_init(&config, &profile);
+    config.resources.enabled = config.resources.web_fonts_enabled = false;
+    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    CHECK(engine && browser_engine_load_url(engine, url, true));
+    static PspMediaSession m;
+    memset(&m, 0, sizeof(m));
+    m.machine = psp_media_machine_initial();
+    psp_ui_media_init(&m.ui);
+    psp_ui_media_bind_presentation(&m.ui, &m.ui_presentation);
+    m.budget = browser_engine_budget(engine);
+    TilefinchMediaAccess access = {
+        .budget = m.budget, .session = browser_engine_session(engine), .engine = engine
+    };
+    m.access = &access;
+    m.platform.context = engine;
+    m.generation = browser_engine_document_id(engine);
+    /* A page that is not cached offers nothing, and is not fetched for it. */
+    size_t served = fetch_trace_replay_served_count();
+    psp_media_adopt_suggestions(&m, "https://www.youtube.com/watch?v=TFTEST00009");
+    CHECK(m.playlist == NULL && !m.ui_presentation.queue_active);
+    m.ui_presentation.automatic_next = true;
+    psp_media_adopt_suggestions(&m, "https://www.youtube.com/watch?v=TFTEST00001&t=60");
+    const PspUiMediaPresentation *p = &m.ui_presentation;
+    CHECK(m.playlist && p->queue_active && p->queue_suggested && !p->automatic_next
+        && p->queue_next && !p->queue_loading && p->queue_position == 0u);
+    CHECK(p->queue_count == 3u && !strcmp(p->queue_titles[0], "Watched")
+        && !strcmp(p->queue_titles[1], "First suggestion")
+        && !strcmp(p->queue_titles[2], "Second suggestion"));
+    snprintf(m.source, sizeof(m.source), "%s", url);
+    psp_ui_media_set(&m.ui, true, true, false, 0, 200000000, "Watched");
+    m.have_frame = true;
+    for (unsigned i = 0; i < 64u; i++) CHECK(!psp_media_playlist_tick(&m));
+    CHECK(!p->track_menu_open);
+    /* The end offers the first suggestion and waits. */
+    psp_ui_media_set(&m.ui, true, false, true, 200000000, 200000000, NULL);
+    CHECK(psp_media_playlist_tick(&m) && p->track_menu_open
+        && p->track_menu_tab == PSP_UI_MEDIA_TAB_QUEUE);
+    for (unsigned i = 0; i < 64u; i++) CHECK(!psp_media_playlist_tick(&m));
+    CHECK(m.resolver_job == NULL && !strcmp(m.source, url)
+        && fetch_trace_replay_served_count() == served);
+    (void) playlist_press(&m, PSP_UI_BUTTON_DOWN);
+    PspUiMediaIntent choice = playlist_press(&m, PSP_UI_BUTTON_CONFIRM);
+    CHECK(choice.action == PSP_UI_MEDIA_ACTION_QUEUE_SELECT && choice.track_index == 2u
+        && psp_media_playlist_intent(&m, choice) && psp_media_playlist_tick(&m));
+    CHECK(strstr(m.source, "TFTEST00003") && p->queue_position == 2u && !p->queue_next
+        && p->queue_suggested
+        && playlist_resolves_to(&m, "TFTEST00003", "Second suggestion", "&id=3"));
+    playlist_host_close(&m);
+    CHECK(!m.playlist && !p->queue_active);
+    CHECK(browser_engine_shutdown(engine) && !m.budget->current);
+    browser_engine_destroy(engine);
+    fetch_trace_end();
+    remove_youtube_records_replay(directory, 2u);
+    return 0;
+}

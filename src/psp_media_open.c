@@ -52,6 +52,7 @@ void psp_media_publish_track_catalog(PspMediaSession *media)
     psp_ui_media_set_tracks(
         &media->ui, audio, audio_count, media->stream.selected_audio_track,
         captions, caption_count, media->stream.captions.selected);
+    psp_media_publish_video_choices(media);
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
     /* Which six caption tracks the menu offers, against which preference:
        the menu keeps only the best-ranked six of a long YouTube list. */

@@ -1795,6 +1795,47 @@
     details.open = !details.open;
     return true;
   };
+  /* The numbers of <progress> and <meter>, clamped as layout draws them. */
+  const barNumber = (element, name, fallback) => {
+    const text = element.getAttribute(name),
+      value = text === null || !text.trim() ? NaN : Number(text);
+    return Number.isFinite(value) ? value : fallback;
+  };
+  const barClamp = (value, low, high) => value < low ? low
+    : value > high ? high : value;
+  const barReads = {
+    min: (bar) => barNumber(bar, "min", 0),
+    max: (bar) => Math.max(bar.min, barNumber(bar, "max", 1)),
+    value: (bar) => barClamp(barNumber(bar, "value", 0), bar.min, bar.max),
+    low: (bar) => barClamp(barNumber(bar, "low", bar.min), bar.min, bar.max),
+    high: (bar) => barClamp(barNumber(bar, "high", bar.max), bar.low, bar.max),
+    optimum: (bar) => barClamp(
+      barNumber(bar, "optimum", (bar.min + bar.max) / 2), bar.min, bar.max),
+  };
+  const defineBar = (stem, reads) => {
+    for (const name in reads)
+      Object.defineProperty(
+        __tilefinchRealmGlobal["HTML" + stem + "Element"].prototype, name, {
+          configurable: true,
+          enumerable: true,
+          get() { return reads[name](this); },
+          set: name === "position" ? undefined : function(value) {
+            value = Number(value);
+            if (!Number.isFinite(value))
+              throw new TypeError("The value is not a finite number");
+            this.setAttribute(name, String(value));
+          },
+        });
+  };
+  defineBar("Meter", barReads);
+  defineBar("Progress", {
+    max(bar) {
+      const max = barNumber(bar, "max", 1);
+      return max > 0 ? max : 1;
+    },
+    value: (bar) => barClamp(barNumber(bar, "value", 0), 0, bar.max),
+    position: (bar) => bar.hasAttribute("value") ? bar.value / bar.max : -1,
+  });
   Object.defineProperties(HTMLLabelElement.prototype, {
     htmlFor: {
       configurable: true,
@@ -3044,9 +3085,8 @@
         if (this.__handle === undefined ? this.__detachedChildren
             : owner !== document && owner.contentType !== "text/html")
           return detachedMarkup(this, true);
-        const container = (
-          this.__handle !== undefined ? document : this.ownerDocument || document
-        ).createElement("div");
+        if (this.__handle > 0) return __tilefinchGetInnerHTML(this.__handle, true) || "";
+        const container = (this.ownerDocument || document).createElement("div");
         container.appendChild(this.cloneNode(true));
         return container.innerHTML;
       },
@@ -4856,7 +4896,33 @@
     queueMicrotask(pumpNetworkQueue);
     return true;
   };
-  const snapshotLocalBlobRequest = (method, inputURL) => {
+  const nativeReadDataURL = globalThis.__tilefinchReadDataURL;
+  delete globalThis.__tilefinchReadDataURL;
+  /* A blob: or data: request is answered here, without the network queue;
+     null for any other URL. */
+  const snapshotLocalRequest = (method, inputURL) => {
+    if (/^[\0- ]*d[\t\n\r]*a[\t\n\r]*t[\t\n\r]*a[\t\n\r]*:/i.test(inputURL)) {
+      /* As the URL parser reads it. */
+      inputURL = "data:" + inputURL.replace(/[\t\n\r]/g, "")
+        .replace(/^[\0- ]*data:/i, "");
+      let end = inputURL.length;
+      while (inputURL.charCodeAt(end - 1) <= 32) end--;
+      inputURL = inputURL.slice(0, end);
+      const fragment = inputURL.indexOf("#"),
+        url = fragment < 0 ? inputURL : inputURL.slice(0, fragment),
+        read = nativeReadDataURL(url);
+      if (!read) throw new TypeError("Failed to fetch");
+      const bytes = method === "HEAD" ? new ArrayBuffer() : read[1];
+      return {
+        bodyBytes: bytes,
+        bodyLength: bytes.byteLength,
+        contentType: read[0],
+        headers: "content-type: " + read[0] + "\n",
+        status: 200,
+        statusText: "OK",
+        url,
+      };
+    }
     const url = new URL(inputURL, location.href).href;
     if (!url.startsWith("blob:")) return null;
     if (method !== "GET" && method !== "HEAD") {
@@ -4879,6 +4945,7 @@
         "content-length: " + String(bytes.byteLength) + "\n" +
         (type ? "content-type: " + type + "\n" : ""),
       status: 200,
+      statusText: "OK",
       url,
     };
   };
@@ -5135,7 +5202,7 @@
         credentials = request.credentials;
       let local;
       try {
-        local = snapshotLocalBlobRequest(method, url);
+        local = snapshotLocalRequest(method, url);
       } catch (error) {
         return Promise.reject(error);
       }
@@ -5173,6 +5240,8 @@
             resolve(
               immutableResponse(method === "HEAD" ? null : local.bodyBytes, {
                 status: local.status,
+                statusText: local.statusText,
+                type: "basic",
                 url: local.url,
                 headers: new Headers(local.headers),
                 bodyBytes: method === "HEAD" ? undefined : local.bodyBytes,
@@ -5683,6 +5752,7 @@
         }
       }
       xhrSetPublic(this, "status", Number(raw.status) || 0);
+      xhrSetPublic(this, "statusText", raw.statusText || "");
       //#if TEST_PROBES
       xhrDiagnosticAdd(state, 1, Number(raw.status) || 0, true);
       //#endif
@@ -5845,7 +5915,7 @@
         if (!xhrUploadStart(this, method, serialized, generation)) return;
         let local;
         try {
-          local = snapshotLocalBlobRequest(method, url);
+          local = snapshotLocalRequest(method, url);
         } catch (error) {
           if (state.async) {
             queueMicrotask(() => xhrFail(this, error, "error", generation));

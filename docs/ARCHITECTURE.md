@@ -317,8 +317,8 @@ the [32-bit hot-path discipline](engineering/PSP_ENVELOPE.md#fast-paths).
 ### 5. Host determinism and device truth are separate gates
 
 The host and the PSP run the same retained display list and software raster
-primitives. RGB565 conversion uses coordinate-stable ordered dithering, so a
-pixel does not depend on traversal order. The host lab can therefore compare
+primitives. RGB565 conversion rounds solid colors and dithers gradients by
+coordinate, so no pixel depends on traversal order. The host lab can compare
 the engine against a 480×272 Chrome reference while unit tests pin exact
 layout, counter, and raster behavior.
 

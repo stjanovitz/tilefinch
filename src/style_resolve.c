@@ -8,6 +8,7 @@
 #include "style_cache_internal.h"
 #include "tilefinch_test_faults.h"
 #include "tilefinch/platform.h"
+#include "tilefinch_compiler.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -57,6 +58,35 @@ static bool presentational_nonnegative_pixels(lxb_dom_node_t *node,
     return true;
 }
 
+void style_table_spacing(const Stylesheet *sheet, lxb_dom_node_t *table,
+                         const ComputedStyle *style, int *x, int *y)
+{
+    const StylePaintStack *paint = stylesheet_paint_stack(
+        sheet, computed_style_paint_stack_id(style));
+    *x = *y = 0;
+    if (paint != NULL
+        && (paint->components & STYLE_PAINT_COMPONENT_TABLE_SPACING) != 0) {
+        *x = paint->table_spacing_x;
+        *y = paint->table_spacing_y;
+    } else if (table != NULL && style_tag_is(table, "table")) {
+        /* The HTML UA sheet's border-spacing, or the attribute's. */
+        if (!presentational_nonnegative_pixels(table, "cellspacing", x))
+            *x = 2;
+        *y = *x;
+    }
+}
+
+/* The `border` attribute of a table: 1 without a number. */
+static int presentational_table_border(lxb_dom_node_t *table)
+{
+    size_t length = 0;
+    int width = 1;
+    if (document_attribute(table, "border", &length) == NULL) return 0;
+    return length != 0
+        && !presentational_nonnegative_pixels(table, "border", &width)
+        ? 1 : width;
+}
+
 static bool style_input_is_push_button(lxb_dom_node_t *node)
 {
     size_t length = 0;
@@ -72,6 +102,30 @@ static bool style_input_is_hidden(lxb_dom_node_t *node)
     size_t length = 0;
     const char *type = document_attribute(node, "type", &length);
     return type != NULL && length == 6 && strncasecmp(type, "hidden", 6) == 0;
+}
+
+/* A field that holds typed text sizes its content box, so padding and
+   borders add to an authored width; every other control, a search field and
+   any field of a quirks-mode document size their border box (HTML 15.5.1 and
+   Chromium's UA sheets). */
+static bool style_field_is_content_box(lxb_dom_node_t *node)
+{
+    static const char border_box[][9] = {
+        "search", "checkbox", "radio", "button", "submit", "reset", "color",
+        "range", "image", "file"
+    };
+    if (node->owner_document != NULL
+        && node->owner_document->compat_mode
+               == LXB_DOM_DOCUMENT_CMODE_QUIRKS) return false;
+    size_t length = 0;
+    const char *type = document_node_is_tag(node, LXB_TAG_INPUT)
+        ? document_attribute(node, "type", &length) : NULL;
+    for (size_t i = 0; type != NULL
+             && i < sizeof(border_box) / sizeof(border_box[0]); i++) {
+        if (length == strlen(border_box[i])
+            && strncasecmp(type, border_box[i], length) == 0) return false;
+    }
+    return true;
 }
 
 static bool style_input_has_special_appearance(lxb_dom_node_t *node)
@@ -132,22 +186,38 @@ static bool modern_length_component(const char **cursor, int *value,
     return true;
 }
 
-bool style_scale_value_q14(const char *value, uint16_t *scale_q14)
+void style_transform_mirror(ComputedStyle *style, bool x, bool y)
 {
+    if (x == y) {
+        if (x) style->individual_rotate_quadrants ^= 2u;
+        return;
+    }
+    /* A mirror after a turn is the opposite turn after the mirror; an
+       upside-down mirror is a sideways one turned halfway. */
+    style->individual_rotate_quadrants = (uint8_t) (
+        (4u - style->individual_rotate_quadrants + (y ? 2u : 0u)) & 3u);
+    style->transform_mirrored ^= 1u;
+}
+
+/* `mirror` receives whether each axis is negative. */
+bool style_scale_value_q14(const char *value, uint16_t *scale_q14,
+                           bool mirror[2])
+{
+    mirror[0] = mirror[1] = false;
     if (modern_keyword(value, "none")) {
         *scale_q14 = 16384;
         return true;
     }
     char *end = NULL;
     double first = strtod(value, &end);
-    if (end == value || !isfinite(first) || first < 0.0) return false;
+    if (end == value || !isfinite(first)) return false;
     if (*end == '%') { first /= 100.0; end++; }
     while (isspace((unsigned char) *end)) end++;
     double second = first;
     if (*end != '\0') {
         char *second_end = NULL;
         second = strtod(end, &second_end);
-        if (second_end == end || !isfinite(second) || second < 0.0) {
+        if (second_end == end || !isfinite(second)) {
             return false;
         }
         if (*second_end == '%') { second /= 100.0; second_end++; }
@@ -156,7 +226,10 @@ bool style_scale_value_q14(const char *value, uint16_t *scale_q14)
     }
     /* The retained display list has one exact scale. Reject non-uniform
        values rather than silently distorting one axis. */
-    if (fabs(first - second) > 0.000001) return false;
+    mirror[0] = first < 0.0;
+    mirror[1] = second < 0.0;
+    first = fabs(first);
+    if (fabs(first - fabs(second)) > 0.000001) return false;
     double fixed = first * (double) STYLE_TRANSFORM_SCALE_Q14_ONE;
     if (fixed > (double) STYLE_TRANSFORM_SCALE_Q14_MAX)
         fixed = (double) STYLE_TRANSFORM_SCALE_Q14_MAX;
@@ -191,26 +264,37 @@ static bool modern_translation_component(const Stylesheet *sheet,
     return true;
 }
 
+static bool rotate_value_degrees(const char *value, double *angle)
+{
+    while (isspace((unsigned char) *value)) value++;
+    if ((value[0] == 'z' || value[0] == 'Z')
+        && isspace((unsigned char) value[1])) {
+        value += 2;
+    }
+    return style_parse_angle_degrees(value, strlen(value), true, angle);
+}
+
 bool style_rotate_value_quadrants(const char *value, uint8_t *quadrants)
 {
     if (modern_keyword(value, "none")) {
         *quadrants = 0;
         return true;
     }
-    while (isspace((unsigned char) *value)) value++;
-    if ((value[0] == 'z' || value[0] == 'Z')
-        && isspace((unsigned char) value[1])) {
-        value += 2;
-    }
     double angle = 0.0;
-    if (!style_parse_angle_degrees(value, strlen(value), true, &angle))
-        return false;
+    if (!rotate_value_degrees(value, &angle)) return false;
     double quarter = angle / 90.0;
-    long rounded = lround(quarter);
-    /* Quarter turns are exact in the compact axis-aligned display list.
-       Other angles remain unsupported rather than being approximated. */
-    if (fabs(quarter - (double) rounded) > 0.000001) return false;
-    *quadrants = (uint8_t) (((rounded % 4) + 4) % 4);
+    /* Quarter turns are exact in the compact axis-aligned display list. */
+    if (fabs(remainder(quarter, 1.0)) > 0.000001) return false;
+    double turn = remainder(round(quarter), 4.0);
+    *quadrants = (uint8_t) (turn < 0.0 ? turn + 4.0 : turn);
+    return true;
+}
+
+bool style_rotate_value_q6(const char *value, int16_t *rotation_q6)
+{
+    double angle = 0.0;
+    if (!rotate_value_degrees(value, &angle)) return false;
+    *rotation_q6 = (int16_t) round(remainder(angle, 360.0) * 64.0);
     return true;
 }
 
@@ -472,19 +556,35 @@ static void style_apply_modern_properties(const Stylesheet *sheet,
     if ((mask & STYLE_MODERN_SCALE) != 0
         && retained_modern_value(sheet, lookup, "scale", value)) {
         uint16_t scale = 16384;
-        if (style_scale_value_q14(value, &scale)) {
+        bool mirror[2];
+        if (style_scale_value_q14(value, &scale, mirror)) {
+            style_transform_mirror(style, mirror[0], mirror[1]);
             unsigned combined = (unsigned) style->transform_scale_q14 * scale
                 / STYLE_TRANSFORM_SCALE_Q14_ONE;
             style->transform_scale_q14 = (uint16_t) (
                 combined > STYLE_TRANSFORM_SCALE_Q14_MAX
                     ? STYLE_TRANSFORM_SCALE_Q14_MAX : combined);
-            style->has_transform |= scale != 16384;
+            style->has_transform |= scale != 16384
+                || mirror[0] || mirror[1];
         }
     }
     /* Tilefinch's retained display list is intrinsically flat. Accepting
        preserve-3d/backface declarations while resolving them to the front
        face gives unsupported 3D scenes one stable, visible 2D state instead
-       of dropping the entire declaration block. No per-node state is needed. */
+       of dropping the entire declaration block. A half turn that would show
+       a hidden back, or turns a whole 3D scene, is left out for the same
+       reason. */
+    if (style->transform_turned_over
+        && (mask & (STYLE_MODERN_BACKFACE_VISIBILITY
+                    | STYLE_MODERN_TRANSFORM_STYLE)) != 0
+        && ((retained_modern_value(sheet, lookup, "backface-visibility", value)
+             && modern_keyword(value, "hidden"))
+            || (retained_modern_value(sheet, lookup, "transform-style", value)
+                && modern_keyword(value, "preserve-3d")))) {
+        style->transform_mirrored = false;
+        style->transform_turned_over = false;
+        style->individual_rotate_quadrants = 0;
+    }
     if ((mask & STYLE_MODERN_COLOR_SCHEME) != 0 && root_element
         && retained_modern_value(sheet, lookup, "color-scheme", value)
         && modern_keyword(value, "dark")) {
@@ -535,10 +635,21 @@ static void style_apply_modern_properties(const Stylesheet *sheet,
     if ((mask & STYLE_MODERN_ROTATE) != 0
         && retained_modern_value(sheet, lookup, "rotate", value)) {
         uint8_t quadrants = 0;
+        int16_t rotation = 0;
         if (style_rotate_value_quadrants(value, &quadrants)) {
             style->individual_rotate_quadrants = (uint8_t) (
                 (style->individual_rotate_quadrants + quadrants) & 3u);
             style->has_transform |= quadrants != 0;
+        } else if (style_rotate_value_q6(value, &rotation)
+                   && style->transform_x == 0 && style->transform_y == 0) {
+            /* Other angles turn whatever `transform` leaves in place. */
+            if ((mask & (STYLE_MODERN_MIX_BLEND
+                         | STYLE_MODERN_BACKDROP_FILTER)) == 0)
+                paint = style_paint_stack_copy(sheet, style);
+            paint.rotation_q6 = rotation;
+            paint.components |= STYLE_PAINT_COMPONENT_SKEW;
+            paint_dirty = true;
+            style->has_transform = true;
         }
     }
     if ((mask & STYLE_MODERN_LOGICAL_RADIUS) != 0) {
@@ -590,12 +701,7 @@ static void style_apply_modern_properties(const Stylesheet *sheet,
             /* current is already clamped to 128px in 26.6 fixed point and
                percent is capped at 250 above. */
             int adjusted = current * (int) percent / 100;
-            if (adjusted < STYLE_FONT_MIN_PX * 64) {
-                adjusted = STYLE_FONT_MIN_PX * 64;
-            }
-            if (adjusted > STYLE_FONT_MAX_PX * 64) {
-                adjusted = STYLE_FONT_MAX_PX * 64;
-            }
+            adjusted = style_used_font_size_fixed(adjusted);
             style->font_size = style_font_size_from_fixed(
                 adjusted, &style->font_size_fraction);
             style->font_scale = adjusted >= 20 * 64 ? 3
@@ -826,6 +932,7 @@ static void apply_presentational_attributes(const Stylesheet *sheet,
             style->vertical_align = VERTICAL_BASELINE;
         }
     }
+    int border = tag == LXB_TAG_TABLE ? presentational_table_border(node) : 0;
     if (cell) {
         for (lxb_dom_node_t *ancestor = node->parent;
              ancestor != NULL; ancestor = ancestor->parent) {
@@ -838,8 +945,17 @@ static void apply_presentational_attributes(const Stylesheet *sheet,
                     cell_padding, cell_padding
                 };
             }
+            border = presentational_table_border(ancestor) != 0;
             break;
         }
+    }
+    if (border != 0) {
+        style->border = (StyleEdges) {border, border, border, border};
+        style->border_color = 0x808080;
+        style->border_alpha = 255;
+        for (unsigned side = 0; side < STYLE_BORDER_SIDE_COUNT; side++)
+            computed_style_set_border_line(
+                style, (StyleBorderSide) side, STYLE_BORDER_SOLID);
     }
 }
 
@@ -863,20 +979,16 @@ static bool style_element_is_ua_block(lxb_tag_id_t tag)
     }
 }
 
-static void inherit_text_shadow(const Stylesheet *sheet,
-                                ComputedStyle *style,
-                                const ComputedStyle *parent)
+static void inherit_text_paint(const Stylesheet *sheet,
+                               ComputedStyle *style,
+                               const ComputedStyle *parent)
 {
     if (sheet == NULL || style == NULL || parent == NULL) return;
     const StylePaintStack *parent_paint = stylesheet_paint_stack(
         sheet, computed_style_paint_stack_id(parent));
-    if (parent_paint == NULL
-        || (parent_paint->components
-            & STYLE_PAINT_COMPONENT_TEXT_SHADOW) == 0) {
-        return;
-    }
-    uint8_t id = 0;
-    if (style_intern_text_shadow(
+    if (!style_paint_inherits(parent_paint)) return;
+    uint16_t id = 0;
+    if (style_intern_inherited_paint(
             (Stylesheet *) sheet, parent_paint, &id)
         == STYLE_PAINT_INTERN_RETAINED) {
         computed_style_set_paint_stack_id(style, id);
@@ -903,6 +1015,20 @@ static bool style_ua_list_is_nested(lxb_dom_node_t *node)
     return false;
 }
 
+/* A side without a line has no width; one whose width was never declared
+   is still negative and gets `medium`. */
+static void style_finish_border_widths(ComputedStyle *style)
+{
+    int *widths[STYLE_BORDER_SIDE_COUNT] = {
+        &style->border.top, &style->border.right,
+        &style->border.bottom, &style->border.left
+    };
+    for (unsigned side = 0; side < STYLE_BORDER_SIDE_COUNT; side++)
+        if (computed_style_border_line(style, (StyleBorderSide) side)
+            == STYLE_BORDER_NONE) *widths[side] = 0;
+        else if (*widths[side] < 0) *widths[side] = 3;
+}
+
 /* Every property at its initial value, inherited ones taken from `parent`
    when there is one: an element's style before any user-agent or author
    rule, and the baseline `all: unset` (with a parent) and `all: initial`
@@ -916,6 +1042,7 @@ static ComputedStyle style_initial_inherited(const Stylesheet *sheet,
                            .root_font_size = 16,
                            .font_family = FONT_SANS,
                            .font_weight = 400,
+                           .border = {-1, -1, -1, -1},
                            .border_color = UINT32_MAX,
                            .border_alpha = 255,
                            .opacity = 255,
@@ -951,6 +1078,7 @@ static ComputedStyle style_initial_inherited(const Stylesheet *sheet,
         style_set_text_offset_code(&style, inherited_offset,
                                    STYLE_TEXT_OFFSET_SHIFT,
                                    STYLE_TEXT_OFFSET_MASK);
+        style_inherit_text_struck(&style, parent);
         if (computed_style_has_text_underline(parent)) {
             style_set_ancestor_text_decoration(
                 &style, true, inherited_offset);
@@ -981,9 +1109,92 @@ static ComputedStyle style_initial_inherited(const Stylesheet *sheet,
              & ~(STYLE_WRITING_MODE_MASK | STYLE_DIRECTION_RTL))
             | (parent->filter_code
                & (STYLE_WRITING_MODE_MASK | STYLE_DIRECTION_RTL)));
-        inherit_text_shadow(sheet, &style, parent);
+        inherit_text_paint(sheet, &style, parent);
     }
     return style;
+}
+
+/* Applies declarations outside the cascade's own passes. The declaration
+   parser resolves against the element the scratch names, as the cascade sets
+   it up for that element, so name it here. Lengths take the element's
+   present font. */
+static void style_apply_declaration_text(const Stylesheet *sheet,
+                                         lxb_dom_node_t *node,
+                                         ComputedStyle *style,
+                                         const char *text, size_t length)
+{
+    Stylesheet *mutable_sheet = (Stylesheet *) sheet;
+    StyleResolveScratch *scratch = sheet->resolve_scratch;
+    StyleResolveScratch saved = *scratch;
+    scratch->resolution_node = node;
+    scratch->resolution_pseudo = PSEUDO_NONE;
+    scratch->font_resolution_inherited =
+        (computed_style_font_size_fixed(style) + 32) / 64;
+    scratch->font_resolution_parent = scratch->font_resolution_inherited;
+    scratch->font_resolution_root =
+        (computed_style_root_font_size_fixed(style) + 32) / 64;
+    scratch->font_resolution_active = true;
+    scratch->font_resolution_locked = true;
+    style_container_units_for_node(mutable_sheet, node);
+    uint64_t mask = 0, mask_high = 0;
+    (void) style_parse_declarations(
+        mutable_sheet, text, length, style,
+        &mask, &mask_high, NULL, false, 0, NULL, NULL);
+    *scratch = saved;
+}
+
+StyleTopLayer style_top_layer(lxb_dom_node_t *node)
+{
+    if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT)
+        return STYLE_TOP_LAYER_NONE;
+    lxb_dom_element_t *element = lxb_dom_interface_element(node);
+    if (node->local_name == LXB_TAG_DIALOG
+        && lxb_dom_element_has_attribute(
+               element, (const lxb_char_t *) "open", 4)
+        && lxb_dom_element_has_attribute(
+               element, (const lxb_char_t *) "data-tilefinch-modal", 20))
+        return STYLE_TOP_LAYER_MODAL;
+    return lxb_dom_element_has_attribute(
+               element, (const lxb_char_t *) "popover", 7)
+        && lxb_dom_element_has_attribute(
+               element, (const lxb_char_t *) "data-tilefinch-popover-open",
+               sizeof("data-tilefinch-popover-open") - 1u)
+        ? STYLE_TOP_LAYER_POPOVER : STYLE_TOP_LAYER_NONE;
+}
+
+/* The HTML UA sheet's boxes for a shown <dialog> and popover: as wide and
+   high as their content, centered by auto margins. */
+static TILEFINCH_OUT_OF_LINE void style_default_dialog(
+    const Stylesheet *sheet, lxb_dom_node_t *node, ComputedStyle *style,
+    bool popover)
+{
+    static const char box[] =
+        "width:fit-content;height:fit-content;margin:auto;border:solid;"
+        "color:#000;background:#fff";
+    static const char modal[] =
+        "position:fixed;inset:0;overflow:auto;padding:16px;"
+        "max-width:calc(100% - 38px);max-height:calc(100% - 38px)";
+    static const char shown[] =
+        "position:absolute;left:0;right:0;padding:16px";
+    static const char over[] =
+        "position:fixed;inset:0;overflow:auto;padding:4px";
+    StyleTopLayer layer = style_top_layer(node);
+    if (popover && layer == STYLE_TOP_LAYER_NONE) {
+        style->display = DISPLAY_NONE;
+        return;
+    }
+    style->display = DISPLAY_BLOCK;
+    if (sheet == NULL || sheet->resolve_scratch == NULL) return;
+    style_apply_declaration_text(sheet, node, style, box, sizeof(box) - 1u);
+    if (popover)
+        style_apply_declaration_text(sheet, node, style, over,
+                                     sizeof(over) - 1u);
+    else if (layer == STYLE_TOP_LAYER_MODAL)
+        style_apply_declaration_text(sheet, node, style, modal,
+                                     sizeof(modal) - 1u);
+    else
+        style_apply_declaration_text(sheet, node, style, shown,
+                                     sizeof(shown) - 1u);
 }
 
 static ComputedStyle default_style(const Stylesheet *sheet,
@@ -1013,6 +1224,16 @@ static ComputedStyle default_style(const Stylesheet *sheet,
         style.display = DISPLAY_BLOCK;
         style.list_item = tag == LXB_TAG_LI;
     }
+    if (tag == LXB_TAG_SUMMARY && node->ns == LXB_NS_HTML
+        && document_details_summary(node->parent) == node) {
+        style.list_item = true;
+        style.list_style_none = false;
+        style.list_style_inside = true;
+        style.list_style_type = lxb_dom_element_has_attribute(
+                lxb_dom_interface_element(node->parent),
+                (const lxb_char_t *) "open", 4)
+            ? LIST_STYLE_DISCLOSURE_OPEN : LIST_STYLE_DISCLOSURE_CLOSED;
+    }
     if (tag == LXB_TAG_PRE) {
         style.white_space_mode = WHITE_SPACE_PRE;
     }
@@ -1028,50 +1249,18 @@ static ComputedStyle default_style(const Stylesheet *sheet,
            otherwise. */
         style.text_align = TEXT_ALIGN_START;
     }
-    if (tag == LXB_TAG_DIALOG) {
-        bool open = lxb_dom_element_has_attribute(
-            lxb_dom_interface_element(node),
-            (const lxb_char_t *) "open", 4);
-        bool modal = lxb_dom_element_has_attribute(
-            lxb_dom_interface_element(node),
-            (const lxb_char_t *) "data-tilefinch-modal",
-            sizeof("data-tilefinch-modal") - 1);
-        style.display = open ? DISPLAY_BLOCK : DISPLAY_NONE;
-        if (open && modal) {
-            style.fixed_position = true;
-            style.has_top = true;
-            style.top = 24;
-            style.has_left = true;
-            style.left = 24;
-            style.has_right = true;
-            style.right = 24;
-            style.has_z_index = true;
-            style.z_index = 10000;
-            style.padding = (StyleEdges) {12, 12, 12, 12};
-            style.has_background = true;
-            style.background = 0xffffff;
-        }
-    }
-    bool element_node = node != NULL
-                        && node->type == LXB_DOM_NODE_TYPE_ELEMENT;
-    bool popover = element_node && lxb_dom_element_has_attribute(
+    bool popover = tag != LXB_TAG__UNDEF && lxb_dom_element_has_attribute(
         lxb_dom_interface_element(node),
         (const lxb_char_t *) "popover", 7);
-    bool popover_open = popover && lxb_dom_element_has_attribute(
-        lxb_dom_interface_element(node),
-        (const lxb_char_t *) "data-tilefinch-popover-open",
-        sizeof("data-tilefinch-popover-open") - 1);
     if (popover) {
-        style.display = popover_open ? DISPLAY_BLOCK : DISPLAY_NONE;
-        if (popover_open) {
-            style.fixed_position = true;
-            style.has_top = true;
-            style.top = 8;
-            style.has_right = true;
-            style.right = 8;
-            style.has_z_index = true;
-            style.z_index = 10001;
-        }
+        style_default_dialog(sheet, node, &style, true);
+    } else if (tag == LXB_TAG_DIALOG) {
+        if (lxb_dom_element_has_attribute(
+                lxb_dom_interface_element(node),
+                (const lxb_char_t *) "open", 4))
+            style_default_dialog(sheet, node, &style, false);
+        else
+            style.display = DISPLAY_NONE;
     }
     if (tag == LXB_TAG_CAPTION) {
         style.display = DISPLAY_BLOCK;
@@ -1115,6 +1304,10 @@ static ComputedStyle default_style(const Stylesheet *sheet,
     }
     if (tag == LXB_TAG_TD || tag == LXB_TAG_TH) {
         style.display = DISPLAY_TABLE_CELL;
+        style.padding = (StyleEdges) {1, 1, 1, 1};
+        /* Heading cells center their text where none was asked for. */
+        if (tag == LXB_TAG_TH && style.text_align == TEXT_ALIGN_START)
+            style.text_align = TEXT_ALIGN_CENTER;
         if (parent != NULL) style.vertical_align = parent->vertical_align;
     }
     if (tag == LXB_TAG_SLOT) {
@@ -1137,6 +1330,16 @@ static ComputedStyle default_style(const Stylesheet *sheet,
            media sizing impossible before playback began. */
         style.display = DISPLAY_INLINE_BLOCK;
     }
+    if (tag == LXB_TAG_PROGRESS || tag == LXB_TAG_METER) {
+        /* A bar one em tall that hangs a fifth of one below the baseline. */
+        int size = computed_style_font_size_fixed(&style);
+        style.display = DISPLAY_INLINE_BLOCK;
+        style.appearance = APPEARANCE_AUTO;
+        style.box_sizing_border_box = true;
+        style.has_width = style.has_height = true;
+        style.width = (size * (tag == LXB_TAG_METER ? 5 : 10) + 32) / 64;
+        style.height = (size + 32) / 64;
+    }
     if (tag == LXB_TAG_AUDIO) {
         bool controls = lxb_dom_element_has_attribute(
             lxb_dom_interface_element(node),
@@ -1154,8 +1357,9 @@ static ComputedStyle default_style(const Stylesheet *sheet,
             }
         }
     }
-    if (tag == LXB_TAG_INPUT || tag == LXB_TAG_TEXTAREA
-        || tag == LXB_TAG_SELECT || tag == LXB_TAG_BUTTON) {
+    if (tag == LXB_TAG_SELECT || tag == LXB_TAG_BUTTON
+        || ((tag == LXB_TAG_INPUT || tag == LXB_TAG_TEXTAREA)
+            && !style_field_is_content_box(node))) {
         style.box_sizing_border_box = true;
     }
     if (tag == LXB_TAG_SCRIPT || tag == LXB_TAG_STYLE
@@ -1177,7 +1381,13 @@ static ComputedStyle default_style(const Stylesheet *sheet,
             .top = 1, .right = 2, .bottom = 1, .left = 2
         };
         style.border = (StyleEdges) {2, 2, 2, 2};
-        style.border_color = 0x767676;
+        if (tag == LXB_TAG_TEXTAREA) {
+            style.padding = (StyleEdges) {2, 2, 2, 2};
+            style.border = (StyleEdges) {1, 1, 1, 1};
+        }
+        style.border_color = tag == LXB_TAG_BUTTON
+            || (tag == LXB_TAG_INPUT && style_input_is_push_button(node))
+            ? 0x000000 : 0x767676;
         for (unsigned side = 0; side < STYLE_BORDER_SIDE_COUNT; side++) {
             computed_style_set_border_line(
                 &style, (StyleBorderSide) side, STYLE_BORDER_SOLID);
@@ -1192,6 +1402,22 @@ static ComputedStyle default_style(const Stylesheet *sheet,
         style.font_scale = 2;
         style.line_height = 0;
         style.line_height_factor = 0;
+        /* The same sheet starts the rest of a control's text over: a dark or
+           spaced-out page would otherwise write white on its white field. */
+        style.color = 0x000000;
+        style.color_alpha = 255;
+        style.font_family = tag == LXB_TAG_TEXTAREA
+            ? FONT_MONOSPACE : FONT_METRIC_SANS;
+        style.font_weight = 400;
+        style.font_bold = false;
+        style.font_italic = false;
+        style.letter_spacing_fixed = 0;
+        style.word_spacing = 0;
+        style.text_indent = 0;
+        style.text_transform = TEXT_TRANSFORM_NONE;
+        style.text_align = TEXT_ALIGN_START;
+        /* Only an inherited text shadow is in the stack this early. */
+        computed_style_set_paint_stack_id(&style, 0);
     }
     if (tag == LXB_TAG_BUTTON
         || (tag == LXB_TAG_INPUT && style_input_is_push_button(node))) {
@@ -1200,11 +1426,13 @@ static ComputedStyle default_style(const Stylesheet *sheet,
         style.background = 0xefefef;
         style.padding.left = 6;
         style.padding.right = 6;
+        style.text_align = TEXT_ALIGN_CENTER;
     }
     if (tag == LXB_TAG_SELECT) {
         /* Reserve the native menulist affordance without changing authored
            padding once the author cascade runs. */
-        style.padding.right = 20;
+        style.border = (StyleEdges) {1, 1, 1, 1};
+        style.padding = (StyleEdges) {1, 16, 1, 4};
         /* A menulist is an atomic inline-block (Chromium's UA sheet), which
            is also the layout path that paints its drop-down affordance. */
         style.display = DISPLAY_INLINE_BLOCK;
@@ -1237,6 +1465,27 @@ static ComputedStyle default_style(const Stylesheet *sheet,
     if (tag == LXB_TAG_LI) {
         style.margin = (StyleEdges) {0, 0, 0, 0};
     }
+    if (tag == LXB_TAG_HR || tag == LXB_TAG_FIELDSET) {
+        /* The gray `inset` and `groove` lines, drawn in one shade. */
+        bool rule = tag == LXB_TAG_HR;
+        int width = rule ? 1 : 2;
+        style.border = (StyleEdges) {width, width, width, width};
+        style.border_color = 0xc4c4c4;
+        for (unsigned side = 0; side < STYLE_BORDER_SIDE_COUNT; side++)
+            computed_style_set_border_line(
+                &style, (StyleBorderSide) side, STYLE_BORDER_SOLID);
+        if (rule) {
+            style.margin.top = style.margin.bottom = STYLE_LENGTH_NONE;
+            style.margin_left_auto = style.margin_right_auto = true;
+        } else {
+            int size = style.font_size;
+            style.margin = (StyleEdges) {.left = 2, .right = 2};
+            style.padding = (StyleEdges) {
+                .top = size * 35 / 100, .right = size * 3 / 4,
+                .bottom = size * 5 / 8, .left = size * 3 / 4};
+        }
+    }
+    if (tag == LXB_TAG_LEGEND) style.padding.left = style.padding.right = 2;
     /* HTML 15.3.7/15.3.8: lists get one em of block spacing (none when
        nested in another list) and a 40px inline-start padding, so outside
        markers hang in the padding beside the text. dd, blockquote and
@@ -1273,21 +1522,21 @@ static ComputedStyle default_style(const Stylesheet *sheet,
             .top = STYLE_LENGTH_NONE, .bottom = STYLE_LENGTH_NONE
         };
     }
-    if (tag == LXB_TAG_H1) {
-        style.font_scale = 3; style.font_size = 28;
-        style.font_size_fraction = 0;
+    if (tag >= LXB_TAG_H1 && tag <= LXB_TAG_H6) {
+        /* HTML's rendering section: hundredths of the parent's size. */
+        static const uint8_t sizes[6] = {200, 150, 117, 100, 83, 67};
+        int fixed = style_used_font_size_fixed(
+            (computed_style_font_size_fixed(&style)
+             * sizes[tag - LXB_TAG_H1] + 50) / 100);
+        style.font_size = style_font_size_from_fixed(
+            fixed, &style.font_size_fraction);
+        style.font_scale = fixed >= 20 * 64 ? 3 : fixed >= 13 * 64 ? 2 : 1;
         style.font_weight = 700; style.font_bold = true;
         style.margin = (StyleEdges) {
             .top = STYLE_LENGTH_NONE, .bottom = STYLE_LENGTH_NONE};
     }
-    else if (tag == LXB_TAG_H2 || tag == LXB_TAG_H3) {
-        style.font_scale = 2; style.font_size = 20;
-        style.font_size_fraction = 0;
-        style.font_weight = 700; style.font_bold = true;
-        style.margin = (StyleEdges) {
-            .top = STYLE_LENGTH_NONE, .bottom = STYLE_LENGTH_NONE};
-    }
-    if (tag == LXB_TAG_CODE || tag == LXB_TAG_PRE) {
+    if (tag == LXB_TAG_CODE || tag == LXB_TAG_PRE || tag == LXB_TAG_KBD
+        || tag == LXB_TAG_SAMP || tag == LXB_TAG_TT) {
         style.font_family = FONT_MONOSPACE;
     }
     if (tag == LXB_TAG_B || tag == LXB_TAG_STRONG || tag == LXB_TAG_TH) {
@@ -1307,12 +1556,27 @@ static ComputedStyle default_style(const Stylesheet *sheet,
         }
     }
     if (tag == LXB_TAG_CENTER) style.text_align = TEXT_ALIGN_CENTER;
-    if (tag == LXB_TAG_I || tag == LXB_TAG_EM) style.font_italic = true;
-    if (tag == LXB_TAG_SUP || tag == LXB_TAG_SUB) {
-        style.vertical_align = tag == LXB_TAG_SUP
-                               ? VERTICAL_SUPER : VERTICAL_SUB;
-        int fixed = computed_style_font_size_fixed(&style) * 3 / 4;
-        if (fixed < 6 * 64) fixed = 6 * 64;
+    if (tag == LXB_TAG_I || tag == LXB_TAG_EM || tag == LXB_TAG_CITE
+        || tag == LXB_TAG_DFN || tag == LXB_TAG_VAR
+        || tag == LXB_TAG_ADDRESS) style.font_italic = true;
+    if (tag == LXB_TAG_U || tag == LXB_TAG_INS)
+        style_set_text_underline(&style, true);
+    if (tag == LXB_TAG_S || tag == LXB_TAG_DEL || tag == LXB_TAG_STRIKE)
+        style_set_text_struck(&style, true);
+    if (tag == LXB_TAG_MARK) {
+        style.has_background = true;
+        style.background = 0xffff00;
+        style.color = 0x000000;
+        style.color_alpha = 255;
+    }
+    if (tag == LXB_TAG_SUP) style.vertical_align = VERTICAL_SUPER;
+    if (tag == LXB_TAG_SUB) style.vertical_align = VERTICAL_SUB;
+    if (tag == LXB_TAG_SUP || tag == LXB_TAG_SUB || tag == LXB_TAG_SMALL
+        || tag == LXB_TAG_BIG) {
+        /* `font-size: smaller` and `larger`: one step of a 1.2 scale. */
+        int fixed = computed_style_font_size_fixed(&style);
+        fixed = tag == LXB_TAG_BIG ? fixed * 6 / 5 : fixed * 5 / 6;
+        fixed = style_used_font_size_fixed(fixed);
         style.font_size = style_font_size_from_fixed(
             fixed, &style.font_size_fraction);
         style.font_scale = fixed >= 13 * 64 ? 2 : 1;
@@ -1593,13 +1857,18 @@ static bool style_candidate_ancestor_token_possible(
 
 static void apply_style_rule(const Stylesheet *sheet, const StyleRule *rule,
                              ComputedStyle *style,
-                             const ComputedStyle *parent);
+                             const ComputedStyle *parent,
+                             lxb_dom_node_t *node);
 static void apply_values(Stylesheet *sheet, ComputedStyle *style,
                          const ComputedStyle *values,
                          uint64_t mask, uint64_t mask_high,
                          const ComputedStyle *parent);
 static void apply_inherit_mask(Stylesheet *sheet, ComputedStyle *style,
-                               const ComputedStyle *parent, uint64_t mask);
+                               const ComputedStyle *parent, uint64_t mask,
+                               uint64_t mask_high);
+static void style_apply_all(const Stylesheet *sheet, lxb_dom_node_t *node,
+                            uint16_t all, ComputedStyle *style,
+                            const ComputedStyle *parent);
 
 static uint32_t style_rule_range_lower_bound(const uint32_t *entries,
                                              uint32_t begin, uint32_t end,
@@ -1752,6 +2021,8 @@ static bool style_matched_range_current(const StyleMatchedRangeCacheEntry *entry
         && entry->end == end && entry->pseudo == pseudo;
 }
 
+const char style_marker_default_text[] = "";
+
 static uint8_t style_pseudo_summary_bits(const Stylesheet *sheet)
 {
     if (sheet == NULL) {
@@ -1766,6 +2037,7 @@ static uint8_t style_pseudo_summary_bits(const Stylesheet *sheet)
         uint8_t bits = 0;
         for (size_t i = 0; i < sheet->count; i++) {
             const StyleRule *rule = &sheet->rules[i];
+            if (rule->pseudo == PSEUDO_MARKER) bits |= STYLE_PSEUDO_MARKER_BIT;
             if (rule->pseudo != PSEUDO_BEFORE && rule->pseudo != PSEUDO_AFTER)
                 continue;
             const StyleDeclaration *declaration =
@@ -1785,6 +2057,8 @@ static uint8_t style_pseudo_summary_bits(const Stylesheet *sheet)
 
 bool style_pseudo_may_generate(const Stylesheet *sheet, PseudoElement pseudo)
 {
+    if (sheet != NULL && pseudo == PSEUDO_MARKER)
+        return (style_pseudo_summary_bits(sheet) & STYLE_PSEUDO_MARKER_BIT) != 0;
     if (sheet == NULL || (pseudo != PSEUDO_BEFORE && pseudo != PSEUDO_AFTER))
         return true;
     return (style_pseudo_summary_bits(sheet) & (1u << pseudo)) != 0;
@@ -2108,10 +2382,10 @@ static void style_apply_or_collect(const Stylesheet *sheet,
     lxb_dom_node_t *node, StyleCascadeMatches *matches)
 {
     if (matches == NULL) {
-        apply_style_rule(sheet, rule, style, parent);
+        apply_style_rule(sheet, rule, style, parent, node);
     } else if (matches->applying) {
         if (style_rule_context_rank(sheet, rule, true) == matches->apply_rank)
-            apply_style_rule(sheet, rule, style, parent);
+            apply_style_rule(sheet, rule, style, parent, node);
     } else if (matches->count < 128u) {
         size_t at = matches->count++;
         matches->rules[at] = (uint32_t) (rule - sheet->rules);
@@ -2584,17 +2858,22 @@ typedef struct {
     uint64_t mask;
     uint64_t mask_high;
     uint64_t inherit;
+    uint16_t all;
 } StyleInlineImportant;
 
 static void style_apply_inline_important(const Stylesheet *sheet,
+                                         lxb_dom_node_t *node,
                                          const StyleInlineImportant *important,
                                          ComputedStyle *style,
                                          const ComputedStyle *parent)
 {
     if (important == NULL) return;
+    if (important->all != 0)
+        style_apply_all(sheet, node, important->all, style, parent);
     apply_values((Stylesheet *) sheet, style, important->values,
                  important->mask, important->mask_high, parent);
-    apply_inherit_mask((Stylesheet *) sheet, style, parent, important->inherit);
+    apply_inherit_mask((Stylesheet *) sheet, style, parent, important->inherit,
+                       important->mask_high);
 }
 
 static void style_apply_matching_range(const Stylesheet *sheet,
@@ -2614,7 +2893,8 @@ static void style_apply_matching_range(const Stylesheet *sheet,
     if (sheet == NULL || (!sheet->scopes.adopted_order_varies && !contexts)) {
         style_apply_matching_ordered_range(sheet, parent, node, subject, plan,
             pseudo, start, end, style, trace_position, retained_entry, record, NULL);
-        style_apply_inline_important(sheet, inline_important, style, parent);
+        style_apply_inline_important(sheet, node, inline_important, style,
+                                     parent);
         return;
     }
     StyleCascadeMatches collected = {0};
@@ -2654,12 +2934,14 @@ static void style_apply_matching_range(const Stylesheet *sheet,
         for (size_t i = 0; i < collected.count; i++) {
             if (rank[i] != 0) {
                 style_apply_inline_important(
-                    sheet, inline_important, style, parent);
+                    sheet, node, inline_important, style, parent);
                 inline_important = NULL;
             }
-            apply_style_rule(sheet, &sheet->rules[collected.rules[i]], style, parent);
+            apply_style_rule(sheet, &sheet->rules[collected.rules[i]], style,
+                             parent, node);
         }
-        style_apply_inline_important(sheet, inline_important, style, parent);
+        style_apply_inline_important(sheet, node, inline_important, style,
+                                     parent);
         return;
     }
     /* An exceptionally dense match set uses bounded source spans instead.
@@ -2674,7 +2956,8 @@ static void style_apply_matching_range(const Stylesheet *sheet,
             start, end, style, retained_entry,
             contexts ? &collected : NULL);
         if (rank == 0)
-            style_apply_inline_important(sheet, inline_important, style, parent);
+            style_apply_inline_important(sheet, node, inline_important, style,
+                                     parent);
     }
 }
 
@@ -2717,10 +3000,11 @@ static void apply_paint_values(Stylesheet *sheet, ComputedStyle *style,
                : incoming->components & STYLE_PAINT_COMPONENT_SKEW));
     }
     if ((mask_high & S2_FILTER) != 0) {
-        merged.reserved = (uint8_t) (
-            (merged.reserved & ~STYLE_PAINT_FILTER_LOW_AMOUNT)
-            | (incoming == NULL ? 0
-               : incoming->reserved & STYLE_PAINT_FILTER_LOW_AMOUNT));
+        if (incoming == NULL)
+            memset(merged.filter_ops, 0, sizeof(merged.filter_ops));
+        else
+            memcpy(merged.filter_ops, incoming->filter_ops,
+                   sizeof(merged.filter_ops));
     }
     if ((mask_high & S2_BACKGROUND_LAYERS) != 0
         || (mask & S_BACKGROUND_IMAGE) != 0) {
@@ -2797,6 +3081,12 @@ static void apply_paint_values(Stylesheet *sheet, ComputedStyle *style,
                    sizeof(merged.text_shadows));
             merged.text_shadow_count = incoming->text_shadow_count;
             merged.components |= STYLE_PAINT_COMPONENT_TEXT_SHADOW;
+        }
+        if (incoming->text_stroke_width != 0)
+            merged.text_stroke_width = incoming->text_stroke_width;
+        if (incoming->text_stroke_color != STYLE_TEXT_STROKE_COLOR_UNSET) {
+            merged.text_stroke_color = incoming->text_stroke_color;
+            merged.text_stroke_argb = incoming->text_stroke_argb;
         }
     }
     if (incoming != NULL && (mask_high & S2_BACKGROUND_POSITION) != 0) {
@@ -2996,6 +3286,7 @@ static void apply_values(Stylesheet *sheet, ComputedStyle *style,
     if (mask & S_FONT_STYLE) style->font_italic = values->font_italic;
     if (mask & S_VERTICAL_ALIGN) {
         style->vertical_align = values->vertical_align;
+        style->vertical_raise = values->vertical_raise;
     }
     if (mask & S_WORD_SPACING) style->word_spacing = values->word_spacing;
     if (mask & S_LETTER_SPACING) {
@@ -3103,9 +3394,6 @@ static void apply_values(Stylesheet *sheet, ComputedStyle *style,
             (style->appearance & STYLE_JUSTIFY_SELF_MASK)
             | (values->appearance & STYLE_APPEARANCE_MASK));
     }
-    if (mask_high & S2_TEXT_TRANSFORM) {
-        style->text_transform = values->text_transform;
-    }
     if (mask_high & S2_GRID_UNIFORM_ROWS) {
         computed_style_set_grid_subgrid_rows(
             style, computed_style_grid_subgrid_rows(values));
@@ -3121,8 +3409,8 @@ static void apply_values(Stylesheet *sheet, ComputedStyle *style,
     if (mask_high & S2_FILTER) {
         style->has_filter = values->has_filter;
         style->filter_code = (uint8_t) (
-            (style->filter_code & ~STYLE_FILTER_CODE_MASK)
-            | (values->filter_code & STYLE_FILTER_CODE_MASK));
+            (style->filter_code & ~STYLE_FILTER_COLORS)
+            | (values->filter_code & STYLE_FILTER_COLORS));
     }
     if (mask_high & S2_CONTAIN) {
         if (values->content_visibility != STYLE_CONTENT_VISIBILITY_VISIBLE) {
@@ -3308,6 +3596,8 @@ static void apply_values(Stylesheet *sheet, ComputedStyle *style,
         style->transform_scale_q14 = values->transform_scale_q14;
         style->individual_rotate_quadrants =
             values->individual_rotate_quadrants;
+        style->transform_mirrored = values->transform_mirrored;
+        style->transform_turned_over = values->transform_turned_over;
         style->transform_x_percent = values->transform_x_percent;
         style->transform_y_percent = values->transform_y_percent;
         style->transform_x = values->transform_x;
@@ -3410,16 +3700,26 @@ static void apply_values(Stylesheet *sheet, ComputedStyle *style,
                & (STYLE_BACKGROUND_NO_REPEAT_X
                   | STYLE_BACKGROUND_NO_REPEAT_Y)));
     }
+    if (mask_high & S2_TEXT_TRANSFORM) {
+        style->text_transform =
+            values->text_transform != TEXT_TRANSFORM_INHERIT
+                ? values->text_transform
+                : parent == NULL ? TEXT_TRANSFORM_NONE
+                : parent->text_transform;
+    }
     if (mask_high & S2_TEXT_INDENT) {
         style->text_indent = values->text_indent == STYLE_LENGTH_NONE
             ? (parent == NULL ? 0 : parent->text_indent) : values->text_indent;
     }
     if (mask_high & S2_TEXT_DECORATION) {
+        const ComputedStyle *from = (values->text_decoration_state
+                                     & STYLE_TEXT_DECORATION_INHERIT) != 0
+            ? parent : values;
         style_set_text_underline(
-            style, (values->text_decoration_state
-                    & STYLE_TEXT_DECORATION_INHERIT) != 0
-                ? parent != NULL && computed_style_has_text_underline(parent)
-                : computed_style_has_text_underline(values));
+            style, computed_style_has_text_underline(from));
+        style_set_text_struck(
+            style, from != NULL && (from->text_decoration_state
+                                    & STYLE_TEXT_STRUCK_OWN) != 0);
     }
     if (mask_high & S2_TEXT_UNDERLINE_OFFSET) {
         style_set_text_offset_code(
@@ -3512,12 +3812,23 @@ static void apply_values(Stylesheet *sheet, ComputedStyle *style,
 /* Apply the CSS-wide `inherit` bits recorded on a declaration after its
    concrete values. Shared paint payloads must merge through the same bounded
    interning path as ordinary declarations; copying only their scalar
-   discriminants would detach a gradient from its retained ramp. */
+   discriminants would detach a gradient from its retained ramp. The border
+   sides in `mask_high` have a colour of their own. */
 static void apply_inherit_mask(Stylesheet *sheet, ComputedStyle *style,
                                const ComputedStyle *parent,
-                               uint64_t inherit_mask)
+                               uint64_t inherit_mask, uint64_t mask_high)
 {
     if (inherit_mask == 0 || parent == NULL) return;
+    if ((inherit_mask & S_INHERIT_COPIED) != 0)
+        apply_values(sheet, style, parent, inherit_mask & S_INHERIT_COPIED, 0,
+                     parent);
+    if (inherit_mask & S_BORDER_COLOR)
+        apply_values(sheet, style, parent, 0,
+                     S2_BORDER_COLOR_ALL & ~mask_high, parent);
+    if (inherit_mask & S_DISPLAY) {
+        style->display = parent->display;
+        style->list_item = parent->list_item;
+    }
     if (inherit_mask & S_FONT_SCALE) {
         style->font_size = parent->font_size;
         style->font_size_fraction = parent->font_size_fraction;
@@ -3534,6 +3845,13 @@ static void apply_inherit_mask(Stylesheet *sheet, ComputedStyle *style,
     if (inherit_mask & S_FONT_STYLE) {
         style->font_italic = parent->font_italic;
     }
+    if (inherit_mask & S_LETTER_SPACING) {
+        style->letter_spacing_fixed = parent->letter_spacing_fixed;
+    }
+    if (inherit_mask & S_WORD_SPACING) {
+        style->word_spacing = parent->word_spacing;
+    }
+    if (inherit_mask & S_TEXT_ALIGN) style->text_align = parent->text_align;
     if (inherit_mask & S_LINE_HEIGHT) {
         style->line_height = parent->line_height_factor != 0
             ? -(int) parent->line_height_factor : parent->line_height;
@@ -3591,6 +3909,37 @@ static void style_record_logical_axes(const Stylesheet *sheet,
     sheet->resolve_scratch->logical_applied = true;
 }
 
+/* The cascade baseline a CSS `all` declaration leaves. `node` is NULL for a
+   generated box, which has no user-agent style to go back to. */
+__attribute__((noinline))
+static void style_apply_all(const Stylesheet *sheet, lxb_dom_node_t *node,
+                            uint16_t all, ComputedStyle *style,
+                            const ComputedStyle *parent)
+{
+    if (parent == NULL && all == STYLE_DECLARATION_ALL_INHERIT) return;
+    /* `all` excludes direction and unicode-bidi. Direction is the only
+       excluded value retained by this compact ComputedStyle; the root font
+       size is document state, not a property. */
+    uint8_t direction = style->filter_code & STYLE_DIRECTION_RTL;
+    uint8_t root_font_size = style->root_font_size;
+    uint8_t root_font_size_fraction = style->root_font_size_fraction;
+    if (all == STYLE_DECLARATION_ALL_INHERIT) *style = *parent;
+    else if (all == STYLE_DECLARATION_ALL_REVERT && node != NULL)
+        *style = default_style(sheet, node, parent);
+    else
+        *style = style_initial_inherited(
+            sheet, all == STYLE_DECLARATION_ALL_INITIAL ? NULL : parent);
+    style->filter_code = (uint8_t) (
+        (style->filter_code & ~STYLE_DIRECTION_RTL) | direction);
+    style->root_font_size = root_font_size;
+    style->root_font_size_fraction = root_font_size_fraction;
+    /* These mark the element's own retained anchor declarations, which
+       layout reads; `all` does not reach retained properties, so the
+       parent's marks must not come along with `all: inherit`. */
+    style->has_anchor_name = 0u;
+    style->has_anchor_positioned = 0u;
+}
+
 /* Cold fallback when a lazy declaration block could not be cached into the
    sheet's values pool (OOM): parse the retained raw declaration text onto the
    stack so a transient caching refusal never drops a matched rule. */
@@ -3634,13 +3983,15 @@ static void apply_lazy_rule_fallback(
                      mask & ~revert_mask,
                      mask_high & ~revert_mask_high, parent);
         apply_inherit_mask(mutable_sheet, style, parent,
-                           inherit_mask & ~revert_mask);
+                           inherit_mask & ~revert_mask,
+                           mask_high & ~revert_mask_high);
     }
 }
 
 static void apply_style_rule(const Stylesheet *sheet, const StyleRule *rule,
                              ComputedStyle *style,
-                             const ComputedStyle *parent)
+                             const ComputedStyle *parent,
+                             lxb_dom_node_t *node)
 {
     const StyleDeclaration *declaration = stylesheet_rule_declaration(
         sheet, rule);
@@ -3677,26 +4028,7 @@ static void apply_style_rule(const Stylesheet *sheet, const StyleRule *rule,
     }
     uint16_t all = declaration->deferred_program_reserved
         & STYLE_DECLARATION_ALL_MASK;
-    if (all != 0 && (parent != NULL || all != STYLE_DECLARATION_ALL_INHERIT)) {
-        /* CSS `all` excludes direction and unicode-bidi. Direction is the
-           only excluded value retained by this compact ComputedStyle; the
-           root font size is document state, not a property. */
-        uint8_t direction = style->filter_code & STYLE_DIRECTION_RTL;
-        uint8_t root_font_size = style->root_font_size;
-        uint8_t root_font_size_fraction = style->root_font_size_fraction;
-        *style = all == STYLE_DECLARATION_ALL_INHERIT ? *parent
-            : style_initial_inherited(
-                  sheet, all == STYLE_DECLARATION_ALL_UNSET ? parent : NULL);
-        style->filter_code = (uint8_t) (
-            (style->filter_code & ~STYLE_DIRECTION_RTL) | direction);
-        style->root_font_size = root_font_size;
-        style->root_font_size_fraction = root_font_size_fraction;
-        /* These mark the element's own retained anchor declarations, which
-           layout reads; `all` does not reach retained properties, so the
-           parent's marks must not come along with `all: inherit`. */
-        style->has_anchor_name = 0u;
-        style->has_anchor_positioned = 0u;
-    }
+    if (all != 0) style_apply_all(sheet, node, all, style, parent);
     ComputedStyle declared;
     stylesheet_declaration_values(sheet, declaration, &declared);
     apply_values((Stylesheet *) sheet, style,
@@ -3705,7 +4037,8 @@ static void apply_style_rule(const Stylesheet *sheet, const StyleRule *rule,
                  declaration->mask_high & ~revert_rule_mask_high, parent);
     apply_inherit_mask(
         (Stylesheet *) sheet, style, parent,
-        declaration->inherit_mask & ~revert_rule_mask);
+        declaration->inherit_mask & ~revert_rule_mask,
+        declaration->mask_high & ~revert_rule_mask_high);
     if (!style_declaration_has_deferred(declaration)) return;
     if ((declaration->deferred_program_reserved & STYLE_DEFERRED_LOGICAL) != 0
         && (declaration->deferred_program_reserved
@@ -3821,7 +4154,7 @@ static void apply_style_rule(const Stylesheet *sheet, const StyleRule *rule,
            (clamped to the 6px floor).  A load-more control can mix
            color:var(...) with font-size:inherit. */
         apply_inherit_mask(
-            mutable_sheet, style, parent, deferred_inherit);
+            mutable_sheet, style, parent, deferred_inherit, mask_high);
     }
 #ifndef TILEFINCH_NO_TRACE
     mutable_sheet->deferred_rule_us +=
@@ -3863,12 +4196,7 @@ static void resolve_font_size(ComputedStyle *style,
             inherited_fixed, style->font_size, 500, 1000);
     }
     style->font_size_unit = FONT_SIZE_UNIT_ABSOLUTE;
-    if (size_fixed < STYLE_FONT_MIN_PX * 64) {
-        size_fixed = STYLE_FONT_MIN_PX * 64;
-    }
-    if (size_fixed > STYLE_FONT_MAX_PX * 64) {
-        size_fixed = STYLE_FONT_MAX_PX * 64;
-    }
+    size_fixed = style_used_font_size_fixed(size_fixed);
     style->font_size = style_font_size_from_fixed(
         size_fixed, &style->font_size_fraction);
     style->font_scale = size_fixed >= 20 * 64 ? 3
@@ -3920,27 +4248,8 @@ void stylesheet_position_try_apply(const Stylesheet *sheet,
 {
     if (sheet == NULL || rule == NULL || sheet->resolve_scratch == NULL)
         return;
-    /* The declaration parser resolves against the element the scratch
-       names, as the cascade set it up for that element: here the cascade
-       is over, so name it again. Lengths take the element's final font. */
-    Stylesheet *mutable_sheet = (Stylesheet *) sheet;
-    StyleResolveScratch *scratch = sheet->resolve_scratch;
-    StyleResolveScratch saved = *scratch;
-    scratch->resolution_node = node;
-    scratch->resolution_pseudo = PSEUDO_NONE;
-    scratch->font_resolution_inherited =
-        (computed_style_font_size_fixed(style) + 32) / 64;
-    scratch->font_resolution_parent = scratch->font_resolution_inherited;
-    scratch->font_resolution_root =
-        (computed_style_root_font_size_fixed(style) + 32) / 64;
-    scratch->font_resolution_active = true;
-    scratch->font_resolution_locked = true;
-    style_container_units_for_node(mutable_sheet, node);
-    uint64_t mask = 0, mask_high = 0;
-    (void) style_parse_declarations(
-        mutable_sheet, rule->declarations, rule->declarations_length, style,
-        &mask, &mask_high, NULL, false, 0, NULL, NULL);
-    *scratch = saved;
+    style_apply_declaration_text(sheet, node, style, rule->declarations,
+                                 rule->declarations_length);
     /* An em width is kept as a coefficient for the end of the cascade. */
     resolve_sizing_em_lengths(style);
 }
@@ -4012,6 +4321,9 @@ static bool style_text_has_font_relative_unit(const char *text, size_t length)
         } else if (tolower((unsigned char) text[i]) == 'c'
                    && tolower((unsigned char) text[i + 1]) == 'h') {
             unit_length = 2;
+        } else if (tolower((unsigned char) text[i]) == 'l'
+                   && tolower((unsigned char) text[i + 1]) == 'h') {
+            unit_length = 2;
         }
         if (unit_length == 0) continue;
         unsigned char before = (unsigned char) text[i - 1];
@@ -4052,7 +4364,40 @@ static bool style_text_has_logical_property(const char *text, size_t length)
     return false;
 }
 
-/* Scanning a style attribute's text (style_sparse_note_inline and the two
+/* The last `all` declaration of a style attribute at one importance, as its
+   STYLE_DECLARATION_ALL_* flag. */
+static uint16_t style_inline_all(const char *text, size_t length,
+                                 bool important)
+{
+    static const struct { const char *name; uint16_t flag; } values[] = {
+        {"unset", STYLE_DECLARATION_ALL_UNSET},
+        {"initial", STYLE_DECLARATION_ALL_INITIAL},
+        {"inherit", STYLE_DECLARATION_ALL_INHERIT},
+        {"revert", STYLE_DECLARATION_ALL_REVERT}
+    };
+    uint16_t all = 0;
+    for (size_t at = 0, end; at < length; at = end + 1u) {
+        at = skip_css_space_and_comments(text, length, at);
+        end = find_declaration_end(text, length, at);
+        const char *value = memchr(text + at, ':', end - at);
+        if (value == NULL) continue;
+        const char *name = text + at;
+        size_t name_length = (size_t) (value - name);
+        trim(&name, &name_length);
+        if (!span_case_equal(name, name_length, "all")) continue;
+        size_t value_length = (size_t) (text + end - ++value);
+        if (declaration_is_important(value, value_length) != important)
+            continue;
+        value_length = declaration_value_length(value, value_length);
+        trim(&value, &value_length);
+        for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++)
+            if (span_case_equal(value, value_length, values[i].name))
+                all = values[i].flag;
+    }
+    return all;
+}
+
+/* Scanning a style attribute's text (style_sparse_note_inline and the
    scans above) depends on nothing but the text, and noting only ever sets
    sheet flags. Each relayout resolves an element afresh on a reuse miss,
    so the same text is scanned again and again: keep the answers for
@@ -4063,7 +4408,8 @@ static bool style_text_has_logical_property(const char *text, size_t length)
 enum {
     STYLE_INLINE_SCANNED = 1u << 0,
     STYLE_INLINE_LOGICAL = 1u << 1,
-    STYLE_INLINE_FONT_RELATIVE = 1u << 2
+    STYLE_INLINE_FONT_RELATIVE = 1u << 2,
+    STYLE_INLINE_ALL = 1u << 3
 };
 struct StyleInlineScanSlot {
     uint32_t hash;
@@ -4126,7 +4472,10 @@ static unsigned style_inline_text_facts(const Stylesheet *sheet,
         | (style_text_has_logical_property(text, length)
            ? STYLE_INLINE_LOGICAL : 0u)
         | (style_text_has_font_relative_unit(text, length)
-           ? STYLE_INLINE_FONT_RELATIVE : 0u);
+           ? STYLE_INLINE_FONT_RELATIVE : 0u)
+        | ((style_inline_all(text, length, false)
+            | style_inline_all(text, length, true)) != 0
+           ? STYLE_INLINE_ALL : 0u);
     /* Nothing above allocates, so the memo the slot points into is still
        the sheet's; test anyway rather than rely on that. */
     if (slot != NULL && sheet->inline_scans != NULL) {
@@ -4215,9 +4564,16 @@ static ComputedStyle style_apply_node_cascade_inner(
     /* Only elements with a style attribute need this snapshot of the
        cascade so far (344 bytes); it is read under the same condition. */
     ComputedStyle inline_important_values;
+    uint16_t inline_important_all = 0;
     if (inline_css != NULL) {
-        inline_important_values = style;
         unsigned facts = style_inline_text_facts(sheet, inline_css, length);
+        if ((facts & STYLE_INLINE_ALL) != 0) {
+            /* The parser drops what precedes it at its importance. */
+            uint16_t all = style_inline_all(inline_css, length, false);
+            if (all != 0) style_apply_all(sheet, node, all, &style, parent);
+            inline_important_all = style_inline_all(inline_css, length, true);
+        }
+        inline_important_values = style;
         if ((facts & STYLE_INLINE_LOGICAL) != 0) {
             style_record_logical_axes(sheet, &style);
         }
@@ -4269,7 +4625,7 @@ static ComputedStyle style_apply_node_cascade_inner(
         apply_values((Stylesheet *) sheet, &style, &values, mask, mask_high,
                      parent);
         apply_inherit_mask(
-            (Stylesheet *) sheet, &style, parent, inherit_mask);
+            (Stylesheet *) sheet, &style, parent, inherit_mask, mask_high);
     }
     style_apply_matching_range(
         sheet, parent, node, &subject, &index_plan, PSEUDO_NONE,
@@ -4278,7 +4634,8 @@ static ComputedStyle style_apply_node_cascade_inner(
         retained, record, shadow_contexts, NULL);
     StyleInlineImportant inline_important = {
         &inline_important_values, inline_important_mask,
-        inline_important_mask_high, inline_important_inherit
+        inline_important_mask_high, inline_important_inherit,
+        inline_important_all
     };
     style_apply_matching_range(
         sheet, parent, node, &subject, &index_plan, PSEUDO_NONE,
@@ -4292,6 +4649,21 @@ static ComputedStyle style_apply_node_cascade_inner(
         sheet->cascade_ends[CASCADE_USER_IMPORTANT], &style, false,
         retained, record, shadow_contexts, NULL);
     if (record) style_retained_commit(sheet, node, PSEUDO_NONE);
+    /* The root element is blockified (CSS Display 2.8). */
+    if (style.display == DISPLAY_INLINE && node->local_name == LXB_TAG_HTML
+        && node->parent != NULL
+        && node->parent->type == LXB_DOM_NODE_TYPE_DOCUMENT)
+        style.display = DISPLAY_BLOCK;
+    if (style.display != DISPLAY_NONE) {
+        /* Over everything on the page, whatever z-index the author gave. */
+        StyleTopLayer layer = style_top_layer(node);
+        if (layer != STYLE_TOP_LAYER_NONE) {
+            style.has_z_index = true;
+            style.z_index = STYLE_TOP_LAYER_Z_INDEX
+                + (layer == STYLE_TOP_LAYER_POPOVER);
+            if (!style.out_of_flow) style.fixed_position = true;
+        }
+    }
     if (sheet->fullscreen_node == node) {
         /* The PSP has no compositor top layer. Apply the bounded equivalent
            after the author cascade so a fullscreen request always owns the
@@ -4469,6 +4841,26 @@ static void resolve_relative_line_height(ComputedStyle *style)
         32000, 64000);
 }
 
+/* The line height of a resolved style, 26.6 pixels. The fonts are the
+   layout's, so `normal` is what the common ones come to. */
+static int style_line_height_basis(const ComputedStyle *style)
+{
+    if (style == NULL) return STYLE_DEFAULT_FONT_PX * 64 * 23 / 20;
+    if (style->line_height == STYLE_LINE_HEIGHT_ZERO) return 1;
+    if (style->line_height > 0) return style->line_height * 64;
+    return computed_style_font_size_fixed(style) / 20 * 23;
+}
+
+/* The same of a style still in the cascade. */
+static TILEFINCH_OUT_OF_LINE int style_cascaded_line_height_basis(
+    const ComputedStyle *style, const ComputedStyle *parent, bool root)
+{
+    ComputedStyle resolved = *style;
+    resolve_font_size(&resolved, parent, root);
+    resolve_relative_line_height(&resolved);
+    return style_line_height_basis(&resolved);
+}
+
 static ComputedStyle style_for_node_scoped(const Stylesheet *sheet,
                                            lxb_dom_node_t *node,
                                            const ComputedStyle *parent);
@@ -4539,6 +4931,9 @@ static ComputedStyle style_for_node_scoped(const Stylesheet *sheet,
         sheet->resolve_scratch->font_resolution_active = true;
         sheet->resolve_scratch->font_resolution_locked = false;
         sheet->resolve_scratch->font_ch_pending = false;
+        sheet->resolve_scratch->line_height_basis =
+            sheet->resolve_scratch->line_height_parent =
+                style_line_height_basis(parent);
         sheet->resolve_scratch->font_relative_applied = false;
         sheet->resolve_scratch->non_font_relative_applied = false;
         sheet->resolve_scratch->logical_applied = false;
@@ -4553,6 +4948,7 @@ static ComputedStyle style_for_node_scoped(const Stylesheet *sheet,
         sheet->resolve_scratch->current_image_source_slot = 0;
         style_container_units_for_node((Stylesheet *) sheet, node);
     }
+    uint32_t line_height_reads = sheet != NULL ? sheet->line_height_reads : 0;
     ComputedStyle style = style_apply_node_cascade(
         sheet, node, parent, root_element, true);
     if (sheet != NULL && sheet->resolve_scratch->logical_applied) {
@@ -4589,6 +4985,15 @@ static ComputedStyle style_for_node_scoped(const Stylesheet *sheet,
                 sheet, node, parent, root_element, false);
         }
     }
+    if (sheet != NULL && sheet->line_height_reads != line_height_reads) {
+        int basis = style_cascaded_line_height_basis(&style, parent,
+                                                     root_element);
+        if (basis != sheet->resolve_scratch->line_height_basis) {
+            sheet->resolve_scratch->line_height_basis = basis;
+            style = style_apply_node_cascade(
+                sheet, node, parent, root_element, false);
+        }
+    }
     resolve_font_size(&style, parent, root_element);
     if (sheet != NULL && sheet->modern_property_mask != 0) {
         /* No rule selects a text node, and most elements carry no key of
@@ -4620,8 +5025,14 @@ static ComputedStyle style_for_node_scoped(const Stylesheet *sheet,
     int ua_block_margin = style.font_size;
     if ((style.margin.top == STYLE_LENGTH_NONE
          || style.margin.bottom == STYLE_LENGTH_NONE)
-        && (style_tag_is(node, "h1") || style_tag_is(node, "h2"))) {
-        unsigned ratio = style_tag_is(node, "h1") ? 67u : 83u;
+        && node->local_name == LXB_TAG_HR) {
+        ua_block_margin = style.font_size / 2;
+    } else if (
+        (style.margin.top == STYLE_LENGTH_NONE
+         || style.margin.bottom == STYLE_LENGTH_NONE)
+        && node->local_name >= LXB_TAG_H1 && node->local_name <= LXB_TAG_H6) {
+        static const uint8_t ratios[6] = {67, 83, 100, 133, 167, 233};
+        unsigned ratio = ratios[node->local_name - LXB_TAG_H1];
         ua_block_margin = (int) (((int64_t) computed_style_font_size_fixed(&style)
                                  * ratio + 3200) / 6400);
     }
@@ -4646,10 +5057,7 @@ static ComputedStyle style_for_node_scoped(const Stylesheet *sheet,
             &style, GRID_TRACK_REPEAT_LIMIT);
     }
     if (style.grid_min_column_width < 0) style.grid_min_column_width = 0;
-    if (style.border.top < 0) style.border.top = 0;
-    if (style.border.right < 0) style.border.right = 0;
-    if (style.border.bottom < 0) style.border.bottom = 0;
-    if (style.border.left < 0) style.border.left = 0;
+    style_finish_border_widths(&style);
     if (style.border_color == UINT32_MAX) {
         style.border_color = style.color;
         style.border_alpha = style.color_alpha;
@@ -4682,17 +5090,9 @@ static ComputedStyle style_for_node_scoped(const Stylesheet *sheet,
         && style_tag_is(node->parent, "details")
         && !lxb_dom_element_has_attribute(
                lxb_dom_interface_element(node->parent),
-               (const lxb_char_t *) "open", 4)) {
-        lxb_dom_node_t *first_summary = NULL;
-        for (lxb_dom_node_t *child = node->parent->first_child;
-             child != NULL; child = child->next) {
-            if (style_tag_is(child, "summary")) {
-                first_summary = child;
-                break;
-            }
-        }
-        if (node != first_summary) style.display = DISPLAY_NONE;
-    }
+               (const lxb_char_t *) "open", 4)
+        && document_details_summary(node->parent) != node)
+        style.display = DISPLAY_NONE;
     /* `open` is a boolean attribute: Lexbor reports no value for the
        common valueless `<dialog open>`, so test presence, not a value.
        The HTML UA sheet's input[type=hidden i] display:none is
@@ -4739,6 +5139,7 @@ static ComputedStyle style_for_node_scoped(const Stylesheet *sheet,
     style_compat_post_cascade(sheet, node, parent, &style);
     if (text_decoration_propagation_boundary(node, &style)) {
         style_set_ancestor_text_decoration(&style, false, 0);
+        style.text_decoration_state &= ~STYLE_TEXT_STRUCK_ANCESTOR;
     }
     if (sheet != NULL) {
         if (sheet->resolve_scratch->font_ch_pending) {
@@ -4801,7 +5202,8 @@ static ComputedStyle style_resolve_pseudo(const Stylesheet *sheet, lxb_dom_node_
     if (layout_only && sheet != NULL && node != NULL && pseudo != PSEUDO_NONE) {
         stylesheet_prepare_rule_index((Stylesheet *) sheet);
         if (retained != NULL) {
-            if (style_retained_pseudo_absent(sheet, retained))
+            if (pseudo == PSEUDO_MARKER ? retained->count == 0
+                : style_retained_pseudo_absent(sheet, retained))
                 return (ComputedStyle) {0};
         } else {
             if (style_pseudo_known_absent(sheet, node, pseudo))
@@ -4862,73 +5264,19 @@ static ComputedStyle style_resolve_pseudo(const Stylesheet *sheet, lxb_dom_node_
             }
         }
     }
-    ComputedStyle style = {.display = DISPLAY_INLINE,
-                           .color = parent != NULL ? parent->color : 0x000000,
-                           .color_alpha = parent != NULL
-                                          ? parent->color_alpha : 255,
-                           .background_alpha = 255,
-                           .opacity = 255,
-                           .transform_scale_q14 = 16384,
-                           .font_scale = parent != NULL ? parent->font_scale : 2,
-                           .font_size = parent != NULL ? parent->font_size : 16,
-                           .font_size_fraction = parent != NULL
-                               ? parent->font_size_fraction : 0,
-                           .root_font_size = parent != NULL
-                                             && parent->root_font_size != 0
-                                             ? parent->root_font_size : 16,
-                           .root_font_size_fraction = parent != NULL
-                               ? parent->root_font_size_fraction : 0,
-                           .font_family = parent != NULL
-                                          ? parent->font_family : FONT_SANS,
-                           .font_weight = parent != NULL
-                                          ? parent->font_weight : 400,
-                           .font_bold = parent != NULL && parent->font_bold,
-                           .word_spacing = parent != NULL
-                                           ? parent->word_spacing : 0,
-                           .letter_spacing_fixed = parent != NULL
-                                             ? parent->letter_spacing_fixed : 0,
-                           .white_space_mode = parent != NULL
-                                               ? parent->white_space_mode
-                                               : WHITE_SPACE_NORMAL,
-                           .overflow_wrap = parent != NULL
-                                            ? parent->overflow_wrap
-                                            : OVERFLOW_WRAP_NORMAL,
-                           .word_break_mode = parent != NULL
-                                              ? parent->word_break_mode
-                                              : WORD_BREAK_NORMAL,
-                           .border_color = UINT32_MAX,
-                           .border_alpha = 255,
-                           .max_width = STYLE_LENGTH_NONE,
-                           .max_height = STYLE_LENGTH_NONE,
-                           .object_position_x =
-                               style_object_position_encode(50, 0),
-                           .object_position_y =
-                               style_object_position_encode(50, 0),
-                           .flex_direction = FLEX_ROW,
-                           .flex_shrink = 512};
-    if (parent != NULL) {
-        style.filter_code = (uint8_t) (
-            (style.filter_code
-             & ~(STYLE_WRITING_MODE_MASK | STYLE_DIRECTION_RTL))
-            | (parent->filter_code
-               & (STYLE_WRITING_MODE_MASK | STYLE_DIRECTION_RTL)));
-        unsigned inherited_offset = style_text_offset_code(
-            parent, STYLE_TEXT_OFFSET_SHIFT, STYLE_TEXT_OFFSET_MASK);
-        style_set_text_offset_code(&style, inherited_offset,
-                                   STYLE_TEXT_OFFSET_SHIFT,
-                                   STYLE_TEXT_OFFSET_MASK);
-        if (computed_style_has_text_underline(parent)) {
-            style_set_ancestor_text_decoration(
-                &style, true, inherited_offset);
-        } else if (computed_style_has_ancestor_text_underline(parent)) {
-            style_set_ancestor_text_decoration(
-                &style, true, style_text_offset_code(
-                    parent, STYLE_ANCESTOR_TEXT_OFFSET_SHIFT,
-                    STYLE_ANCESTOR_TEXT_OFFSET_MASK));
-        }
-        inherit_text_shadow(sheet, &style, parent);
-    }
+    ComputedStyle style = style_initial_inherited(sheet, parent);
+    if (style.root_font_size == 0) style.root_font_size = 16;
     if (pseudo == PSEUDO_PLACEHOLDER) style.color = 0x70757a;
+    if (pseudo == PSEUDO_MARKER) {
+        style.generated_content = true;
+        style.generated_text = style_marker_default_text;
+    }
+    if (pseudo == PSEUDO_BACKDROP
+        && style_top_layer(node) == STYLE_TOP_LAYER_MODAL) {
+        style.has_background = true;
+        style.background = 0x000000;
+        style.background_alpha = 26;
+    }
     if (sheet == NULL || node == NULL || pseudo == PSEUDO_NONE) return style;
     if (!layout_only) stylesheet_prepare_rule_index((Stylesheet *) sheet);
     style_relative_selector_cache_begin((Stylesheet *) sheet);
@@ -4940,6 +5288,9 @@ static ComputedStyle style_resolve_pseudo(const Stylesheet *sheet, lxb_dom_node_
     sheet->resolve_scratch->font_resolution_root =
         (computed_style_root_font_size_fixed(parent) + 32) / 64;
     sheet->resolve_scratch->font_resolution_active = true;
+    sheet->resolve_scratch->line_height_basis =
+        sheet->resolve_scratch->line_height_parent =
+            style_line_height_basis(parent);
     sheet->resolve_scratch->current_image_source_base = NULL;
     sheet->resolve_scratch->current_image_source_referrer_policy = NULL;
     sheet->resolve_scratch->current_image_source_slot = 0;
@@ -4979,6 +5330,7 @@ static ComputedStyle style_resolve_pseudo(const Stylesheet *sheet, lxb_dom_node_
             style.generated_text_length = 0;
         }
     }
+    style_finish_border_widths(&style);
     if (style.border_color == UINT32_MAX) {
         style.border_color = style.color;
         style.border_alpha = style.color_alpha;
@@ -4990,6 +5342,7 @@ static ComputedStyle style_resolve_pseudo(const Stylesheet *sheet, lxb_dom_node_
     }
     if (text_decoration_propagation_boundary(NULL, &style)) {
         style_set_ancestor_text_decoration(&style, false, 0);
+        style.text_decoration_state &= ~STYLE_TEXT_STRUCK_ANCESTOR;
     }
     *sheet->resolve_scratch = saved_scratch;
     style_relative_selector_cache_end((Stylesheet *) sheet);

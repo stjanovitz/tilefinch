@@ -71,6 +71,157 @@ static bool test_variable_font_weights(void)
     return true;
 }
 
+#ifdef TILEFINCH_TEST_HAVE_FREETYPE
+/* The fixture with a kern table whose A-V pair is -100 units at weight 400
+   and -300 at weight 700, padded by `padding` unused bytes. */
+static unsigned char *variable_font_with_kerning(unsigned format,
+    size_t padding, size_t *size)
+{
+    unsigned char table[384], gdef[60] = {0};
+    make_kerning_table(table, format, false, false, 2, 3);
+    for (unsigned lookup = 0; lookup < 2; lookup++) {
+        unsigned char *p = table + 128 + 128 * lookup;
+        memset(p, 0, 128);
+        store_be16(p, (uint16_t) format);
+        store_be16(p + 4, 0x44); /* Advance and its variation. */
+        unsigned device = format == 1 ? 20 : 32;
+        unsigned coverage = format == 1 ? 26 : 38;
+        store_be16(p + device + 4, 0x8000);
+        store_be16(p + 2, (uint16_t) coverage);
+        store_be16(p + coverage, 1);
+        store_be16(p + coverage + 2, 1);
+        store_be16(p + coverage + 4, 2);
+        if (format == 1) {
+            store_be16(p + 8, 1);
+            store_be16(p + 10, 12);
+            store_be16(p + 12, 1);
+            store_be16(p + 14, 3);
+            store_be16(p + 16, (uint16_t) -100);
+            store_be16(p + 18, 8); /* From the pair set. */
+        } else {
+            store_be16(p + 8, 44);
+            store_be16(p + 10, 52);
+            store_be16(p + 12, 2);
+            store_be16(p + 14, 2);
+            store_be16(p + 28, (uint16_t) -100);
+            store_be16(p + 30, 32); /* From the subtable. */
+            for (unsigned side = 0; side < 2; side++) {
+                unsigned char *classes = p + 44 + 8 * side;
+                store_be16(classes, 1);
+                store_be16(classes + 2, (uint16_t) (2 + side));
+                store_be16(classes + 4, 1);
+                store_be16(classes + 6, 1);
+            }
+        }
+    }
+    store_be16(gdef, 1); store_be16(gdef + 2, 3); store_be32(gdef + 14, 20);
+    unsigned char *store = gdef + 20;
+    store_be16(store, 1); store_be32(store + 2, 12);
+    store_be16(store + 6, 1); store_be32(store + 8, 28);
+    store_be16(store + 12, 2); store_be16(store + 14, 1);
+    store_be16(store + 18, 0x4000); store_be16(store + 20, 0x4000);
+    store_be16(store + 28, 1); store_be16(store + 30, 1);
+    store_be16(store + 32, 1); store_be16(store + 36, (uint16_t) -200);
+
+    size_t old_length = sizeof(variable_font_fixture);
+    size_t at = (old_length + 32u + 3u) & ~(size_t) 3u;
+    size_t gpos_length = sizeof(table) + padding;
+    unsigned count = read_be16(variable_font_fixture + 4);
+    size_t directory = 12u + count * 16u;
+    unsigned char *font = calloc(1, at + sizeof(gdef) + gpos_length);
+    if (font == NULL) return NULL;
+    memcpy(font, variable_font_fixture, directory);
+    memcpy(font + directory + 32, variable_font_fixture + directory,
+           old_length - directory);
+    for (unsigned i = 0; i < count; i++) {
+        unsigned char *entry = font + 12u + 16u * i;
+        store_be32(entry + 8, read_be32(entry + 8) + 32u);
+    }
+    store_be16(font + 4, (uint16_t) (count + 2));
+    unsigned char *entry = font + directory;
+    memcpy(entry, "GDEF", 4);
+    store_be32(entry + 8, (uint32_t) at);
+    store_be32(entry + 12, sizeof(gdef));
+    memcpy(font + at, gdef, sizeof(gdef));
+    at += sizeof(gdef);
+    memcpy(entry + 16, "GPOS", 4);
+    store_be32(entry + 24, (uint32_t) at);
+    store_be32(entry + 28, (uint32_t) gpos_length);
+    memcpy(font + at, table, sizeof(table));
+    *size = at + gpos_length;
+    return font;
+}
+#endif
+
+/* A variable face kerns by the weight in use, and one that is admitted always
+   has the memory left to draw its glyphs. */
+static bool test_variable_font_kerning(void)
+{
+#ifdef TILEFINCH_TEST_HAVE_FREETYPE
+    FontFamily web = FONT_SANS; CHECK(font_family_web(0, FONT_SANS, &web));
+    for (unsigned format = 1; format <= 2; format++) {
+        size_t size = 0;
+        unsigned char *font = variable_font_with_kerning(format, 0, &size);
+        CHECK(font != NULL);
+        Budget budget; budget_init(&budget, 4u*MIB);
+        WebFontSet fonts = {0};
+        CHECK(font_face_load_encoded(&fonts.families[0].faces[0], &budget,
+            font, size, 256u*KIB));
+        fonts.families[0].weights[0] = 400; fonts.families[0].weight_max[0] = 700;
+        static const struct { unsigned weight; int units; } rows[] = {
+            {400, -100}, {700, -300}, {550, -200}, {400, -100}, {700, -300}};
+        for (unsigned i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+            const FontFace *face = font_context_face_at_weight(NULL, &fonts,
+                web, false, rows[i].weight >= 600, rows[i].weight);
+            CHECK(face != NULL);
+            int expected = rows[i].units * 40 * 64 / 1000;
+            CHECK(font_kerning_at_size_fixed(face, 'A', 'V', 40*64) == expected);
+            CHECK(font_kerning_at_size_fixed(face, 'V', 'A', 40*64) == 0);
+            CHECK(font_text_width_at_size_fixed_mode(face, "AV", 2, 40*64, false, true)
+                == font_text_width_at_size_fixed_mode(face, "AV", 2, 40*64, false, false)
+                    + expected);
+        }
+        web_font_set_destroy(&fonts); CHECK(budget.current == 0);
+        CHECK(sweep_font_allocation_failures(font, size, 256u*KIB));
+        free(font);
+    }
+    unsigned admitted = 0, refused = 0;
+    for (size_t limit = 8u*KIB; limit <= 128u*KIB; limit += 512u) {
+        Budget budget; budget_init(&budget, 4u*MIB);
+        WebFontSet fonts = {0};
+        if (font_face_load_encoded(&fonts.families[0].faces[0], &budget,
+                variable_font_fixture, sizeof(variable_font_fixture), limit)) {
+            fonts.families[0].weights[0] = 400;
+            fonts.families[0].weight_max[0] = 700;
+            const FontFace *face = font_context_face_at_weight(NULL, &fonts,
+                web, false, true, 700);
+            CHECK(face != NULL && font_text_width_at_size_fixed_mode(
+                face, "AV", 2, 40*64, false, false) > 0);
+            admitted++;
+        } else refused++;
+        web_font_set_destroy(&fonts); CHECK(budget.current == 0);
+    }
+    CHECK(admitted != 0 && refused != 0);
+#ifdef TILEFINCH_TEST_WOFF2
+    /* Too large with its kerning, the face is kept without it. */
+    size_t size = 0, encoded_length = 0;
+    unsigned char *encoded = NULL;
+    unsigned char *font = variable_font_with_kerning(1, 246000, &size);
+    CHECK(font != NULL && build_null_transform_woff2(
+        font, size, &encoded, &encoded_length));
+    Budget budget; budget_init(&budget, 4u*MIB);
+    FontFace face = {0};
+    CHECK(font_face_load_encoded(&face, &budget, encoded, encoded_length, 256u*KIB));
+    CHECK(font_text_width_at_size_fixed_mode(&face, "AV", 2, 40*64, false, true) > 0);
+    CHECK(font_kerning_at_size_fixed(&face, 'A', 'V', 40*64) == 0);
+    CHECK(font_face_backend_bytes(&face) < 128u*KIB);
+    font_face_destroy(&face); CHECK(budget.current == 0);
+    free(font); free(encoded);
+#endif
+#endif
+    return true;
+}
+
 /* Every weight instance of a variable page face must paint each glyph at the
    pen position layout measured, even when the declared fallback is a stack
    with compatible Latin advance tables (system-ui, Verdana). */

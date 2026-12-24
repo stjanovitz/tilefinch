@@ -256,6 +256,32 @@ natural-size tiles; scaling only the paint box would alter the crop and repeat
 pattern. Repository-owned rectangle/checkerboard pixel tests cover these
 paths, downscaled raster requests and allocation refusal cleanup.
 
+Text inside an SVG picture is drawn with the application's faces, chosen by
+the inherited `font-family`, `font-weight` and `font-style`; a build or caller
+without loaded faces gets a small bitmap face. `text-anchor`,
+`dominant-baseline` and `textLength` apply. An `<image>` is drawn from
+a `data:` URL holding a raster picture, or SVG markup under one `<svg>` root;
+neither inside another such picture, a `<pattern>` or a mask, and external
+references are not.
+
+A `url()` in a background, a mask or `content` may hold a whole picture as
+a `data:` address, written in the property or in a custom property. Long
+addresses are kept once per page, up to a bounded length each and in total;
+past either bound the declaration is dropped. `content: url()` replaces an
+element's contents, and is not drawn on `::before` and `::after`.
+
+`clip-path` accepts `inset()`, `circle()`, `ellipse()` and `polygon()`, concave
+and crossed outlines included, with up to sixteen vertices each and a bounded
+number of different outlines per page. Any other shape, `path()` and `url()`
+leave the box unclipped. Edges are not smoothed. A quarter turn of the box turns
+its clip with it.
+
+`tests/test_visual_boxes.py` checks the geometry and pixels of these shapes,
+fades to `transparent`, SVG text, inline labels, generated boxes, spanning grid
+items, and the overflow, percentage edges and positioned children of flex
+containers. The layout cases in `tests/fixtures/visual-flow.html` hold the
+boxes Chromium gives.
+
 ## Local corpus layout
 
 The default ignored paths are:
@@ -264,6 +290,7 @@ The default ignored paths are:
 fidelity/
 ├── captures/       response-keyed Tilefinch traces
 ├── references/     canonical Chrome PNGs and state records
+├── page-cases/     Chromium screens for tests/page-cases
 └── scoreboard/     generated candidate frames and reports
 ```
 
@@ -451,6 +478,45 @@ When changing a floor:
 All committed rows are currently expected to pass. The baseline file is the
 single source of truth for exact values; this guide deliberately does not
 duplicate a second table which could drift.
+
+## Page cases
+
+`tests/page-cases/` holds small pages, each with one behaviour that a real
+site once got wrong here, written from scratch without the site's content.
+Beside them, `chromium/` holds where Chromium puts every element. The check
+needs no network, private corpus or browser:
+
+```sh
+python3 benchmarks/run-page-cases.py            # every page
+python3 benchmarks/run-page-cases.py NAME...    # some pages
+```
+
+It is optional and not a CTest target. Fonts differ between the two engines
+and some differences are not fixed yet, so each page records the differences
+it is known to have. A page fails when an element leaves the place where
+Chromium, or its record, has it. It prints `better` when a known difference
+is gone.
+
+Chromium's screens are not in the repository, so a checkout compares places
+and not colors or painting. Recording with `--chromium` (below) leaves the
+screens in the ignored `fidelity/page-cases/`; a page that has one also fails
+when clearly more pixels differ from it than its record says.
+
+Look at a failing page before doing anything else. `--accept` takes the present differences
+of the named pages as known; like a floor, a record may get worse only when
+the page is demonstrably more correct, with the reason in the same change.
+`--work-dir DIR` keeps the frames.
+
+To add a page, write `NAME.html` with made-up text and generated pictures,
+then record Chromium's side with a headless Chromium and accept what is left:
+
+```sh
+python3 benchmarks/run-page-cases.py --chromium /path/to/chromium NAME
+python3 benchmarks/run-page-cases.py --accept NAME
+```
+
+A page is compared as it stands after loading: one that needs a press or a
+running animation belongs in a CTest target instead.
 
 ## Direct frame comparison
 

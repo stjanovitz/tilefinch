@@ -624,6 +624,7 @@ const char *psp_media_action_name(PspUiMediaAction action)
         case PSP_UI_MEDIA_ACTION_AUTOMATIC_NEXT: return "media-automatic-next";
         case PSP_UI_MEDIA_ACTION_QUEUE_SELECT: return "media-queue-select";
         case PSP_UI_MEDIA_ACTION_QUEUE_RETRY: return "media-queue-retry";
+        case PSP_UI_MEDIA_ACTION_SELECT_VIDEO: return "media-select-video";
         case PSP_UI_MEDIA_ACTION_NONE:
         default: return "media-none";
     }

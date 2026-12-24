@@ -1,3 +1,4 @@
+#include "tilefinch/pixel_math.h"
 #include "tilefinch/budget.h"
 #include "tilefinch/document.h"
 #include "tilefinch/layout.h"
@@ -101,9 +102,8 @@ static bool equivalent(const Stylesheet *left_sheet,
 
 static uint16_t rgb565(uint32_t color)
 {
-    return (uint16_t) ((((color >> 16) & 0xffu) >> 3) << 11
-                       | (((color >> 8) & 0xffu) >> 2) << 5
-                       | ((color & 0xffu) >> 3));
+    return tilefinch_rgb565_round_u8(
+        (color >> 16) & 0xffu, (color >> 8) & 0xffu, color & 0xffu);
 }
 
 static uint64_t frame_hash(const uint16_t *pixels, size_t count)
@@ -1448,8 +1448,7 @@ static int test_long_custom_property_values(void)
           && motion.duration_ms[6] == 150.0);
     ComputedStyle filtered = style_for_node(&sheet, long_filter, NULL);
     CHECK(filtered.has_filter
-          && (filtered.filter_code & STYLE_FILTER_CODE_MASK)
-             == STYLE_FILTER_GRAYSCALE);
+          && computed_style_filters_colors(&filtered));
 
     /* The layout variable cache keeps long resolved values too (in its
        bounded spill), so inherited lookups hit instead of re-walking. */
@@ -3743,6 +3742,7 @@ static int test_line_width_keywords(void)
     Stylesheet sheet = {0};
     static const char page[] =
         "<!doctype html><style>"
+        "[id^=w-],[id^=i-]{border-style:solid}"
         "#o-thick{outline:thick solid red}"
         "#o-thick-ref{outline:5px solid red}"
         "#o-upper{outline:solid THICK red}"
@@ -8710,7 +8710,7 @@ static int test_angle_grammar_agreement(void)
     ComputedStyle applied = style_for_node(&sheet, find_id(root, "applied"), NULL);
     ComputedStyle hue = style_for_node(&sheet, find_id(root, "hue"), NULL);
     ComputedStyle huge = style_for_node(&sheet, find_id(root, "huge"), NULL);
-    CHECK(oblique.color != 0xff0000
+    CHECK(oblique.color == 0xff0000
           && applied.individual_rotate_quadrants == 1
           && applied.transform_scale_q14 == 8192);
     if (hue.color != 0x00ff00)
@@ -9929,8 +9929,11 @@ static int test_focus_within_memo_matches_walk(void)
                     ComputedStyle style = style_for_node(&sheet, at, NULL);
                     bool hit = style.has_background
                         && style.background == 0x0000ff;
-                    if (hit != focus_within_expected(at, marked,
-                                                     marked_count)) {
+                    /* The page's rule stops at the shadow tree. */
+                    if (hit != (focus_within_expected(at, marked,
+                                                      marked_count)
+                                && document_shadow_carrier_containing(at)
+                                       == NULL)) {
                         fprintf(stderr, "focus-within mismatch many=%d "
                                 "shared=%d\n", many, shared);
                         return 1;
@@ -9944,7 +9947,7 @@ static int test_focus_within_memo_matches_walk(void)
                 while (at != NULL && at->next == NULL) at = at->parent;
                 if (at != NULL) at = at->next;
             }
-            CHECK(matched >= 6u);
+            CHECK(matched >= 5u);
             if (shared) style_relative_selector_cache_end(&sheet);
         }
         stylesheet_destroy(&sheet);
@@ -10197,6 +10200,91 @@ static int test_all_inherit_drops_anchor_marks(void)
     return 0;
 }
 
+/* A picture's address past the parsers' buffers (an icon's data: URL) is kept
+   whole however it is declared, shared between its uses, and bounded. */
+static int test_long_image_addresses(void)
+{
+    enum { LONG = 3000, HUGE_LENGTH = 47 * 1024, CSS = 256 * 1024 };
+    Budget budget;
+    budget_init(&budget, 8u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    char *css = malloc(CSS), *address = malloc(HUGE_LENGTH + 64);
+    CHECK(css != NULL && address != NULL);
+    memset(address, 'A', HUGE_LENGTH);
+    memcpy(address, "data:image/png;base64,", 22);
+    address[LONG] = '\0';
+    static const char html[] = "<!doctype html><div id=a></div><div id=b></div>"
+        "<div id=c></div><div id=d></div><div id=e></div><div id=f></div>"
+        "<div id=g></div>";
+    PocDocument document = {0};
+    Stylesheet sheet = {0};
+    CHECK(document_parse(&document, &budget, html, sizeof(html) - 1u, 17)
+          && stylesheet_build(&sheet, &budget, &document, 480));
+    int used = snprintf(css, CSS,
+        "#a{background-image:url(%s)}"
+        "#b{background:#123456 url( \"%s\" ) no-repeat center/20px}"
+        ":root{--icon:url('%s')}#c{background-image:var(--icon)}"
+        "#d{--own:var(--icon);background:var(--own) no-repeat}"
+        "#e{mask-image:url(%s)}"
+        /* The escaped space makes a different address. */
+        "#f{background-image:url(%s\\20 z)}"
+        /* A quote in an unquoted address: the declaration is dropped. */
+        "#g{background-image:url(x.png);background-image:url(%s'z)}",
+        address, address, address, address, address, address);
+    CHECK(used > 0 && used < CSS
+          && stylesheet_add_css_from(&sheet, css, (size_t) used,
+                                     "https://styles.test/ui.css"));
+    lxb_dom_node_t *root = lxb_dom_interface_node(document.html);
+    const char *first = NULL;
+    for (const char *id = "abcd"; *id != '\0'; id++) {
+        const char name[2] = {*id, '\0'};
+        ComputedStyle style = style_for_node(&sheet, find_id(root, name), NULL);
+        CHECK(style.background_image_kind == STYLE_BACKGROUND_IMAGE_URL
+              && style.background_image != NULL
+              && strcmp(style.background_image, address) == 0);
+        /* One copy serves them all. */
+        if (first == NULL) first = style.background_image;
+        CHECK(style.background_image == first);
+    }
+    const char *base = NULL;
+    CHECK(stylesheet_image_url_source(&sheet, first, &base, NULL)
+          && base != NULL && strcmp(base, "https://styles.test/ui.css") == 0);
+    ComputedStyle layered = style_for_node(&sheet, find_id(root, "b"), NULL);
+    CHECK(layered.has_background && layered.background == 0x123456);
+    ComputedStyle masked = style_for_node(&sheet, find_id(root, "e"), NULL);
+    CHECK(masked.mask_image == first);
+    ComputedStyle escaped = style_for_node(&sheet, find_id(root, "f"), NULL);
+    CHECK(escaped.background_image != NULL
+          && strlen(escaped.background_image) == LONG + 2u
+          && strcmp(escaped.background_image + LONG, " z") == 0);
+    ComputedStyle malformed = style_for_node(&sheet, find_id(root, "g"), NULL);
+    CHECK(malformed.background_image != NULL
+          && strcmp(malformed.background_image, "x.png") == 0);
+
+    /* The total is bounded, and a short address still fits after it. */
+    address[LONG] = 'A';
+    address[HUGE_LENGTH] = '\0';
+    for (unsigned i = 0; i < 6; i++) {
+        used = snprintf(css, CSS, "#g{background-image:url(%s%u)}", address, i);
+        CHECK(used > 0 && used < CSS
+              && stylesheet_add_css(&sheet, css, (size_t) used));
+        (void) style_for_node(&sheet, find_id(root, "g"), NULL);
+    }
+    CHECK(sheet.image_url_long_bytes > 2u * HUGE_LENGTH
+          && sheet.image_url_long_bytes <= STYLE_IMAGE_LONG_URL_BYTES);
+    static const char last[] = "#g{background-image:url(last.png)}";
+    CHECK(stylesheet_add_css(&sheet, last, sizeof(last) - 1u));
+    ComputedStyle final = style_for_node(&sheet, find_id(root, "g"), NULL);
+    CHECK(final.background_image != NULL
+          && strcmp(final.background_image, "last.png") == 0);
+    free(css);
+    free(address);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
 static int test_fix1218_style(void)
 {
     CHECK(test_all_inherit_drops_anchor_marks() == 0);
@@ -10216,6 +10304,9 @@ int main(int argc, char **argv)
         return test_variable_cache_counts_container_consults();
     if (argc == 2 && strcmp(argv[1], "--fix1218-only") == 0)
         return test_fix1218_style();
+    if (argc == 2 && strcmp(argv[1], "--long-image-addresses-only") == 0)
+        return test_long_image_addresses();
+    CHECK(test_long_image_addresses() == 0);
     CHECK(test_fix1218_style() == 0);
     CHECK(test_stylesheet_document_setup_modes() == 0);
     CHECK(test_flat_and_nested_declaration_spans() == 0);
@@ -10857,7 +10948,7 @@ int main(int argc, char **argv)
         ".subject:has(> .a + .b){margin-left:13px}"
         ".eligible:nth-child(odd of .eligible){margin-top:7px}"
         "[data-mode='loud' i]{padding-bottom:9px}"
-        ":is(#edge,.absent){border-top-width:3px}</style>"
+        ":is(#edge,.absent){border-top:3px solid}</style>"
         "<body><div id='%s'>LONG</div>"
         "<div id='escaped identifier'><span id=edge class=edge>EDGE</span>"
         "</div><section id=subject class=subject data-mode=LOUD>"
@@ -11041,6 +11132,47 @@ int main(int argc, char **argv)
         CHECK(dir_count2 == 2u);
         stylesheet_destroy(&osheet);
         document_destroy(&odoc);
+    }
+
+    /* Grid track boundedness: plain fixed/percent tracks and equal-bound
+       minmax tracks are not bounded, while minmax(auto, 50%),
+       minmax(10%, 200px), minmax(10%, 50%), and minmax(0, 200px) are bounded. */
+    {
+        static const char grid_html[] =
+            "<!doctype html><style>"
+            "#g { display: grid; grid-template-columns: 70000px 50% "
+            "minmax(auto, 50%) minmax(10%, 200px) minmax(0, 200px) "
+            "minmax(10%, 50%) minmax(50%, 50%) minmax(200px, 200px); }"
+            "</style><body><div id=g></div></body>";
+        PocDocument gdoc = {0};
+        Stylesheet gsheet = {0};
+        CHECK(document_parse(&gdoc, &budget, grid_html,
+                             sizeof(grid_html) - 1u, 17));
+        CHECK(stylesheet_build(&gsheet, &budget, &gdoc, 480));
+        ComputedStyle gs = style_for_node(
+            &gsheet, find_id(lxb_dom_interface_node(gdoc.html), "g"), NULL);
+        CHECK(stylesheet_grid_track_count(&gsheet, &gs, false) == 8u);
+        CHECK(stylesheet_grid_track_type(&gsheet, &gs, false, 0) == GRID_TRACK_FIXED
+              && stylesheet_grid_track_value(&gsheet, &gs, false, 0) == 32767
+              && stylesheet_grid_track_minimum(&gsheet, &gs, false, 0) == 32767
+              && !stylesheet_grid_track_bounded(&gsheet, &gs, false, 0));
+        CHECK(stylesheet_grid_track_type(&gsheet, &gs, false, 1) == GRID_TRACK_PERCENT
+              && !stylesheet_grid_track_bounded(&gsheet, &gs, false, 1));
+        CHECK(stylesheet_grid_track_type(&gsheet, &gs, false, 2) == GRID_TRACK_PERCENT
+              && stylesheet_grid_track_bounded(&gsheet, &gs, false, 2)
+              && stylesheet_grid_track_automatic_minimum(&gsheet, &gs, false, 2));
+        CHECK(stylesheet_grid_track_type(&gsheet, &gs, false, 3) == GRID_TRACK_FIXED
+              && stylesheet_grid_track_bounded(&gsheet, &gs, false, 3));
+        CHECK(stylesheet_grid_track_type(&gsheet, &gs, false, 4) == GRID_TRACK_FIXED
+              && stylesheet_grid_track_bounded(&gsheet, &gs, false, 4));
+        CHECK(stylesheet_grid_track_type(&gsheet, &gs, false, 5) == GRID_TRACK_PERCENT
+              && stylesheet_grid_track_bounded(&gsheet, &gs, false, 5));
+        CHECK(stylesheet_grid_track_type(&gsheet, &gs, false, 6) == GRID_TRACK_PERCENT
+              && !stylesheet_grid_track_bounded(&gsheet, &gs, false, 6));
+        CHECK(stylesheet_grid_track_type(&gsheet, &gs, false, 7) == GRID_TRACK_FIXED
+              && !stylesheet_grid_track_bounded(&gsheet, &gs, false, 7));
+        stylesheet_destroy(&gsheet);
+        document_destroy(&gdoc);
     }
 
     stylesheet_destroy(&linear);

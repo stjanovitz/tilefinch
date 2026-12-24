@@ -1282,10 +1282,10 @@ static int test_web_runtime(void)
               &canvas_scale_cache, 0, 4, 4, NULL)
           && canvas_scale_cache.scaled_image_builds == 0
           && canvas_scale_cache.scaled_image_cache_bytes == 0
-          && canvas_scale_frame[0] == test_rgb565(0xff0000)
-          && canvas_scale_frame[3] == test_rgb565(0x00ff00)
-          && canvas_scale_frame[12] == test_rgb565(0x0000ff)
-          && canvas_scale_frame[15] == test_rgb565(0xffffff));
+          && canvas_scale_frame[0] == test_image_rgb565(0xff0000)
+          && canvas_scale_frame[3] == test_image_rgb565(0x00ff00)
+          && canvas_scale_frame[12] == test_image_rgb565(0x0000ff)
+          && canvas_scale_frame[15] == test_image_rgb565(0xffffff));
     CHECK(tile_cache_sync_layout_paint(
               &canvas_scale_cache, 0, 0, 4, 4)
           && tile_cache_canvas_frame_work_pending(&canvas_scale_cache)
@@ -1393,7 +1393,7 @@ static int test_web_runtime(void)
                  == RENDER_CANVAS_FRAME_COMPLETE
           && canvas_fast_cache.canvas_fast_frames == 1
           && !canvas_fast_cache.canvas_paint_pending
-          && canvas_fast_frame[0] == test_rgb565(0x802030)
+          && canvas_fast_frame[0] == test_image_rgb565(0x802030)
           && canvas_fast_frame[15] == test_rgb565(0xf0c040));
     memcpy(canvas_ordinary_frame, canvas_fast_frame,
            sizeof(canvas_ordinary_frame));
@@ -1415,8 +1415,8 @@ static int test_web_runtime(void)
           && tile_cache_render_canvas_frame_fast(
               &canvas_fast_cache, 0, 4, 4)
                  == RENDER_CANVAS_FRAME_COMPLETE
-          && canvas_fast_frame[0] == test_rgb565(0xf80000)
-          && canvas_fast_frame[12] == test_rgb565(0x00fc00)
+          && canvas_fast_frame[0] == test_image_rgb565(0xf80000)
+          && canvas_fast_frame[12] == test_image_rgb565(0x00fc00)
           && image_resource_materialize_native_canvas(&canvas_fast_image)
           && canvas_fast_image.canvas_native.pixels == NULL
           && canvas_fast_pixels[0] == 0xf8
@@ -1477,15 +1477,15 @@ static int test_web_runtime(void)
           && tile_cache_render_canvas_frame_fast(
               &canvas_ratio_cache, 0, 6, 3)
                  == RENDER_CANVAS_FRAME_COMPLETE
-          && canvas_ratio_frame[0] == test_rgb565(0xf80000)
-          && canvas_ratio_frame[1] == test_rgb565(0xf80000)
-          && canvas_ratio_frame[2] == test_rgb565(0x00fc00)
-          && canvas_ratio_frame[3] == test_rgb565(0x0000f8)
-          && canvas_ratio_frame[4] == test_rgb565(0x0000f8)
-          && canvas_ratio_frame[5] == test_rgb565(0xf8fc00)
+          && canvas_ratio_frame[0] == test_image_rgb565(0xf80000)
+          && canvas_ratio_frame[1] == test_image_rgb565(0xf80000)
+          && canvas_ratio_frame[2] == test_image_rgb565(0x00fc00)
+          && canvas_ratio_frame[3] == test_image_rgb565(0x0000f8)
+          && canvas_ratio_frame[4] == test_image_rgb565(0x0000f8)
+          && canvas_ratio_frame[5] == test_image_rgb565(0xf8fc00)
           && canvas_ratio_frame[6] == canvas_ratio_frame[0]
-          && canvas_ratio_frame[12] == test_rgb565(0x183878)
-          && canvas_ratio_frame[17] == test_rgb565(0xe04888));
+          && canvas_ratio_frame[12] == test_image_rgb565(0x183878)
+          && canvas_ratio_frame[17] == test_image_rgb565(0xe04888));
     tile_cache_destroy(&canvas_ratio_cache);
     CHECK(budget.current == 0);
 
@@ -1846,7 +1846,7 @@ static int test_web_runtime(void)
                         unsigned dr = tilefinch_rgb5_to_u8(code >> 11);
                         unsigned dg = tilefinch_rgb6_to_u8((code >> 5) & 63u);
                         unsigned db = tilefinch_rgb5_to_u8(code & 31u);
-                        expected = tilefinch_rgb565_pack_u8(
+                        expected = tilefinch_rgb565_round_u8(
                             tilefinch_div255_u16(sr * alpha + dr * inverse + 127u),
                             tilefinch_div255_u16(sg * alpha + dg * inverse + 127u),
                             tilefinch_div255_u16(sb * alpha + db * inverse + 127u));
@@ -2543,7 +2543,7 @@ static int test_web_runtime(void)
         ".item{display:block;height:70px}"
         "#first{background:#aa0000}#second{background:#0000aa}"
         "#sized{width:100px;max-width:80px;height:100px;max-height:60px;"
-        "padding:10px;border-width:2px;box-sizing:border-box}"
+        "padding:10px;border:2px solid;box-sizing:border-box}"
         "#clip-only{width:40px;height:20px;overflow:clip}"
         "#clip-child{height:60px}"
         "#wide-clip{width:50px;overflow:hidden}"

@@ -1,0 +1,4 @@
+<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><style>body{margin:0;font:28px/40px sans-serif}
+.a::after{content:" / hello";font-style:italic}.b{font-style:italic}.b::before{content:"hello "}.c b::before{content:"hello ";font-weight:400}.d a{margin-left:-20px;background:#ff0}.d a::before{content:"xx"}</style>
+<div class=a>a</div><div class=b>a / hello</div><div class=c><b>bold</b></div><div class=d>mm<a id=a>cs</a> mm <a id=b>cs</a></div><div>mm<u id=c style="margin-left:-20px">cs</u> mm <u id=d style="margin-left:-20px">cs</u></div>
+<script>window.R=[].map.call(document.querySelectorAll('[id]'),function(k){var b=k.getBoundingClientRect();return k.id+' = '+[b.left,b.top,b.width].map(Math.round).join('/')}).join('\n')</script>

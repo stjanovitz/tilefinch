@@ -13,6 +13,7 @@
     (value) => { DOMException = value; });
   /* Definitions made in any registry, main or scoped. */
   let definedAnywhere = 0;
+  let definedNames = "";
   const definitions = new Map(),
     constructors = new Map(),
     waiting = new Map(),
@@ -91,7 +92,10 @@
   };
   const wrapHandle = globalThis.__tilefinchWrap,
     nativeCandidates = globalThis.__tilefinchCustomElementCandidates;
-  const descendants = (root) => {
+  /* With `awaited` (definition names, space separated) a native subtree lists
+     only what one of those definitions could still upgrade; the caller asks
+     which one applies. */
+  const descendants = (root, awaited) => {
     const values = [],
       pending = [];
     /* A native subtree lists only the elements a reaction can concern
@@ -108,7 +112,7 @@
     };
     if (Number(start?.__handle) > 0 && typeof nativeCandidates === "function"
         && typeof wrapHandle === "function") {
-      const handles = nativeCandidates(start.__handle);
+      const handles = nativeCandidates(start.__handle, false, awaited);
       for (let index = 0; index < handles.length && values.length < 4096; index++) {
         const node = wrapHandle(handles[index]);
         if (node) values[values.length] = node;
@@ -478,9 +482,13 @@
       definition.registry = this;
       activeDefinitions.set(name, definition);
       definedAnywhere++;
+      if (!scoped) definedNames += name + " ";
       activeConstructors.set(constructor, name);
       definitionByConstructor.set(constructor, definition);
-      for (let dIndex = 0, dList = descendants(scoped?.document || document), node = dList[0]; dIndex < dList.length; node = dList[++dIndex]) {
+      /* Every defined name, not only this one: elements the parser added
+         since an earlier definition are upgraded here too. */
+      for (let dIndex = 0, dList = descendants(
+          scoped?.document || document, scoped ? undefined : definedNames), node = dList[0]; dIndex < dList.length; node = dList[++dIndex]) {
         const found = definitionForRegistry(node, activeDefinitions);
         /* upgradeOne would look an undefined definition up a second time. */
         if (found || scoped) upgradeOne(node, found);
@@ -970,11 +978,13 @@
      cascade parses each adopted sheet once however many roots adopt it. */
   const nativeSheetText = globalThis.__tilefinchConstructedSheetText,
     nativeSheetRevision = globalThis.__tilefinchSheetRevision,
+    nativeSheetDisabled = globalThis.__tilefinchSheetDisabled,
     nativeSetAdopted = globalThis.__tilefinchSetAdoptedSheets,
     sheetQuotaError = () =>
       new DOMException("Stylesheet exceeds bounded size", "QuotaExceededError");
   delete globalThis.__tilefinchConstructedSheetText;
   delete globalThis.__tilefinchSheetRevision;
+  delete globalThis.__tilefinchSheetDisabled;
   delete globalThis.__tilefinchCssStatementEnds;
   delete globalThis.__tilefinchSetAdoptedSheets;
   /* CSSOM rule objects live in the on-demand cssom-rules.js module, loaded
@@ -1043,7 +1053,7 @@
       },
     });
   class CSSStyleSheet {
-    constructor() {
+    constructor(options) {
       this.__rules = [];
       this.__textLength = 0;
       this.__cssRules = ruleList([]);
@@ -1051,7 +1061,7 @@
       /* The native sheet element, once adopted. */
       this.__node = null;
       this.ownerNode = null;
-      this.disabled = false;
+      this.__disabled = !!options?.disabled;
       this.media = {
         mediaText: "",
         length: 0,
@@ -1063,6 +1073,20 @@
           return [][Symbol.iterator]();
         },
       };
+    }
+    /* Kept natively, where the cascade reads it; a constructed sheet no
+       list has adopted yet keeps its own. */
+    get disabled() {
+      const node = this.__constructed ? this.__node : this.ownerNode;
+      return node ? !!nativeSheetDisabled(node.__handle) : this.__disabled;
+    }
+    set disabled(value) {
+      value = !!value;
+      const node = this.__constructed ? this.__node : this.ownerNode;
+      if (node && nativeSheetDisabled(
+          node.__handle, value, this.__constructed) === null)
+        throw sheetQuotaError();
+      this.__disabled = value;
     }
     /* The text is derived, not kept: the native override holds the only
        copy the cascade reads. */
@@ -1109,6 +1133,7 @@
         const node = document.createElement("style");
         if (!nativeSheetText(node.__handle, this.__text))
           throw sheetQuotaError();
+        if (this.__disabled) nativeSheetDisabled(node.__handle, true, true);
         this.__node = node;
       }
       return this.__node;
@@ -1304,6 +1329,17 @@
           : null;
       },
     }, "sheet"));
+    /* Its sheet's flag, not a content attribute. */
+    Object.defineProperty(HTMLStyleElement.prototype, "disabled", {
+      configurable: true,
+      enumerable: true,
+      get() {
+        return this.isConnected && !!nativeSheetDisabled(this.__handle);
+      },
+      set(value) {
+        if (this.isConnected) this.sheet.disabled = value;
+      },
+    });
     Object.defineProperty(HTMLLinkElement.prototype, "sheet", Object.getOwnPropertyDescriptor({
       get sheet() {
         const rel = String(this.getAttribute("rel") || "").toLowerCase();

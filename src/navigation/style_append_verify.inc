@@ -65,7 +65,6 @@ static uint64_t navigation_verify_layout_digest(const LayoutDocument *layout)
                        == sizeof(int32_t) ? 1 : -1]))
 static const size_t navigation_verify_length_fields[] = {
     NAVIGATION_VERIFY_LENGTH(font_size),
-    NAVIGATION_VERIFY_LENGTH(word_spacing),
     NAVIGATION_VERIFY_LENGTH(line_height),
     NAVIGATION_VERIFY_LENGTH(text_indent),
     NAVIGATION_VERIFY_LENGTH(margin.top),

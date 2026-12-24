@@ -323,7 +323,7 @@ JS_RT_GUARDED_NATIVE(, js_dom_constructed_sheet_text)(JSContext *context,
         return JS_FALSE;
     if (argc == 1) {
         size_t length = 0;
-        const char *text = document_cssom_sheet_text(node, &length);
+        const char *text = document_cssom_sheet_edited_text(node, &length);
         return text == NULL ? JS_NULL : JS_NewStringLen(context, text, length);
     }
     bool constructed = argc < 3 || JS_ToBool(context, argv[2]);
@@ -339,6 +339,31 @@ JS_RT_GUARDED_NATIVE(, js_dom_constructed_sheet_text)(JSContext *context,
     if (ok && active)
         bridge_note_adopted_styles_changed(bridge, constructed ? NULL : node);
     return JS_NewBool(context, ok);
+}
+
+/* __tilefinchSheetDisabled(handle[, value, constructed]): whether the sheet
+   of a <style>, <link> or constructed sheet element is disabled, after
+   setting it when `value` is given; null when memory refuses that. */
+JS_RT_GUARDED_NATIVE(, js_dom_sheet_disabled)(JSContext *context,
+                                      JSValueConst this_value,
+                                      int argc, JSValueConst *argv)
+{
+    (void) this_value;
+    DomBridge *bridge = JS_GetContextOpaque(context);
+    lxb_dom_node_t *node = argc > 0
+        ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
+    if (node == NULL) return JS_FALSE;
+    if (argc > 1) {
+        bool constructed = argc > 2 && JS_ToBool(context, argv[2]);
+        bool active = false;
+        if (!document_cssom_sheet_set_disabled(
+                bridge->document, node, JS_ToBool(context, argv[1]),
+                constructed, &active)) return JS_NULL;
+        if (active)
+            bridge_note_adopted_styles_changed(bridge,
+                                               constructed ? NULL : node);
+    }
+    return JS_NewBool(context, document_cssom_sheet_disabled(node));
 }
 
 JSValue js_dom_sheet_revision(JSContext *context, JSValueConst this_value,
@@ -3014,14 +3039,72 @@ static lxb_dom_node_t *custom_candidate_next(lxb_dom_node_t *at,
     return NULL;
 }
 
-/* __tilefinchCustomElementCandidates(handle): the handles of the elements
+/* The names a list of definitions could match, as a set that can only err
+   towards yes. `names` separates them with spaces, which none contains. */
+typedef struct {
+    uint32_t bits[64];
+} CustomCandidateNames;
+
+static uint32_t custom_candidate_hash(const char *name, size_t length)
+{
+    uint32_t hash = UINT32_C(2166136261);
+    for (size_t i = 0; i < length; i++)
+        hash = (hash ^ (unsigned char) tolower((unsigned char) name[i]))
+               * UINT32_C(16777619);
+    return hash;
+}
+
+static void custom_candidate_names_read(CustomCandidateNames *set,
+                                        const char *names, size_t length)
+{
+    memset(set, 0, sizeof(*set));
+    for (size_t at = 0, end; at < length; at = end + 1u) {
+        for (end = at; end < length && names[end] != ' '; end++) {}
+        if (end == at) continue;
+        uint32_t hash = custom_candidate_hash(names + at, end - at);
+        set->bits[(hash >> 5) & 63u] |= UINT32_C(1) << (hash & 31u);
+        hash >>= 11;
+        set->bits[(hash >> 5) & 63u] |= UINT32_C(1) << (hash & 31u);
+    }
+}
+
+static bool custom_candidate_names_hold(const CustomCandidateNames *set,
+                                        const char *name, size_t length)
+{
+    if (name == NULL || length == 0) return false;
+    uint32_t hash = custom_candidate_hash(name, length);
+    uint32_t next = hash >> 11;
+    return (set->bits[(hash >> 5) & 63u] >> (hash & 31u) & 1u) != 0
+        && (set->bits[(next >> 5) & 63u] >> (next & 31u) & 1u) != 0;
+}
+
+/* Whether one of the named definitions could still upgrade the element: it
+   was neither upgraded nor failed, and its local name or `is` is listed. */
+static bool custom_candidate_awaits(lxb_dom_node_t *node,
+                                    const CustomCandidateNames *names)
+{
+    lxb_dom_element_custom_state_t state =
+        lxb_dom_interface_element(node)->custom_state;
+    if (state == LXB_DOM_ELEMENT_CUSTOM_STATE_CUSTOM
+        || state == LXB_DOM_ELEMENT_CUSTOM_STATE_FAILED) return false;
+    size_t length = 0;
+    const char *text = document_element_name(node, &length);
+    if (custom_candidate_names_hold(names, text, length)) return true;
+    text = document_attribute(node, "is", &length);
+    return custom_candidate_names_hold(names, text, length);
+}
+
+/* __tilefinchCustomElementCandidates(handle, testOnly, names): the handles
+   of the elements
    in handle's shadow-including inclusive descendants that a custom element
    reaction could concern, in shadow-including tree order: elements whose
    name is not a built-in tag (every valid custom element name), elements
    with an `is` attribute or a custom element state, and shadow hosts.
    Connecting, defining and upgrading then wrap only those, rather than a
-   wrapper and child list for every node in each inserted subtree. A
-   shadow-root carrier or fragment root is walked but not listed. */
+   wrapper and child list for every node in each inserted subtree. With
+   `names` (space separated), only the elements a definition of one of them
+   could still upgrade: the result limit then counts those alone. A shadow-root carrier or fragment
+   root is walked but not listed. */
 JSValue js_dom_custom_element_candidates(JSContext *context,
                                          JSValueConst this_value,
                                          int argc, JSValueConst *argv)
@@ -3031,9 +3114,19 @@ JSValue js_dom_custom_element_candidates(JSContext *context,
     lxb_dom_node_t *root = argc > 0
         ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
     /* A second argument asks only whether the subtree holds a candidate. */
-    bool test_only = argc > 1;
+    bool test_only = argc > 1 && JS_ToBool(context, argv[1]) == 1;
+    if (root == NULL) return test_only ? JS_FALSE : JS_NewArray(context);
+    CustomCandidateNames names;
+    bool named = argc > 2 && JS_IsString(argv[2]);
+    if (named) {
+        size_t length = 0;
+        const char *text = JS_ToCStringLen(context, &length, argv[2]);
+        if (text == NULL) return JS_EXCEPTION;
+        custom_candidate_names_read(&names, text, length);
+        JS_FreeCString(context, text);
+    }
     JSValue array = test_only ? JS_FALSE : JS_NewArray(context);
-    if (root == NULL || JS_IsException(array)) return array;
+    if (JS_IsException(array)) return array;
     uint32_t count = 0;
     size_t visits = 0;
     for (lxb_dom_node_t *at = root; at != NULL
@@ -3052,7 +3145,9 @@ JSValue js_dom_custom_element_candidates(JSContext *context,
                    != LXB_DOM_ELEMENT_CUSTOM_STATE_UNDEFINED
             || document_attribute(at, "is", &is_length) != NULL
             || document_shadow_carrier_of_host(at) != NULL;
-        if (!candidate) continue;
+        if (!candidate
+            || (named && !custom_candidate_awaits(at, &names)))
+            continue;
         if (test_only) return JS_TRUE;
         int64_t handle = js_rt_bridge_register_node(bridge, at);
         if (handle == 0) {

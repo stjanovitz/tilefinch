@@ -4035,6 +4035,140 @@ static bool cancel_pressure_prefix(void *opaque, const char *phase,
     return true;
 }
 
+/* The parser keeps nothing of an @media block for another screen, so under
+   pressure one costs nothing: the rules after it still arrive. */
+static bool test_pressure_ignores_unmatched_media(void)
+{
+    static const char page[] = "https://fixture.test/page";
+    static const char url[] = "https://fixture.test/large.css";
+    static const char html[] =
+        "<!doctype html><link rel=stylesheet href='https://fixture.test/large.css'>"
+        "<body><div id=late>x</div></body>";
+    static const char tail[] = "}#late{display:flex}";
+    enum { BYTES = 20000 };
+    bool passed = true;
+    for (unsigned matched = 0; matched < 2 && passed; matched++) {
+        Budget budget;
+        budget_init(&budget, 8u * MIB);
+        bool installed = budget_install_lexbor(&budget);
+        PocDocument document = {0};
+        Stylesheet stylesheet = {0};
+        StylesheetDocumentResources resources = {.budget = &budget};
+        ExternalStylesheetStats stats = {0};
+        unsigned char *bytes = budget_malloc(&budget, BYTES);
+        for (size_t i = 0; bytes != NULL && i < BYTES; i++)
+            bytes[i] = (unsigned char) ".a{}"[i % 4u];
+        const char *head = matched ? "@media (min-width:1px)    {"
+                                   : "@media (min-width:9999px) {";
+        if (bytes != NULL) {
+            memset(bytes, ' ', 32);
+            memcpy(bytes, head, strlen(head));
+            memset(bytes + BYTES - 32, ' ', 32);
+            memcpy(bytes + BYTES - (sizeof(tail) - 1u), tail,
+                   sizeof(tail) - 1u);
+        }
+        BrowserSharedBody *body =
+            browser_shared_body_take(&budget, bytes, BYTES);
+        if (body == NULL) budget_free(&budget, bytes);
+        bool ok = installed && body != NULL
+            && stylesheet_document_resources_retain(
+                   &resources, url, url, "", body, BYTES, false,
+                   TILEFINCH_CREDENTIALS_INCLUDE, NULL)
+            && document_parse(&document, &budget, html, sizeof(html) - 1u, 17)
+            && stylesheet_build(&stylesheet, &budget, &document, 480);
+        browser_shared_body_release(body);
+        size_t original_limit = budget.limit;
+        if (ok) {
+            budget.limit = budget.current + 3u * MIB + 256u * 1024u;
+            ok = stylesheets_load_external_tracked(
+                &document, &stylesheet, &budget, page, 4, BYTES, BYTES, 1000,
+                NULL, NULL, &resources, &stats);
+            budget.limit = original_limit;
+        }
+        lxb_dom_node_t *late = ok ? find_element_id(
+            lxb_dom_interface_node(document.html), "late") : NULL;
+        bool styled = late != NULL
+            && style_for_node(&stylesheet, late, NULL).display == DISPLAY_FLEX;
+        /* The control case: the same block, kept, does not fit. */
+        passed = ok && styled == !matched
+            && (stats.truncated + stats.skipped_pressure == 0) == !matched;
+        if (!passed)
+            fprintf(stderr, "unmatched media matched=%u styled=%d truncated=%zu "
+                    "skipped=%zu\n", matched, (int) styled, stats.truncated,
+                    stats.skipped_pressure);
+        stylesheet_document_resources_destroy(&resources);
+        stylesheet_destroy(&stylesheet);
+        document_destroy(&document);
+        passed = budget.current == 0 && passed;
+        if (installed) passed = budget_uninstall_lexbor(&budget) && passed;
+    }
+    return passed;
+}
+
+/* A large sheet that does not fit keeps the rules this page uses from all of
+   it. Its beginning alone would be other components' rules. */
+static bool test_pressure_large_sheet_keeps_relevant_rules(void)
+{
+    static const char page[] = "https://fixture.test/page";
+    static const char url[] = "https://fixture.test/large.css";
+    static const char html[] =
+        "<!doctype html><link rel=stylesheet href='https://fixture.test/large.css'>"
+        "<body><div id=wanted class=wanted>x</div></body>";
+    static const char wanted[] = ".wanted{display:flex}          \n";
+    /* 32 bytes a rule; the page's own sits two thirds in, before the tail
+       that is always kept. */
+    enum { ROW = 32, ROWS = 17408, WANTED_ROW = 11600, BYTES = ROW * ROWS };
+    _Static_assert(sizeof(wanted) - 1u == ROW, "one row");
+    Budget budget;
+    budget_init(&budget, 16u * MIB);
+    bool installed = budget_install_lexbor(&budget);
+    PocDocument document = {0};
+    Stylesheet stylesheet = {0};
+    StylesheetDocumentResources resources = {.budget = &budget};
+    ExternalStylesheetStats stats = {0};
+    unsigned char *bytes = budget_malloc(&budget, BYTES);
+    for (int row = 0; bytes != NULL && row < ROWS; row++) {
+        char text[ROW + 1];
+        snprintf(text, sizeof(text), ".other-%05d{color:#123456}    \n", row);
+        memcpy(bytes + row * ROW, row == WANTED_ROW ? wanted : text, ROW);
+    }
+    BrowserSharedBody *body = browser_shared_body_take(&budget, bytes, BYTES);
+    if (body == NULL) budget_free(&budget, bytes);
+    bool passed = installed && body != NULL
+        && stylesheet_document_resources_retain(
+               &resources, url, url, "", body, BYTES, false,
+               TILEFINCH_CREDENTIALS_INCLUDE, NULL)
+        && document_parse(&document, &budget, html, sizeof(html) - 1u, 17)
+        && stylesheet_build(&stylesheet, &budget, &document, 480);
+    browser_shared_body_release(body);
+    size_t original_limit = budget.limit;
+    if (passed) {
+        /* Beside the loader's own megabyte and the layout reserve, room for
+           about 1,000 rules: short of the ordinary large-sheet allowance. */
+        budget.limit = budget.current + 3u * MIB + 816u * 1024u;
+        passed = stylesheets_load_external_tracked(
+            &document, &stylesheet, &budget, page, 4, BYTES, BYTES, 1000,
+            NULL, NULL, &resources, &stats);
+        budget.limit = original_limit;
+    }
+    lxb_dom_node_t *node = passed ? find_element_id(
+        lxb_dom_interface_node(document.html), "wanted") : NULL;
+    passed = node != NULL
+        && style_for_node(&stylesheet, node, NULL).display == DISPLAY_FLEX
+        && stats.loaded == 1 && stats.skipped_pressure == 0
+        && stylesheet.count <= 1100u;
+    if (!passed)
+        fprintf(stderr, "large pressure sheet rules=%zu truncated=%zu "
+                "skipped=%zu\n", stylesheet.count, stats.truncated,
+                stats.skipped_pressure);
+    stylesheet_document_resources_destroy(&resources);
+    stylesheet_destroy(&stylesheet);
+    document_destroy(&document);
+    passed = budget.current == 0 && passed;
+    if (installed) passed = budget_uninstall_lexbor(&budget) && passed;
+    return passed;
+}
+
 static bool test_pressure_partial_sheet_preserves_later_byte_quota(void)
 {
     static const char page[] = "https://fixture.test/page";
@@ -4919,7 +5053,9 @@ static bool large_sheet_priority_case(
         + indented_count * indented_length
         + filler_count * (sizeof(filler) - 1u) + 1u;
     char *markup = malloc(markup_capacity);
-    static const char header_rule[] = ".hdr .hdr-list{color:#0a0b0c}";
+    /* A reset beside it applies to every element: no window decides it. */
+    static const char header_rule[] = ".hdr .hdr-list{color:#0a0b0c}"
+        "*,*::before,*::after{word-spacing:3px}";
     const size_t filler_rules = 600u * 1024u / 24u;
     size_t body_capacity = filler_rules * 24u + sizeof(header_rule);
     char *body = malloc(body_capacity);
@@ -4994,7 +5130,9 @@ static bool large_sheet_priority_case(
         lxb_dom_interface_node(document.html), "t") : NULL;
     bool styled = target != NULL
         && style_for_node(&stylesheet, target, NULL).color == 0x0a0b0c;
-    ok = ok && styled == expect_styled && stats.loaded == 1u;
+    bool reset = target != NULL
+        && style_for_node(&stylesheet, target, NULL).word_spacing == 3;
+    ok = ok && styled == expect_styled && reset && stats.loaded == 1u;
     if (replaying) fetch_trace_end();
     stylesheet_document_resources_destroy(&resources);
     stylesheet_destroy(&stylesheet);
@@ -5006,8 +5144,9 @@ static bool large_sheet_priority_case(
     if (!ok || !clean) {
         fprintf(stderr,
                 "priority window (%zu x %zu B): styled=%d expected=%d "
-                "loaded=%zu clean=%d\n", indented_count, indented_length,
-                (int) styled, (int) expect_styled, stats.loaded, (int) clean);
+                "reset=%d loaded=%zu clean=%d\n", indented_count,
+                indented_length, (int) styled, (int) expect_styled,
+                (int) reset, stats.loaded, (int) clean);
     }
     free(markup);
     free(body);
@@ -6040,6 +6179,83 @@ static bool test_compressed_stylesheet_replaced_by_same_length_cache_entry(void)
     return ok && clean;
 }
 
+/* A data: URL is a stylesheet's whole text: linked or imported, however
+   long, it applies without a request, and again on a rebuild. */
+static bool test_data_url_stylesheets(void)
+{
+    enum { PADDING = 9000 };
+    Budget budget;
+    budget_init(&budget, 8u * MIB);
+    bool installed = budget_install_lexbor(&budget);
+    size_t size = 2u * PADDING + 2048u;
+    char *html = malloc(size), *padding = malloc(PADDING + 1u);
+    if (html == NULL || padding == NULL) return false;
+    memset(padding, 'x', PADDING);
+    padding[PADDING] = '\0';
+    int length = snprintf(html, size,
+        "<!doctype html><link rel=stylesheet "
+        /* #a{color:#112233} */
+        "href='data:text/css;base64,I2F7Y29sb3I6IzExMjIzM30='>"
+        "<link rel=stylesheet "
+        "href=' DATA:text/css;charset=utf-8,/*%s*/%%23b{color:%%23223344}'>"
+        "<style>@import \"data:text/css,/*%s*/%%23c{color:%%23334455}\";"
+        "</style>"
+        /* Not CSS, and malformed. */
+        "<link rel=stylesheet href='data:text/plain,%%23d{color:%%23ff0000}'>"
+        "<link rel=stylesheet href='data:text/css;base64,%%%%%%'>"
+        /* The sheet's own address is no base. */
+        "<link rel=stylesheet href=\"data:text/css,@import 'x.css';\">"
+        "<body><p id=a></p><p id=b></p><p id=c></p><p id=d></p>",
+        padding, padding);
+    PocDocument document = {0};
+    StylesheetDocumentResources resources = {0};
+    bool ok = installed && length > 0 && (size_t) length < size
+        && document_parse(&document, &budget, html, (size_t) length, 17);
+    static const char document_url[] = "https://document.example/page";
+    for (unsigned pass = 0; ok && pass < 2; pass++) {
+        Stylesheet sheet = {0};
+        ExternalStylesheetStats stats = {0};
+        ok = stylesheet_build(&sheet, &budget, &document, 480)
+            && stylesheets_load_external_tracked_with_context(
+                   &document, &sheet, &budget, document_url, document_url,
+                   "", 16, 262144, 262144, 1000, NULL, NULL,
+                   &resources, &stats);
+        lxb_dom_node_t *root = lxb_dom_interface_node(document.html);
+        static const struct { const char *id; uint32_t color; } expected[] = {
+            {"a", 0x112233}, {"b", 0x223344}, {"c", 0x334455}, {"d", 0}
+        };
+        for (size_t i = 0; ok && i < 4; i++) {
+            lxb_dom_node_t *node = find_element_id(root, expected[i].id);
+            ComputedStyle style = style_for_node(&sheet, node, NULL);
+            ok = node != NULL && style.color == expected[i].color;
+            if (!ok)
+                fprintf(stderr, "data: sheet pass=%u %s color=%06x\n", pass,
+                        expected[i].id, (unsigned) style.color);
+        }
+        stylesheet_destroy(&sheet);
+    }
+    char link[PADDING + 128];
+    snprintf(link, sizeof(link),
+             " DATA:text/css;charset=utf-8,/*%s*/%%23b{color:%%23223344}",
+             padding);
+    static const char plain[] = "data:text/plain,%23d{color:%23ff0000}";
+    ok = ok && stylesheet_document_resources_link_state(
+                   &resources, document_url, link, strlen(link))
+                   == STYLESHEET_DOCUMENT_RESOURCE_LOADED
+        && stylesheet_document_resources_link_applied(
+               &resources, document_url, link, strlen(link))
+        && stylesheet_document_resources_link_state(
+               &resources, document_url, plain, sizeof(plain) - 1u)
+               == STYLESHEET_DOCUMENT_RESOURCE_TERMINAL_FAILURE;
+    free(html);
+    free(padding);
+    stylesheet_document_resources_destroy(&resources);
+    document_destroy(&document);
+    bool clean = budget.current == 0;
+    if (installed) clean = budget_uninstall_lexbor(&budget) && clean;
+    return ok && clean;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--lease-owners-only") == 0)
@@ -6064,6 +6280,7 @@ int main(int argc, char **argv)
         return 1;                                                            \
     }                                                                        \
 } while (0)
+    RUN_TEST(test_data_url_stylesheets);
     RUN_TEST(test_nonmatching_media_settles_without_applying);
     RUN_TEST(test_sliced_parse_matches_whole_parse);
     RUN_TEST(test_sliced_parse_release_midway);
@@ -6114,6 +6331,8 @@ int main(int argc, char **argv)
     RUN_TEST(test_cors_stylesheet_reuses_document_preload);
     RUN_TEST(test_opaque_origin_resource_authority);
     RUN_TEST(test_stylesheet_pressure_omits_optional_sheet);
+    RUN_TEST(test_pressure_ignores_unmatched_media);
+    RUN_TEST(test_pressure_large_sheet_keeps_relevant_rules);
     RUN_TEST(test_pressure_partial_sheet_preserves_later_byte_quota);
     RUN_TEST(test_stylesheet_cost_estimate_bounds_parsed_cost);
     RUN_TEST(test_stylesheet_admission_uses_parsed_cost);

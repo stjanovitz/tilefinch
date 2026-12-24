@@ -4,6 +4,7 @@
 
 #include "layout_block_internal.h"
 #include "tilefinch/integer_math.h"
+#include "tilefinch_compiler.h"
 
 #include <string.h>
 
@@ -175,10 +176,11 @@ static int grid_subgrid_track_size(
  * Grow the intrinsic tracks spanned by one item toward a contribution. The
  * track count is tiny and fixed, so a bounded redistribution pass is cheaper
  * than retained per-item scratch. fit-content() caps only the max-content
- * phase; its automatic minimum remains eligible in the first.
+ * phase; its automatic minimum remains eligible in the first. An item that
+ * crosses a flexible track grows flexible tracks alone.
  */
 static void grid_distribute_intrinsic_extra(
-    int start, int span, int extra, bool maximum_phase,
+    int start, int span, int extra, bool maximum_phase, bool flexible,
     const uint8_t *types, const uint16_t *values,
     const bool *automatic_minimums, int *widths)
 {
@@ -191,8 +193,8 @@ static void grid_distribute_intrinsic_extra(
         for (int offset = 0; offset < span; offset++) {
             int track = start + offset;
             if (track < 0 || track >= GRID_TRACK_LIMIT) continue;
-            if (locked[track] || (types[track] != GRID_TRACK_AUTO
-                && (maximum_phase || !automatic_minimums[track]))) continue;
+            if (locked[track] || (types[track] == GRID_TRACK_AUTO ? flexible
+                : maximum_phase || !automatic_minimums[track])) continue;
             if (maximum_phase
                 && !grid_track_accepts_max_content(
                        types[track], values[track])) {
@@ -207,8 +209,8 @@ static void grid_distribute_intrinsic_extra(
         for (int offset = 0; offset < span && extra > 0; offset++) {
             int track = start + offset;
             if (track < 0 || track >= GRID_TRACK_LIMIT) continue;
-            if (locked[track] || (types[track] != GRID_TRACK_AUTO
-                && (maximum_phase || !automatic_minimums[track]))) continue;
+            if (locked[track] || (types[track] == GRID_TRACK_AUTO ? flexible
+                : maximum_phase || !automatic_minimums[track])) continue;
             if (maximum_phase
                 && !grid_track_accepts_max_content(
                        types[track], values[track])) {
@@ -235,6 +237,42 @@ static void grid_distribute_intrinsic_extra(
         }
         if (!capped) break;
     }
+}
+
+/* Fits the inflexible tracks, each at the most it wants, into `space`: they
+   start again at their floors and share the rest equally, each up to what
+   it wanted (CSS Grid 12.6). Returns the width they and the flexible tracks'
+   present sizes take. */
+static TILEFINCH_OUT_OF_LINE int grid_fit_tracks(
+    int *widths, const int *floors, const uint8_t *types, int count, int space)
+{
+    int limits[GRID_TRACK_LIMIT];
+    int total = 0;
+    for (int i = 0; i < count; i++) {
+        limits[i] = widths[i];
+        if (types[i] != GRID_TRACK_FLEX) widths[i] = floors[i];
+        total += widths[i];
+    }
+    while (total < space) {
+        int growing = 0;
+        for (int i = 0; i < count; i++) growing += widths[i] < limits[i];
+        if (growing == 0) break;
+        int each = (space - total) / growing;
+        int extra = (space - total) % growing;
+        for (int i = 0; i < count; i++) {
+            int room = limits[i] - widths[i];
+            if (room <= 0) continue;
+            int share = each;
+            if (extra > 0) {
+                share++;
+                extra--;
+            }
+            if (share > room) share = room;
+            widths[i] += share;
+            total += share;
+        }
+    }
+    return total;
 }
 
 /* Resolve the same bounded fr algorithm on either axis. All floor tests in
@@ -278,23 +316,86 @@ static void grid_share_fraction_tracks(int *sizes, const int *floors,
     }
 }
 
-/* A minimum block size gives fr rows a definite amount of free space, but
-   fixed-size children in neighbouring auto rows consume that space first.
-   Seed only contributions that can be resolved without recursively laying
-   out content; intrinsically-sized auto rows retain the ordinary bounded
-   growth path below. */
+static AlignSelf grid_item_justify_self(const ComputedStyle *grid,
+                                        const ComputedStyle *item)
+{
+    AlignSelf justify = computed_style_justify_self(item);
+    if (justify != ALIGN_SELF_AUTO) return justify;
+    switch (grid->justify_items) {
+    case ALIGN_CENTER: return ALIGN_SELF_CENTER;
+    case ALIGN_END: return ALIGN_SELF_END;
+    case ALIGN_START: return ALIGN_SELF_START;
+    case ALIGN_BASELINE: return ALIGN_SELF_BASELINE;
+    default: return ALIGN_SELF_STRETCH;
+    }
+}
+
+/* An item that would stretch only by default, and does not because it is a
+   picture with a size or ratio of its own (CSS Grid 6.2). */
+static bool grid_item_keeps_size(LayoutContext *context, const FlatItem *item,
+                                 AlignSelf own_alignment)
+{
+    return own_alignment == ALIGN_SELF_AUTO
+        && item->generated_pseudo == PSEUDO_NONE && !item->anonymous_text
+        && layout_replaced_sized(context, item->node, &item->style);
+}
+
+static AlignItems grid_item_alignment(LayoutContext *context,
+                                      const ComputedStyle *grid,
+                                      const FlatItem *item)
+{
+    AlignItems alignment = flex_item_alignment(grid, &item->style);
+    return alignment == ALIGN_STRETCH
+        && grid_item_keeps_size(context, item, item->style.align_self)
+        ? ALIGN_START : alignment;
+}
+
+/* The width an item is laid out at: its area's, or shrink-to-fit when it
+   does not stretch. */
+static int grid_item_width(LayoutContext *context, const FlatItem *item,
+                           AlignSelf justify, int area_width)
+{
+    int width = area_width, minimum = 0;
+    if (item->generated_pseudo != PSEUDO_NONE || item->style.has_width
+        || (justify == ALIGN_SELF_STRETCH && !item->style.margin_left_auto
+            && !item->style.margin_right_auto
+            && !grid_item_keeps_size(context, item,
+                   computed_style_justify_self(&item->style)))) return width;
+    int filled = layout_ratio_only_item_width(
+        context, item->node, &item->parent_style, &item->style, area_width);
+    if (filled > 0) return filled < area_width ? filled : area_width;
+    intrinsic_text_widths(context, item->node, &item->parent_style,
+                          area_width, &width, &minimum);
+    if (width < minimum) width = minimum;
+    return width > area_width ? area_width : width;
+}
+
+/* The settled columns a row measurement lays its items out in. */
+typedef struct {
+    const int *starts, *widths;
+    int gap;
+    bool rtl;
+    int top;
+    /* Rows sized to their content share this with the fr rows. */
+    int available;
+    const PositionedBox *positioned_box;
+} GridColumnGeometry;
+
+/* fr rows share the space the other rows leave, so neighbouring auto rows
+   are sized first: from a declared height, or by laying the item out once
+   more. Content past the available space is not measured; the fr rows get
+   nothing then, and the auto row keeps the ordinary growth path below. The
+   heights are still indexed by explicit row, without the implicit rows
+   before them. */
 static void grid_seed_definite_auto_row_contributions(
     LayoutContext *context, lxb_dom_node_t *node,
     const ComputedStyle *container_style, LayoutBlockScratch *scratch,
     FlexOrderPlan *grid_order, const GridPlacementState *placement_template,
-    int placement_rows, int grid_row_origin, int explicit_grid_rows,
-    int declared_grid_rows,
+    int grid_row_origin, int explicit_grid_rows, int declared_grid_rows,
     uint16_t second_implicit_row, int content_width,
-    int containing_height, int *row_track_heights, int *fixed_space)
+    int containing_height, const GridColumnGeometry *geometry,
+    int *row_track_heights, int *fixed_space)
 {
-    if (context == NULL || node == NULL || container_style == NULL
-        || scratch == NULL || grid_order == NULL || placement_template == NULL
-        || row_track_heights == NULL || fixed_space == NULL) return;
     GridPlacementState placement = *placement_template;
     FlexItemIterator *iterator = &scratch->traversal.flex.iterator;
     FlatItem *item = &scratch->traversal.flex.item;
@@ -306,7 +407,7 @@ static void grid_seed_definite_auto_row_contributions(
         if (item->style.out_of_flow || item->style.fixed_position) continue;
         GridItemPlacement item_placement;
         (void) grid_place_item(&placement, &item->style, &item_placement);
-        if (item->anonymous_text || item_placement.row_span != 1) continue;
+        if (item_placement.row_span != 1) continue;
         int explicit_row = item_placement.row - grid_row_origin;
         if (explicit_row < 0 || explicit_row >= explicit_grid_rows) continue;
         uint8_t type = GRID_TRACK_AUTO;
@@ -316,22 +417,44 @@ static void grid_seed_definite_auto_row_contributions(
             (unsigned) declared_grid_rows, second_implicit_row,
             &type, &value);
         (void) value;
-        if (type != GRID_TRACK_AUTO
-            || (!item->style.has_height && item->style.min_height <= 0)) {
-            continue;
+        if (type != GRID_TRACK_AUTO) continue;
+        int contribution = 0;
+        if (!item->anonymous_text && item->style.has_height
+            && !item->style.height_percent) {
+            ComputedStyle measured = item->style;
+            resolve_padding(context->sheet, &measured, content_width);
+            resolve_margin(context->sheet, &measured, content_width);
+            contribution = style_content_height(
+                context->sheet, &measured, content_width, containing_height);
+            contribution += measured.padding.top + measured.padding.bottom
+                + measured.border.top + measured.border.bottom
+                + measured.margin.top + measured.margin.bottom;
+        } else {
+            int column = item_placement.column;
+            int last = column + item_placement.column_span - 1;
+            int width = geometry->gap * (last - column);
+            for (int i = column; i <= last; i++) width += geometry->widths[i];
+            AlignSelf justify = grid_item_justify_self(container_style,
+                                                       &item->style);
+            if (!item->anonymous_text)
+                width = grid_item_width(context, item, justify, width);
+            int limit = geometry->available - *fixed_space
+                + row_track_heights[explicit_row];
+            if (item->generated_pseudo != PSEUDO_NONE) {
+                contribution = layout_generated_item_height(context, item,
+                                                            width);
+            } else if (!layout_measure_block(context, item, node,
+                    geometry->starts[geometry->rtl ? last : column],
+                    geometry->top, width, 0, !item->style.has_width,
+                    geometry->positioned_box, limit, &contribution)) continue;
+            if (contribution >= limit) {
+                *fixed_space = geometry->available;
+                return;
+            }
         }
-        ComputedStyle measured = item->style;
-        resolve_padding(context->sheet, &measured, content_width);
-        int contribution = style_content_height(
-            context->sheet, &measured, content_width, containing_height);
-        contribution += measured.padding.top + measured.padding.bottom
-            + measured.border.top + measured.border.bottom
-            + measured.margin.top + measured.margin.bottom;
-        int row = item_placement.row;
-        if (row < 0 || row >= placement_rows
-            || contribution <= row_track_heights[row]) continue;
-        *fixed_space += contribution - row_track_heights[row];
-        row_track_heights[row] = contribution;
+        if (contribution <= row_track_heights[explicit_row]) continue;
+        *fixed_space += contribution - row_track_heights[explicit_row];
+        row_track_heights[explicit_row] = contribution;
     }
 }
 
@@ -372,6 +495,7 @@ static void grid_seed_indefinite_fraction_rows(
             || area.row_span > rows - area.row) continue;
         ComputedStyle measured = item.style;
         resolve_padding(context->sheet, &measured, content_width);
+        resolve_margin(context->sheet, &measured, content_width);
         int contribution = style_content_height(
             context->sheet, &measured, content_width, 0)
             + measured.padding.top + measured.padding.bottom
@@ -413,14 +537,32 @@ typedef struct {
     size_t link_start;
     size_t control_start;
     size_t box_start;
+    /* A generated item's box, which no recorded range moves. */
+    LayoutNodeBox *generated_box;
+    const lxb_dom_node_t *node;
 } GridReshareItem;
 
 #define GRID_RESHARE_ITEM_LIMIT 32
+
+/* False when the final row pass cannot follow this item: too many of them,
+   a row span, or a row before the last item's. */
+static bool grid_reshare_note(GridReshareItem *items, size_t *count,
+                              int row_span, const GridReshareItem *item)
+{
+    if (*count == GRID_RESHARE_ITEM_LIMIT || row_span != 1
+        || item->row >= GRID_PLACEMENT_ROW_LIMIT
+        || (*count != 0 && item->row < items[*count - 1u].row)) return false;
+    items[(*count)++] = *item;
+    return true;
+}
 
 /* An end/center-aligned item whose content-sized rows were not yet final
    when it was laid out. */
 typedef struct {
     lxb_dom_node_t *node;
+    /* A generated item's box, which has no node of its own. */
+    LayoutNodeBox *generated_box;
+    PseudoElement pseudo;
     int row;
     int span;
     int offset;
@@ -456,6 +598,7 @@ typedef struct {
     size_t link_start;
     size_t control_start;
     size_t box_start;
+    const lxb_dom_node_t *node;
 } GridLaidItem;
 
 typedef struct {
@@ -483,9 +626,12 @@ static bool grid_shift_later_rows(LayoutContext *context,
 {
     if (laid->items == NULL || grown == 0) return false;
     int applied = 0;
+    bool moved_anchors = false;
     for (size_t i = 0; i < laid->count; i++) {
         const GridLaidItem *item = &laid->items[i];
         int needed = item->row > grown_row ? grown : 0;
+        if (needed != 0 && context->inset_anchored_count != 0)
+            moved_anchors = true;
         if (needed == applied) continue;
         layout_translate_range(
             context->layout, item->command_start, item->link_start,
@@ -493,6 +639,10 @@ static bool grid_shift_later_rows(LayoutContext *context,
             "grid-row-growth", NULL);
         applied = needed;
     }
+    for (size_t i = 0; moved_anchors && i < laid->count; i++)
+        if (laid->items[i].row > grown_row)
+            layout_keep_anchored(context, laid->items[i].node, false, 0,
+                                 grown);
     return true;
 }
 
@@ -641,6 +791,7 @@ static bool grid_resolve_final_rows(
             + (row_starts[row] - row_extents[row - 1]);
     }
     int applied = 0;
+    int items_moved[GRID_RESHARE_ITEM_LIMIT];
     for (size_t i = 0; i < item_count; i++) {
         const GridReshareItem *item = &items[i];
         int dy = item->dy;
@@ -659,12 +810,169 @@ static bool grid_resolve_final_rows(
                 "grid-final-rows", NULL);
             applied = needed;
         }
+        items_moved[i] = needed;
+        if (item->generated_box != NULL)
+            item->generated_box->y = layout_add_coordinate(
+                item->generated_box->y, needed);
+    }
+    for (size_t i = 0; context->inset_anchored_count != 0 && i < item_count;
+         i++) {
+        const GridReshareItem *item = &items[i];
+        if (item->node != NULL)
+            layout_keep_anchored(context, item->node, false, 0,
+                                 items_moved[i]);
     }
     for (int row = 0; row < rows; row++) {
         row_starts[row] = starts[row];
         row_extents[row] = starts[row] + resized[row];
     }
     return shrunk;
+}
+
+void layout_grid_rows_forget(LayoutContext *context, size_t kept)
+{
+    while (context->grid_rows_count > kept)
+        budget_free(context->layout->budget,
+                    context->grid_rows[--context->grid_rows_count].row);
+}
+
+void layout_grid_rows_release(LayoutContext *context)
+{
+    layout_grid_rows_forget(context, 0);
+    budget_free(context->layout->budget, context->grid_rows);
+    context->grid_rows = NULL;
+}
+
+/* Room for the rows of a grid that may be stretched. Transient and
+   optional: without it the grid keeps its rows when its box grows. */
+__attribute__((noinline))
+static LayoutGridRows *grid_keep_rows(LayoutContext *context,
+                                      const lxb_dom_node_t *node, int rows,
+                                      size_t items)
+{
+    Budget *budget = context->layout->budget;
+    if (rows <= 0 || rows > GRID_PLACEMENT_ROW_LIMIT || items == 0
+        || items > UINT16_MAX) return NULL;
+    if (context->grid_rows_count == context->grid_rows_capacity) {
+        size_t capacity = context->grid_rows_capacity == 0
+            ? 16u : context->grid_rows_capacity * 2u;
+        LayoutGridRows *grown = budget_realloc(budget, context->grid_rows,
+                                               capacity * sizeof(*grown));
+        if (grown == NULL) return NULL;
+        context->grid_rows = grown;
+        context->grid_rows_capacity = capacity;
+    }
+    LayoutGridRow *row = budget_calloc(budget, 1,
+        (size_t) rows * sizeof(*row) + items * 2u);
+    if (row == NULL) return NULL;
+    LayoutGridRows *kept = &context->grid_rows[context->grid_rows_count++];
+    *kept = (LayoutGridRows) {
+        .node = node, .rows = (uint16_t) rows, .items = (uint16_t) items,
+        .row = row
+    };
+    return kept;
+}
+
+__attribute__((noinline))
+bool layout_restretch_grid(LayoutContext *context, lxb_dom_node_t *node,
+                           const ComputedStyle *style, int content_width,
+                           int content_height)
+{
+    LayoutGridRows *kept = NULL;
+    /* A stretched grid was laid out a short while ago; one laid out twice
+       is kept twice. */
+    for (size_t i = context->grid_rows_count; kept == NULL && i-- != 0;)
+        if (context->grid_rows[i].node == node) kept = &context->grid_rows[i];
+    if (kept == NULL) return false;
+    LayoutGridRow *rows = kept->row;
+    const int count = kept->rows;
+    int free_space = content_height
+        - (rows[count - 1].start + rows[count - 1].height);
+    if (free_space <= 0) return true;
+    int sizes[GRID_PLACEMENT_ROW_LIMIT], floors[GRID_PLACEMENT_ROW_LIMIT];
+    uint16_t weights[GRID_PLACEMENT_ROW_LIMIT];
+    int automatic = 0, shared = free_space;
+    bool flexible = false;
+    for (int row = 0; row < count; row++) {
+        sizes[row] = floors[row] = rows[row].height;
+        weights[row] = rows[row].weight;
+        automatic += rows[row].automatic;
+        if (weights[row] == 0) continue;
+        flexible = true;
+        shared += rows[row].height;
+    }
+    int leading = 0, gap = 0;
+    if (flexible) {
+        grid_share_fraction_tracks(sizes, floors, NULL, weights, count, shared);
+    } else if (style->align_content == JUSTIFY_STRETCH) {
+        for (int row = 0, seen = 0; row < count && automatic != 0; row++) {
+            if (!rows[row].automatic) continue;
+            sizes[row] += free_space / automatic
+                + (seen++ < free_space % automatic);
+        }
+    } else {
+        leading = layout_content_offset(
+            style_align_content_in_axis(style->align_content, false),
+            free_space, count, &gap);
+    }
+    int starts[GRID_PLACEMENT_ROW_LIMIT];
+    for (int row = 0; row < count; row++) {
+        starts[row] = row == 0 ? rows[0].start + leading
+            : starts[row - 1] + sizes[row - 1] + gap + rows[row].start
+                - rows[row - 1].start - rows[row - 1].height;
+    }
+    FlexOrderPlan order = {0};
+    if (!flex_order_plan_build(&order, context, node, style)) return true;
+    flex_plan_recall_generated(context, node, style, &order);
+    const uint8_t *placed = (const uint8_t *) (rows + count);
+    size_t index = 0;
+    FlexItemIterator iterator;
+    FlatItem item;
+    flex_iterator_init(&iterator, context, node, style, &order);
+    while (index < kept->items && flex_iterator_next(&iterator, &item)) {
+        if (item.style.out_of_flow || item.style.fixed_position) continue;
+        int first = placed[index * 2u], last = placed[index * 2u + 1u];
+        index++;
+        LayoutNodeBox plain;
+        const LayoutNodeBox *box = flex_item_flow_box(context, &item,
+                                                      &plain);
+        if (first >= count || last >= count || box == NULL) continue;
+        int before = rows[last].start + rows[last].height - rows[first].start;
+        int area = starts[last] + sizes[last] - starts[first];
+        resolve_padding(context->sheet, &item.style, content_width);
+        resolve_margin(context->sheet, &item.style, content_width);
+        const ComputedStyle *s = &item.style;
+        int margins = s->margin.top + s->margin.bottom;
+        int dy = starts[first] - rows[first].start;
+        AlignItems alignment = grid_item_alignment(context, style, &item);
+        if (s->margin_top_auto || s->margin_bottom_auto)
+            alignment = !s->margin_top_auto ? ALIGN_START
+                : s->margin_bottom_auto ? ALIGN_CENTER : ALIGN_END;
+        int old_free = before - box->height - margins;
+        int new_free = area - box->height - margins;
+        if (old_free < 0) old_free = 0;
+        if (new_free < 0) new_free = 0;
+        if (alignment == ALIGN_CENTER) dy += new_free / 2 - old_free / 2;
+        else if (alignment == ALIGN_END) dy += new_free - old_free;
+        if (dy != 0) translate_flex_item(context, &item, 0, dy);
+        if (item.anonymous_text) continue;
+        if (s->has_height && s->height_percent) {
+            int width = box->width;
+            layout_stretch_grid_item(context, &item,
+                style_content_height(context->sheet, s, width, area)
+                    + s->padding.top + s->padding.bottom
+                    + s->border.top + s->border.bottom);
+        } else if (!s->has_height && alignment == ALIGN_STRETCH) {
+            layout_stretch_grid_item(context, &item, area - margins);
+        }
+    }
+    flex_order_plan_destroy(&order);
+    /* The items above may have moved the table, never this grid's rows. */
+    for (int row = 0; row < count; row++) {
+        rows[row].start = starts[row];
+        rows[row].height = sizes[row];
+    }
+    return true;
 }
 
 bool layout_block_grid_section(LayoutContext *context,
@@ -760,10 +1068,10 @@ bool layout_block_grid_section(LayoutContext *context,
         && (style->justify_content == JUSTIFY_START
             || style->justify_content == JUSTIFY_STRETCH);
     if (grid && !replaced_content) {
-        FlatItemIterator *iterator = &scratch->traversal.flat.iterator;
-        FlatItem *item = &scratch->traversal.flat.item;
-        flat_iterator_init(iterator, context, node, style);
-        while (flat_iterator_next(iterator, item)) {
+        FlexItemIterator *iterator = &scratch->traversal.flex.iterator;
+        FlatItem *item = &scratch->traversal.flex.item;
+        flex_iterator_init(iterator, context, node, style, NULL);
+        while (flex_iterator_next(iterator, item)) {
             grid_resolve_item_placement(
                 context, node, style, &item->style);
             if (item->style.out_of_flow || item->style.fixed_position) {
@@ -925,7 +1233,8 @@ bool layout_block_grid_section(LayoutContext *context,
                 auto_sized_column && implicit_column_second != 0
                 && (auto_column_index & 1) != 0;
             uint8_t type = repeat
-                ? GRID_TRACK_FLEX
+                ? (computed_style_grid_repeats_fixed(style)
+                   ? GRID_TRACK_FIXED : GRID_TRACK_FLEX)
                 : (use_second_implicit_column
                    ? grid_auto_second_type(implicit_column_second)
                    : (auto_sized_column
@@ -933,7 +1242,8 @@ bool layout_block_grid_section(LayoutContext *context,
                    : stylesheet_grid_track_type(
                        context->sheet, style, false,
                        (unsigned) explicit_column)));
-            unsigned value = repeat ? 1000u
+            unsigned value = repeat
+                ? (type == GRID_TRACK_FIXED ? (unsigned) repeat_floor : 1000u)
                 : (use_second_implicit_column
                    ? grid_auto_second_value(implicit_column_second)
                    : (auto_sized_column
@@ -969,7 +1279,14 @@ bool layout_block_grid_section(LayoutContext *context,
                 minimum = (int) value;
             }
             track_types[column] = type;
-            automatic_minimums[column] = type == GRID_TRACK_FLEX
+            /* minmax(<floor>, <length>) starts at its floor and grows
+               toward the length only as far as there is room. */
+            bool bounded = !repeat && !auto_sized_column
+                && !inherited_grid_columns
+                && (type == GRID_TRACK_PERCENT || type == GRID_TRACK_FIXED)
+                && stylesheet_grid_track_bounded(
+                    context->sheet, style, false, (unsigned) explicit_column);
+            automatic_minimums[column] = (type == GRID_TRACK_FLEX || bounded)
                 && !repeat && !auto_sized_column
                 && !inherited_grid_columns
                 && stylesheet_grid_track_automatic_minimum(
@@ -980,12 +1297,12 @@ bool layout_block_grid_section(LayoutContext *context,
             if (type == GRID_TRACK_FIXED) {
                 track_widths[column] = (int) value;
                 if (track_widths[column] < minimum) track_widths[column] = minimum;
-                track_floors[column] = track_widths[column];
+                if (!bounded) track_floors[column] = track_widths[column];
             } else if (type == GRID_TRACK_PERCENT) {
                 track_widths[column] = tilefinch_mul_div_int(
                     content_width, (int) value, 10000);
                 if (track_widths[column] < minimum) track_widths[column] = minimum;
-                track_floors[column] = track_widths[column];
+                if (!bounded) track_floors[column] = track_widths[column];
             } else if (type == GRID_TRACK_FLEX) {
                 track_widths[column] = value == 0 ? minimum : 0;
                 flex_weight += value;
@@ -1003,7 +1320,12 @@ bool layout_block_grid_section(LayoutContext *context,
             &scratch->traversal.flex.iterator;
         FlatItem *measured_item = &scratch->traversal.flex.item;
         flex_iterator_init(measurement, context, node, style, grid_order);
-        while (flex_iterator_next(measurement, measured_item)) {
+        GridSpanOrder spans = {.current = 1};
+        while (flex_iterator_next(measurement, measured_item)
+               || grid_next_span_pass(
+                   &spans, context, node, style, grid_order,
+                   &placement_template, &measured_placement, measurement,
+                   measured_item)) {
             grid_resolve_item_placement(
                 context, node, style, &measured_item->style);
             if (measured_item->style.out_of_flow
@@ -1018,7 +1340,10 @@ bool layout_block_grid_section(LayoutContext *context,
             }
             int item_start = item_placement.column;
             int item_span = item_placement.column_span;
+            if (!grid_span_is_due(&spans, item_start, item_span, track_types))
+                continue;
             if (!measured_item->anonymous_text
+                && measured_item->generated_pseudo == PSEUDO_NONE
                 && computed_style_grid_subgrid_columns(
                     &measured_item->style)) {
                 int local_minimums[GRID_TRACK_LIMIT] = {0};
@@ -1127,28 +1452,36 @@ bool layout_block_grid_section(LayoutContext *context,
                     minimum_occupied += track_floors[column];
                 } else {
                     if (automatic_minimums[column]) flexible_minimum_tracks++;
-                    int contribution = track_widths[column];
-                    if (track_floors[column] > contribution) {
-                        contribution = track_floors[column];
-                    }
-                    minimum_occupied += contribution;
+                    /* A fixed track's floor is its size; a bounded one's is
+                       all its items can count on. */
+                    minimum_occupied += track_floors[column];
                 }
             }
             /* An automatic item minimum also contributes to a single
                minmax(auto, fr) track, except for scrollable items. */
             if (intrinsic_tracks > 0 || (flexible_minimum_tracks > 0
                 && (!measured_item->style.min_width_auto || item_span == 1))) {
-                int preferred = intrinsic_tracks > 0 ? intrinsic_text_width(
-                    context, measured_item->node,
-                    &measured_item->parent_style, available) : 0;
+                int preferred = intrinsic_tracks > 0 && !spans.flexible
+                    ? intrinsic_item_width(context, measured_item, available,
+                                           false) : 0;
                 int floor = grid_item_minimum_contribution(
                     context, measured_item, available,
                     item_start, item_span, track_types);
+                /* A min-content track holds the item's min-content size. A
+                   smaller minimum of the item's own does not shrink it. */
+                if (item_span == 1
+                    && track_types[item_start] == GRID_TRACK_AUTO
+                    && track_values[item_start]
+                           == GRID_TRACK_MIN_CONTENT_VALUE) {
+                    int content = intrinsic_item_width(
+                        context, measured_item, available, true);
+                    if (content > floor) floor = content;
+                }
                 grid_distribute_intrinsic_extra(
                     item_start, item_span,
                     floor > minimum_occupied
                         ? floor - minimum_occupied : 0,
-                    false, track_types, track_values,
+                    false, spans.flexible, track_types, track_values,
                     automatic_minimums, track_floors);
                 for (int offset = 0; offset < item_span; offset++) {
                     int column = item_start + offset;
@@ -1167,7 +1500,7 @@ bool layout_block_grid_section(LayoutContext *context,
                     item_start, item_span,
                     preferred > preferred_occupied
                         ? preferred - preferred_occupied : 0,
-                    true, track_types, track_values,
+                    true, false, track_types, track_values,
                     automatic_minimums, track_widths);
                 for (int offset = 0; offset < item_span; offset++) {
                     int column = item_start + offset;
@@ -1180,7 +1513,7 @@ bool layout_block_grid_section(LayoutContext *context,
                 }
             }
         }
-        int occupied = 0;
+        int occupied = 0, flexible_floors = 0;
         for (int column = 0; column < columns; column++) {
             if (track_widths[column] < 0) track_widths[column] = 0;
             if (track_floors[column] < 0) track_floors[column] = 0;
@@ -1193,39 +1526,13 @@ bool layout_block_grid_section(LayoutContext *context,
                 track_widths[column] = track_floors[column];
             }
             occupied += track_widths[column];
+            if (track_types[column] == GRID_TRACK_FLEX
+                && track_floors[column] > track_widths[column])
+                flexible_floors += track_floors[column] - track_widths[column];
         }
-        if (occupied > available) {
-            int deficit = occupied - available;
-            int shrinkable = 0;
-            for (int column = 0; column < columns; column++) {
-                if (track_types[column] == GRID_TRACK_AUTO) {
-                    shrinkable += track_widths[column]
-                                  - track_floors[column];
-                }
-            }
-            int target = deficit < shrinkable ? deficit : shrinkable;
-            int removed = 0;
-            if (target > 0 && shrinkable > 0) {
-                for (int column = 0; column < columns; column++) {
-                    if (track_types[column] != GRID_TRACK_AUTO) continue;
-                    int capacity = track_widths[column]
-                                   - track_floors[column];
-                    int take = tilefinch_mul_div_int(
-                        target, capacity, shrinkable);
-                    if (take > capacity) take = capacity;
-                    track_widths[column] -= take;
-                    removed += take;
-                }
-                for (int column = 0; removed < target && column < columns;
-                     column++) {
-                    if (track_widths[column] > track_floors[column]) {
-                        track_widths[column]--;
-                        removed++;
-                    }
-                }
-            }
-            occupied -= removed;
-        }
+        if (occupied + flexible_floors > available)
+            occupied = grid_fit_tracks(track_widths, track_floors, track_types,
+                                       columns, available - flexible_floors);
         int remaining = available - occupied;
         if (flex_weight != 0) {
             grid_share_fraction_tracks(track_widths, track_floors, track_types,
@@ -1268,6 +1575,7 @@ bool layout_block_grid_section(LayoutContext *context,
         int free_space = available - final_occupied;
         int distributed_gap = grid_column_gap;
         JustifyContent justify = style_align_content_in_axis(style->justify_content, false);
+        justify = style_align_content_for_space(justify, free_space);
         if (justify == JUSTIFY_LEFT) justify = rtl ? JUSTIFY_END : JUSTIFY_START;
         if (justify == JUSTIFY_RIGHT) justify = rtl ? JUSTIFY_START : JUSTIFY_END;
         int leading_space = 0;
@@ -1421,11 +1729,15 @@ bool layout_block_grid_section(LayoutContext *context,
             if (flex_track_space_definite && flex_rows != 0) {
                 grid_seed_definite_auto_row_contributions(
                     context, node, style, scratch, grid_order,
-                    &placement_template, placement_rows,
-                    grid_row_origin, explicit_grid_rows, declared_grid_rows,
+                    &placement_template, grid_row_origin, explicit_grid_rows, declared_grid_rows,
                     second_implicit_row, content_width,
                     definite_height ? declared_content_height : 0,
-                    row_track_heights, &fixed_space);
+                    &(GridColumnGeometry) {
+                        .starts = track_starts, .widths = track_widths,
+                        .gap = distributed_gap, .rtl = rtl, .top = line->y,
+                        .available = row_available,
+                        .positioned_box = descendant_positioned_box
+                    }, row_track_heights, &fixed_space);
             }
             if (flex_track_space_definite && flex_rows)
                 grid_share_fraction_tracks(row_track_heights, row_track_heights, NULL,
@@ -1593,7 +1905,8 @@ bool layout_block_grid_section(LayoutContext *context,
                         .command_start = context->layout->count,
                         .link_start = context->layout->link_count,
                         .control_start = context->layout->control_count,
-                        .box_start = context->layout->node_box_count
+                        .box_start = context->layout->node_box_count,
+                        .node = item->node
                     };
                 } else {
                     grid_laid_items_release(context, &laid);
@@ -1614,10 +1927,44 @@ bool layout_block_grid_section(LayoutContext *context,
             }
             int child_bottom = row_top;
             if (item->anonymous_text) {
-                reshare_possible = false;
-                if (!layout_anonymous_text(context, item, node, child_x,
-                                           row_top, assigned_cell_width,
-                                           &child_bottom)) {
+                GridReshareItem settled = {
+                    .row = grid_row,
+                    .command_start = context->layout->count,
+                    .link_start = context->layout->link_count,
+                    .control_start = context->layout->control_count,
+                    .box_start = context->layout->node_box_count
+                };
+                AlignSelf justify = grid_item_justify_self(style,
+                                                           &item->style);
+                int text_width = assigned_cell_width;
+                if (justify != ALIGN_SELF_STRETCH) {
+                    text_width = intrinsic_item_width(
+                        context, item, assigned_cell_width, false);
+                    int free_space = assigned_cell_width - text_width;
+                    if (justify == ALIGN_SELF_CENTER) child_x += free_space / 2;
+                    else if ((justify == ALIGN_SELF_END) != rtl)
+                        child_x += free_space;
+                }
+                AlignItems alignment = flex_item_alignment(style,
+                                                           &item->style);
+                if (layout_anonymous_text(context, item, node, child_x,
+                                          row_top, text_width,
+                                          &child_bottom)) {
+                    if ((alignment == ALIGN_CENTER || alignment == ALIGN_END)
+                        && span_align_count < GRID_SPAN_ALIGN_LIMIT)
+                        span_align[span_align_count++] = (GridSpanAlignItem) {
+                            .node = item->node, .row = grid_row,
+                            .span = item_placement.row_span,
+                            .height = child_bottom - row_top,
+                            .center = alignment == ALIGN_CENTER
+                        };
+                    settled.alignment = alignment;
+                    settled.extent = child_bottom - row_top;
+                    reshare_possible = reshare_possible
+                        && grid_reshare_note(reshare_items, &reshare_count,
+                                             item_placement.row_span,
+                                             &settled);
+                } else {
                     grid_laid_items_release(context, &laid);
                     budget_free(context->layout->budget, row_tables);
                     flex_order_plan_destroy(grid_order);
@@ -1638,39 +1985,12 @@ bool layout_block_grid_section(LayoutContext *context,
                 size_t item_control_start = context->layout->control_count;
                 size_t item_box_start = context->layout->node_box_count;
                 AlignSelf item_justify_self =
-                    computed_style_justify_self(&item->style);
-                if (item_justify_self == ALIGN_SELF_AUTO) {
-                    item_justify_self =
-                        style->justify_items == ALIGN_CENTER
-                            ? ALIGN_SELF_CENTER
-                        : style->justify_items == ALIGN_END
-                            ? ALIGN_SELF_END
-                        : style->justify_items == ALIGN_START
-                            ? ALIGN_SELF_START
-                        : style->justify_items == ALIGN_BASELINE
-                            ? ALIGN_SELF_BASELINE
-                            : ALIGN_SELF_STRETCH;
-                }
+                    grid_item_justify_self(style, &item->style);
                 bool inline_auto_margin =
                     item->style.margin_left_auto
                     || item->style.margin_right_auto;
-                int grid_child_width = assigned_cell_width;
-                if (!item->style.has_width
-                    && (item_justify_self != ALIGN_SELF_STRETCH
-                        || inline_auto_margin)) {
-                    int minimum_width = 0;
-                    intrinsic_text_widths(
-                        context, item->node, &item->parent_style,
-                        assigned_cell_width, &grid_child_width,
-                        &minimum_width);
-                    if (grid_child_width < minimum_width) {
-                        grid_child_width = minimum_width;
-                    }
-                    if (grid_child_width < 8) grid_child_width = 8;
-                    if (grid_child_width > assigned_cell_width) {
-                        grid_child_width = assigned_cell_width;
-                    }
-                }
+                int grid_child_width = grid_item_width(
+                    context, item, item_justify_self, assigned_cell_width);
                 for (int offset = 0;
                      offset < item_placement.row_span; offset++) {
                     int row = grid_row + offset;
@@ -1697,7 +2017,7 @@ bool layout_block_grid_section(LayoutContext *context,
                     }
                 }
                 AlignItems item_alignment =
-                    flex_item_alignment(style, &item->style);
+                    grid_item_alignment(context, style, item);
                 bool block_auto_margin = item->style.margin_top_auto
                     || item->style.margin_bottom_auto;
                 /* Auto margins absorb free space before self-alignment,
@@ -1707,8 +2027,10 @@ bool layout_block_grid_section(LayoutContext *context,
                     item_alignment = !item->style.margin_top_auto
                         ? ALIGN_START : item->style.margin_bottom_auto
                         ? ALIGN_CENTER : ALIGN_END;
-                if (computed_style_grid_subgrid_columns(&item->style)
-                    || computed_style_grid_subgrid_rows(&item->style)) {
+                bool generated = item->generated_pseudo != PSEUDO_NONE;
+                if (!generated
+                    && (computed_style_grid_subgrid_columns(&item->style)
+                        || computed_style_grid_subgrid_rows(&item->style))) {
                     LayoutAssignedGridTracks assigned = {0};
                     assigned.node = item->node;
                     if (computed_style_grid_subgrid_columns(&item->style)) {
@@ -1865,6 +2187,7 @@ bool layout_block_grid_section(LayoutContext *context,
                     context->assigned_grid_tracks = assigned;
                 }
                 bool saved_assigned_minimum = context->assigned_grid_minimum;
+                bool saved_assigned_definite = context->assigned_grid_definite;
                 context->assigned_grid_minimum = false;
                 if (definite_cell_height
                     && item_alignment == ALIGN_STRETCH) {
@@ -1886,8 +2209,15 @@ bool layout_block_grid_section(LayoutContext *context,
                             second_implicit_row, &stretch_row_type,
                             &stretch_row_value);
                     }
+                    context->assigned_grid_definite = definite_height;
                     context->assigned_grid_minimum =
-                        !definite_height
+                        (!definite_height
+                         || (item->style.min_height_auto
+                             && (!item->style.overflow_y_scroll
+                                 || item->style.overflow_y_clip_only)
+                             && stylesheet_grid_track_automatic_minimum(
+                                    context->sheet, style, true,
+                                    (unsigned) stretch_explicit_row)))
                         && stretch_row_type == GRID_TRACK_FLEX
                         && stretch_row_value != 0
                         && item_placement.row_span == 1
@@ -1898,7 +2228,14 @@ bool layout_block_grid_section(LayoutContext *context,
                    the item resolves against the area, not the whole grid.
                    MDN's play editor (`height:100%`) sits in a 1fr row of a
                    fixed-height grid and otherwise claimed the full grid. */
-                bool child_ok = layout_block(
+                bool child_ok = generated
+                    ? layout_generated_area_item(context, item, child_x,
+                        row_top, assigned_cell_width,
+                        item_justify_self == ALIGN_SELF_STRETCH,
+                        definite_cell_height
+                            ? assigned_cell_height : child_containing_height,
+                        &child_bottom)
+                    : layout_block(
                     context, item->node, &item->parent_style,
                     child_x, row_top, grid_child_width,
                     definite_cell_height
@@ -1910,6 +2247,7 @@ bool layout_block_grid_section(LayoutContext *context,
                 context->assigned_grid_height_valid =
                     saved_assigned_height_valid;
                 context->assigned_grid_minimum = saved_assigned_minimum;
+                context->assigned_grid_definite = saved_assigned_definite;
                 context->assigned_grid_tracks = saved_assigned_tracks;
                 if (!child_ok) {
                     grid_laid_items_release(context, &laid);
@@ -1917,8 +2255,9 @@ bool layout_block_grid_section(LayoutContext *context,
                     flex_order_plan_destroy(grid_order);
                     return false;
                 }
-                const LayoutNodeBox *item_box = layout_box_for_node(
-                    context->layout, item->node);
+                LayoutNodeBox plain, placed_plain;
+                const LayoutNodeBox *item_box = flex_item_flow_box(
+                    context, item, &plain);
                 int item_dy = 0;
                 if (item_box == NULL) reshare_possible = false;
                 if (item_box != NULL) {
@@ -1958,12 +2297,19 @@ bool layout_block_grid_section(LayoutContext *context,
                             }
                         }
                     }
-                    if (dx != 0 || dy != 0) {
+                    if (generated && (dx != 0 || dy != 0)) {
+                        translate_flex_item(context, item, dx, dy);
+                        child_bottom = layout_add_coordinate(
+                            child_bottom, dy);
+                    } else if (dx != 0 || dy != 0) {
                         layout_translate_range(
                             context->layout, item_command_start,
                             item_link_start, item_control_start,
                             item_box_start, dx, dy, "grid-align",
                             item->node);
+                        if (context->inset_anchored_count != 0)
+                            layout_keep_anchored(context, item->node, false,
+                                                 dx, dy);
                         child_bottom = layout_add_coordinate(
                             child_bottom, dy);
                     }
@@ -1972,24 +2318,25 @@ bool layout_block_grid_section(LayoutContext *context,
                         && (item_alignment == ALIGN_END
                             || item_alignment == ALIGN_CENTER)
                         && span_align_count < GRID_SPAN_ALIGN_LIMIT) {
+                        /* The item is moved later without its style, so its
+                           place there includes the relative offset. */
+                        bool relative = item->style.relative_position;
+                        item->style.relative_position = false;
+                        const LayoutNodeBox *placed = flex_item_flow_box(
+                            context, item, &placed_plain);
+                        item->style.relative_position = relative;
                         span_align[span_align_count++] = (GridSpanAlignItem) {
                             .node = item->node,
+                            .generated_box = generated
+                                ? item->generated_box : NULL,
+                            .pseudo = item->generated_pseudo,
                             .row = grid_row,
                             .span = item_placement.row_span,
-                            .offset = item_box->y - row_top,
+                            .offset = placed->y - row_top,
                             .height = item_box->height + aligned.margin.top + aligned.margin.bottom,
                             .center = item_alignment == ALIGN_CENTER
                         };
                     }
-                }
-                if (reshare_possible
-                    && (reshare_count == GRID_RESHARE_ITEM_LIMIT
-                        || item_placement.row_span != 1
-                        || grid_row >= GRID_PLACEMENT_ROW_LIMIT
-                        || (reshare_count != 0
-                            && grid_row
-                                < reshare_items[reshare_count - 1].row))) {
-                    reshare_possible = false;
                 }
                 if (reshare_possible) {
                     bool scroller = definite_cell_height
@@ -2018,7 +2365,7 @@ bool layout_block_grid_section(LayoutContext *context,
                             + measured.margin.bottom;
                         if (scroller_minimum < 0) scroller_minimum = 0;
                     }
-                    reshare_items[reshare_count++] = (GridReshareItem) {
+                    GridReshareItem settled = {
                         .row = grid_row,
                         .dy = item_dy,
                         .extent = child_bottom - item_dy - row_top,
@@ -2028,8 +2375,14 @@ bool layout_block_grid_section(LayoutContext *context,
                         .command_start = item_command_start,
                         .link_start = item_link_start,
                         .control_start = item_control_start,
-                        .box_start = item_box_start
+                        .box_start = item_box_start,
+                        .generated_box = generated
+                            ? item->generated_box : NULL,
+                        .node = generated ? NULL : item->node
                     };
+                    reshare_possible = grid_reshare_note(
+                        reshare_items, &reshare_count,
+                        item_placement.row_span, &settled);
                 }
             }
             uint8_t row_type;
@@ -2210,8 +2563,9 @@ bool layout_block_grid_section(LayoutContext *context,
         }
         grid_laid_items_release(context, &laid);
         JustifyContent rows_align = style_align_content_in_axis(style->align_content, false);
-        bool rows_align_later = rows_align == JUSTIFY_CENTER
-            || rows_align == JUSTIFY_UNSAFE_CENTER || rows_align == JUSTIFY_END;
+        JustifyContent rows_position = style_align_content_for_space(rows_align, 0);
+        bool rows_align_later = rows_position == JUSTIFY_CENTER
+            || rows_position == JUSTIFY_END;
         /* A provisional (preview) cut inside the grid leaves its rows
            partial. Items laid out before it stay the complete layout's
            own (layout_note_preview_cut) only when nothing below moves
@@ -2251,6 +2605,26 @@ bool layout_block_grid_section(LayoutContext *context,
                 declared_content_height, grid_row_origin,
                 explicit_grid_rows, declared_grid_rows,
                 second_implicit_row, reshare_items, reshare_count);
+        LayoutGridRows *kept = frame->stretchable && !inherited_grid_rows
+            && !flex_track_space_definite && !context->measuring
+            && !context->preview_truncated
+            ? grid_keep_rows(context, node, initialized_rows, grid_children)
+            : NULL;
+        for (int row = 0; kept != NULL && row < initialized_rows; row++) {
+            uint8_t type;
+            unsigned value;
+            grid_row_track_type(context, style, row, sized_rows,
+                grid_row_origin, explicit_grid_rows, declared_grid_rows,
+                second_implicit_row, &type, &value);
+            kept->row[row] = (LayoutGridRow) {
+                .start = row_starts[row] - grid_content_top,
+                .height = row_extents[row] - row_starts[row],
+                .weight = type == GRID_TRACK_FLEX ? (uint16_t) value : 0,
+                .automatic = type == GRID_TRACK_AUTO
+            };
+        }
+        uint8_t *kept_item = kept == NULL ? NULL
+            : (uint8_t *) (kept->row + kept->rows);
         placement_state = placement_template;
         flex_iterator_init(iterator, context, node, style, grid_order);
         while (flex_iterator_next(iterator, item)) {
@@ -2258,14 +2632,33 @@ bool layout_block_grid_section(LayoutContext *context,
             if (item->style.out_of_flow || item->style.fixed_position) continue;
             GridItemPlacement final_placement;
             if (!grid_place_item(&placement_state, &item->style, &final_placement)) {
-                if (!repeat_fixed_columns) continue;
+                if (!repeat_fixed_columns) {
+                    if (kept_item != NULL) {
+                        *kept_item++ = UINT8_MAX;
+                        *kept_item++ = UINT8_MAX;
+                    }
+                    continue;
+                }
                 final_placement.row = 0;
             }
             int row = final_placement.row;
             int last = row + final_placement.row_span - 1;
+            if (kept_item != NULL) {
+                bool known = row >= 0 && last < initialized_rows;
+                *kept_item++ = known ? (uint8_t) row : UINT8_MAX;
+                *kept_item++ = known ? (uint8_t) last : UINT8_MAX;
+            }
             if (row < 0 || last >= initialized_rows || item->anonymous_text)
                 continue;
             int area_height = row_extents[last] - row_starts[row];
+            int column = final_placement.column;
+            int cell_width = distributed_gap
+                * (final_placement.column_span - 1);
+            for (int i = 0; i < final_placement.column_span; i++)
+                if (column + i >= 0 && column + i < GRID_TRACK_LIMIT)
+                    cell_width += track_widths[column + i];
+            resolve_margin(context->sheet, &item->style, cell_width);
+            resolve_padding(context->sheet, &item->style, cell_width);
             /* A percentage height resolves against the grid area. */
             if (rows_shrunk && item->style.has_height
                 && item->style.height_percent) {
@@ -2274,7 +2667,8 @@ bool layout_block_grid_section(LayoutContext *context,
             }
             if (item->style.has_height || item->style.margin_top_auto
                 || item->style.margin_bottom_auto
-                || flex_item_alignment(style, &item->style) != ALIGN_STRETCH) continue;
+                || grid_item_alignment(context, style, item)
+                       != ALIGN_STRETCH) continue;
             int height = area_height
                 - item->style.margin.top - item->style.margin.bottom;
             if (rows_shrunk)
@@ -2293,15 +2687,19 @@ bool layout_block_grid_section(LayoutContext *context,
             /* `offset` already holds the in-flow placement plus any
                relative offset. Row resharing may have aligned this item
                already; move to the final position, not by a second shift. */
-            const LayoutNodeBox *box = layout_box_for_node(
-                context->layout, span->node);
+            FlatItem aligned = {
+                .node = span->node, .generated_pseudo = span->pseudo,
+                .generated_box = span->generated_box
+            };
+            LayoutNodeBox plain;
+            const LayoutNodeBox *box = flex_item_flow_box(
+                context, &aligned, &plain);
             if (box == NULL) continue;
             int desired = layout_add_coordinate(row_starts[span->row],
                 layout_add_coordinate(span->offset, target));
             int shift = desired - box->y;
             if (shift != 0) {
-                translate_node_subtree(context->layout, span->node, 0,
-                                       shift);
+                translate_flex_item(context, &aligned, 0, shift);
             }
         }
         /* Auto rows acquire their height while laying out their contents.
@@ -2311,13 +2709,16 @@ bool layout_block_grid_section(LayoutContext *context,
         if (flex_track_space_definite && initialized_rows > 0 && rows_align_later) {
             int occupied = row_extents[initialized_rows - 1] - row_starts[0];
             int free_space = declared_content_height - occupied;
-            if (free_space < 0 && rows_align != JUSTIFY_UNSAFE_CENTER) free_space = 0;
-            int leading = rows_align == JUSTIFY_END ? free_space : free_space / 2;
+            rows_align = style_align_content_for_space(rows_align, free_space);
+            int leading = rows_align == JUSTIFY_END ? free_space
+                : rows_align == JUSTIFY_CENTER ? free_space / 2 : 0;
             int shift = leading - row_leading_space;
             if (shift != 0) {
                 layout_translate_range(context->layout, in_flow_commands,
                     in_flow_links, in_flow_controls, in_flow_boxes,
                     0, shift, "grid-content-align", node);
+                if (context->inset_anchored_count != 0)
+                    layout_keep_anchored(context, node, true, 0, shift);
                 for (int row = 0; row < initialized_rows; row++) {
                     row_starts[row] = layout_add_coordinate(row_starts[row], shift);
                     row_extents[row] = layout_add_coordinate(row_extents[row], shift);

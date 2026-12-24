@@ -312,9 +312,19 @@ const __tilefinchObject = (() => {
      ownerDocument thousands of times per interaction), and is the only
      record for script-side nodes. Until the first adoption away from this
      document or template contents read, every native node is this
-     document's and the bridge keeps no tags. */
+     document's and the bridge keeps no tags.
+     The list holds a script-side document weakly: the document keeps its
+     tree, whose tags would otherwise keep it listed for good. A node of it
+     that script can reach keeps it instead, through the cached owner every
+     wrapper gets (ownedWrapper). */
   const nodeOwnerDocuments = [null, null, null],
-    nodeOwnerTags = new Map(),
+    nodeOwnerTags = new WeakMap(),
+    OwnerReference = WeakRef,
+    derefOwner = Function.prototype.call.bind(WeakRef.prototype.deref),
+    listedOwner = (tag) => {
+      const reference = nodeOwnerDocuments[tag];
+      return reference ? derefOwner(reference) || null : null;
+    },
     templateOwnerDocument = () =>
       templateContentsOwnerDocument ||
       (templateContentsOwnerDocument =
@@ -323,13 +333,14 @@ const __tilefinchObject = (() => {
       if (!owner || owner === document) return 1;
       if (owner === templateContentsOwnerDocument) return 2;
       let tag = nodeOwnerTags.get(owner) || nodeOwnerDocuments.indexOf(null, 3);
-      if (nodeOwnerDocuments[tag] === owner) return tag;
+      if (tag > 0 && listedOwner(tag) === owner) return tag;
       if (tag < 0 && nodeOwnerDocuments.length >= 19) {
         // Reuse the tags no node holds any more before growing.
         const held = new Set(__tilefinchNodeOwner(0));
         for (let at = 3; at < nodeOwnerDocuments.length; at++)
           if (!held.has(at)) {
-            nodeOwnerTags.delete(nodeOwnerDocuments[at]);
+            const unheld = listedOwner(at);
+            if (unheld) nodeOwnerTags.delete(unheld);
             nodeOwnerDocuments[at] = null;
           }
         tag = nodeOwnerDocuments.indexOf(null, 3);
@@ -337,7 +348,7 @@ const __tilefinchObject = (() => {
       if (tag < 0 && nodeOwnerDocuments.length < 256)
         tag = nodeOwnerDocuments.length;
       if (tag < 0) return 0;
-      nodeOwnerDocuments[tag] = owner;
+      nodeOwnerDocuments[tag] = new OwnerReference(owner);
       nodeOwnerTags.set(owner, tag);
       return tag;
     },
@@ -347,6 +358,14 @@ const __tilefinchObject = (() => {
         writable: true,
         value: owner,
       }),
+    ownedWrapper = (node, handle) => {
+      if (nodeOwnerDocuments.length > 3) {
+        const tag = __tilefinchNodeOwner(handle),
+          owner = tag > 2 ? listedOwner(tag) : null;
+        if (owner) cacheNodeOwner(node, owner);
+      }
+      return node;
+    },
     setNodeOwner = (node, owner) => {
       if (node.__handle > 0) {
         // Tag 0 (253 live documents) leaves only the wrapper's record.
@@ -1329,85 +1348,88 @@ const __tilefinchObject = (() => {
       namespace === null || namespace === undefined || namespace === ""
         ? null
         : String(namespace),
-    attributeKey = (namespaceURI, localName) =>
-      String(namespaceURI === null ? "" : namespaceURI) +
-      "\u0000" +
-      String(localName),
+    /* An element's Attr objects live in one array, its attribute list as
+       last read: a handful per element, so a scan costs less than a keyed
+       table and its key strings. Whoever iterates the list keeps it, so a
+       change makes a new array. `at` is where the record usually is. */
+    findAttribute = (owner, namespaceURI, localName, at = -1) => {
+      const records = attributeState(owner)?.records;
+      if (!records) return undefined;
+      for (let index = at < 0 || at >= records.length ? 0 : at, left = records.length;
+           left > 0; left--) {
+        const record = records[index];
+        if ((record.__tilefinchAttributeLocalName ??
+              record.__tilefinchAttributeName) === localName &&
+            record.__tilefinchAttributeNamespace === namespaceURI)
+          return record;
+        if (++index === records.length) index = 0;
+      }
+      return undefined;
+    },
+    hiddenField = (value) => ({ configurable: true, writable: true, value }),
+    /* Only a namespaced Attr carries a namespace, a prefix and a local name
+       of its own, and only one without an element a document: the
+       prototype answers for the rest. The list's reader passes `at` and
+       stores the records itself. */
     attributeRecord = (
       owner,
       name,
       value,
       namespaceURI = null,
       prefix = null,
+      at = -1,
     ) => {
+      name = String(name);
+      value = String(value);
       const localName =
         prefix && name.startsWith(prefix + ":")
           ? name.slice(prefix.length + 1)
           : name;
-      let cache = owner ? attributeState(owner)?.objects : null;
-      if (owner && !cache) {
-        cache = new Map();
-        attributeState(owner, true).objects = cache;
-      }
-      const key = attributeKey(namespaceURI, localName);
-      let record = cache?.get(key);
-      if (!record) {
+      let record = owner
+        ? findAttribute(owner, namespaceURI, localName, at) : undefined;
+      if (record === undefined) {
         record = Object.create(Attr.prototype);
-        Object.defineProperties(record, {
-          __tilefinchAttributeOwner: {
-            configurable: true,
-            writable: true,
-            value: owner,
-          },
-          __tilefinchAttributeOwnerDocument: {
-            configurable: true,
-            writable: true,
-            value: owner?.ownerDocument || __tilefinchRealmGlobal.document || null,
-          },
-          __tilefinchAttributeName: {
-            configurable: true,
-            writable: true,
-            value: String(name),
-          },
-          __tilefinchAttributeLocalName: {
-            configurable: true,
-            writable: true,
-            value: String(localName),
-          },
-          __tilefinchAttributeNamespace: {
-            configurable: true,
-            writable: true,
-            value: namespaceURI,
-          },
-          __tilefinchAttributePrefix: {
-            configurable: true,
-            writable: true,
-            value: prefix,
-          },
-          __tilefinchAttributeValue: {
-            configurable: true,
-            writable: true,
-            value: String(value),
-          },
-          nodeType: { value: 2 },
-        });
-        if (cache) {
-          cache.set(key, record);
-          let order = attributeState(owner).order;
-          if (!order) {
-            order = [];
-            attributeState(owner).order = order;
-          }
-          order.push(record);
+        Object.defineProperty(record, "__tilefinchAttributeOwner", hiddenField(owner));
+        Object.defineProperty(record, "__tilefinchAttributeName", hiddenField(name));
+        Object.defineProperty(record, "__tilefinchAttributeValue", hiddenField(value));
+        if (namespaceURI !== null) {
+          Object.defineProperty(record, "__tilefinchAttributeNamespace",
+                                hiddenField(namespaceURI));
+          Object.defineProperty(record, "__tilefinchAttributePrefix",
+                                hiddenField(prefix));
+          Object.defineProperty(record, "__tilefinchAttributeLocalName",
+                                hiddenField(localName));
         }
+        if (owner && at < 0) {
+          const state = attributeState(owner, true);
+          state.records = state.records ? state.records.concat(record) : [record];
+          state.version = -1;
+        }
+        return record;
       }
-      record.__tilefinchAttributeOwner = owner;
-      record.__tilefinchAttributeName = String(name);
-      record.__tilefinchAttributeLocalName = String(localName);
-      record.__tilefinchAttributeNamespace = namespaceURI;
-      record.__tilefinchAttributePrefix = prefix;
-      record.__tilefinchAttributeValue = String(value);
+      record.__tilefinchAttributeValue = value;
+      if (namespaceURI !== null) {
+        record.__tilefinchAttributeName = name;
+        record.__tilefinchAttributePrefix = prefix;
+      }
       return record;
+    },
+    /* Leaves `record` without an element, in the document it had. */
+    releaseAttribute = (record) => {
+      const owner = record.__tilefinchAttributeOwner;
+      if (owner)
+        Object.defineProperty(record, "__tilefinchAttributeOwnerDocument",
+                              hiddenField(owner.ownerDocument));
+      record.__tilefinchAttributeOwner = null;
+    },
+    forgetAttribute = (owner, record) => {
+      const state = attributeState(owner),
+        at = state?.records ? state.records.indexOf(record) : -1;
+      if (at >= 0) {
+        (state.records = state.records.slice()).splice(at, 1);
+        state.version = -1;
+      }
+      releaseAttribute(record);
     };
   /* HTML DOMStringMap over an element's data-* attributes. Reads, writes
      and deletes are ordinary getAttribute/setAttribute/removeAttribute
@@ -1640,6 +1662,11 @@ const __tilefinchObject = (() => {
     }
   }
   Object.defineProperties(Attr.prototype, {
+    nodeType: { value: 2 },
+    __tilefinchAttributeNamespace: { value: null },
+    __tilefinchAttributePrefix: { value: null },
+    __tilefinchAttributeLocalName: { value: null },
+    __tilefinchAttributeOwnerDocument: { value: null },
     name: {
       get() {
         return this.__tilefinchAttributeName;
@@ -1652,7 +1679,8 @@ const __tilefinchObject = (() => {
     },
     localName: {
       get() {
-        return this.__tilefinchAttributeLocalName;
+        return this.__tilefinchAttributeLocalName ??
+          this.__tilefinchAttributeName;
       },
     },
     namespaceURI: {
@@ -1865,7 +1893,10 @@ const __tilefinchObject = (() => {
       /* The same listener records own once/abort and property-handler order
          before and after adoption. Do not re-register their callbacks. */
       const handlers = n[wrapperHandlers];
-      if (listeners) n[wrapperListeners] = listeners;
+      Reflect.defineProperty(n, wrapperListeners, {
+        value: listeners || n[wrapperListeners],
+        writable: true,
+      });
       if (listeners || handlers) rootEventState(h, { listeners, handlers });
       if (n.__tilefinchChildNodeList)
         __tilefinchLiveNodeList(n, h, NodeList.prototype, wrap, n.__tilefinchChildNodeList);
@@ -1939,6 +1970,14 @@ const __tilefinchObject = (() => {
         throw new TypeError("SVG root required");
       return new DOMRect();
     }
+  }
+  /* SVG animations do not run. Their controls exist so that a handler that
+     starts one goes on to its other work. */
+  class SVGAnimationElement extends SVGElement {
+    beginElement() {}
+    beginElementAt() {}
+    endElement() {}
+    endElementAt() {}
   }
   class HTMLDivElement extends HTMLElement {}
   class HTMLBodyElement extends HTMLElement {}
@@ -2489,6 +2528,7 @@ const __tilefinchObject = (() => {
     SVGGeometryElement,
     SVGTextContentElement,
     SVGSVGElement,
+    SVGAnimationElement,
     HTMLDivElement,
     HTMLBodyElement,
     HTMLFrameSetElement,
@@ -4539,7 +4579,9 @@ const __tilefinchObject = (() => {
       return DocumentFragment.prototype;
     if (namespaceURI === "http://www.w3.org/2000/svg")
       return tag === "svg" || tag.endsWith(":svg")
-        ? SVGSVGElement.prototype : SVGElement.prototype;
+        ? SVGSVGElement.prototype
+        : tag === "set" || asciiLower(tag).startsWith("animate")
+          ? SVGAnimationElement.prototype : SVGElement.prototype;
     if (
       nodeType === Node.ELEMENT_NODE &&
       namespaceURI !== undefined &&
@@ -4973,15 +5015,17 @@ const __tilefinchObject = (() => {
      are needed without making a tiny realm instantiate them eagerly. */
   const makeNamedNodeMapHandler = () => ({
       get(object, key, receiver) {
-        if (key === "length") return object.__tilefinchAttributeRead().length;
+        if (key === "length") return listedAttributes(object.__tilefinchAttributeOwner).length;
         if (key === Symbol.iterator)
-          return () => object.__tilefinchAttributeRead()[Symbol.iterator]();
+          return () => listedAttributes(object.__tilefinchAttributeOwner)[Symbol.iterator]();
         if (typeof key === "string" && /^\d+$/.test(key))
-          return object.__tilefinchAttributeRead()[Number(key)];
+          return listedAttributes(object.__tilefinchAttributeOwner)[Number(key)];
         if (
           ["filter", "find", "forEach", "map", "slice", "some"].includes(key)
         )
-          return Array.prototype[key].bind(object.__tilefinchAttributeRead());
+          /* A copy: the page's callback receives the array. */
+          return Array.prototype[key].bind(
+            listedAttributes(object.__tilefinchAttributeOwner).slice());
         if (
           typeof key === "string" &&
           !Reflect.has(object, key) &&
@@ -4994,11 +5038,11 @@ const __tilefinchObject = (() => {
       has(object, key) {
         if (key === "length") return true;
         if (typeof key === "string" && /^\d+$/.test(key))
-          return Number(key) < object.__tilefinchAttributeRead().length;
+          return Number(key) < listedAttributes(object.__tilefinchAttributeOwner).length;
         return key in object || object.getNamedItem(key) !== null;
       },
       ownKeys(object) {
-        const values = object.__tilefinchAttributeRead(),
+        const values = listedAttributes(object.__tilefinchAttributeOwner),
           owner = object.__tilefinchAttributeOwner,
           html =
             owner.namespaceURI === "http://www.w3.org/1999/xhtml" &&
@@ -5013,7 +5057,7 @@ const __tilefinchObject = (() => {
         return values.map((_, index) => String(index)).concat(names);
       },
       getOwnPropertyDescriptor(object, key) {
-        const values = object.__tilefinchAttributeRead();
+        const values = listedAttributes(object.__tilefinchAttributeOwner);
         if (typeof key === "string" && /^\d+$/.test(key)) {
           const value = values[Number(key)];
           return value === undefined
@@ -5045,15 +5089,54 @@ const __tilefinchObject = (() => {
         return undefined;
       },
   });
+  /* An element's Attr objects in order. A script-side element holds its
+     own; a native one's follow the host list. The proxy asks for every
+     length, index and iteration step, so the list is reused within one
+     task while no script mutation happened (every one moves the DOM
+     version; host changes happen between tasks). Namespace-aware
+     attributes are written through to the host DOM so layout and style can
+     see them, and mirrored here to keep the qualified name the author
+     wrote. The host folds the name to lower case, so its copy hides behind
+     the mirror. */
+  const listedAttributes = (owner) => {
+    const version = __tilefinchDomVersion();
+    let state = attributeState(owner);
+    if (state !== undefined && state.version === version &&
+        state.task === activeTaskSequence)
+      return state.records;
+    /* A script-side element keeps its list after it becomes native. */
+    const own = !owner.__handle && owner.__detachedAttributeNodes;
+    if (own) return own.slice();
+    const raw = __tilefinchAttributes(owner.__handle),
+      shadow = namespaceAttributes(owner);
+    let values = [];
+    for (let at = 0; at < raw.length; at++) {
+      const name = raw[at].name;
+      if (shadow.length !== 0 &&
+          shadow.some((attribute) => attribute.name.toLowerCase() === name.toLowerCase()))
+        continue;
+      values[values.length] =
+        attributeRecord(owner, name, raw[at].value, null, null, at);
+    }
+    state = attributeState(owner, true);
+    if (shadow.length !== 0) {
+      const current = values.concat(shadow), records = state.records || [];
+      values = records.filter((attribute) => current.includes(attribute))
+        .concat(current.filter((attribute) => !records.includes(attribute)));
+    }
+    state.records = values;
+    state.task = activeTaskSequence;
+    /* A negative version is no answer: nothing equals NaN. */
+    state.version = version >= 0 ? version : NaN;
+    return values;
+  };
   let namedNodeMapHandler;
-  const namedNodeMapFor = (owner, read) => {
+  const namedNodeMapFor = (owner) => {
     let map = attributeState(owner)?.map;
     if (map) return map;
     const target = new NamedNodeMap();
-    Object.defineProperties(target, {
-      __tilefinchAttributeOwner: { configurable: true, value: owner },
-      __tilefinchAttributeRead: { configurable: true, value: read },
-    });
+    Object.defineProperty(target, "__tilefinchAttributeOwner",
+                          { configurable: true, value: owner });
     namedNodeMapHandler ||= makeNamedNodeMapHandler();
     map = new Proxy(target, namedNodeMapHandler);
     attributeState(owner, true).map = map;
@@ -5074,8 +5157,8 @@ const __tilefinchObject = (() => {
       __tilefinchRealmGlobal, ancestorApply, emptyTaskArguments,
       nativeNodeReceiverDescriptors, shadowWeakRef, derefReference,
       createAttributeState, emptyNamespaceAttributes, cloneDepthLimit,
-      ShadowRoot, Attr, attributeState, attributeKey, attributeRecord,
-      __tilefinchSetAttribute, __tilefinchRemoveAttribute,
+      ShadowRoot, Attr, attributeState, findAttribute, releaseAttribute,
+      attributeRecord, __tilefinchSetAttribute, __tilefinchRemoveAttribute,
       invalidateInlineEventHandler, HTMLIFrameElement, HTMLDetailsElement,
       HTMLInputElement, domShared, enforceDetailsGroup,
     ));
@@ -5085,7 +5168,7 @@ const __tilefinchObject = (() => {
       emptyNamespaceAttributes;
   Object.assign(NamedNodeMap.prototype, {
     item(index) {
-      return this.__tilefinchAttributeRead()[Number(index) >>> 0] || null;
+      return listedAttributes(this.__tilefinchAttributeOwner)[Number(index) >>> 0] || null;
     },
     getNamedItem(name) {
       name = String(name);
@@ -5095,7 +5178,7 @@ const __tilefinchObject = (() => {
         this.__tilefinchAttributeOwner.ownerDocument?.contentType ===
           "text/html";
       return (
-        this.__tilefinchAttributeRead().find((attribute) =>
+        listedAttributes(this.__tilefinchAttributeOwner).find((attribute) =>
           html && attribute.namespaceURI === null
             ? attribute.name === asciiLower(name)
             : attribute.name === name,
@@ -5106,7 +5189,7 @@ const __tilefinchObject = (() => {
       namespace = normalizeNamespace(namespace);
       localName = String(localName);
       return (
-        this.__tilefinchAttributeRead().find(
+        listedAttributes(this.__tilefinchAttributeOwner).find(
           (attribute) =>
             attribute.namespaceURI === namespace &&
             attribute.localName === localName,
@@ -5132,23 +5215,7 @@ const __tilefinchObject = (() => {
       if (!attribute)
         throw new DOMException("Attribute was not found", "NotFoundError");
       this.__tilefinchAttributeOwner.removeAttributeNS(namespace, localName);
-      attribute.__tilefinchAttributeOwner = null;
       return attribute;
-    },
-  });
-  /* Adoption stamps the Attr objects script already holds; one created
-     later takes its element's (adopted) document then, so the element's
-     attribute list need not be materialised for every adopted node. */
-  Object.defineProperty(__tilefinchRealmGlobal, "__tilefinchAdoptAttributeObjects", {
-    enumerable: false,
-    configurable: false,
-    writable: false,
-    value: (node, owner) => {
-      const cache = attributeState(node)?.objects;
-      if (cache)
-        for (const attribute of cache.values())
-          if (attribute.__tilefinchAttributeOwner === node)
-            attribute.__tilefinchAttributeOwnerDocument = owner;
     },
   });
   /* createAttribute(name), or with `qualified` createAttributeNS. */
@@ -5170,8 +5237,8 @@ const __tilefinchObject = (() => {
         checked.namespace,
         prefix,
       );
-    record.__tilefinchAttributeOwnerDocument = ownerDocument;
-    record.__tilefinchAttributeLocalName = localName;
+    Object.defineProperty(record, "__tilefinchAttributeOwnerDocument",
+                          hiddenField(ownerDocument));
     return record;
   };
   /* HTML innerText is the rendered text, which the host computes from the
@@ -5543,7 +5610,7 @@ const __tilefinchObject = (() => {
         return document;
       const tag = __tilefinchNodeOwner(this.__handle),
         owner =
-          (tag === 2 ? templateOwnerDocument() : nodeOwnerDocuments[tag]) ||
+          (tag === 2 ? templateOwnerDocument() : listedOwner(tag)) ||
           document;
       if (tag) cacheNodeOwner(this, owner);
       return owner;
@@ -5679,10 +5746,14 @@ const __tilefinchObject = (() => {
       return this.attributes.setNamedItemNS(attribute);
     },
     getAttributeNames() {
-      return this.attributes.map((attribute) => attribute.name);
+      return Number(this.__handle) > 0 &&
+          !domAttributes?.readNamespaceMirror(this)?.length
+        ? __tilefinchAttributes(this.__handle, true)
+        : this.attributes.map((attribute) => attribute.name);
     },
     getElementById(id) {
-      return this.querySelector("#" + String(id));
+      id = String(id);
+      return id && this.querySelector("#" + CSS.escape(id)) || null;
     },
     matches(selector) {
       selector = String(selector);
@@ -6777,48 +6848,7 @@ const __tilefinchObject = (() => {
       return value instanceof Document ? value : null;
     },
     get attributes() {
-      const nativeReceiver = this;
-      return namedNodeMapFor(this, () => {
-        /* The NamedNodeMap proxy reads the whole list for every length,
-           index and iteration step; a loop over it was quadratic in native
-           reads. Reuse the list within one task while no script mutation
-           happened (every one bumps the DOM version, as for form.elements;
-           host-native attribute changes happen between tasks). */
-        const version = __tilefinchDomVersion(),
-          task = activeTaskSequence,
-          memo = attributeState(this)?.memo;
-        if (memo && memo.version === version && memo.task === task)
-          return memo.values;
-        const raw = __tilefinchAttributes(nativeReceiver.__handle),
-          shadow = namespaceAttributes(this),
-          /* Namespace-aware attributes are written through to the host
-             DOM so layout and style can see them, and mirrored here to
-             keep the qualified name the author wrote.  The host folds the
-             name to lower case, so hide its copy behind the mirror. */
-          shadowed = new Set(
-            shadow.map((attribute) => String(attribute.name).toLowerCase()),
-          ),
-          ordinary = raw
-            .filter(
-              (attribute) =>
-                !shadowed.has(String(attribute.name).toLowerCase()),
-            )
-            .map((attribute) =>
-              attributeRecord(
-                this,
-                String(attribute.name),
-                String(attribute.value),
-              ),
-            ),
-          current = [...ordinary, ...shadow],
-          order = attributeState(this)?.order || [];
-        const values = Object.freeze([
-          ...order.filter((attribute) => current.includes(attribute)),
-          ...current.filter((attribute) => !order.includes(attribute)),
-        ]);
-        attributeState(this, true).memo = { version, task, values };
-        return values;
-      });
+      return namedNodeMapFor(this);
     },
     get async() {
       const nativeReceiver = this;
@@ -6850,9 +6880,8 @@ const __tilefinchObject = (() => {
                          value, null, true);
         return true;
       }
-      const cachedAttributes = attributeState(this)?.objects,
-        matching = html
-          ? cachedAttributes?.get(attributeKey(null, name))
+      const matching = html
+          ? findAttribute(this, null, name)
           : [...this.attributes].find(
               (attribute) => attribute.name === name,
             ),
@@ -6872,12 +6901,8 @@ const __tilefinchObject = (() => {
         result = __tilefinchSetAttribute(nativeReceiver.__handle, name, value) || true;
       } else {
         result = __tilefinchSetAttribute(nativeReceiver.__handle, name, value);
-        /*
-         * Keep an already-observed NamedNodeMap live without constructing
-         * one for ordinary setAttribute calls that never expose it.
-         */
-        if (!html || cachedAttributes)
-          attributeRecord(this, name, value);
+        /* An Attr the page may hold follows; a new one waits for a read. */
+        if (matching) matching.__tilefinchAttributeValue = value;
       }
       if (lowerName === "id") __tilefinchRealmGlobal.__tilefinchExposeNamedProperty(value);
       if (lowerName === "style" && this.__detachedOwner)
@@ -6956,9 +6981,8 @@ const __tilefinchObject = (() => {
           match.namespaceURI, match.localName);
         return true;
       }
-      const state = attributeState(this), cachedAttributes = state?.objects,
-        matching = html
-          ? cachedAttributes?.get(attributeKey(null, name))
+      const matching = html
+          ? findAttribute(this, null, name)
           : [...this.attributes].find(
               (attribute) => attribute.name === name,
             ),
@@ -6967,15 +6991,7 @@ const __tilefinchObject = (() => {
           : matching?.value ?? null;
       if (!html && !matching) return false;
       const result = __tilefinchRemoveAttribute(nativeReceiver.__handle, name);
-      if (matching) {
-        matching.__tilefinchAttributeOwner = null;
-        cachedAttributes?.delete(
-          attributeKey(matching.namespaceURI, matching.localName),
-        );
-        const at = state?.order?.indexOf(matching) ?? -1;
-        if (at >= 0) state.order.splice(at, 1);
-        if (state) state.memo = null;
-      }
+      if (matching) forgetAttribute(this, matching);
       if (oldValue !== null) {
         if (lowerName === "style" && this.__detachedOwner)
           __tilefinchRealmGlobal.__tilefinchInvalidateDetachedStyle(this);
@@ -7033,16 +7049,7 @@ const __tilefinchObject = (() => {
         } else {
           __tilefinchRemoveAttribute(this.__handle, removed.name);
         }
-        removed.__tilefinchAttributeOwner = null;
-        const state = attributeState(this);
-        state?.objects?.delete(
-          attributeKey(namespace, removed.localName),
-        );
-        if (state) {
-          const at = state.order?.indexOf(removed) ?? -1;
-          if (at >= 0) state.order.splice(at, 1);
-          state.memo = null;
-        }
+        forgetAttribute(this, removed);
         if (namespace === null) {
           __tilefinchRealmGlobal.__tilefinchCanvasAttributeChanged?.(
             this, removed.localName);
@@ -7461,7 +7468,7 @@ const __tilefinchObject = (() => {
      layer find it. */
   const layerMemberOwners = {
     __proto__: null,
-    disabled: " Button FieldSet Input Link OptGroup Option Select Style TextArea SVG ",
+    disabled: " Button FieldSet Input Link OptGroup Option Select TextArea SVG ",
     value: " Button Data Input LI Meter Option Output Param Progress Select TextArea ",
     name: " Anchor Button Details Embed FieldSet Form Frame IFrame Image Input Map Meta Object Output Param Select Slot TextArea ",
     type: " Anchor Button Embed FieldSet Input Link LI Object OList Output Param Script Select Source Style TextArea UList SVG ",
@@ -7924,8 +7931,9 @@ const __tilefinchObject = (() => {
       let shared = false;
       for (let at = 0; at < sharedLayerPrototypes.length; at++)
         if (sharedLayerPrototypes[at] === base) shared = true;
-      if (base === SVGSVGElement.prototype) {
-        /* The root adds just one method, not another native member table. */
+      if (base === SVGSVGElement.prototype ||
+          base === SVGAnimationElement.prototype) {
+        /* These add a few methods, not another native member table. */
         setPrototypeOf(base, nativeLayer(SVGElement.prototype));
         prototype = base;
       } else if (shared) {
@@ -8026,7 +8034,7 @@ const __tilefinchObject = (() => {
         ? nativeNodeListeners.get(Number(handle)) || null
         : null;
       const made = fastWrap(handle, listeners);
-      if (made && typeof made === "object") return made;
+      if (made && typeof made === "object") return ownedWrapper(made, handle);
       if (typeof made === "number") fastSlot = made;
     }
     /* [tagName || "", nodeType, namespaceURI, held-in] in one bridge call,
@@ -8066,7 +8074,7 @@ const __tilefinchObject = (() => {
       if (fastSlot >= 0 && !mayBeCustom) cacheFastProto(fastSlot, prototype);
       if (mayBeCustom)
         __tilefinchRealmGlobal.__tilefinchRestoreCustomElement?.(made);
-      return made;
+      return ownedWrapper(made, handle);
     }
     const node = Object.create(prototype);
     if (ownNamespace) node.__namespaceURI = namespaceURI;
@@ -8096,6 +8104,7 @@ const __tilefinchObject = (() => {
       if (holder) node[wrapperEventHolder] = holder;
     }
     cacheNode(handle, exposed);
+    ownedWrapper(exposed, handle);
     if (mayBeCustom)
       __tilefinchRealmGlobal.__tilefinchRestoreCustomElement?.(exposed);
     return exposed;
@@ -8569,7 +8578,7 @@ const __tilefinchObject = (() => {
           borderBottom = finiteLength(style, "border-bottom-width"),
           nonReplacedInline =
             style.display === "inline" &&
-            !["IMG", "VIDEO", "CANVAS", "SVG"].includes(target.tagName),
+            !["IMG", "VIDEO", "CANVAS", "svg"].includes(target.tagName),
           contentWidth = Math.max(
             0,
             nonReplacedInline
@@ -9771,7 +9780,9 @@ const __tilefinchObject = (() => {
         oldPrevious = from && (node.previousSibling || null),
         oldNext = from && (node.nextSibling || null),
         oldOwner = node?.ownerDocument || null,
-        wasConnected = !!node?.isConnected;
+        wasConnected = !!node?.isConnected,
+        preserved =
+          !!__tilefinchRealmGlobal.__tilefinchCustomElementMovePreserved;
       // Materializing a detached shim moves it, so validate first.
       __tilefinchRealmGlobal.__tilefinchValidatePreInsert?.(to, node, child);
       if (
@@ -9792,24 +9803,20 @@ const __tilefinchObject = (() => {
       if (node instanceof HTMLDetailsElement)
         enforceDetailsGroup(node, false);
       domShared.groupsInserted?.(node);
-      if (
-        wasConnected &&
-        !__tilefinchRealmGlobal.__tilefinchCustomElementMovePreserved
-      )
+      if (wasConnected && !preserved)
         __tilefinchRealmGlobal.__tilefinchCustomElementDisconnected?.(node);
       const targetOwner = to.ownerDocument || document;
       if (oldOwner && targetOwner && oldOwner !== targetOwner)
         __tilefinchRealmGlobal.__tilefinchAdoptNodeOwner?.(node, targetOwner);
-      if (!connectionReactionsDeferred &&
-          !__tilefinchRealmGlobal.__tilefinchCustomElementMovePreserved)
+      if (!connectionReactionsDeferred && !preserved)
         __tilefinchRealmGlobal.__tilefinchCustomElementConnected?.(node);
       __tilefinchRealmGlobal.__tilefinchCanvasConnected?.(node);
       const handles = framesIn(node);
-      if (handles && wasConnected && to.isConnected &&
-          !__tilefinchRealmGlobal.__tilefinchCustomElementMovePreserved)
+      if (handles && wasConnected && to.isConnected && !preserved)
         domShared.discardMovedFrames?.(handles);
       notifyMove(from, to, [node], oldPrevious, oldNext, child ? prev : node.previousSibling, child, !!handles);
-      if (handles) loadInsertedFrames(handles);
+      /* A preserved move keeps each frame's document as it is. */
+      if (handles && !preserved) loadInsertedFrames(handles);
       if (!dynamicPreparationSuppressed)
         prepareDynamicSubtree?.(to.__handle, node.__handle);
       return node;

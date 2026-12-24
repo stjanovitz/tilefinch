@@ -176,14 +176,16 @@ interruption retries at a later idle turn.
 | Mode | Checks |
 |---|---|
 | `--font-perf-only` | style retention, deferred face activation, shared-face lifetimes, exact cached advances |
-| `--variations-only` | authored two-axis fixtures, weight/optical metrics, bounded instance reuse, dead-table removal, refusals while opening, changing coordinates, and loading glyphs |
+| `--variations-only` | authored two-axis fixtures, weight/optical metrics, kerning by weight, bounded instance reuse, dead-table removal, refusals while opening, changing coordinates, and loading glyphs |
 | `--opentype-kerning-only` | bounded horizontal GPOS pairs/classes and extension tables across TTF, WOFF and WOFF2, script selection, shared-font lifetime, cache sizing, malformed tables, Budget refusals |
 
 The kerning path borrows FreeType's immutable decoded tables; it does not copy
 GPOS or expand class matrices. Default-language `kern` plans cover Latin,
-Greek, and Cyrillic, falling back to DFLT. Contextual, mark-filtered,
-placement, and variation positioning stay outside this pair-advance API and
-keep the `kern` fallback. The same suite checks reuse across equivalent script
+Greek, and Cyrillic, falling back to DFLT. A variable face adds the variation
+of each advance at the weight in use. Contextual and placement positioning
+stay outside this pair-advance API and keep the `kern` fallback. A face too
+large for its memory limit is kept without kerning, and refused if its glyphs
+would still have no working memory. The same suite checks reuse across equivalent script
 plans and pixel sizes, independent rounding for multiple lookups, and the
 256-byte ASCII glyph-index cache.
 

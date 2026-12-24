@@ -911,9 +911,9 @@ static int test_full_rebuild_shares_discovery_styles(void)
     static DiscoveredImage committed[64], rebuilt[64], first_rebuild[64];
     size_t committed_count = discovered_images(&session.page.images,
                                                committed, 64);
-    /* The two data <img> and four backgrounds; the banner's image is
-       hidden by the user sheet. */
-    CHECK(committed_count == 6);
+    /* The two data <img>, four backgrounds and four generated pictures;
+       the banner's image is hidden by the user sheet. */
+    CHECK(committed_count == 10);
     lxb_dom_node_t *hidden = find_id(
         lxb_dom_interface_node(session.page.document.html), "hidden");
     CHECK(hidden != NULL);

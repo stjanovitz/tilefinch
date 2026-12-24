@@ -1,0 +1,16 @@
+<!doctype html><meta name=viewport content="width=device-width"><style>body{margin:0;font:10px/12px Arial}.r{display:flex;width:50px}.r>b{flex:none;width:45px;height:12px;background:#ccc}svg,img{background:#6c6}pre{margin:0;font:10px/12px Arial}</style><pre id=o></pre><div id=h></div><script>
+const P='<path d="M0 0h9v9z"/>',T={
+'css w+h, viewBox':'<svg viewBox="0 0 24 24" style="width:24px;height:24px">'+P,
+'css w only, viewBox':'<svg viewBox="0 0 24 24" style="width:24px">'+P,
+'css w+h, no viewBox':'<svg style="width:24px;height:24px">'+P,
+'attrs + viewBox':'<svg width=24 height=24 viewBox="0 0 24 24">'+P,
+'attrs + css w16':'<svg width=24 height=24 viewBox="0 0 24 24" style="width:16px;height:16px">'+P,
+'attrs 1em css w24':'<svg width=1em height=1em viewBox="0 0 24 24" style="width:24px;height:24px">'+P,
+'attr h only, css w':'<svg height=24 viewBox="0 0 24 24" style="width:24px">'+P,
+'viewBox only':'<svg viewBox="0 0 24 24">'+P,
+'attrs 100% css w24':'<svg width=100% height=100% viewBox="0 0 24 24" style="width:24px;height:24px">'+P,
+'img svg css':'<img style="width:24px;height:24px" src="data:image/svg+xml,<svg xmlns=\'http://www.w3.org/2000/svg\' viewBox=\'0 0 9 9\'/>">',
+'css w+h nested span':'<span><svg viewBox="0 0 24 24" style="width:24px;height:24px">'+P+'</svg></span>',
+'min-width 24':'<svg viewBox="0 0 24 24" style="width:24px;height:24px;min-width:20px">'+P};
+let s='';for(const k in T){h.innerHTML='<div class=r><b></b>'+T[k]+'</div>';const e=h.querySelector('svg,img'),i=h.firstChild.lastElementChild;s+=k+': '+Math.round(i.getBoundingClientRect().width*10)/10+' x '+Math.round(e.getBoundingClientRect().height)+'\n'}
+h.innerHTML='';o.textContent=s;loopResult=s</script>

@@ -10,6 +10,7 @@ static const uint32_t humanist_ink_candidate_bits[3][3] = {
 
 static unsigned glyph_cache_ink_profile(unsigned profile, unsigned codepoint)
 {
+    if (profile >= FONT_FIT_SERIF) return profile;
     if (profile < 1 || profile > 3 || codepoint < 32 || codepoint > 126)
         return 0;
     unsigned at = codepoint - 32;

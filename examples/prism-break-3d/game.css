@@ -1,6 +1,6 @@
 :root {
   color-scheme: dark;
-  font-family: sans-serif;
+  font-family: "DejaVu Sans", sans-serif;
   background: #02050d;
   color: #f4f8ff;
 }
@@ -101,7 +101,7 @@ h1 {
   border-radius: 7px;
   background: linear-gradient(#34d7e8, #1685d5);
   color: #02101d;
-  font: bold 13px sans-serif;
+  font: bold 13px "DejaVu Sans", sans-serif;
 }
 
 #play:focus { outline: 2px solid #ffffff; outline-offset: 2px; }

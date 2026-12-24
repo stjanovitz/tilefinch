@@ -520,6 +520,13 @@ static const TextRun *run_with_text(const char *text)
     return NULL;
 }
 
+static bool run_contains(const char *needle)
+{
+    for (size_t at = 0; at < run_count; at++)
+        if (strstr(runs[at].text, needle) != NULL) return true;
+    return false;
+}
+
 static bool test_player_language(const PspUiState *ui,
                                  TilefinchGlyphProvider *provider)
 {
@@ -590,6 +597,12 @@ static bool test_player_language(const PspUiState *ui,
             presentation.audio_track_count = lane < 9 || lane >= 13 ? 2u : 0u;
             presentation.subtitle_track_count = lane < 9 || lane >= 13 ? 2u : 0u;
             presentation.chapter_count = lane < 9 || lane >= 13 ? MEDIA_CHAPTER_LIMIT : 0u;
+            /* Lane 3 is the Video tab alone, the queue lanes both. */
+            presentation.video_choice_count = lane == 3 || lane >= 13 ? 3u : 0u;
+            if (lane == 3) {
+                presentation.track_menu_tab = PSP_UI_MEDIA_TAB_VIDEO;
+                presentation.track_menu_selection = 2u;
+            }
             bool settled = false;
             for (unsigned pass = 0; pass < 64; pass++) {
                 run_count = 0;
@@ -621,8 +634,11 @@ static bool test_player_language(const PspUiState *ui,
                     CHECK(run_with_text("AV WP 800200D2")->bottom
                           <= run_with_text(expected)->top);
                 } else if (presentation.track_menu_open) {
-                    int edges[5];
-                    bool folded = media_menu_tab_edges(media_track_menu_rect(&media, width, height), edges, lane >= 13 ? 4u : 3u);
+                    int edges[MEDIA_MENU_TABS + 1u];
+                    bool folded = media_menu_tab_edges(media_track_menu_rect(&media, width, height), edges, media_menu_columns(&presentation));
+                    if (lane == 3)
+                        CHECK(player_has_text("Video") && player_has_text("Audio-only")
+                            && shown_whole("360p") && shown_whole("240p"));
                     CHECK((folded || (player_has_text("Audio") && player_has_text("Subtitles")
                         && player_has_text("Chapters")))
                         && player_has_text(lane == 15 ? "Connection timed out"
@@ -656,6 +672,8 @@ static bool test_player_language(const PspUiState *ui,
                     } else CHECK(player_has_text(hint_key));
                     if (portrait && !media.audio_only) CHECK(player_has_text("SELECT ROTATE"));
                     if (media.live) CHECK(player_has_text("LIVE"));
+                    /* Two and a half hours, with the hours. */
+                    if (lane == 5 || lane == 6) CHECK(run_contains("/ 2:30:00"));
                 }
                 for (size_t at = 0; at < run_count; at++) {
                     const TextRun *run = &runs[at];
@@ -668,22 +686,24 @@ static bool test_player_language(const PspUiState *ui,
                 }
                 if (presentation.track_menu_open) {
                     unsigned saved_tab = presentation.track_menu_tab;
-                    int edges[5];
+                    int edges[MEDIA_MENU_TABS + 1u];
+                    unsigned columns = media_menu_columns(&presentation);
                     UiRect box = media_track_menu_rect(&media, width, height);
-                    bool folded = media_menu_tab_edges(box, edges, lane >= 13 ? 4u : 3u);
+                    bool folded = media_menu_tab_edges(box, edges, columns);
                     if (folded) {
                         int x = box.x + 4, y = box.y + 18;
                         PspUiMediaIntent intent = portrait
                             ? psp_ui_media_activate_at(&media, WIDTH - 1 - y, x, WIDTH, HEIGHT)
                             : psp_ui_media_activate_at(&media, x, y, WIDTH, HEIGHT);
-                        CHECK(intent.visual_changed && presentation.track_menu_tab == 2);
+                        CHECK(intent.visual_changed && presentation.track_menu_tab
+                            == media_menu_tabs[media_menu_tab_column(saved_tab) - 1u].tab);
                         presentation.track_menu_tab = (uint8_t)saved_tab;
                     }
-                    static const char *const categories[] = {"Chapters", "Audio", "Subtitles", "Queue"};
-                    for (unsigned column = 0; !folded && column < (lane >= 13 ? 4u : 3u); column++) {
+                    for (unsigned column = 0; !folded && column < columns; column++) {
                         const TextRun *label = NULL;
                         for (size_t at = 0; at < run_count; at++)
-                            if (!strcmp(runs[at].text, tilefinch_ui_text(categories[column])))
+                            /* Tabs are painted before the rows, one of which reads "Video". */
+                            if (!label && !strcmp(runs[at].text, tilefinch_ui_text(media_menu_tabs[column].label)))
                                 label = &runs[at];
                         CHECK(label);
                         int x = label->left + 1;
@@ -692,7 +712,7 @@ static bool test_player_language(const PspUiState *ui,
                             ? psp_ui_media_activate_at(&media, WIDTH - 1 - y, x, WIDTH, HEIGHT)
                             : psp_ui_media_activate_at(&media, x, y, WIDTH, HEIGHT);
                         CHECK(intent.visual_changed
-                            && presentation.track_menu_tab == (column == 3 ? 3u : (column + 2u) % 3u));
+                            && presentation.track_menu_tab == media_menu_tabs[column].tab);
                     }
                     presentation.track_menu_tab = (uint8_t) saved_tab;
                 }
@@ -1664,13 +1684,6 @@ static bool paint_media(PspUiMediaState *media, TilefinchGlyphProvider *provider
 }
 
 /* A run whose text contains NEEDLE. */
-static bool run_contains(const char *needle)
-{
-    for (size_t at = 0; at < run_count; at++)
-        if (strstr(runs[at].text, needle) != NULL) return true;
-    return false;
-}
-
 /* A drawn, unclipped run ends with SUFFIX: a host's end is on screen. */
 static bool run_ends_with(const char *suffix)
 {
@@ -3583,6 +3596,13 @@ static bool test_provider_language(const FontSet *fonts, TilefinchGlyphProvider 
                 "https://m.youtube.com/", headers, sizeof(headers))
                 && strstr(headers, expected));
             CHECK(strstr(replay.html, "1 234 vues &middot; 23 avr. 2005"));
+            char likes[128];
+            if (!strcmp(language_code, "en"))
+                snprintf(likes, sizeof(likes), "<div class=comment-likes>7 likes</div>");
+            else
+                snprintf(likes, sizeof(likes), "<div class=comment-likes>%s: 7</div>",
+                         tilefinch_ui_logical_text("Like"));
+            CHECK(strstr(replay.html, likes));
             youtube_lite_document_destroy(&replay);
             fetch_trace_end();
             if (!strcmp(language_code, "es")) {

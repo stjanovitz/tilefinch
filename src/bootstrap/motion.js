@@ -349,13 +349,19 @@
           }
         : null;
     },
-    keyframeOffset = (header) => {
-      const first = String(header).split(",", 1)[0].trim().toLowerCase();
-      if (first === "from") return 0;
-      if (first === "to") return 1;
-      const match = first.match(/^(\d+(?:\.\d+)?)%$/);
-      if (!match) return null;
-      return Math.max(0, Math.min(1, Number(match[1]) / 100));
+    /* The offsets a keyframe selector list names; none when any selector
+       in it is invalid, which drops the whole block. */
+    keyframeOffsets = (header) => {
+      const offsets = [];
+      for (const part of String(header).split(",", FRAME_LIMIT)) {
+        const selector = part.trim().toLowerCase(),
+          match = selector.match(/^\+?(\d+(?:\.\d+)?|\.\d+)%$/),
+          offset = selector === "from" ? 0 : selector === "to" ? 1
+            : match ? Number(match[1]) / 100 : -1;
+        if (offset < 0 || offset > 1) return [];
+        offsets.push(offset);
+      }
+      return offsets;
     },
     parseKeyframes = function* (text, begin, end) {
       const frames = [];
@@ -367,19 +373,25 @@
         if (open < 0 || open >= end) break;
         const close = yield* findBlockEnd(text, open, end);
         if (close >= end) break;
-        const offset = keyframeOffset(text.slice(at, open));
-        if (offset !== null) {
-          const frame = { offset };
+        const offsets = keyframeOffsets(
+          text.slice(at, open).replace(/\/\*[^]*?\*\//g, ""));
+        if (offsets.length) {
+          const frame = { offset: 0 };
           for (const [name, value] of yield* declarationMap(
             text.slice(open + 1, close),
           )) {
             if (!name.startsWith("animation")) frame[name] = value;
           }
-          frames.push(frame);
+          for (const offset of offsets)
+            if (frames.length < FRAME_LIMIT) frames.push({ ...frame, offset });
         }
         at = close + 1;
       }
       frames.sort((left, right) => left.offset - right.offset);
+      /* An endpoint the rule leaves out is the element's own style: a
+         frame that sets nothing. */
+      if (frames[0]?.offset !== 0) frames.unshift({ offset: 0 });
+      if (frames[frames.length - 1].offset !== 1) frames.push({ offset: 1 });
       return frames;
     };
 
@@ -621,7 +633,13 @@
         }
         return endpoint;
       }
-      let frame = frames[reverse ? 0 : frames.length - 1];
+      /* The element's own style is a phase of an animation that leaves an
+         endpoint out, and what it returns to: nothing to hold. */
+      const last = frames[frames.length - 1];
+      if (!Object.keys(frames[0]).some((name) => name !== "offset")
+          || !Object.keys(last).some((name) => name !== "offset"))
+        return undefined;
+      let frame = reverse ? frames[0] : last;
       const hidden = (candidate) =>
         String(candidate?.opacity || "") === "0" ||
         String(candidate?.visibility || "").toLowerCase() === "hidden";
@@ -922,7 +940,7 @@
       for (const [element, config] of candidates) {
         const frames = candidateFrames.get(element);
         const previous = applied.get(element);
-        if (!frames || frames.length < 2) {
+        if (!frames) {
           if (previous) stopAnimation(element, previous, true);
           continue;
         }
@@ -960,18 +978,15 @@
             iterations: config.iterations,
             direction: config.direction,
             easing: config.easing,
-            fill: "both",
+            /* The bounded clock ends an endless or scrolled animation
+               early: it rests at its end. */
+            fill: config.forwardFill || config.infinite ||
+              config.scrollLinked ? "forwards" : "none",
           }),
           state = { animation, config, signature };
         applied.set(element, state);
         active.add(element);
         startLifecycle(element, state);
-        animation.finished.then(() => {
-          if (applied.get(element) !== state) return;
-          /* Property interpolation may hit the bounded frame ceiling before
-             the authored timeline. The shared lifecycle timer therefore owns
-             animationstart/iteration/end timing independently. */
-        });
       }
       //#if TEST_PROBES
       retainedKeyframes = totalKeyframes;

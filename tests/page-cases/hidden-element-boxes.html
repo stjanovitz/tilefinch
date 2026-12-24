@@ -1,0 +1,6 @@
+<!doctype html><meta name=viewport content="width=device-width"><style>body{margin:8px;font:14px/20px Arial}</style>
+<div style="display:none"><div id=a style="padding:5px">text <span id=b>in</span></div><img id=c width=30 height=20><div id=d style="display:contents"><span id=e>q</span></div><svg id=f width=24 height=24></svg><div id=g style="display:flex"><p id=h>x</p></div></div>
+<span id=i><div id=j style="height:30px">block</div></span><span id=k>pre<div id=l style="height:30px;width:100px">block</div>post</span>
+<div style="display:flex" id=m><span id=n>a</span><i id=o style="display:contents"><b id=p>b</b></i></div><span id=q></span><div style="display:grid"><a id=r>z</a></div>
+<div style="width:200px"><span id=s>several words that wrap across a few lines here</span></div>
+<script>R=[].map.call(document.querySelectorAll('[id]'),function(e){var r=e.getBoundingClientRect();return [e.id,r.x,r.y,r.width,r.height].map(function(v){return typeof v=='number'?Math.round(v):v}).join(' ')+' '+getComputedStyle(e).display+' '+e.getClientRects().length+' '+e.offsetWidth+'x'+e.offsetHeight}).join('\n')</script>

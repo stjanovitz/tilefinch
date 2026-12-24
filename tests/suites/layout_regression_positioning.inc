@@ -248,8 +248,8 @@
 
     puts("test: bounded table-wide intrinsic tracks and colspan");
     static const char table_track_page[] =
-        "<!doctype html><style>body{margin:0;padding:0}table{width:300px}"
-        "th,td{padding:2px;border:1px solid #123456}"
+        "<!doctype html><style>body{margin:0;padding:0}table{width:300px;"
+        "border-spacing:0}th,td{padding:2px;border:1px solid #123456}"
         "</style><body><table id=data><tbody id=table-body>"
         "<tr id=row-a><th id=key-a>Key</th><td id=value-a>"
         "A substantially longer value column with useful mobile content"
@@ -1686,7 +1686,7 @@
         CHECK(!layout_rotate_solid_command_span(&span, 0, 2, 14, 14, 45 * 64)
               && memcmp(commands, previous, sizeof(commands)) == 0);
         commands[1].type = DRAW_FILL_RECT;
-        commands[1].radius = 3;
+        commands[1].radius = 5;
         memcpy(previous, commands, sizeof(commands));
         CHECK(!layout_skew_solid_command_span(&span, 0, 2, 14, 1024)
               && memcmp(commands, previous, sizeof(commands)) == 0);
@@ -2233,7 +2233,7 @@
     const LayoutNodeBox *fc_fixed = layout_box_for_node(&fc_layout, find_id(fc_root, "fixed-field"));
     const LayoutNodeBox *fc_short = layout_box_for_node(&fc_layout, find_id(fc_root, "short-field"));
     CHECK(fc_tall && fc_fixed && fc_short
-          && fc_tall->height == 36 && fc_fixed->height == 25 && fc_short->height == 32);
+          && fc_tall->height == 36 && fc_fixed->height == 25 && fc_short->height == 34);
     ComputedStyle fc_body = style_for_node(
         &fc_sheet, find_id(fc_root, "field")->parent->parent, NULL);
     ComputedStyle fc_menu = style_for_node(

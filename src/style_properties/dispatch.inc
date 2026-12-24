@@ -4,7 +4,7 @@ static const StylePropertyEntry style_property_table[] = {
     { "clip", 4, style_property_clip },
     { "flex", 4, style_property_flex },
     { "font", 4, style_property_font },
-    { "grid", 4, style_property_grid_template },
+    { "grid", 4, style_property_grid },
     { "left", 4, style_property_left },
     { "mask", 4, style_property_mask },
     { "clear", 5, style_property_clear },
@@ -153,7 +153,6 @@ static const StylePropertyEntry style_property_table[] = {
     { "-webkit-box-pack", 16, style_property_webkit_box_pack },
     { "background-color", 16, style_property_background },
     { "background-image", 16, style_property_background },
-    /* Single-side logical border shorthands retain their physical mapping. */
     { "border-block-end", 16, style_property_border_bottom },
     { "border-top-color", 16, style_property_border_color },
     { "border-top-style", 16, style_property_border_style },
@@ -182,6 +181,7 @@ static const StylePropertyEntry style_property_table[] = {
     { "-webkit-mask-image", 18, style_property_mask_image },
     { "border-block-color", 18, style_property_border_color },
     { "border-block-start", 18, style_property_border_top },
+    { "border-block-style", 18, style_property_border_style },
     { "border-block-width", 18, style_property_border_block_width },
     { "border-right-color", 18, style_property_border_color },
     { "border-right-style", 18, style_property_border_style },
@@ -191,12 +191,14 @@ static const StylePropertyEntry style_property_table[] = {
     { "inset-inline-start", 18, style_property_inset_inline_start },
     { "margin-block-start", 18, style_property_margin_block_start },
     { "padding-inline-end", 18, style_property_padding_inline_end },
+    { "-webkit-text-stroke", 19, style_property_text_stroke },
     { "background-position", 19, style_property_background_position },
     { "border-bottom-color", 19, style_property_border_color },
     { "border-bottom-style", 19, style_property_border_style },
     { "border-bottom-width", 19, style_property_border_bottom_width },
     { "border-inline-color", 19, style_property_border_color },
     { "border-inline-start", 19, style_property_border_left },
+    { "border-inline-style", 19, style_property_border_style },
     { "border-inline-width", 19, style_property_border_inline_width },
     { "grid-template-areas", 19, style_property_grid_template_areas },
     { "list-style-position", 19, style_property_list_style },
@@ -211,18 +213,24 @@ static const StylePropertyEntry style_property_table[] = {
     { "grid-template-columns", 21, style_property_grid_template_columns },
     { "text-underline-offset", 21, style_property_text_underline_offset },
     { "border-block-end-color", 22, style_property_border_color },
+    { "border-block-end-style", 22, style_property_border_style },
     { "border-block-end-width", 22, style_property_border_block_end_width },
     { "border-top-left-radius", 22, style_property_border_corner_radius },
     { "-webkit-text-fill-color", 23, style_property_webkit_text_fill_color },
     { "border-inline-end-color", 23, style_property_border_color },
+    { "border-inline-end-style", 23, style_property_border_style },
     { "border-inline-end-width", 23, style_property_border_inline_end_width },
     { "border-top-right-radius", 23, style_property_border_corner_radius },
     { "font-variation-settings", 23, style_property_font_variation_settings },
     { "border-block-start-color", 24, style_property_border_color },
+    { "border-block-start-style", 24, style_property_border_style },
     { "border-block-start-width", 24, style_property_border_block_start_width },
     { "-webkit-box-ordinal-group", 25, style_property_webkit_box_ordinal_group },
+    { "-webkit-text-stroke-color", 25, style_property_text_stroke },
+    { "-webkit-text-stroke-width", 25, style_property_text_stroke },
     { "border-bottom-left-radius", 25, style_property_border_corner_radius },
     { "border-inline-start-color", 25, style_property_border_color },
+    { "border-inline-start-style", 25, style_property_border_style },
     { "border-inline-start-width", 25, style_property_border_inline_start_width },
     { "border-bottom-right-radius", 26, style_property_border_corner_radius },
 };
@@ -563,6 +571,54 @@ static bool style_deferred_block_info(const char *text, size_t length,
     return true;
 }
 
+/* One bit for the family of properties `name` belongs to, whose members may
+   set the same longhand: a shared bit may be chance, never the reverse. */
+static uint64_t style_property_family_bit(const char *name, size_t length)
+{
+    static const struct { const char *name; char family; } aliases[] = {
+        {"top", 'i'}, {"right", 'i'}, {"bottom", 'i'}, {"left", 'i'},
+        {"inset", 'i'}, {"gap", 'g'}, {"row-gap", 'g'}, {"column-gap", 'g'},
+        {"grid-gap", 'g'}, {"grid-row-gap", 'g'}, {"grid-column-gap", 'g'},
+        {"columns", 'c'}, {"column-width", 'c'}, {"column-count", 'c'}
+    };
+    for (size_t i = 0; i < sizeof(aliases) / sizeof(aliases[0]); i++)
+        if (span_case_equal(name, length, aliases[i].name))
+            return UINT64_C(1) << ((unsigned) aliases[i].family & 63u);
+    if (length > 8u && strncasecmp(name, "-webkit-", 8) == 0) {
+        name += 8;
+        length -= 8u;
+    }
+    /* The members of these set no common longhand, or the whole block is
+       replayed (`font`). */
+    bool whole = (length > 5u && strncasecmp(name, "font-", 5) == 0)
+        || (length > 4u && (strncasecmp(name, "min-", 4) == 0
+                            || strncasecmp(name, "max-", 4) == 0));
+    if (length > 6u && strncasecmp(name + length - 6u, "radius", 6) == 0) {
+        name += length - 6u;
+        length = 6u;
+    }
+    unsigned hash = 0;
+    for (size_t i = 0; i < length && (whole || name[i] != '-'); i++)
+        hash = hash * 31u + ((unsigned char) name[i] | 0x20u);
+    return UINT64_C(1) << ((hash ^ hash >> 6 ^ hash >> 12) & 63u);
+}
+
+static bool style_all_value_applies(const char *value, size_t length)
+{
+    return span_case_equal(value, length, "unset")
+        || span_case_equal(value, length, "initial")
+        || span_case_equal(value, length, "inherit")
+        || span_case_equal(value, length, "revert");
+}
+
+/* A percentage of the element's own line height. */
+bool style_property_of_line_height(const char *name, size_t name_length,
+                                   const char *value, size_t value_length)
+{
+    return span_case_equal(name, name_length, "vertical-align")
+        && memchr(value, '%', value_length) != NULL;
+}
+
 static bool style_deferred_program_scan(
     const char *text, size_t length, bool block_has_variable,
     bool block_has_logical, bool block_has_font_shorthand,
@@ -571,6 +627,7 @@ static bool style_deferred_program_scan(
 {
     if (text == NULL || instruction_count == NULL) return false;
     size_t count = 0;
+    uint64_t deferred_families = 0;
     for (size_t at = 0; at < length;) {
         at = skip_css_space_and_comments(text, length, at);
         if (at >= length) break;
@@ -596,6 +653,18 @@ static bool style_deferred_program_scan(
             size_t value_length = end - colon - 1u;
             trim(&name, &name_length);
             trim(&value, &value_length);
+            if (name_length == 3 && span_case_equal(name, 3, "all")) {
+                /* Nothing before it at its importance is replayed. */
+                bool important = declaration_is_important(value, value_length);
+                if (instructions != NULL && style_all_value_applies(
+                        value, declaration_value_length(value, value_length))) {
+                    size_t kept = 0;
+                    for (size_t i = 0; i < count; i++)
+                        if ((instructions[i].important != 0) != important)
+                            instructions[kept++] = instructions[i];
+                    count = kept;
+                }
+            }
             const StylePropertyEntry *entry = style_property_lookup(
                 name, name_length);
             /* var() fallback is declaration-block scoped in the compact
@@ -605,7 +674,9 @@ static bool style_deferred_program_scan(
             bool needs_runtime_basis =
                 block_has_variable || block_has_logical || block_has_font_shorthand
                 || span_case_equal(name, name_length, "font-family")
-                || span_case_equal(name, name_length, "font");
+                || span_case_equal(name, name_length, "font")
+                || style_property_of_line_height(name, name_length, value,
+                                                 value_length);
             for (size_t i = 0; i < value_length; i++) {
                 if (value[i] == 'v') {
                     if (i + 4 <= value_length
@@ -615,10 +686,11 @@ static bool style_deferred_program_scan(
                     }
                     continue;
                 }
-                /* ASCII case folding: every unit below starts r, e or c,
-                   and most bytes are none of them. */
+                /* ASCII case folding: every unit below starts r, e, c or
+                   l, and most bytes are none of them. */
                 unsigned char first = (unsigned char) value[i] | 0x20u;
-                if (first != 'r' && first != 'e' && first != 'c') continue;
+                if (first != 'r' && first != 'e' && first != 'c'
+                    && first != 'l') continue;
                 unsigned char second = i + 2 <= value_length
                     ? (unsigned char) value[i + 1] | 0x20u : 0;
                 unsigned char third = i + 3 <= value_length
@@ -626,7 +698,8 @@ static bool style_deferred_program_scan(
                 size_t unit_length = 0;
                 if (first == 'r' && second == 'e' && third == 'm') {
                     unit_length = 3;
-                } else if (first == 'e' && second == 'm') {
+                } else if ((first == 'e' && second == 'm')
+                           || (first == 'l' && second == 'h')) {
                     unit_length = 2;
                 } else if (first == 'c' && second == 'q'
                            && (third == 'w' || third == 'h' || third == 'i'
@@ -655,7 +728,15 @@ static bool style_deferred_program_scan(
                 needs_runtime_basis =
                     style_deferred_font_math(value, value_length);
             }
+            /* A later value of a property already deferred still replaces
+               it. */
+            if (entry != NULL && !needs_runtime_basis
+                && deferred_families != 0)
+                needs_runtime_basis = (deferred_families
+                    & style_property_family_bit(name, name_length)) != 0;
             if (entry != NULL && needs_runtime_basis) {
+                deferred_families |= style_property_family_bit(
+                    name, name_length);
                 size_t value_offset = (size_t) (value - text);
                 size_t property_index =
                     (size_t) (entry - style_property_table);
@@ -758,13 +839,214 @@ static bool declaration_absolute_font_basis(
 
 static bool style_parse_property_declaration(
     const StylePropertyEntry *entry, StylePropertyParse *parse,
+    uint64_t *revert_rule_mask, uint64_t *revert_rule_mask_high);
+
+/* The initial value of a property that is not inherited and whose handler
+   does not know the CSS-wide keywords; NULL for the others. */
+static const char *style_property_initial(const char *name, size_t length)
+{
+    static const struct { const char *name, *value; } values[] = {
+        {"aspect-ratio", "auto"}, {"background-attachment", "scroll"},
+        {"background-clip", "border-box"}, {"background-origin", "padding-box"},
+        {"background-position", "0 0"}, {"background-repeat", "repeat"},
+        {"background-size", "auto"}, {"box-shadow", "none"},
+        {"column-count", "auto"}, {"column-width", "auto"},
+        {"columns", "auto"}, {"grid-area", "auto"},
+        {"grid-auto-columns", "auto"}, {"grid-auto-flow", "row"},
+        {"grid-auto-rows", "auto"}, {"grid-column", "auto"},
+        {"grid-column-end", "auto"}, {"grid-column-start", "auto"},
+        {"grid-row", "auto"}, {"grid-row-end", "auto"},
+        {"grid-row-start", "auto"}, {"mask-image", "none"},
+        {"object-position", "50% 50%"}, {"outline", "none"},
+        {"outline-style", "none"}, {"outline-width", "medium"},
+        {"z-index", "auto"}
+    };
+    for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++)
+        if (strlen(values[i].name) == length
+            && memcmp(values[i].name, name, length) == 0)
+            return values[i].value;
+    /* border-color, border-top-width, border-inline-style, ... */
+    if (length > 12u && memcmp(name, "border-image", 12) == 0) return NULL;
+    if (length <= 11u || memcmp(name, "border-", 7) != 0) return NULL;
+    const char *tail = name + length - 6u;
+    return memcmp(tail, "-color", 6) == 0 ? "currentcolor"
+        : memcmp(tail, "-width", 6) == 0 ? "medium"
+        : memcmp(tail, "-style", 6) == 0 ? "none" : NULL;
+}
+
+/* The longhands a declaration of `entry` sets, asked of its own handler by
+   parsing a value into scratch state: shorthand expansion stays in one
+   place. The value is `parse`'s own, or else the initial one: handlers of
+   plain lengths know no `initial`; those take 0. */
+static __attribute__((noinline)) bool style_property_affects(
+    const StylePropertyEntry *entry, const StylePropertyParse *parse,
+    bool own, uint64_t *affected, uint64_t *affected_high,
+    uint64_t *affected_inherit, bool *plain_length)
+{
+    const char *initial = style_property_initial(parse->name,
+                                                 parse->name_length);
+    const char *const values[2] = {initial != NULL ? initial : "initial", "0"};
+    ComputedStyle scratch = *parse->style;
+    StylePropertyParse probe = *parse;
+    probe.style = &scratch;
+    probe.mask = affected;
+    probe.mask_high = affected_high;
+    probe.inherit_mask = affected_inherit;
+    *plain_length = false;
+    for (unsigned i = 0; i < (own ? 1u : 2u); i++) {
+        if (!own) {
+            probe.value = values[i];
+            probe.value_length = strlen(values[i]);
+        }
+        if (!entry->handler(&probe)) return false;
+        if ((*affected | *affected_high | *affected_inherit) != 0) {
+            *plain_length = i != 0;
+            return true;
+        }
+    }
+    return true;
+}
+
+/* What the browser's own rules set on some element: `revert` keeps being
+   ignored there. */
+#define S_REVERT_IGNORED \
+    (S_DISPLAY | S_COLOR | S_BACKGROUND | S_FONT_SCALE | S_FONT_FAMILY \
+     | S_FONT_WEIGHT | S_FONT_STYLE | S_MARGIN_ALL | S_PADDING_ALL \
+     | S_BORDER_ALL | S_BORDER_COLOR | S_VERTICAL_ALIGN | S_TEXT_ALIGN \
+     | S_WHITE_SPACE | S_LIST_STYLE | S_BOX_SIZING | S_LINE_HEIGHT)
+
+static bool style_property_handle(const StylePropertyEntry *entry,
+                                  const StylePropertyParse *parse);
+
+/* style_property_handle for a value whose signs have to be set apart: 1 or
+   0 for its answer, -1 for any other value. Kept apart for its buffer. */
+static __attribute__((noinline)) int style_property_handle_separated(
+    const StylePropertyEntry *entry, const StylePropertyParse *parse)
+{
+    char separated[STYLE_CUSTOM_RESOLVED_CAPACITY];
+    StylePropertyParse whole = *parse;
+    whole.value = separated;
+    whole.value_length = style_separate_signed_numbers(
+        parse->value, parse->value_length, separated, sizeof(separated));
+    return whole.value_length == 0 ? -1
+        : style_property_handle(entry, &whole);
+}
+
+/* Runs a property's handler. `inherit` is answered here for the longhands
+   S_INHERIT_COPIED names: they take the parent's value when the declaration
+   is applied, unless a later declaration of the block takes the longhand
+   back. So are `initial` and `unset` for the handlers of plain lengths. */
+static bool style_property_handle(const StylePropertyEntry *entry,
+                                  const StylePropertyParse *parse)
+{
+    const char *value = parse->value;
+    size_t length = parse->value_length;
+    if (style_value_has_joined_sign(value, length)) {
+        int handled = style_property_handle_separated(entry, parse);
+        if (handled >= 0) return handled != 0;
+    }
+    bool inherit = span_case_equal(value, length, "inherit");
+    bool revert = span_case_equal(value, length, "revert")
+        || span_case_equal(value, length, "revert-layer");
+    bool reset = revert || span_case_equal(value, length, "initial")
+        || span_case_equal(value, length, "unset");
+    StylePropertyParse initial;
+    if (reset) {
+        const char *text = style_property_initial(parse->name,
+                                                  parse->name_length);
+        if (text != NULL && !(revert && parse->name[0] == 'b'
+                              && parse->name[1] == 'o'
+                              && parse->name[2] == 'r')) {
+            initial = *parse;
+            initial.value = text;
+            initial.value_length = strlen(text);
+            parse = &initial;
+            reset = revert = false;
+        }
+    }
+    if (!inherit && !reset
+        && (*parse->inherit_mask & (S_INHERIT_COPIED | S_BORDER_COLOR)) == 0)
+        return entry->handler(parse);
+    uint64_t affected = 0, affected_high = 0, affected_inherit = 0;
+    bool plain_length = false;
+    if (style_property_affects(entry, parse, !inherit && !reset, &affected,
+                               &affected_high, &affected_inherit,
+                               &plain_length)) {
+        /* An invalid value replaces nothing. */
+        if (!inherit && !reset
+            && (affected | affected_high | affected_inherit) == 0)
+            return true;
+        if (revert && (affected & S_REVERT_IGNORED) == 0
+            && (affected | affected_high) != 0) {
+            initial = *parse;
+            initial.value = "initial";
+            initial.value_length = 7;
+            parse = &initial;
+        }
+        *parse->inherit_mask &= ~(affected & S_INHERIT_COPIED);
+        if (inherit && affected == 0
+            && affected_high == S2_BORDER_COLOR_ALL) {
+            /* The sides set again later keep what they are set to. */
+            *parse->mask_high &= ~S2_BORDER_COLOR_ALL;
+            *parse->mask |= S_BORDER_COLOR;
+            *parse->inherit_mask |= S_BORDER_COLOR;
+            return true;
+        }
+        if ((inherit || (reset && plain_length
+                         && (!revert || parse == &initial))) && affected != 0
+            && affected_high == 0 && affected_inherit == 0
+            && (affected & ~S_INHERIT_COPIED) == 0) {
+            if (inherit) {
+                *parse->mask |= affected;
+                *parse->inherit_mask |= affected;
+                return true;
+            }
+            StylePropertyParse plain = *parse;
+            bool inset = (affected & (S_TOP | S_RIGHT | S_BOTTOM | S_LEFT))
+                != 0;
+            plain.value = inset ? "auto" : "0";
+            plain.value_length = inset ? 4u : 1u;
+            return entry->handler(&plain);
+        }
+    }
+    return entry->handler(parse);
+}
+
+/* As style_parse_property_declaration, for a long value: 1 or 0 for its
+   answer, -1 when the value holds no address to shorten. Kept apart for its
+   buffer. */
+static __attribute__((noinline)) int style_parse_shortened_declaration(
+    const StylePropertyEntry *entry, const StylePropertyParse *parse,
+    uint64_t *revert_rule_mask, uint64_t *revert_rule_mask_high)
+{
+    char shortened[STYLE_CUSTOM_RESOLVED_CAPACITY];
+    StylePropertyParse whole = *parse;
+    if (!style_shorten_image_urls(whole.sheet, &whole.value,
+                                  &whole.value_length, shortened,
+                                  sizeof(shortened))) return -1;
+    return style_parse_property_declaration(
+        entry, &whole, revert_rule_mask, revert_rule_mask_high);
+}
+
+static bool style_parse_property_declaration(
+    const StylePropertyEntry *entry, StylePropertyParse *parse,
     uint64_t *revert_rule_mask, uint64_t *revert_rule_mask_high)
 {
     if (entry == NULL || parse == NULL) return false;
+    if (parse->value_length >= STYLE_IMAGE_SHORTEN_LENGTH) {
+        int parsed = style_parse_shortened_declaration(
+            entry, parse, revert_rule_mask, revert_rule_mask_high);
+        if (parsed >= 0) return parsed != 0;
+    }
     bool revert_rule = span_case_equal(
         parse->value, parse->value_length, "revert-rule");
     if (!revert_rule) {
-        if (!entry->handler(parse)) return false;
+        StyleResolveScratch *scratch = parse->sheet == NULL
+            ? NULL : parse->sheet->resolve_scratch;
+        if (scratch != NULL) scratch->resolving_property_value = true;
+        bool handled = style_property_handle(entry, parse);
+        if (scratch != NULL) scratch->resolving_property_value = false;
+        if (!handled) return false;
         if (revert_rule_mask != NULL) {
             *revert_rule_mask &=
                 ~(*parse->mask | *parse->inherit_mask);
@@ -776,23 +1058,15 @@ static bool style_parse_property_declaration(
     }
 
     /* `revert-rule` removes this property's declarations from the complete
-       qualified rule, rather than supplying a computed value. Ask the
-       ordinary property handler which longhands the declaration controls by
-       parsing `initial` into scratch state; this keeps shorthand expansion
-       centralized and makes the sparse rollback masks property-agnostic. */
-    static const char initial[] = "initial";
-    ComputedStyle scratch = *parse->style;
+       qualified rule, rather than supplying a computed value. */
     uint64_t affected = 0;
     uint64_t affected_high = 0;
     uint64_t affected_inherit = 0;
-    StylePropertyParse probe = *parse;
-    probe.value = initial;
-    probe.value_length = sizeof(initial) - 1u;
-    probe.style = &scratch;
-    probe.mask = &affected;
-    probe.mask_high = &affected_high;
-    probe.inherit_mask = &affected_inherit;
-    if (!entry->handler(&probe)) return false;
+    bool plain_length = false;
+    if (!style_property_affects(entry, parse, false, &affected,
+                                &affected_high, &affected_inherit,
+                                &plain_length))
+        return false;
 
     *parse->mask &= ~affected;
     *parse->mask_high &= ~affected_high;
@@ -804,6 +1078,20 @@ static bool style_parse_property_declaration(
         *revert_rule_mask_high |= affected_high;
     }
     return true;
+}
+
+/* `lh` in a font size or a line height is the parent's line height, also
+   once the element's own is known. */
+static void style_select_line_height_basis(StyleResolveScratch *scratch,
+                                           const StylePropertyEntry *entry,
+                                           int own)
+{
+    if (scratch == NULL || own == scratch->line_height_parent) return;
+    scratch->line_height_basis =
+        span_case_equal(entry->name, entry->name_length, "font-size")
+            || span_case_equal(entry->name, entry->name_length, "font")
+            || span_case_equal(entry->name, entry->name_length, "line-height")
+        ? scratch->line_height_parent : own;
 }
 
 /* `font_size_possible` false (the text is proven to have no font-size)
@@ -844,6 +1132,8 @@ bool style_apply_deferred_program_basis(
         }
         const StylePropertyEntry *entry =
             &style_property_table[instruction->property_index];
+        style_select_line_height_basis(sheet->resolve_scratch, entry,
+                                       saved_scratch.line_height_basis);
         const char *value = text + instruction->value_offset;
         size_t value_length = instruction->value_length;
         /* Image-bearing shorthands can contain a valid near-capacity URL
@@ -905,7 +1195,7 @@ bool style_apply_deferred_program_basis(
             sheet->resolve_scratch->font_resolution_inherited =
                 sheet->resolve_scratch->font_resolution_parent;
         }
-        if (!entry->handler(&parse)) {
+        if (!style_property_handle(entry, &parse)) {
             *sheet->resolve_scratch = saved_scratch;
             return false;
         }
@@ -962,14 +1252,9 @@ static bool declaration_absolute_font_basis(
                 uint8_t fraction = 0;
                 int pixels = style_parse_font_size(
                     sheet, value, value_length, &unit, &fraction);
-                if (unit == FONT_SIZE_UNIT_ABSOLUTE) {
+                if (pixels >= 0 && unit == FONT_SIZE_UNIT_ABSOLUTE) {
                     int fixed = pixels * 64 + fraction;
-                    if (fixed < STYLE_FONT_MIN_PX * 64) {
-                        fixed = STYLE_FONT_MIN_PX * 64;
-                    }
-                    if (fixed > STYLE_FONT_MAX_PX * 64) {
-                        fixed = STYLE_FONT_MAX_PX * 64;
-                    }
+                    fixed = style_used_font_size_fixed(fixed);
                     int *result = important && important_basis != NULL
                         ? important_basis : basis;
                     *result = (fixed + 32) / 64;
@@ -997,6 +1282,7 @@ static TILEFINCH_OUT_OF_LINE bool style_parse_declaration_list(
     bool collect_variables, int important_filter)
 {
     StyleResolveScratch *scratch = sheet != NULL ? sheet->resolve_scratch : NULL;
+    int line_height = scratch != NULL ? scratch->line_height_basis : 0;
     for (size_t at = 0; at < length;) {
         at = skip_css_space_and_comments(text, length, at);
         if (at >= length) break;
@@ -1038,12 +1324,25 @@ static TILEFINCH_OUT_OF_LINE bool style_parse_declaration_list(
                 if (!style_set_variable(
                         sheet, name, name_length, value, value_length))
                     return false;
+            } else if (name_length == 3 && span_case_equal(name, 3, "all")
+                       && style_all_value_applies(value, value_length)) {
+                /* Resets what the block set before it; the reset itself is
+                   the declaration's STYLE_DECLARATION_ALL_* baseline. */
+                const StyleDeclarationLane *lane =
+                    prioritized ? important : normal;
+                *lane->mask = *lane->mask_high = *lane->inherit_mask = 0;
+                if (lane->revert_rule_mask != NULL)
+                    *lane->revert_rule_mask = 0;
+                if (lane->revert_rule_mask_high != NULL)
+                    *lane->revert_rule_mask_high = 0;
             } else {
                 const StylePropertyEntry *entry = style_property_lookup(
                     name, name_length);
                 if (entry != NULL) {
                     const StyleDeclarationLane *lane =
                         prioritized ? important : normal;
+                    style_select_line_height_basis(scratch, entry,
+                                                   line_height);
                     if (scratch != NULL && lane->absolute_basis > 0) {
                         scratch->font_resolution_active = true;
                         scratch->font_resolution_inherited = lane->absolute_basis;

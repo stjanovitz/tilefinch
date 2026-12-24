@@ -134,7 +134,7 @@ static int fetch_scheduled(FetchScheduler *scheduler, Budget *budget,
         if (!fetch_scheduler_take(scheduler, id, &success, &result))
             continue;
         int failed = check_result(url, success, &result, http2);
-        fetch_result_free(&result);
+        fetch_result_destroy(&result);
         return failed;
     }
     fprintf(stderr, "%s did not finish\n", url);
@@ -148,7 +148,7 @@ static int fetch_direct(Budget *budget, const char *url, bool *http2)
     bool success = fetch_request_cancelable(
         budget, url, &get, 64u * 1024u, 10000, NULL, NULL, &result);
     int failed = check_result(url, success, &result, http2);
-    fetch_result_free(&result);
+    fetch_result_destroy(&result);
     return failed;
 }
 

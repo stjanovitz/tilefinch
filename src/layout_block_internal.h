@@ -114,6 +114,8 @@ typedef struct LayoutBlockFrame {
     int declared_content_height;
     bool definite_height;
     bool grid_minimum_block_size;
+    /* An enclosing flex or grid line may stretch this box later. */
+    bool stretchable;
     bool replaced_content;
     bool grid;
     bool flex_row;
@@ -140,7 +142,8 @@ bool layout_block_replaced_section(LayoutContext *context,
                                    const ComputedStyle *parent,
                                    const ComputedStyle *style,
                                    LineState *line, int content_x,
-                                   int content_width, int containing_height,
+                                   int content_width, int percentage_width,
+                                   int containing_height, bool assigned_width,
                                    int border_radius_code, bool *replaced_box);
 
 bool layout_block_mask_section(LayoutContext *context, lxb_dom_node_t *node,
@@ -184,6 +187,9 @@ LayoutBlockScratch *layout_block_scratch_for_depth(
 
 /* --- layout_block_margins.c -------------------------------------------- */
 
+/* Whether an element is content whatever its children: a picture, a control
+   or anything outside HTML, such as an SVG. */
+bool layout_block_draws_itself(const lxb_dom_node_t *node);
 int layout_block_collapsed_block_top_margin(LayoutContext *context,
                                             lxb_dom_node_t *node,
                                             const ComputedStyle *style,
@@ -197,9 +203,6 @@ int layout_block_collapsed_block_bottom_margin(LayoutContext *context,
 bool layout_block_list_item_starts_with_block(LayoutContext *context,
                                               lxb_dom_node_t *node,
                                               const ComputedStyle *style);
-
-bool layout_block_list_item_parent_has_columns(LayoutContext *context,
-                                               lxb_dom_node_t *node);
 
 /* The margin walk continues the layout tree's depth budget rather than
    starting a fresh one.  Two independent 64-level budgets summed on the same
@@ -262,6 +265,7 @@ static inline bool block_parent_shares_child_margins(
     const ComputedStyle *style)
 {
     return style != NULL && style->display == DISPLAY_BLOCK
+           && !style->margins_contained
            && style->float_mode == FLOAT_NONE
            && !style->out_of_flow && !style->fixed_position
            && !style->overflow_x_scroll && !style->overflow_y_scroll
@@ -274,6 +278,7 @@ static inline bool block_establishes_formatting_context(
     return style != NULL
            && (style->overflow_x_scroll || style->overflow_y_scroll
                || style->overflow_x_clip_only || style->overflow_y_clip_only
+               || style->margins_contained
                || style->display == DISPLAY_FLOW_ROOT
                || style->display == DISPLAY_FLEX
                || style->display == DISPLAY_GRID
@@ -290,6 +295,19 @@ static inline bool block_contains_own_floats(const ComputedStyle *style)
            || style->display == DISPLAY_INLINE_BLOCK
            || style->display == DISPLAY_TABLE_CELL
            || style->out_of_flow || style->fixed_position;
+}
+
+/* The margin-box height of an item just laid out, `height` tall, had it not
+   been stretched or flexed. */
+static inline int layout_item_natural_height(const LayoutContext *context,
+                                             const FlatItem *item, int height)
+{
+    const ComputedStyle *style = &item->style;
+    if (item->anonymous_text || item->generated_pseudo != PSEUDO_NONE
+        || (style->has_height && !style->height_percent)
+        || context->completed_natural_height < 0) return height;
+    return layout_add_coordinate(context->completed_natural_height,
+                                 style->margin.top + style->margin.bottom);
 }
 
 static inline bool block_parent_collapses_top(const ComputedStyle *style)

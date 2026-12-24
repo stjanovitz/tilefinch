@@ -1823,7 +1823,7 @@ static const StyleCustomRule *custom_rule_winner_filtered_mode(
             continue;
         if (!retained_rule_fast_matches_mode(sheet, rule, subject, probe_only)
             || !style_adopted_rule_in_scope(
-                   sheet, rule->order >> 8, rule->selector,
+                   sheet, rule->origin, rule->order >> 8, rule->selector,
                    rule->selector_length, node, subject)
             || !style_container_query_matches(
                 sheet, rule->container_query, node)) continue;
@@ -1944,28 +1944,33 @@ bool style_resolve_value(const Stylesheet *sheet, const char *text,
    leak in: chatgpt.com's :root colours built from lightningcss's
    --lightningcss-light/-dark toggles came out in the wrong scheme under
    any element that re-declared a toggle. Bounded against reference
-   cycles; an unresolvable value is kept raw (the former behaviour).
+   cycles; a value past those bounds is kept raw, and one that refers to
+   nothing is invalid.
 
    The declarations being resolved are recorded so that a nested lookup of
    one of them is recognised as a reference cycle, which makes it invalid
    (CSS Variables 1, section 2.3). Merely letting the nesting bound stop a
    cycle re-resolved it at every level of both recursions, rescanning the
    inline style each time (a two-property cycle in style="" cost over a
-   thousand lookups per use). The record lives in the sheet's resolve
+   thousand lookups per use). Every declaration on the cycle is invalid
+   even where the reference that closes it has a fallback. The record lives in the sheet's resolve
    scratch, beside resolution_node, so it is scoped exactly like the
    resolution itself (the former nesting counter was process-global). */
-static bool variable_resolving_contains(const StyleResolveScratch *scratch,
-                                        const lxb_dom_node_t *node,
-                                        PseudoElement pseudo,
-                                        const char *name, size_t name_length)
+static bool variable_closes_cycle(StyleResolveScratch *scratch,
+                                  const lxb_dom_node_t *node,
+                                  PseudoElement pseudo,
+                                  const char *name, size_t name_length)
 {
     for (unsigned i = 0; i < scratch->variable_resolving_count; i++) {
         if (scratch->variable_resolving[i].node == node
             && scratch->variable_resolving[i].pseudo == pseudo
             && scratch->variable_resolving[i].name_length == name_length
             && memcmp(scratch->variable_resolving[i].name, name,
-                      name_length) == 0)
+                      name_length) == 0) {
+            for (; i < scratch->variable_resolving_count; i++)
+                scratch->variable_resolving[i].cyclic = true;
             return true;
+        }
     }
     return false;
 }
@@ -2090,8 +2095,17 @@ static bool variable_resolve_at_declaration(
         scratch->variable_resolving[slot].pseudo = pseudo;
         scratch->variable_resolving[slot].name = name;
         scratch->variable_resolving[slot].name_length = name_length;
+        scratch->variable_resolving[slot].cyclic = false;
+        bool outer_missing = scratch->variable_missing;
+        scratch->variable_missing = false;
         bool resolved = style_resolve_value(sheet, value, value_length,
                                             output, output_size, 0);
+        bool cyclic = scratch->variable_resolving[slot].cyclic;
+        bool invalid = cyclic
+            || (!resolved && scratch->variable_missing
+                && !sheet->variable_bound_cut);
+        if (cyclic) resolved = false;
+        scratch->variable_missing = outer_missing;
         if (resolved && typed_length && node != NULL
             && (strstr(output, "em") != NULL || strstr(output, "ch") != NULL)) {
             /* Registered lengths inherit computed pixels, not tokens that
@@ -2173,9 +2187,19 @@ static bool variable_resolve_at_declaration(
         scratch->resolution_node = saved_node;
         scratch->resolution_pseudo = saved_pseudo;
         if (resolved) return true;
+        static const char guaranteed_invalid[] = "initial";
+        if (invalid && output_size >= sizeof(guaranteed_invalid)) {
+            /* A reference to nothing makes the property itself invalid (CSS
+               Variables 1, section 3.1), which `initial` spells: var() then
+               takes its own fallback. */
+            memcpy(output, guaranteed_invalid, sizeof(guaranteed_invalid));
+            return true;
+        }
     }
-    /* No reference, or unresolvable here: the raw value. */
-    if (value_length >= output_size) return false;
+    /* No reference, or a value past a bound: the raw value. */
+    if (value_length >= output_size)
+        return style_shorten_image_urls(sheet, &value, &value_length, output,
+                                        output_size);
     memcpy(output, value, value_length);
     output[value_length] = '\0';
     return true;
@@ -2396,8 +2420,8 @@ static bool lookup_variable_reading(const Stylesheet *sheet,
     uint32_t hash = custom_rule_name_hash(name, name_length);
     PseudoElement resolution_pseudo =
         sheet->resolve_scratch->resolution_pseudo;
-    if (variable_resolving_contains(sheet->resolve_scratch, resolution_node,
-                                    resolution_pseudo, name, name_length))
+    if (variable_closes_cycle(sheet->resolve_scratch, resolution_node,
+                              resolution_pseudo, name, name_length))
         return false;
     /* The bounded cache is otherwise keyed by node and property name. Salt
        pseudo lookups so an originating element and its generated boxes
@@ -2590,6 +2614,8 @@ static bool style_custom_property_value_scoped(
     char raw[STYLE_CUSTOM_RESOLVED_CAPACITY];
     bool found = lookup_variable(
         sheet, name, name_length, raw, sizeof(raw));
+    /* The guaranteed-invalid value, which reads as nothing. */
+    if (found && span_case_equal(raw, strlen(raw), "initial")) found = false;
     if (found) {
         /* CSSOM exposes a custom property's computed value, not the winning
            token stream.  Resolving here also maps cycles and unresolved
@@ -2635,6 +2661,16 @@ static bool style_retained_property_value_scoped(
     const char *name, size_t name_length, char *output, size_t output_size,
     bool *shorthand);
 
+static __attribute__((noinline)) void style_separate_joined_signs(
+    char *value, size_t capacity)
+{
+    char separated[STYLE_CUSTOM_RESOLVED_CAPACITY];
+    size_t length = style_separate_signed_numbers(
+        value, strlen(value), separated, sizeof(separated));
+    if (length != 0 && length < capacity)
+        memcpy(value, separated, length + 1u);
+}
+
 /* Resolved once per retained property of every element: each candidate
    rule's class key is tested against the element's tokenized class list. */
 bool style_retained_property_value(
@@ -2678,6 +2714,9 @@ bool style_retained_property_value(
     }
     if (!found && anchor_row >= 0) output[0] = '\0';
     style_class_tokens_scope_end(sheet);
+    if (found && !(name_length > 2 && name[0] == '-' && name[1] == '-')
+        && style_value_has_joined_sign(output, strlen(output)))
+        style_separate_joined_signs(output, output_size);
     return found;
 }
 
@@ -2744,7 +2783,7 @@ static bool style_retained_property_value_scoped(
             custom_property ? NULL
                             : style_sparse_property_alias(name, name_length),
             custom_property ? STYLE_CUSTOM_VALUE_CAPACITY
-                            : STYLE_RETAINED_VALUE_CAPACITY,
+                            : style_retained_value_capacity(name, name_length),
             &inline_value, &inline_length, &inline_important,
             &inline_alias)) {
         StyleCustomRule inline_rule = {
@@ -3180,7 +3219,7 @@ bool style_retained_presentation_values(
                 /* Outside the selector-text cache: the same text in an
                    unscoped sheet matches regardless. */
                 || !style_adopted_rule_in_scope(
-                       sheet, rule->order >> 8, rule->selector,
+                       sheet, rule->origin, rule->order >> 8, rule->selector,
                        rule->selector_length, node, &subject)) continue;
             size_t selector_length = rule->selector_length;
             uint32_t selector_hash = custom_rule_name_hash(
@@ -3260,6 +3299,10 @@ bool style_set_variable(Stylesheet *sheet, const char *name,
                          size_t name_length, const char *value,
                          size_t value_length)
 {
+    char shortened[STYLE_CUSTOM_VALUE_CAPACITY];
+    if (value_length >= STYLE_IMAGE_SHORTEN_LENGTH)
+        (void) style_shorten_image_urls(sheet, &value, &value_length,
+                                        shortened, sizeof(shortened));
     size_t index = sheet->variable_count;
     for (size_t i = 0; name_length < STYLE_CUSTOM_NAME_CAPACITY
                        && i < sheet->variable_count; i++) {
@@ -3324,8 +3367,24 @@ bool style_resolve_value(const Stylesheet *sheet, const char *text,
         scratch->variable_substitutions = 0;
     bool resolved = style_resolve_value_nested(sheet, text, length, output,
                                                output_size, depth);
-    scratch->variable_work_nesting--;
+    if (--scratch->variable_work_nesting == 0 && resolved
+        && scratch->resolving_property_value
+        && style_value_has_joined_sign(output, strlen(output)))
+        style_separate_joined_signs(output, output_size);
     return resolved;
+}
+
+/* 1 or 0 for the answer, -1 when the value holds no address to shorten.
+   Kept apart for its buffer. */
+static __attribute__((noinline)) int style_resolve_value_shortened(
+    Stylesheet *sheet, const char *text, size_t length, char *output,
+    size_t output_size, unsigned depth)
+{
+    char shortened[STYLE_CUSTOM_RESOLVED_CAPACITY];
+    if (!style_shorten_image_urls(sheet, &text, &length, shortened,
+                                  sizeof(shortened))) return -1;
+    return style_resolve_value_nested(sheet, text, length, output,
+                                      output_size, depth);
 }
 
 static bool style_resolve_value_nested(const Stylesheet *sheet,
@@ -3400,6 +3459,13 @@ static bool style_resolve_value_nested(const Stylesheet *sheet,
     if (declaration_length != length) {
         length = declaration_length;
         trim(&text, &length);
+    }
+    /* A long value here is a style attribute's custom property, whose text
+       is not kept shortened. */
+    if (length >= STYLE_IMAGE_SHORTEN_LENGTH && sheet != NULL) {
+        int resolved = style_resolve_value_shortened(
+            (Stylesheet *) sheet, text, length, output, output_size, depth);
+        if (resolved >= 0) return resolved != 0;
     }
     size_t first = length;
     for (size_t i = 0; i + 4 <= length; i++) {
@@ -3486,7 +3552,11 @@ static bool style_resolve_value_nested(const Stylesheet *sheet,
             replacement = inside + comma + 1;
             replacement_length = inside_length - comma - 1;
         }
-        else return false;
+        else {
+            if (sheet != NULL && sheet->resolve_scratch != NULL)
+                sheet->resolve_scratch->variable_missing = true;
+            return false;
+        }
         char resolved[STYLE_CUSTOM_RESOLVED_CAPACITY];
         const char *resolved_ptr = NULL;
         size_t resolved_length = 0;

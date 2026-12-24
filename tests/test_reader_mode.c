@@ -2092,7 +2092,8 @@ static bool test_basic_navigation_and_link_boundaries(void)
           && subtree_text_contains_words(root, "One Two")
           && subtree_text_contains_words(root, "wordpiece Four Five")
           && subtree_text_contains_words(root, "Six Seven")
-          && subtree_text_contains_words(root, "Subscribe Sign in")
+          && !subtree_contains_text(root, "Subscribe")
+          && !subtree_contains_text(root, "Sign in")
           && !subtree_contains_text(root, "UNUSABLE OPTION")
           && count_named_within(root, "select") == 1u
           && count_named_within(root, "option") == 1u
@@ -2152,6 +2153,200 @@ static bool test_basic_block_wrappers_keep_line_breaks(void)
     return true;
 }
 
+/* Basic view of a page that Tilefinch laid out itself. The original layout
+   and style tell what the page shows, so the view leaves out what a reader
+   of the page never saw, and never what only the view can still offer. */
+static bool basic_view_of_laid_out_page(
+    Budget *budget, PocDocument *document, const char *html, size_t length,
+    int content_limit_y, ReaderDocumentAnalysis *analysis)
+{
+    Stylesheet sheet = {0};
+    LayoutDocument source = {0};
+    bool prepared = document_parse(document, budget, html, length, 131u)
+        && stylesheet_build(&sheet, budget, document, 480)
+        && layout_build(&source, budget, document, &sheet, NULL, NULL, 480);
+    if (prepared) {
+        source.content_limit_y = content_limit_y;
+        prepared = reader_document_prepare_basic_complete_with_layout(
+            document, &sheet, &source, analysis);
+    }
+    layout_destroy(&source);
+    stylesheet_destroy(&sheet);
+    return prepared;
+}
+
+#define BASIC_SPOKEN_CSS \
+    ".sr{position:absolute;width:1px;height:1px;overflow:hidden;" \
+    "clip:rect(0 0 0 0)}.off{display:none}"
+
+static bool test_basic_leaves_out_what_the_page_never_showed(void)
+{
+    static const char html[] =
+        "<!doctype html><style>" BASIC_SPOKEN_CSS "</style><body>"
+        "<h1><span class=sr>Spoken page title</span></h1>"
+        "<div><h2>Visible story headline</h2>"
+        "<a href='/story'>The visible story has a long link text</a></div>"
+        "<div class=sr>Attribution label</div>"
+        "<p><a href='/ext'>Partner site<span class=sr>External marker</span>"
+        "</a></p>"
+        "<p><a href='/icon'><span class=sr>Icon link name</span></a></p>"
+        "<p><a href='/gone'><span class=off>Hidden link name</span></a></p>"
+        "<p>30<span class=sr>percent off</span>"
+        "<span aria-hidden=true></span></p>"
+        "<p><a href='/home'><span class=sr>Site name</span>"
+        "<svg><title>Site logo</title></svg></a></p>"
+        "<div><div aria-hidden=true><span>40</span></div>"
+        "<span class=sr>Up to 40% off</span></div>"
+        "<p><a href='/svg'>Shop<svg><title>Arrow icon</title></svg></a></p>"
+        /* The same story for another screen width, and a list of links of
+           its own that repeats the page's words. */
+        "<div class=off>The visible story has a long link text"
+        "<a href='/story'>The visible story has a long link text</a></div>"
+        "<div class=off><a href='#one'>The visible story has a long link text"
+        "</a><a href='#two'>Second chapter</a></div>"
+        "<div><div class=off>Old browser notice</div></div>"
+        "<div class=off><p>The visible story has a long link text</p>"
+        "<p>The rest of the story is only in this hidden part of the page, "
+        "which a script would have opened after a press on its button, and "
+        "nothing else on the page repeats any of these words.</p></div>"
+        "<p>Try it</p><div class=off><pre>sample(1)</pre></div>"
+        "<table><tr><th>Name</th></tr><tr><td class=off>"
+        "<a href='/file'>f.c</a></td><td><a href='/file'>f.c</a></td></tr>"
+        "</table>"
+        "<div class=off>Unread offer <a href='/offer'>Offer link</a></div>"
+        "<h3>Is it open?</h3><div class=off>Collapsed answer</div>"
+        "<p>Loading...</p><p>Wait for ... it</p>"
+        "</body>";
+    for (int provisional = 0; provisional < 2; provisional++) {
+        Budget budget;
+        budget_init(&budget, 16u * 1024u * 1024u);
+        CHECK(budget_install_lexbor(&budget));
+        PocDocument document = {0};
+        ReaderDocumentAnalysis analysis = {0};
+        CHECK(basic_view_of_laid_out_page(
+            &budget, &document, html, sizeof(html) - 1u,
+            provisional ? 100 : 0, &analysis));
+        lxb_dom_node_t *root = find_direct_reader_root(&document);
+        CHECK(root != NULL && !analysis.bounded_out);
+        /* Always kept. */
+        CHECK(subtree_contains_text(root, "Spoken page title")
+              && subtree_contains_text(root, "Visible story headline")
+              && subtree_contains_text(root, "Partner site")
+              && subtree_contains_text(root, "Icon link name")
+              && subtree_contains_text(root, "Hidden link name")
+              && subtree_text_contains_words(root, "30 percent off")
+              && subtree_contains_text(root, "Up to 40% off")
+              && subtree_contains_text(root, "Site name")
+              && subtree_contains_text(root, "Second chapter")
+              && subtree_contains_text(root, "Offer link")
+              && subtree_contains_text(root, "Collapsed answer")
+              && subtree_contains_text(root, "sample(1)")
+              && subtree_contains_text(root, "The rest of the story")
+              && subtree_contains_text(root, "Wait for ... it")
+              && find_attribute_value_within(root, "href", "/gone") != NULL);
+        CHECK(!subtree_contains_text(root, "Loading..."));
+        /* A provisional layout has not reached the whole page yet, so what
+           it lacks proves nothing. */
+        bool kept = provisional != 0;
+        CHECK(subtree_contains_text(root, "Attribution label") == kept);
+        CHECK(subtree_contains_text(root, "External marker") == kept);
+        CHECK(subtree_contains_text(root, "Arrow icon") == kept);
+        CHECK(subtree_contains_text(root, "Old browser notice") == kept);
+        CHECK(count_attribute_value_within(root, "href", "/story")
+              == (kept ? 2u : 1u)
+              && count_attribute_value_within(root, "href", "/file")
+              == (kept ? 2u : 1u));
+        document_destroy(&document);
+        CHECK(budget_uninstall_lexbor(&budget) && budget.current == 0u);
+    }
+    return true;
+}
+
+static bool test_basic_keeps_the_page_s_words_and_rows_apart(void)
+{
+    static const char html[] =
+        "<!doctype html><style>.row{display:flex}.row>*{flex:none}"
+        ".gap{margin-left:8px}.wide{width:300px}</style><body>"
+        "<div class=row><span>LIVE</span><span class=gap>Senate</span></div>"
+        "<p><span>word</span><span>piece</span></p>"
+        "<p><span>One</span><span class=gap>Two</span></p>"
+        "<div class=row><div>$</div><div>74</div></div>"
+        "<div class=row><div class=wide>Column A</div><div>Column B</div></div>"
+        "</body>";
+    Budget budget;
+    budget_init(&budget, 16u * 1024u * 1024u);
+    CHECK(budget_install_lexbor(&budget));
+    PocDocument document = {0};
+    ReaderDocumentAnalysis analysis = {0};
+    CHECK(basic_view_of_laid_out_page(&budget, &document, html,
+                                      sizeof(html) - 1u, 0, &analysis));
+    lxb_dom_node_t *root = find_direct_reader_root(&document);
+    CHECK(root != NULL && subtree_text_contains_words(root, "LIVE Senate")
+          && subtree_text_contains_words(root, "wordpiece")
+          && subtree_text_contains_words(root, "One Two")
+          && subtree_text_contains_words(root, "$ 74"));
+    /* A price is one line; only the columns and the rows break. */
+    CHECK(count_named_within(root, "br") == 2u);
+    document_destroy(&document);
+    CHECK(budget_uninstall_lexbor(&budget) && budget.current == 0u);
+    return true;
+}
+
+static bool test_basic_cards_buttons_and_image_text(void)
+{
+    static const char html[] =
+        "<!doctype html><style>.icon{width:32px;height:32px}"
+        ".photo{width:200px;height:100px}</style><body>"
+        "<ul><li><h3><a href='/a'>Card story</a></h3></li>"
+        "<li><a href='/b'><img class=photo src='/p.png' alt='Pictured crowd'>"
+        "<div>Photo story</div></a></li>"
+        "<li><a href='/c'>Plain item</a></li><li><span></span></li></ul>"
+        "<div><a href='/d'><img class=icon src='/i.png' alt=''></a>"
+        "<div>Icon label</div></div>"
+        "<p>Where <img class=icon src='/x.png' alt='x squared'> grows.</p>"
+        "<p><a href='/e' aria-label='Holiday offers'>"
+        "<img class=photo src='/o.png'></a></p>"
+        "<button>Follow</button><button>129 likes</button>"
+        "<a href='/news'><button>Newsletters</button></a>"
+        "<h3><button aria-expanded=false>Accordion title</button></h3>"
+        "<button aria-controls=panel>Opens the panel</button>"
+        "<div id=panel>Panel text</div>"
+        "<button><img class=photo src='/zoom.png' alt='Zoomed'></button>"
+        "</body>";
+    Budget budget;
+    budget_init(&budget, 16u * 1024u * 1024u);
+    CHECK(budget_install_lexbor(&budget));
+    PocDocument document = {0};
+    ReaderDocumentAnalysis analysis = {0};
+    CHECK(basic_view_of_laid_out_page(&budget, &document, html,
+                                      sizeof(html) - 1u, 0, &analysis));
+    lxb_dom_node_t *root = find_direct_reader_root(&document);
+    /* A heading or picture has no bullet above it; a line of text does. */
+    CHECK(root != NULL && count_named_within(root, "li") == 3u
+          && count_attribute_value_within(
+                 root, READER_BASIC_CARD_MARKER, "") == 2u);
+    /* The story names its picture. Elsewhere the description is content,
+       and a picture that is a whole link takes the link's name. */
+    CHECK(find_attribute_value_within(root, "alt", "Pictured crowd") == NULL
+          && find_attribute_value_within(root, "alt", "x squared") != NULL
+          && find_attribute_value_within(root, "alt", "Zoomed") != NULL
+          && find_attribute_value_within(root, "alt", "Holiday offers")
+                 != NULL);
+    CHECK(!subtree_contains_text(root, "Follow")
+          && subtree_contains_text(root, "129 likes")
+          && subtree_contains_text(root, "Newsletters")
+          && subtree_contains_text(root, "Accordion title")
+          && subtree_contains_text(root, "Opens the panel")
+          && subtree_contains_text(root, "Panel text"));
+    /* An icon shares the line of its label; a photo ends its own line. */
+    lxb_dom_node_t *icon = find_attribute_value_within(root, "src", "/i.png");
+    CHECK(icon != NULL && icon->parent != NULL && icon->parent->next != NULL
+          && subtree_text_contains_words(icon->parent->next, "Icon label"));
+    document_destroy(&document);
+    CHECK(budget_uninstall_lexbor(&budget) && budget.current == 0u);
+    return true;
+}
+
 static bool test_basic_view_preserves_actions_without_guessing(void)
 {
     static const char html[] =
@@ -2208,8 +2403,10 @@ static bool test_basic_view_preserves_actions_without_guessing(void)
           && count_named_within(root, "figcaption") == 1u
           && count_named_within(root, "ul") == 1u
           && subtree_contains_text(root, "Server-rendered catalog")
-          && subtree_contains_text(root, "Client-only chooser")
-          && subtree_contains_text(root, "Sign in")
+          /* Neither the script's button nor the refused form's can run. */
+          && !subtree_contains_text(root, "Client-only chooser")
+          && !subtree_contains_text(root, "Sign in")
+          && subtree_contains_text(root, "Password")
           && find_attribute_value_within(
                  root, "href", "#details") != NULL
           && find_attribute_value_within(
@@ -2920,6 +3117,41 @@ static bool test_declared_player_page_card(void)
     return true;
 }
 
+static bool test_basic_clears_line_text_and_bounds_gallery_scan(void)
+{
+    /* Many sibling images in a container must stay bounded and keep alt. */
+    char html[8192];
+    size_t used = (size_t) snprintf(html, sizeof(html),
+        "<!doctype html><body><div id=gallery>");
+    for (int i = 0; i < 120; i++) {
+        used += (size_t) snprintf(html + used, sizeof(html) - used,
+            "<img src='/g%d.png' alt='Photo %d'>", i, i);
+    }
+    used += (size_t) snprintf(html + used, sizeof(html) - used,
+        "<a href='/more'>More</a></div>"
+        "<div style='position:relative'>"
+        "<div style='position:absolute;left:0;top:0;width:40px;height:20px'>First</div>"
+        "<p>Break</p>"
+        "<div style='position:absolute;left:50px;top:0;width:40px;height:20px'>Second</div>"
+        "</div></body>");
+    Budget budget;
+    budget_init(&budget, 16u * 1024u * 1024u);
+    CHECK(budget_install_lexbor(&budget));
+    PocDocument document = {0};
+    ReaderDocumentAnalysis analysis = {0};
+    CHECK(basic_view_of_laid_out_page(&budget, &document, html, used, 0,
+                                      &analysis));
+    lxb_dom_node_t *root = find_direct_reader_root(&document);
+    CHECK(root != NULL
+          && find_attribute_value_within(root, "alt", "Photo 0") != NULL
+          && subtree_contains_text(root, "First")
+          && subtree_contains_text(root, "Break")
+          && subtree_contains_text(root, "Second"));
+    document_destroy(&document);
+    CHECK(budget_uninstall_lexbor(&budget) && budget.current == 0u);
+    return true;
+}
+
 int main(void)
 {
     if (!test_declared_player_page_card()) return 1;
@@ -2955,6 +3187,10 @@ int main(void)
         || !test_basic_keeps_rendered_noscript_images()
         || !test_basic_navigation_and_link_boundaries()
         || !test_basic_block_wrappers_keep_line_breaks()
+        || !test_basic_leaves_out_what_the_page_never_showed()
+        || !test_basic_keeps_the_page_s_words_and_rows_apart()
+        || !test_basic_cards_buttons_and_image_text()
+        || !test_basic_clears_line_text_and_bounds_gallery_scan()
         || !test_basic_view_preserves_actions_without_guessing()
         || !test_extracted_fragment_markers_preserve_empty_targets()
         || !test_basic_anchor_bounds_are_transactional()

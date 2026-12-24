@@ -6,7 +6,7 @@
 
 #include "render/render_internal.h"
 
-#define node_is_descendant document_node_within
+#define node_is_descendant document_flat_node_within
 
 static void overflow_fallback_prepare(const LayoutDocument *layout,
                                       OverflowFallback *fallback)
@@ -90,7 +90,8 @@ static void box_visual_origin(const LayoutDocument *layout,
            ancestry for every stationary box in the allocation-free fallback. */
         if (ancestor->scroll_x == 0 && ancestor->scroll_y == 0) continue;
         if (ancestor == box || ancestor->node == NULL || box->node == NULL
-            || !node_is_descendant(box->node->parent, ancestor->node)) {
+            || !node_is_descendant(document_flat_parent(box->node),
+                                   ancestor->node)) {
             continue;
         }
         *x -= ancestor->scroll_x;
@@ -197,7 +198,8 @@ size_t render_overflow_rounded_clips_moved(const LayoutDocument *layout,
         int radius = overflow_clip_radius(layout, box);
         if (style_border_radius_maximum(radius) <= 0) continue;
         clips[count++] = (RoundedClip) {
-            left, top, right - left, bottom - top, radius
+            left, top, right - left, bottom - top, radius,
+            layout_clip_polygon(layout, radius)
         };
     }
     return count;
@@ -646,7 +648,8 @@ static bool append_cached_rounded_clip(const LayoutDocument *layout,
     int radius = overflow_clip_radius(layout, box);
     if (style_border_radius_maximum(radius) <= 0) return true;
     clips[(*count)++] = (RoundedClip) {
-        left, top, right - left, bottom - top, radius
+        left, top, right - left, bottom - top, radius,
+            layout_clip_polygon(layout, radius)
     };
     return true;
 }
@@ -728,6 +731,12 @@ static uint64_t overflow_fixed_geometry_signature(const TileCache *cache)
                 signature = signature_mix_int(signature, clips[clip].width);
                 signature = signature_mix_int(signature, clips[clip].height);
                 signature = signature_mix_int(signature, clips[clip].radius);
+                /* Another layout's table may hold another outline there. */
+                const uint8_t *outline = (const uint8_t *) clips[clip].polygon;
+                for (size_t at = 0; outline != NULL
+                         && at < sizeof(*clips[clip].polygon); at++)
+                    signature = (signature ^ outline[at])
+                        * UINT64_C(1099511628211);
             }
         }
     }
@@ -1742,7 +1751,8 @@ static const OverflowGeometry *sticky_run_geometry(
             int radius = overflow_clip_radius(layout, box);
             if (style_border_radius_maximum(radius) > 0) {
                 scratch->rounded[scratch->rounded_count++] = (RoundedClip) {
-                    left, top, right - left, bottom - top, radius
+                    left, top, right - left, bottom - top, radius,
+            layout_clip_polygon(layout, radius)
                 };
             }
         }
@@ -2415,7 +2425,9 @@ static void paint_authored_focus_pixel(
         || alpha == 0) return;
     size_t index = (size_t) y * (size_t) viewport_width + (size_t) x;
     frame[index] = alpha == 255u
-        ? rgb565(color) : blend_rgb565(frame[index], color, alpha);
+        ? tilefinch_rgb565_round_u8((color >> 16) & 0xffu,
+                                    (color >> 8) & 0xffu, color & 0xffu)
+        : blend_rgb565(frame[index], color, alpha);
 }
 
 void render_paint_authored_focus_outline(

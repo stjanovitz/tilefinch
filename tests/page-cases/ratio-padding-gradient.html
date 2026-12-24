@@ -1,0 +1,8 @@
+<!doctype html><meta name=viewport content='width=device-width'><style>body{margin:0;font:16px Arial}.o{position:relative;width:100px;padding-top:140%;overflow:hidden;background:#ddd;float:left;margin:2px}.w{position:absolute;top:0;left:0;right:0;bottom:0;overflow:inherit}.g{position:absolute;bottom:0;width:100%;height:100%;background:linear-gradient(transparent,#333)}.i{display:inline-flex;width:100%;height:100%;background:pink}.t{position:absolute;bottom:0;width:100%}p{margin:0}</style>
+<div class=o><div class=w><span class=i></span><div class=g><div class=t><p>ab</p><p>cd</p></div></div></div></div>
+<div class=o><div class=w><div class=i style="display:block"></div><div class=g><div class=t><p>ab</p><p>cd</p></div></div></div></div>
+<div class=o><div class=w><div class=g><div class=t><p>ab</p><p>cd</p></div></div></div></div>
+<div class=o><div class=w><slot><span class=i></span></slot><slot name=x></slot><div class=g><slot><div class=t><p>ab</p><p>cd</p></div></slot></div></div></div>
+<div class=o><div class=w style="overflow:visible"><span class=i></span><div class=g><div class=t><p>ab</p><p>cd</p></div></div></div></div>
+<div class=o><slot></slot><div class=w><span class=i></span><div class=g><div class=t><p>ab</p><p>cd</p></div></div></div></div>
+<script>Object.defineProperty(window,'R',{get:function(){return [].map.call(document.querySelectorAll('.o'),function(o,i){var y=o.getBoundingClientRect();return i+' = '+['.w','.i','.g','.t'].map(function(s){var e=o.querySelector(s);if(!e)return'-';var r=e.getBoundingClientRect();return Math.round(r.top-y.top)+'+'+Math.round(r.height)}).join(' ')}).join('\n')}})</script>

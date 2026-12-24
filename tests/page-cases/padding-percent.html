@@ -1,0 +1,4 @@
+<!doctype html><meta name=viewport content="width=device-width"><style>#root{width:440px;padding:0 5%}.col{padding:0 10% 0 4%}.leaf{width:50%;height:7px;padding:1px 10% 2px 5%}.leaf::before{content:'';display:block;padding-left:10%}</style><div id=root></div>
+<script>var L=[];for(let i=0;i<72;i++){let c=document.createElement('div');c.className='col';let l=document.createElement('div');l.className='leaf';c.append(l);root.append(c);L.push(l)}
+function rd(e){const s=getComputedStyle(e),p=getComputedStyle(e,'::before');return [s.width,s.height,s.padding,s.paddingLeft,s.paddingRight,p.paddingLeft].join()}
+let t=0;for(let k=0;k<6;k++)L.forEach(e=>{t+=rd(e).length});R=t</script>

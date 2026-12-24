@@ -12,7 +12,10 @@
      alias       a vendor spelling stored under `name`, or NULL
      modern      STYLE_MODERN_* bit the modern resolver keys on, or 0
      typography  STYLE_MODERN_TYPOGRAPHY_* sub-bit, or 0
-     presence    layout gate: NONE, MULTICOLUMN, CURSOR or SCROLL
+     presence    layout gate: NONE, MULTICOLUMN, INTRINSIC, ANCHOR, CURSOR
+                 or SCROLL. Layout reads the first three (and column-gap,
+                 in a multicolumn box) off the sheet, not ComputedStyle:
+                 style_layout_reads_property
      validator   suffix of the @supports value check, sparse_supports_<v>
 
    Lookup is a linear, case-insensitive scan in row order. */
@@ -25,6 +28,10 @@
     X("column-count", NULL, 0, 0, MULTICOLUMN, column_count) \
     X("column-width", NULL, 0, 0, MULTICOLUMN, column_width) \
     X("column-gap", NULL, 0, 0, NONE, column_gap) \
+    X("column-rule", NULL, 0, 0, MULTICOLUMN, column_rule) \
+    X("column-rule-width", NULL, 0, 0, MULTICOLUMN, column_rule) \
+    X("column-rule-style", NULL, 0, 0, MULTICOLUMN, column_rule) \
+    X("column-rule-color", NULL, 0, 0, MULTICOLUMN, column_rule) \
     X("break-inside", NULL, 0, 0, NONE, break_inside) \
     X("cursor", NULL, 0, 0, CURSOR, cursor) \
     X("overscroll-behavior", NULL, 0, 0, SCROLL, overscroll_behavior) \
@@ -67,7 +74,8 @@
       STYLE_MODERN_TYPOGRAPHY_KERNING, NONE, font_kerning) \
     X("text-rendering", NULL, STYLE_MODERN_TYPOGRAPHY, \
       STYLE_MODERN_TYPOGRAPHY_TEXT_RENDERING, NONE, text_rendering) \
-    X("contain-intrinsic-size", NULL, 0, 0, NONE, contain_intrinsic_size) \
+    X("contain-intrinsic-size", NULL, 0, 0, INTRINSIC, \
+      contain_intrinsic_size) \
     X("translate", NULL, STYLE_MODERN_TRANSLATE, 0, NONE, translate) \
     X("rotate", NULL, STYLE_MODERN_ROTATE, 0, NONE, rotate) \
     X("scale", NULL, STYLE_MODERN_SCALE, 0, NONE, scale) \

@@ -101,7 +101,9 @@ size_t stylesheet_retained_bytes(const Stylesheet *sheet)
     if (sheet->paint_storage != NULL) {
         paint_bytes = sizeof(*sheet->paint_storage)
             + sheet->paint_storage->capacity
-                * sizeof(*sheet->paint_storage->blocks);
+                * (sizeof(*sheet->paint_storage->blocks)
+                   + STYLE_PAINT_STACK_BLOCK_SIZE
+                       * sizeof(*sheet->paint_storage->hashes));
         for (size_t i = 0; i < sheet->paint_storage->capacity; i++) {
             if (sheet->paint_storage->blocks[i] != NULL) {
                 paint_bytes += STYLE_PAINT_STACK_BLOCK_SIZE
@@ -219,6 +221,19 @@ bool computed_style_has_ancestor_text_underline(const ComputedStyle *style)
 {
     return style != NULL
         && (style->text_decoration_state & STYLE_TEXT_DECORATION_ANCESTOR) != 0;
+}
+
+bool computed_style_declares_text_struck(const ComputedStyle *style)
+{
+    return style != NULL
+        && (style->text_decoration_state & STYLE_TEXT_STRUCK_OWN) != 0;
+}
+
+bool computed_style_text_struck(const ComputedStyle *style)
+{
+    return style != NULL
+        && (style->text_decoration_state
+            & (STYLE_TEXT_STRUCK_OWN | STYLE_TEXT_STRUCK_ANCESTOR)) != 0;
 }
 
 bool computed_style_text_underline_offset(const ComputedStyle *style,

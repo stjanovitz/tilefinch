@@ -55968,10 +55968,92 @@ exception:
     return JS_EXCEPTION;
 }
 
+/* The array when all of its 'len' elements are in compact storage and its
+   length may change, else NULL. A sealed or frozen array is never fast. */
+static JSObject *js_get_compact_array(JSValueConst obj, int64_t len)
+{
+    JSObject *p;
+
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
+        return NULL;
+    p = JS_VALUE_GET_OBJ(obj);
+    if (p->class_id != JS_CLASS_ARRAY || !p->fast_array ||
+        !is_compact_array(p) || p->u.array.count != len ||
+        !(get_shape_prop(p->shape)->flags & JS_PROP_WRITABLE))
+        return NULL;
+    return p;
+}
+
+/* Take 'n' elements out of a compact array at 'at', closing the gap. The
+   caller then sets the length property. */
+static int js_compact_array_remove(JSContext *ctx, JSObject *p,
+                                   uint32_t at, uint32_t n)
+{
+    uint32_t count = p->u.array.count, left = count - n;
+
+    /* The storage may be shared with a string joined from it. */
+    if (expand_compact_array(ctx, p, count))
+        return -1;
+    if (p->compact_short_array) {
+        uint16_t *items = compact_array_shorts(p);
+        memmove(items + at, items + at + n,
+                (size_t)(left - at) * sizeof(*items));
+    } else {
+        uint8_t *items = compact_array_bytes(p);
+        memmove(items + at, items + at + n, left - at);
+        items[left] = '\0';
+    }
+    p->u.array.count = left;
+    compact_array_string(p)->len = left;
+    return 0;
+}
+
+static void js_reverse_items(uint8_t *items, size_t size, uint32_t count)
+{
+    uint8_t item[sizeof(JSValue)], *low = items;
+    uint8_t *high = items + size * count;
+
+    for (count /= 2; count != 0; count--, low += size) {
+        high -= size;
+        memcpy(item, low, size);
+        memcpy(low, high, size);
+        memcpy(high, item, size);
+    }
+}
+
+/* Move the last 'n' elements of a fast array, just appended (so its storage
+   is its own), to the front. */
+static void js_fast_array_rotate(JSObject *p, uint32_t n)
+{
+    uint8_t moved[8 * sizeof(JSValue)], *items;
+    uint32_t head = p->u.array.count - n;
+    size_t size = 1;
+
+    if (!is_compact_array(p)) {
+        items = (uint8_t *)p->u.array.u.values;
+        size = sizeof(JSValue);
+    } else if (p->compact_short_array) {
+        items = (uint8_t *)compact_array_shorts(p);
+        size = sizeof(uint16_t);
+    } else {
+        items = compact_array_bytes(p);
+    }
+    if (n <= 8) {
+        memcpy(moved, items + head * size, n * size);
+        memmove(items + n * size, items, head * size);
+        memcpy(items, moved, n * size);
+    } else {
+        js_reverse_items(items, size, head);
+        js_reverse_items(items + head * size, size, n);
+        js_reverse_items(items, size, head + n);
+    }
+}
+
 static JSValue js_array_pop(JSContext *ctx, JSValueConst this_val,
                             int argc, JSValueConst *argv, int shift)
 {
     JSValue obj, res = JS_UNDEFINED;
+    JSObject *compact;
     int64_t len, newLen;
     JSValue *arrp;
     uint32_t count32;
@@ -55993,6 +56075,12 @@ static JSValue js_array_pop(JSContext *ctx, JSValueConst this_val,
                 res = arrp[count32 - 1];
                 p->u.array.count--;
             }
+        } else if ((compact = js_get_compact_array(obj, len)) != NULL) {
+            uint32_t at = shift ? 0 : (uint32_t)newLen;
+            res = compact_array_value(ctx, compact, at);
+            if (JS_IsException(res) ||
+                js_compact_array_remove(ctx, compact, at, 1))
+                goto exception;
         } else {
             if (shift) {
                 res = JS_GetPropertyInt64(ctx, obj, 0);
@@ -56028,13 +56116,22 @@ static JSValue js_array_push(JSContext *ctx, JSValueConst this_val,
     int i;
     int64_t len, from, newLen;
 
-    if (likely(JS_VALUE_GET_TAG(this_val) == JS_TAG_OBJECT && !unshift)) {
+    if (likely(JS_VALUE_GET_TAG(this_val) == JS_TAG_OBJECT)) {
         JSObject *p = JS_VALUE_GET_OBJ(this_val);
         if (likely(p->class_id == JS_CLASS_ARRAY && p->fast_array &&
                    can_extend_fast_array(p) &&
                    JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT &&
                    JS_VALUE_GET_INT(p->prop[0].u.value) == p->u.array.count &&
-                   (get_shape_prop(p->shape)->flags & JS_PROP_WRITABLE) != 0)) {
+                   (get_shape_prop(p->shape)->flags & JS_PROP_WRITABLE) != 0 &&
+                   (!unshift || p->u.array.count + argc <= INT32_MAX))) {
+            if (unshift) {
+                /* The append below picks the storage; nothing can observe
+                   the elements before they are moved into place. */
+                JSValue ret = js_array_push(ctx, this_val, argc, argv, 0);
+                if (argc > 0 && !JS_IsException(ret))
+                    js_fast_array_rotate(p, argc);
+                return ret;
+            }
             /* fast case */
             uint32_t new_len;
             new_len = p->u.array.count + argc;
@@ -56352,7 +56449,7 @@ static JSValue js_array_splice(JSContext *ctx, JSValueConst this_val,
     int64_t len, start, k, final, n, del_count, new_len;
     int kPresent;
     uint32_t i, item_count;
-    JSObject *p;
+    JSObject *p, *compact;
     
     arr = JS_UNDEFINED;
     obj = JS_ToObject(ctx, this_val);
@@ -56444,7 +56541,12 @@ static JSValue js_array_splice(JSContext *ctx, JSValueConst this_val,
         if (JS_SetProperty(ctx, arr, JS_ATOM_length, JS_NewInt64(ctx, n)) < 0)
             goto exception;
         
-        if (item_count != del_count) {
+        if (item_count < del_count &&
+            (compact = js_get_compact_array(obj, len)) != NULL) {
+            if (js_compact_array_remove(ctx, compact, start + item_count,
+                                        del_count - item_count))
+                goto exception;
+        } else if (item_count != del_count) {
             if (JS_CopySubArray(ctx, obj, start + item_count,
                                 start + del_count, len - (start + del_count),
                                 item_count <= del_count ? +1 : -1) < 0)
@@ -65012,9 +65114,10 @@ int JS_AddIntrinsicProxy(JSContext *ctx)
     if (JS_SetPropertyFunctionList(ctx, obj1, js_proxy_funcs,
                                    countof(js_proxy_funcs)))
         goto fail;
+    /* takes obj1, also when it fails */
     if (JS_DefinePropertyValueStr(ctx, ctx->global_obj, "Proxy",
                                   obj1, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0)
-        goto fail;
+        return -1;
     return 0;
  fail:
     JS_FreeValue(ctx, obj1);

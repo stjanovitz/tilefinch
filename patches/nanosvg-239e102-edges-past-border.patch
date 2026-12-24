@@ -1,0 +1,21 @@
+diff --git a/src/nanosvgrast.h b/src/nanosvgrast.h
+--- a/src/nanosvgrast.h
++++ b/src/nanosvgrast.h
+@@ -880,13 +880,12 @@
+ }
+ 
+ 
+-// In integer arithmetic (the double version cost five software
+-// floating-point calls per active edge per subsample row on PSP); the same
+-// value for every width.
++// Far past any bitmap, not at its border: an edge that starts or passes beyond
++// the right side has to come back into view where it really crosses it.
+ static int nsvg__fixedLimit(const NSVGrasterizer* r)
+ {
+-	long long viewport = ((long long)r->width + 2) * NSVG__FIX;
+-	return viewport < INT_MAX / 4 ? (int)viewport : INT_MAX / 4;
++	(void)r;
++	return INT_MAX / 4;
+ }
+ 
+ static int nsvg__boundedFixed(float value, int limit)

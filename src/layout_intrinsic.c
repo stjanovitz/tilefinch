@@ -4,6 +4,8 @@
    layout all measure through it. */
 
 #include "layout_internal.h"
+#include "layout_block_internal.h"
+#include "tilefinch_compiler.h"
 
 #include <ctype.h>
 #include <string.h>
@@ -12,6 +14,29 @@ static int intrinsic_text_width_impl(LayoutContext *context,
                                      lxb_dom_node_t *node,
                                      const ComputedStyle *parent, int limit,
                                      bool include_positioned_root);
+
+/* Options measured for the width of one menu list. */
+#define INTRINSIC_SELECT_NODE_LIMIT 1024u
+
+/* A grid item's max- or min-content margin-box width. */
+int intrinsic_item_width(LayoutContext *context, const FlatItem *item,
+                         int limit, bool minimum)
+{
+    if (item->generated_pseudo == PSEUDO_NONE)
+        return minimum
+            ? intrinsic_min_text_width(context, item->node,
+                                       &item->parent_style, limit)
+            : intrinsic_text_width(context, item->node, &item->parent_style,
+                                   limit);
+    int width = generated_inline_pseudo_width(
+        context, item->node, &item->parent_style, item->generated_pseudo,
+        NULL);
+    if (minimum && !item->style.has_width)
+        width = layout_add_coordinate(width, layout_subtract_coordinate(
+            layout_generated_flex_width(context, item, true),
+            layout_generated_flex_width(context, item, false)));
+    return width < 0 ? 0 : width < limit ? width : limit;
+}
 
 int grid_item_minimum_contribution(
     LayoutContext *context, const FlatItem *item, int available,
@@ -39,11 +64,15 @@ int grid_item_minimum_contribution(
            non-scrollable item that does not span multiple tracks including
            a flexible one. In every other case auto resolves to zero. */
         if (scrollable || spans_flexible_track) return 0;
-        return intrinsic_min_text_width(
-            context, item->node, &item->parent_style, available);
+        return intrinsic_item_width(context, item, available, true);
     }
     int margins = resolved.margin.left + resolved.margin.right;
-    int minimum = constrain_border_box_width(
+    int minimum = item->generated_pseudo != PSEUDO_NONE
+        ? style_minimum_width(context->sheet, &resolved, available) + margins
+            + (resolved.box_sizing_border_box ? 0
+               : resolved.padding.left + resolved.padding.right
+                 + resolved.border.left + resolved.border.right)
+        : constrain_border_box_width(
         context, item->node, &item->parent_style, &resolved,
         available, 0, NULL) + margins;
     return minimum > 0 ? minimum : 0;
@@ -147,6 +176,37 @@ static bool intrinsic_grid_track_widths(
         if (columns < 1) columns = 1;
     }
 
+    /* Items flowing into columns make as many as they need, as in
+       layout_block_grid. */
+    if (column_override <= 0
+        && computed_style_grid_auto_flow_column(container_style)) {
+        GridPlacementState probe;
+        grid_placement_init(&probe, GRID_TRACK_LIMIT, rows, container_style);
+        probe.explicit_columns = (uint8_t) explicit_columns;
+        probe.explicit_rows = (uint8_t) rows;
+        probe.column_origin = (uint8_t) column_origin;
+        if (locked_items
+            && !grid_placement_reserve(
+                   &probe, context, container, container_style, &order,
+                   intrinsic_grid_resolve_placement, &scan, &item)) {
+            flex_order_plan_destroy(&order);
+            return false;
+        }
+        size_t flow_visits = 0;
+        flex_iterator_init(&scan, context, container, container_style, &order);
+        while (flow_visits++ < GRID_PLACEMENT_ROW_LIMIT * GRID_TRACK_LIMIT
+               && flex_iterator_next(&scan, &item)) {
+            intrinsic_grid_resolve_placement(
+                context, container, container_style, &item.style);
+            if (item.style.out_of_flow || item.style.fixed_position) continue;
+            GridItemPlacement area;
+            (void) grid_place_item(&probe, &item.style, &area);
+            int past = area.column + area.column_span;
+            if (past > columns) columns = past;
+        }
+        if (columns > GRID_TRACK_LIMIT) columns = GRID_TRACK_LIMIT;
+    }
+
     uint8_t types[GRID_TRACK_LIMIT] = {0};
     int gap = computed_style_resolve_gap(container_style->gap, limit);
     for (int column = 0; column < columns; column++) {
@@ -181,7 +241,15 @@ static bool intrinsic_grid_track_widths(
                 (unsigned) explicit_column);
         types[column] = type;
         widths[column] = (floor & GRID_TRACK_PERCENT_MINIMUM) ? 0 : (int) floor;
-        if (type == GRID_TRACK_FIXED && (int) value > widths[column]) {
+        /* minmax(0, <length>) can shrink to its floor. */
+        if (type == GRID_TRACK_FIXED && (int) value > widths[column]
+            && !(minimum_phase
+                 && stylesheet_grid_track_bounded(
+                     context->sheet, container_style, false,
+                     (unsigned) explicit_column)
+                 && !stylesheet_grid_track_automatic_minimum(
+                     context->sheet, container_style, false,
+                     (unsigned) explicit_column))) {
             widths[column] = (int) value;
         }
         /* Intrinsic percentage tracks are cyclic and therefore automatic.
@@ -204,11 +272,15 @@ static bool intrinsic_grid_track_widths(
     }
     if (used_columns != NULL) *used_columns = columns;
     flex_iterator_init(&scan, context, container, container_style, &order);
-    size_t visits = 0;
+    const GridPlacementState first_placement = placement;
+    GridSpanOrder spans = {.current = 1};
     bool success = true;
-    while (flex_iterator_next(&scan, &item)) {
-        if (++visits > GRID_PLACEMENT_ROW_LIMIT * GRID_TRACK_LIMIT
-            || !layout_cooperate(context, item.node)) {
+    while ((spans.visits++ < GRID_PLACEMENT_ROW_LIMIT * GRID_TRACK_LIMIT
+            && flex_iterator_next(&scan, &item))
+           || grid_next_span_pass(
+                  &spans, context, container, container_style, &order,
+                  &first_placement, &placement, &scan, &item)) {
+        if (!layout_cooperate(context, item.node)) {
             success = !context->cancelled;
             break;
         }
@@ -224,8 +296,9 @@ static bool intrinsic_grid_track_widths(
         if (start < 0 || start >= columns) continue;
         if (span < 1) span = 1;
         if (span > columns - start) span = columns - start;
+        if (!grid_span_is_due(&spans, start, span, types)) continue;
 
-        if (!item.anonymous_text
+        if (!item.anonymous_text && item.generated_pseudo == PSEUDO_NONE
             && computed_style_grid_subgrid_columns(&item.style)) {
             int local[GRID_TRACK_LIMIT] = {0};
             int local_rows = computed_style_grid_subgrid_rows(&item.style)
@@ -271,20 +344,23 @@ static bool intrinsic_grid_track_widths(
         int contribution = minimum_phase
             ? grid_item_minimum_contribution(
                 context, &item, limit, start, span, types)
-            : intrinsic_text_width(
-                context, item.node, &item.parent_style, limit);
+            : intrinsic_item_width(context, &item, limit, false);
         int occupied = gap * (span - 1);
         int eligible = 0;
         for (int offset = 0; offset < span; offset++) {
             occupied += widths[start + offset];
-            if (types[start + offset] != GRID_TRACK_FIXED) eligible++;
+            if (spans.flexible ? types[start + offset] == GRID_TRACK_FLEX
+                               : types[start + offset] != GRID_TRACK_FIXED)
+                eligible++;
         }
         int extra = contribution - occupied;
         while (extra > 0 && eligible > 0) {
             int share = extra / eligible;
             if (share < 1) share = 1;
             for (int offset = 0; offset < span && extra > 0; offset++) {
-                if (types[start + offset] == GRID_TRACK_FIXED) continue;
+                if (spans.flexible
+                    ? types[start + offset] != GRID_TRACK_FLEX
+                    : types[start + offset] == GRID_TRACK_FIXED) continue;
                 int addition = share < extra ? share : extra;
                 widths[start + offset] += addition;
                 extra -= addition;
@@ -487,9 +563,54 @@ static void intrinsic_cache_put(LayoutContext *context,
     }
 }
 
-int intrinsic_replaced_width(
+/* The content height a percentage height of a child of `parent` resolves
+   against while widths are being measured: the nearest definite height
+   above, through ancestors whose own heights are percentages of it and
+   inline ones a block sits in. 0: the height is not definite. */
+TILEFINCH_OUT_OF_LINE
+static int intrinsic_percent_height_basis(LayoutContext *context,
+                                          lxb_dom_node_t *node,
+                                          const ComputedStyle *parent)
+{
+    enum { CHAIN_LIMIT = 8 };
+    struct { int32_t height; int edges; } percent[CHAIN_LIMIT];
+    size_t count = 0;
+    ComputedStyle style = *parent;
+    lxb_dom_node_t *at = document_flat_parent(node);
+    for (size_t level = 0; at != NULL && level < 2u * CHAIN_LIMIT; level++) {
+        if (style.display != DISPLAY_INLINE
+            && style.display != DISPLAY_CONTENTS) {
+            if (!style.has_height) return 0;
+            int edges = style.box_sizing_border_box
+                ? style.padding.top + style.padding.bottom
+                    + style.border.top + style.border.bottom : 0;
+            if (!style.height_percent) {
+                int height = style_pixel_height(context->sheet, &style, 0)
+                             - edges;
+                while (count != 0 && height > 0) {
+                    count--;
+                    height = resolve_declared_length(
+                        context->sheet, percent[count].height, true, height)
+                        - percent[count].edges;
+                }
+                return height > 0 ? height : 0;
+            }
+            if (count == CHAIN_LIMIT) return 0;
+            percent[count].height = style.height;
+            percent[count++].edges = edges;
+        }
+        at = document_flat_parent(at);
+        if (at == NULL || !layout_ancestor_style(context, at, &style))
+            return 0;
+    }
+    return 0;
+}
+
+/* `available`: the width a ratio-only picture fills, or 0 while a width is
+   measured from content, when such a picture has none and -1 is returned. */
+static int intrinsic_replaced_width_within(
     LayoutContext *context, lxb_dom_node_t *node,
-    const ComputedStyle *parent, const ComputedStyle *style)
+    const ComputedStyle *parent, const ComputedStyle *style, int available)
 {
     if (context == NULL || node == NULL || style == NULL) return 0;
     LayoutReplacedInfo replaced;
@@ -512,14 +633,9 @@ int intrinsic_replaced_width(
     bool fallback_dimensions = replaced.fallback_dimensions;
     int height_basis = natural_width;
     bool definite_height = !style->height_percent;
-    if (style->height_percent && parent != NULL
-        && parent->has_height && !parent->height_percent
-        && (parent->display == DISPLAY_GRID
-            || parent->display == DISPLAY_INLINE_GRID)) {
-        height_basis = style_pixel_height(context->sheet, parent, natural_width);
-        if (parent->box_sizing_border_box)
-            height_basis -= parent->padding.top + parent->padding.bottom
-                + parent->border.top + parent->border.bottom;
+    if (style->height_percent && style->has_height && !style->has_width
+        && parent != NULL && natural_width > 0) {
+        height_basis = intrinsic_percent_height_basis(context, node, parent);
         definite_height = height_basis > 0;
     }
     if (!fallback_dimensions && !style->has_width && style->has_height
@@ -541,6 +657,11 @@ int intrinsic_replaced_width(
                     natural_width, height, natural_height);
             natural_height = height;
         }
+    } else if (replaced.ratio_only && !style->has_width) {
+        if (available <= 0) return -1;
+        natural_height = layout_scale_dimension(
+            natural_height, available, natural_width);
+        natural_width = available;
     }
     /* Transfer a definite cross-axis min/max through the intrinsic ratio
        before flex/grid distributes inline size. Clamping only in the child
@@ -577,6 +698,53 @@ int intrinsic_replaced_width(
     return natural_width;
 }
 
+int intrinsic_replaced_width(LayoutContext *context, lxb_dom_node_t *node,
+                             const ComputedStyle *parent,
+                             const ComputedStyle *style)
+{
+    return intrinsic_replaced_width_within(context, node, parent, style, 0);
+}
+
+int layout_ratio_only_item_width(LayoutContext *context, lxb_dom_node_t *node,
+                                 const ComputedStyle *parent,
+                                 const ComputedStyle *style, int available)
+{
+    if (style->has_width || style->width_max_content
+        || !(style->generated_image || layout_replaced_element_tag(node)))
+        return 0;
+    LayoutReplacedInfo replaced;
+    layout_replaced_info(context, node, style, &replaced);
+    if (!replaced.ratio_only) return 0;
+    int edges = style->padding.left + style->padding.right
+                + style->border.left + style->border.right
+                + style->margin.left + style->margin.right;
+    if (available <= edges) return 0;
+    return edges + intrinsic_replaced_width_within(
+        context, node, parent, style, available - edges);
+}
+
+__attribute__((noinline))
+static int own_margin_extra(LayoutContext *context, lxb_dom_node_t *node,
+                            const ComputedStyle *parent,
+                            const ComputedStyle *used)
+{
+    ComputedStyle counted = layout_style_for_node(context, node, parent);
+    if (!counted.margin_left_percent && !counted.margin_right_percent)
+        return 0;
+    resolve_margin(context->sheet, &counted, 0);
+    return used->margin.left + used->margin.right
+        - counted.margin.left - counted.margin.right;
+}
+
+int layout_own_margin_extra(LayoutContext *context, lxb_dom_node_t *node,
+                            const ComputedStyle *parent,
+                            const ComputedStyle *used)
+{
+    return !context->sheet->percent_margins || node == NULL
+            || node->type != LXB_DOM_NODE_TYPE_ELEMENT ? 0
+        : own_margin_extra(context, node, parent, used);
+}
+
 int intrinsic_text_width(LayoutContext *context, lxb_dom_node_t *node,
                                 const ComputedStyle *parent, int limit)
 {
@@ -611,6 +779,7 @@ int intrinsic_min_text_width_ignoring_own_width(
         context, node, parent, limit, true);
 }
 
+__attribute__((noinline))
 static int constrain_intrinsic_outer_width(
     LayoutContext *context, lxb_dom_node_t *node,
     const ComputedStyle *parent, const ComputedStyle *style,
@@ -619,6 +788,15 @@ static int constrain_intrinsic_outer_width(
     int margins = style->margin.left + style->margin.right;
     int border_box = outer_width - margins;
     if (border_box < 0) border_box = 0;
+    ComputedStyle cyclic;
+    if (style->min_width_percent && !style->min_width_auto) {
+        /* A percentage of a width that depends on this one is zero (CSS
+           Sizing 5.2.1). `limit` is no basis: it may be unbounded. */
+        cyclic = *style;
+        cyclic.min_width = style_minimum_width(context->sheet, style, 0);
+        cyclic.min_width_percent = false;
+        style = &cyclic;
+    }
     border_box = constrain_border_box_width(
         context, node, parent, style, limit, border_box, NULL);
     int constrained = border_box + margins;
@@ -648,6 +826,36 @@ int intrinsic_positioned_width(LayoutContext *context,
             false, width, context->counter_reads != counter_reads);
     }
     return width;
+}
+
+/* What a flex item adds to its row's own width: an item that cannot shrink
+   adds at least its basis, one that cannot grow at most that (CSS Flexbox
+   9.9.1). */
+static TILEFINCH_OUT_OF_LINE int intrinsic_flex_item_width(
+    LayoutContext *context, const FlatItem *item, int limit, int width)
+{
+    const ComputedStyle *style = &item->style;
+    if (style->flex_basis < 0 || style->flex_basis >= STYLE_LENGTH_FIT_CONTENT
+        || (style->flex_grow != 0 && style->flex_shrink != 0)) return width;
+    int basis = resolve_declared_length(
+        context->sheet, style->flex_basis, false, 0);
+    ComputedStyle used = *style;
+    resolve_padding(context->sheet, &used, 0);
+    resolve_margin(context->sheet, &used, 0);
+    basis = layout_add_coordinate(basis,
+                                  used.margin.left + used.margin.right);
+    if (!style->box_sizing_border_box)
+        basis = layout_add_coordinate(basis,
+            used.padding.left + used.padding.right
+                + style->border.left + style->border.right);
+    int adjusted = width;
+    if (style->flex_grow == 0 && adjusted > basis) adjusted = basis;
+    if (style->flex_shrink == 0 && adjusted < basis) adjusted = basis;
+    if (adjusted == width) return width;
+    int minimum = flex_child_row_minimum(context, item, limit, false);
+    if (adjusted < minimum) adjusted = minimum;
+    return constrain_intrinsic_outer_width(
+        context, item->node, &item->parent_style, &used, limit, adjusted);
 }
 
 static bool intrinsic_text_has_visible_character(
@@ -685,6 +893,79 @@ static bool intrinsic_has_generated_inline_text(
     return false;
 }
 
+/* The width a block needs with the floats before it on its line. One that
+   starts a formatting context sits between them, its margins overlapping
+   them; any other runs underneath. */
+static TILEFINCH_OUT_OF_LINE int intrinsic_block_beside_floats(
+    const LayoutContext *context, const ComputedStyle *child, int width,
+    int left, int right)
+{
+    int floats = layout_add_coordinate(left, right);
+    if (!block_establishes_formatting_context(child))
+        return width > floats ? width : floats;
+    ComputedStyle used = *child;
+    resolve_margin(context->sheet, &used, 0);
+    int start = used.margin.left > 0 ? used.margin.left : 0;
+    int end = used.margin.right > 0 ? used.margin.right : 0;
+    if (left > start) width = layout_add_coordinate(width, left - start);
+    if (right > end) width = layout_add_coordinate(width, right - end);
+    return width;
+}
+
+typedef enum {
+    INTRINSIC_GENERATED_PLAIN,
+    /* A box of its own on the line: the space beside it in the source is
+       kept as it is beside a picture. */
+    INTRINSIC_GENERATED_ATOMIC,
+    /* Text that does not itself begin with a space. */
+    INTRINSIC_GENERATED_TEXT,
+    INTRINSIC_GENERATED_FLOAT_LEFT,
+    INTRINSIC_GENERATED_FLOAT_RIGHT
+} IntrinsicGenerated;
+
+static IntrinsicGenerated intrinsic_generated_kind(
+    LayoutContext *context, lxb_dom_node_t *node,
+    const ComputedStyle *style, PseudoElement pseudo)
+{
+    ComputedStyle generated =
+        layout_style_for_pseudo(context, node, pseudo, style);
+    if (!generated.generated_content || generated.hidden
+        || generated.out_of_flow || generated.fixed_position)
+        return INTRINSIC_GENERATED_PLAIN;
+    if (generated.float_mode != FLOAT_NONE)
+        return generated.float_mode == FLOAT_LEFT
+            ? INTRINSIC_GENERATED_FLOAT_LEFT : INTRINSIC_GENERATED_FLOAT_RIGHT;
+    if (generated.display == DISPLAY_INLINE_BLOCK
+        || generated.display == DISPLAY_INLINE_FLEX
+        || generated.display == DISPLAY_INLINE_GRID
+        || (generated.display == DISPLAY_INLINE && generated.generated_image))
+        return INTRINSIC_GENERATED_ATOMIC;
+    return generated.display == DISPLAY_INLINE
+        && intrinsic_text_has_visible_character(
+               generated.generated_text, generated.generated_text_length)
+        && !isspace((unsigned char) generated.generated_text[0])
+        ? INTRINSIC_GENERATED_TEXT : INTRINSIC_GENERATED_PLAIN;
+}
+
+/* The width of the space between two runs of one line. */
+static int intrinsic_space_width(const LayoutContext *context,
+                                 const ComputedStyle *style)
+{
+    const FontFace *face = font_context_face_at_weight(
+        context->fonts, context->web_fonts, style->font_family,
+        style->font_italic, style_uses_bold_face(style),
+        computed_style_font_weight(style));
+    int fixed = font_text_width_for_family_at_size_fixed(
+        face,
+        font_context_metric_family(
+            context->web_fonts, style->font_family, face),
+        " ", 1, computed_style_font_size_fixed(style),
+        style_uses_synthetic_weight(
+            context->fonts, context->web_fonts, style, face),
+        style_uses_bold_face(style));
+    return fixed < 0 ? 6 * style->font_scale : layout_fixed_ceil(fixed);
+}
+
 static bool intrinsic_wraps_single_atomic(
     LayoutContext *context, lxb_dom_node_t *node,
     const ComputedStyle *parent)
@@ -714,6 +995,44 @@ static bool intrinsic_wraps_single_atomic(
         if (!found) return false;
     }
     return found;
+}
+
+/* What an inline element's content puts at its two ends: a blank there
+   collapses with its neighbors' blanks into one space. */
+typedef struct {
+    bool visible, leading_space, trailing_space, started;
+} IntrinsicInlineEdges;
+
+static void intrinsic_inline_edges(lxb_dom_node_t *node, unsigned depth,
+                                   unsigned *budget,
+                                   IntrinsicInlineEdges *edges)
+{
+    for (lxb_dom_node_t *child = document_flat_first_child(node);
+         child != NULL && *budget != 0;
+         child = document_flat_next_sibling(child)) {
+        --*budget;
+        if (child->type == LXB_DOM_NODE_TYPE_TEXT) {
+            size_t length = 0;
+            const char *text = layout_text_data(child, &length);
+            if (text == NULL || length == 0) continue;
+            if (!edges->started)
+                edges->leading_space = isspace((unsigned char) text[0]);
+            edges->started = true;
+            edges->trailing_space = isspace((unsigned char) text[length - 1]);
+            edges->visible = edges->visible
+                || intrinsic_text_has_visible_character(text, length);
+        } else if (child->type == LXB_DOM_NODE_TYPE_ELEMENT) {
+            if (document_node_is_tag(child, LXB_TAG_IMG)
+                || document_node_is_tag(child, LXB_TAG_SVG)
+                || document_node_is_tag(child, LXB_TAG_VIDEO)
+                || document_node_is_tag(child, LXB_TAG_AUDIO)) {
+                edges->started = true;
+                edges->trailing_space = false;
+            } else if (depth != 0) {
+                intrinsic_inline_edges(child, depth - 1u, budget, edges);
+            }
+        }
+    }
 }
 
 /* The max-content width of one run of text in `parent`'s font, measured
@@ -878,6 +1197,37 @@ static int intrinsic_string_max_width(LayoutContext *context,
     return maximum_width;
 }
 
+/* A menu list is as wide as its widest option, chosen or not (HTML 15.5.16),
+   so that choosing another does not resize it. */
+static __attribute__((noinline)) int intrinsic_select_width(
+    LayoutContext *context, lxb_dom_node_t *select,
+    const ComputedStyle *style, int limit)
+{
+    int widest = 0;
+    unsigned visited = 0;
+    for (lxb_dom_node_t *at = select->first_child;
+         at != NULL && visited++ < INTRINSIC_SELECT_NODE_LIMIT;) {
+        if (document_node_is_tag(at, LXB_TAG_OPTION)) {
+            size_t length = 0;
+            const char *text = document_attribute(at, "label", &length);
+            if (text == NULL || length == 0)
+                text = at->first_child == NULL
+                    || at->first_child->type != LXB_DOM_NODE_TYPE_TEXT ? NULL
+                    : layout_text_data(at->first_child, &length);
+            int width = text == NULL ? 0 : intrinsic_string_max_width(
+                context, NULL, text, length, style, limit);
+            if (width > widest) widest = width;
+        } else if (document_node_is_tag(at, LXB_TAG_OPTGROUP)
+                   && at->first_child != NULL) {
+            at = at->first_child;
+            continue;
+        }
+        while (at != select && at->next == NULL) at = at->parent;
+        at = at == select ? NULL : at->next;
+    }
+    return widest;
+}
+
 /* An <img> that lays out as its alt text (layout_inline.c: no image, no
    definite box, no reserved ratio box, not a zero-width spacer) contributes
    that text's widths, so a shrink-to-fit or flex ancestor sizes around the
@@ -905,6 +1255,44 @@ static const char *intrinsic_image_alt_text(lxb_dom_node_t *node,
     return alt != NULL && *length != 0 ? alt : NULL;
 }
 
+bool layout_indent_negative(const LayoutContext *context,
+                            const ComputedStyle *style)
+{
+    int indent = 0;
+    return style->text_indent != 0
+        && style_length_resolve(context->sheet, style->text_indent, 0, &indent)
+        && indent < 0;
+}
+
+/* Whether an element's content starts a line of its own, as an inline
+   item of a flex or grid container does. */
+static bool intrinsic_starts_line(const ComputedStyle *style,
+                                  const ComputedStyle *parent)
+{
+    if (style->display == DISPLAY_CONTENTS) return false;
+    return style->display != DISPLAY_INLINE
+        || style->float_mode != FLOAT_NONE
+        || (parent != NULL && (parent->display == DISPLAY_FLEX
+                || parent->display == DISPLAY_INLINE_FLEX
+                || parent->display == DISPLAY_GRID
+                || parent->display == DISPLAY_INLINE_GRID));
+}
+
+/* The width of a finished line whose start a negative text-indent pulled
+   back. Only the first line that has content is pulled. */
+static int intrinsic_pull_line(int width, int *pull)
+{
+    if (width <= 0) return width;
+    width = width > *pull ? width - *pull : 0;
+    *pull = 0;
+    return width;
+}
+
+/* Content that already fills `limit` ends its box's measurement early, but
+   the box's own maximum still caps what it contributes. */
+#define INTRINSIC_FULL_WIDTH() constrain_intrinsic_outer_width( \
+    context, node, parent, &style, limit, limit)
+
 static int intrinsic_text_width_impl(LayoutContext *context,
                                      lxb_dom_node_t *node,
                                      const ComputedStyle *parent, int limit,
@@ -929,6 +1317,7 @@ static int intrinsic_text_width_impl(LayoutContext *context,
      * components survive when resolved against a zero percentage basis.
      */
     resolve_padding(context->sheet, &style, 0);
+    resolve_margin(context->sheet, &style, 0);
     if (style.display == DISPLAY_NONE
         || style.display == DISPLAY_TABLE_COLUMN
         || style.hidden
@@ -955,7 +1344,8 @@ static int intrinsic_text_width_impl(LayoutContext *context,
     if (style.generated_image || layout_replaced_element_tag(node)) {
         int replaced_width = intrinsic_replaced_width(
             context, node, parent, &style);
-        if (replaced_width > 0) {
+        if (replaced_width != 0) {
+            if (replaced_width < 0) replaced_width = 0;
             int width = replaced_width + style.padding.left
                         + style.padding.right
                         + style.border.left + style.border.right
@@ -973,7 +1363,7 @@ static int intrinsic_text_width_impl(LayoutContext *context,
         return intrinsic_string_max_width(
             context, NULL, alt, alt_length, &alt_style, limit);
     }
-    int control_width = layout_control_default_width(node);
+    int control_width = layout_control_default_width(node, &style);
     if (control_width > 0
         && ((style.appearance & STYLE_APPEARANCE_MASK) != APPEARANCE_NONE
             || document_node_is_tag(node, LXB_TAG_TEXTAREA)
@@ -985,6 +1375,15 @@ static int intrinsic_text_width_impl(LayoutContext *context,
         control_width += style.margin.left + style.margin.right;
         return constrain_intrinsic_outer_width(
             context, node, parent, &style, limit, control_width);
+    }
+    if (document_node_is_tag(node, LXB_TAG_SELECT)) {
+        int width = layout_add_coordinate(
+            intrinsic_select_width(context, node, &style, limit),
+            style.margin.left + style.margin.right + style.padding.left
+                + style.padding.right + style.border.left
+                + style.border.right);
+        return constrain_intrinsic_outer_width(
+            context, node, parent, &style, limit, width);
     }
     /* A fixed-layout percentage-width table has a definite percentage basis
        when measured as a flex item's max-content contribution.  Retaining
@@ -1004,6 +1403,7 @@ static int intrinsic_text_width_impl(LayoutContext *context,
     if (style.display == DISPLAY_TABLE) {
         /* A table contributes the combined column widths, not just the
            widest cell encountered by the ordinary block-child walker. */
+        table_collapse_outer_edges(context, node, &style);
         int width = table_intrinsic_width(context, node, &style, limit);
         width = layout_add_coordinate(
             width, style.margin.left + style.margin.right);
@@ -1043,6 +1443,16 @@ static int intrinsic_text_width_impl(LayoutContext *context,
         context, node, &style, PSEUDO_BEFORE, &before_block);
     int block_width = before_block ? inline_width : 0;
     if (before_block) inline_width = 0;
+    IntrinsicGenerated before_kind = inline_width > 0
+        && !layout_generates_items(&style)
+        ? intrinsic_generated_kind(context, node, &style, PSEUDO_BEFORE)
+        : INTRINSIC_GENERATED_PLAIN;
+    int float_left_width = 0, float_right_width = 0;
+    if (before_kind >= INTRINSIC_GENERATED_FLOAT_LEFT) {
+        *(before_kind == INTRINSIC_GENERATED_FLOAT_LEFT
+              ? &float_left_width : &float_right_width) = inline_width;
+        inline_width = 0;
+    }
     size_t horizontal_flex_items = 0;
     /* Flex layout promotes the children of display:contents wrappers to
        flex items. Intrinsic sizing must walk that same flattened sequence:
@@ -1062,6 +1472,10 @@ static int intrinsic_text_width_impl(LayoutContext *context,
                 ? generated_inline_pseudo_width(context, node, &style,
                                                  item.generated_pseudo, NULL)
                 : intrinsic_text_width(context, item.node, &item.parent_style, limit);
+            if (item.style.has_flex_basis && !item.style.flex_basis_percent
+                && item.generated_pseudo == PSEUDO_NONE)
+                item_width = intrinsic_flex_item_width(context, &item, limit,
+                                                       item_width);
             /* An empty item has a zero max-content contribution, but it
                still occupies a position in the flex sequence and therefore
                contributes a gap beside the next item. */
@@ -1070,7 +1484,7 @@ static int intrinsic_text_width_impl(LayoutContext *context,
                 ? 0 : computed_style_resolve_gap(style.gap, limit);
             if (inline_width > limit - gap
                 || inline_width + gap > limit - item_width) {
-                return limit;
+                return INTRINSIC_FULL_WIDTH();
             }
             inline_width += gap + item_width;
             horizontal_flex_items++;
@@ -1088,14 +1502,35 @@ static int intrinsic_text_width_impl(LayoutContext *context,
        narrower than the line they must hold, wrapping their last inline
        piece internally. */
     int first_line_indent = 0;
-    if (style.display != DISPLAY_INLINE && style.display != DISPLAY_CONTENTS) {
+    /* A negative indent pulls the first line's start back over its text, so
+       it shortens that line once the line's whole width is known. */
+    int first_line_pull = 0;
+    if (intrinsic_starts_line(&style, parent)) {
         /* Cyclic percentage indentation contributes zero to intrinsic
-           sizing; a positive fixed component still occupies the first
-           formatted line. Inline descendants inherit text-indent without
-           starting another line, so they must not charge it again. */
+           sizing; a fixed component still moves the first formatted line.
+           Inline descendants inherit text-indent without starting another
+           line, so they must not charge it again. */
         if (!style_length_resolve(
-                context->sheet, style.text_indent, 0, &first_line_indent)
-            || first_line_indent < 0) first_line_indent = 0;
+                context->sheet, style.text_indent, 0, &first_line_indent))
+            first_line_indent = 0;
+        if (first_line_indent < 0) {
+            first_line_pull = layout_subtract_coordinate(0, first_line_indent);
+            first_line_indent = 0;
+        }
+        if (style.list_item && style.list_style_inside
+            && !style.list_style_none) {
+            int size = 0;
+            bool disclosure = style.list_style_type
+                    == LIST_STYLE_DISCLOSURE_CLOSED
+                || style.list_style_type == LIST_STYLE_DISCLOSURE_OPEN;
+            if (disclosure) {
+                size = layout_disclosure_offset(&style, &size);
+            } else {
+                (void) layout_list_symbol_offset(context, &style, &size);
+                size += computed_style_font_size_fixed(&style) / 64;
+            }
+            first_line_indent = layout_add_coordinate(first_line_indent, size);
+        }
     }
     bool first_line_indent_pending = true;
     if (inline_width > 0) {
@@ -1107,12 +1542,14 @@ static int intrinsic_text_width_impl(LayoutContext *context,
     bool has_inline_text = inline_width > 0
         && intrinsic_has_generated_inline_text(
             context, node, &style, PSEUDO_BEFORE, PSEUDO_BEFORE);
-    bool previous_atomic = false;
-    int float_left_width = 0, float_right_width = 0;
+    bool previous_atomic = before_kind == INTRINSIC_GENERATED_ATOMIC;
+    has_inline_text = has_inline_text || previous_atomic;
     for (lxb_dom_node_t *child = document_flat_first_child(node);
          child != NULL; child = document_flat_next_sibling(child)) {
         if (child->type == LXB_DOM_NODE_TYPE_ELEMENT
             && document_node_is_tag(child, LXB_TAG_BR)) {
+            inline_width = intrinsic_pull_line(inline_width, &first_line_pull);
+            first_line_pull = 0;
             if (inline_width > block_width) block_width = inline_width;
             inline_width = 0;
             pending_boundary_space = false;
@@ -1159,19 +1596,14 @@ static int intrinsic_text_width_impl(LayoutContext *context,
                     text, text_length);
             }
         } else if (child->type == LXB_DOM_NODE_TYPE_ELEMENT) {
-            size_t text_length = 0;
-            const char *text = first_text_data(child, &text_length);
-            child_has_text = intrinsic_text_has_visible_character(
-                text, text_length);
-            if (!block && !child_atomic && text != NULL && text_length != 0) {
-                leading_space = isspace((unsigned char) text[0]);
-                /* A single text child is the common inline label case.
-                   Its trailing source-space belongs to the next sibling's
-                   collapsed boundary just as a direct text node does. */
-                lxb_dom_node_t *only = document_flat_first_child(child);
-                if (only != NULL && only->type == LXB_DOM_NODE_TYPE_TEXT
-                    && document_flat_next_sibling(only) == NULL)
-                    trailing_space = isspace((unsigned char) text[text_length - 1]);
+            IntrinsicInlineEdges edges = {0};
+            unsigned budget = 64u;
+            if (!block) intrinsic_inline_edges(child, 8u, &budget, &edges);
+            child_has_text = edges.visible;
+            if (!child_atomic) {
+                leading_space = edges.leading_space;
+                /* Unless the walk ended early. */
+                trailing_space = budget != 0 && edges.trailing_space;
             }
             /* Generated glyphs are text too. A following source-space must
                survive intrinsic sizing just as it survives actual flow. */
@@ -1205,15 +1637,22 @@ static int intrinsic_text_width_impl(LayoutContext *context,
                 ? &float_left_width : &float_right_width;
             *side = layout_add_coordinate(*side, child_width);
             if (layout_add_coordinate(float_left_width, float_right_width) >= limit)
-                return limit;
+                return INTRINSIC_FULL_WIDTH();
             continue;
         }
         if (block) {
+            inline_width = intrinsic_pull_line(inline_width, &first_line_pull);
             if (inline_width > block_width) block_width = inline_width;
             inline_width = 0;
             pending_boundary_space = false;
             has_inline_text = false;
             previous_atomic = false;
+            if ((float_left_width | float_right_width) != 0) {
+                child_width = intrinsic_block_beside_floats(
+                    context, &child_style, child_width,
+                    float_left_width, float_right_width);
+                float_left_width = float_right_width = 0;
+            }
             if (child_width > block_width) block_width = child_width;
         } else {
             if (child_width > 0) {
@@ -1224,28 +1663,9 @@ static int intrinsic_text_width_impl(LayoutContext *context,
                 }
                 if (has_inline_text && child_has_unit
                     && (pending_boundary_space || leading_space)) {
-                    if (boundary_space_width < 0) {
-                        const FontFace *space_face =
-                            font_context_face_at_weight(
-                                context->fonts, context->web_fonts,
-                                style.font_family, style.font_italic,
-                                style_uses_bold_face(&style), computed_style_font_weight(&style));
-                        int space_fixed =
-                            font_text_width_for_family_at_size_fixed(
-                                space_face,
-                                font_context_metric_family(
-                                    context->web_fonts, style.font_family,
-                                    space_face),
-                                " ", 1,
-                                computed_style_font_size_fixed(&style),
-                                style_uses_synthetic_weight(
-                                    context->fonts, context->web_fonts,
-                                    &style, space_face),
-                                style_uses_bold_face(&style));
-                        boundary_space_width = space_fixed < 0
-                            ? 6 * style.font_scale
-                            : layout_fixed_ceil(space_fixed);
-                    }
+                    if (boundary_space_width < 0)
+                        boundary_space_width =
+                            intrinsic_space_width(context, &style);
                     inline_width += boundary_space_width
                                     + layout_fixed_ceil(style.letter_spacing_fixed * 2);
                 } else if (has_inline_text && child_has_unit
@@ -1261,7 +1681,8 @@ static int intrinsic_text_width_impl(LayoutContext *context,
             if (child_has_unit) previous_atomic = child_atomic;
             has_inline_text = has_inline_text || child_has_unit;
         }
-        if (inline_width >= limit || block_width >= limit) return limit;
+        if (inline_width - first_line_pull >= limit || block_width >= limit)
+            return INTRINSIC_FULL_WIDTH();
     }
     bool after_block = false;
     int after_width = generated_inline_pseudo_width(
@@ -1270,6 +1691,21 @@ static int intrinsic_text_width_impl(LayoutContext *context,
         if (after_width > block_width) block_width = after_width;
         after_width = 0;
     }
+    IntrinsicGenerated after_kind = after_width > 0
+        ? intrinsic_generated_kind(context, node, &style, PSEUDO_AFTER)
+        : INTRINSIC_GENERATED_PLAIN;
+    if (after_kind >= INTRINSIC_GENERATED_FLOAT_LEFT) {
+        /* The last float: which side it is on no longer matters. */
+        float_right_width = layout_add_coordinate(float_right_width,
+                                                  after_width);
+        after_width = 0;
+    }
+    if (pending_boundary_space && has_inline_text
+        && (after_kind == INTRINSIC_GENERATED_ATOMIC
+            || after_kind == INTRINSIC_GENERATED_TEXT))
+        inline_width = layout_add_coordinate(inline_width,
+            boundary_space_width >= 0 ? boundary_space_width
+                : intrinsic_space_width(context, &style));
     if (has_inline_text && after_width > 0)
         inline_width = layout_add_coordinate(inline_width,
             layout_fixed_ceil(style.letter_spacing_fixed));
@@ -1277,6 +1713,7 @@ static int intrinsic_text_width_impl(LayoutContext *context,
         inline_width = layout_add_coordinate(inline_width, first_line_indent);
     }
     inline_width += after_width;
+    inline_width = intrinsic_pull_line(inline_width, &first_line_pull);
     inline_width = layout_add_coordinate(inline_width,
         layout_add_coordinate(float_left_width, float_right_width));
     if (inline_width > block_width) block_width = inline_width;
@@ -1445,11 +1882,13 @@ static int intrinsic_min_text_width_impl(LayoutContext *context,
     /* Match max-content: cyclic percentage padding contributes zero. */
     if (node == context->intrinsic_constraint_node) ignore_own_width = true;
     resolve_padding(context->sheet, &style, 0);
+    resolve_margin(context->sheet, &style, 0);
     if (style.display == DISPLAY_NONE
         || style.display == DISPLAY_TABLE_COLUMN
-        || style.hidden || style.out_of_flow || style.fixed_position) {
+        || style.hidden) return 0;
+    /* A positioned box adds nothing to an ancestor, only to itself. */
+    if ((style.out_of_flow || style.fixed_position) && !ignore_own_width)
         return 0;
-    }
     /*
      * A definite max-content inline size is also the item's min-content
      * contribution. Treating the retained zero payload as a fixed width
@@ -1474,13 +1913,14 @@ static int intrinsic_min_text_width_impl(LayoutContext *context,
     if (style.generated_image || layout_replaced_element_tag(node)) {
         int replaced_width = intrinsic_replaced_width(
             context, node, parent, &style);
-        if (replaced_width > 0) {
-            /* A percentage-sized HTML image has a cyclic inline-size while
-               its containing block is being measured at min-content.  That
-               percentage contributes zero here; the final replaced size is
-               resolved after flex/grid assigns a definite containing width.
-               Inline SVG retains its own intrinsic sizing rules. */
-            int width = document_node_is_tag(node, LXB_TAG_IMG) && style.has_width
+        if (replaced_width != 0) {
+            if (replaced_width < 0) replaced_width = 0;
+            /* A percentage-sized replaced element has a cyclic inline-size
+               while its containing block is being measured at min-content.
+               That percentage contributes zero here (CSS Sizing 3, 5.2.2);
+               the final replaced size is resolved after flex/grid assigns a
+               definite containing width. */
+            int width = layout_replaced_element_tag(node) && style.has_width
                         && style.width_percent ? 0 : replaced_width;
             width += style.padding.left + style.padding.right
                      + style.border.left + style.border.right
@@ -1500,7 +1940,7 @@ static int intrinsic_min_text_width_impl(LayoutContext *context,
         return intrinsic_string_min_width(
             context, alt, alt_length, &alt_style, limit);
     }
-    int control_width = layout_control_default_width(node);
+    int control_width = layout_control_default_width(node, &style);
     if (control_width > 0
         && ((style.appearance & STYLE_APPEARANCE_MASK) != APPEARANCE_NONE
             || document_node_is_tag(node, LXB_TAG_TEXTAREA)
@@ -1515,6 +1955,17 @@ static int intrinsic_min_text_width_impl(LayoutContext *context,
         }
         control_width += style.margin.left + style.margin.right;
         return control_width < limit ? control_width : limit;
+    }
+    if (document_node_is_tag(node, LXB_TAG_SELECT)
+        && !(style.has_width && style.width_percent)) {
+        /* The label never wraps. */
+        int width = layout_add_coordinate(
+            intrinsic_select_width(context, node, &style, limit),
+            style.margin.left + style.margin.right + style.padding.left
+                + style.padding.right + style.border.left
+                + style.border.right);
+        return constrain_intrinsic_outer_width(
+            context, node, parent, &style, limit, width);
     }
     if (style.display == DISPLAY_GRID
         || style.display == DISPLAY_INLINE_GRID) {
@@ -1544,6 +1995,10 @@ static int intrinsic_min_text_width_impl(LayoutContext *context,
                     : flex_child_row_minimum(context, &item, limit, false))
                 : intrinsic_min_text_width_internal(
                     context, item.node, &item.parent_style, limit, false);
+            if (item.style.has_flex_basis && !item.style.flex_basis_percent
+                && item.generated_pseudo == PSEUDO_NONE)
+                contribution = intrinsic_flex_item_width(
+                    context, &item, limit, contribution);
             if (contribution > widest) widest = contribution;
             if (count++ != 0) total = layout_add_coordinate(total, style.gap);
             total = layout_add_coordinate(total, contribution);
@@ -1555,7 +2010,11 @@ static int intrinsic_min_text_width_impl(LayoutContext *context,
             int child_width = intrinsic_min_text_width_internal(
                 context, child, &style, limit, false);
             if (child_width > widest) widest = child_width;
-            if (widest >= limit) return limit;
+            if (widest < limit) continue;
+            /* A negative indent may still take the width away below. */
+            if (intrinsic_starts_line(&style, parent)
+                && layout_indent_negative(context, &style)) break;
+            return INTRINSIC_FULL_WIDTH();
         }
         /* Definite generated decorations participate in min-content just
            like real children. Without them an auto grid track can squeeze
@@ -1577,6 +2036,12 @@ static int intrinsic_min_text_width_impl(LayoutContext *context,
         widest += style.border.left + style.border.right
                   + style.padding.left + style.padding.right
                   + style.margin.left + style.margin.right;
+    }
+    /* Words pulled out by a negative indent hold no box open. */
+    if (widest > 0 && intrinsic_starts_line(&style, parent)
+        && layout_indent_negative(context, &style)) {
+        int maximum = intrinsic_text_width(context, node, parent, limit);
+        if (maximum < widest) widest = maximum;
     }
     if (style.min_width_auto && style.max_width == STYLE_LENGTH_NONE) {
         return widest < limit ? widest : limit;

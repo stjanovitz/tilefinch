@@ -5,9 +5,274 @@
 
 #include "layout_block_internal.h"
 
+#include <math.h>
 #include <stdio.h>
+#include "tilefinch_compiler.h"
+
+/* Turns the fill of a dashed or dotted border side into a stroke as thick
+   as the side, which the rasterizer breaks up along its longer way. */
+void layout_border_broken_line(DrawCommand *side, unsigned line, int thickness)
+{
+    if (line != STYLE_BORDER_DASHED && line != STYLE_BORDER_DOTTED) return;
+    side->type = DRAW_STROKE_RECT;
+    side->scale = thickness;
+    side->image_fit = line == STYLE_BORDER_DASHED
+        ? LAYOUT_STROKE_DASHED : LAYOUT_STROKE_DOTTED;
+}
 
 #define LAYOUT_BACKDROP_FILTER_COMMAND_LIMIT 4u
+
+/* The color `fraction` of the way between two stops. Channels weigh by
+   alpha, as the painted ramp does: fading in does not darken. */
+static uint32_t layout_gradient_color_between(uint32_t from, uint32_t to,
+                                              float fraction)
+{
+    float from_weight = (float) (from >> 24) * (1.0f - fraction);
+    float to_weight = (float) (to >> 24) * fraction;
+    float alpha = from_weight + to_weight;
+    if (alpha < 0.5f) return 0;
+    uint32_t color = (uint32_t) (alpha + 0.5f) << 24;
+    for (unsigned bits = 0; bits < 24u; bits += 8u) {
+        float value = ((float) ((from >> bits) & 0xffu) * from_weight
+                       + (float) ((to >> bits) & 0xffu) * to_weight) / alpha;
+        color |= (uint32_t) (value + 0.5f) << bits;
+    }
+    return color;
+}
+
+/* Repoints a linear gradient's stops so that a window of its box shows the
+   same colors when it is filled as a box of its own. Position is linear
+   along the gradient line whatever the angle, so the window's own line is a
+   scaled and shifted part of the full one. */
+static StyleGradient layout_gradient_window(
+    const StyleGradient *full, int box_x, int box_y, int box_width,
+    int box_height, int x, int y, int width, int height)
+{
+    StyleGradient window = *full;
+    float radians = (float) (full->angle & STYLE_GRADIENT_ANGLE_MASK)
+                    * 0.017453292f;
+    float across = sinf(radians), down = -cosf(radians);
+    float full_line = fabsf((float) box_width * across)
+                      + fabsf((float) box_height * down);
+    float line = fabsf((float) width * across)
+                 + fabsf((float) height * down);
+    if (full_line < 1.0f || line < 1.0f) return window;
+    float shift = ((float) (2 * (box_x - x) + box_width - width) * across
+                   + (float) (2 * (box_y - y) + box_height - height) * down)
+                  / 2.0f;
+    unsigned count = full->stop_count, kept = 0;
+    if (count > STYLE_GRADIENT_STOP_LIMIT) count = STYLE_GRADIENT_STOP_LIMIT;
+    /* Stops are stored in 255ths, so one meant for the window's edge can
+       land this far beside it. */
+    float slack = 0.5f / 255.0f * full_line / line;
+    float before = 0.0f;
+    for (unsigned i = 0; i < count; i++) {
+        float at = 0.5f + (((float) full->stop_position[i] / 255.0f - 0.5f)
+                               * full_line + shift) / line;
+        bool starts = at <= slack, ends = at >= 1.0f - slack && !starts;
+        uint32_t color = full->stop_argb[i];
+        if (i != 0 && ((!starts && before < 0.0f) || (ends && before < 1.0f))
+            && at > before) {
+            uint32_t from = full->stop_argb[i - 1u];
+            /* The stop kept from before the start becomes the start. */
+            if (!starts && before < 0.0f)
+                window.stop_argb[kept - 1u] = layout_gradient_color_between(
+                    from, color, -before / (at - before));
+            if (ends)
+                color = layout_gradient_color_between(
+                    from, color, (1.0f - before) / (at - before));
+        }
+        before = at;
+        if (starts) kept = 0;
+        window.stop_argb[kept] = color;
+        window.stop_position[kept++] = starts ? 0u : ends ? 255u
+            : (int16_t) (at * 255.0f + 0.5f);
+        if (ends) break;
+    }
+    if (kept == 1u) {
+        window.stop_argb[1] = window.stop_argb[0];
+        window.stop_position[0] = 0u;
+        window.stop_position[kept++] = 255u;
+    }
+    window.stop_count = (uint8_t) kept;
+    return window;
+}
+
+/* `background-size: 0` turns the picture off. */
+static bool background_size_empty(unsigned fit, unsigned flags,
+                                  unsigned width, unsigned height)
+{
+    return fit == 0 && (flags & STYLE_BACKGROUND_SIZE_EXPLICIT) != 0
+        && ((width == 0 && (flags & STYLE_BACKGROUND_WIDTH_AUTO) == 0)
+            || (height == 0 && (flags & STYLE_BACKGROUND_HEIGHT_AUTO) == 0));
+}
+
+/* Gives a gradient fill, so far covering the paint area, the box that
+   background-size, -position and -repeat ask for. A box larger than the
+   area shows a window of the ramp; what a window cannot express is painted
+   box by box. */
+__attribute__((noinline)) void layout_place_gradient_fill(
+    LayoutContext *context, DrawCommand *command,
+    const StylePaintLayer *layer, int origin_x, int origin_y,
+    int origin_width, int origin_height)
+{
+    size_t slot = 0;
+    if ((layer->flags & STYLE_BACKGROUND_SIZE_EXPLICIT) == 0
+        || layer->fit != 0 || command->width <= 0 || command->height <= 0
+        || origin_width <= 0 || origin_height <= 0
+        || !draw_command_fill_gradient(command, &slot)
+        || slot >= context->layout->gradient_count) return;
+    const StyleGradient gradient = context->layout->gradients[slot];
+    int width = (layer->flags & STYLE_BACKGROUND_WIDTH_AUTO) != 0
+        ? origin_width
+        : (layer->flags & STYLE_BACKGROUND_WIDTH_PERCENT) != 0
+              ? layout_scale_dimension(origin_width, layer->width, 100)
+              : layer->width;
+    int height = (layer->flags & STYLE_BACKGROUND_HEIGHT_AUTO) != 0
+        ? origin_height
+        : (layer->flags & STYLE_BACKGROUND_HEIGHT_PERCENT) != 0
+              ? layout_scale_dimension(origin_height, layer->height, 100)
+              : layer->height;
+    if (width <= 0 || height <= 0) {
+        command->width = 0;
+        command->opacity_scale = 0;
+        return;
+    }
+    bool pixels = (layer->flags & STYLE_BACKGROUND_POSITION_PIXELS) != 0;
+    int x = pixels || (layer->position_edges
+                       & STYLE_PAINT_POSITION_X_PIXELS) != 0
+        ? layer->position_x
+        : (int) ((int64_t) (origin_width - width) * layer->position_x / 100);
+    int y = pixels || (layer->position_edges
+                       & STYLE_PAINT_POSITION_Y_PIXELS) != 0
+        ? layer->position_y
+        : (int) ((int64_t) (origin_height - height) * layer->position_y / 100);
+    if ((layer->position_edges & STYLE_PAINT_POSITION_FROM_RIGHT) != 0)
+        x = origin_width - width - x;
+    if ((layer->position_edges & STYLE_PAINT_POSITION_FROM_BOTTOM) != 0)
+        y = origin_height - height - y;
+    x += origin_x;
+    y += origin_y;
+    unsigned angle = gradient.angle & STYLE_GRADIENT_ANGLE_MASK;
+    bool linear = (gradient.angle & STYLE_GRADIENT_RADIAL) == 0;
+    bool repeats = false;
+    bool flat = true;
+    for (unsigned i = 1; i < gradient.stop_count
+             && i < STYLE_GRADIENT_STOP_LIMIT; i++)
+        flat = flat && gradient.stop_argb[i] == gradient.stop_argb[0];
+    int left = command->x, right = command->x + command->width;
+    int top = command->y, bottom = command->y + command->height;
+    /* Repeats of a ramp that does not change in a direction join up. Where
+       the box covers its origin area and only the border shows a repeat,
+       the end colors go on under the border instead. */
+    if ((layer->flags & STYLE_BACKGROUND_NO_REPEAT_X) != 0) {
+        if (x > left) left = x;
+        if (x + width < right) right = x + width;
+    } else if (flat || (linear && angle % 180u == 0u)) {
+        x = left;
+        width = right - left;
+    } else if (x > origin_x || x + width < origin_x + origin_width) {
+        repeats = true;
+    }
+    if ((layer->flags & STYLE_BACKGROUND_NO_REPEAT_Y) != 0) {
+        if (y > top) top = y;
+        if (y + height < bottom) bottom = y + height;
+    } else if (flat || (linear && angle % 180u == 90u)) {
+        y = top;
+        height = bottom - top;
+    } else if (y > origin_y || y + height < origin_y + origin_height) {
+        repeats = true;
+    }
+    if (right <= left || bottom <= top) {
+        command->width = 0;
+        command->opacity_scale = 0;
+        return;
+    }
+    if (repeats || (!flat && (!linear || gradient.flags != 0
+                              || (gradient.angle
+                                  & STYLE_GRADIENT_REPEATING) != 0)
+                    && (left != x || top != y || right != x + width
+                        || bottom != y + height))) {
+        LayoutGradientTile tile = {x - left, y - top, width, height};
+        if (!layout_intern_gradient_tile(context->layout, &gradient, tile,
+                                         &slot)) return;
+        draw_command_set_fill_gradient(command, slot);
+    } else if (left != x || top != y || right != x + width
+               || bottom != y + height) {
+        StyleGradient window = layout_gradient_window(
+            &gradient, x, y, width, height, left, top, right - left,
+            bottom - top);
+        if (!layout_intern_gradient(context->layout, &window, &slot)) return;
+        draw_command_set_fill_gradient(command, slot);
+    }
+    if (left != command->x || top != command->y
+        || right != command->x + command->width
+        || bottom != command->y + command->height) command->radius = 0;
+    command->x = left;
+    command->y = top;
+    command->width = right - left;
+    command->height = bottom - top;
+}
+
+/* The ::backdrop of a modal dialog or popover: one fill over the whole
+   screen, first in its element's range, so it moves and stacks with it. */
+static bool layout_backdrop_command(
+    LayoutContext *context, lxb_dom_node_t *node, const ComputedStyle *style,
+    DrawCommand *fill)
+{
+    ComputedStyle backdrop = style_for_pseudo(context->sheet, node,
+                                              PSEUDO_BACKDROP, style);
+    if (!backdrop.has_background || backdrop.background_alpha == 0
+        || backdrop.opacity == 0 || backdrop.display == DISPLAY_NONE
+        || backdrop.visibility_hidden) return false;
+    *fill = (DrawCommand) {
+        .type = DRAW_FILL_RECT,
+        .width = context->layout->width,
+        .height = context->layout->viewport.css_height > 0
+            ? context->layout->viewport.css_height : 272,
+        .color = backdrop.background,
+        .opacity_scale = alpha_opacity_scale(
+            (unsigned) backdrop.background_alpha * backdrop.opacity / 255u)
+    };
+    return true;
+}
+
+bool layout_add_backdrop(LayoutContext *context, lxb_dom_node_t *node,
+                         const ComputedStyle *style)
+{
+    DrawCommand fill;
+    return style_top_layer(node) == STYLE_TOP_LAYER_NONE
+        || !layout_backdrop_command(context, node, style, &fill)
+        || layout_add_command(context->layout, fill) != NULL;
+}
+
+/* Undoes what placing the element did to its backdrop. */
+void layout_place_backdrop(LayoutContext *context, lxb_dom_node_t *node,
+                           const ComputedStyle *style)
+{
+    if (style_top_layer(node) == STYLE_TOP_LAYER_NONE) return;
+    const LayoutNodeBox *box = layout_box_for_node(context->layout, node);
+    DrawCommand fill;
+    if (box == NULL || box->command_start >= context->layout->count
+        || !layout_backdrop_command(context, node, style, &fill)) return;
+    DrawCommand *command = &context->layout->commands[box->command_start];
+    if (command->type != DRAW_FILL_RECT || command->color != fill.color)
+        return;
+    /* A box pinned to the screen keeps its flow position in the page and is
+       moved by its range as it is painted. */
+    const FixedRange *range = context->layout->fixed_count == 0 ? NULL
+        : &context->layout->fixed_ranges[context->layout->fixed_count - 1u];
+    if (range != NULL && range->command_start == box->command_start)
+        fill.y = layout_subtract_coordinate(range->origin_y,
+            range->from_bottom ? layout_subtract_coordinate(
+                    fill.height, range->inset + range->height)
+                : range->inset);
+    command->x = fill.x;
+    command->y = fill.y;
+    command->width = fill.width;
+    command->height = fill.height;
+    command->opacity_scale = fill.opacity_scale;
+}
 
 static unsigned layout_admit_backdrop_blur(
     LayoutContext *context, unsigned radius)
@@ -35,7 +300,7 @@ static unsigned layout_admit_backdrop_blur(
    image, the overlay gradient, and a gradient mask.  Their heights are not
    known yet -- the command indices recorded in `plan` are back-patched by
    layout_block_patch_decoration() once the content bottom is final. */
-bool layout_block_emit_decoration(
+static bool layout_emit_decoration(
     LayoutContext *context, lxb_dom_node_t *node,
     const ComputedStyle *style, const ComputedStyle *parent,
     int outer_x, int outer_y, int outer_width,
@@ -81,8 +346,13 @@ bool layout_block_emit_decoration(
     bool layered_background = paint_stack != NULL
         && (paint_stack->components
             & STYLE_PAINT_COMPONENT_BACKGROUND_IMAGE) != 0;
-    const ImageResource *element_background = layered_background
-        ? NULL
+    const bool background_sized_away = !layered_background
+        && background_size_empty(style->background_fit,
+                                 style->background_size_flags,
+                                 style->background_width,
+                                 style->background_height);
+    const ImageResource *element_background =
+        layered_background || background_sized_away ? NULL
         : (style->background_image != NULL
            ? images_find_background_source(
                context->images, node, style->background_image, PSEUDO_NONE)
@@ -110,7 +380,10 @@ bool layout_block_emit_decoration(
     if (layered_background) {
         for (size_t i = 0; i < paint_stack->background_count; i++) {
             const StylePaintLayer *layer = &paint_stack->backgrounds[i];
-            if (layer->kind != STYLE_PAINT_IMAGE_URL) continue;
+            if (layer->kind != STYLE_PAINT_IMAGE_URL
+                || background_size_empty(layer->fit, layer->flags,
+                                         layer->width, layer->height))
+                continue;
             const ImageResource *resource = images_find_background_source(
                 context->images, node, layer->image, PSEUDO_NONE);
             if (!image_resource_available(resource)) {
@@ -120,6 +393,7 @@ bool layout_block_emit_decoration(
             }
         }
     } else if (style->background_image_kind == STYLE_BACKGROUND_IMAGE_URL
+        && !background_sized_away
         && !image_resource_available(element_background)) {
         ImagePriorityTarget *target = layout_note_unresolved_external_visual(
             context, node, style->background_image,
@@ -184,31 +458,15 @@ bool layout_block_emit_decoration(
        time (STYLE_BOX_SHADOW_* in style.h), so this loop is bounded and adds
        at most four commands per element.
 
-       CSS clips an outer shadow to outside the border box. A layer with
-       uniform corner radius and zero spread carries LAYOUT_SHADOW_OUTSIDE_BOX; the unused
-       text length retains its bounded offsets so rasterization can recover
-       the original border box and skip the covered interior. Other layers paint the full
-       silhouette and let the background cover it, which differs only
-       where a translucent box sits over its own shadow.
+       CSS clips an outer shadow to outside the border box. A layer carries
+       LAYOUT_SHADOW_OUTSIDE_BOX, its spread in font_size and its bounded
+       offsets in the unused text length, so rasterization can recover the
+       original border box and skip the covered interior. Boxes with unequal
+       corners are clipped as if every corner had the largest radius.
 
-       DESCOPED: inline-level boxes.  Inline backgrounds are emitted from
-       four separate sites in layout_inline.c, half of them through
-       layout_insert_command with a caller-owned insertion index, so shadowing
-       them is a wider change than this one and no fidelity scenario can
-       witness whether it helped (see the probe note below).  Block boxes are
-       where the shadowed cards and panels live.
-
-       A zero-blur, zero-offset inset with positive spread is emitted later
-       as a rounded inner stroke.  This common hairline form needs neither a
-       blur buffer nor a second clip test; more general inset shadows remain
-       retained but unpainted.
-
-       PROBE NOTE: no fidelity scenario moves under this feature.  That was
-       verified, not assumed: forcing every parsed shadow to opaque magenta
-       with a 24px blur left all six metrics on all eleven scoreboard rows
-       identical to four decimal places.  The corpus does declare box-shadow,
-       but never on a block box visible at a checkpoint.  fixtures/
-       paint-features.html is therefore the only regression coverage. */
+       Inline boxes draw one unblurred layer of their own
+       (inline_fragment_shadow in layout_inline.c). Inset layers are emitted
+       later (layout_inset_shadow_command). */
     size_t shadow_index_start = context->layout->count;
     size_t shadow_command_count = 0;
     size_t box_shadow_count = stylesheet_box_shadow_count(
@@ -237,10 +495,8 @@ bool layout_block_emit_decoration(
            largest authored corner so a nonuniform box never leaks shadow
            through its silhouette; fills, images, borders, and masks retain
            the exact four-corner code. */
-        int radius = style_border_radius_maximum(
-            style_border_radius_adjust(border_radius_code, spread));
-        bool outside_box = spread == 0
-            && !style_border_radius_is_packed(border_radius_code);
+        int radius = style_border_radius_maximum(border_radius_code);
+        if (radius > 0) radius = style_border_radius_adjust(radius, spread);
         /* A hard (unblurred), unspread shadow on a square box offset along
            one axis is visible only as the strip it sticks out by; the
            patch below turns it into that fill once the height is known.
@@ -267,7 +523,7 @@ bool layout_block_emit_decoration(
             .radius = radius,
             .opacity_scale = alpha == 0 ? UINT16_MAX : alpha_opacity_scale(alpha),
             .image_fit = strip ? LAYOUT_SHADOW_OFFSET_STRIP
-                         : outside_box ? LAYOUT_SHADOW_OUTSIDE_BOX : 0
+                               : LAYOUT_SHADOW_OUTSIDE_BOX
         };
         if (layout_add_command(context->layout, layer) == NULL) {
             if (focus_layer && alpha == 0) continue;
@@ -338,6 +594,10 @@ bool layout_block_emit_decoration(
             .opacity_scale = alpha_opacity_scale(
                 border_alphas[STYLE_BORDER_TOP])
         };
+        layout_border_broken_line(
+            &rounded_border_command,
+            computed_style_border_line(style, STYLE_BORDER_TOP),
+            style->border.left);
         rounded_border_pending = true;
     }
     /* A declared mask whose pixels have not arrived yet is transparent
@@ -357,10 +617,9 @@ bool layout_block_emit_decoration(
                                       - background_inset_right,
                                   .height = 0, .color = style->background,
                                   .scale = 1, .radius = background_radius,
-                                  .opacity_scale = style->has_background
-                                      ? alpha_opacity_scale(
-                                            style->background_alpha)
-                                      : 0};
+                                  .opacity_scale = alpha_opacity_scale(
+                                      style->has_background
+                                      ? style->background_alpha : 0)};
         draw_command_set_backdrop_blur(&background, backdrop_blur);
         if (LAYOUT_TRACE(context->layout, PAINT)) {
             size_t class_length = 0;
@@ -393,7 +652,10 @@ bool layout_block_emit_decoration(
             StylePaintBox clip = (paint_stack->components
                                   & STYLE_PAINT_COMPONENT_BACKGROUND_BOX) != 0
                 ? (StylePaintBox) layer->clip : STYLE_PAINT_BOX_BORDER;
-            if (clip == STYLE_PAINT_BOX_TEXT) continue;
+            if (clip == STYLE_PAINT_BOX_TEXT
+                || background_size_empty(layer->fit, layer->flags,
+                                         layer->width, layer->height))
+                continue;
             int left = 0, top = 0, right = 0, bottom = 0;
             layout_block_style_paint_box_insets(
                 style, clip, &left, &top, &right, &bottom);
@@ -618,11 +880,114 @@ bool layout_block_emit_decoration(
     return true;
 }
 
+/* One `inset` box-shadow layer inside the border box `layer` comes with (its
+   bounds and radius), or false when it shows nothing. An unblurred layer is
+   the frame between the padding box and a smaller rect: a ring when it is
+   even, else four side widths. */
+static TILEFINCH_OUT_OF_LINE bool layout_inset_shadow_command(
+    const ComputedStyle *style, const StyleBoxShadow *shadow,
+    bool inside_border, DrawCommand *layer)
+{
+    if (!style_box_shadow_is_inset(shadow)) return false;
+    uint32_t color = shadow->argb & 0x00ffffffu;
+    uint8_t alpha = (uint8_t) ((shadow->argb >> 24) & 0xffu);
+    if (style_box_shadow_uses_current_color(shadow)) {
+        color = style->color;
+        alpha = style->color_alpha;
+    }
+    if (alpha == 0) return false;
+    if (inside_border) {
+        layer->x += style->border.left;
+        layer->y += style->border.top;
+        layer->width -= style->border.left + style->border.right;
+        layer->height -= style->border.top + style->border.bottom;
+        layer->radius = style_border_radius_adjust(
+            layer->radius, -style->border.left);
+    }
+    if (layer->width <= 0 || layer->height <= 0) return false;
+    layer->color = color;
+    layer->opacity_scale = alpha_opacity_scale(alpha);
+    int blur = style_box_shadow_blur(shadow), spread = shadow->spread;
+    int across = shadow->offset_x, down = shadow->offset_y;
+    if (blur != 0) {
+        layer->type = DRAW_SHADOW_RECT;
+        layer->image_fit = LAYOUT_SHADOW_INSIDE_BOX;
+        layer->scale = blur;
+        layer->font_size = spread;
+        draw_command_set_shadow_offset(layer, across, down);
+        return true;
+    }
+    layer->type = DRAW_STROKE_RECT;
+    if (across == 0 && down == 0) {
+        layer->image_fit = LAYOUT_STROKE_SOLID;
+        layer->scale = spread;
+        return spread > 0;
+    }
+    const int widths[4] = {spread + down, spread - across,
+                           spread - down, spread + across};
+    unsigned sides[4], widest = 0;
+    for (unsigned side = 0; side < 4u; side++) {
+        sides[side] = widths[side] > 0 ? (unsigned) widths[side] : 0u;
+        if (sides[side] > widest) widest = sides[side];
+    }
+    layer->image_fit = LAYOUT_STROKE_SIDES;
+    layer->scale = (int) widest;
+    draw_command_set_stroke_sides(layer, sides);
+    return widest != 0;
+}
+
+/* The solid sides of a rounded border that differ in width or color, as one
+   stroke for each color side by side needs, into `strokes` (room for four).
+   Zero when each side is drawn square as before: no rounding, a dashed or
+   dotted side, or a box that is all border. */
+static TILEFINCH_OUT_OF_LINE size_t layout_rounded_border_sides(
+    const ComputedStyle *style, const LayoutBlockPaintPlan *plan,
+    const DrawCommand *box, DrawCommand *strokes)
+{
+    const int widths[4] = {style->border.top, style->border.right,
+                           style->border.bottom, style->border.left};
+    if (style_border_radius_maximum(plan->border_radius_code) <= 0
+        || (int64_t) widths[1] + widths[3] >= box->width
+        || (int64_t) widths[0] + widths[2] >= box->height) return 0;
+    unsigned sides[4] = {0};
+    int widest = 0;
+    size_t shown = 0, first = 0;
+    bool one_color = true;
+    for (unsigned side = 0; side < 4u; side++) {
+        StyleBorderLine line = computed_style_border_line(
+            style, (StyleBorderSide) side);
+        if (widths[side] <= 0 || line == STYLE_BORDER_NONE) continue;
+        if (line != STYLE_BORDER_SOLID || widths[side] > 65535) return 0;
+        sides[side] = (unsigned) widths[side];
+        if (widths[side] > widest) widest = widths[side];
+        if (shown++ == 0) first = side;
+        else if (plan->border_colors[side] != plan->border_colors[first]
+                 || plan->border_alphas[side] != plan->border_alphas[first])
+            one_color = false;
+    }
+    size_t count = 0;
+    for (unsigned side = 0; side < 4u; side++) {
+        if (sides[side] == 0 || (one_color && side != first)
+            || plan->border_alphas[side] == 0) continue;
+        DrawCommand *stroke = &strokes[count++];
+        *stroke = *box;
+        stroke->type = DRAW_STROKE_RECT;
+        stroke->image_fit = LAYOUT_STROKE_SIDES;
+        stroke->letter_spacing = one_color ? 0 : (int8_t) (side + 1u);
+        stroke->scale = widest;
+        stroke->radius = plan->border_radius_code;
+        stroke->color = plan->border_colors[side];
+        stroke->opacity_scale = alpha_opacity_scale(plan->border_alphas[side]);
+        draw_command_set_stroke_sides(stroke, sides);
+    }
+    return count;
+}
+
 /* Resize the decoration commands recorded in `plan` now that the border-box
    height is final, then insert the square border strokes ahead of the block's
    own content so CSS paint order is preserved.  Both insertion cursors are
    advanced by the number of border commands inserted. */
-bool layout_block_patch_decoration(
+static bool layout_patch_decoration(
     LayoutContext *context, lxb_dom_node_t *node, const ComputedStyle *style,
     const LayoutBlockPaintPlan *plan, int outer_x, int outer_y,
     int outer_width, int content_bottom, int border_height,
@@ -707,6 +1072,27 @@ bool layout_block_patch_decoration(
             gradient->width = 0;
             gradient->opacity_scale = 0;
         }
+        const StylePaintLayer placed = {
+            .width = style->background_width,
+            .height = style->background_height,
+            .position_x = style->background_position_x,
+            .position_y = style->background_position_y,
+            .fit = style->background_fit,
+            .flags = style->background_size_flags};
+        const StylePaintLayer *layer = background_geometry != NULL
+            ? background_geometry : &placed;
+        StylePaintBox origin = background_geometry != NULL
+            && (paint_stack->components
+                & STYLE_PAINT_COMPONENT_BACKGROUND_BOX) != 0
+            ? (StylePaintBox) background_geometry->origin
+            : STYLE_PAINT_BOX_PADDING;
+        int left = 0, top = 0, right = 0, bottom = 0;
+        layout_block_style_paint_box_insets(
+            style, origin, &left, &top, &right, &bottom);
+        layout_place_gradient_fill(
+            context, gradient, layer, outer_x + left, outer_y + top,
+            outer_width - left - right,
+            content_bottom - outer_y - top - bottom);
     }
     if (background_overlay_index != (size_t) -1) {
         DrawCommand *gradient =
@@ -774,8 +1160,8 @@ bool layout_block_patch_decoration(
                     resource == NULL ? 0 : resource->source_height,
                     layer->image == NULL ? "" : layer->image);
         }
-        if (command->type == DRAW_IMAGE
-            && image_resource_available(resource)) {
+        if (command->type == DRAW_FILL_RECT
+            || image_resource_available(resource)) {
             StylePaintBox origin = (paint_stack->components
                                     & STYLE_PAINT_COMPONENT_BACKGROUND_BOX)
                 != 0 ? (StylePaintBox) layer->origin
@@ -785,6 +1171,14 @@ bool layout_block_patch_decoration(
             layout_block_style_paint_box_insets(
                 style, origin, &origin_left, &origin_top,
                 &origin_right, &origin_bottom);
+            if (command->type == DRAW_FILL_RECT) {
+                layout_place_gradient_fill(
+                    context, command, layer, outer_x + origin_left,
+                    outer_y + origin_top,
+                    outer_width - origin_left - origin_right,
+                    content_bottom - outer_y - origin_top - origin_bottom);
+                continue;
+            }
             command->x += origin_left - clip_left;
             command->y += origin_top - clip_top;
             layout_block_size_paint_image_command(
@@ -827,6 +1221,14 @@ bool layout_block_patch_decoration(
             background_image->image_fit = background_geometry->fit;
             layout_block_set_paint_layer_object_position(
                 background_image, background_geometry);
+        } else if (style->background_fit != 0 && !plan->noscript_cover) {
+            const StylePaintLayer placed = {
+                .position_x = style->background_position_x,
+                .position_y = style->background_position_y,
+                .flags = style->background_size_flags
+                    & STYLE_BACKGROUND_POSITION_PIXELS};
+            layout_block_set_paint_layer_object_position(
+                background_image, &placed);
         }
         if (plan->noscript_cover) {
             /* Already a centered cover of the paint area. */
@@ -915,28 +1317,33 @@ bool layout_block_patch_decoration(
     for (size_t i = box_shadow_count; i-- > 0;) {
         const StyleBoxShadow *shadow = stylesheet_box_shadow(
             context->sheet, style, i);
-        if (shadow == NULL || !style_box_shadow_is_inset(shadow)
-            || style_box_shadow_blur(shadow) != 0
-            || shadow->offset_x != 0 || shadow->offset_y != 0
-            || shadow->spread <= 0) continue;
-        uint32_t color = shadow->argb & 0x00ffffffu;
-        uint8_t alpha = (uint8_t) ((shadow->argb >> 24) & 0xffu);
-        if (style_box_shadow_uses_current_color(shadow)) {
-            color = style->color;
-            alpha = style->color_alpha;
-        }
-        if (alpha == 0) continue;
-        size_t slot = plan->focus_inset_slot ? 0 : decoration_stroke_count++;
-        decoration_strokes[slot] = (DrawCommand) {
-            .type = DRAW_STROKE_RECT,
-            .text = plan->focus_inset_slot ? (const char *) node : NULL,
-            .x = outer_x, .y = outer_y,
-            .width = outer_width, .height = content_bottom - outer_y,
-            .color = color, .scale = shadow->spread,
-            .radius = plan->border_radius_code,
-            .opacity_scale = alpha_opacity_scale(alpha),
-            .image_fit = plan->focus_inset_slot ? LAYOUT_STROKE_FOCUS_INSET : LAYOUT_STROKE_SOLID
+        DrawCommand layer = {
+            .x = outer_x, .y = outer_y, .width = outer_width,
+            .height = content_bottom - outer_y,
+            .radius = plan->border_radius_code
         };
+        if (shadow == NULL || !layout_inset_shadow_command(
+                style, shadow, !collapsed_table_cell, &layer)) continue;
+        bool ring = layer.type == DRAW_STROKE_RECT
+            && layer.image_fit == LAYOUT_STROKE_SOLID;
+        if (!plan->focus_inset_slot || !ring) {
+            decoration_strokes[decoration_stroke_count++] = layer;
+            continue;
+        }
+        /* The slot keeps the border box it is found by. */
+        DrawCommand *slot = &decoration_strokes[0];
+        slot->color = layer.color;
+        slot->scale = layer.scale;
+        slot->opacity_scale = layer.opacity_scale;
+    }
+    if (!rounded_border && !collapsed_table_cell) {
+        const DrawCommand box = {
+            .x = outer_x, .y = outer_y, .width = outer_width,
+            .height = content_bottom - outer_y};
+        size_t sides = layout_rounded_border_sides(
+            style, plan, &box, &decoration_strokes[decoration_stroke_count]);
+        decoration_stroke_count += sides;
+        rounded_border = sides != 0;
     }
     if (!rounded_border && style->border.top > 0
         && computed_style_border_line(
@@ -958,6 +1365,10 @@ bool layout_block_patch_decoration(
             .opacity_scale = alpha_opacity_scale(
                 border_alphas[STYLE_BORDER_TOP])
         };
+        layout_border_broken_line(
+            &decoration_strokes[decoration_stroke_count - 1],
+            computed_style_border_line(style, STYLE_BORDER_TOP),
+            style->border.top);
         if (!collapsed_table_cell && computed_style_border_line(
                 style, STYLE_BORDER_TOP) == STYLE_BORDER_SOLID)
             layout_border_triangle(&decoration_strokes[decoration_stroke_count - 1],
@@ -986,6 +1397,10 @@ bool layout_block_patch_decoration(
             .opacity_scale = alpha_opacity_scale(
                 border_alphas[STYLE_BORDER_BOTTOM])
         };
+        layout_border_broken_line(
+            &decoration_strokes[decoration_stroke_count - 1],
+            computed_style_border_line(style, STYLE_BORDER_BOTTOM),
+            style->border.bottom);
         if (!collapsed_table_cell && computed_style_border_line(
                 style, STYLE_BORDER_BOTTOM) == STYLE_BORDER_SOLID)
             layout_border_triangle(&decoration_strokes[decoration_stroke_count - 1],
@@ -1006,6 +1421,10 @@ bool layout_block_patch_decoration(
             .opacity_scale = alpha_opacity_scale(
                 border_alphas[STYLE_BORDER_LEFT])
         };
+        layout_border_broken_line(
+            &decoration_strokes[decoration_stroke_count - 1],
+            computed_style_border_line(style, STYLE_BORDER_LEFT),
+            style->border.left);
         if (!collapsed_table_cell && computed_style_border_line(
                 style, STYLE_BORDER_LEFT) == STYLE_BORDER_SOLID)
             layout_border_triangle(&decoration_strokes[decoration_stroke_count - 1],
@@ -1028,6 +1447,10 @@ bool layout_block_patch_decoration(
             .opacity_scale = alpha_opacity_scale(
                 border_alphas[STYLE_BORDER_RIGHT])
         };
+        layout_border_broken_line(
+            &decoration_strokes[decoration_stroke_count - 1],
+            computed_style_border_line(style, STYLE_BORDER_RIGHT),
+            style->border.right);
         if (!collapsed_table_cell && computed_style_border_line(
                 style, STYLE_BORDER_RIGHT) == STYLE_BORDER_SOLID)
             layout_border_triangle(&decoration_strokes[decoration_stroke_count - 1],
@@ -1052,4 +1475,65 @@ bool layout_block_patch_decoration(
     *insertion_index_io = before_insertion_index;
     *scroll_command_start_io = scroll_command_start;
     return true;
+}
+
+/* The browser's own frame is drawn as a thin rounded line at the edge of the
+   border it reserves, whose rest shows the control's face. */
+static void layout_native_frame_style(ComputedStyle *style, bool rounded)
+{
+    style->border = (StyleEdges) {1, 1, 1, 1};
+    style->border_color = 0x767676;
+    if (rounded) style->border_radius = 2;
+}
+
+static TILEFINCH_OUT_OF_LINE bool layout_emit_native_frame(
+    LayoutContext *context, lxb_dom_node_t *node,
+    const ComputedStyle *style, const ComputedStyle *parent,
+    int outer_x, int outer_y, int outer_width,
+    LayoutBlockPaintPlan *plan)
+{
+    ComputedStyle frame = *style;
+    layout_native_frame_style(&frame, node->local_name != LXB_TAG_TEXTAREA);
+    return layout_emit_decoration(context, node, &frame, parent, outer_x,
+                                  outer_y, outer_width, plan);
+}
+
+static TILEFINCH_OUT_OF_LINE bool layout_patch_native_frame(
+    LayoutContext *context, lxb_dom_node_t *node, const ComputedStyle *style,
+    const LayoutBlockPaintPlan *plan, int outer_x, int outer_y,
+    int outer_width, int content_bottom, int border_height,
+    bool collapsed_table_cell, size_t *insertion_index_io,
+    size_t *scroll_command_start_io)
+{
+    ComputedStyle frame = *style;
+    layout_native_frame_style(&frame, node->local_name != LXB_TAG_TEXTAREA);
+    return layout_patch_decoration(
+        context, node, &frame, plan, outer_x, outer_y, outer_width,
+        content_bottom, border_height, collapsed_table_cell,
+        insertion_index_io, scroll_command_start_io);
+}
+
+bool layout_block_emit_decoration(
+    LayoutContext *context, lxb_dom_node_t *node,
+    const ComputedStyle *style, const ComputedStyle *parent,
+    int outer_x, int outer_y, int outer_width,
+    LayoutBlockPaintPlan *plan)
+{
+    return (layout_control_native_frame(node, style)
+                ? layout_emit_native_frame : layout_emit_decoration)(
+        context, node, style, parent, outer_x, outer_y, outer_width, plan);
+}
+
+bool layout_block_patch_decoration(
+    LayoutContext *context, lxb_dom_node_t *node, const ComputedStyle *style,
+    const LayoutBlockPaintPlan *plan, int outer_x, int outer_y,
+    int outer_width, int content_bottom, int border_height,
+    bool collapsed_table_cell, size_t *insertion_index_io,
+    size_t *scroll_command_start_io)
+{
+    return (layout_control_native_frame(node, style)
+                ? layout_patch_native_frame : layout_patch_decoration)(
+        context, node, style, plan, outer_x, outer_y, outer_width,
+        content_bottom, border_height, collapsed_table_cell,
+        insertion_index_io, scroll_command_start_io);
 }

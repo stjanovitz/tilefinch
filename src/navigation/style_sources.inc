@@ -439,10 +439,87 @@ static bool navigation_adopted_text_replaced(NavigationSession *session,
     return false;
 }
 
-/* Takes the planned sources and their rules out of the page sheet, tells
-   the retained matched-rule lists the new rule numbering (a list holding a
-   removed rule is dropped), and restores the sheet's adopted signature and
-   keyframes summary for what stays. */
+/* Takes sources and their rules out of the page sheet and tells the
+   retained matched-rule lists the new rule numbering (a list holding a
+   removed rule is dropped). False with the sheet unchanged. */
+static bool navigation_remove_sources(
+    NavigationSession *session, const lxb_dom_node_t *const *removed,
+    size_t removed_count, bool *affects_discovery)
+{
+    Stylesheet *sheet = &session->page.stylesheet;
+    StylesheetAppendResult step;
+    if (!stylesheet_remove_sources_tracked(
+            sheet, removed, removed_count, &step, affects_discovery))
+        return false;
+    if (sheet->has_motion_keyframes && !sheet->motion_keyframes_outside_adopted
+        && sheet->scopes.adopted_source_count != 0
+        && sheet->scopes.adopted_source_count <= sheet->style_source_count) {
+        size_t held = sheet->scopes.adopted_source_count;
+        size_t base = sheet->style_source_count - held;
+        bool keyframes = false;
+        for (size_t k = 0; k < held && !keyframes; k++) {
+            keyframes = document_constructed_sheet_keyframes(
+                &session->page.document,
+                sheet->style_source_nodes[base + k]) != 0;
+        }
+        sheet->has_motion_keyframes = keyframes;
+    }
+    layout_reuse_cache_note_stylesheet_appended_keeping_styles(
+        session->page.layout_reuse, sheet, step.remap, step.old_count,
+        NULL, 0, step.remap != NULL || step.old_count == 0);
+    stylesheet_append_result_release(sheet, &step);
+    return true;
+}
+
+/* Few <style> elements leave or change in one turn; more rebuild. */
+#define NAVIGATION_STYLE_DEPARTED_LIMIT 8u
+
+static bool navigation_style_departed(const lxb_dom_node_t *const *departed,
+                                      size_t count, const lxb_dom_node_t *node)
+{
+    for (size_t i = 0; i < count; i++)
+        if (departed[i] == node) return true;
+    return false;
+}
+
+/* Lists a held <style> whose rules must leave the sheet, once. False when
+   only a rebuild can take them out: a <link>, a shadow tree's <style>, or
+   text that changed more of the sheet than its rules. */
+static bool navigation_style_departed_add(
+    const Stylesheet *sheet, const lxb_dom_node_t *node,
+    const lxb_dom_node_t **departed, size_t *count)
+{
+    if (navigation_style_departed(departed, *count, node)) return true;
+    if (*count == NAVIGATION_STYLE_DEPARTED_LIMIT
+        || node->local_name != LXB_TAG_STYLE
+        || !stylesheet_style_source_removable(sheet, node)) return false;
+    departed[(*count)++] = node;
+    return true;
+}
+
+/* What script reads may parse again between two relayouts. A page adding
+   rules to one large <style> and reading after each would otherwise parse
+   the whole text every time; past this, reads answer from the installed
+   rules and the relayout applies the change. */
+#define NAVIGATION_READ_REPARSE_LIMIT (64u * 1024u)
+static bool navigation_style_read_reparse(NavigationSession *session,
+                                          const lxb_dom_node_t *node)
+{
+    size_t length = 0, bytes = 0;
+    if (document_cssom_sheet_text(node, &length) != NULL) bytes = length;
+    else
+        for (lxb_dom_node_t *child = node->first_child; child != NULL;
+             child = child->next)
+            if (document_text_data(child, &length) != NULL) bytes += length;
+    uint32_t *spent = &session->page.read_sheet_settle.reparsed_bytes;
+    if (bytes > NAVIGATION_READ_REPARSE_LIMIT - *spent) return false;
+    *spent += (uint32_t) bytes;
+    return true;
+}
+
+/* Takes the planned adopted sources out (navigation_remove_sources) and
+   restores the sheet's adopted signature and keyframes summary for what
+   stays. */
 static bool navigation_remove_adopted_sources(
     NavigationSession *session, const lxb_dom_node_t *const *removed,
     size_t removed_count, bool *affects_discovery)
@@ -455,14 +532,8 @@ static bool navigation_remove_adopted_sources(
         recompute_keyframes = recompute_keyframes
             || document_constructed_sheet_keyframes(
                    &session->page.document, removed[i]) != 0;
-    StylesheetAppendResult step;
-    if (!stylesheet_remove_adopted_sources_tracked(
-            sheet, removed, removed_count, &step, affects_discovery))
-        return false;
-    layout_reuse_cache_note_stylesheet_appended_keeping_styles(
-        session->page.layout_reuse, sheet, step.remap, step.old_count,
-        NULL, 0, step.remap != NULL || step.old_count == 0);
-    stylesheet_append_result_release(sheet, &step);
+    if (!navigation_remove_sources(session, removed, removed_count,
+                                   affects_discovery)) return false;
     size_t held = sheet->scopes.adopted_source_count;
     size_t base = sheet->style_source_count - held;
     uint64_t signature = 0;
@@ -491,6 +562,38 @@ static bool navigation_journal_inserted_within(
     for (const lxb_dom_node_t *at = node; at != NULL; at = at->parent)
         if (navigation_journal_inserted((void *) mutations, at)) return true;
     return false;
+}
+
+bool navigation_style_sources_held(NavigationSession *session)
+{
+    Stylesheet *sheet = &session->page.stylesheet;
+    size_t documents = sheet->style_source_count
+        - sheet->scopes.adopted_source_count;
+    size_t at = 0;
+    while (at < documents
+           && navigation_node_connected(sheet->style_source_nodes[at])) at++;
+    if (at == documents) return true;
+    /* The sources of a document whose list reads the same: those between
+       two the sheet holds stand for the ones it lost there, when there are
+       as many. */
+    const lxb_dom_node_t *nodes[STYLE_SOURCE_NODE_LIMIT];
+    size_t next = 0;
+    lxb_dom_node_t *root = lxb_dom_interface_node(session->page.document.html);
+    for (lxb_dom_node_t *node = root; node != NULL;
+         node = navigation_document_order_next(node, root)) {
+        if (node->type != LXB_DOM_NODE_TYPE_ELEMENT
+            || !navigation_is_style_source_candidate(node)) continue;
+        if (next == documents) return false;
+        const lxb_dom_node_t *held = sheet->style_source_nodes[next];
+        if (held != node
+            && (navigation_node_connected(held)
+                || !node_name_is(node, "style")
+                || stylesheet_style_source_known(sheet, node))) return false;
+        nodes[next++] = node;
+    }
+    if (next != documents) return false;
+    memcpy(sheet->style_source_nodes, nodes, documents * sizeof(nodes[0]));
+    return true;
 }
 
 /* `images_rebuilt`: this relayout re-derives the whole image table anyway,
@@ -545,6 +648,31 @@ static bool navigation_append_style_sources_in_place(
             previous_count * sizeof(previous_adopted[0]));
     lxb_dom_node_t *candidates[CANDIDATE_LIMIT];
     size_t count = 0, subtree_work = 0;
+    /* Held <style> sources whose rules leave the sheet: those no longer in
+       the document, and those whose text or attributes changed, which are
+       then inserted again at their place like new ones. */
+    const lxb_dom_node_t *departed[NAVIGATION_STYLE_DEPARTED_LIMIT];
+    size_t departed_count = 0, freed = 0;
+    if (!bounded) {
+        size_t documents = sheet->style_source_count - previous_count;
+        for (size_t s = 0; s < documents; s++) {
+            const lxb_dom_node_t *held = sheet->style_source_nodes[s];
+            if (navigation_node_connected(held)) continue;
+            if (held == NULL) {
+                /* Freed, and removable (navigation_retire_style_sources). */
+                freed++;
+                if (navigation_style_departed(departed, departed_count, NULL))
+                    continue;
+                if (departed_count == NAVIGATION_STYLE_DEPARTED_LIMIT)
+                    return navigation_style_append_refused("source removed");
+                departed[departed_count++] = NULL;
+                continue;
+            }
+            if (!navigation_style_departed_add(sheet, held, departed,
+                                               &departed_count))
+                return navigation_style_append_refused("source removed");
+        }
+    }
     /* Whether every record describes its change exactly. A removal, a move,
        an innerHTML replacement or an unknown change may also have taken
        image elements away, which only the fingerprint can rule out. */
@@ -559,14 +687,17 @@ static bool navigation_append_style_sources_in_place(
         if (record->sheet_settled && node != NULL) continue;
         if (node == NULL) {
             if (bounded) return navigation_style_append_refused("bounded");
-            /* Freed since. A freed source bounded the sheet's sources out
-               (navigation_retire_subtree); what it left must not be one. */
+            /* Freed since. A freed source is NULL in the sheet's table or
+               bounded it out (navigation_retire_subtree); what it left is
+               at most a <style> whose text it was. */
             precise = false;
-            if (record->scope != NULL
-                && (navigation_style_owner(record->scope) != NULL
-                    || stylesheet_style_source_known(sheet, record->scope)))
-                return navigation_style_append_refused("source changed");
-            continue;
+            if (record->scope == NULL || record->sheet_settled) continue;
+            if (navigation_style_owner(record->scope) == NULL) {
+                if (stylesheet_style_source_known(sheet, record->scope))
+                    return navigation_style_append_refused("source changed");
+                continue;
+            }
+            node = record->scope;
         }
         if (node_name_is(node, "base"))
             return navigation_style_append_refused("base");
@@ -580,16 +711,21 @@ static bool navigation_append_style_sources_in_place(
             owner = navigation_style_owner(record->scope);
         if (owner != NULL) {
             /* Content or attributes of an already ingested <style>. */
-            if (stylesheet_style_source_known(sheet, owner)
-                || (bounded
-                    && (!navigation_node_connected(owner)
-                        || !navigation_journal_inserted_within(mutations,
-                                                               owner))))
+            if (bounded
+                && (stylesheet_style_source_known(sheet, owner)
+                    || !navigation_node_connected(owner)
+                    || !navigation_journal_inserted_within(mutations, owner)))
                 return navigation_style_append_refused("known style changed");
             if (!navigation_node_connected(owner)) {
                 precise = false;
                 continue;
             }
+            if (stylesheet_style_source_known(sheet, owner)
+                && (!navigation_style_departed_add(sheet, owner, departed,
+                                                   &departed_count)
+                    || (for_read
+                        && !navigation_style_read_reparse(session, owner))))
+                return navigation_style_append_refused("known style changed");
             if (!navigation_style_candidate_add(
                     candidates, &count, CANDIDATE_LIMIT, owner))
                 return navigation_style_append_refused("candidates");
@@ -662,7 +798,9 @@ static bool navigation_append_style_sources_in_place(
     lxb_dom_node_t *root = lxb_dom_interface_node(session->page.document.html);
     lxb_dom_node_t *ordered[ORDERED_LIMIT];
     size_t after[ORDERED_LIMIT];
-    size_t found = 0, seen = 0, steps = 0;
+    /* `seen` counts the sources that stay, `passed` their places among all
+       the sheet holds. */
+    size_t found = 0, seen = 0, passed = 0, steps = 0;
     bool pending = false;
     for (lxb_dom_node_t *at = root; at != NULL;
          at = navigation_document_order_next(at, root)) {
@@ -671,8 +809,13 @@ static bool navigation_append_style_sources_in_place(
         if (at->type != LXB_DOM_NODE_TYPE_ELEMENT
             || (at->local_name != LXB_TAG_STYLE
                 && at->local_name != LXB_TAG_LINK)) continue;
-        bool recorded = seen < sheet->style_source_count
-            && sheet->style_source_nodes[seen] == at;
+        bool gone = navigation_style_departed(departed, departed_count, at);
+        while (passed < sheet->style_source_count
+               && navigation_style_departed(departed, departed_count,
+                                            sheet->style_source_nodes[passed]))
+            passed++;
+        bool recorded = !gone && passed < sheet->style_source_count
+            && sheet->style_source_nodes[passed] == at;
         if (pending && !recorded && navigation_is_style_source_candidate(at)) {
             /* The next source after a candidate must be recorded (where
                the candidate's rules then go) or another candidate. */
@@ -683,10 +826,11 @@ static bool navigation_append_style_sources_in_place(
         }
         if (recorded) {
             seen++;
+            passed++;
             pending = false;
             continue;
         }
-        if (stylesheet_style_source_known(sheet, at))
+        if (!gone && stylesheet_style_source_known(sheet, at))
             return navigation_style_append_refused("source order");
         for (size_t k = 0; k < count; k++) {
             if (candidates[k] != at) continue;
@@ -699,6 +843,11 @@ static bool navigation_append_style_sources_in_place(
     }
     if (found != count)
         return navigation_style_append_refused("candidate order");
+    /* A source that stays was out of its recorded place. */
+    if (!bounded
+        && seen + departed_count + (freed == 0 ? 0 : freed - 1u)
+               + previous_count != sheet->style_source_count)
+        return navigation_style_append_refused("source removed");
     /* Adopted constructed sheets follow every document source, in the
        registry's order. The ones the sheet holds must be unchanged (same
        sheets, relative order and text revisions). Newly adopted sources may
@@ -729,6 +878,12 @@ static bool navigation_append_style_sources_in_place(
     if (!navigation_resource_fingerprint(
             session, &session->page.document, &fingerprint))
         return navigation_style_append_refused("fingerprint");
+    /* Written again with the text it had, or taken out and put back where
+       it was: the sheet and the images its rules found are right as they
+       are. */
+    if (departed_count != 0 && !navigation_fingerprint_part_changed(session, 2)
+        && navigation_style_sources_held(session))
+        return navigation_style_append_refused("sources unchanged");
     if (!precise && !images_rebuilt
         && navigation_fingerprint_part_changed(session, 1)) {
         if (images_unaccounted == NULL)
@@ -736,6 +891,17 @@ static bool navigation_append_style_sources_in_place(
         *images_unaccounted = true;
     }
     bool removal_discovery = false;
+    if (departed_count != 0) {
+        image_scope->whole_document = true;
+        bool discovery = false;
+        if (!navigation_remove_sources(session, departed, departed_count,
+                                       &discovery)) {
+            /* Nothing changed yet: the sheet refuses before it moves. */
+            image_scope->whole_document = false;
+            return navigation_style_append_refused("source removal");
+        }
+        removal_discovery = discovery;
+    }
     /* The scope table still numbers the held sources as before removal. A
        replaced text may have held keyframes an element outside names:
        its old rules reach the whole document. */
@@ -746,12 +912,16 @@ static bool navigation_append_style_sources_in_place(
             navigation_style_image_scope_add_source(image_scope, sheet,
                                                     removed[r]);
     }
-    if (removed_count != 0
-        && !navigation_remove_adopted_sources(
-               session, removed, removed_count, &removal_discovery)) {
-        session->performance.mutation_style_append_fallbacks++;
-        return false;
+    if (removed_count != 0) {
+        bool discovery = false;
+        if (!navigation_remove_adopted_sources(session, removed,
+                                               removed_count, &discovery)) {
+            session->performance.mutation_style_append_fallbacks++;
+            return false;
+        }
+        removal_discovery = removal_discovery || discovery;
     }
+    bool shrunk = removed_count != 0 || departed_count != 0;
     size_t first_adopted = found, known_adopted = 0;
     uint64_t known_adopted_hash = 0;
     for (size_t i = 0; i < tier_count; i++) {
@@ -765,10 +935,10 @@ static bool navigation_append_style_sources_in_place(
         }
         if (stylesheet_style_source_known(sheet, tier[i]))
             return navigation_style_append_abandoned(
-                session, removed_count != 0, "adopted order");
+                session, shrunk, "adopted order");
         if (found == ORDERED_LIMIT)
             return navigation_style_append_abandoned(
-                session, removed_count != 0, "candidates");
+                session, shrunk, "candidates");
         ordered[found] = tier[i];
         after[found] = seen;
         candidate_revisions[found] = tier_revisions[i];
@@ -777,10 +947,10 @@ static bool navigation_append_style_sources_in_place(
     if (known_adopted != sheet->scopes.adopted_source_count
         || known_adopted_hash != sheet->scopes.adopted_sources_signature)
         return navigation_style_append_abandoned(
-            session, removed_count != 0, "adopted changed");
+            session, shrunk, "adopted changed");
     if (seen != sheet->style_source_count)
         return navigation_style_append_abandoned(
-            session, removed_count != 0, "source removed");
+            session, shrunk, "source removed");
     /* A document source past the table's bound leaves every adopted source
        without a bit, so shadow-only rules would reach the whole document.
        The rebuild orders document sources first and declines the adopted
@@ -788,7 +958,7 @@ static bool navigation_append_style_sources_in_place(
     if (sheet->scopes.adopted_source_count != 0
         && first_adopted > STYLE_SOURCE_NODE_LIMIT - sheet->style_source_count)
         return navigation_style_append_abandoned(
-            session, removed_count != 0, "source bound");
+            session, shrunk, "source bound");
     session->performance.style_append_walk_us +=
         navigation_now_us() - walk_started;
     lxb_dom_node_t *preloads[CANDIDATE_LIMIT];
@@ -1126,6 +1296,7 @@ bool navigation_rescope_unchanged_sources(NavigationSession *session)
         || external->skipped_pressure != 0 || external->skipped_limit != 0
         || external->failed != 0 || external->truncated != 0
         || external->deadline_cancelled != 0) return false;
+    if (!navigation_style_sources_held(session)) return false;
     lxb_dom_node_t *sources[DOCUMENT_ADOPTED_TIER_LIMIT];
     uint32_t revisions[DOCUMENT_ADOPTED_TIER_LIMIT];
     size_t count = document_adopted_sheets_active(&session->page.document,

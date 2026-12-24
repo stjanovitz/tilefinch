@@ -86,8 +86,17 @@ typedef struct {
     };
 } StyleWebFontFamily;
 
+/* A family declared only as local(): a name for one of the built-in faces. */
+#define STYLE_LOCAL_FONT_LIMIT 8u
+typedef struct {
+    char name[STYLE_WEB_FONT_NAME_CAPACITY];
+    FontFamily family;
+} StyleLocalFont;
+
 struct StyleWebFonts {
     WebFontSet loaded;
+    StyleLocalFont locals[STYLE_LOCAL_FONT_LIMIT];
+    size_t local_count;
     StyleWebFontFamily families[TILEFINCH_WEB_FONT_FAMILY_LIMIT];
     size_t family_count;
     size_t retained_source_bytes;
@@ -136,18 +145,27 @@ struct StyleResolveScratch {
         PseudoElement pseudo;
         const char *name;
         size_t name_length;
+        bool cyclic;
     } variable_resolving[STYLE_VARIABLE_RESOLVING_LIMIT];
     unsigned variable_resolving_count;
     /* var() expansion work under the outermost resolution in progress;
        see lookup_variable. */
     unsigned variable_work_nesting;
     unsigned variable_substitutions;
+    /* A var() named nothing usable and had no fallback. */
+    bool variable_missing;
+    /* A property's handler runs: the var() text it resolves is its value,
+       whose joined signs are set apart (style_separate_signed_numbers). */
+    bool resolving_property_value;
     int font_resolution_parent;
     int font_resolution_inherited;
     int font_resolution_root;
     bool font_resolution_active;
     bool font_resolution_locked;
     int font_ch_basis;
+    /* What 1lh is for the element being resolved, 26.6 pixels: its
+       parent's line height until its own is known. */
+    int line_height_basis, line_height_parent;
     bool font_ch_basis_active;
     bool font_ch_pending;
     bool font_relative_applied;
@@ -211,9 +229,11 @@ struct StyleResolveScratch {
    parent. */
 #define STYLE_DECLARATION_ALL_UNSET UINT16_C(128)
 #define STYLE_DECLARATION_ALL_INITIAL UINT16_C(256)
+/* `all:revert`: the baseline becomes the element's user-agent style. */
+#define STYLE_DECLARATION_ALL_REVERT UINT16_C(16384)
 #define STYLE_DECLARATION_ALL_MASK \
     (STYLE_DECLARATION_ALL_INHERIT | STYLE_DECLARATION_ALL_UNSET \
-     | STYLE_DECLARATION_ALL_INITIAL)
+     | STYLE_DECLARATION_ALL_INITIAL | STYLE_DECLARATION_ALL_REVERT)
 /* Two-stage lazy declaration parsing flags (zero StyleDeclaration growth):
    - LAZY_UNPARSED: raw trimmed CSS declaration block sits in `deferred_declarations`
      and has not yet run `style_parse_declarations`.
@@ -284,8 +304,8 @@ static inline bool style_declaration_may_generate(
             & STYLE_DECLARATION_VALUES_DEFERRED_CONTENT) != 0;
 }
 
-/* Whether a ::before/::after declaration can supply a CSS background or mask
-   image URL (directly, via a paint stack, via inherit/all, or via var()). */
+/* Whether a ::before/::after declaration can supply a CSS background, mask
+   or content image URL (directly, via a paint stack, via inherit/all, or via var()). */
 static inline bool style_declaration_may_supply_pseudo_image(
     const Stylesheet *sheet, const StyleDeclaration *declaration)
 {
@@ -303,7 +323,7 @@ static inline bool style_declaration_may_supply_pseudo_image(
     if ((declaration->values_flags & STYLE_DECLARATION_VALUES_PAINT_STACK) != 0) {
         ComputedStyle values;
         stylesheet_declaration_values(sheet, declaration, &values);
-        uint8_t stack_id = computed_style_paint_stack_id(&values);
+        uint16_t stack_id = computed_style_paint_stack_id(&values);
         if (stack_id != 0) {
             const StylePaintStack *stack =
                 stylesheet_paint_stack(sheet, stack_id);
@@ -394,6 +414,12 @@ _Static_assert(STYLE_CUSTOM_VALUE_CAPACITY <= UINT16_MAX
     (TILEFINCH_TRACE_COMPILED_IN != 0 \
      && ((sheet)->trace_flags & STYLE_TRACE_##FLAG) != 0)
 
+/* style_properties.c: minified values that join a signed number to the one
+   before it. */
+bool style_value_has_joined_sign(const char *text, size_t length);
+size_t style_separate_signed_numbers(const char *text, size_t length,
+                                     char *output, size_t capacity);
+
 /* style_properties.c */
 bool declaration_is_important(const char *value, size_t length);
 bool style_deferred_focus_shadow(const Stylesheet *sheet,
@@ -401,6 +427,8 @@ bool style_deferred_focus_shadow(const Stylesheet *sheet,
 bool style_deferred_focus_shadow_exceeds(const Stylesheet *sheet,
     const StyleDeclaration *declaration, lxb_dom_node_t *node, size_t layers);
 size_t declaration_value_length(const char *value, size_t length);
+bool style_property_of_line_height(const char *name, size_t name_length,
+                                   const char *value, size_t value_length);
 size_t skip_css_space_and_comments(const char *text, size_t length,
                                    size_t at);
 size_t find_declaration_end(const char *text, size_t length, size_t at);

@@ -1205,7 +1205,8 @@ static bool resource_fingerprint_node(lxb_dom_node_t *node,
             }
         }
         if (style) style_depth++;
-        if (style) {
+        /* A disabled link's sheet reads as one edited to nothing. */
+        if (style || (link && document_cssom_sheet_disabled(node))) {
             size_t length = 0;
             const char *override = document_cssom_sheet_text(node, &length);
             if (override != NULL) {
@@ -1427,6 +1428,8 @@ static bool draw_command_height_only_change(const DrawCommand *old,
                                             const DrawCommand *next)
 {
     if (old->height == next->height || old->image != NULL
+        || (old->type == DRAW_SHADOW_RECT
+            && old->image_fit == LAYOUT_SHADOW_INSIDE_BOX)
         || (old->type != DRAW_FILL_RECT && old->type != DRAW_SHADOW_RECT
             && (old->type != DRAW_STROKE_RECT
                 || old->image_fit != LAYOUT_STROKE_SOLID))
@@ -1487,6 +1490,8 @@ static bool navigation_damage_context_equal(const LayoutDocument *old,
                       old->count_field * sizeof(*old->field)) != 0)) \
         return false
     SAME_SIDECAR(gradients, gradient_count);
+    SAME_SIDECAR(gradient_tiles, gradient_count);
+    SAME_SIDECAR(color_filters, color_filter_count);
     SAME_SIDECAR(bidi_glyphs, bidi_glyph_count);
     SAME_SIDECAR(bidi_commands, bidi_command_count);
     SAME_SIDECAR(sticky_ranges, sticky_count);
@@ -1519,7 +1524,8 @@ static bool navigation_damage_context_equal(const LayoutDocument *old,
             != (next->node_clip_radius_codes == NULL)
         || (old->node_clip_radius_codes != NULL
             && memcmp(old->node_clip_radius_codes, next->node_clip_radius_codes,
-                      old->node_box_count * sizeof(*old->node_clip_radius_codes)) != 0))
+                      old->node_box_count * sizeof(*old->node_clip_radius_codes)) != 0)
+        || !layout_clip_polygons_equal(old, next))
         return false;
     const LayoutDocument *layouts[] = {old, next};
     for (size_t lane = 0; lane < 2; lane++) {
@@ -1582,6 +1588,11 @@ bool navigation_fixed_focus_context_equal(
         || old->gradient_count != next->gradient_count
         || memcmp(old->gradients, next->gradients,
                   old->gradient_count * sizeof(*old->gradients)) != 0
+        || memcmp(old->gradient_tiles, next->gradient_tiles,
+                  old->gradient_count * sizeof(*old->gradient_tiles)) != 0
+        || old->color_filter_count != next->color_filter_count
+        || memcmp(old->color_filters, next->color_filters,
+                  old->color_filter_count * sizeof(*old->color_filters)) != 0
         || memcmp(old->fixed_ranges, next->fixed_ranges,
                   old->fixed_count * sizeof(*old->fixed_ranges)) != 0
         || old->scroll_container_count != next->scroll_container_count
@@ -1598,7 +1609,8 @@ bool navigation_fixed_focus_context_equal(
     if ((old->node_clip_radius_codes == NULL) != (next->node_clip_radius_codes == NULL)
         || (old->node_clip_radius_codes != NULL
             && memcmp(old->node_clip_radius_codes, next->node_clip_radius_codes,
-                old->node_box_count * sizeof(*old->node_clip_radius_codes)) != 0))
+                old->node_box_count * sizeof(*old->node_clip_radius_codes)) != 0)
+        || !layout_clip_polygons_equal(old, next))
         return false;
     for (size_t r = 0; r < old->fixed_count; r++) {
         const FixedRange *range = &old->fixed_ranges[r];
@@ -2451,21 +2463,14 @@ static bool navigation_resolve_stylesheet_link(
     if (resolved_hash != NULL) *resolved_hash = 0;
     size_t href_length = 0;
     const char *href = document_attribute(node, "href", &href_length);
-    if (href == NULL || href_length >= 2048) {
-        if (resolved_hash != NULL && href != NULL) {
+    if (href == NULL) return false;
+    if (!stylesheet_resolve_reference(base_url, href, href_length,
+                                      resolved)) {
+        if (resolved_hash != NULL) {
             size_t bounded = href_length < 2048 ? href_length : 2048;
             *resolved_hash = navigation_hash_bytes(href, bounded)
                 ^ (uint64_t) href_length;
             if (*resolved_hash == 0) *resolved_hash = UINT64_C(1);
-        }
-        return false;
-    }
-    char reference[2048];
-    memcpy(reference, href, href_length);
-    reference[href_length] = '\0';
-    if (!fetch_resolve_url(base_url, reference, resolved, 4096)) {
-        if (resolved_hash != NULL) {
-            *resolved_hash = navigation_hash_bytes(href, href_length);
         }
         return false;
     }

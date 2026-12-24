@@ -1,5 +1,9 @@
 #include "image_svg_decode_internal.h"
+#include "data_url.h"
+#include "image_decode_internal.h"
 #include "diagnostic_trace.h"
+#include "style_values_internal.h"
+#include "tilefinch/font.h"
 #include "tilefinch/platform.h"
 #include "tilefinch/style.h"
 #include "tilefinch_test_faults.h"
@@ -8,6 +12,7 @@
 #include <limits.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -19,6 +24,9 @@ static size_t svg_budget_shortfall;
 /* The parse stopped at this engine's nesting limits (image_svg_viewport.inc):
    a limit, like a refused allocation, not markup no decoder takes. */
 static bool svg_limit_refused;
+/* A raster <image> met the image decoder in use: the document can be drawn
+   once that is free. */
+static bool svg_picture_busy;
 static uint64_t svg_slice_started_us;
 /* The allocation owner the caller had active: a cooperation hook runs
    under it, not under the decoder's scratch owner, so the hook's own
@@ -142,6 +150,7 @@ static bool svg_css_paint_color(const char *value, unsigned *output)
 #pragma GCC diagnostic ignored "-Wsign-compare"
 #endif
 #define NANOSVG_IMPLEMENTATION
+#define NANOSVG_ALL_COLOR_KEYWORDS
 #define NANOSVG_CSS_PAINT_COLOR(value, output) svg_css_paint_color(value, output)
 #include <nanosvg.h>
 #undef NANOSVG_CSS_PAINT_COLOR
@@ -212,6 +221,10 @@ static unsigned char *svg_rasterize(Budget *budget,
         return NULL;
     }
     svg_clips = context;
+    if (context != NULL) {
+        context->raster_cursor = context->rasters;
+        context->raster = NULL;
+    }
     BudgetAllocationOwner previous_owner =
         budget_allocation_owner_enter(budget, scratch_owner);
     uint64_t raster_started = svg_profile_now_us();
@@ -228,6 +241,10 @@ static unsigned char *svg_rasterize(Budget *budget,
             }
             nsvgRasterize(rasterizer, svg, 0.0f, 0.0f, scale, pixels,
                           output_width, output_height, output_width * 4);
+            if (context != NULL && context->raster != NULL) {
+                svg_raster_finish();
+                context->raster = NULL;
+            }
             if (context != NULL && context->texts != NULL
                 && !svg_allocation_failed) {
                 svg_text_paint_remaining(context);
@@ -243,7 +260,7 @@ static unsigned char *svg_rasterize(Budget *budget,
     svg_profile_add(&svg_profile.raster_us, raster_started);
     if (raster_started != 0) svg_profile.rasters++;
     budget_allocation_owner_leave(budget, previous_owner);
-    if (rasterizer == NULL || svg_allocation_failed) {
+    if (rasterizer == NULL || svg_allocation_failed || svg_picture_busy) {
         budget_free(budget, pixels);
         pixels = NULL;
     }
@@ -270,6 +287,7 @@ static void svg_begin(Budget *budget)
     svg_allocation_failed = false;
     svg_budget_shortfall = 0;
     svg_limit_refused = false;
+    svg_picture_busy = false;
     svg_slice_started_us = tilefinch_platform_monotonic_time_us();
     svg_caller_owner = budget->active_allocation_owner;
     svg_budget = budget;
@@ -370,6 +388,7 @@ unsigned char *image_svg_decode_deferrable(
     /* Markup that parses to nothing, or to no positive size, fails the same
        way every time; every other refusal below is a limit. */
     bool markup_rejected = !svg_allocation_failed && !svg_limit_refused
+        && !svg_picture_busy
         && (svg == NULL || !(svg->width > 0.0f && svg->height > 0.0f));
     if (svg != NULL && !svg_allocation_failed
         && svg->width > 0.0f && svg->height > 0.0f
@@ -430,6 +449,8 @@ unsigned char *image_svg_decode_deferrable(
     }
     if (pixels == NULL && limit != NULL && svg_allocation_failed)
         *limit = (ImageSvgLimit) {IMAGE_SVG_LIMIT_BUDGET, svg_budget_shortfall};
+    else if (pixels == NULL && limit != NULL && svg_picture_busy)
+        *limit = (ImageSvgLimit) {IMAGE_SVG_LIMIT_BUSY, 0};
     svg_finish(budget, scratch_owner, svg);
     if (pixels == NULL) {
         if (limited != NULL) *limited = !markup_rejected;
@@ -448,6 +469,12 @@ bool image_svg_parse_matches(const ImageSvgParse *parse, const void *data,
 {
     return parse != NULL && data != NULL && parse->length == length
         && memcmp(parse->source, data, length) == 0;
+}
+
+bool image_svg_parse_waits(const ImageSvgParse *parse)
+{
+    return parse != NULL && parse->context->rasters != NULL
+        && image_decode_busy();
 }
 
 size_t image_svg_parse_bytes(const ImageSvgParse *parse)

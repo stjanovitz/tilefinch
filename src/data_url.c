@@ -2,6 +2,7 @@
 #include "tilefinch/url.h"
 
 #include <ctype.h>
+#include <stdio.h>
 #include <string.h>
 #include <strings.h>
 
@@ -19,91 +20,113 @@ static bool token_equals(const char *start, size_t length, const char *token)
     return strlen(token) == length && strncasecmp(start, token, length) == 0;
 }
 
+static bool ascii_whitespace(int value)
+{
+    return value == ' ' || value == '\t' || value == '\n' || value == '\r'
+        || value == '\f';
+}
+
+/* The next byte of the percent-decoded payload. A '%' that starts no escape
+   stands for itself, as in the URL Standard. */
+static int payload_next(const unsigned char *payload, size_t length,
+                        size_t *at)
+{
+    int value = payload[(*at)++];
+    if (value != '%' || length - *at < 2u) return value;
+    int high = tilefinch_hex_digit(payload[*at]);
+    int low = tilefinch_hex_digit(payload[*at + 1u]);
+    if (high < 0 || low < 0) return value;
+    *at += 2u;
+    return high * 16 + low;
+}
+
+/* Decodes the payload, or only measures it when `output` is NULL. base64 is
+   the Infra Standard's forgiving kind, read after percent-decoding:
+   whitespace is ignored and the padding may be left out. */
+static DataUrlDecodeResult payload_decode(
+    const unsigned char *payload, size_t length, bool base64,
+    size_t maximum_decoded_bytes, unsigned char *output, size_t *decoded_size)
+{
+    size_t decoded = 0, digits = 0, padding = 0;
+    unsigned accumulator = 0, bits = 0;
+    for (size_t at = 0; at < length;) {
+        int value = payload_next(payload, length, &at);
+        if (base64) {
+            if (ascii_whitespace(value)) continue;
+            if (value == '=') {
+                padding++;
+                continue;
+            }
+            int digit = base64_digit((unsigned char) value);
+            if (digit < 0 || padding != 0) return DATA_URL_INVALID;
+            digits++;
+            accumulator = (accumulator << 6) | (unsigned) digit;
+            bits += 6;
+            if (bits < 8) continue;
+            bits -= 8;
+            value = (int) (accumulator >> bits);
+            accumulator &= (1u << bits) - 1u;
+        }
+        if (decoded >= maximum_decoded_bytes) return DATA_URL_TOO_LARGE;
+        if (output != NULL) output[decoded] = (unsigned char) value;
+        decoded++;
+    }
+    if (digits % 4 == 1
+        || (padding != 0 && (padding > 2 || (digits + padding) % 4 != 0)))
+        return DATA_URL_INVALID;
+    *decoded_size = decoded;
+    return DATA_URL_DECODED;
+}
+
+/* Splits a data: URL at its comma. `metadata_end` is where the media type
+   and its parameters end: a last parameter "base64" is not one of them. */
+static DataUrlDecodeResult data_url_split(
+    const char *url, size_t url_length, const char **metadata_end,
+    const unsigned char **payload, size_t *payload_length, bool *base64)
+{
+    if (url_length < 5 || strncasecmp(url, "data:", 5) != 0)
+        return DATA_URL_NOT_DATA;
+    const char *metadata = url + 5;
+    const char *comma = memchr(metadata, ',', url_length - 5u);
+    if (comma == NULL) return DATA_URL_INVALID;
+    *payload = (const unsigned char *) comma + 1;
+    *payload_length = url_length - (size_t) (comma + 1 - url);
+    const char *end = comma;
+    while (end > metadata && ascii_whitespace(end[-1])) end--;
+    const char *last = end;
+    while (last > metadata && last[-1] != ';') last--;
+    const char *token = last;
+    while (token < end && *token == ' ') token++;
+    *base64 = last > metadata
+        && token_equals(token, (size_t) (end - token), "base64");
+    *metadata_end = *base64 ? last - 1 : end;
+    return DATA_URL_DECODED;
+}
+
 static DataUrlDecodeResult data_url_measure(
     const char *url, size_t url_length, size_t maximum_decoded_bytes,
-    const unsigned char **body, size_t *body_size, size_t *decoded_size,
-    bool *body_is_base64,
+    const unsigned char **payload, size_t *payload_length,
+    size_t *decoded_length, bool *base64,
     char *media_type, size_t media_type_size)
 {
-    if (url_length < 5 || strncasecmp(url, "data:", 5) != 0) {
-        return DATA_URL_NOT_DATA;
-    }
-    const char *metadata = url + 5;
-    const char *end = url + url_length;
-    const char *comma = memchr(metadata, ',', (size_t) (end - metadata));
-    if (comma == NULL) return DATA_URL_INVALID;
-
-    bool base64 = false;
-    const char *first_semicolon = memchr(
-        metadata, ';', (size_t) (comma - metadata));
-    const char *type_end = first_semicolon == NULL ? comma : first_semicolon;
-    size_t type_length = (size_t) (type_end - metadata);
+    const char *end = NULL;
+    DataUrlDecodeResult result = data_url_split(
+        url, url_length, &end, payload, payload_length, base64);
+    if (result != DATA_URL_DECODED) return result;
+    const char *type = url + 5;
+    const char *semicolon = memchr(type, ';', (size_t) (end - type));
+    if (semicolon != NULL) end = semicolon;
     static const char default_type[] = "text/plain";
+    size_t type_length = (size_t) (end - type);
     if (type_length == 0) {
-        if (sizeof(default_type) > media_type_size) return DATA_URL_INVALID;
-        memcpy(media_type, default_type, sizeof(default_type));
-    } else {
-        if (type_length >= media_type_size) return DATA_URL_INVALID;
-        memcpy(media_type, metadata, type_length);
-        media_type[type_length] = '\0';
+        type = default_type;
+        type_length = sizeof(default_type) - 1u;
     }
-    for (const char *parameter = type_end; parameter < comma;) {
-        if (*parameter != ';') return DATA_URL_INVALID;
-        const char *next = memchr(
-            parameter + 1, ';', (size_t) (comma - parameter - 1));
-        if (next == NULL) next = comma;
-        const char *start = parameter + 1;
-        if (token_equals(start, (size_t) (next - start), "base64")) {
-            if (base64) return DATA_URL_INVALID;
-            base64 = true;
-        }
-        parameter = next;
-    }
-
-    const unsigned char *payload = (const unsigned char *) comma + 1;
-    size_t payload_length = (size_t) (end - (const char *) payload);
-    size_t decoded_length = 0;
-    if (!base64) {
-        for (size_t i = 0; i < payload_length; i++, decoded_length++) {
-            if (payload[i] == '%') {
-                if (i + 2 >= payload_length
-                    || tilefinch_hex_digit(payload[i + 1]) < 0
-                    || tilefinch_hex_digit(payload[i + 2]) < 0) {
-                    return DATA_URL_INVALID;
-                }
-                i += 2;
-            }
-            if (decoded_length >= maximum_decoded_bytes) {
-                return DATA_URL_TOO_LARGE;
-            }
-        }
-    } else {
-        size_t digits = 0, padding = 0;
-        for (size_t i = 0; i < payload_length; i++) {
-            unsigned char value = payload[i];
-            if (isspace(value)) continue;
-            if (value == '=') padding++;
-            else {
-                if (padding != 0 || base64_digit(value) < 0) {
-                    return DATA_URL_INVALID;
-                }
-                digits++;
-            }
-        }
-        if (padding > 2 || (digits + padding) % 4 != 0
-            || digits % 4 == 1) return DATA_URL_INVALID;
-        decoded_length = digits / 4 * 3;
-        if (digits % 4 == 2) decoded_length++;
-        else if (digits % 4 == 3) decoded_length += 2;
-        if (decoded_length > maximum_decoded_bytes) {
-            return DATA_URL_TOO_LARGE;
-        }
-    }
-    *body = payload;
-    *body_size = payload_length;
-    *decoded_size = decoded_length;
-    *body_is_base64 = base64;
-    return DATA_URL_DECODED;
+    if (type_length >= media_type_size) return DATA_URL_INVALID;
+    memcpy(media_type, type, type_length);
+    media_type[type_length] = '\0';
+    return payload_decode(*payload, *payload_length, *base64,
+                          maximum_decoded_bytes, NULL, decoded_length);
 }
 
 bool data_url_is_invalid(const char *url, size_t url_length)
@@ -115,6 +138,43 @@ bool data_url_is_invalid(const char *url, size_t url_length)
     return url != NULL && data_url_measure(
         url, url_length, url_length, &payload, &payload_length, &decoded_length,
         &base64, media_type, sizeof(media_type)) == DATA_URL_INVALID;
+}
+
+void data_url_content_type(const char *url, size_t url_length,
+                           char *output, size_t output_size)
+{
+    static const char fallback[] = "text/plain;charset=US-ASCII";
+    if (output == NULL || output_size == 0) return;
+    const char *end = NULL;
+    const unsigned char *payload = NULL;
+    size_t payload_length = 0;
+    bool base64 = false;
+    snprintf(output, output_size, "%s", fallback);
+    if (url == NULL || data_url_split(url, url_length, &end, &payload,
+                                      &payload_length, &base64)
+                           != DATA_URL_DECODED) return;
+    const char *type = url + 5;
+    while (type < end && ascii_whitespace(*type)) type++;
+    /* Parameters alone qualify the default type. */
+    static const char plain[] = "text/plain";
+    size_t prefix = type < end && *type == ';' ? sizeof(plain) - 1u : 0u;
+    size_t length = (size_t) (end - type);
+    const char *semicolon = memchr(type, ';', length);
+    size_t essence = semicolon == NULL
+        ? length : (size_t) (semicolon - type);
+    while (essence != 0 && ascii_whitespace(type[essence - 1u])) essence--;
+    const char *slash = memchr(type, '/', essence);
+    if (prefix == 0 && (slash == NULL || slash == type
+                        || slash == type + essence - 1u)) return;
+    if (prefix + length >= output_size) return;
+    for (size_t i = 0; i < length; i++)
+        if ((unsigned char) type[i] < 0x20u || (unsigned char) type[i] > 0x7eu)
+            return;
+    memcpy(output, plain, prefix);
+    memcpy(output + prefix, type, length);
+    output[prefix + length] = '\0';
+    for (size_t i = 0; i < prefix + essence; i++)
+        output[i] = (char) tolower((unsigned char) output[i]);
 }
 
 DataUrlDecodeResult data_url_decode(
@@ -137,35 +197,10 @@ DataUrlDecodeResult data_url_decode(
     unsigned char *decoded = budget_malloc_category(
         budget, BUDGET_CATEGORY_RESOURCE, decoded_length + 1);
     if (decoded == NULL) return DATA_URL_NO_MEMORY;
-    size_t output = 0;
-    if (!base64) {
-        for (size_t i = 0; i < payload_length;) {
-            if (payload[i] == '%') {
-                decoded[output++] = (unsigned char) (
-                    tilefinch_hex_digit(payload[i + 1]) * 16
-                    + tilefinch_hex_digit(payload[i + 2]));
-                i += 3;
-            } else {
-                decoded[output++] = payload[i++];
-            }
-        }
-    } else {
-        unsigned accumulator = 0;
-        unsigned bits = 0;
-        for (size_t i = 0; i < payload_length; i++) {
-            int digit = base64_digit(payload[i]);
-            if (digit < 0) continue;
-            accumulator = (accumulator << 6) | (unsigned) digit;
-            bits += 6;
-            if (bits >= 8) {
-                bits -= 8;
-                decoded[output++] = (unsigned char) (accumulator >> bits);
-                accumulator &= bits == 0 ? 0u : (1u << bits) - 1u;
-            }
-        }
-    }
-    decoded[output] = '\0';
+    (void) payload_decode(payload, payload_length, base64, decoded_length,
+                          decoded, &decoded_length);
+    decoded[decoded_length] = '\0';
     *data = decoded;
-    *length = output;
+    *length = decoded_length;
     return DATA_URL_DECODED;
 }

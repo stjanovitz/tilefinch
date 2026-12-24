@@ -3,6 +3,7 @@
    evaluation entry points.  Split from js_runtime.c; shares the runtime
    internals through js_runtime_internal.h. */
 #include "js_runtime_internal.h"
+#include "data_url.h"
 
 #include "tilefinch/platform.h"
 #include "tilefinch/sha256.h"
@@ -1150,6 +1151,19 @@ static char *runtime_module_normalize(JSContext *context,
         else url_valid = fetch_resolve_url(base, module_name, resolved,
                                            sizeof(resolved));
     }
+    if (!url_valid && url_like
+        && strncasecmp(module_name, "data:", 5) == 0) {
+        /* Too long for the URL buffer, and absolute: a data: module is as
+           long as its source, so it is taken as it is, unmapped. */
+        if (!runtime_module_edge_register(
+                runtime, module_name, parent_index,
+                parent_index == SIZE_MAX ? base : NULL, policy, credentials,
+                NULL)) {
+            JS_ThrowRangeError(context, "module metadata limit exceeded");
+            return NULL;
+        }
+        return js_strdup(context, module_name);
+    }
     const char *specifier = url_valid ? resolved : module_name;
     const ScriptImportMapEntry *mapping = document_map
         ? runtime_import_map_match(runtime, specifier, base) : NULL;
@@ -1184,9 +1198,206 @@ static char *runtime_module_normalize(JSContext *context,
     return js_strdup(context, resolved);
 }
 
+/* Forgets a request that ran nothing. A data: URL is stored whole, so
+   refused ones would hold their bytes until the page goes; a short one stays
+   as any failed module's does. Only the last entry can go: the others are
+   named by index. */
+static void runtime_module_edge_discard(ScriptRuntime *runtime, size_t index)
+{
+    if (index + 1u != runtime->module_base_count) return;
+    ScriptModuleBaseEntry *entry = &runtime->module_bases[index];
+    if (strlen(entry->request_url) < TILEFINCH_URL_SERIALIZED_LIMIT) return;
+    budget_free(runtime->budget, entry->request_url);
+    budget_free(runtime->budget, entry->response_url);
+    budget_free(runtime->budget, entry->classic_referrer_url);
+    *entry = (ScriptModuleBaseEntry) {0};
+    runtime->module_base_count--;
+}
+
+/* Charges the source of a module that came from no server to the script
+   quota and records its response URL. False with an exception thrown. */
+static bool runtime_module_local_admit(
+    ScriptRuntime *runtime, JSContext *context, size_t module_index,
+    size_t source_length, const char *response_url)
+{
+    ScriptQuotaReservation quota = {0};
+    if (js_rt_bridge_script_quota_reserve_known(
+            &runtime->bridge, SCRIPT_QUOTA_NEW_EXECUTABLE, source_length,
+            &quota) != SCRIPT_QUOTA_RESERVE_GRANTED
+        || !js_rt_bridge_script_quota_commit(&runtime->bridge, &quota,
+                                             source_length)) {
+        js_rt_bridge_script_quota_abort(&runtime->bridge, &quota);
+        runtime->module_host_failures++;
+        JS_ThrowRangeError(context, "script limit exceeded");
+        return false;
+    }
+    if (!runtime_module_response_register(runtime, module_index,
+                                          response_url, "")) {
+        runtime->module_host_failures++;
+        JS_ThrowRangeError(context, "module metadata limit exceeded");
+        return false;
+    }
+    return true;
+}
+
+/* Compiles the source of a blob: or data: URL's module. `meta_url` is its
+   import.meta.url. */
+static JSModuleDef *runtime_module_compile_local(
+    ScriptRuntime *runtime, JSContext *context, size_t module_index,
+    const char *source, size_t source_length, const char *module_name,
+    const char *response_url, const char *meta_url)
+{
+    if (!runtime_module_local_admit(runtime, context, module_index,
+                                    source_length, response_url)) return NULL;
+    bool admitted = false;
+    script_runtime_note_script_source(runtime, source_length, source_length);
+    JSValue compiled = js_rt_module_compile_external(
+        runtime, context, source, source_length, module_name, response_url,
+        true, &runtime->result, &admitted);
+    if (!admitted) {
+        runtime->module_host_failures++;
+        JS_ThrowRangeError(context, "%s", runtime->result.error);
+        return NULL;
+    }
+    if (JS_IsException(compiled)
+        || !js_rt_module_set_import_meta(context, compiled, meta_url,
+                                         false)) {
+        JS_FreeValue(context, compiled);
+        return NULL;
+    }
+    JSModuleDef *module = JS_VALUE_GET_PTR(compiled);
+    JS_FreeValue(context, compiled);
+    return module;
+}
+
+/* A JSON MIME type's essence: application/json, text/json or any +json. */
+static bool module_json_mime_type(const char *type)
+{
+    size_t length = strcspn(type, "; \t");
+    return (length == 16u && strncasecmp(type, "application/json", 16) == 0)
+        || (length == 9u && strncasecmp(type, "text/json", 9) == 0)
+        || (length > 5u && memchr(type, '/', length - 5u) != NULL
+            && strncasecmp(type + length - 5u, "+json", 5) == 0);
+}
+
+static int module_json_initialize(JSContext *context, JSModuleDef *module)
+{
+    return JS_SetModuleExport(context, module, "default",
+                              JS_GetModulePrivateValue(context, module));
+}
+
+/* A module whose default export is the parsed text (NUL-terminated). */
+static JSModuleDef *module_json_create(JSContext *context, const char *name,
+                                       const char *source, size_t length)
+{
+    /* JSON.parse takes no byte order mark; decoding the file drops one. */
+    if (length >= 3u && memcmp(source, "\xef\xbb\xbf", 3) == 0) {
+        source += 3;
+        length -= 3u;
+    }
+    JSValue value = JS_ParseJSON(context, source, length, "<json module>");
+    if (JS_IsException(value)) return NULL;
+    JSModuleDef *module = JS_NewCModule(context, name,
+                                        module_json_initialize);
+    if (module == NULL
+        || JS_AddModuleExport(context, module, "default") < 0) {
+        JS_FreeValue(context, value);
+        return NULL;
+    }
+    JS_SetModulePrivateValue(context, module, value);
+    return module;
+}
+
+/* Only `type: "json"` is understood; any other attribute or type fails the
+   import rather than run the file as a script. */
+static int runtime_module_check_attributes(JSContext *context, void *opaque,
+                                           JSValueConst attributes)
+{
+    (void) opaque;
+    JSPropertyEnum *names = NULL;
+    uint32_t count = 0;
+    if (JS_GetOwnPropertyNames(context, &names, &count, attributes,
+                               JS_GPN_STRING_MASK) < 0) return -1;
+    bool known = true;
+    for (uint32_t i = 0; known && i < count; i++) {
+        const char *name = JS_AtomToCString(context, names[i].atom);
+        JSValue value = JS_GetProperty(context, attributes, names[i].atom);
+        const char *text = JS_ToCString(context, value);
+        known = name != NULL && text != NULL && strcmp(name, "type") == 0
+            && strcmp(text, "json") == 0;
+        JS_FreeCString(context, text);
+        JS_FreeCString(context, name);
+        JS_FreeValue(context, value);
+    }
+    JS_FreePropertyEnum(context, names, count);
+    if (known) return 0;
+    JS_ThrowTypeError(context, "unsupported import attribute");
+    return -1;
+}
+
+/* 1 when the import's attributes ask for JSON, 0 when not, -1 on error. */
+static int module_attributes_json(JSContext *context, JSValueConst attributes)
+{
+    if (!JS_IsObject(attributes)) return 0;
+    JSValue type = JS_GetPropertyStr(context, attributes, "type");
+    if (JS_IsException(type)) return -1;
+    const char *text = JS_IsString(type) ? JS_ToCString(context, type) : NULL;
+    int json = text != NULL && strcmp(text, "json") == 0;
+    if (text != NULL) JS_FreeCString(context, text);
+    JS_FreeValue(context, type);
+    return json;
+}
+
+static JSModuleDef *runtime_module_load_data_url(
+    ScriptRuntime *runtime, JSContext *context, size_t module_index,
+    const char *module_name, bool json)
+{
+    unsigned char *source = NULL;
+    size_t source_length = 0;
+    char media_type[128];
+    /* A page's <script> of the same URL has its own use of the entry. */
+    bool loaded = runtime->module_bases[module_index].response_url != NULL;
+    size_t maximum = runtime->bridge.maximum_script_file_bytes != 0
+        ? runtime->bridge.maximum_script_file_bytes : 4u * 1024u * 1024u;
+    if ((runtime->document != NULL
+         && !tilefinch_csp_allows_request_granted(
+                &runtime->document->content_security_policy,
+                TILEFINCH_DESTINATION_SCRIPT, "data:,",
+                runtime->module_bases[module_index].csp_grant))
+        || data_url_decode(runtime->budget, module_name,
+                           strcspn(module_name, "#"),
+                           maximum, &source, &source_length, media_type,
+                           sizeof(media_type)) != DATA_URL_DECODED
+        || !(json ? module_json_mime_type(media_type)
+                  : script_module_mime_type_allowed(media_type))) {
+        budget_free(runtime->budget, source);
+        runtime->module_host_failures++;
+        if (!loaded) runtime_module_edge_discard(runtime, module_index);
+        JS_ThrowTypeError(context, "could not load a data: module");
+        return NULL;
+    }
+    const char *response_url = module_data_url_stand_in(
+        module_name, TILEFINCH_URL_SERIALIZED_LIMIT);
+    JSModuleDef *module = !json
+        ? runtime_module_compile_local(
+              runtime, context, module_index, (const char *) source,
+              source_length, module_name, response_url, module_name)
+        : runtime_module_local_admit(runtime, context, module_index,
+                                     source_length, response_url)
+        ? module_json_create(context, module_name, (const char *) source,
+                             source_length)
+        : NULL;
+    budget_free(runtime->budget, source);
+    /* JSON imports nothing, so no other entry names its own by index. */
+    if ((module == NULL || json) && !loaded)
+        runtime_module_edge_discard(runtime, module_index);
+    return module;
+}
+
 static JSModuleDef *runtime_module_load_record(JSContext *context,
                                                const char *module_name,
-                                               void *opaque)
+                                               void *opaque,
+                                               JSValueConst attributes)
 {
     ScriptRuntime *runtime = opaque;
     if (runtime->module_load == NULL) {
@@ -1200,6 +1411,18 @@ static JSModuleDef *runtime_module_load_record(JSContext *context,
         JS_ThrowReferenceError(context,
                                "module metadata is missing for '%s'",
                                module_name);
+        return NULL;
+    }
+    int json = module_attributes_json(context, attributes);
+    if (json < 0) return NULL;
+    if (strncasecmp(module_name, "data:", 5) == 0)
+        return runtime_module_load_data_url(runtime, context, module_index,
+                                            module_name, json != 0);
+    if (json != 0) {
+        /* The fetch paths admit scripts alone. */
+        runtime->module_host_failures++;
+        JS_ThrowTypeError(context, "could not load JSON module '%s'",
+                          module_name);
         return NULL;
     }
     uint16_t stored_parent_index =
@@ -1323,39 +1546,12 @@ static JSModuleDef *runtime_module_load_record(JSContext *context,
         }
         size_t source_length = 0;
         const char *source = JS_ToCStringLen(context, &source_length, text_val);
-        if (source == NULL
-            || !runtime_module_response_register(runtime, module_index,
-                                                 request_url, "")) {
-            JS_FreeCString(context, source);
-            JS_FreeValue(context, text_val);
-            runtime->module_host_failures++;
-            JS_ThrowRangeError(context, "module metadata limit exceeded");
-            return NULL;
-        }
-        bool admitted = false;
-        script_runtime_note_script_source(runtime, source_length, source_length);
-        JSValue compiled = js_rt_module_compile_external(
-            runtime, context, source, source_length, module_name, request_url,
-            true, &runtime->result, &admitted);
+        JSModuleDef *module = source == NULL ? NULL
+            : runtime_module_compile_local(runtime, context, module_index,
+                  source, source_length, module_name, request_url,
+                  request_url);
         JS_FreeCString(context, source);
         JS_FreeValue(context, text_val);
-        if (!admitted) {
-            runtime->module_host_failures++;
-            JS_ThrowRangeError(context, "%s", runtime->result.error);
-            return NULL;
-        }
-        if (JS_IsException(compiled)) {
-            JS_FreeValue(context, compiled);
-            return NULL;
-        }
-        bool meta_set = js_rt_module_set_import_meta(
-            context, compiled, request_url, false);
-        if (!meta_set) {
-            JS_FreeValue(context, compiled);
-            return NULL;
-        }
-        JSModuleDef *module = JS_VALUE_GET_PTR(compiled);
-        JS_FreeValue(context, compiled);
         return module;
     }
     ScriptModuleLoadResult loaded = {0};
@@ -1446,14 +1642,15 @@ static JSModuleDef *runtime_module_load_record(JSContext *context,
    descendant exactly once. */
 static JSModuleDef *runtime_module_load_timed(JSContext *context,
                                               const char *module_name,
-                                              void *opaque)
+                                              void *opaque,
+                                              JSValueConst attributes)
 {
     ScriptRuntime *runtime = opaque;
     uint64_t nested_before_ns =
         runtime == NULL ? 0 : runtime->module_nested_ns;
     uint64_t started_ns = js_rt_monotonic_time_ns();
     JSModuleDef *module = runtime_module_load_record(
-        context, module_name, opaque);
+        context, module_name, opaque, attributes);
     if (runtime != NULL) {
         runtime->module_nested_ns = nested_before_ns
             + (js_rt_monotonic_time_ns() - started_ns);
@@ -1463,7 +1660,8 @@ static JSModuleDef *runtime_module_load_timed(JSContext *context,
 
 static JSModuleDef *runtime_module_loader(JSContext *context,
                                           const char *module_name,
-                                          void *opaque)
+                                          void *opaque,
+                                          JSValueConst attributes)
 {
     /* QuickJS resolves a module's imports inside the JS_Eval that compiled
        it, i.e. while that module's strip flag is still installed. Nothing
@@ -1473,7 +1671,7 @@ static JSModuleDef *runtime_module_loader(JSContext *context,
     int previous_strip = JS_GetStripInfo(js_runtime);
     JS_SetStripInfo(js_runtime, 0);
     JSModuleDef *module = runtime_module_load_timed(
-        context, module_name, opaque);
+        context, module_name, opaque, attributes);
     JS_SetStripInfo(js_runtime, previous_strip);
     return module;
 }
@@ -1516,10 +1714,12 @@ void script_runtime_set_module_loader_owned(
     runtime->module_release = release;
     runtime->module_opaque = opaque;
     runtime->module_opaque_destroy = destroy_opaque;
-    JS_SetModuleLoaderFunc(runtime->runtime,
-                           load == NULL ? NULL : runtime_module_normalize,
-                           load == NULL ? NULL : runtime_module_loader,
-                           load == NULL ? NULL : runtime);
+    JS_SetModuleLoaderFunc2(runtime->runtime,
+                            load == NULL ? NULL : runtime_module_normalize,
+                            load == NULL ? NULL : runtime_module_loader,
+                            load == NULL ? NULL
+                                : runtime_module_check_attributes,
+                            load == NULL ? NULL : runtime);
 }
 
 void *script_runtime_module_loader_opaque(

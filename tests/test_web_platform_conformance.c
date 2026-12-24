@@ -1040,11 +1040,35 @@ static int test_live_ranges(void)
    contents stay HTML; and the root element of a createHTMLDocument or
    DOMParser document, whose parent is the document, refuses an outerHTML
    assignment. */
+static const char template_markup_probe[] =
+    PROBE_PRELUDE
+    /* A template's markup needs no table around its rows. */
+    "t('template rows',()=>{const e=document.createElement('template'),"
+    "h='<tr><td>a</td></tr>';e.innerHTML=h;return e.innerHTML===h"
+    "&&e.content.firstChild.localName==='tr'});"
+    "t('template cells and text',()=>{const e=document.createElement('template'),"
+    "h='<td>a</td>b';e.innerHTML=h;return e.innerHTML===h});"
+    "t('div drops rows',()=>{const box=document.createElement('div');box.innerHTML='<tr><td>a</td></tr>';"
+    "return box.innerHTML==='a'});"
+    PROBE_SUMMARY("TEMPLATE-MARKUP-OK");
+
+static int test_template_markup(void)
+{
+    puts("test: template markup");
+    CHECK(run_probe("template-markup", template_markup_probe, "TEMPLATE-MARKUP-OK"));
+    return 0;
+}
+
 static const char document_markup_probe[] =
     PROBE_PRELUDE
     "const S='http://www.w3.org/2000/svg',X='http://www.w3.org/1999/xhtml';"
     "const svg=new DOMParser().parseFromString('<svg xmlns=\"'+S+'\"><g a=\"1\">"
     "<text>a&amp;b</text></g><rect/></svg>','image/svg+xml').documentElement;"
+    /* A framework reads its whole server-rendered page back at start. */
+    "t('innerHTML reads a large tree',()=>{const d=document.createElement('div');"
+    "for(let i=0;i<300;i++){const p=d.appendChild(document.createElement('p'));"
+    "p.textContent='y'.repeat(1000)}"
+    "return d.innerHTML.length===300*1007&&d.outerHTML.length===300*1007+11});"
     "t('svg document innerHTML',()=>svg.innerHTML==='<g xmlns=\"'+S+'\" a=\"1\">"
     "<text>a&amp;b</text></g><rect xmlns=\"'+S+'\"/>');"
     "t('svg document outerHTML',()=>svg.outerHTML==='<svg xmlns=\"'+S+'\">"
@@ -2195,6 +2219,7 @@ int main(int argc, char **argv)
     failures += test_fetch_api_edges();
     failures += test_live_ranges();
     failures += test_document_markup();
+    failures += test_template_markup();
     failures += test_namespaced_attributes();
     failures += test_node_operations();
     failures += test_get_html();

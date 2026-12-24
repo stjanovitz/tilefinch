@@ -1,0 +1,11 @@
+<!doctype html><meta name=viewport content="width=device-width"><meta charset=utf-8><style>body{margin:8px;font:16px Arial}
+.a{--c:var(--c,red);color:var(--c)}
+.b{--c:var(--c,red);color:var(--c,green)}
+.p{--d:blue}.c{--d:var(--d,red);color:var(--d)}
+.d{--e:var(--f,red);--f:var(--e,green);color:var(--e,blue)}
+.e{--g:var(--h,orange);color:var(--g)}
+.f{color:var(--c,purple)}
+.g{--i:var(--j);--j:var(--k,teal);color:var(--i)}
+.h{--m:calc(var(--m,10px) + 1px);margin-left:var(--m,50px)}
+</style>
+<div class=a>a black<span class=f> f purple</span></div><div class=b>b green</div><div class=p>p<div class=c>c black</div></div><div class=d>d blue</div><div class=e>e orange</div><div class=g>g teal</div><div class=h>h 50</div>

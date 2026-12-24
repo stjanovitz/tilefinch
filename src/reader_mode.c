@@ -152,6 +152,14 @@ typedef struct {
     size_t escaped_input_bytes;
     size_t next_cooperate_at;
     size_t next_node_cooperate_at;
+    /* Basic only: source nodes compared with hidden copies of the page's
+       text. All such searches of one view share one limit. */
+    size_t copy_visits;
+    /* Basic only: see reader_painted_text(). */
+    size_t paint_cursor;
+    size_t paint_visits;
+    /* Basic only: styles worked out to confirm that the page hides a part. */
+    unsigned hidden_checks;
     uint32_t visible_text_bytes;
     uint16_t retained_forms;
     uint16_t retained_controls;
@@ -176,6 +184,11 @@ typedef struct {
        story card's label, headline and summary do not run together. */
     bool line_open;
     bool break_pending;
+    /* Basic only: the last text written on the open line. */
+    lxb_dom_node_t *line_text;
+    /* Basic only: the open line holds nothing but a small image, which shares
+       it with the label that follows. */
+    bool line_icon;
     /* Basic only: emitted anchors currently open around the walk. */
     uint16_t link_depth;
     lxb_dom_node_t *promoted[3];
@@ -1607,17 +1620,85 @@ static bool reader_basic_block_tag(const char *tag)
     return false;
 }
 
-/* End Basic view's current line with a <br> when inline content is on it.
+static const LayoutNodeBox *reader_source_box(
+    const ReaderExtractBuffer *output, lxb_dom_node_t *node)
+{
+    if (output->source_layout == NULL) return NULL;
+    for (; node != NULL; node = node->parent) {
+        const LayoutNodeBox *box =
+            layout_box_for_node(output->source_layout, node);
+        if (box != NULL) return box;
+    }
+    return NULL;
+}
+
+/* The original layout's paint of the text at AT, or NULL when it painted
+   none there. Text is looked up in document order, which is nearly paint
+   order, so a search goes on from the last one found and rarely has to look
+   far. Searches of the whole paint list share one limit; past it a text
+   painted far out of order counts as not painted. */
+static const DrawCommand *reader_painted_text(ReaderExtractBuffer *output,
+                                              const char *at)
+{
+    enum { NEAR = 512 };
+    const LayoutDocument *layout = output->source_layout;
+    size_t count = layout == NULL ? 0u : layout->count;
+    size_t index = output->paint_cursor < count ? output->paint_cursor : 0u;
+    for (size_t steps = 0; steps < count; steps++) {
+        if (steps >= NEAR
+            && output->paint_visits++ >= 2u * READER_BASIC_VISIT_LIMIT) break;
+        const DrawCommand *command = &layout->commands[index];
+        if (command->type == DRAW_TEXT && at >= command->text
+            && (size_t) (at - command->text) < command->text_length) {
+            output->paint_cursor = index;
+            return command;
+        }
+        if (++index == count) index = 0u;
+    }
+    return NULL;
+}
+
+/* Whether the page showed NEXT close beside the line's last text, both one
+   short line high: the parts of a price, or a story's age and section.
+   Larger neighbours are columns, which Basic view stacks. */
+static bool reader_basic_same_row(const ReaderExtractBuffer *output,
+                                  lxb_dom_node_t *next)
+{
+    enum { PART_WIDTH = 200, PART_HEIGHT = 48, PART_GAP = 40 };
+    if (output->line_text == NULL) return false;
+    const LayoutNodeBox *left =
+        reader_source_box(output, output->line_text->parent);
+    const LayoutNodeBox *right = reader_source_box(output, next);
+    if (left == NULL || right == NULL || left == right
+        || left->width <= 0 || right->width <= 0 || left->height <= 0
+        || right->height <= 0 || left->width > PART_WIDTH
+        || right->width > PART_WIDTH || left->height > PART_HEIGHT
+        || right->height > PART_HEIGHT) return false;
+    int gap = right->x - (left->x + left->width);
+    int top = left->y > right->y ? left->y : right->y;
+    int left_end = left->y + left->height, right_end = right->y + right->height;
+    int bottom = left_end < right_end ? left_end : right_end;
+    int shorter = left->height < right->height ? left->height : right->height;
+    /* A box around the other one overlaps it, so it fails the gap test. */
+    return gap >= -2 && gap <= PART_GAP && (bottom - top) * 2 >= shorter;
+}
+
+/* End Basic view's current line with a <br> when inline content is on it,
+   unless the page showed NEXT beside that content.
    A full node bound degrades to the ordinary word separator. */
-static bool reader_basic_line_break(ReaderExtractBuffer *output)
+static bool reader_basic_line_break(ReaderExtractBuffer *output,
+                                    lxb_dom_node_t *next)
 {
     output->break_pending = false;
     if (!output->line_open) return true;
-    if (output->nodes >= output->node_limit)
+    if (output->nodes >= output->node_limit || output->line_icon
+        || reader_basic_same_row(output, next))
         return reader_extract_separator(output);
     if (!reader_extract_literal(output, "<br>")) return false;
     output->nodes++;
     output->line_open = false;
+    output->line_text = NULL;
+    output->line_icon = false;
     return true;
 }
 
@@ -1770,12 +1851,54 @@ static ComputedStyle reader_image_ancestor_style(
     return style_for_node(output->source_stylesheet, node, parent);
 }
 
+/* The styles of NODE's ancestors below <body>, outermost first, with NODE's
+   own last; NULL when there is no sheet, no memory for the chain, or the
+   nesting is too deep. */
+static const ReaderImageStyleChain *reader_style_chain_at(
+    ReaderExtractBuffer *output, lxb_dom_node_t *node, bool *cancelled)
+{
+    *cancelled = false;
+    if (output->source_stylesheet == NULL) return NULL;
+    lxb_dom_node_t *ancestors[READER_EXTRACT_DEPTH_LIMIT];
+    size_t depth = 0;
+    for (lxb_dom_node_t *at = node;
+         at != NULL && !document_node_is_tag(at, LXB_TAG_BODY)
+             && !document_node_is_tag(at, LXB_TAG_HTML); at = at->parent) {
+        if (depth == READER_EXTRACT_DEPTH_LIMIT) return NULL;
+        if (at->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
+        ancestors[depth++] = at;
+    }
+    ReaderImageStyleChain *chain = reader_image_style_chain(output);
+    if (chain == NULL || depth == 0u) return NULL;
+    size_t shared = 0;
+    while (shared < chain->count && shared < depth
+           && chain->nodes[shared] == ancestors[depth - 1u - shared])
+        shared++;
+    chain->count = shared;
+    for (size_t level = shared; level < depth; level++) {
+        if (level != shared && ((level - shared) & 15u) == 0u
+            && !tilefinch_platform_cooperate("reader-image-styles",
+                                             depth - level)) {
+            *cancelled = true;
+            return NULL;
+        }
+        lxb_dom_node_t *at = ancestors[depth - 1u - level];
+        chain->styles[level] = reader_image_ancestor_style(
+            output, at, level == 0u ? NULL : &chain->styles[level - 1u]);
+        chain->hidden[level] = (level != 0u && chain->hidden[level - 1u])
+            || chain->styles[level].display == DISPLAY_NONE
+            || chain->styles[level].opacity == 0;
+        chain->nodes[level] = at;
+        chain->count = level + 1u;
+    }
+    return chain;
+}
+
 static bool reader_image_style_hidden(ReaderExtractBuffer *output,
                                       lxb_dom_node_t *node, bool *cancelled)
 {
     *cancelled = false;
     if (output->source_stylesheet == NULL) return false;
-    lxb_dom_node_t *ancestors[READER_EXTRACT_DEPTH_LIMIT];
     size_t depth = 0;
     for (lxb_dom_node_t *at = node;
          at != NULL && !document_node_is_tag(at, LXB_TAG_BODY)
@@ -1783,36 +1906,20 @@ static bool reader_image_style_hidden(ReaderExtractBuffer *output,
         if (depth == READER_EXTRACT_DEPTH_LIMIT) return false;
         if (reader_collapsed_disclosure(at)
             || document_node_is_tag(at, LXB_TAG_DETAILS)) return false;
-        if (at->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
-        ancestors[depth++] = at;
+        if (at->type == LXB_DOM_NODE_TYPE_ELEMENT) depth++;
     }
-    ReaderImageStyleChain *chain = reader_image_style_chain(output);
-    if (chain != NULL) {
-        size_t shared = 0;
-        while (shared < chain->count && shared < depth
-               && chain->nodes[shared] == ancestors[depth - 1u - shared])
-            shared++;
-        chain->count = shared;
-        for (size_t level = shared; level < depth; level++) {
-            if (level != shared && ((level - shared) & 15u) == 0u
-                && !tilefinch_platform_cooperate("reader-image-styles",
-                                                 depth - level)) {
-                *cancelled = true;
-                return false;
-            }
-            lxb_dom_node_t *at = ancestors[depth - 1u - level];
-            chain->styles[level] = reader_image_ancestor_style(
-                output, at, level == 0u ? NULL : &chain->styles[level - 1u]);
-            chain->hidden[level] = (level != 0u && chain->hidden[level - 1u])
-                || chain->styles[level].display == DISPLAY_NONE
-                || chain->styles[level].opacity == 0;
-            chain->nodes[level] = at;
-            chain->count = level + 1u;
-        }
-        /* As below: visibility is the image's own final inherited value. */
-        return depth != 0u && (chain->hidden[depth - 1u]
-                               || chain->styles[depth - 1u].visibility_hidden);
-    }
+    const ReaderImageStyleChain *chain =
+        reader_style_chain_at(output, node, cancelled);
+    /* Unlike display and opacity, inherited visibility can be overridden
+       by a visible descendant. Use the image's final inherited value. */
+    if (chain != NULL)
+        return chain->hidden[depth - 1u]
+            || chain->styles[depth - 1u].visibility_hidden;
+    if (*cancelled || depth == 0u) return false;
+    lxb_dom_node_t *ancestors[READER_EXTRACT_DEPTH_LIMIT];
+    size_t used = 0;
+    for (lxb_dom_node_t *at = node; used < depth; at = at->parent)
+        if (at->type == LXB_DOM_NODE_TYPE_ELEMENT) ancestors[used++] = at;
     bool hidden = false, has_parent = false;
     ComputedStyle style = {0};
     while (depth != 0) {
@@ -1827,9 +1934,445 @@ static bool reader_image_style_hidden(ReaderExtractBuffer *output,
         hidden = hidden || style.display == DISPLAY_NONE
             || style.opacity == 0;
     }
-    /* Unlike display and opacity, inherited visibility can be overridden
-       by a visible descendant. Use the image's final inherited value. */
-    return hidden || (has_parent && style.visibility_hidden);
+    return hidden || style.visibility_hidden;
+}
+
+static bool reader_block_element(const lxb_dom_node_t *node)
+{
+    return node->type == LXB_DOM_NODE_TYPE_ELEMENT
+        && node->local_name < LXB_TAG__LAST_ENTRY
+        && reader_basic_block_tag(
+               (const char *) lxb_tag_name_by_id(node->local_name, NULL));
+}
+
+static bool reader_heading(const lxb_dom_node_t *node)
+{
+    return node != NULL && node->type == LXB_DOM_NODE_TYPE_ELEMENT
+        && node->local_name >= LXB_TAG_H1 && node->local_name <= LXB_TAG_H6;
+}
+
+/* What a few nodes of the source below ROOT hold, without SKIP's subtree
+   and subtrees hidden by attribute. The scan is bounded: `whole` says it
+   saw everything. */
+typedef struct {
+    const char *first_text;
+    lxb_dom_node_t *first_text_parent;
+    size_t text_bytes;
+    unsigned images;
+    bool links;
+    bool headings;
+    bool controls;
+    bool code;
+    bool digits;
+    bool whole;
+} ReaderGlance;
+
+static ReaderGlance reader_glance(lxb_dom_node_t *root,
+                                  const lxb_dom_node_t *skip)
+{
+    enum { GLANCE_NODE_LIMIT = 192 };
+    ReaderGlance seen = {.code = document_node_is_tag(root, LXB_TAG_PRE)};
+    lxb_dom_node_t *node = root->first_child;
+    for (size_t visited = 0; node != NULL; visited++) {
+        if (visited == GLANCE_NODE_LIMIT) return seen;
+        bool descend = false;
+        if (node->type == LXB_DOM_NODE_TYPE_TEXT) {
+            size_t length = 0;
+            const char *text = document_text_data(node, &length);
+            seen.text_bytes += reader_visible_text_bytes(text, length);
+            for (size_t i = 0; i < length; i++) {
+                seen.digits |= isdigit((unsigned char) text[i]) != 0;
+                if (seen.first_text != NULL
+                    || isspace((unsigned char) text[i])) continue;
+                seen.first_text = text + i;
+                seen.first_text_parent = node->parent;
+            }
+        } else if (node->type == LXB_DOM_NODE_TYPE_ELEMENT && node != skip
+                   && !reader_hidden_element(node)) {
+            descend = true;
+            seen.links |= document_node_is_tag(node, LXB_TAG_A);
+            seen.headings |= reader_heading(node);
+            seen.controls |= document_node_is_tag(node, LXB_TAG_FORM)
+                || document_node_is_tag(node, LXB_TAG_SELECT)
+                || document_node_is_tag(node, LXB_TAG_TEXTAREA)
+                || document_node_is_tag(node, LXB_TAG_INPUT);
+            seen.code |= document_node_is_tag(node, LXB_TAG_PRE);
+            if (document_node_is_tag(node, LXB_TAG_IMG)) seen.images++;
+        }
+        if (descend && node->first_child != NULL) {
+            node = node->first_child;
+            continue;
+        }
+        while (node != root && node->next == NULL) node = node->parent;
+        node = node == root ? NULL : node->next;
+    }
+    seen.whole = true;
+    return seen;
+}
+
+static lxb_dom_node_t *reader_sibling_element(lxb_dom_node_t *node, bool next)
+{
+    do node = next ? node->next : node->prev;
+    while (node != NULL && node->type != LXB_DOM_NODE_TYPE_ELEMENT);
+    return node;
+}
+
+static lxb_dom_node_t *reader_enclosing_link(lxb_dom_node_t *node)
+{
+    for (size_t depth = 0; node != NULL && depth < 16u;
+         depth++, node = node->parent)
+        if (document_node_is_tag(node, LXB_TAG_A)
+            || document_node_is_tag(node, LXB_TAG_BUTTON)) return node;
+    return NULL;
+}
+
+/* Whether NODE's text is all that a link or button around it says. A second
+   name that is not shown either does not count. */
+static bool reader_basic_only_name(const ReaderExtractBuffer *output,
+                                   lxb_dom_node_t *node)
+{
+    lxb_dom_node_t *link = reader_enclosing_link(node->parent);
+    if (link == NULL) return false;
+    ReaderGlance other = reader_glance(link, node);
+    if (other.first_text == NULL) return true;
+    const LayoutNodeBox *box =
+        reader_source_box(output, other.first_text_parent);
+    return document_node_is_tag(other.first_text_parent, LXB_TAG_TITLE)
+        || (box != NULL && box->width <= 1 && box->height <= 1);
+}
+
+/* Text the page clips to a pixel for screen readers. It repeats what the
+   page shows, except where it is all a link says or stands in for a
+   neighbour hidden from screen readers (a price cut up for its design, a "%"
+   or a rating's stars drawn by the style sheet). */
+static bool reader_basic_spoken_only(const ReaderExtractBuffer *output,
+                                     lxb_dom_node_t *node)
+{
+    if (document_node_is_tag(node, LXB_TAG_H1)) return false;
+    ReaderGlance own = reader_glance(node, NULL);
+    if (own.text_bytes == 0u || own.controls) return false;
+    for (unsigned side = 0; side < 2u; side++) {
+        lxb_dom_node_t *beside = reader_sibling_element(node, side != 0u);
+        if (beside != NULL
+            && (reader_attribute_is_ci(beside, "aria-hidden", "true")
+                || reader_attribute_is_ci(beside, "role", "presentation"))
+            && (document_node_is_tag(beside, LXB_TAG_SPAN)
+                || (!document_node_is_tag(beside, LXB_TAG_SVG)
+                    && reader_glance(beside, NULL).first_text != NULL)))
+            return false;
+    }
+    /* A title that is only spoken is still the page's title. */
+    for (lxb_dom_node_t *at = node->parent; at != NULL; at = at->parent)
+        if (document_node_is_tag(at, LXB_TAG_H1)) return false;
+    return !reader_basic_only_name(output, node);
+}
+
+/* Whether the page shows everything ROOT, which it hides, has: its links,
+   its longer texts and, if it has links, its first texts of any length.
+   That is a copy laid out for another screen width. A table of contents
+   repeats headings, but its links are its own; hidden prose may open with
+   its visible teaser, but its later paragraphs are its own. */
+static bool reader_basic_shown_elsewhere(ReaderExtractBuffer *output,
+                                         lxb_dom_node_t *root, bool *cancelled)
+{
+    enum { TEXTS = 4, TEXT_BYTES = 20, PARTS = 20, NODES = 512 };
+    struct {
+        const char *data;
+        size_t length;
+        bool link;
+        bool found;
+    } parts[PARTS];
+    size_t count = 0, texts = 0, visited = 0;
+    bool links = reader_glance(root, NULL).links;
+    for (lxb_dom_node_t *at = root->first_child; at != NULL;
+         at = reader_next_within(at, root)) {
+        size_t length = 0;
+        bool link = document_node_is_tag(at, LXB_TAG_A);
+        const char *data = link ? document_attribute(at, "href", &length)
+            : at->type == LXB_DOM_NODE_TYPE_TEXT
+                ? document_text_data(at, &length) : NULL;
+        if (++visited == NODES) return false;
+        if (data == NULL
+            || (!link && ((length < TEXT_BYTES && (!links || texts >= TEXTS))
+                          || !reader_text_has_content(data, length))))
+            continue;
+        if (count == PARTS) return false;
+        texts += !link;
+        parts[count].data = data;
+        parts[count].length = length;
+        parts[count].link = link;
+        parts[count++].found = false;
+    }
+    if (texts == 0u) return false;
+    size_t missing = count;
+    lxb_dom_node_t *body = document_body_node(output->document);
+    lxb_dom_node_t *at = body == NULL ? NULL : body->first_child;
+    for (; at != NULL && output->copy_visits < 4u * READER_BASIC_VISIT_LIMIT;
+         output->copy_visits++) {
+        if (output->copy_visits % READER_NODE_WORK_SLICE == 0u
+            && !tilefinch_platform_cooperate("reader-basic-copies",
+                                             output->copy_visits)) {
+            *cancelled = true;
+            return false;
+        }
+        size_t length = 0;
+        bool link = document_node_is_tag(at, LXB_TAG_A);
+        const char *data = link ? document_attribute(at, "href", &length)
+            : at->type == LXB_DOM_NODE_TYPE_TEXT
+                ? document_text_data(at, &length) : NULL;
+        for (size_t i = 0; data != NULL && i < count; i++) {
+            if (parts[i].found || parts[i].link != link
+                || length != parts[i].length
+                || memcmp(data, parts[i].data, length) != 0) continue;
+            /* Shown: its nearest block has a box. */
+            lxb_dom_node_t *block = at->parent;
+            while (block != NULL && !reader_block_element(block))
+                block = block->parent;
+            if (block == NULL || layout_box_for_node(
+                    output->source_layout, block) == NULL) break;
+            parts[i].found = true;
+            if (--missing == 0u) return true;
+        }
+        if (at != root && at->first_child != NULL) {
+            at = at->first_child;
+            continue;
+        }
+        while (at != body && at->next == NULL) at = at->parent;
+        at = at == body ? NULL : at->next;
+    }
+    return false;
+}
+
+/* Basic view keeps prose the page hides, because the script that would show
+   it is gone. What only repeats the visible page, and short notes without a
+   link, or a control or heading before them, stay hidden, as does text the
+   page clips to a pixel. The complete original layout finds candidates; the
+   style then has to confirm that the page hides them. */
+static bool reader_basic_unseen(ReaderExtractBuffer *output,
+                                lxb_dom_node_t *node, bool *cancelled)
+{
+    enum { NOTE_BYTES = 160, CHECK_LIMIT = 256 };
+    const LayoutDocument *layout = output->source_layout;
+    if (layout == NULL || layout->content_limit_y != 0) return false;
+    /* An icon's name, which no browser draws. */
+    if (document_node_is_tag(node, LXB_TAG_TITLE)
+        || document_node_is_tag(node, LXB_TAG_DESC))
+        return reader_basic_spoken_only(output, node);
+    bool block = reader_block_element(node);
+    if ((!block && !document_node_is_tag(node, LXB_TAG_SPAN))
+        || document_node_is_tag(node, LXB_TAG_BR)
+        || document_node_is_tag(node, LXB_TAG_FORM)
+        || document_node_is_tag(node, LXB_TAG_SUMMARY)) return false;
+    const LayoutNodeBox *box = layout_box_for_node(layout, node);
+    if (box != NULL)
+        return box->width <= 1 && box->height <= 1
+            && ((box->clips_x && box->clips_y) || box->clip_path_clip)
+            && reader_basic_spoken_only(output, node);
+    /* Below a hidden block that was kept, everything is. */
+    lxb_dom_node_t *around = node->parent;
+    while (around != NULL && !reader_block_element(around)
+           && !document_node_is_tag(around, LXB_TAG_BODY))
+        around = around->parent;
+    if (around == NULL || (!document_node_is_tag(around, LXB_TAG_BODY)
+                           && layout_box_for_node(layout, around) == NULL))
+        return false;
+    ReaderGlance inside = reader_glance(node, NULL);
+    /* An inline element never has a box, so its text's paint has to say. */
+    if (inside.controls || inside.first_text == NULL
+        || (!block && inside.first_text_parent != node)
+        || reader_painted_text(output, inside.first_text) != NULL
+        || reader_collapsed_disclosure(node)) return false;
+    for (; around != NULL; around = around->parent)
+        if (document_node_is_tag(around, LXB_TAG_DETAILS)) return false;
+    bool copy = reader_basic_shown_elsewhere(output, node, cancelled);
+    if (!copy && (*cancelled || !inside.whole || inside.links || inside.code
+                  || inside.text_bytes >= NOTE_BYTES)) return false;
+    if (output->hidden_checks++ >= CHECK_LIMIT) return false;
+    const ReaderImageStyleChain *chain =
+        reader_style_chain_at(output, node, cancelled);
+    if (chain == NULL || chain->count == 0u) return false;
+    const ComputedStyle *style = &chain->styles[chain->count - 1u];
+    if (style->display != DISPLAY_NONE)
+        return (style->hidden || style->clip_rect_empty)
+            && reader_basic_spoken_only(output, node);
+    if (reader_basic_only_name(output, node)) return false;
+    lxb_dom_node_t *before = reader_sibling_element(node, false);
+    return copy || before == NULL
+        || !(document_node_is_tag(before, LXB_TAG_A) || reader_heading(before)
+             || document_node_is_tag(before, LXB_TAG_BUTTON)
+             || document_node_is_tag(before, LXB_TAG_LABEL)
+             || reader_has_attribute(before, "aria-expanded")
+             || reader_glance(before, NULL).headings);
+}
+
+/* A button Basic view cannot run, whose text only names its command. Text
+   in a heading or link, longer text, a number (a rating, a count of
+   replies), links and pictures are content. */
+static bool reader_basic_command_button(lxb_dom_node_t *node)
+{
+    enum { COMMAND_BYTES = 48 };
+    for (lxb_dom_node_t *at = node->parent; at != NULL; at = at->parent)
+        if (reader_heading(at) || document_node_is_tag(at, LXB_TAG_A))
+            return false;
+    /* An accordion's button is the title of the region after it. */
+    size_t length = 0, id_length = 0;
+    const char *controls = document_attribute(node, "aria-controls", &length);
+    lxb_dom_node_t *at = node;
+    for (unsigned level = 0; controls != NULL && at != NULL && level < 3u;
+         level++, at = at->parent) {
+        lxb_dom_node_t *region = reader_sibling_element(at, true);
+        const char *id = region == NULL ? NULL
+            : document_attribute(region, "id", &id_length);
+        if (id != NULL && id_length == length
+            && memcmp(id, controls, length) == 0) return false;
+    }
+    ReaderGlance inside = reader_glance(node, NULL);
+    return inside.whole && inside.text_bytes <= COMMAND_BYTES && !inside.digits
+        && inside.images == 0u && !inside.links && !inside.headings;
+}
+
+/* "Loading..." or "..." alone in an element: a script would replace it. */
+static bool reader_basic_placeholder_text(const lxb_dom_node_t *node,
+                                          const char *text, size_t length)
+{
+    static const char word[] = "loading";
+    if (node->prev != NULL || node->next != NULL || length > 64u) return false;
+    while (length != 0u && isspace((unsigned char) text[length - 1u])) length--;
+    while (length != 0u && isspace((unsigned char) *text)) text++, length--;
+    bool named = length >= sizeof(word) - 1u
+        && strncasecmp(text, word, sizeof(word) - 1u) == 0;
+    if (named) {
+        text += sizeof(word) - 1u;
+        length -= sizeof(word) - 1u;
+    } else if (!document_node_is_tag(node->parent, LXB_TAG_P)
+               && !document_node_is_tag(node->parent, LXB_TAG_DIV)) {
+        /* An ellipsis inside a line or a list of pages means itself. */
+        return false;
+    }
+    return (named && length == 0u)
+        || (length == 3u && (memcmp(text, "...", 3u) == 0
+                             || memcmp(text, "\xe2\x80\xa6", 3u) == 0));
+}
+
+/* A list item that opens with a heading, picture or table, or has no text:
+   a card, which a bullet does not help to tell from the next. */
+static bool reader_basic_card_item(lxb_dom_node_t *item)
+{
+    size_t visited = 0;
+    for (lxb_dom_node_t *at = item->first_child; at != NULL && visited < 64u;
+         visited++) {
+        if (at->type == LXB_DOM_NODE_TYPE_TEXT) {
+            size_t length = 0;
+            const char *text = document_text_data(at, &length);
+            if (text != NULL && reader_text_has_content(text, length))
+                return false;
+        } else if (reader_heading(at) || document_node_is_tag(at, LXB_TAG_IMG)
+                   || document_node_is_tag(at, LXB_TAG_VIDEO)
+                   || document_node_is_tag(at, LXB_TAG_FIGURE)
+                   || document_node_is_tag(at, LXB_TAG_TABLE)) {
+            return true;
+        }
+        if (at->type == LXB_DOM_NODE_TYPE_ELEMENT && at->first_child != NULL
+            && !reader_hidden_element(at)) {
+            at = at->first_child;
+            continue;
+        }
+        while (at != item && at->next == NULL) at = at->parent;
+        at = at == item ? NULL : at->next;
+    }
+    return visited < 64u;
+}
+
+/* Whether the page set the text of NODE apart from the text before it on
+   the line without a space character: as a flex item, an inline block or by
+   a margin. Where the original layout painted both tells; fragments of one
+   word touch. A phrase that only screen readers get is clipped to a pixel or
+   painted nowhere. */
+static bool reader_basic_words_apart(ReaderExtractBuffer *output,
+                                     lxb_dom_node_t *node, const char *text,
+                                     size_t length)
+{
+    enum { WORD_GAP = 3 };
+    if (!output->line_open || output->line_text == NULL || length == 0u
+        || output->line_text->parent == node->parent
+        || isspace((unsigned char) text[0])
+        || strchr(",.;:!?)]%", text[0]) != NULL) return false;
+    size_t before_length = 0;
+    const char *before =
+        document_text_data(output->line_text, &before_length);
+    if (before == NULL || before_length == 0u
+        || isspace((unsigned char) before[before_length - 1u])) return false;
+    const DrawCommand *left =
+        reader_painted_text(output, before + before_length - 1u);
+    const DrawCommand *right = left == NULL ? NULL
+        : reader_painted_text(output, text);
+    if (right != NULL
+        && (right->y >= left->y + left->height
+            || left->y >= right->y + right->height || right->x < left->x
+            || right->x - (left->x + left->width) >= WORD_GAP)) return true;
+    const LayoutNodeBox *box = reader_source_box(output, node->parent);
+    if (left != NULL && memchr(text, ' ', length) != NULL
+        && (right == NULL
+            || (box != NULL && box->width <= 1 && box->height <= 1)))
+        return true;
+    /* Touching or unknown: two phrases of several words, the second starting
+       like a new one, are still never one word. */
+    return (isupper((unsigned char) text[0]) || isdigit((unsigned char) text[0]))
+        && isalnum((unsigned char) before[before_length - 1u])
+        && memchr(text, ' ', length) != NULL
+        && memchr(before, ' ', before_length) != NULL;
+}
+
+/* Whether text beside an image already says what it shows: the smallest
+   element around it that has text is a card of its own (a story, a product,
+   a captioned figure). An image inside running text is part of that text. */
+static bool reader_image_captioned(lxb_dom_node_t *image)
+{
+    for (lxb_dom_node_t *at = image->parent; at != NULL
+             && !document_node_is_tag(at, LXB_TAG_BODY); at = at->parent) {
+        if (document_node_is_tag(at, LXB_TAG_P) || reader_heading(at)
+            || document_node_is_tag(at, LXB_TAG_TD)
+            || document_node_is_tag(at, LXB_TAG_DD)) return false;
+        ReaderGlance around = reader_glance(at, NULL);
+        /* A lazy image often has a second copy in <noscript>. */
+        if (!around.whole || around.images > 2u) return false;
+        for (lxb_dom_node_t *child = at->first_child; child != NULL;
+             child = child->next) {
+            size_t length = 0;
+            const char *text = child->type == LXB_DOM_NODE_TYPE_TEXT
+                ? document_text_data(child, &length) : NULL;
+            if (text != NULL && reader_text_has_content(text, length))
+                return false;
+        }
+        if (around.text_bytes != 0u)
+            return around.links || around.headings
+                || document_node_is_tag(at, LXB_TAG_A)
+                || document_node_is_tag(at, LXB_TAG_FIGURE)
+                || document_node_is_tag(at, LXB_TAG_LI);
+    }
+    return false;
+}
+
+/* The text shown until an image loads. Basic view leaves out a description
+   that repeats the card's own text, and names an otherwise empty link. */
+static bool reader_extract_image_text(ReaderExtractBuffer *output,
+                                      lxb_dom_node_t *image)
+{
+    if (!output->basic_mode)
+        return reader_extract_attribute(output, image, "alt");
+    if (reader_image_captioned(image)) return true;
+    size_t length = 0;
+    const char *alt = document_attribute(image, "alt", &length);
+    if (alt != NULL && reader_text_has_content(alt, length))
+        return reader_extract_attribute(output, image, "alt");
+    lxb_dom_node_t *link = reader_enclosing_link(image);
+    if (link == NULL || !document_node_is_tag(link, LXB_TAG_A)) return true;
+    const char *label = document_attribute(link, "aria-label", &length);
+    if (label == NULL) label = document_attribute(link, "title", &length);
+    if (label == NULL || length > READER_LABEL_LIMIT
+        || !reader_text_has_content(label, length)
+        || reader_glance(link, NULL).images != 1u) return true;
+    return reader_extract_value_attribute(output, "alt", label, length);
 }
 
 /* The controls Basic view counts as dropped when it leaves them out:
@@ -1918,24 +2461,47 @@ static bool reader_extract_node(ReaderExtractBuffer *output,
         size_t length = 0;
         const char *text = document_text_data(node, &length);
         size_t checkpoint = output->length;
-        if (text == NULL) return true;
+        if (text == NULL
+            || (output->basic_mode && !in_admitted_form
+                && reader_basic_placeholder_text(node, text, length)))
+            return true;
         bool meaningful = false;
         bool text_line_open = output->line_open;
         bool text_break_pending = output->break_pending;
+        lxb_dom_node_t *text_line_text = output->line_text;
+        bool text_line_icon = output->line_icon;
         size_t text_nodes = output->nodes;
         if (output->basic_mode && output->break_pending
             && reader_text_has_content(text, length)
-            && !reader_basic_line_break(output)) {
+            && !reader_basic_line_break(output, node->parent)) {
             if (!output->truncated) return false;
             reader_extract_rewind(output, checkpoint);
             output->nodes = text_nodes;
             output->line_open = text_line_open;
             output->break_pending = text_break_pending;
+            output->line_text = text_line_text;
+            output->line_icon = text_line_icon;
+            return true;
+        }
+        if (output->basic_mode
+            && reader_basic_words_apart(output, node, text, length)
+            && !reader_extract_separator(output)) {
+            if (!output->truncated) return false;
+            reader_extract_rewind(output, checkpoint);
+            output->nodes = text_nodes;
+            output->line_open = text_line_open;
+            output->break_pending = text_break_pending;
+            output->line_text = text_line_text;
+            output->line_icon = text_line_icon;
             return true;
         }
         if (reader_extract_escaped(
                 output, text, length, false, &meaningful)) {
-            if (meaningful && output->basic_mode) output->line_open = true;
+            if (meaningful && output->basic_mode) {
+                output->line_open = true;
+                output->line_icon = false;
+                output->line_text = node;
+            }
             if (meaningful) {
                 output->visible_text_bytes = reader_add_u32(
                     output->visible_text_bytes,
@@ -1949,6 +2515,8 @@ static bool reader_extract_node(ReaderExtractBuffer *output,
         output->nodes = text_nodes;
         output->line_open = text_line_open;
         output->break_pending = text_break_pending;
+        output->line_text = text_line_text;
+        output->line_icon = text_line_icon;
         return true;
     }
     if (node->type != LXB_DOM_NODE_TYPE_ELEMENT
@@ -1965,6 +2533,14 @@ static bool reader_extract_node(ReaderExtractBuffer *output,
             return false;
         }
         if (hidden) return true;
+    } else if (output->basic_mode && !in_admitted_form) {
+        bool cancelled = false;
+        bool unseen = reader_basic_unseen(output, node, &cancelled);
+        if (cancelled) {
+            output->bounded_out = true;
+            return false;
+        }
+        if (unseen) return true;
     }
     /* Form and control admission counts before this node, so a form the
        bound cuts through can be withdrawn whole (see below). */
@@ -2118,22 +2694,30 @@ static bool reader_extract_node(ReaderExtractBuffer *output,
     uint16_t anchors_checkpoint = output->mapped_anchors;
     bool line_open_checkpoint = output->line_open;
     bool break_pending_checkpoint = output->break_pending;
+    lxb_dom_node_t *line_text_checkpoint = output->line_text;
+    bool line_icon_checkpoint = output->line_icon;
     bool basic_lines = output->basic_mode && !in_admitted_form;
     bool block_tag = emitted && reader_basic_block_tag(tag);
     bool inert_button = output->basic_mode && !emitted
         && document_node_is_tag(node, LXB_TAG_BUTTON);
+    /* Its page's script is gone, so a bare command label only adds noise. */
+    if (inert_button && reader_basic_command_button(node)) return true;
     if (basic_lines && emitted) {
         if (block_tag) {
             output->line_open = false;
             output->break_pending = false;
+            output->line_text = NULL;
+            output->line_icon = false;
         } else if (output->break_pending
-                   && !reader_basic_line_break(output)) {
+                   && !reader_basic_line_break(output, node)) {
             goto append_failed;
         }
     }
     if (folded_navigation && output->basic_mode) {
         output->line_open = false;
         output->break_pending = false;
+        output->line_text = NULL;
+        output->line_icon = false;
     }
     /* Independent adjacent links must remain separate after their layout
        wrappers disappear. Do not insert spaces between ordinary inline
@@ -2142,7 +2726,7 @@ static bool reader_extract_node(ReaderExtractBuffer *output,
                          && reader_previous_ends_link(node)))
         && !reader_extract_separator(output)) goto append_failed;
     if (separated_wrapper && basic_lines && output->line_open) {
-        if (!reader_basic_line_break(output)) goto append_failed;
+        if (!reader_basic_line_break(output, node)) goto append_failed;
     } else if (separated_wrapper && !reader_extract_separator(output)) {
         goto append_failed;
     }
@@ -2185,6 +2769,7 @@ static bool reader_extract_node(ReaderExtractBuffer *output,
             node, &live_control_value_length);
     }
     size_t main_marker_at = 0;
+    bool compact_image = false;
     if (emitted) {
         if (!reader_extract_append(output, "<", 1u)
             || !reader_extract_literal(output, tag)) goto append_failed;
@@ -2224,7 +2809,7 @@ static bool reader_extract_node(ReaderExtractBuffer *output,
                         output, image_source, image_source_length, true, NULL)
                     || !reader_extract_append(output, "\"", 1u))
                 goto append_failed;
-            if (!reader_extract_attribute(output, node, "alt")
+            if (!reader_extract_image_text(output, node)
                 || !reader_extract_attribute(output, node, "width")
                 || !reader_extract_attribute(output, node, "height")
                 || !reader_extract_attribute(output, node, "srcset")
@@ -2233,7 +2818,8 @@ static bool reader_extract_node(ReaderExtractBuffer *output,
             const LayoutNodeBox *box = output->source_layout == NULL
                 ? NULL : layout_box_for_node(output->source_layout, node);
             if (box != NULL && box->content_width > 0) {
-                if (box->content_width <= 64
+                compact_image = box->content_width <= 64;
+                if (compact_image
                     && !reader_extract_literal(output,
                         " data-tilefinch-reader-compact-image"))
                     goto append_failed;
@@ -2276,7 +2862,10 @@ static bool reader_extract_node(ReaderExtractBuffer *output,
                        output, node, "reversed"))
                 goto append_failed;
         } else if (strcmp(tag, "li") == 0) {
-            if (!reader_extract_attribute(output, node, "value"))
+            if (!reader_extract_attribute(output, node, "value")
+                || (output->basic_mode && reader_basic_card_item(node)
+                    && !reader_extract_literal(
+                           output, " " READER_BASIC_CARD_MARKER)))
                 goto append_failed;
         } else if (strcmp(tag, "time") == 0) {
             if (!reader_extract_attribute(output, node, "datetime"))
@@ -2428,7 +3017,23 @@ static bool reader_extract_node(ReaderExtractBuffer *output,
         && (strcmp(tag, "img") == 0 || strcmp(tag, "video") == 0
             || strcmp(tag, "audio") == 0 || strcmp(tag, "input") == 0
             || strcmp(tag, "select") == 0 || strcmp(tag, "textarea") == 0
-            || strcmp(tag, "button") == 0)) output->line_open = true;
+            || strcmp(tag, "button") == 0)) {
+        /* A small image stays on the line; a larger one ends it. */
+        if (strcmp(tag, "img") != 0) {
+            output->line_open = true;
+            output->line_icon = false;
+            output->line_text = NULL;
+        } else if (compact_image) {
+            output->line_icon = !output->line_open || output->line_icon;
+            output->line_open = true;
+            output->line_text = NULL;
+        } else {
+            output->line_open = false;
+            output->break_pending = false;
+            output->line_text = NULL;
+            output->line_icon = false;
+        }
+    }
     if (output->truncated && emitted && strcmp(tag, "form") == 0) {
         /* A shortened Basic view may end mid-page, but never mid-form: a
            form missing the controls after the cut would submit a different
@@ -2443,6 +3048,8 @@ static bool reader_extract_node(ReaderExtractBuffer *output,
         output->basic_has_main_shortcut = shortcut_checkpoint;
         output->line_open = line_open_checkpoint;
         output->break_pending = break_pending_checkpoint;
+        output->line_text = line_text_checkpoint;
+        output->line_icon = line_icon_checkpoint;
         return true;
     }
     if (emitted && strcmp(tag, "img") != 0 && strcmp(tag, "source") != 0
@@ -2461,6 +3068,8 @@ static bool reader_extract_node(ReaderExtractBuffer *output,
     if (block_tag && output->basic_mode) {
         output->line_open = false;
         output->break_pending = false;
+        output->line_text = NULL;
+        output->line_icon = false;
     }
     if (folded_navigation) {
         bool previous_tail_mode = output->tail_mode;
@@ -2470,6 +3079,8 @@ static bool reader_extract_node(ReaderExtractBuffer *output,
         if (!closed) return false;
         output->line_open = false;
         output->break_pending = false;
+        output->line_text = NULL;
+        output->line_icon = false;
     }
     if (!output->truncated && emitted && !meaningful
         && !retained_anchor_identity
@@ -2481,6 +3092,8 @@ static bool reader_extract_node(ReaderExtractBuffer *output,
         output->basic_has_main_shortcut = shortcut_checkpoint;
         output->line_open = line_open_checkpoint;
         output->break_pending = break_pending_checkpoint;
+        output->line_text = line_text_checkpoint;
+        output->line_icon = line_icon_checkpoint;
         return true;
     }
     if (!output->truncated && separated_wrapper
@@ -2509,6 +3122,8 @@ append_failed:
     output->basic_has_main_shortcut = shortcut_checkpoint;
     output->line_open = line_open_checkpoint;
     output->break_pending = break_pending_checkpoint;
+    output->line_text = line_text_checkpoint;
+    output->line_icon = line_icon_checkpoint;
     return true;
 }
 

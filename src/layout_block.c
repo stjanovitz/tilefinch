@@ -2,8 +2,10 @@
    and the main block layout algorithm with flex/grid/table dispatch.
    Split out of layout.c. */
 
+#include "clip_shape.h"
 #include "layout_block_internal.h"
 #include "tilefinch/integer_math.h"
+#include "tilefinch_compiler.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -36,11 +38,14 @@ static bool layout_command_is_fixed_descendant(
    width an inline replaced element would, from its intrinsic size and
    ratio, instead of filling the line. Returns the border-box width, or 0
    when the element has no intrinsic size yet (it then fills the line like
-   any other auto-width block). */
+   any other auto-width block). A positioned one is not on a line: it keeps
+   the width its height limits give it, past its containing block too. */
 __attribute__((noinline))
 static int layout_block_replaced_auto_width(LayoutContext *context,
                                             lxb_dom_node_t *node,
+                                            const ComputedStyle *parent,
                                             const ComputedStyle *style,
+                                            bool positioned,
                                             int available,
                                             int containing_height)
 {
@@ -49,7 +54,7 @@ static int layout_block_replaced_auto_width(LayoutContext *context,
         return 0;
     LayoutReplacedInfo replaced;
     layout_replaced_info(context, node, style, &replaced);
-    bool available_image = replaced.available;
+    bool available_image = replaced.available || replaced.ratio_only;
     int intrinsic_width = replaced.natural_width;
     int intrinsic_height = replaced.natural_height;
     if (intrinsic_width <= 0 || intrinsic_height <= 0) return 0;
@@ -69,13 +74,27 @@ static int layout_block_replaced_auto_width(LayoutContext *context,
                                      intrinsic_height);
     }
     if (width <= 0) return 0;
+    if (positioned) {
+        int edges = style->padding.left + style->padding.right
+                    + style->border.left + style->border.right;
+        if (replaced.ratio_only && height <= 0 && available > edges)
+            width = available - edges;
+        bool height_definite = height > 0;
+        if (!height_definite)
+            height = layout_scale_dimension(intrinsic_height, width,
+                                            intrinsic_width);
+        constrain_replaced_content_size(
+            context, node, parent, style, available, containing_height,
+            false, height_definite, !replaced.fallback_dimensions,
+            &width, &height);
+    }
     int edges = style->padding.left + style->padding.right
                 + style->border.left + style->border.right;
     int outer = width > LAYOUT_COORDINATE_LIMIT - edges
         ? LAYOUT_COORDINATE_LIMIT : width + edges;
     /* An over-wide image still scales down to the line, as the replaced
        paint path below does for an automatic width. */
-    return outer > available ? available : outer;
+    return outer > available && !positioned ? available : outer;
 }
 
 /* CSS 2.1 10.3.8 / 10.6.5: an absolutely positioned replaced element with
@@ -84,9 +103,8 @@ static int layout_block_replaced_auto_width(LayoutContext *context,
    left in rtl, and bottom are ignored, or auto margins center it). A
    replaced element without a natural size yet still fills the insets. */
 __attribute__((noinline))
-static bool layout_block_positioned_replaced(LayoutContext *context,
-                                             lxb_dom_node_t *node,
-                                             const ComputedStyle *style)
+bool layout_replaced_sized(LayoutContext *context, lxb_dom_node_t *node,
+                           const ComputedStyle *style)
 {
     if (!(style->generated_image || layout_replaced_element_tag(node)))
         return false;
@@ -260,7 +278,7 @@ static bool layout_block_fallback(LayoutContext *context,
 {
     if (context == NULL || context->cancelled || node == NULL
         || parent == NULL || bottom == NULL) return false;
-    int safe_width = width < 8 ? 8 : width;
+    int safe_width = width < 1 ? 1 : width;
     size_t command_start = context->layout->count;
     LineState line = {
         .start_x = x,
@@ -272,6 +290,7 @@ static bool layout_block_fallback(LayoutContext *context,
         .line_gap = 0,
         .strut_fixed = layout_inline_style_line_height_fixed(context, parent),
         .strut_baseline = layout_inline_strut_baseline(context, parent, node),
+        .context = context,
         .atomics = &context->line_atomics,
         .atomic_base = context->line_atomics.count,
         .layout = context->layout,
@@ -297,7 +316,7 @@ static bool layout_block_fallback(LayoutContext *context,
                         parent->padding.left + parent->padding.right,
                         parent->padding.top + parent->padding.bottom,
                         false, false, 0, 0, 0, 0, false, false,
-                        false, true, parent->pointer_events_none,
+                        false, true, layout_pointer_pass(parent),
                         command_start, context->layout->count,
                         command_start, context->layout->count,
                         line.link_start, context->layout->link_count,
@@ -364,6 +383,7 @@ static bool layout_block_with_float_output(
         context->placing_row_tracks = row_tracks;
     }
     scratch->line.has_baseline = false;
+    scratch->natural_content = -1;
     bool success = layout_block_impl(context, node, parent, x, y, width,
                                      containing_height, assigned_width,
                                      positioned_box, bottom, scratch,
@@ -372,6 +392,7 @@ static bool layout_block_with_float_output(
     context->completed_baseline_node = success && scratch->line.has_baseline
         ? node : NULL;
     context->completed_first_baseline = scratch->line.first_baseline;
+    context->completed_natural_height = success ? scratch->natural_content : -1;
     context->completed_last_baseline = scratch->line.last_baseline;
     context->link_container = link_container;
     if (row_tracks) {
@@ -420,7 +441,8 @@ static bool positioned_height_parent(LayoutContext *context,
 {
     lxb_dom_node_t *chain[64];
     size_t count = 0;
-    for (lxb_dom_node_t *at = node->parent; at != NULL; at = at->parent) {
+    for (lxb_dom_node_t *at = document_flat_parent(node); at != NULL;
+         at = document_flat_parent(at)) {
         if (at->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
         if (count == 64) return false;
         chain[count++] = at;
@@ -449,13 +471,66 @@ static bool positioned_height_parent(LayoutContext *context,
             || style.overflow_x_scroll || style.overflow_y_scroll
             || style.overflow_x_clip_only || style.overflow_y_clip_only
             || computed_style_paint_stack_id(&style) != 0
-            || computed_style_filter_code(&style) != STYLE_FILTER_NONE
+            || computed_style_filters_colors(&style)
             || computed_style_clip_path_type(&style) != STYLE_CLIP_PATH_NONE
             || document_node_is_shadow_carrier(at))) return false;
         parent = style;
     }
     if (result != NULL) *result = parent;
     return inside;
+}
+
+__attribute__((noinline))
+bool layout_defer_positioned_pseudo(LayoutContext *context,
+                                    lxb_dom_node_t *node, PseudoElement pseudo,
+                                    lxb_dom_node_t *containing, int x, int y,
+                                    int width)
+{
+    if (containing == NULL
+        || context->positioned_height_job_count >= LAYOUT_BOTTOM_FIXUP_LIMIT
+        || context->deferred_paint_count + context->positioned_height_job_count
+            >= LAYOUT_DEFERRED_PAINT_LIMIT
+        || !positioned_height_parent(context, node, containing, NULL))
+        return false;
+    context->unresolved_height_count++;
+    size_t at = context->positioned_height_job_count++;
+    context->positioned_height_jobs[at].paint_anchor = context->layout->count;
+    context->positioned_height_jobs[at].sequence =
+        layout_deferred_sequence(context);
+    context->positioned_height_jobs[at].node = node;
+    context->positioned_height_jobs[at].containing_node = containing;
+    context->positioned_height_jobs[at].link_container =
+        context->link_container;
+    context->positioned_height_jobs[at].x = x;
+    context->positioned_height_jobs[at].y = y;
+    context->positioned_height_jobs[at].width = width;
+    context->positioned_height_jobs[at].pseudo = pseudo;
+    return true;
+}
+
+/* The same for an absolutely positioned element. */
+__attribute__((noinline))
+bool layout_defer_positioned_element(LayoutContext *context,
+                                     lxb_dom_node_t *node,
+                                     const ComputedStyle *style,
+                                     const PositionedBox *box, int x, int y,
+                                     int width)
+{
+    if (!style->out_of_flow || style->fixed_position
+        || !box->height_provisional) return false;
+    bool depends = (style->has_height && style->height_percent)
+        || (style->has_top
+            && (style->inset_percent_mask & STYLE_INSET_TOP_PERCENT))
+        || (style->has_bottom
+            && (style->inset_percent_mask & STYLE_INSET_BOTTOM_PERCENT))
+        /* Both insets: an auto height or auto margins resolve against the
+           containing block's height (CSS 2.1 10.6.4), e.g. `inset: 0`
+           covering its block. */
+        || (style->has_top && style->has_bottom
+            && (!style->has_height || style->margin_top_auto
+                || style->margin_bottom_auto));
+    return depends && layout_defer_positioned_pseudo(
+        context, node, PSEUDO_NONE, box->node, x, y, width);
 }
 
 /* A deferred positioned child holds a ComputedStyle: kept out of the
@@ -476,6 +551,7 @@ static bool finish_positioned_heights(LayoutContext *context,
         int width = context->positioned_height_jobs[i].width;
         size_t anchor = context->positioned_height_jobs[i].paint_anchor;
         uint32_t sequence = context->positioned_height_jobs[i].sequence;
+        PseudoElement pseudo = context->positioned_height_jobs[i].pseudo;
         context->positioned_height_job_count--;
         memmove(&context->positioned_height_jobs[i],
             &context->positioned_height_jobs[i + 1],
@@ -490,8 +566,17 @@ static bool finish_positioned_heights(LayoutContext *context,
         lxb_dom_node_t *saved_link = context->link_container;
         context->link_container = link;
         size_t start = context->layout->count;
-        bool ok = layout_block(context, child, &parent, x, y, width,
-                               used.height, false, &used, &ignored);
+        bool ok;
+        if (pseudo != PSEUDO_NONE) {
+            ComputedStyle own;
+            layout_style_for_node_into(context, child, &parent, &own);
+            LayoutStaticPosition at = {x, y, x, y};
+            ok = paint_positioned_pseudo(context, child, &own, pseudo, x, y,
+                                         width, 0, SIZE_MAX, &used, &at);
+        } else {
+            ok = layout_block(context, child, &parent, x, y, width,
+                              used.height, false, &used, &ignored);
+        }
         context->link_container = saved_link;
         if (!ok || !layout_record_deferred_paint(
                 context, anchor, start, context->layout->count, sequence))
@@ -609,10 +694,74 @@ static bool layout_block_contain_motion_scene(
     return false;
 }
 
-/* A box's transform: scale and quarter-turn rotation about its origin,
-   then translation, applied to everything the box emitted. */
+/* The upright rectangle around one turned about (x, y). */
+static void layout_turn_bounds(int *left, int *top, int *width, int *height,
+                               float x, float y, float cosine, float sine)
+{
+    float half_x = (float) *width / 2.0f, half_y = (float) *height / 2.0f;
+    float dx = (float) *left + half_x - x, dy = (float) *top + half_y - y;
+    float reach_x = fabsf(cosine) * half_x + fabsf(sine) * half_y;
+    float reach_y = fabsf(sine) * half_x + fabsf(cosine) * half_y;
+    x += dx * cosine - dy * sine;
+    y += dx * sine + dy * cosine;
+    /* A rounding error is no further pixel. */
+    *left = (int) floorf(x - reach_x + 0.01f);
+    *top = (int) floorf(y - reach_y + 0.01f);
+    *width = (int) ceilf(x + reach_x - 0.01f) - *left;
+    *height = (int) ceilf(y + reach_y - 0.01f) - *top;
+}
+
+/* An angle other than a quarter turn. Only boxes of solid shapes and pictures
+   can show one (chevrons, crosses, arrow tips); one that holds text, a scroll
+   area or a control is drawn unturned. */
+static TILEFINCH_OUT_OF_LINE void layout_rotate_box(
+    LayoutContext *context, lxb_dom_node_t *node, const ComputedStyle *style,
+    int origin_x_twice, int origin_y_twice, size_t command_start,
+    size_t link_start, size_t control_start, size_t node_box_start)
+{
+    const StylePaintStack *paint = stylesheet_paint_stack(
+        context->sheet, computed_style_paint_stack_id(style));
+    LayoutDocument *layout = context->layout;
+    if (paint == NULL || paint->rotation_q6 == 0
+        || command_start >= layout->count
+        || !layout_rotate_solid_command_span(layout, command_start,
+               layout->count, origin_x_twice, origin_y_twice,
+               paint->rotation_q6)) return;
+    /* What is read and pressed is the upright bounds of each turned box,
+       without changing offsetWidth. */
+    float radians = (float) paint->rotation_q6 * 0.0002727076956f;
+    float cosine = cosf(radians), sine = sinf(radians);
+    float x = (float) origin_x_twice / 2.0f, y = (float) origin_y_twice / 2.0f;
+    for (size_t i = link_start; i < layout->link_count; i++) {
+        LinkRegion *link = &layout->links[i];
+        layout_turn_bounds(&link->x, &link->y, &link->width, &link->height,
+                           x, y, cosine, sine);
+    }
+    for (size_t i = control_start; i < layout->control_count; i++) {
+        ControlRegion *control = &layout->controls[i];
+        layout_turn_bounds(&control->x, &control->y, &control->width,
+                           &control->height, x, y, cosine, sine);
+    }
+    for (size_t i = node_box_start; i < layout->node_box_count; i++) {
+        LayoutNodeBox *box = &layout->node_boxes[i];
+        if (!layout_node_within(box->node, node)
+            || box->command_start < command_start
+            || box->command_end > layout->count) continue;
+        LayoutNodeBox turned = *box;
+        layout_turn_bounds(&turned.x, &turned.y, &turned.width, &turned.height,
+                           x, y, cosine, sine);
+        layout_record_box_transform(layout, box, turned.x, turned.y);
+        box->x = turned.x;
+        box->y = turned.y;
+        box->width = turned.width;
+        box->height = turned.height;
+    }
+}
+
+/* A box's transform: scale and rotation about its origin, then translation,
+   applied to everything the box emitted. */
 __attribute__((noinline))
-static void layout_block_apply_transform(
+void layout_apply_box_transform(
     LayoutContext *context, lxb_dom_node_t *node, const ComputedStyle *style,
     int outer_x, int outer_y, int outer_width, int border_height,
     size_t node_command_start, size_t node_link_start,
@@ -623,6 +772,10 @@ static void layout_block_apply_transform(
         context->sheet, style, outer_x, outer_y,
         outer_width, border_height,
         &origin_x_twice, &origin_y_twice);
+    if (style->transform_mirrored)
+        layout_mirror_range(context->layout, node_command_start,
+                            node_link_start, node_control_start,
+                            node_box_start, origin_x_twice, node);
     layout_scale_range(context->layout, node_command_start, node_link_start,
                 node_control_start, node_box_start,
                 origin_x_twice, origin_y_twice,
@@ -632,27 +785,9 @@ static void layout_block_apply_transform(
         node_control_start, node_box_start,
         origin_x_twice, origin_y_twice,
         style->individual_rotate_quadrants, node);
-    if (document_node_is_tag(node, LXB_TAG_CANVAS)) {
-        const StylePaintStack *paint = stylesheet_paint_stack(
-            context->sheet, computed_style_paint_stack_id(style));
-        LayoutDocument *layout = context->layout;
-        if (paint && paint->rotation_q6 && layout->count == node_command_start + 1
-            && layout->commands[node_command_start].type == DRAW_IMAGE
-            && layout_rotate_solid_command_span(layout, node_command_start,
-                layout->count, origin_x_twice, origin_y_twice, paint->rotation_q6)) {
-            /* Subsequent paint-only updates invalidate the node box. Keep
-               its visual bounds in sync without changing offsetWidth. */
-            LayoutNodeBox *box = layout_box_for_node_mutable(layout, node);
-            const DrawCommand *cmd = &layout->commands[node_command_start];
-            if (box) {
-                layout_record_box_transform(layout, box, cmd->x, cmd->y);
-                box->x = cmd->x;
-                box->y = cmd->y;
-                box->width = cmd->width;
-                box->height = cmd->height;
-            }
-        }
-    }
+    layout_rotate_box(context, node, style, origin_x_twice, origin_y_twice,
+                      node_command_start, node_link_start, node_control_start,
+                      node_box_start);
     int dx, dy;
     style_transform_resolve_translation(context->sheet, style,
         outer_width, border_height, &dx, &dy);
@@ -763,14 +898,27 @@ static int layout_list_item_ordinal(LayoutContext *context,
     return 1;
 }
 
+static bool layout_block_is_form_control(const lxb_dom_node_t *node)
+{
+    return node != NULL && node->type == LXB_DOM_NODE_TYPE_ELEMENT
+        && node->ns == LXB_NS_HTML
+        && (node->local_name == LXB_TAG_BUTTON
+            || node->local_name == LXB_TAG_INPUT
+            || node->local_name == LXB_TAG_SELECT
+            || node->local_name == LXB_TAG_TEXTAREA);
+}
+
 /* The ::marker of a display:list-item block: its ordinal from the list's
    start, reversed and value attributes, its text, and its outside or inside
-   placement on the first line. Cold: the caller admits only list items. */
+   placement on the first line. *OWN_HEIGHT is the least height an item gets
+   whose marker shares the line of the block it starts with. Cold: the caller
+   admits only list items. */
 __attribute__((noinline))
 static bool layout_block_list_marker(LayoutContext *context,
                                      lxb_dom_node_t *node,
                                      const ComputedStyle *style,
-                                     LineState *line, int content_x)
+                                     LineState *line, int content_x,
+                                     int *own_height)
 {
     bool ordered = node->parent != NULL
                    && document_node_is_tag(node->parent, LXB_TAG_OL);
@@ -780,9 +928,25 @@ static bool layout_block_list_marker(LayoutContext *context,
     if (marker_type == LIST_STYLE_AUTO) {
         marker_type = ordered ? LIST_STYLE_DECIMAL : LIST_STYLE_DISC;
     }
-    char marker[32];
-    size_t marker_length = list_marker_text(
-        marker_type, position, marker, sizeof(marker));
+    /* Holds the size and color its ::marker rules give the text. */
+    ComputedStyle marker_style = *style;
+    if (!layout_list_marker_style(context, node, &marker_style)) return true;
+    bool authored = marker_style.generated_text != NULL;
+    if (!authored && (marker_type == LIST_STYLE_DISCLOSURE_CLOSED
+                      || marker_type == LIST_STYLE_DISCLOSURE_OPEN))
+        return layout_disclosure_marker(context, node, &marker_style,
+            marker_type == LIST_STYLE_DISCLOSURE_OPEN, line);
+    char marker[STYLE_GENERATED_TEXT_CAPACITY];
+    size_t marker_length = 0;
+    if (authored) {
+        /* The space it ends with is the gap before the text. */
+        marker_style.white_space_mode = WHITE_SPACE_PRE;
+        marker_length = marker_style.generated_text_length;
+        memcpy(marker, marker_style.generated_text, marker_length);
+    } else {
+        marker_length = list_marker_text(
+            marker_type, position, marker, sizeof(marker));
+    }
     const char *retained_marker = marker_length == 0 ? NULL
         : layout_retain_generated_text(
             context->layout, marker, marker_length);
@@ -793,13 +957,33 @@ static bool layout_block_list_marker(LayoutContext *context,
     size_t marker_node_box = context->layout->node_box_count;
     if (marker_length != 0
         && !flow_text(context, line, retained_marker, marker_length,
-                   style, NULL, 0, NULL)) return false;
+                   &marker_style, NULL, 0, NULL)) return false;
     int marker_width = line->x - content_x;
     /* CSS Counter Styles: disc/circle/square and the numeric styles
        carry a " " suffix, so an outside marker ends one space before
        the content edge, and an inside one is followed by a space. */
-    int marker_gap = marker_length != 0
-        ? layout_style_space_width(context, style) : 0;
+    int marker_gap = marker_length != 0 && !authored
+        ? layout_style_space_width(context, &marker_style) : 0;
+    bool symbol = marker_length != 0 && !authored
+        && (marker_type == LIST_STYLE_DISC || marker_type == LIST_STYLE_CIRCLE
+            || marker_type == LIST_STYLE_SQUARE);
+    if (symbol) {
+        /* The bullet is centered in its glyph; put it where the browsers'
+           drawn one lies: a fixed distance from the text outside, a whole
+           em before it inside. */
+        int size = 0, offset = layout_list_symbol_offset(context, style,
+                                                         &size);
+        int bearing = (marker_width - size) / 2;
+        if (!style->list_style_inside) {
+            marker_gap = offset + bearing - marker_width;
+        } else {
+            layout_translate_range(context->layout, marker_command,
+                marker_link, marker_control, marker_node_box, -bearing - 1,
+                0, "list-marker", node);
+            marker_gap = size - 1 - marker_width
+                + computed_style_font_size_fixed(style) / 64;
+        }
+    }
     if (!style->list_style_inside) {
         layout_translate_range(context->layout, marker_command,
                         marker_link, marker_control, marker_node_box,
@@ -807,12 +991,12 @@ static bool layout_block_list_marker(LayoutContext *context,
                         node);
         line_cursor_set(line, content_x);
         if (marker_length != 0
-            && layout_block_list_item_parent_has_columns(context, node)
             && layout_block_list_item_starts_with_block(context, node, style)) {
-            /* In a column box an outside marker shares the first
-               principal block's line; it does not consume a fragment
-               line before that block. Inline list content keeps the
-               marker's ordinary strut. */
+            /* An outside marker shares the first line of that block, and
+               its margin still collapses through the item. Only an item
+               without a line there is as high as the marker's. Inline list
+               content keeps the marker's ordinary strut. */
+            *own_height = line->line_height;
             line->line_height = 0;
             line->line_height_fixed = 0;
             line->has_text_character = false;
@@ -821,66 +1005,9 @@ static bool layout_block_list_marker(LayoutContext *context,
     } else if (marker_width != 0) {
         line_cursor_set(line, line->x + marker_gap);
     }
+    layout_line_marker(line, marker_command, !style->list_style_inside,
+                       marker_width + marker_gap);
     line->pending_space = false;
-    return true;
-}
-
-/* An unstyled <hr>: the historical two-pixel rule in the text colour,
-   an 8px box, and the element's own visual and transform ranges. Authored
-   borders, height or background take the ordinary box path instead. */
-__attribute__((noinline))
-static bool layout_block_hr_rule(
-    LayoutContext *context, lxb_dom_node_t *node,
-    const ComputedStyle *parent, const ComputedStyle *style,
-    int outer_x, int outer_y, int outer_width, size_t node_command_start,
-    size_t node_link_start, size_t node_control_start,
-    size_t node_box_start, bool flex_or_grid_item, int *bottom)
-{
-    /* Keep the historical unstyled separator, but authored rules use
-       the ordinary box/decorations path: a height:0 border is not a
-       fixed two-pixel line in the inherited text color. */
-    DrawCommand rule = {.type = DRAW_FILL_RECT, .x = outer_x,
-                        .y = outer_y + 3, .width = outer_width,
-                        .height = 2, .color = style->color, .scale = 1,
-                        .opacity_scale = alpha_opacity_scale(
-                            style->color_alpha)};
-    if (layout_add_command(context->layout, rule) == NULL) return false;
-    *bottom = outer_y + 8 + style->margin.bottom;
-    if (!add_node_box(context->layout, node, outer_x, outer_y,
-                      outer_width, 8, outer_width, 8,
-                      outer_width, 8,
-                      style->padding.left + style->padding.right,
-                      style->padding.top + style->padding.bottom,
-                      false, false, 0, 0, 0, 0,
-                      false, false,
-                      style->out_of_flow || style->fixed_position,
-                      !style->out_of_flow && !style->fixed_position,
-                      style->pointer_events_none,
-                      node_command_start, context->layout->count,
-                      context->layout->count, context->layout->count,
-                      node_link_start, context->layout->link_count,
-                      node_control_start,
-                      context->layout->control_count)) {
-        return false;
-    }
-    if (parent != NULL
-        && style->visibility_hidden != parent->visibility_hidden
-        && !layout_record_visibility_range(
-            context, node_command_start, node_link_start,
-            node_control_start, style->visibility_hidden)) {
-        return false;
-    }
-    if (!apply_visual_range(context, node, node_command_start,
-                            node_link_start, node_control_start, style,
-                            flex_or_grid_item)) {
-        return false;
-    }
-    if (style->has_transform) {
-        layout_block_apply_transform(
-            context, node, style, outer_x, outer_y, outer_width, 8,
-            node_command_start, node_link_start, node_control_start,
-            node_box_start);
-    }
     return true;
 }
 
@@ -939,6 +1066,102 @@ static int positioned_axis(
     return containing - size - end - end_margin;
 }
 
+__attribute__((noinline))
+bool layout_block_draws_itself(const lxb_dom_node_t *node)
+{
+    if (node->ns != LXB_NS_HTML) return true;
+    switch (node->local_name) {
+    case LXB_TAG_IMG: case LXB_TAG_VIDEO: case LXB_TAG_AUDIO:
+    case LXB_TAG_CANVAS: case LXB_TAG_IFRAME: case LXB_TAG_OBJECT:
+    case LXB_TAG_EMBED: case LXB_TAG_PROGRESS: case LXB_TAG_METER:
+    case LXB_TAG_INPUT: case LXB_TAG_SELECT: case LXB_TAG_TEXTAREA:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* Whether a measured width of 0 is the element's real width. A childless
+   element that draws itself may only be one the measurement leaves out. */
+static bool layout_block_empty_container(lxb_dom_node_t *node)
+{
+    return node != NULL && document_flat_first_child(node) == NULL
+        && !layout_block_draws_itself(node);
+}
+
+/* The shrink-to-fit width of an absolutely positioned box. The ordinary
+   intrinsic helper deliberately ignores out-of-flow roots, so this uses the
+   bounded root-inclusive variant, which keeps positioned descendants
+   excluded. */
+__attribute__((noinline))
+static int layout_block_shrink_positioned(LayoutContext *context,
+    lxb_dom_node_t *node, const ComputedStyle *parent,
+    const ComputedStyle *style, int sizing_width, int outer_width)
+{
+    int extra = layout_own_margin_extra(context, node, parent, style);
+    int intrinsic = intrinsic_positioned_width(
+        context, node, parent, sizing_width);
+    intrinsic += extra - (sizing_width - outer_width);
+    if (intrinsic >= outer_width) {
+        /* The available width, but no less than the content can take. */
+        int minimum = intrinsic_min_text_width_ignoring_own_width(
+            context, node, parent, LAYOUT_COORDINATE_LIMIT);
+        if (minimum >= LAYOUT_COORDINATE_LIMIT) return outer_width;
+        minimum += extra - (sizing_width - outer_width);
+        return minimum > outer_width ? minimum : outer_width;
+    }
+    if (intrinsic > 0) return intrinsic;
+    /* Text a negative indent pulls out measures 0, and is 0 wide. */
+    return layout_block_empty_container(node)
+        || layout_indent_negative(context, style) ? 0 : outer_width;
+}
+
+/* Optional, like the grid rows: a forgotten box keeps its first place. */
+__attribute__((noinline))
+static void layout_note_inset_anchored(LayoutContext *context,
+    lxb_dom_node_t *node, const ComputedStyle *style,
+    const lxb_dom_node_t *containing_node)
+{
+    LayoutInsetAnchored note = {
+        .node = node, .containing_node = containing_node,
+        .bottom = style->bottom,
+        .percent = (style->inset_percent_mask & STYLE_INSET_BOTTOM_PERCENT) != 0,
+        .from_bottom = !style->has_top && style->has_bottom
+            && containing_node != NULL,
+        .fixed_x = style->has_left || style->has_right,
+        .fixed_y = style->has_top || style->has_bottom
+    };
+    if (!note.from_bottom && (document_flat_parent(node) == containing_node
+                              || !(note.fixed_x || note.fixed_y))) return;
+    /* A box laid out again (a measurement, an anchor fallback) is one. */
+    for (size_t i = context->inset_anchored_count; i-- != 0;) {
+        if (context->inset_anchored[i].node != node) continue;
+        context->inset_anchored[i] = note;
+        return;
+    }
+    if (context->inset_anchored_count == context->inset_anchored_capacity) {
+        size_t capacity = context->inset_anchored_capacity == 0
+            ? 8u : context->inset_anchored_capacity * 2u;
+        if (capacity > LAYOUT_INSET_ANCHORED_LIMIT) {
+            /* Boxes are moved soon after they are laid out. */
+            context->inset_anchored_count /= 2u;
+            context->inset_anchored_dropped += context->inset_anchored_count;
+            memmove(context->inset_anchored,
+                    context->inset_anchored + context->inset_anchored_count,
+                    context->inset_anchored_count
+                        * sizeof(*context->inset_anchored));
+        } else {
+            LayoutInsetAnchored *grown = budget_realloc(
+                context->layout->budget, context->inset_anchored,
+                capacity * sizeof(*grown));
+            if (grown == NULL) return;
+            context->inset_anchored = grown;
+            context->inset_anchored_capacity = capacity;
+        }
+    }
+    context->inset_anchored[context->inset_anchored_count++] = note;
+}
+
 /* Final placement of an absolutely positioned, relative, sticky or fixed
    box once its size is known: inset translation, the provisional-bottom
    fix-up, and sticky and fixed range registration. */
@@ -978,7 +1201,7 @@ static LayoutBlockPositionedResult layout_block_finalize_positioned(
             style->margin.left, style->margin.right,
             style->margin_left_auto, style->margin_right_auto, true, rtl);
         int target_y = cb_y + positioned_axis(
-            viewport_fixed ? 0 : outer_y - cb_y, anchor_imcb_h, border_height,
+            outer_y - cb_y, anchor_imcb_h, border_height,
             style->has_top, style->has_bottom, resolved_top, resolved_bottom,
             style->margin.top, style->margin.bottom,
             style->margin_top_auto, style->margin_bottom_auto, false, false);
@@ -1027,6 +1250,9 @@ static LayoutBlockPositionedResult layout_block_finalize_positioned(
                                   || positioned_box->height_provisional)
                 && positioned_box->node != NULL
                 && positioned_box->node != node;
+        if (!style->fixed_position && anchor == NULL)
+            layout_note_inset_anchored(context, node, style,
+                                        positioned_box->node);
         /* CSS 2.1 10.6.4: `bottom` refers to the containing block's final
            padding box. An auto-height block's bottom is not known yet;
            use the provisional bound above and correct it when the block
@@ -1091,7 +1317,8 @@ static void layout_block_count_column_items(
             column_in_flow_count++;
             if (count_item.style.flex_grow > 0) {
                 column_growing_count++;
-                column_growing_tail = count_item.node;
+                column_growing_tail = count_item.generated_pseudo
+                    == PSEUDO_NONE ? count_item.node : NULL;
             } else if (column_growing_tail != NULL
                 && !column_item_definitely_empty(context, &count_item, true)) {
                 column_growing_tail = NULL;
@@ -1149,14 +1376,14 @@ typedef struct LayoutBlockFlowState {
     /* Out, on success. */
     int natural_content_height;
     bool after_pseudo_flowed_inline;
+    LayoutStaticPosition after_static;
 } LayoutBlockFlowState;
 
 /* Resolve definite bases up front so descendants receive their final height
    on the first layout. Auto bases that require a real content measurement
-   keep the streaming path instead of laying the whole column out twice.
-   A result of 2 also reserves the separately painted block ::after. */
+   keep the streaming path instead of laying the whole column out twice. */
 __attribute__((noinline))
-static int prepare_column_main(LayoutContext *context, LayoutBlockFlowState *flow,
+static bool prepare_column_main(LayoutContext *context, LayoutBlockFlowState *flow,
                                FlexOrderPlan *order, size_t count, bool simple_auto)
 {
     if ((!flow->definite_height && !flow->column_minimum_height)
@@ -1169,9 +1396,6 @@ static int prepare_column_main(LayoutContext *context, LayoutBlockFlowState *flo
     simple_auto = simple_auto && flow->first_flow_content
         && flow->style->flex_direction == FLEX_COLUMN
         && computed_style_writing_mode(flow->style) == STYLE_WRITING_HORIZONTAL_TB;
-    if (simple_auto && !flow->after_pseudo_flow->active &&
-        layout_generated_flex_in_flow(context, flow->node, flow->style, PSEUDO_AFTER))
-        simple_auto = false;
     FlexMainItem *items = budget_malloc_category(order->budget,
         BUDGET_CATEGORY_LAYOUT, count * sizeof(*items));
     if (!items) return false;
@@ -1193,7 +1417,19 @@ static int prepare_column_main(LayoutContext *context, LayoutBlockFlowState *flo
         /* Content-keyword bases (sentinels at the top of the length range)
            need a content measurement: keep the streaming path. */
         if (s->has_flex_basis && s->flex_basis >= STYLE_LENGTH_FIT_CONTENT) break;
-        if (virtual_item) {
+        if (item.generated_pseudo != PSEUDO_NONE) {
+            /* It keeps its own height unless it grows. */
+            if (s->flex_grow != 0 || s->generated_text_length != 0
+                || s->has_flex_basis || !s->min_height_auto
+                || s->max_height != STYLE_LENGTH_NONE) break;
+            basis = style_content_height(context->sheet, s, width, basis_height);
+            if (s->box_sizing_border_box) {
+                resolve_padding(context->sheet, s, width);
+                basis = layout_add_coordinate(basis, s->padding.top
+                    + s->padding.bottom + s->border.top + s->border.bottom);
+            }
+            measured = true;
+        } else if (virtual_item) {
             if (!simple_auto || !layout_simple_column_basis(context, &item, width, &basis))
                 break;
             measured = true;
@@ -1239,12 +1475,6 @@ static int prepare_column_main(LayoutContext *context, LayoutBlockFlowState *flo
     }
     order->main_items = items;
     int gaps = layout_clamp_coordinate((int64_t) flow->style->row_gap * (count - 1u));
-    const GeneratedPseudoFlow *after = flow->after_pseudo_flow;
-    bool reserve_after = simple_auto && after->active;
-    if (reserve_after) {
-        gaps = layout_clamp_coordinate((int64_t) gaps + flow->style->row_gap
-            + after->border_height + after->margin_top + after->margin_bottom);
-    }
     int available = layout_subtract_coordinate(height, gaps);
     if (flow->column_minimum_height) {
         int64_t intrinsic = 0;
@@ -1256,11 +1486,11 @@ static int prepare_column_main(LayoutContext *context, LayoutBlockFlowState *flo
         if (intrinsic > available) {
             order->main_items = NULL;
             budget_free(order->budget, items);
-            return 0;
+            return false;
         }
     }
     flex_resolve_main(items, count, available);
-    return reserve_after ? 2 : 1;
+    return true;
 }
 
 __attribute__((noinline))
@@ -1281,7 +1511,8 @@ __attribute__((noinline))
 static void align_column_item(LayoutContext *context, const LayoutBlockFlowState *flow,
                               const FlatItem *item, AlignItems alignment)
 {
-    const LayoutNodeBox *box = layout_box_for_node(context->layout, item->node);
+    LayoutNodeBox plain;
+    const LayoutNodeBox *box = flex_item_flow_box(context, item, &plain);
     if (!box) return;
     int left = item->style.margin.left, right = item->style.margin.right;
     int free = flow->content_width - box->width - left - right;
@@ -1293,7 +1524,7 @@ static void align_column_item(LayoutContext *context, const LayoutBlockFlowState
         trace_flex_translation(context, "column-cross", flow->node, item->node,
             alignment, flow->content_x, flow->content_width, box->x, box->width,
             target, dx);
-        translate_node_subtree(context->layout, item->node, dx, 0);
+        translate_flex_item(context, item, dx, 0);
     }
 }
 
@@ -1386,34 +1617,8 @@ bool layout_record_positioned_item_paint(LayoutContext *context,
 }
 
 __attribute__((noinline))
-static void align_positioned_flex_item(LayoutContext *context, const ComputedStyle *style,
-                                       const PositionedBox *parent, const FlatItem *item)
-{
-    const LayoutNodeBox *box = layout_box_for_node(context->layout, item->node);
-    if (!box) return;
-    int x = box->x, y = box->y;
-    if (!item->style.has_left && !item->style.has_right) {
-        JustifyContent align = style->justify_content;
-        if (align == JUSTIFY_CENTER || align == JUSTIFY_UNSAFE_CENTER
-            || align == JUSTIFY_SPACE_AROUND || align == JUSTIFY_SPACE_EVENLY) {
-            x = parent->x + (parent->width - box->width) / 2;
-        } else if (align == JUSTIFY_END || align == JUSTIFY_END_LOGICAL
-                   || align == JUSTIFY_RIGHT) {
-            x = parent->x + parent->width - box->width;
-        }
-    }
-    if (!item->style.has_top && !item->style.has_bottom) {
-        AlignItems align = item->style.align_self == ALIGN_SELF_STRETCH
-            ? style->align_items : flex_item_alignment(style, &item->style);
-        if (align == ALIGN_CENTER) y = parent->y + (parent->height - box->height) / 2;
-        else if (align == ALIGN_END) y = parent->y + parent->height - box->height;
-    }
-    int dx = x - box->x, dy = y - box->y;
-    if (dx || dy) translate_node_subtree(context->layout, item->node, dx, dy);
-}
-
-__attribute__((noinline))
-static bool layout_positioned_flex_children(LayoutContext *context, const LayoutBlockFrame *frame)
+static bool layout_positioned_flex_children(LayoutContext *context, const LayoutBlockFrame *frame,
+                                            int content_y)
 {
     const ComputedStyle *style = frame->style;
     lxb_dom_node_t *node = frame->node;
@@ -1426,10 +1631,18 @@ static bool layout_positioned_flex_children(LayoutContext *context, const Layout
     /* The provisional box already includes the declared minimum. A
        static row must not overwrite an ancestor's containing block. */
     if (box.node == node && box.height_provisional) {
-        int used = layout_subtract_coordinate(frame->line->y, box.y);
+        int used = layout_subtract_coordinate(
+            frame->line->y + style->padding.bottom, box.y);
         if (used > box.height) box.height = used;
         box.height_provisional = false;
     }
+    /* Automatic insets leave a child where it would be as the only item of
+       this container's content box (Flexbox 4.1), whichever ancestor is its
+       containing block. */
+    int content_height = layout_subtract_coordinate(frame->line->y, content_y);
+    if (frame->definite_height
+        || content_height < frame->declared_content_height)
+        content_height = frame->declared_content_height;
 
     FlatItemIterator *iterator = &frame->scratch->traversal.flat.iterator;
     FlatItem *item = &frame->scratch->traversal.flat.item;
@@ -1444,7 +1657,7 @@ static bool layout_positioned_flex_children(LayoutContext *context, const Layout
             && layout_anchor_should_defer(context, item->node, &item->style)) {
             if (!layout_anchor_defer(context, item->node, &item->style,
                                      &item->parent_style, &box,
-                                     box.x, box.y)) {
+                                     frame->content_x, content_y)) {
                 return false;
             }
             continue;
@@ -1453,27 +1666,27 @@ static bool layout_positioned_flex_children(LayoutContext *context, const Layout
         size_t positioned_start = context->layout->count;
         if (!layout_block(
                 context, item->node, &item->parent_style,
-                box.x, box.y,
+                frame->content_x, content_y,
                 box.width, box.height,
                 false, &box, &positioned_bottom)
             || !layout_record_positioned_item_paint(context, &paint_scan,
                     item, positioned_start)) {
             return false;
         }
-        if (!item->style.fixed_position)
-            align_positioned_flex_item(context, style, &box, item);
+        resolve_margin(context->sheet, &item->style, box.width);
+        layout_align_positioned_flex_item(context, style, frame->content_x,
+            content_y, frame->content_width, content_height, item);
     }
     return true;
 }
 
 __attribute__((noinline))
 static bool layout_block_after_pseudo(LayoutContext *context, LayoutBlockFlowState *flow,
-                                      CollapsedMargin *trailing, bool first, bool gap)
+                                      CollapsedMargin *trailing, bool first)
 {
     const GeneratedPseudoFlow *after = flow->after_pseudo_flow;
     const ComputedStyle *style = flow->style;
     LineState *line = flow->line;
-    if (gap) line->y = layout_add_coordinate(line->y, style->row_gap);
     int reduction = 0;
     if (trailing->valid) {
         reduction = collapsed_margin_add(trailing, after->margin_top);
@@ -1502,6 +1715,387 @@ static bool layout_block_after_pseudo(LayoutContext *context, LayoutBlockFlowSta
     return true;
 }
 
+/* Give a column measured at its natural height the height it declares.
+   `follows`: its items' placement depends on that height. */
+__attribute__((noinline))
+static void layout_block_settle_column(LayoutContext *context,
+                                       LayoutBlockFlowState *flow,
+                                       const FlexOrderPlan *order,
+                                       size_t count, bool grows, bool follows)
+{
+    /* A parent row or grid may still give the column a height. */
+    if (!flow->definite_height && follows) context->unresolved_height_count++;
+    /* An automatic height is the sum of the items' flex base sizes. */
+    if (!flow->definite_height && !(flow->column_minimum_height && grows)
+        && order->natural_heights == NULL) return;
+    LineState *line = flow->line;
+    int moved = layout_distribute_column(context, flow->node, flow->style,
+        order, flow->content_width, flow->definite_height
+            || flow->column_minimum_height ? flow->declared_content_height : 0,
+        line->y - flow->outer_y - flow->content_border_top
+            - flow->style->padding.top,
+        count, flow->definite_height, flow->definite_height);
+    line->y = layout_add_coordinate(line->y, moved);
+}
+
+__attribute__((noinline))
+static JustifyContent layout_block_column_justify(const ComputedStyle *style,
+    bool reversed, int free_height)
+{
+    return style_align_content_for_space(
+        style_align_content_in_axis(style->justify_content, reversed),
+        free_height);
+}
+
+/* The absolutely positioned children of a column, once its height is known. */
+__attribute__((noinline))
+static void layout_column_positioned_children(LayoutContext *context,
+    const LayoutBlockFlowState *flow, int content_y)
+{
+    int content_height = layout_subtract_coordinate(flow->line->y, content_y);
+    if (flow->definite_height
+        || content_height < flow->declared_content_height)
+        content_height = flow->declared_content_height;
+    FlatItemIterator *iterator = &flow->scratch->traversal.flat.iterator;
+    FlatItem *item = &flow->scratch->traversal.flat.item;
+    flat_iterator_init(iterator, context, flow->node, flow->style);
+    while (flat_iterator_next(iterator, item)) {
+        if (item->anonymous_text || !item->style.out_of_flow) continue;
+        resolve_margin(context->sheet, &item->style,
+                       flow->descendant_positioned_box->width);
+        layout_align_positioned_flex_item(context, flow->style,
+            flow->content_x, content_y, flow->content_width, content_height,
+            item);
+    }
+}
+
+/* The block's own height if it were automatic, from the flow just laid out
+   (LayoutContext.completed_natural_height). */
+__attribute__((noinline))
+static void layout_block_note_natural(LayoutContext *context,
+                                      const LayoutBlockFlowState *flow)
+{
+    const ComputedStyle *style = flow->style;
+    LayoutBlockScratch *scratch = flow->scratch;
+    int content = scratch->natural_content;
+    bool lines = flow->flex_container || flow->grid;
+    scratch->natural_content = -1;
+    if (flow->replaced_content || layout_control_default_height(flow->node) > 0
+        || (lines ? content < 0 && flow->definite_height
+                  : style->display == DISPLAY_TABLE)) return;
+    if (!lines || content < 0) content = flow->natural_content_height;
+    if (document_node_is_tag(flow->node, LXB_TAG_INPUT)) {
+        /* Its value's line is painted beside the flow. */
+        int line = layout_fixed_ceil(
+            layout_inline_style_line_height_fixed(context, style));
+        if (content < line) content = line;
+    }
+    int edges = style->padding.top + style->padding.bottom
+        + flow->content_border_top + flow->content_border_bottom;
+    int offset = style->box_sizing_border_box ? 0 : edges, limit = 0;
+    content = layout_add_coordinate(content, edges);
+    if (style->max_height != STYLE_LENGTH_NONE && !style->max_height_percent
+        && resolve_computed_length(context->sheet, style->max_height, false,
+                                   0, &limit) && content > limit + offset)
+        content = limit + offset;
+    if (style->min_height > 0 && !style->min_height_percent) {
+        limit = resolve_declared_length(context->sheet, style->min_height,
+                                        false, 0);
+        if (content < limit + offset) content = limit + offset;
+    }
+    scratch->natural_content = content < edges ? edges : content;
+}
+
+/* Adds the item just laid out, `height` tall, to its column's natural
+   height, and in a column that may shrink its items (`count` of them) keeps
+   the content height each has as its floor. */
+__attribute__((noinline))
+static void layout_block_note_column_item(
+    LayoutContext *context, const LayoutBlockFlowState *flow,
+    FlexOrderPlan *order, const FlatItem *item, int height, size_t index,
+    size_t count)
+{
+    LayoutBlockScratch *scratch = flow->scratch;
+    int natural = layout_item_natural_height(context, item, height);
+    if (scratch->natural_content < 0) scratch->natural_content = natural;
+    else scratch->natural_content = layout_add_coordinate(
+        scratch->natural_content,
+        layout_add_coordinate(natural, flow->style->row_gap));
+    bool sized = item->style.has_height || item->style.has_flex_basis;
+    if (index >= count || count > LAYOUT_MEASURED_COLUMN_LIMIT || !sized
+        || item->anonymous_text || item->generated_pseudo != PSEUDO_NONE
+        || context->completed_natural_height < 0) return;
+    if (order->natural_heights == NULL)
+        order->natural_heights = budget_calloc(order->budget, count,
+                                               sizeof(int));
+    if (order->natural_heights != NULL)
+        order->natural_heights[index] = context->completed_natural_height + 1;
+}
+
+/* The lowest edge of the floats placed inside this box, or INT_MIN: those the
+   caller passed in belong to the enclosing context. Out of
+   layout_block_flow_children: only a box that contains floats asks. */
+__attribute__((noinline))
+static int layout_block_own_float_bottom(const LayoutBlockFlowState *flow)
+{
+    const LineState *line = flow->line;
+    int float_bottom = INT_MIN;
+    for (size_t i = 0; i < line->float_count; i++) {
+        const FloatExclusion *candidate = &line->floats[i];
+        bool inherited = false;
+        for (size_t j = 0; j < flow->positioned_box->float_count; j++) {
+            const FloatExclusion *outer =
+                &flow->positioned_box->float_exclusions[j];
+            if (candidate->x == outer->x
+                && candidate->right == outer->right
+                && candidate->top == outer->top
+                && candidate->bottom == outer->bottom
+                && candidate->side == outer->side) {
+                inherited = true;
+                break;
+            }
+        }
+        if (!inherited && candidate->bottom > float_bottom)
+            float_bottom = candidate->bottom;
+    }
+    return float_bottom;
+}
+
+/* Move a flow button's, select's or table cell's content down inside a box
+   `offset` taller than it, unless a positioned descendant is anchored outside
+   that content. Out of layout_block_flow_children: ordinary blocks never
+   come here. */
+__attribute__((noinline))
+static void layout_block_offset_short_content(LayoutContext *context,
+    const LayoutBlockFlowState *flow, int offset, int trailing_margin,
+    bool cell)
+{
+    lxb_dom_node_t *node = flow->node;
+    LineState *line = flow->line;
+    for (size_t i = flow->node_box_start; i < context->layout->node_box_count; i++) {
+        const LayoutNodeBox *box = &context->layout->node_boxes[i];
+        unsigned distance = box->positioned_ancestor_distance;
+        if (distance == 0) continue;
+        lxb_dom_node_t *owner = box->node;
+        for (unsigned step = 0; owner != NULL && step < distance; step++)
+            owner = document_flat_parent(owner);
+        if (distance == UINT8_MAX || owner == NULL || owner == node
+            || !layout_node_within(owner, node)) return;
+    }
+    if (cell && offset >= trailing_margin) offset -= trailing_margin;
+    if (!cell || flow->style->vertical_align == VERTICAL_MIDDLE) offset /= 2;
+    layout_translate_range(context->layout, flow->scroll_command_start,
+        flow->node_link_start, flow->node_control_start, flow->node_box_start,
+        0, offset, "button-content", node);
+    if (line->has_baseline) {
+        line->first_baseline += offset;
+        line->last_baseline += offset;
+    }
+}
+
+/* A block establishing its own formatting context must not underlap the
+   line's floats: narrows its margin box, at `*y` with `*width`, to the band
+   free of floats at its top border edge, or moves it below them. */
+static TILEFINCH_OUT_OF_LINE void layout_root_beside_floats(
+    LayoutContext *context, lxb_dom_node_t *node, const ComputedStyle *parent,
+    const ComputedStyle *style, LineState *line, int content_x,
+    int content_width, int item_top_margin, int *x, int *y, int *width)
+{
+    int required_width = 0;
+    if (style->has_width
+        && !style->width_max_content) {
+        required_width = resolve_declared_length(
+            context->sheet, style->width,
+            style->width_percent, content_width);
+        if (!style->box_sizing_border_box) {
+            required_width = layout_add_coordinate(required_width,
+                style->padding.left
+                + style->padding.right
+                + style->border.left
+                + style->border.right);
+        }
+    }
+    required_width = constrain_border_box_width(
+        context, node, parent,
+        style, content_width, required_width, NULL);
+    ComputedStyle spaced = *style;
+    resolve_margin(context->sheet, &spaced, content_width);
+    int start = spaced.margin.left, end = spaced.margin.right;
+    for (;;) {
+        /* *y is the margin edge. Clearance and float
+           avoidance both constrain the BFC's border edge. */
+        int band_y = layout_add_coordinate(
+            *y, item_top_margin);
+        int band_left = content_x;
+        int band_right = content_x + content_width;
+        int next_bottom = INT_MAX;
+        line->layout->performance.float_band_queries++;
+        for (size_t i = 0; i < line->float_count; i++) {
+            line->layout->performance.float_exclusion_probes++;
+            const FloatExclusion *exclusion = &line->floats[i];
+            if (exclusion->top > band_y
+                || exclusion->bottom <= band_y) continue;
+            if (exclusion->bottom < next_bottom) {
+                next_bottom = exclusion->bottom;
+            }
+            if (exclusion->side == FLOAT_LEFT) {
+                if (exclusion->right > band_left) {
+                    band_left = exclusion->right;
+                }
+            } else if (exclusion->x < band_right) {
+                band_right = exclusion->x;
+            }
+        }
+        /* Only the border box keeps clear of the floats: a
+           margin is measured from the container's edge, not
+           added to the float it spans. */
+        if (band_left > content_x) {
+            band_left = layout_subtract_coordinate(band_left,
+                                                   start);
+            if (band_left < content_x)
+                band_left = content_x;
+        }
+        if (band_right < content_x + content_width) {
+            band_right = layout_add_coordinate(band_right, end);
+            if (band_right > content_x + content_width)
+                band_right = content_x + content_width;
+        }
+        int band_width = band_right - band_left;
+        int margins = start + end;
+        /*
+         * An auto-width BFC may shrink beside a float, but its
+         * margin box still has to fit in that band.  If even its
+         * horizontal margins do not fit, advance to the next
+         * float bottom and recompute instead of manufacturing a
+         * negative content box under the float.
+         */
+        if (band_width >= 0
+            && band_width >= layout_add_coordinate(
+                margins, required_width)) {
+            *x = band_left;
+            *width = style->has_width
+                ? content_width : band_width;
+            /* Automatic margins share out the band, though the
+               width still resolves against the container. */
+            if (style->margin_left_auto)
+                *x -= (*width - band_width)
+                    / (style->margin_right_auto ? 2 : 1);
+            break;
+        }
+        if (next_bottom == INT_MAX) break;
+        *y = layout_subtract_coordinate(
+            next_bottom, item_top_margin);
+    }
+}
+
+/* Adds the floats a child block left behind to those of its parent's line. */
+static void line_adopt_floats(LineState *line,
+                              const FloatExclusion *floats, size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        if (line->float_count == ACTIVE_FLOAT_LIMIT) {
+            size_t kept = 0;
+            for (size_t j = 0; j < line->float_count; j++) {
+                if (line->floats[j].bottom > floats[i].top)
+                    line->floats[kept++] = line->floats[j];
+            }
+            line->float_count = kept;
+        }
+        if (line->float_count < ACTIVE_FLOAT_LIMIT)
+            line->floats[line->float_count++] = floats[i];
+    }
+}
+
+/* Lays out a block inside an inline element: it interrupts the line, and
+   then flows as the block's own children do (CSS 2.1 9.2.1.1), collapsing
+   its margins with theirs and making room for the floats beside it. */
+bool layout_block_in_inline(LayoutContext *context, lxb_dom_node_t *node,
+                            const ComputedStyle *parent,
+                            ComputedStyle *style, LineState *line,
+                            int *block_top, int *block_bottom)
+{
+    int content_width = line->base_right - line->base_left;
+    CollapsedMargin unused = {0};
+    CollapsedMargin *trailing = line->block_margin != NULL
+        ? line->block_margin : &unused;
+    bool open_line = line->x != line->start_x || line->line_height != 0
+        || line->line_height_fixed != 0;
+    if (open_line) trailing->valid = false;
+    bool collapse_top = line->first_inline_block_collapses_top && !open_line;
+    line->first_inline_block_collapses_top = false;
+    int empty_line_y = line->y;
+    layout_flush_line(line);
+    if (!open_line) {
+        line->y = empty_line_y;
+        line->y_fixed_valid = false;
+    }
+    line_finish_vertical(line);
+    bool margin_item = is_block_display(style->display)
+        && style->display != DISPLAY_TABLE_ROW
+        && style->display != DISPLAY_TABLE_CELL;
+    int y = line->y;
+    int top_margin = style->margin.top;
+    if (margin_item) {
+        context->margin_collapse_basis = content_width;
+        top_margin = layout_collapsed_block_top_margin(context, node, style);
+    }
+    if (margin_item) {
+        int reduction = 0;
+        if (!trailing->valid && collapse_top
+            && style->clear_mode == CLEAR_NONE) {
+            collapsed_margin_reset(trailing, top_margin);
+            reduction = top_margin;
+        } else {
+            reduction = collapsed_margin_add(trailing, top_margin);
+        }
+        y = layout_subtract_coordinate(y, reduction);
+        /* Clearance comes after collapsing (CSS 2.1 9.5.2). */
+        int border_top = layout_add_coordinate(y, top_margin);
+        int clear_top = layout_block_clear_floats_y(
+            line, style->clear_mode, border_top);
+        if (clear_top > border_top) {
+            y = layout_add_coordinate(y, clear_top - border_top);
+            collapsed_margin_reset(trailing, top_margin);
+        }
+    } else {
+        trailing->valid = false;
+    }
+    int x = line->base_left, width = content_width;
+    if (line->float_count != 0 && block_establishes_formatting_context(style))
+        layout_root_beside_floats(context, node, parent, style, line, x,
+                                  content_width, top_margin, &x, &y, &width);
+    PositionedBox positioned_box = line->positioned_box;
+    positioned_box.float_exclusions = line->floats;
+    positioned_box.float_count = line->float_count;
+    /* The inline element's own level of the tree has no block using it. */
+    LayoutBlockScratch *scratch = context->tree_call_depth == 0 ? NULL
+        : layout_block_scratch_for_depth(context, context->tree_call_depth - 1);
+    size_t left_behind = 0;
+    *block_top = *block_bottom = y;
+    if (!layout_block_with_float_output(
+            context, node, parent, x, y, width, line->containing_height,
+            false, &positioned_box, block_bottom,
+            scratch != NULL ? scratch->child_float_output : NULL,
+            scratch != NULL ? ACTIVE_FLOAT_LIMIT : 0, &left_behind, NULL))
+        return false;
+    if (scratch != NULL)
+        line_adopt_floats(line, scratch->child_float_output, left_behind);
+    line->y = *block_bottom;
+    line->y_fixed_valid = false;
+    if (margin_item) {
+        const LayoutNodeBox *box = layout_box_for_node(context->layout, node);
+        context->margin_collapse_basis = content_width;
+        int bottom_margin = layout_block_collapsed_block_bottom_margin(
+            context, node, style, collapse_walk_origin(context));
+        if (box != NULL && box->height == 0)
+            line->y = layout_subtract_coordinate(
+                line->y, collapsed_margin_add(trailing, bottom_margin));
+        else
+            collapsed_margin_reset(trailing, bottom_margin);
+    }
+    return true;
+}
+
 __attribute__((noinline))
 static bool layout_block_flow_children(LayoutContext *context,
                                        LayoutBlockFlowState *flow)
@@ -1518,6 +2112,8 @@ static bool layout_block_flow_children(LayoutContext *context,
     bool first_flow_content = flow->first_flow_content;
     int flow_bottom_margin = flow->flow_bottom_margin;
     bool ok = false;
+    line->block_margin = flow->margin_collapse_context
+        ? &trailing_margin : NULL;
     bool column_flex = !flow->clamped_vertical_box
                        && (style->display == DISPLAY_FLEX
                         || style->display == DISPLAY_INLINE_FLEX)
@@ -1529,6 +2125,7 @@ static bool layout_block_flow_children(LayoutContext *context,
     bool table_rows_open = false;
     bool reverse_column = style->flex_direction == FLEX_COLUMN_REVERSE;
     bool column_item_seen = false;
+    bool column_positioned = false;
     size_t column_item_count = 0;
     size_t column_auto_main_margins = 0;
     int column_flow_top = line->y;
@@ -1545,7 +2142,7 @@ static bool layout_block_flow_children(LayoutContext *context,
     size_t column_in_flow_count = 0;
     size_t column_growing_count = 0;
     lxb_dom_node_t *column_growing_tail = NULL;
-    int column_planned = 0;
+    bool column_planned = false;
     if (column_flex) {
         layout_block_count_column_items(
             context, node, style, column_order, &column_in_flow_count,
@@ -1568,27 +2165,18 @@ static bool layout_block_flow_children(LayoutContext *context,
             break;
         }
         resolve_padding(context->sheet, &flow_item->style, flow->content_width);
+        int margin_fraction = flow_item->style.float_mode == FLOAT_NONE ? 0
+            : layout_margin_fraction(context->sheet, &flow_item->style,
+                                     flow->content_width);
         resolve_margin(context->sheet, &flow_item->style, flow->content_width);
         if (flow_item->style.out_of_flow || flow_item->style.fixed_position) {
             if (flow_item->anonymous_text) continue;
-            bool static_block = !column_flex
-                && is_block_display(flow_item->style.display)
-                && flow_item->style.out_of_flow
-                && !flow_item->style.has_top
-                && !flow_item->style.has_bottom;
-            if (static_block) {
-                /* A block-level positioned box splits the surrounding
-                   anonymous block boxes even though the box itself remains
-                   out of flow.  Its auto inset therefore uses the current
-                   hypothetical block position after any preceding inline
-                   line; the positioned box itself does not advance it. */
-                layout_flush_line(line);
-                /* The hypothetical block position is an integer used value.
-                   Do not expose the floor of the fractional line-box
-                   accumulator to an out-of-flow child; ordinary following
-                   blocks consume the corresponding ceil. */
-                line_finish_vertical(line);
-            }
+            /* An auto inset puts the box where it would have been in the
+               flow, which goes on as if it was not there. */
+            int static_x = flow->content_x, static_y = line->y;
+            if (!column_flex)
+                layout_line_static_position(line, &flow_item->style,
+                                            &static_x, &static_y);
             int positioned_bottom = line->y;
             if (context->sheet->has_anchor_rules
                 && layout_anchor_should_defer(context, flow_item->node,
@@ -1596,77 +2184,31 @@ static bool layout_block_flow_children(LayoutContext *context,
                 if (!layout_anchor_defer(
                         context, flow_item->node, &flow_item->style,
                         &flow_item->parent_style, descendant_positioned_box,
-                        flow->content_x, line->y)) {
+                        static_x, static_y)) {
                     goto out;
                 }
                 continue;
             }
-            if (flow_item->style.out_of_flow
-                && ((flow_item->style.has_height && flow_item->style.height_percent)
-                    || (flow_item->style.has_top
-                        && (flow_item->style.inset_percent_mask & STYLE_INSET_TOP_PERCENT))
-                    || (flow_item->style.has_bottom
-                        && (flow_item->style.inset_percent_mask & STYLE_INSET_BOTTOM_PERCENT))
-                    /* Both insets: an auto height or auto margins resolve
-                       against the containing block's height (CSS 2.1
-                       10.6.4), e.g. `inset: 0` covering its block. */
-                    || (flow_item->style.has_top && flow_item->style.has_bottom
-                        && (!flow_item->style.has_height
-                            || flow_item->style.margin_top_auto
-                            || flow_item->style.margin_bottom_auto)))
-                && (flow_item->style.has_top || flow_item->style.has_bottom)
-                && (flow_item->style.has_left || flow_item->style.has_right)
-                && descendant_positioned_box->height_provisional
-                && descendant_positioned_box->node != NULL
-                && context->positioned_height_job_count < LAYOUT_BOTTOM_FIXUP_LIMIT
-                && context->deferred_paint_count
-                       + context->positioned_height_job_count
-                   < LAYOUT_DEFERRED_PAINT_LIMIT
-                && positioned_height_parent(context, flow_item->node,
-                    descendant_positioned_box->node, NULL)) {
-                size_t at = context->positioned_height_job_count++;
-                context->positioned_height_jobs[at].paint_anchor =
-                    context->layout->count;
-                context->positioned_height_jobs[at].sequence =
-                    layout_deferred_sequence(context);
-                context->positioned_height_jobs[at].node = flow_item->node;
-                context->positioned_height_jobs[at].containing_node =
-                    descendant_positioned_box->node;
-                context->positioned_height_jobs[at].link_container =
-                    context->link_container;
-                context->positioned_height_jobs[at].x = flow->content_x;
-                context->positioned_height_jobs[at].y = line->y;
-                context->positioned_height_jobs[at].width = flow->content_width;
-                continue;
-            }
+            /* A column aligns a box without insets in an axis once it has
+               placed it. */
+            if ((!column_flex
+                 || ((flow_item->style.has_top || flow_item->style.has_bottom)
+                     && (flow_item->style.has_left
+                         || flow_item->style.has_right)))
+                && layout_defer_positioned_element(
+                    context, flow_item->node, &flow_item->style,
+                    descendant_positioned_box, static_x, static_y,
+                    flow->content_width)) continue;
+            LineInsetRange added = layout_line_inset_begin(context->layout);
             if (!layout_block(context, flow_item->node,
-                              &flow_item->parent_style, flow->content_x, line->y,
+                              &flow_item->parent_style, static_x, static_y,
                               flow->content_width, flow->child_containing_height, false,
                               descendant_positioned_box,
                               &positioned_bottom)) {
                 goto out;
             }
-            /* The static inline position of an absolutely positioned child
-               still participates in a column flex container's cross-axis
-               alignment when both horizontal insets are auto. */
-            if (column_flex && flow_item->style.out_of_flow
-                && !flow_item->style.has_left
-                && !flow_item->style.has_right) {
-                const LayoutNodeBox *child_box = layout_box_for_node(
-                    context->layout, flow_item->node);
-                AlignItems alignment = flex_item_alignment(
-                    style, &flow_item->style);
-                if (child_box != NULL
-                    && (alignment == ALIGN_CENTER
-                        || alignment == ALIGN_END)) {
-                    int target_x = alignment == ALIGN_CENTER
-                        ? flow->content_x + (flow->content_width - child_box->width) / 2
-                        : flow->content_x + flow->content_width - child_box->width;
-                    translate_node_subtree(
-                        context->layout, flow_item->node,
-                        target_x - child_box->x, 0);
-                }
-            }
+            layout_line_inset_end(line, &flow_item->style, added);
+            column_positioned = column_positioned || column_flex;
             continue;
         }
         if (layout_preview_limit_reached(context, line->y)) break;
@@ -1676,14 +2218,15 @@ static bool layout_block_flow_children(LayoutContext *context,
                 || flow_item->anonymous_text) {
                 continue;
             }
-            trailing_margin.valid = false;
-            first_flow_content = false;
             line->positioned_box = *descendant_positioned_box;
             if (!layout_place_float(
                     context, flow_item->node, &flow_item->parent_style,
-                    &flow_item->style, line, flow->child_containing_height)) {
+                    &flow_item->style, line, flow->child_containing_height,
+                    margin_fraction)) {
                 goto out;
             }
+            if (!line->first_inline_block_collapses_top)
+                first_flow_content = false;
             continue;
         }
         bool block_item = column_flex
@@ -1723,12 +2266,13 @@ static bool layout_block_flow_children(LayoutContext *context,
                 && !flow_item->style.fixed_position;
             bool collapsible_item = margin_item
                 && flow_item->style.clear_mode == CLEAR_NONE;
-            if (!collapsible_item && !column_flex) {
+            if (!margin_item && !column_flex) {
                 trailing_margin.valid = false;
             }
             int child_y = line->y;
             int item_top_margin = flow_item->style.margin.top;
             if (margin_item) {
+                context->margin_collapse_basis = flow->content_width;
                 item_top_margin = layout_block_collapsed_block_top_margin(
                     context, flow_item->node, &flow_item->style,
                     collapse_walk_origin(context));
@@ -1749,7 +2293,10 @@ static bool layout_block_flow_children(LayoutContext *context,
                 }
                 child_y = layout_subtract_coordinate(child_y, reduction);
             } else if (margin_item) {
-                collapsed_margin_reset(&trailing_margin, item_top_margin);
+                /* Its margin collapses as any other does; clearance, where
+                   a float needs it, is added after that (CSS 2.1 9.5.2). */
+                child_y = layout_subtract_coordinate(child_y,
+                    collapsed_margin_add(&trailing_margin, item_top_margin));
             }
             if (!column_flex
                 && flow_item->style.clear_mode != CLEAR_NONE) {
@@ -1772,6 +2319,9 @@ static bool layout_block_flow_children(LayoutContext *context,
                 if (clear_bottom > hypothetical_top) {
                     child_y = layout_add_coordinate(
                         child_y, clear_bottom - hypothetical_top);
+                    if (margin_item)
+                        collapsed_margin_reset(&trailing_margin,
+                                               item_top_margin);
                 }
             }
             int child_bottom = child_y;
@@ -1794,16 +2344,35 @@ static bool layout_block_flow_children(LayoutContext *context,
                  * item's own margins, borders, and padding.
                  */
                 int minimum_width = 0;
-                intrinsic_text_widths(
-                    context, flow_item->node, &flow_item->parent_style,
-                    flow->content_width, &child_width, &minimum_width);
+                if (flow_item->generated_pseudo == PSEUDO_NONE)
+                    intrinsic_text_widths(
+                        context, flow_item->node, &flow_item->parent_style,
+                        flow->content_width, &child_width, &minimum_width);
                 if (child_width < minimum_width) {
                     child_width = minimum_width;
                 }
-                if (child_width < 8) child_width = 8;
+                child_width = layout_add_coordinate(child_width,
+                    layout_own_margin_extra(context, flow_item->node,
+                        &flow_item->parent_style, &flow_item->style));
+                int ratio_width = flow_item->generated_pseudo != PSEUDO_NONE
+                    ? 0 : layout_ratio_only_item_width(
+                          context, flow_item->node, &flow_item->parent_style,
+                          &flow_item->style, flow->content_width);
+                if (ratio_width > child_width) child_width = ratio_width;
                 if (child_width > flow->content_width) {
                     child_width = flow->content_width;
                 }
+                assigned_column_cross_size = true;
+            } else if (column_flex && !flow_item->style.has_width
+                       && !flow_item->style.width_max_content
+                       && flow_item->generated_pseudo == PSEUDO_NONE
+                       && !flow_item->anonymous_text
+                       && !flow_item->style.margin_left_auto
+                       && !flow_item->style.margin_right_auto
+                       && layout_replaced_sized(context, flow_item->node,
+                                                &flow_item->style)) {
+                /* A stretched picture takes the line's width, not its own
+                   (Flexbox 8.3). */
                 assigned_column_cross_size = true;
             }
             /* A block establishing its own formatting context (overflow
@@ -1812,89 +2381,43 @@ static bool layout_block_flow_children(LayoutContext *context,
             if (!column_flex && line->float_count > 0
                 && !flow_item->anonymous_text
                 && block_establishes_formatting_context(&flow_item->style)) {
-                int required_width = 0;
-                resolve_padding(context->sheet, &flow_item->style,
-                                flow->content_width);
-                if (flow_item->style.has_width
-                    && !flow_item->style.width_max_content) {
-                    required_width = resolve_declared_length(
-                        context->sheet, flow_item->style.width,
-                        flow_item->style.width_percent, flow->content_width);
-                    if (!flow_item->style.box_sizing_border_box) {
-                        required_width = layout_add_coordinate(required_width,
-                            flow_item->style.padding.left
-                            + flow_item->style.padding.right
-                            + flow_item->style.border.left
-                            + flow_item->style.border.right);
-                    }
-                }
-                required_width = constrain_border_box_width(
+                layout_root_beside_floats(
                     context, flow_item->node, &flow_item->parent_style,
-                    &flow_item->style, flow->content_width, required_width, NULL);
-                for (;;) {
-                    /* child_y is the margin edge. Clearance and float
-                       avoidance both constrain the BFC's border edge. */
-                    int band_y = layout_add_coordinate(
-                        child_y, item_top_margin);
-                    int band_left = flow->content_x;
-                    int band_right = flow->content_x + flow->content_width;
-                    int next_bottom = INT_MAX;
-                    line->layout->performance.float_band_queries++;
-                    for (size_t i = 0; i < line->float_count; i++) {
-                        line->layout->performance.float_exclusion_probes++;
-                        const FloatExclusion *exclusion = &line->floats[i];
-                        if (exclusion->top > band_y
-                            || exclusion->bottom <= band_y) continue;
-                        if (exclusion->bottom < next_bottom) {
-                            next_bottom = exclusion->bottom;
-                        }
-                        if (exclusion->side == FLOAT_LEFT) {
-                            if (exclusion->right > band_left) {
-                                band_left = exclusion->right;
-                            }
-                        } else if (exclusion->x < band_right) {
-                            band_right = exclusion->x;
-                        }
-                    }
-                    int band_width = band_right - band_left;
-                    int margins = flow_item->style.margin.left
-                                  + flow_item->style.margin.right;
-                    /*
-                     * An auto-width BFC may shrink beside a float, but its
-                     * margin box still has to fit in that band.  If even its
-                     * horizontal margins do not fit, advance to the next
-                     * float bottom and recompute instead of manufacturing a
-                     * negative content box under the float.
-                     */
-                    if (band_width >= 0
-                        && band_width >= layout_add_coordinate(
-                            margins, required_width)) {
-                        child_x = band_left;
-                        child_width = flow_item->style.has_width
-                            ? flow->content_width : band_width;
-                        break;
-                    }
-                    if (next_bottom == INT_MAX) break;
-                    child_y = layout_subtract_coordinate(
-                        next_bottom, item_top_margin);
-                }
+                    &flow_item->style, line, flow->content_x,
+                    flow->content_width, item_top_margin,
+                    &child_x, &child_y, &child_width);
             }
             PositionedBox flow_positioned_box = *descendant_positioned_box;
             if (!column_flex) {
                 flow_positioned_box.float_exclusions = line->floats;
                 flow_positioned_box.float_count = line->float_count;
             }
-            if (flow_item->anonymous_text) {
+            if (flow_item->generated_pseudo != PSEUDO_NONE) {
+                if (!layout_generated_area_item(
+                        context, flow_item, child_x, child_y, child_width,
+                        item_alignment == ALIGN_STRETCH,
+                        flow->child_containing_height, &child_bottom)) {
+                    goto out;
+                }
+            } else if (flow_item->anonymous_text) {
                 if (!layout_anonymous_text(context, flow_item, node,
                                            child_x, child_y, child_width,
                                            &child_bottom)) {
                     goto out;
                 }
             } else {
-                if (table_group_order && flow->own_table_tracks != NULL
-                    && flow_item->node == flow->own_table_tracks->first_row) {
+                const TableTracks *tracks = flow->own_table_tracks;
+                if (tracks != NULL
+                    && flow_item->style.display == DISPLAY_TABLE_ROW) {
+                    /* A row's box leaves out the spacing around it. */
+                    child_x = layout_add_coordinate(child_x,
+                                                    tracks->spacing_x);
+                    child_width = tracks->available_width
+                        - 2 * tracks->spacing_x;
                     child_y = layout_add_coordinate(
-                        child_y, flow->own_table_tracks->collapsed_top_gutter);
+                        child_y, flow_item->node == tracks->first_row
+                            ? tracks->spacing_y + tracks->collapsed_top_gutter
+                            : tracks->spacing_y);
                 }
                 size_t propagated_count = 0;
                 size_t propagated_capacity = !column_flex
@@ -2038,18 +2561,7 @@ static bool layout_block_flow_children(LayoutContext *context,
                         line->has_baseline = true;
                     }
                 }
-                for (size_t i = 0; i < propagated_count; i++) {
-                    if (line->float_count == ACTIVE_FLOAT_LIMIT) {
-                        size_t kept = 0;
-                        for (size_t j = 0; j < line->float_count; j++) {
-                            if (line->floats[j].bottom > propagated[i].top)
-                                line->floats[kept++] = line->floats[j];
-                        }
-                        line->float_count = kept;
-                    }
-                    if (line->float_count < ACTIVE_FLOAT_LIMIT)
-                        line->floats[line->float_count++] = propagated[i];
-                }
+                line_adopt_floats(line, propagated, propagated_count);
                 /* Only a table's own flow places rows; another flow's
                    stray row has no tracks, and closing it does nothing. */
                 table_rows_open =
@@ -2073,6 +2585,7 @@ static bool layout_block_flow_children(LayoutContext *context,
                     context->layout, flow_item->node);
                 bool empty_block = child_box != NULL
                                    && child_box->height == 0;
+                context->margin_collapse_basis = flow->content_width;
                 int item_bottom_margin = layout_block_collapsed_block_bottom_margin(
                     context, flow_item->node, &flow_item->style,
                     collapse_walk_origin(context));
@@ -2087,7 +2600,11 @@ static bool layout_block_flow_children(LayoutContext *context,
                 }
             }
             first_flow_content = false;
+            line->first_inline_block_collapses_top = false;
             if (column_flex) {
+                layout_block_note_column_item(context, flow, column_order,
+                    flow_item, child_bottom - child_y, column_item_count,
+                    column_planned ? 0 : column_in_flow_count);
                 column_item_seen = true;
                 column_item_count++;
                 if (flow_item->style.margin_top_auto) {
@@ -2133,6 +2650,8 @@ static bool layout_block_flow_children(LayoutContext *context,
             trailing_margin.valid = false;
             first_flow_content = false;
         }
+        if (!line->first_inline_block_collapses_top)
+            first_flow_content = false;
     }
     bool after_pseudo_flowed_inline = flow->after_flex_item;
     if (!flow->replaced_content && !after_pseudo_flow.active
@@ -2153,11 +2672,23 @@ static bool layout_block_flow_children(LayoutContext *context,
             || (column_flex && (flow->declared_content_height > 0
                                 || reverse_column || style->flex_wrap))
             || (flow->definite_height
-                && document_node_is_tag(node, LXB_TAG_BUTTON))))
+                && (document_node_is_tag(node, LXB_TAG_BUTTON)
+                    || document_node_is_tag(node, LXB_TAG_SELECT)))))
         layout_note_preview_inexact(context, flow->outer_y);
     if (!flow->replaced_content) {
+        /* Aligning the line moves its end with its last command. */
+        size_t last = context->layout->count;
+        bool aligns = last > line->command_start && line->x != line->start_x;
+        int before = aligns ? context->layout->commands[last - 1u].x : 0;
+        flow->after_static.x = line->x;
+        flow->after_static.y = line->y;
         layout_flush_line(line);
+        if (aligns && last <= context->layout->count)
+            flow->after_static.x = layout_add_coordinate(flow->after_static.x,
+                context->layout->commands[last - 1u].x - before);
         line_finish_vertical(line);
+        flow->after_static.block_x = flow->content_x;
+        flow->after_static.block_y = line->y;
     }
     if (table_rows_open) layout_table_rows_close(line, flow->own_table_tracks);
     if (multicolumn.active) {
@@ -2174,36 +2705,20 @@ static bool layout_block_flow_children(LayoutContext *context,
     }
     if (after_pseudo_flow.active &&
         !layout_block_after_pseudo(context, flow, &trailing_margin,
-                                   first_flow_content, column_planned == 2)) goto out;
-    if (column_flex && !column_planned && flow->definite_height && column_item_count != 0) {
-        line->y = layout_add_coordinate(line->y,
-            layout_fit_column_grower(context, node, style, column_order,
-                                       flow->content_width, flow->declared_content_height));
-    }
+                                   first_flow_content)) goto out;
+    if (column_flex && !column_planned && column_item_count != 0)
+        layout_block_settle_column(context, flow, column_order,
+                                   column_item_count,
+                                   column_growing_count != 0,
+                                   column_growing_count != 0 || reverse_column
+                                       || column_auto_main_margins != 0
+                                       || style->justify_content
+                                              != JUSTIFY_START);
     /* CSS 2.1 10.6.7: an auto-height formatting context root extends to
        the bottom margin edge of the floats placed inside it. Floats the
        caller passed in belong to the enclosing context. */
     if (!column_flex && flow->contains_floats) {
-        int float_bottom = INT_MIN;
-        for (size_t i = 0; i < line->float_count; i++) {
-            const FloatExclusion *candidate = &line->floats[i];
-            bool inherited = false;
-            for (size_t j = 0; j < flow->positioned_box->float_count; j++) {
-                const FloatExclusion *outer =
-                    &flow->positioned_box->float_exclusions[j];
-                if (candidate->x == outer->x
-                    && candidate->right == outer->right
-                    && candidate->top == outer->top
-                    && candidate->bottom == outer->bottom
-                    && candidate->side == outer->side) {
-                    inherited = true;
-                    break;
-                }
-            }
-            if (!inherited && candidate->bottom > float_bottom) {
-                float_bottom = candidate->bottom;
-            }
-        }
+        int float_bottom = layout_block_own_float_bottom(flow);
         int flow_end = layout_subtract_coordinate(
             line->y, trailing_margin.valid
                          ? collapsed_margin_value(&trailing_margin) : 0);
@@ -2241,8 +2756,9 @@ static bool layout_block_flow_children(LayoutContext *context,
            the children. Fit its scroll viewport before clipping the box. */
         if (column_flex && !column_planned && !flow->definite_height
             && column_item_count && !style->flex_wrap)
-            layout_fit_column_grower(context, node, style, column_order,
-                                     flow->content_width, maximum_content_height);
+            layout_distribute_column(context, node, style, column_order,
+                                     flow->content_width, maximum_content_height,
+                                     0, column_item_count, false, true);
         /* A clamping max-height establishes the used flow bottom and keeps a
            child's end margin from escaping past it. Overflow still paints,
            but the following sibling starts at the constrained border box. */
@@ -2270,43 +2786,32 @@ static bool layout_block_flow_children(LayoutContext *context,
         }
     }
     int declared_height = flow->declared_content_height;
-    /* A definite-height flow button centers its anonymous content box.
+    /* A definite-height flow button centers its anonymous content box, and a
+       select its label. A table cell taller than its content places it by
+       vertical-align.
        Flex/flow->grid buttons already apply their authored alignment. Root-level
        positioned children are still deferred until the containing box is
        final. A positioned icon contained by an in-flow descendant moves
        with that descendant; only a box anchored outside that content
        subtree prevents translating the whole range. */
+    bool cell_offset = style->display == DISPLAY_TABLE_CELL
+        && (style->vertical_align == VERTICAL_MIDDLE
+            || style->vertical_align == VERTICAL_BOTTOM);
     if (flow->definite_height && !flow->flex_container && !flow->grid && !maximum_height_clamped
-        && document_node_is_tag(node, LXB_TAG_BUTTON)
+        && (cell_offset
+            || document_node_is_tag(node, LXB_TAG_BUTTON)
+            || document_node_is_tag(node, LXB_TAG_SELECT))
         && natural_content_height > 0
-        && declared_height > natural_content_height) {
-        bool positioned = false;
-        for (size_t i = flow->node_box_start; i < context->layout->node_box_count; i++) {
-            const LayoutNodeBox *box = &context->layout->node_boxes[i];
-            unsigned distance = box->positioned_ancestor_distance;
-            if (distance == 0) continue;
-            lxb_dom_node_t *owner = box->node;
-            for (unsigned step = 0; owner != NULL && step < distance; step++)
-                owner = owner->parent;
-            if (distance == UINT8_MAX || owner == NULL || owner == node
-                || !layout_node_within(owner, node)) positioned = true;
-        }
-        if (!positioned) {
-            int offset = (declared_height - natural_content_height) / 2;
-            layout_translate_range(context->layout, flow->scroll_command_start,
-                flow->node_link_start, flow->node_control_start, flow->node_box_start,
-                0, offset, "button-content", node);
-            if (line->has_baseline) {
-                line->first_baseline += offset;
-                line->last_baseline += offset;
-            }
-        }
-    }
+        && declared_height > natural_content_height)
+        layout_block_offset_short_content(
+            context, flow, declared_height - natural_content_height,
+            trailing_for_height, cell_offset);
     if (column_flex && !style->flex_wrap && column_item_count != 0 && declared_height > 0) {
-        JustifyContent justify = style_align_content_in_axis(style->justify_content, reverse_column);
         int used_height = line->y - column_flow_top;
         int free_height = declared_height - used_height;
-        if ((free_height > 0 || justify == JUSTIFY_UNSAFE_CENTER)
+        JustifyContent justify = layout_block_column_justify(
+            style, reverse_column, free_height);
+        if (free_height != 0
             && (column_auto_main_margins != 0
                 || justify != JUSTIFY_START)) {
             size_t item_index = 0;
@@ -2328,7 +2833,7 @@ static bool layout_block_flow_children(LayoutContext *context,
                     offset = tilefinch_mul_div_int(
                         free_height, auto_margin_seen,
                         column_auto_main_margins);
-                } else if (justify == JUSTIFY_CENTER || justify == JUSTIFY_UNSAFE_CENTER) {
+                } else if (justify == JUSTIFY_CENTER) {
                     offset = free_height / 2;
                 } else if (justify == JUSTIFY_END) {
                     offset = free_height;
@@ -2347,8 +2852,7 @@ static bool layout_block_flow_children(LayoutContext *context,
                         column_item_count + 1);
                 }
                 if (offset != 0) {
-                    translate_node_subtree(context->layout, item->node,
-                                           0, offset);
+                    translate_flex_item(context, item, 0, offset);
                 }
                 if (column_auto_main_margins != 0) {
                     bool auto_after = reverse_column
@@ -2372,8 +2876,11 @@ static bool layout_block_flow_children(LayoutContext *context,
         int reverse_height = declared_height > 0
                              ? declared_height : used_height;
         reverse_flex_column_items(context, node, style, column_order,
-                                  column_flow_top, reverse_height);
+                                  flow->content_width, column_flow_top,
+                                  reverse_height);
     }
+    if (column_positioned)
+        layout_column_positioned_children(context, flow, content_top_for_height);
     flow->natural_content_height = natural_content_height;
     flow->after_pseudo_flowed_inline = after_pseudo_flowed_inline;
     flow->trailing_margin = trailing_margin;
@@ -2381,6 +2888,7 @@ static bool layout_block_flow_children(LayoutContext *context,
     flow->flow_bottom_margin = flow_bottom_margin;
     ok = true;
 out:
+    line->block_margin = NULL;
     flex_order_plan_destroy(column_order);
     return ok;
 }
@@ -2445,19 +2953,54 @@ static void layout_block_resolve_insets(const Stylesheet *sheet,
 typedef struct {
     int inset_left, inset_top, radius;
     StyleOverflowClipBox path_box;
-    bool clips_x, clips_y, clip_only_x, clip_only_y, path_empty;
+    bool clips_x, clips_y, clip_only_x, clip_only_y, path_empty, path_applies;
 } BlockClip;
 
-/* Fold a clip-path (inset() or circle()) into the box's overflow clip. It
-   clips both axes without making a scroll container. Returns true when the
-   box's own paint shares the clip: the region is the path itself and no
-   scroll offset can move it, or the path is empty. Out of
-   layout_block_impl: only a box with a clip-path comes here. */
+/* The region of a clip-path the style word does not hold itself. */
 __attribute__((noinline))
-static bool layout_block_clip_path(const ComputedStyle *style,
+static void layout_block_clip_shape(const LayoutContext *context,
+    lxb_dom_node_t *node, const ComputedStyle *style, unsigned clip_path_type,
+    int width, int height, ClipShapeRegion *region)
+{
+    char value[STYLE_CUSTOM_RESOLVED_CAPACITY];
+    ClipShape shape;
+    *region = (ClipShapeRegion) {0};
+    if (clip_path_type == STYLE_CLIP_PATH_CIRCLE) {
+        if (!clip_shape_parse("circle()", &shape)) return;
+    } else if (!style_retained_property_value(context->sheet, node,
+                   "clip-path", 9, value, sizeof(value))
+               || !clip_shape_parse(value, &shape)) return;
+    clip_shape_resolve(&shape, width, height,
+        (float) computed_style_font_size_fixed(style) / 64.0f, region);
+}
+
+/* Fold a clip-path into the box's overflow clip. It clips both axes without
+   making a scroll container. Returns true when the box's own paint shares
+   the clip: the region is the path itself and no scroll offset can move it,
+   or the path is empty. path_applies stays false when the path hides nothing
+   or cannot be represented; the box is then clipped by its overflow alone. Out
+   of layout_block_impl: only a box with a clip-path comes here. */
+__attribute__((noinline))
+static bool layout_block_clip_path(const LayoutContext *context,
+    lxb_dom_node_t *node, const ComputedStyle *style,
     unsigned clip_path_type, StyleOverflowClipBox overflow_clip_box,
     int outer_width, int border_height, BlockClip *clip)
 {
+    ClipShapeRegion region = {0};
+    bool shaped = clip_path_type == STYLE_CLIP_PATH_SHAPE
+        || (clip_path_type == STYLE_CLIP_PATH_CIRCLE
+            && outer_width != border_height);
+    if (shaped) {
+        layout_block_clip_shape(context, node, style, clip_path_type,
+                                outer_width, border_height, &region);
+        if (!region.empty && !region.clips) return false;
+        if (region.polygon.count != 0) {
+            region.code = layout_store_clip_polygon(context->layout,
+                                                    &region.polygon);
+            if (region.code == CLIP_SHAPE_CODE_NONE) return false;
+        }
+    }
+    clip->path_applies = true;
     bool overflow_clips = clip->clips_x || clip->clips_y;
     bool overflow_scrolls = (clip->clips_x && !clip->clip_only_x)
         || (clip->clips_y && !clip->clip_only_y);
@@ -2487,7 +3030,11 @@ static bool layout_block_clip_path(const ComputedStyle *style,
     int inset_y = percent
         ? (int) ((int64_t) border_height * used_percent / 100)
         : (int) clip_path_inset;
-    if (clip_path_type == STYLE_CLIP_PATH_CIRCLE) {
+    if (shaped) {
+        inset_x = region.inset_x;
+        inset_y = region.inset_y;
+        clip->path_empty = region.empty;
+    } else if (clip_path_type == STYLE_CLIP_PATH_CIRCLE) {
         inset_x = inset_y = 0;
     } else {
         /* Test the authored percentage before pixel rounding: half of
@@ -2498,7 +3045,8 @@ static bool layout_block_clip_path(const ComputedStyle *style,
     }
     int path_width = outer_width - 2 * inset_x;
     int path_height = border_height - 2 * inset_y;
-    int path_radius = clip_path_type == STYLE_CLIP_PATH_CIRCLE
+    int path_radius = shaped ? 0
+        : clip_path_type == STYLE_CLIP_PATH_CIRCLE
         ? (path_width < path_height ? path_width : path_height) / 2
         : (int) computed_style_clip_path_radius(style);
     /* The clip-path reference box is the border box. One clip region
@@ -2527,11 +3075,192 @@ static bool layout_block_clip_path(const ComputedStyle *style,
     if (path_radius > style_border_radius_maximum(clip->radius)) {
         clip->radius = path_radius;
     }
+    /* A shape takes the place of the corner radii, so it needs the region
+       to itself; beside another clip edge its bounds serve. */
+    if (path_exact && region.code != 0) clip->radius = region.code;
     /* Unlike overflow, a clip-path applies to the element's own
        background, border, outline and native control ink as well. That
        paint shares the clip only when the region is the path itself and
        no scroll offset can move it; an empty path hides everything. */
     return clip->path_empty || (path_exact && !overflow_scrolls);
+}
+
+/* The height a flex or grid line gave `node`, its item, in place of its own.
+   True for a stretched grid item, which still has its margins to leave
+   (layout_block_fit_grid_area). */
+__attribute__((noinline))
+static bool layout_block_take_assigned_height(const LayoutContext *context,
+                                              const lxb_dom_node_t *node,
+                                              ComputedStyle *style)
+{
+    bool grid_area = context->assigned_grid_node == node
+        && context->assigned_grid_height_valid
+        && !style->has_height
+        && style->align_self != ALIGN_SELF_START
+        && style->align_self != ALIGN_SELF_CENTER
+        && style->align_self != ALIGN_SELF_END;
+    if (grid_area) {
+        style->has_height = true;
+        style->height_percent = false;
+        style->height = context->assigned_grid_height;
+    }
+    if (context->assigned_flex_node == node
+        && context->assigned_flex_height != 0
+        && !context->assigned_flex_minimum) {
+        style->has_height = context->assigned_flex_height != -1;
+        style->height_percent = false;
+        style->height = context->assigned_flex_height == -2
+            ? 0 : context->assigned_flex_height;
+    }
+    return grid_area;
+}
+
+/* A stretched grid item's margin box fills its area, so its margins and,
+   for a content-box height, its edges come out of the area's height. */
+__attribute__((noinline))
+static void layout_block_fit_grid_area(ComputedStyle *style)
+{
+    int taken = style->margin.top + style->margin.bottom;
+    if (!style->box_sizing_border_box)
+        taken += style->padding.top + style->padding.bottom
+            + style->border.top + style->border.bottom;
+    style->height = style->height > taken ? style->height - taken : 0;
+}
+
+/* A row none of whose children is a cell (`td { display: block }`, the
+   usual stacking of a table on a narrow screen) holds one anonymous cell
+   with all of them, which is laid out as an ordinary block would be. */
+static TILEFINCH_OUT_OF_LINE bool table_row_is_one_cell(
+    LayoutContext *context, lxb_dom_node_t *node, const ComputedStyle *style,
+    LayoutBlockScratch *scratch)
+{
+    FlatItemIterator *children = &scratch->traversal.flat.iterator;
+    FlatItem *child = &scratch->traversal.flat.item;
+    bool any = false;
+    flat_iterator_init(children, context, node, style);
+    while (flat_iterator_next(children, child)) {
+        if (child->style.out_of_flow || child->style.fixed_position) continue;
+        if (!child->anonymous_text
+            && child->style.display == DISPLAY_TABLE_CELL) return false;
+        any = true;
+    }
+    return any;
+}
+
+/* The outer width of a box as wide as its contents: a content keyword, or a
+   form control's automatic width, whatever its display. Out of
+   layout_block_impl: ordinary blocks fill their container. */
+__attribute__((noinline))
+static int layout_block_content_sized_width(LayoutContext *context,
+    lxb_dom_node_t *node, const ComputedStyle *parent,
+    const ComputedStyle *style, bool positioned, int sizing_width,
+    int outer_width)
+{
+    bool minimum = computed_style_width_min_content(style);
+    bool maximum = computed_style_width_max_content(style);
+    int measure_limit = maximum ? LAYOUT_COORDINATE_LIMIT : sizing_width;
+    int intrinsic = minimum
+        ? intrinsic_min_text_width_ignoring_own_width(
+              context, node, parent, measure_limit)
+        /* Positioned roots still own in-flow text. The ordinary
+           intrinsic helper excludes them when measuring an ancestor. */
+        : positioned
+            ? intrinsic_positioned_width(context, node, parent, measure_limit)
+            : intrinsic_text_width(context, node, parent, measure_limit);
+    intrinsic += layout_own_margin_extra(context, node, parent, style)
+        - style->margin.left - style->margin.right;
+    if (intrinsic < 0) intrinsic = 0;
+    return maximum || intrinsic < outer_width ? intrinsic : outer_width;
+}
+
+/* Whether a positioned box's containing block lies outside `clip`, one of
+   its ancestors, so that `clip` does not cut it off. */
+static bool layout_box_escapes_clip(const LayoutNodeBox *box,
+                                    const lxb_dom_node_t *clip)
+{
+    lxb_dom_node_t *at = box->node;
+    unsigned distance = box->positioned_ancestor_distance;
+    while (distance != 0 && at != NULL) {
+        at = document_flat_parent(at);
+        distance--;
+        if (at == clip) return distance != 0;
+    }
+    return false;
+}
+
+static bool layout_node_in_empty_fixed(const LayoutDocument *layout,
+                                       const lxb_dom_node_t *node)
+{
+    if (layout == NULL || node == NULL || layout->empty_fixed_count == 0)
+        return false;
+    for (size_t i = 0; i < layout->empty_fixed_count; i++) {
+        if (layout_node_within(node, layout->empty_fixed_nodes[i]))
+            return true;
+    }
+    return false;
+}
+
+/* The lowest edge of a block's scrollable overflow: `bottom`, or below it
+   the lowest descendant that no box in between clips. Node boxes are in DOM
+   post-order, so the walk goes backwards to meet a clipping box before what
+   it clips, and passes over the commands of that subtree with it. */
+static TILEFINCH_OUT_OF_LINE int layout_block_overflow_bottom(
+    const LayoutDocument *layout, size_t command_start, size_t box_start, int bottom, int *text_right)
+{
+    bool text_only = box_start == layout->node_box_count;
+    size_t command = layout->count, box = layout->node_box_count;
+    const LayoutNodeBox *clip = NULL;
+    for (;;) {
+        size_t stop = command_start;
+        const LayoutNodeBox *child = NULL;
+        while (box > box_start && child == NULL) {
+            const LayoutNodeBox *at = &layout->node_boxes[--box];
+            if (at->command_start < command_start
+                || at->command_end > layout->count
+                || layout_node_in_empty_fixed(layout, at->node)
+                || (at->command_start < at->command_end
+                    && layout_command_is_fixed_descendant(
+                           layout, at->command_start))) continue;
+            bool clipped = clip != NULL
+                && at->command_start >= clip->command_start
+                && at->command_end <= clip->command_end
+                && (at->command_start > clip->command_start
+                    || at->command_end > clip->command_start
+                    || layout_node_within(at->node, clip->node));
+            if (clipped && !layout_box_escapes_clip(at, clip->node)) continue;
+            if (!clipped && clip != NULL
+                && at->command_end <= clip->command_start
+                && !layout_node_within(at->node, clip->node)) clip = NULL;
+            int end = layout_add_coordinate(
+                at->y, at->clips_y ? at->height : at->content_height);
+            if (end > bottom) bottom = end;
+            if (at->clips_y && !clipped) child = at;
+        }
+        if (child != NULL) stop = child->command_end;
+        while (command > stop) {
+            const DrawCommand *run = &layout->commands[--command];
+            /* A box-shadow is ink overflow only: it never extends scrollable
+               overflow (CSS Backgrounds 3 7.1, CSS Overflow 3 2.2). Counting
+               it let weather.gov's shadowed <main> scroll 6px of body past
+               its bottom edge. */
+            if (run->type == DRAW_SHADOW_RECT
+                || layout_command_is_fixed_descendant(layout, command))
+                continue;
+            /* A text-only block has no child box to report overflow. Measure
+               the line runs here; ancestors inherit this through the normal
+               clipped-subtree walk, never through an overflow:hidden child. */
+            if (text_only && run->type == DRAW_TEXT
+                && !draw_command_is_text_shadow(run)) {
+                int end = layout_add_coordinate(run->x, run->width);
+                if (end > *text_right) *text_right = end;
+            }
+            int end = layout_add_coordinate(run->y, run->height);
+            if (end > bottom) bottom = end;
+        }
+        if (child == NULL) return bottom;
+        clip = child;
+        if (child->command_start < command) command = child->command_start;
+    }
 }
 
 static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
@@ -2601,23 +3330,16 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
         && style->resize_mode != STYLE_RESIZE_NONE) {
         layout_block_apply_textarea_resize(node, style);
     }
-    if (context->assigned_grid_node == node
-        && context->assigned_grid_height_valid
-        && !style->has_height
-        && style->align_self != ALIGN_SELF_START
-        && style->align_self != ALIGN_SELF_CENTER
-        && style->align_self != ALIGN_SELF_END) {
-        style->has_height = true;
-        style->height_percent = false;
-        style->height = context->assigned_grid_height;
+    if (document_node_is_tag(node, LXB_TAG_SELECT)
+        && (style->has_width || assigned_width)) {
+        /* The label is one line, cut off where the content box ends. */
+        style->overflow_x_scroll = style->overflow_x_clip_only = true;
+        style->overflow_clip_margin = STYLE_OVERFLOW_CLIP_CONTENT_BOX
+            << STYLE_OVERFLOW_CLIP_BOX_SHIFT;
     }
-    if (context->assigned_flex_node == node
-        && context->assigned_flex_height != 0
-        && !context->assigned_flex_minimum) {
-        style->has_height = context->assigned_flex_height != -1;
-        style->height_percent = false;
-        style->height = context->assigned_flex_height == -2 ? 0 : context->assigned_flex_height;
-    }
+    bool assigned_grid_area = (context->assigned_grid_node == node
+                               || context->assigned_flex_node == node)
+        && layout_block_take_assigned_height(context, node, style);
     /* Percentage padding and margins refer to the width of the containing
        block. For an out-of-flow box that is its positioned ancestor's padding
        box (or the fixed containing block), not the flow width it was reached
@@ -2628,8 +3350,13 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
         percentage_basis = context->percentage_basis_width;
         context->percentage_basis_node = NULL;
     }
+    /* A modal dialog or popover belongs to the screen, whatever ancestor
+       other fixed boxes belong to. */
+    bool fixed_captured = style->fixed_position
+        && positioned_box->fixed_node != NULL
+        && style_top_layer(node) == STYLE_TOP_LAYER_NONE;
     if (style->fixed_position) {
-        percentage_basis = positioned_box->fixed_node != NULL
+        percentage_basis = fixed_captured
             ? positioned_box->fixed_width : context->layout->width;
     } else if (style->out_of_flow) {
         percentage_basis = positioned_box->width;
@@ -2640,6 +3367,9 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
     }
     resolve_padding(context->sheet, style, percentage_basis);
     resolve_margin(context->sheet, style, percentage_basis);
+    table_collapse_outer_edges(context, node, style);
+    if (assigned_grid_area)
+        layout_block_fit_grid_area(style);
     /* Set only by layout_read_trace_environment, which TILEFINCH_NO_TRACE
        compiles out; the constant lets both class-trace blocks below compile
        out of shipping builds as well. */
@@ -2712,8 +3442,8 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
         *bottom = y;
         return true;
     }
-    bool fixed_captured = style->fixed_position
-        && positioned_box->fixed_node != NULL;
+    if (style->fixed_position && !layout_add_backdrop(context, node, style))
+        return false;
     int positioning_width = positioned ? percentage_basis
                                        : positioned_box->width;
     int viewport_height = context->layout->viewport.css_height > 0
@@ -2734,6 +3464,8 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
     if (positioned) containing_height = positioning_height;
     if (style->has_height && style->height_percent && containing_height <= 0)
         context->unresolved_height_count++;
+    else if (style->has_height && style->height_percent)
+        context->percent_height_count++;
     BlockInsets insets = {style->left, style->right, style->top, style->bottom};
     if (style->inset_percent_mask != 0)
         layout_block_resolve_insets(context->sheet, style,
@@ -2743,9 +3475,9 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
     int resolved_left = insets.left, resolved_right = insets.right,
         resolved_top = insets.top, resolved_bottom = insets.bottom;
     bool positioned_replaced = positioned && !assigned_width
-        && ((!style->has_width && style->has_left && style->has_right)
+        && (!style->has_width
             || (!style->has_height && style->has_top && style->has_bottom))
-        && layout_block_positioned_replaced(context, node, style);
+        && layout_replaced_sized(context, node, style);
     bool opposing_width = positioned && !style->has_width
                           && style->has_left && style->has_right
                           && !positioned_replaced;
@@ -2760,6 +3492,11 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
                                 - resolved_bottom - style->margin.top
                                 - style->margin.bottom;
     if (opposing_outer_height < 0) opposing_outer_height = 0;
+    /* A flex or grid item establishes an independent formatting context:
+       its children's margins stay inside it. */
+    if (flex_or_grid_item && style->display == DISPLAY_BLOCK)
+        style->margins_contained = 1;
+    context->margin_collapse_basis = width;
     int exposed_top_margin = layout_block_collapsed_block_top_margin(
         context, node, style, collapse_walk_origin(context));
     int outer_y = layout_add_coordinate(y, exposed_top_margin);
@@ -2772,37 +3509,21 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
     int replaced_auto_width = assigned_width
         || (positioned && !positioned_replaced)
         ? 0 : layout_block_replaced_auto_width(
-                  context, node, style, outer_width, containing_height);
+                  context, node, parent, style, positioned, outer_width,
+                  containing_height);
     if (opposing_width) {
         outer_width = opposing_outer_width;
     } else if (positioned_replaced && replaced_auto_width > 0) {
         outer_width = replaced_auto_width;
     } else if (positioned && !assigned_width && !style->has_width) {
-        /* CSS 2.1 gives an absolutely positioned, auto-width box the
-           shrink-to-fit width.  The ordinary intrinsic helper deliberately
-           ignores out-of-flow roots, so use the bounded root-inclusive
-           variant while keeping positioned descendants excluded. */
-        int intrinsic = intrinsic_positioned_width(
-            context, node, parent, sizing_width);
-        intrinsic -= margin_left + margin_right;
-        if (intrinsic > 0 && intrinsic < outer_width) outer_width = intrinsic;
-    } else if (!assigned_width && style->width_max_content) {
-        bool minimum = computed_style_width_min_content(style);
-        bool maximum = computed_style_width_max_content(style);
-        int measure_limit = maximum ? LAYOUT_COORDINATE_LIMIT : sizing_width;
-        int intrinsic = minimum
-            ? intrinsic_min_text_width_ignoring_own_width(
-                  context, node, parent, measure_limit)
-            /* Positioned roots still own in-flow text. The ordinary
-               intrinsic helper excludes them when measuring an ancestor. */
-            : positioned
-                ? intrinsic_positioned_width(
-                      context, node, parent, measure_limit)
-                : intrinsic_text_width(context, node, parent, measure_limit);
-        intrinsic -= margin_left + margin_right;
-        if (intrinsic < 0) intrinsic = 0;
-        if (maximum) outer_width = intrinsic;
-        else if (intrinsic < outer_width) outer_width = intrinsic;
+        outer_width = layout_block_shrink_positioned(
+            context, node, parent, style, sizing_width, outer_width);
+    } else if (!assigned_width
+               && (style->width_max_content
+                   || (!style->has_width && !flex_or_grid_item
+                       && layout_block_is_form_control(node)))) {
+        outer_width = layout_block_content_sized_width(
+            context, node, parent, style, positioned, sizing_width, outer_width);
     } else if (!assigned_width && style->display == DISPLAY_TABLE
                && !style->has_width) {
         /* The principal table box uses the automatic table algorithm; it is
@@ -2811,7 +3532,6 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
            shared max-content measurement. */
         int intrinsic = table_intrinsic_width(
             context, node, style, sizing_width);
-        intrinsic -= margin_left + margin_right;
         if (intrinsic > 0 && intrinsic < outer_width) outer_width = intrinsic;
     } else if (replaced_auto_width > 0) {
         outer_width = replaced_auto_width;
@@ -2849,20 +3569,6 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
         && style->display != DISPLAY_TABLE_ROW) {
         outer_x = layout_add_coordinate(x, sizing_width - outer_width - margin_right);
     }
-    if (outer_width < 8 && !assigned_width
-        && !style->has_width && !has_maximum_width) {
-        outer_width = 8;
-    }
-
-    if (document_node_is_tag(node, LXB_TAG_HR) && !style->has_height
-        && style->border.top == 0 && style->border.right == 0
-        && style->border.bottom == 0 && style->border.left == 0
-        && !style->has_background) {
-        return layout_block_hr_rule(
-            context, node, parent, style, outer_x, outer_y, outer_width,
-            node_command_start, node_link_start, node_control_start,
-            node_box_start, flex_or_grid_item, bottom);
-    }
 
     LayoutBlockPaintPlan paint_plan;
     if (!layout_block_emit_decoration(context, node, style, parent, outer_x, outer_y,
@@ -2878,11 +3584,11 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
     int content_border_left = collapsed_table_cell
         ? (style->border.left + 1) / 2 : style->border.left;
     int content_border_right = collapsed_table_cell
-        ? (style->border.right + 1) / 2 : style->border.right;
+        ? style->border.right / 2 : style->border.right;
     int content_border_top = collapsed_table_cell
         ? (style->border.top + 1) / 2 : style->border.top;
     int content_border_bottom = collapsed_table_cell
-        ? (style->border.bottom + 1) / 2 : style->border.bottom;
+        ? style->border.bottom / 2 : style->border.bottom;
     int content_x = layout_add_coordinate(
         layout_add_coordinate(outer_x, content_border_left),
         style->padding.left);
@@ -2890,8 +3596,10 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
                         - content_border_right
                         - style->padding.left - style->padding.right;
     if (content_width < 0) content_width = 0;
-    int ratio_width = !style->has_height && style->box_sizing_border_box
-        && style->aspect_width > 0 ? outer_width : content_width;
+    int ratio_width = style->box_sizing_border_box && style->aspect_width > 0
+        && (!style->has_height
+            || (style->height_percent && containing_height <= 0))
+        ? outer_width : content_width;
     /* An auto block size laid out without the box's children: what a
        `size` container's queries read (size containment). -1: definite. */
     int contained_height = -1;
@@ -2943,8 +3651,7 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
         /* Blockification does not remove the anonymous single-line value
            box. Match inline controls even when the value is empty or native
            appearance is disabled; padding/borders are added by normal flow. */
-        int text_height = layout_fixed_ceil(computed_style_font_size_fixed(style));
-        if (text_height < 1) text_height = 7 * style->font_scale;
+        int text_height = layout_control_line_height(context, style);
         if (declared_content_height < text_height)
             declared_content_height = text_height;
     }
@@ -3051,6 +3758,7 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
         .line_gap = 0,
         .strut_fixed = layout_inline_style_line_height_fixed(context, style),
         .strut_baseline = layout_inline_strut_baseline(context, style, node),
+        .context = context,
         .atomics = &context->line_atomics,
         .atomic_base = context->line_atomics.count,
         .layout = context->layout,
@@ -3106,7 +3814,7 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
         || (context->sheet != NULL
             && context->sheet->has_bidi_declarations)) {
         scratch->bidi_flow = layout_bidi_flow_create(
-            context, node, style, &line->bidi_pipeline_expected);
+            context, node, style, NULL, 0, &line->bidi_pipeline_expected);
         line->bidi_flow = scratch->bidi_flow;
     }
 
@@ -3120,6 +3828,7 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
     bool margin_collapse_context =
         !multicolumn.active
         && (style->display == DISPLAY_BLOCK
+            || style->display == DISPLAY_INLINE
             || style->display == DISPLAY_FLOW_ROOT
             || style->display == DISPLAY_INLINE_BLOCK
             || style->display == DISPLAY_TABLE_CELL);
@@ -3131,14 +3840,15 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
     /* Generated content flows with the box's inline content in every
        block container, not only display:block -- an inline-block li's
        ::after separator belongs after its last line, not at the box
-       origin (Minerva's hlist footers). */
+       origin (Minerva's hlist footers). An inline box laid out here is a
+       float, a positioned box or an item: a block container as well. */
     if (!content_visibility_hidden
         && ((style->display == DISPLAY_BLOCK
+         || style->display == DISPLAY_INLINE
          || style->display == DISPLAY_FLOW_ROOT)
             || style->display == DISPLAY_INLINE_BLOCK
-            || ((style->display == DISPLAY_FLEX
-                 || style->display == DISPLAY_INLINE_FLEX)
-                && style->flex_direction == FLEX_COLUMN))) {
+            || style->display == DISPLAY_TABLE_CELL
+            || clamped_vertical_box)) {
         before_pseudo_flow = generated_pseudo_flow(
             context, node, style, PSEUDO_BEFORE,
             content_width, child_containing_height);
@@ -3154,6 +3864,7 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
             block_parent_collapses_top(style);
         margin_collapse_context =
             style->display == DISPLAY_BLOCK
+            || style->display == DISPLAY_INLINE
             || style->display == DISPLAY_FLOW_ROOT
             || style->display == DISPLAY_INLINE_BLOCK
             || style->display == DISPLAY_TABLE_CELL;
@@ -3198,13 +3909,10 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
         }
         first_flow_content = false;
     }
-    bool generated_flex_row = (style->display == DISPLAY_FLEX
-                              || style->display == DISPLAY_INLINE_FLEX)
-        && (style->flex_direction == FLEX_ROW
-            || style->flex_direction == FLEX_ROW_REVERSE);
-    bool before_flex_item = generated_flex_row && layout_generated_flex_in_flow(
+    bool generates_items = layout_generates_items(style);
+    bool before_flex_item = generates_items && layout_generated_flex_in_flow(
         context, node, style, PSEUDO_BEFORE);
-    bool after_flex_item = generated_flex_row && layout_generated_flex_in_flow(
+    bool after_flex_item = generates_items && layout_generated_flex_in_flow(
         context, node, style, PSEUDO_AFTER);
     bool before_pseudo_flowed_inline = before_flex_item;
     if (!content_visibility_hidden && !before_flex_item && !before_pseudo_flow.active
@@ -3219,8 +3927,9 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
     if ((style->generated_image || layout_replaced_element_tag(node))
         && !layout_block_replaced_section(
                context, node, parent, style, line, content_x, content_width,
-               containing_height, paint_plan.border_radius_code,
-               &replaced_image)) {
+               percentage_basis, containing_height,
+               assigned_width && !style->has_width,
+               paint_plan.border_radius_code, &replaced_image)) {
         return false;
     }
 
@@ -3240,6 +3949,8 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
     bool replaced_content = style->generated_image || replaced_image || replaced_mask
         || missing_image_alt
         || document_node_is_tag(node, LXB_TAG_TEXTAREA)
+        || document_node_is_tag(node, LXB_TAG_PROGRESS)
+        || document_node_is_tag(node, LXB_TAG_METER)
         || content_visibility_hidden;
 
     if (!replaced_content) {
@@ -3254,13 +3965,16 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
     /* CSS renders markers only on display:list-item boxes; an li
        restyled to block, inline-block, flex, etc. loses its marker (tab
        bars, Wikipedia's menu drawer rows). */
-    if (document_node_is_tag(node, LXB_TAG_LI) && !style->list_style_none
-        && style->display == DISPLAY_BLOCK && style->list_item
-        && !layout_block_list_marker(context, node, style, line, content_x)) {
+    int marker_height = 0;
+    if (style->list_item && !style->list_style_none
+        && style->display == DISPLAY_BLOCK
+        && !layout_block_list_marker(context, node, style, line, content_x,
+                                     &marker_height)) {
         return false;
     }
 
-    bool table_row = style->display == DISPLAY_TABLE_ROW;
+    bool table_row = style->display == DISPLAY_TABLE_ROW
+        && !table_row_is_one_cell(context, node, style, scratch);
     /* WebKit's multiline clamp convention uses a vertical legacy box, but
        its contents still form ordinary inline lines.  The compatibility
        parser maps that box to flex for CSSOM and non-clamped layouts; select
@@ -3297,7 +4011,8 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
             if (cell->anonymous_text
                 || cell->style.display != DISPLAY_TABLE_CELL) {
                 only_table_cells = false;
-                if (!css_table_container) break;
+                if (!css_table_container
+                    && !document_node_is_tag(node, LXB_TAG_TABLE)) break;
             }
             cell_count++;
         }
@@ -3316,6 +4031,8 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
            anonymous rows retain their existing bounded fix-up. */
         if (style->display == DISPLAY_TABLE && (!css_table_container || have_explicit_row))
             own_table_tracks = table_tracks_for_table(context, node, style, content_width);
+        else if (have_explicit_row)
+            own_table_tracks = table_tracks_for_rows(context, node, style, content_width);
     }
     bool flex_row = (flex_container
                      && (style->flex_direction == FLEX_ROW
@@ -3348,8 +4065,13 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
                percentage tracks retain the authored-height rule. */
             .grid_minimum_block_size = grid
                 && !style->has_height && declared_content_height > 0
-                && style->min_height > 0
-                && (!style->min_height_percent || containing_height > 0),
+                && ((style->min_height > 0
+                     && (!style->min_height_percent || containing_height > 0))
+                    || (context->assigned_flex_node == node
+                        && context->assigned_flex_minimum)),
+            .stretchable = flex_or_grid_item
+                || (parent != NULL && parent->display == DISPLAY_CONTENTS)
+                || (style->has_height && style->height_percent),
             .replaced_content = replaced_content,
             .grid = grid,
             .flex_row = flex_row,
@@ -3358,11 +4080,13 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
             .css_table_row = css_table_row,
             .anonymous_cell_row = anonymous_cell_row
         };
+        int content_y = line->y;
         if (grid && !layout_block_grid_section(context, &frame)) return false;
         if (flex_row && !layout_block_flexrow_section(context, &frame)) {
             return false;
         }
-        if (flex_row && !replaced_content && !layout_positioned_flex_children(context, &frame))
+        if (flex_row && !replaced_content
+            && !layout_positioned_flex_children(context, &frame, content_y))
             return false;
     }
     LayoutBlockFlowState flow = {
@@ -3405,11 +4129,11 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
         .flow_bottom_margin = flow_bottom_margin
     };
     uint32_t unresolved_before = context->unresolved_height_count;
+    uint32_t percent_before = context->percent_height_count;
     if (!layout_block_flow_children(context, &flow)) return false;
-    if (own_table_tracks != NULL)
-        table_expand_row_spans(context, own_table_tracks, style);
     flow_bottom_margin = flow.flow_bottom_margin;
     int natural_content_height = flow.natural_content_height;
+    layout_block_note_natural(context, &flow);
     bool after_pseudo_flowed_inline = flow.after_pseudo_flowed_inline;
     size_t scroll_command_end = 0;
     int declared_height = declared_content_height;
@@ -3420,8 +4144,8 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
     int minimum_content_bottom = layout_add_coordinate(
         layout_add_coordinate(outer_y, content_border_top),
         style->padding.top);
-    if (line->y < minimum_content_bottom) {
-        line->y = minimum_content_bottom;
+    if (line->y < minimum_content_bottom + marker_height) {
+        line->y = minimum_content_bottom + marker_height;
     }
     int declared_content_bottom = layout_add_coordinate(
         minimum_content_bottom, declared_height);
@@ -3429,12 +4153,27 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
         layout_add_coordinate(declared_content_bottom,
                               style->padding.bottom),
         content_border_bottom);
+    if (style->display == DISPLAY_TABLE && !css_table_row) {
+        int captions = table_share_height(context, node, style,
+            declared_height <= 0 ? -LAYOUT_COORDINATE_LIMIT
+            : layout_subtract_coordinate(
+                declared_content_bottom, line->y));
+        declared_content_bottom = layout_add_coordinate(
+            declared_content_bottom, captions);
+        declared_bottom = layout_add_coordinate(declared_bottom, captions);
+    }
+    if (own_table_tracks != NULL)
+        table_expand_row_spans(context, own_table_tracks, style);
     bool table_minimum_height = style->display == DISPLAY_TABLE_ROW
+                                || style->display == DISPLAY_TABLE
                                 || style->display == DISPLAY_TABLE_CELL
                                 || (context->assigned_flex_node == node
                                     && context->assigned_flex_minimum)
                                 || (context->assigned_grid_node == node
-                                    && context->assigned_grid_minimum);
+                                    && context->assigned_grid_minimum
+                                    && (!context->assigned_grid_definite
+                                        || context->percent_height_count
+                                           == percent_before));
     if (definite_height && declared_height >= 0
         && (!table_minimum_height || line->y < declared_content_bottom)) {
         /* CSS table row/cell heights are minimums: content is allowed to grow
@@ -3461,47 +4200,10 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
                scratch->anchor_job_mark)) {
         return false;
     }
-    int painted_content_bottom = content_bottom;
     int text_right = outer_x;
-    for (size_t i = node_command_start; i < context->layout->count; i++) {
-        if (layout_command_is_fixed_descendant(context->layout, i)) continue;
-        /* A text-only block has no child box to report overflow. Measure
-           the line runs here; ancestors inherit this through the normal
-           clipped-subtree walk, never through an overflow:hidden child. */
-        const DrawCommand *run = &context->layout->commands[i];
-        if (node_box_start == context->layout->node_box_count
-            && run->type == DRAW_TEXT && !draw_command_is_text_shadow(run)) {
-            int end = layout_add_coordinate(run->x, run->width);
-            if (end > text_right) text_right = end;
-        }
-        /* A box-shadow is ink overflow only: it never extends scrollable
-           overflow (CSS Backgrounds 3 7.1, CSS Overflow 3 2.2). Counting it
-           let weather.gov's shadowed <main> scroll 6px of body past its
-           bottom edge. */
-        if (context->layout->commands[i].type == DRAW_SHADOW_RECT) continue;
-        int command_bottom = layout_add_coordinate(
-            context->layout->commands[i].y,
-            context->layout->commands[i].height);
-        if (command_bottom > painted_content_bottom) {
-            painted_content_bottom = command_bottom;
-        }
-    }
-    for (size_t i = node_box_start;
-         i < context->layout->node_box_count; i++) {
-        const LayoutNodeBox *child_box = &context->layout->node_boxes[i];
-        if (child_box->command_start < node_command_start
-            || child_box->command_end > context->layout->count
-            || child_box->positioned_ancestor_distance == UINT8_MAX
-            || layout_command_is_fixed_descendant(
-                   context->layout, child_box->command_start)) {
-            continue;
-        }
-        int child_bottom = layout_add_coordinate(
-            child_box->y, child_box->content_height);
-        if (child_bottom > painted_content_bottom) {
-            painted_content_bottom = child_bottom;
-        }
-    }
+    int painted_content_bottom = layout_block_overflow_bottom(
+        context->layout, node_command_start, node_box_start, content_bottom,
+        &text_right);
     /* Unrepresentable or synthetic motion-scene heights: the cold arm caps
        the box (layout_block_contain_motion_scene). */
     int scene_limit = layout_clamp_coordinate(
@@ -3535,20 +4237,31 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
             &before_insertion_index, &scroll_command_start)) {
         return false;
     }
+    LayoutStaticPosition start_static = {
+        content_x, minimum_content_bottom, content_x, minimum_content_bottom
+    };
     /* Generated inline content belongs to the element's scrollable content.
        Paint it after the decorations so the single content range remains
        contiguous; the batch insertion fixes every retained command range
        once regardless of how many square border sides the box has. */
     if ((!before_pseudo_flow.active && !before_pseudo_flowed_inline
-         && !paint_pseudo(context, node, style, PSEUDO_BEFORE,
+         && !paint_positioned_pseudo(context, node, style, PSEUDO_BEFORE,
                       outer_x, outer_y, outer_width, border_height,
-                      before_insertion_index, 0, descendant_positioned_box))
+                      before_insertion_index, descendant_positioned_box,
+                      flex_row ? NULL : &start_static))
         || (!after_pseudo_flow.active && !after_pseudo_flowed_inline
-            && !paint_pseudo(context, node, style, PSEUDO_AFTER,
+            && !paint_positioned_pseudo(context, node, style, PSEUDO_AFTER,
                          outer_x, outer_y, outer_width, border_height,
-                         SIZE_MAX, 0, descendant_positioned_box))) {
+                         SIZE_MAX, descendant_positioned_box,
+                         flex_row ? NULL : flex_container || grid
+                             || replaced_content ? &start_static
+                             : &flow.after_static))) {
         return false;
     }
+    /* Before the range ends: what clips the content clips these. */
+    if (context->positioned_height_job_count != 0
+        && !finish_positioned_heights(context, node, descendant_positioned_box,
+            border_height - style->border.top - style->border.bottom)) return false;
     scroll_command_end = context->layout->count;
     unsigned outline_width = computed_style_outline_width(style);
     unsigned outline_style = computed_style_outline_style(style);
@@ -3667,13 +4380,14 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
     uint8_t positioned_ancestor_distance = 0;
     if (style->out_of_flow || style->fixed_position) {
         positioned_ancestor_distance = UINT8_MAX;
-        lxb_dom_node_t *containing_node = style->fixed_position
-            ? positioned_box->fixed_node : positioned_box->node;
+        lxb_dom_node_t *containing_node = !style->fixed_position
+            ? positioned_box->node
+            : fixed_captured ? positioned_box->fixed_node : NULL;
         if (containing_node != NULL) {
             unsigned distance = 1;
-            for (lxb_dom_node_t *ancestor = node->parent;
+            for (lxb_dom_node_t *ancestor = document_flat_parent(node);
                  ancestor != NULL && distance < UINT8_MAX;
-                 ancestor = ancestor->parent, distance++) {
+                 ancestor = document_flat_parent(ancestor), distance++) {
                 if (ancestor == containing_node) {
                     positioned_ancestor_distance = (uint8_t) distance;
                     break;
@@ -3701,14 +4415,12 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
     };
     unsigned clip_path_type = computed_style_clip_path_type(style);
     if (clip_path_type != STYLE_CLIP_PATH_NONE
-        && layout_block_clip_path(style, clip_path_type, overflow_clip_box,
+        && layout_block_clip_path(context, node, style, clip_path_type,
+                                  overflow_clip_box,
                                   outer_width, border_height, &clip)) {
         scroll_command_start = node_command_start;
         scroll_command_end = context->layout->count;
     }
-    if (context->positioned_height_job_count != 0
-        && !finish_positioned_heights(context, node, descendant_positioned_box,
-            border_height - style->border.top - style->border.bottom)) return false;
     if (!cut_before && context->preview_truncated
         && layout_block_cut_can_move(context, node, style))
         layout_note_preview_moved(context, outer_y);
@@ -3722,16 +4434,8 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
                       clip.inset_left, clip.inset_top,
                       clip.clip_only_x, clip.clip_only_y,
                       positioned_ancestor_distance,
-                      positioned_ancestor_distance == 0
-                      || anchor_imcb_active
-                      || (style->out_of_flow && style->has_top
-                          && positioned_ancestor_distance != UINT8_MAX)
-                      || (style->out_of_flow && !style->has_transform
-                          && ((style->has_left && style->has_right)
-                              || (style->has_top && style->has_bottom
-                                  && (style->margin_top_auto
-                                      || style->margin_bottom_auto)))),
-                      style->pointer_events_none,
+                      true,
+                      layout_pointer_pass(style),
                       node_command_start, context->layout->count,
                       scroll_command_start, scroll_command_end,
                       node_link_start, context->layout->link_count,
@@ -3757,7 +4461,7 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
     if (context->bottom_fixup_count != 0)
         layout_finish_bottom_fixups(context, node, layout_subtract_coordinate(
             layout_add_coordinate(outer_y, border_height), style->border.bottom));
-    if (clip_path_type != STYLE_CLIP_PATH_NONE)
+    if (clip.path_applies)
         layout_finish_clip_path(context, node, style->fixed_position,
                                 clip.path_empty, clip.path_box, node_command_start);
     if (parent != NULL
@@ -3796,7 +4500,7 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
         return false;
     }
     if (style->has_transform) {
-        layout_block_apply_transform(
+        layout_apply_box_transform(
             context, node, style, outer_x, outer_y, outer_width,
             border_height, node_command_start, node_link_start,
             node_control_start, node_box_start);
@@ -3825,6 +4529,8 @@ static bool layout_block_impl(LayoutContext *context, lxb_dom_node_t *node,
             fixed_captured, node_command_start, node_link_start,
             node_control_start, node_box_start);
         if (placed == LAYOUT_BLOCK_POSITIONED_FAILED) return false;
+        if (style->fixed_position)
+            layout_place_backdrop(context, node, style);
         if (placed == LAYOUT_BLOCK_POSITIONED_OUT_OF_FLOW) {
             *bottom = y;
             return true;

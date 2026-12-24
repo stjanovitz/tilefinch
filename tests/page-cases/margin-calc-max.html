@@ -1,0 +1,9 @@
+<!doctype html><meta name=viewport content="width=device-width"><style>body{margin:0}div{--a:44px;--b:32px;width:44px;height:20px;background:#ccc}
+#a{margin-inline:calc(-1 * max(0px,calc((max(44px,var(--a)) - var(--b)) / 2)))}
+#b{margin-top:calc(0px - max(0px,calc((max(44px,var(--a)) - var(--b)) / 2)))}
+#c{margin-left:calc(-1 * max(0px,6px))}#d{margin-left:calc(0px - max(0px,6px))}#e{margin-left:calc(0px - max(0px,calc(12px / 2)))}
+#f{margin-left:calc(0px - max(0px,calc((44px - 32px) / 2)))}#g{margin-left:calc(0px - max(0px,calc((max(44px,44px) - 32px) / 2)))}
+#h{margin-left:calc((max(44px,var(--a)) - var(--b)) / 2)}#i{margin-left:max(0px,calc((max(44px,var(--a)) - var(--b)) / 2))}
+#j{margin-inline:calc(0px - 6px)}#k{margin-inline:calc(-1 * 6px) 4px}#l{margin-inline:-6px}#m{--c:2rem;--d:unset;margin-left:calc(-1 * max(0px,calc((max(44px,var(--a)) - var(--c)) / 2)))}
+#n{padding-left:calc((max(44px,var(--a)) - var(--b)) / 2)}#o{width:calc(-1 * min(0px,calc((min(44px,var(--b)) - var(--a)) * 2)))}
+</style><script>for(var i=0;i<15;i++)document.write('<div id='+'abcdefghijklmno'[i]+'></div>');R=[].map.call(document.querySelectorAll('div'),function(e){var c=getComputedStyle(e);return e.id+' = '+[c.marginTop,c.marginRight,c.marginLeft,c.paddingLeft,c.width]}).join('\n')</script>

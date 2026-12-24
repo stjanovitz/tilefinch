@@ -903,6 +903,42 @@ static int test_floating_generated_list_marker(void)
     return 0;
 }
 
+/* An outside marker shares the first line of the block its item starts
+   with; an item without a line there is still as high as its marker. */
+static int test_list_marker_shares_the_first_block_line(void)
+{
+    ParityPage page;
+    CHECK(parity_page_load(&page,
+        "<!doctype html><style>body{margin:0;font:14px/20px sans-serif}"
+        "ul{margin:0}p{margin:10px 0}</style><ul>"
+        "<li id=plain>plain</li><li id=block><div>block</div></li>"
+        "<li id=prose><p id=p>prose</p></li><li id=empty><div></div></li>"
+        "<li id=low><div style='height:5px'></div></li>"
+        "<li id=tall><div style='height:50px'></div></li>"
+        "<li id=fixed style='height:7px'><div></div></li>"
+        "<li id=link><a href=x><div>title</div><div>price</div></a></li>"
+        "<li id=text><a href=x>text<div>block</div></a></li></ul>"));
+    static const struct { const char *id; int y, height; } items[] = {
+        {"plain", 0, 20}, {"block", 20, 20}, {"prose", 50, 20}, {"p", 50, 20},
+        {"empty", 80, 20}, {"low", 100, 20}, {"tall", 120, 50},
+        {"fixed", 170, 7}, {"link", 177, 40}, {"text", 217, 40}
+    };
+    for (size_t i = 0; i < sizeof(items) / sizeof(items[0]); i++) {
+        const LayoutNodeBox *box = parity_box(&page, items[i].id);
+        CHECK(box && box->y == items[i].y && box->height == items[i].height);
+    }
+    const DrawCommand *text = text_command(&page.layout, "prose");
+    unsigned beside = 0;
+    for (size_t i = 0; text && i < page.layout.count; i++) {
+        const DrawCommand *command = &page.layout.commands[i];
+        beside += command->type == DRAW_TEXT && command->y == text->y
+            && command->x < text->x;
+    }
+    CHECK(beside == 1u);
+    CHECK(parity_page_destroy(&page));
+    return 0;
+}
+
 static int test_compact_background_geometry(void)
 {
     char html[32768];
@@ -2005,10 +2041,11 @@ static int test_generated_atomic_nowrap(void)
     }
     CHECK(first && second && count == 2);
     /* The font-free fallback places atomic text six pixels below the
-       sibling ink. Both still occupy the same 22-pixel line, not a second
-       line introduced at the generated item's overflow boundary. */
+       sibling ink, which its own 22-pixel line adds to the row. Both still
+       occupy one line, not a second one introduced at the generated item's
+       overflow boundary. */
     CHECK(bars[0]->y == first->y + 6 && bars[1]->y == second->y + 6);
-    CHECK(second->y == first->y + 22);
+    CHECK(second->y == first->y + 24);
     CHECK(bars[0]->x >= 60 && bars[1]->x >= 60);
     CHECK(parity_page_destroy(&page));
     return 0;
@@ -2270,6 +2307,97 @@ static int test_inline_badge_baseline_and_mask_size(unsigned checks)
     return 0;
 }
 
+static int test_review_12_23_layout_fixes(void)
+{
+    /* Subnormal meter/progress ranges clamp safely without NaN UB. */
+    {
+        ParityPage page;
+        CHECK(parity_page_load(&page,
+            "<!doctype html><style>body{margin:0}"
+            "meter,progress{display:block;width:100px;height:16px}</style>"
+            "<meter min='0' max='5e-324' value='0'></meter>"
+            "<progress max='5e-324' value='0'></progress>"));
+        for (size_t i = 0; i < page.layout.count; i++) {
+            const DrawCommand *cmd = &page.layout.commands[i];
+            CHECK(cmd->width >= 0 && cmd->width <= 480);
+        }
+        CHECK(parity_page_destroy(&page));
+    }
+    /* An ICB-anchored absolute box inside static overflow:hidden is not
+       clipped by that static box, so document scroll height includes it. */
+    {
+        ParityPage page;
+        CHECK(parity_page_load(&page,
+            "<!doctype html><style>html,body{margin:0}"
+            "#clip{overflow:hidden;height:40px;width:100px}"
+            "#abs{position:absolute;top:250px;left:0;width:40px;height:60px;"
+            "background:red}</style>"
+            "<div id=clip><div id=abs></div></div>"));
+        CHECK(page.layout.height >= 310);
+        CHECK(parity_page_destroy(&page));
+    }
+    /* A zero-command sibling before overflow:hidden keeps its height in
+       document overflow instead of being misclassified as clipped. */
+    {
+        ParityPage page;
+        CHECK(parity_page_load(&page,
+            "<!doctype html><style>html,body{margin:0}"
+            "#spacer{height:260px}"
+            "#clip{overflow:hidden;height:20px}"
+            "#tall{height:500px;background:blue}</style>"
+            "<div id=spacer></div><div id=clip><div id=tall></div></div>"));
+        CHECK(page.layout.height >= 280 && page.layout.height < 500);
+        CHECK(parity_page_destroy(&page));
+    }
+    /* Positioned inline pseudo-element preserves authored z-index after
+       line baseline alignment. */
+    {
+        ParityPage page;
+        CHECK(parity_page_load(&page,
+            "<!doctype html><style>body{margin:0}"
+            "#wrap{line-height:40px;font-size:16px}"
+            "#s{position:relative}"
+            "#s::after{content:'';position:absolute;left:0;top:0;"
+            "width:10px;height:10px;z-index:7;background:#ff0000}</style>"
+            "<div id=wrap><span id=s>x</span></div>"));
+        bool found_pseudo = false;
+        for (size_t i = 0; i < page.layout.count; i++) {
+            const DrawCommand *cmd = &page.layout.commands[i];
+            if (cmd->type == DRAW_FILL_RECT && cmd->color == 0xff0000u
+                && cmd->width == 10 && cmd->height == 10) {
+                CHECK(cmd->z_index == 7);
+                found_pseudo = true;
+            }
+        }
+        CHECK(found_pseudo);
+        CHECK(parity_page_destroy(&page));
+    }
+    /* Single-line uniform inline paints background/gradient, then border,
+       then outline in CSS painting order. */
+    {
+        ParityPage page;
+        CHECK(parity_page_load(&page,
+            "<!doctype html><style>body{margin:0}"
+            "span{background:linear-gradient(#f00,#00f);"
+            "border:2px solid #00ff00;outline:2px solid #ffff00}</style>"
+            "<div><span>hello</span></div>"));
+        int gradient_at = -1, border_at = -1, outline_at = -1;
+        for (size_t i = 0; i < page.layout.count; i++) {
+            const DrawCommand *cmd = &page.layout.commands[i];
+            if (cmd->type == DRAW_FILL_RECT && draw_command_fill_gradient(cmd, NULL))
+                gradient_at = (int) i;
+            if (cmd->type == DRAW_STROKE_RECT && cmd->color == 0x00ff00u)
+                border_at = (int) i;
+            if (cmd->type == DRAW_STROKE_RECT && cmd->color == 0xffff00u)
+                outline_at = (int) i;
+        }
+        CHECK(gradient_at >= 0 && border_at > gradient_at
+              && outline_at > border_at);
+        CHECK(parity_page_destroy(&page));
+    }
+    return 0;
+}
+
 static int test_generated_rounded_border_sides(void)
 {
     ParityPage page;
@@ -2305,6 +2433,253 @@ static int test_generated_rounded_border_sides(void)
         page.layout.control_count, page.layout.node_box_count, 0, 0, 1, NULL);
     const unsigned rotated[4] = {8, 2, 4, 6};
     for (unsigned i = 0; i < 4; i++) CHECK(draw_command_stroke_side(border, i) == rotated[i]);
+    CHECK(parity_page_destroy(&page));
+    return 0;
+}
+
+static ComputedStyle parity_style(ParityPage *page, const char *id,
+                                  const ComputedStyle *parent)
+{
+    lxb_dom_node_t *node = find_id(
+        lxb_dom_interface_node(page->document.html), id);
+    return node == NULL ? (ComputedStyle) {0}
+        : style_for_node(&page->sheet, node, parent);
+}
+
+/* HTML 15.5: a control starts its text over; `inherit` still asks for the
+   page's. */
+static int test_control_text_defaults(void)
+{
+    static const char html[] =
+        "<!doctype html><style>#page{color:#fff;letter-spacing:5px;"
+        "word-spacing:7px;font:italic 700 20px serif;text-align:right;"
+        "text-transform:uppercase;text-indent:9px;text-shadow:1px 1px red}"
+        "#own{color:inherit;letter-spacing:inherit;font-weight:inherit;"
+        "text-align:inherit;word-spacing:unset;font-style:inherit;"
+        "text-transform:inherit;text-indent:inherit}"
+        "#mixed{font:inherit;font-weight:500;font-size:11px}"
+        "#page p{letter-spacing:1px;text-align:left;font-weight:400}"
+        "#page p.back{letter-spacing:inherit;text-align:inherit;"
+        "font-weight:inherit}</style><div id=page><input id=input>"
+        "<select id=select><option>x</select><textarea id=area></textarea>"
+        "<button id=button>x</button><input id=own>"
+        "<button id=mixed>x</button><p id=para class=back>x</p></div>";
+    ParityPage page;
+    CHECK(parity_page_load(&page, html));
+    const ComputedStyle parent = parity_style(&page, "page", NULL);
+    CHECK(parent.color == 0xffffff && parent.font_italic
+          && computed_style_paint_stack_id(&parent) != 0);
+    static const char *const ids[] = {"input", "select", "area", "button"};
+    for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
+        const ComputedStyle style = parity_style(&page, ids[i], &parent);
+        CHECK(style.color == 0x000000 && style.letter_spacing_fixed == 0
+              && style.word_spacing == 0 && !style.font_italic
+              && style.font_weight == 400 && !style.font_bold
+              && style.text_indent == 0
+              && style.text_transform == TEXT_TRANSFORM_NONE
+              && computed_style_paint_stack_id(&style) == 0);
+        CHECK(style.font_family == (i == 2 ? FONT_MONOSPACE
+                                           : FONT_METRIC_SANS));
+        CHECK(style.text_align == (i == 3 ? TEXT_ALIGN_CENTER
+                                          : TEXT_ALIGN_START));
+    }
+    const ComputedStyle own = parity_style(&page, "own", &parent);
+    CHECK(own.color == 0xffffff && own.font_weight == 700
+          && own.letter_spacing_fixed == parent.letter_spacing_fixed
+          && own.text_align == parent.text_align
+          && own.word_spacing == parent.word_spacing && own.font_italic
+          && own.text_transform == TEXT_TRANSFORM_UPPERCASE
+          && own.text_indent == parent.text_indent);
+    /* What follows `font: inherit` in the same block still counts. */
+    const ComputedStyle mixed = parity_style(&page, "mixed", &parent);
+    CHECK(mixed.font_family == parent.font_family && mixed.font_italic
+          && mixed.font_weight == 500 && mixed.font_size == 11);
+    /* `inherit` also takes back what a weaker rule set. */
+    const ComputedStyle para = parity_style(&page, "para", &parent);
+    CHECK(para.letter_spacing_fixed == parent.letter_spacing_fixed
+          && para.text_align == parent.text_align
+          && para.font_weight == 700);
+    CHECK(parity_page_destroy(&page));
+    return 0;
+}
+
+static int test_flex_reset_keywords(void)
+{
+    static const char *const keywords[] = {
+        "initial", "unset", "revert", "revert-layer"
+    };
+    for (size_t i = 0; i < sizeof(keywords) / sizeof(keywords[0]); i++) {
+        char html[1024];
+        const char *k = keywords[i];
+        int length = snprintf(html, sizeof(html),
+            "<!doctype html><style>#a{order:9;flex-grow:3;flex-shrink:4;"
+            "flex-basis:50%%;align-self:center}#b{flex:3 4 50%%}"
+            "#c{align-items:center;justify-content:center;flex-wrap:wrap;"
+            "align-content:center}#a{order:%s;flex-grow:%s;flex-shrink:%s;"
+            "flex-basis:%s;align-self:%s}#b{flex:%s}#c{align-items:%s;"
+            "justify-content:%s;flex-wrap:%s;align-content:%s}</style>"
+            "<i id=a></i><i id=b></i><i id=c></i>",
+            k, k, k, k, k, k, k, k, k, k);
+        CHECK(length > 0 && (size_t) length < sizeof(html));
+        ParityPage page;
+        CHECK(parity_page_load(&page, html));
+        const ComputedStyle a = parity_style(&page, "a", NULL);
+        const ComputedStyle b = parity_style(&page, "b", NULL);
+        const ComputedStyle c = parity_style(&page, "c", NULL);
+        CHECK(a.order == 0 && a.flex_grow == 0 && a.flex_shrink == 512
+              && !a.has_flex_basis && a.align_self == ALIGN_SELF_AUTO);
+        CHECK(b.flex_grow == 0 && b.flex_shrink == 512 && !b.has_flex_basis);
+        CHECK(c.align_items == ALIGN_STRETCH
+              && c.justify_content == JUSTIFY_START && !c.flex_wrap
+              && c.align_content == JUSTIFY_STRETCH);
+        CHECK(parity_page_destroy(&page));
+    }
+    return 0;
+}
+
+/* CSS Variables 1, 3.1: a property that refers to nothing is itself
+   nothing, on the element and where it is inherited. */
+static int test_invalid_variable_chain(void)
+{
+    static const char html[] =
+        "<!doctype html><style>#a{--x:var(--none);--y:var(--x);"
+        "--z:var(--none,#00ff00)}#a,#b{color:var(--x,#112233);"
+        "background-color:var(--y,#445566);border-top-color:var(--z,#777777);"
+        "border-top-style:solid}</style><div id=a><div id=b>x</div></div>";
+    ParityPage page;
+    CHECK(parity_page_load(&page, html));
+    const ComputedStyle a = parity_style(&page, "a", NULL);
+    const ComputedStyle b = parity_style(&page, "b", &a);
+    CHECK(a.color == 0x112233 && a.background == 0x445566);
+    CHECK(b.color == 0x112233 && b.background == 0x445566);
+    CHECK(parity_page_destroy(&page));
+    return 0;
+}
+
+static int test_font_size_rejects_other_values(void)
+{
+    static const char html[] =
+        "<!doctype html><style>#p{font-size:22px;--font:400 1rem/1.4 Arial}"
+        "#a{font-size:var(--font)}#b{font-size:30px;font-size:400 1rem}"
+        "#c{font-size:30px;font-size:huge}#d{font-size:10vw}"
+        "#e{font-size:1.5em}</style><div id=p><i id=a></i><i id=b></i>"
+        "<i id=c></i><i id=d></i><i id=e></i></div>";
+    ParityPage page;
+    CHECK(parity_page_load(&page, html));
+    const ComputedStyle parent = parity_style(&page, "p", NULL);
+    CHECK(parity_style(&page, "a", &parent).font_size == 22);
+    CHECK(parity_style(&page, "b", &parent).font_size == 30);
+    CHECK(parity_style(&page, "c", &parent).font_size == 30);
+    CHECK(parity_style(&page, "d", &parent).font_size == 48);
+    CHECK(parity_style(&page, "e", &parent).font_size == 33);
+    CHECK(parity_page_destroy(&page));
+    return 0;
+}
+
+/* The scroll area of a column inside a limited column gives way, so the
+   buttons under it stay inside the box. */
+static int test_nested_column_scroller_shrinks(void)
+{
+    static const char html[] =
+        "<!doctype html><style>body{margin:0}div{display:flex;"
+        "flex-direction:column}#outer{max-height:200px}"
+        "#middle{overflow:auto}#scroll{overflow-y:auto}"
+        "#long{height:600px;flex-shrink:0}#head,#foot{height:40px;"
+        "flex-shrink:0}</style><div id=outer><div id=middle>"
+        "<div id=head></div><div id=scroll><div id=long></div></div>"
+        "<div id=foot></div></div></div>";
+    ParityPage page;
+    CHECK(parity_page_load(&page, html));
+    const LayoutNodeBox *middle = parity_box(&page, "middle");
+    const LayoutNodeBox *scroll = parity_box(&page, "scroll");
+    const LayoutNodeBox *foot = parity_box(&page, "foot");
+    CHECK(middle != NULL && scroll != NULL && foot != NULL);
+    CHECK(middle->height == 200 && middle->content_height == 200);
+    CHECK(scroll->y == 40 && scroll->height == 120
+          && scroll->content_height == 600);
+    CHECK(foot->y == 160 && foot->height == 40);
+    CHECK(parity_page_destroy(&page));
+    return 0;
+}
+
+/* CSS Sizing 3, 5.2.2: a percentage width lets any replaced element shrink
+   with its container; an automatic one does not. */
+static int test_percentage_svg_shrinks_in_flex_row(void)
+{
+    static const char html[] =
+        "<!doctype html><style>body{margin:0}div{display:flex;width:50px}"
+        "#fluid{width:100%;height:100%}</style>"
+        "<div><i id=a><svg id=fluid width=300 height=300></svg></i></div>"
+        "<div><i id=b><svg id=fixed width=80 height=80></svg></i></div>";
+    ParityPage page;
+    CHECK(parity_page_load(&page, html));
+    const LayoutNodeBox *a = parity_box(&page, "a");
+    const LayoutNodeBox *b = parity_box(&page, "b");
+    CHECK(a != NULL && a->width == 50);
+    CHECK(b != NULL && b->width == 80);
+    CHECK(parity_page_destroy(&page));
+    return 0;
+}
+
+/* Aligning a line moves its text, not a box that its own left or right put
+   in the containing block. */
+static int test_line_alignment_keeps_positioned_boxes(void)
+{
+    static const char html[] =
+        "<!doctype html><style>body{margin:0;font:16px/20px sans-serif}"
+        "div{position:relative;width:200px;height:20px;text-align:center}"
+        "b{position:absolute;top:0;width:10px;height:10px;background:#c00}"
+        "#left,#nested{left:12px}#right{right:0}#end{text-align:right}"
+        "span{background:#fd8;border:1px solid #333}"
+        "#pseudo i::before{content:'';position:absolute;left:4px;top:0;"
+        "width:7px;height:7px;background:#0c0}</style>"
+        "<div>Text<b id=left></b></div>"
+        "<div id=end>Text<b id=right></b></div>"
+        "<div><span>Te<b id=nested><a href=/x>x</a></b>xt</span></div>"
+        "<div id=pseudo><i>Text</i></div>";
+    ParityPage page;
+    CHECK(parity_page_load(&page, html));
+    const LayoutNodeBox *left = parity_box(&page, "left");
+    const LayoutNodeBox *right = parity_box(&page, "right");
+    const LayoutNodeBox *nested = parity_box(&page, "nested");
+    CHECK(left != NULL && left->x == 12);
+    CHECK(right != NULL && right->x == 190);
+    CHECK(nested != NULL && nested->x == 12);
+    CHECK(page.layout.link_count == 1 && page.layout.links[0].x == 12);
+    bool painted_nested = false, painted_pseudo = false;
+    int text_x = 0;
+    for (size_t i = 0; i < page.layout.count; i++) {
+        const DrawCommand *command = &page.layout.commands[i];
+        if (command->type == DRAW_FILL_RECT && command->color == 0xcc0000
+            && command->y == nested->y) painted_nested = command->x == 12;
+        if (command->type == DRAW_FILL_RECT && command->color == 0x00cc00)
+            painted_pseudo = command->x == 4;
+        if (command->type == DRAW_TEXT && command->y < 20)
+            text_x = command->x;
+    }
+    CHECK(painted_nested && painted_pseudo);
+    /* The text itself is still centred. */
+    CHECK(text_x > 60 && text_x < 100);
+    CHECK(parity_page_destroy(&page));
+    return 0;
+}
+
+static int test_background_position_word_order(void)
+{
+    static const struct { const char *text; int x, y; } cases[] = {
+        {"center right", 100, 50}, {"center left", 0, 50},
+        {"right center", 100, 50}, {"center top", 50, 0},
+        {"center bottom", 50, 100}, {"top right", 100, 0},
+    };
+    ParityPage page;
+    CHECK(parity_page_load(&page, "<!doctype html><p>x</p>"));
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        ComputedStyle style = {0};
+        CHECK(style_parse_background_position(
+                  &page.sheet, cases[i].text, strlen(cases[i].text), &style)
+              && style.background_position_x == cases[i].x
+              && style.background_position_y == cases[i].y);
+    }
     CHECK(parity_page_destroy(&page));
     return 0;
 }
@@ -2517,6 +2892,7 @@ static int test_site_parity(void)
     CHECK(test_compact_background_geometry() == 0);
     CHECK(test_percentage_image_auto_height() == 0);
     CHECK(test_floating_generated_list_marker() == 0);
+    CHECK(test_list_marker_shares_the_first_block_line() == 0);
     CHECK(test_intrinsic_float_rows() == 0);
     CHECK(test_border_color_triangles() == 0);
     CHECK(test_positioned_percentage_height_after_flow() == 0);
@@ -2540,6 +2916,22 @@ static int test_site_parity(void)
     CHECK(test_flex_thumbnail_text_column() == 0);
     CHECK(test_column_generated_ratio_spacer() == 0);
     CHECK(test_positioned_flex_pseudo_static_alignment() == 0);
+    puts("test: form controls start their text style over");
+    CHECK(test_control_text_defaults() == 0);
+    puts("test: reset keywords apply to flex properties");
+    CHECK(test_flex_reset_keywords() == 0);
+    puts("test: a variable that refers to nothing takes the fallback");
+    CHECK(test_invalid_variable_chain() == 0);
+    puts("test: font-size rejects values that are not sizes");
+    CHECK(test_font_size_rejects_other_values() == 0);
+    puts("test: a nested column's scroll area shrinks");
+    CHECK(test_nested_column_scroller_shrinks() == 0);
+    puts("test: a percentage-sized svg shrinks in a flex row");
+    CHECK(test_percentage_svg_shrinks_in_flex_row() == 0);
+    puts("test: line alignment keeps positioned boxes in place");
+    CHECK(test_line_alignment_keeps_positioned_boxes() == 0);
+    puts("test: background positions take their words in either order");
+    CHECK(test_background_position_word_order() == 0);
     puts("test: bottom insets follow an auto-height containing block");
     CHECK(test_parity_bottom_inset_auto_height() == 0);
     puts("test: bottom insets follow growth beyond a minimum height");
@@ -2560,5 +2952,6 @@ static int test_site_parity(void)
     CHECK(test_compact_controls_and_generated_intrinsics(15) == 0);
     CHECK(test_inline_badge_baseline_and_mask_size(3) == 0);
     CHECK(test_generated_rounded_border_sides() == 0);
+    CHECK(test_review_12_23_layout_fixes() == 0);
     return 0;
 }

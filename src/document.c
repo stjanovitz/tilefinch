@@ -454,6 +454,24 @@ lxb_dom_node_t *document_flat_next_sibling(lxb_dom_node_t *node)
         : document_flat_assigned_from(carrier, slot, node->next);
 }
 
+lxb_dom_node_t *document_details_summary(const lxb_dom_node_t *details)
+{
+    if (details == NULL || !document_node_is_tag(details, LXB_TAG_DETAILS))
+        return NULL;
+    for (lxb_dom_node_t *child = details->first_child; child != NULL;
+         child = child->next)
+        if (document_node_is_tag(child, LXB_TAG_SUMMARY)) return child;
+    return NULL;
+}
+
+bool document_text_in_closed_details(const lxb_dom_node_t *text)
+{
+    lxb_dom_node_t *parent = text->parent;
+    return parent != NULL && document_node_is_tag(parent, LXB_TAG_DETAILS)
+        && !lxb_dom_element_has_attribute(lxb_dom_interface_element(parent),
+               (const lxb_char_t *) "open", 4);
+}
+
 lxb_dom_node_t *document_flat_parent(lxb_dom_node_t *node)
 {
     if (node == NULL) return NULL;
@@ -463,6 +481,40 @@ lxb_dom_node_t *document_flat_parent(lxb_dom_node_t *node)
     bool bounded = false;
     lxb_dom_node_t *slot = document_shadow_find_slot(carrier, node, &bounded);
     return slot != NULL ? slot : node->parent;
+}
+
+lxb_dom_node_t *document_flat_slot_above(lxb_dom_node_t *node)
+{
+    if (document_shadow_carriers_marked == 0) return NULL;
+    size_t steps = 0;
+    for (; node != NULL && node->parent != NULL && steps < 1024u;
+         node = node->parent, steps++) {
+        lxb_dom_node_t *parent = document_flat_parent(node);
+        if (parent != node->parent) return parent;
+    }
+    return NULL;
+}
+
+bool document_flat_node_within(const lxb_dom_node_t *node,
+                               const lxb_dom_node_t *ancestor)
+{
+    if (document_node_within(node, ancestor)) return true;
+    if (document_shadow_carriers_marked == 0 || node == NULL) return false;
+    /* Only a shadow tree is entered through a slot, by what its outermost
+       host contains: most pairs end here, before any slot search. */
+    const lxb_dom_node_t *host = NULL;
+    for (const lxb_dom_node_t *at = ancestor; at != NULL; at = at->parent) {
+        if (at->type == LXB_DOM_NODE_TYPE_ELEMENT
+            && at->local_name == LXB_TAG_DIV
+            && document_node_is_shadow_carrier(at)) host = at->parent;
+    }
+    if (host == NULL || !document_node_within(node, host)) return false;
+    lxb_dom_node_t *at = (lxb_dom_node_t *) node;
+    for (size_t steps = 0; at != NULL && at != host && steps < 1024u; steps++) {
+        if (at == ancestor) return true;
+        at = document_flat_parent(at);
+    }
+    return false;
 }
 
 bool document_node_is_inert(lxb_dom_node_t *node)
@@ -2008,6 +2060,12 @@ typedef struct {
     size_t body_text_nodes;
     uint16_t glyph_script_mask;
     uint64_t font_text_pages;
+    /* Majority vote for the page (codepoint / 256) most of the text beyond
+       Latin and its shared symbols is on; see document_primary_font_page. */
+    size_t font_ascii_bytes;
+    size_t font_script_letters;
+    size_t font_page_votes;
+    uint8_t font_page;
     /* Saturating visible-codepoint counts per DocumentGlyphScript bit and
        the census samples; reduced to DocumentGlyphCensus after the walk. */
     uint16_t glyph_script_counts[DOCUMENT_GLYPH_SCRIPT_KINDS];
@@ -2144,6 +2202,7 @@ static void document_note_glyph_scripts(DocumentStats *stats,
         while (at < length && (unsigned char) text[at] < 0x80u) at++;
         if (at != ascii_begin) {
             stats->font_text_pages |= UINT64_C(1);
+            stats->font_ascii_bytes += at - ascii_begin;
             base = (unsigned char) text[at - 1u];
         }
         if (at >= length) break;
@@ -2153,7 +2212,15 @@ static void document_note_glyph_scripts(DocumentStats *stats,
             at++;
             continue;
         }
-        stats->font_text_pages |= UINT64_C(1) << ((codepoint >> 8u) & 63u);
+        uint8_t page = (uint8_t) ((codepoint >> 8u) & 63u);
+        stats->font_text_pages |= UINT64_C(1) << page;
+        if (codepoint >= 0x0370u && codepoint < 0xe000u
+            && (codepoint < 0x1d00u || codepoint >= 0x2c00u)) {
+            stats->font_script_letters++;
+            if (stats->font_page_votes == 0) stats->font_page = page;
+            if (stats->font_page == page) stats->font_page_votes++;
+            else stats->font_page_votes--;
+        }
         if ((codepoint >= 0x0590u && codepoint <= 0x08ffu)
             || (codepoint >= 0xfb1du && codepoint <= 0xfdffu)
             || (codepoint >= 0xfe70u && codepoint <= 0xfeffu)
@@ -2177,6 +2244,15 @@ static void document_note_glyph_scripts(DocumentStats *stats,
         }
         at += used;
     }
+}
+
+/* The page of 256 codepoints a web font must cover to show most of the
+   text: Latin unless another script has at least half as many letters as
+   there is ASCII (whose count includes spaces and punctuation). */
+static uint8_t document_primary_font_page(const DocumentStats *stats)
+{
+    return stats->font_script_letters > stats->font_ascii_bytes / 2u
+        ? stats->font_page : 0;
 }
 
 static bool pointer_event_attribute_name(
@@ -3344,6 +3420,7 @@ bool document_refresh(PocDocument *document)
     document->body_text_length = 0;
     document->glyph_script_mask = stats.glyph_script_mask;
     document->font_text_pages = stats.font_text_pages;
+    document->font_primary_page = document_primary_font_page(&stats);
     document->glyph_census = stats.glyph_census;
     document->glyph_census.offer_mask = 0;
     for (unsigned index = 0; index < DOCUMENT_GLYPH_SCRIPT_KINDS; index++) {
@@ -3848,14 +3925,25 @@ static bool document_attribute_contains(lxb_dom_node_t *node,
     return false;
 }
 
+/* Whether the page shows a top bar of its own: a header with content, or
+   navigation ahead of its main content (a bar that comes after it is a
+   bottom or side bar). */
 static bool document_has_authored_banner(lxb_dom_node_t *body)
 {
     if (body == NULL) return false;
     lxb_dom_node_t *node = body;
+    bool main_seen = false;
     for (size_t visited = 0; node != NULL && visited < 512u; visited++) {
         bool banner = node->type == LXB_DOM_NODE_TYPE_ELEMENT
             && (document_name_is(node, "header")
                 || document_attribute_has_token(node, "role", "banner"));
+        if (node->type == LXB_DOM_NODE_TYPE_ELEMENT && !main_seen) {
+            main_seen = document_name_is(node, "main")
+                || document_name_is(node, "h1")
+                || document_attribute_has_token(node, "role", "main");
+            banner = banner || document_name_is(node, "nav")
+                || document_attribute_has_token(node, "role", "navigation");
+        }
         if (banner
             && !document_subtree_has_little_active_text(node, 3u)) {
             return true;

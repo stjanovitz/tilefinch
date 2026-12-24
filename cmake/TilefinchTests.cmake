@@ -346,6 +346,20 @@ if(PSP_BROWSER_BUILD_TESTS)
                     $<TARGET_FILE:psp-browser-interactive-lab>)
             set_tests_properties(tilefinch-record-page-media-tests PROPERTIES
                 LABELS "tilefinch;unit;media;network;trace" TIMEOUT 240)
+            add_test(NAME tilefinch-visual-box-tests
+                COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_visual_boxes.py
+                    $<TARGET_FILE:psp-browser-interactive-lab>
+                    ${CMAKE_CURRENT_BINARY_DIR}/visual-boxes)
+            set_tests_properties(tilefinch-visual-box-tests PROPERTIES
+                LABELS "tilefinch;unit;layout;visual" TIMEOUT 60)
+            add_test(NAME tilefinch-page-script-behaviour-tests
+                COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_page_script_behaviour.py
+                    $<TARGET_FILE:psp-browser-interactive-lab>
+                    ${CMAKE_CURRENT_BINARY_DIR}/page-script-behaviour)
+            set_tests_properties(tilefinch-page-script-behaviour-tests
+                PROPERTIES LABELS "tilefinch;unit;javascript" TIMEOUT 120)
             add_test(NAME tilefinch-interactive-until-tests
                 COMMAND ${Python3_EXECUTABLE}
                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_interactive_until.py
@@ -1440,6 +1454,9 @@ if(PSP_BROWSER_BUILD_TESTS)
     tilefinch_add_test_binary(tilefinch-img-relayout-tests tests/test_img_relayout.c)
     target_link_libraries(tilefinch-img-relayout-tests PRIVATE tilefinch_core)
     add_test(NAME tilefinch-img-relayout-tests COMMAND tilefinch-img-relayout-tests)
+    tilefinch_add_test_binary(tilefinch-author-css-tests tests/test_author_css.c)
+    target_link_libraries(tilefinch-author-css-tests PRIVATE tilefinch_core)
+    add_test(NAME tilefinch-author-css-tests COMMAND tilefinch-author-css-tests)
     tilefinch_add_test_binary(tilefinch-page-press-preview-tests tests/test_page_press_preview.c)
     target_link_libraries(tilefinch-page-press-preview-tests PRIVATE tilefinch_core)
     add_test(NAME tilefinch-page-press-preview-tests COMMAND tilefinch-page-press-preview-tests)

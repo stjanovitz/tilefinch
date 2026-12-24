@@ -167,7 +167,8 @@ static bool test_inline_discovery_and_canonicalization(void)
     ComputedStyle computed = style_for_node(&sheet, target, NULL);
     CHECK(font_family_is_web(computed.font_family));
     CHECK(font_family_web_slot(computed.font_family) == 0);
-    CHECK(font_family_web_fallback(computed.font_family) == FONT_SERIF);
+    CHECK(font_family_web_fallback(computed.font_family)
+          == FONT_METRIC_SERIF);
     CHECK(computed.font_bold && computed.font_weight == 700);
 
     stylesheet_destroy(&sheet);
@@ -309,7 +310,7 @@ static bool test_generated_icon_font_family(void)
              fallback <= FONT_SYSTEM_SANS; fallback++) {
             FontFamily family = FONT_SANS;
             CHECK(font_family_web(slot, fallback, &family));
-            for (unsigned filter = 0; filter < 8; filter++) {
+            for (unsigned filter = 0; filter < 16; filter++) {
                 DrawCommand command = {.type = DRAW_TEXT,
                     .radius = LAYOUT_TEXT_KERNING_NONE
                               | LAYOUT_TEXT_BASELINE_ALIGNED};
@@ -319,12 +320,12 @@ static bool test_generated_icon_font_family(void)
                 CHECK(draw_command_filter_code(&command) == filter);
                 CHECK((command.radius & LAYOUT_TEXT_KERNING_NONE) != 0);
                 CHECK((command.radius & LAYOUT_TEXT_BASELINE_ALIGNED) != 0);
-                draw_command_set_filter_code(&command, 7 - filter);
+                draw_command_set_filter_code(&command, 15 - filter);
                 CHECK(draw_command_font_family(&command) == family);
-                CHECK(draw_command_filter_code(&command) == 7 - filter);
+                CHECK(draw_command_filter_code(&command) == 15 - filter);
                 draw_command_set_text_font_family(&command, FONT_SERIF);
                 CHECK(draw_command_font_family(&command) == FONT_SERIF);
-                CHECK(draw_command_filter_code(&command) == 7 - filter);
+                CHECK(draw_command_filter_code(&command) == 15 - filter);
                 CHECK((command.radius & LAYOUT_TEXT_FONT_FAMILY_HIGH) == 0);
             }
         }
@@ -1066,6 +1067,54 @@ static bool test_deferred_font_families_and_aliases(void)
     fetch_scheduler_destroy(scheduler); fetch_trace_end();
     stylesheet_destroy(&sheet); document_destroy(&document);
     CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    remove_async_font_replay(directory); free(font);
+#endif
+    return true;
+}
+
+/* Subset files of one face: the one with the document's letters is fetched,
+   not an accents-only one declared before it. The replay holds only that
+   file, and `attempted` counts a request for the other. */
+static bool test_font_loader_prefers_primary_text(void)
+{
+#ifdef TILEFINCH_TEST_HAVE_FREETYPE
+    static const char html[] = "<!doctype html><style>"
+        "@font-face{font-family:Used;src:url(https://font-async.test/accents.ttf);"
+        "unicode-range:U+100-2ff,U+1e00-1eff,U+2000-206f,U+2113}"
+        "@font-face{font-family:Used;src:url(https://font-async.test/font.ttf);"
+        "unicode-range:U+0-ff}</style>"
+        "<p>Plain \xe2\x80\x94 \xe1\xba\xbd \xe2\x84\x93 \xc4\x81</p>";
+    unsigned char *font = NULL;
+    size_t length = 0;
+    char directory[128] = {0}, error[256] = {0};
+    CHECK(read_file(TILEFINCH_TEST_SOURCE_DIR "/fonts/TilefinchSans-Regular.ttf", &font, &length));
+    CHECK(write_async_font_replay(font, length, directory));
+    for (unsigned filtered = 0; filtered < 2; filtered++) {
+        Budget budget; budget_init(&budget, 8u * MIB);
+        CHECK(budget_install_lexbor(&budget));
+        PocDocument document = {0}; Stylesheet sheet = {0};
+        CHECK(document_parse(&document, &budget, html, sizeof(html) - 1, 17)
+            && stylesheet_build(&sheet, &budget, &document, 480));
+        CHECK(stylesheet_web_font_source_count(&sheet) == 2);
+        CHECK(fetch_trace_replay_begin_response_keyed(directory, error, sizeof(error)));
+        FetchScheduler *scheduler = fetch_scheduler_create(&budget, 1, 256u * KIB);
+        ExternalFontLoader loader = {0}; ExternalFontStats stats = {0};
+        CHECK(scheduler != NULL
+            && fonts_external_loader_begin(&loader, &sheet, 1000, &stats));
+        if (filtered)
+            fonts_external_loader_prioritize_faces(&loader, &sheet, 1, 1);
+        for (unsigned turn = 0; turn < 32 && fonts_external_loader_pending(&loader); turn++) {
+            bool loaded = false;
+            CHECK(fonts_external_loader_step(&loader, &sheet, &budget,
+                "https://font-async.test/page", "https://font-async.test/page", "no-referrer",
+                4, 512u * KIB, 256u * KIB, MIB, scheduler, NULL, NULL, &stats, 0, &loaded));
+        }
+        CHECK(stylesheet_web_font_face(&sheet, 0, false)->loaded);
+        CHECK(stats.attempted == 1 && stats.loaded_faces == 1);
+        fetch_scheduler_destroy(scheduler); fetch_trace_end();
+        stylesheet_destroy(&sheet); document_destroy(&document);
+        CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    }
     remove_async_font_replay(directory); free(font);
 #endif
     return true;
@@ -2445,6 +2494,43 @@ static bool test_external_fonts_bypass_generic_cache(void)
 #include "suites/font_gpos.inc"
 #include "suites/font_variations.inc"
 
+/* A family declared only as local() names a built-in face: alone, before or
+   after its rule, in the bold spelling, and behind a downloaded family. */
+static bool test_local_font_alias(void)
+{
+    static const char html[] =
+        "<style>#a{font-family:Later}"
+        "@font-face{font-family:Later;src:local(\"Times New Roman\")}"
+        "@font-face{font-family:'Site Fallback';src:local(Arial);size-adjust:94%}"
+        "@font-face{font-family:Heavy;src:local('Nope'),local('Courier New Bold')}"
+        "@font-face{font-family:Remote;src:url(remote.ttf)}"
+        "@font-face{font-family:Both;src:local(Times),url(both.ttf)}"
+        "#b{font-family:Unknown,\"Site Fallback\"}#c{font-family:heavy}"
+        "#d{font-family:Remote,Later}#e{font-family:Both}"
+        "</style><p id=a>a<p id=b>b<p id=c>c<p id=d>d<p id=e>e";
+    static const struct { const char *id; FontFamily family; bool web; } rows[] = {
+        {"a", FONT_METRIC_SERIF, false}, {"b", FONT_METRIC_SANS, false},
+        {"c", FONT_MONOSPACE, false}, {"d", FONT_METRIC_SERIF, true},
+        {"e", FONT_SANS, true}};
+    Budget budget; budget_init(&budget, 4u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    PocDocument document = {0}; Stylesheet sheet = {0};
+    CHECK(document_parse(&document, &budget, html, sizeof(html) - 1u, 32));
+    CHECK(stylesheet_build(&sheet, &budget, &document, 480));
+    CHECK(stylesheet_web_font_source_count(&sheet) == 2);
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        lxb_dom_node_t *node = find_id(
+            lxb_dom_interface_node(document.html), rows[i].id);
+        CHECK(node != NULL);
+        ComputedStyle style = style_for_node(&sheet, node, NULL);
+        CHECK(font_family_is_web(style.font_family) == rows[i].web);
+        CHECK(font_family_web_fallback(style.font_family) == rows[i].family);
+    }
+    stylesheet_destroy(&sheet); document_destroy(&document);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    return true;
+}
+
 static bool test_subset_source_priority(void)
 {
     static const char css[] =
@@ -2617,6 +2703,7 @@ int main(int argc, char **argv)
         return test_embedded_font_loading() ? 0 : 1;
     if (argc == 2 && strcmp(argv[1], "--variations-only") == 0)
         return test_variable_font_descriptors() && test_variable_font_weights()
+            && test_variable_font_kerning()
             && test_variable_font_paints_measured_advances()
             && test_variable_font_instance_advances_survive_switches()
             && test_variable_weight_refusals() && test_discard_unconsumed_font_tables() ? 0 : 1;
@@ -2642,14 +2729,17 @@ int main(int argc, char **argv)
 #if defined(TILEFINCH_TEST_WOFF2) && defined(TILEFINCH_TEST_HAVE_FREETYPE)
     if (!test_bounded_woff2() || !test_outline_only_embedded_strikes(true)) return 1;
 #endif
-    if (!test_subset_source_priority() || !test_upright_oblique_range()
+    if (!test_font_loader_prefers_primary_text()
+        || !test_subset_source_priority() || !test_upright_oblique_range()
         || !test_embedded_font_loading()
         || !test_variable_font_descriptors() || !test_variable_font_weights()
+        || !test_variable_font_kerning()
         || !test_variable_font_paints_measured_advances()
         || !test_variable_font_instance_advances_survive_switches()
         || !test_variable_weight_refusals()
         || !test_discard_unconsumed_font_tables()
         || !test_opentype_pair_kerning()
+        || !test_local_font_alias()
         || !test_total_font_source_bound()
         || !test_distinct_font_weights()
         || !test_bounded_font_loader()

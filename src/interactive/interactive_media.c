@@ -400,6 +400,7 @@ static bool interactive_media_execute_intent(
         case PSP_UI_MEDIA_ACTION_LOWER_QUALITY:
         case PSP_UI_MEDIA_ACTION_SELECT_AUDIO_TRACK:
         case PSP_UI_MEDIA_ACTION_SELECT_SUBTITLE_TRACK:
+        case PSP_UI_MEDIA_ACTION_SELECT_VIDEO:
             return true;
         case PSP_UI_MEDIA_ACTION_CLOSE:
             return interactive_media_set_visible(

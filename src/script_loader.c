@@ -1506,7 +1506,15 @@ static bool script_evaluate_data_url_node(
     DataUrlDecodeResult decoded = data_url_decode(
         budget, url, url_length, maximum_file_bytes, &source,
         &source_length, media_type, sizeof(media_type));
-    if (decoded != DATA_URL_DECODED
+    size_t integrity_length = 0;
+    const char *integrity = document_attribute(node, "integrity",
+                                               &integrity_length);
+    TilefinchIntegrityResult integrity_result = decoded != DATA_URL_DECODED
+        ? TILEFINCH_INTEGRITY_INVALID : tilefinch_resource_integrity_verify(
+            integrity, integrity_length, source, source_length);
+    bool intact = integrity_result != TILEFINCH_INTEGRITY_MISMATCH
+        && integrity_result != TILEFINCH_INTEGRITY_INVALID;
+    if (!intact
         || (module && !script_module_mime_type_allowed(media_type))) {
         if (decoded == DATA_URL_TOO_LARGE) {
             metrics->skipped_quota++;
@@ -1514,6 +1522,8 @@ static bool script_evaluate_data_url_node(
                 *process_result = DOCUMENT_SCRIPT_PROCESS_SOURCE_LIMIT;
             }
         }
+        else if (decoded == DATA_URL_DECODED && !intact)
+            metrics->policy_refusals++;
         else metrics->failed++;
         if (tilefinch_trace_script_failures()) {
             fprintf(stderr,

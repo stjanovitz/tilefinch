@@ -205,7 +205,7 @@ static int test_youtube_superseded_search_journey(void)
         {"GET", "https://m.youtube.com/results?search_query=journey-a", "text/html", stale, strlen(stale)},
         {"GET", "https://m.youtube.com/results?search_query=journey-b", "text/html", list, strlen(list)},
         {"GET", "https://m.youtube.com/watch?v=TFNEW000009&bpctr=9999999999&has_verified=1", "text/html", watch, strlen(watch)},
-        {"GET", "https://i.ytimg.com/vi/TFNEW000009/mqdefault.jpg", "image/png", thumb, sizeof(thumb) - 1u},
+        {"GET", "https://i.ytimg.com/vi/TFNEW000009/default.jpg", "image/png", thumb, sizeof(thumb) - 1u},
         youtube_fixture_record("POST", "https://m.youtube.com/youtubei/v1/browse?key=fixture-key&prettyPrint=false",
             "application/json", "http-youtube-personalized/0001.body", &feed),
     };
@@ -1357,6 +1357,20 @@ static int test_youtube_filters_and_chapters(void)
         && strstr(cooperative.html, "&amp;t=60\">1:00 &mdash; One &amp; two"));
     youtube_lite_document_destroy(&cooperative);
     fetch_trace_end(); remove_google_identity_replay(fixture, 1u);
+
+    /* From an hour on, a position names its hours. */
+    static const char hours[] = "<script>var ytInitialData='{\"chapters\":["
+        "{\"chapterRenderer\":{\"title\":{\"simpleText\":\"Before\"},\"timeRangeStartMillis\":3599000}},"
+        "{\"chapterRenderer\":{\"title\":{\"simpleText\":\"Hour\"},\"timeRangeStartMillis\":3600000}},"
+        "{\"chapterRenderer\":{\"title\":{\"simpleText\":\"Late\"},\"timeRangeStartMillis\":4530000}}]}';</script>"
+        "<script>var ytInitialPlayerResponse={\"videoDetails\":{\"videoId\":\"TFTEST00001\","
+        "\"title\":\"Long fixture\",\"lengthSeconds\":\"36125\"}};</script>";
+    CHECK(youtube_lite_build_document(&budget, watch_url, hours, strlen(hours), &cooperative, error, sizeof(error))
+        && strstr(cooperative.html, "&amp;t=3599\">59:59 &mdash; Before")
+        && strstr(cooperative.html, "&amp;t=3600\">1:00:00 &mdash; Hour")
+        && strstr(cooperative.html, "&amp;t=4530\">1:15:30 &mdash; Late")
+        && strstr(cooperative.html, ">10:02:05<") && !strstr(cooperative.html, "602:05"));
+    youtube_lite_document_destroy(&cooperative);
 
     char many[8192];
     size_t at = (size_t) snprintf(many, sizeof(many), "<script>var ytInitialData='{\"chapters\":[");

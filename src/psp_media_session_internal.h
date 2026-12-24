@@ -98,6 +98,8 @@ void psp_media_remember_retry_state(
     PspMediaSession *media, bool resume_playing);
 void psp_media_request_user_retry(PspMediaSession *media);
 void psp_media_request_track_reopen(PspMediaSession *media);
+void psp_media_publish_video_choices(PspMediaSession *media);
+void psp_media_select_video(PspMediaSession *media, unsigned choice);
 void psp_media_clear_resolved_stream(PspMediaSession *media);
 bool psp_media_prepare_open_network(PspMediaSession *media, bool begin);
 /* Marks the failed-open panel as the unencrypted-audio question or its

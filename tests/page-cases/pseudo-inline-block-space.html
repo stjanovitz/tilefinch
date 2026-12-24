@@ -1,0 +1,6 @@
+<!doctype html><meta name=viewport content="width=device-width"><style>body{margin:8px;font:14px Arial}.f{display:flex;gap:10px;margin:4px 0}.f>div{background:#ddd}.p::before{content:"";display:inline-block;width:14px;height:14px;background:#080;margin-right:2px}.t::before{content:"ab"}.q::after{content:"";display:inline-block;width:14px;height:14px;background:#00f}</style>
+<div class=f><div id=a><a class=p>
+<span>51</span></a></div><div id=b><a class=p><span>51</span></a></div><div id=c><a class=p> 51</a></div><div id=d><a class=t>
+<span>51</span></a></div><div id=e><a class=q><span>51</span> </a></div><div id=g><a class=q>51
+</a></div><div id=h><a class="p q"> <b>51</b> <i>x</i> </a></div><div id=i class=p> 51</div></div>
+<script>R=[].map.call(document.querySelectorAll('.f>div'),function(e){var r=e.getBoundingClientRect();return e.id+':'+r.width.toFixed(1)+'x'+Math.round(r.height)}).join(' ')</script>

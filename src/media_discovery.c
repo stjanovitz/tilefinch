@@ -3664,11 +3664,64 @@ bool media_structured_video_copy_thumbnail(
         output, capacity);
 }
 
+/* An ISO 8601 duration ("PT2M18S") as a clock ("2:18"), in place. Anything
+   else, such as a clock the page wrote itself, stays as it is. */
+static void media_duration_to_clock(char *text, size_t capacity)
+{
+    static const struct { char unit; bool time; unsigned seconds; } parts[] = {
+        {'D', false, 86400u}, {'H', true, 3600u}, {'M', true, 60u},
+        {'S', true, 1u}
+    };
+    const char *at = text;
+    if (*at++ != 'P') return;
+    bool time = false;
+    uint32_t total = 0;
+    size_t next = 0, seen = 0;
+    while (*at != '\0') {
+        if (*at == 'T') {
+            if (time) return;
+            time = true;
+            at++;
+            continue;
+        }
+        uint32_t value = 0;
+        const char *digits = at;
+        while (isdigit((unsigned char) *at)) {
+            value = value * 10u + (uint32_t) (*at++ - '0');
+            if (value > 359999u) return;
+        }
+        if (at == digits) return;
+        if (*at == '.' || *at == ',') {
+            at++;
+            while (isdigit((unsigned char) *at)) at++;
+            if (*at != 'S') return;
+        }
+        while (next < sizeof(parts) / sizeof(parts[0])
+               && (parts[next].unit != *at || parts[next].time != time)) next++;
+        if (next == sizeof(parts) / sizeof(parts[0])) return;
+        if (value > 359999u / parts[next].seconds) return;
+        total += value * parts[next++].seconds;
+        if (total > 359999u) return;
+        at++;
+        seen++;
+    }
+    if (seen == 0) return;
+    unsigned hours = total / 3600u, minutes = total / 60u % 60u;
+    if (hours != 0)
+        snprintf(text, capacity, "%u:%02u:%02u", hours, minutes,
+                 (unsigned) (total % 60u));
+    else
+        snprintf(text, capacity, "%u:%02u", minutes,
+                 (unsigned) (total % 60u));
+}
+
 bool media_structured_video_copy_duration(
     const MediaStructuredVideoCandidate *candidate,
     char *output, size_t capacity)
 {
-    return candidate != NULL && media_structured_copy_span(
-        candidate, candidate->duration_begin, candidate->duration_end,
-        output, capacity);
+    if (candidate == NULL || !media_structured_copy_span(
+            candidate, candidate->duration_begin, candidate->duration_end,
+            output, capacity)) return false;
+    media_duration_to_clock(output, capacity);
+    return true;
 }

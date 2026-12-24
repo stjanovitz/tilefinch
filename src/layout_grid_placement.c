@@ -450,3 +450,43 @@ bool grid_place_item(GridPlacementState *state, const ComputedStyle *style,
     };
     return found;
 }
+
+/* Whether an item's contribution belongs to the pass under way; if not, the
+   pass that will take it is noted. */
+bool grid_span_is_due(GridSpanOrder *order, int start, int span,
+                      const uint8_t *types)
+{
+    bool flexible = false;
+    for (int offset = 0; span > 1 && offset < span; offset++) {
+        int track = start + offset;
+        if (track >= 0 && track < GRID_TRACK_LIMIT
+            && types[track] == GRID_TRACK_FLEX) flexible = true;
+    }
+    int rank = flexible ? GRID_TRACK_LIMIT + span : span;
+    if (rank == order->current) {
+        order->flexible = flexible;
+        return true;
+    }
+    if (rank > order->current && (order->next == 0 || rank < order->next))
+        order->next = rank;
+    return false;
+}
+
+/* Starts the next pass, if any item waits for one, on its first item. Each
+   pass raises the rank, so there are at most two per track. */
+bool grid_next_span_pass(GridSpanOrder *order, LayoutContext *context,
+                         lxb_dom_node_t *container,
+                         const ComputedStyle *style,
+                         const FlexOrderPlan *plan,
+                         const GridPlacementState *first,
+                         GridPlacementState *placement,
+                         FlexItemIterator *iterator, FlatItem *item)
+{
+    if (order->next == 0) return false;
+    order->current = order->next;
+    order->next = 0;
+    order->visits = 1;
+    *placement = *first;
+    flex_iterator_init(iterator, context, container, style, plan);
+    return flex_iterator_next(iterator, item);
+}

@@ -57,8 +57,8 @@ static lxb_dom_node_t *model_node(ModelPage *page, const char *id)
 static int test_textarea_resize_grip_every_display(void)
 {
     static const char page_html[] =
-        "<!doctype html><style>body{margin:0;color:#102030}"
-        "textarea{width:120px;height:60px;margin:4px;resize:both}</style>"
+        "<!doctype html><style>body{margin:0}textarea{color:#102030;"
+        "width:120px;height:60px;margin:4px;resize:both}</style>"
         "<textarea id=inline>a</textarea>"
         "<textarea id=block style=display:block>b</textarea>"
         "<textarea id=fixed style=resize:none>c</textarea>";
@@ -123,7 +123,7 @@ static bool model_text_is(const DrawCommand *text, const char *wanted)
    control is blockified (display:block, or a flex item), while an empty
    value attribute is an empty label (DuckDuckGo's icon search button
    relies on that). A file input's value attribute is never its label, so
-   it keeps "CHOOSE FILE" with an empty or any authored value. The placeholder
+   it keeps "Choose File" with an empty or any authored value. The placeholder
    is author text and is never masked. */
 static int test_control_value_text_every_display(void)
 {
@@ -148,14 +148,14 @@ static int test_control_value_text_every_display(void)
     ModelPage page;
     CHECK(model_page_open(&page, page_html));
     static const struct { const char *id, *text; } expected[] = {
-        {"pw-inline", "******"}, {"pw-block", "******"},
-        {"pw-flex", "******"}, {"pw-upper", "******"},
+        {"pw-inline", "\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2"}, {"pw-block", "\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2"},
+        {"pw-flex", "\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2"}, {"pw-upper", "\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2"},
         {"ph-inline", "Passphrase"}, {"ph-block", "Passphrase"},
-        {"submit-inline", "SUBMIT"}, {"submit-block", "SUBMIT"},
-        {"reset-block", "RESET"}, {"text-block", "plain"},
+        {"submit-inline", "Submit"}, {"submit-block", "Submit"},
+        {"reset-block", "Reset"}, {"text-block", "plain"},
         {"empty-inline", ""}, {"empty-block", ""},
-        {"file-empty", "CHOOSE FILE"}, {"file-value", "CHOOSE FILE"},
-        {"file-bare", "CHOOSE FILE"},
+        {"file-empty", "Choose File"}, {"file-value", "Choose File"},
+        {"file-bare", "Choose File"},
     };
     int failures = 0;
     for (size_t k = 0; k < sizeof(expected) / sizeof(expected[0]); k++) {

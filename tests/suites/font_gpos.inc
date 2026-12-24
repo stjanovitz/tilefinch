@@ -192,7 +192,7 @@ static bool test_opentype_pair_kerning(void)
         }
     }
     /* Script selection, duplicate feature references and additive lookups. */
-    for (unsigned variant = 0; variant < 6; variant++) {
+    for (unsigned variant = 0; variant < 7; variant++) {
         make_kerning_table(table, 1, false, variant == 0, left, right);
         if (variant == 1) { store_be16(table + 40, 2); store_be16(table + 44, 0); }
         if (variant == 2) { store_be16(table + 82, 2); store_be16(table + 86, 1); }
@@ -204,6 +204,7 @@ static bool test_opentype_pair_kerning(void)
         }
         if (variant == 4) store_be16(table + 144, (uint16_t) -28); /* Negative half-pixel tie. */
         if (variant == 5) store_be16(table + 106, 8); /* IgnoreMarks, non-mark pair. */
+        if (variant == 6) store_be16(table + 106, 16); /* Filtered marks, likewise. */
         size_t size = 0;
         unsigned char *font = font_with_kerning(source, length, table, sizeof(table), &size);
         CHECK(font != NULL && check_gpos_face(font, size,
@@ -244,7 +245,7 @@ static bool test_opentype_pair_kerning(void)
     for (unsigned variant = 0; variant < 7; variant++) {
         make_kerning_table(table, 2, variant == 4, false, left, right);
         if (variant == 0) store_be16(table + 6, 65535);
-        if (variant == 1) store_be16(table + 106, 16); /* Mark-filtered lookup. */
+        if (variant == 1) store_be16(table + 106, 0x100); /* Attachment class. */
         if (variant == 2) store_be16(table + 82, 65535);
         if (variant == 3) store_be16(table + 132, 5); /* Placement unsupported. */
         if (variant == 4) store_be32(table + 132, UINT32_MAX);
@@ -265,7 +266,7 @@ static bool test_opentype_pair_kerning(void)
     for (unsigned unsupported = 0; unsupported < 2; unsupported++) {
         unsigned char combined[408] = {0};
         make_kerning_table(combined, 1, false, false, left, right);
-        if (unsupported) store_be16(combined + 106, 16);
+        if (unsupported) store_be16(combined + 106, 0x100);
         unsigned char *kern = combined + 384;
         store_be16(kern + 2, 1);
         store_be16(kern + 6, 20);

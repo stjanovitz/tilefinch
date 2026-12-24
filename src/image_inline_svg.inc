@@ -124,6 +124,37 @@ static const char *inline_svg_external_use_href(lxb_dom_node_t *root,
     return href;
 }
 
+/* A linked picture filling an SVG that draws nothing else:
+   <svg viewBox="0 0 24 24"><image href="logo.svg" width="100%"/></svg>. The
+   element then shows it as an <img> would. */
+static const char *inline_svg_linked_picture(lxb_dom_node_t *root,
+                                             size_t *length)
+{
+    *length = 0;
+    if (root == NULL || !document_node_is_tag(root, LXB_TAG_SVG)) return NULL;
+    lxb_dom_node_t *picture = NULL;
+    for (lxb_dom_node_t *child = root->first_child; child != NULL;
+         child = child->next) {
+        if (child->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
+        if (picture != NULL || !document_element_name_is(child, "image"))
+            return NULL;
+        picture = child;
+    }
+    if (picture == NULL) return NULL;
+    static const char *const places[] = {"width", "height", "x", "y"};
+    for (size_t i = 0; i < sizeof(places) / sizeof(places[0]); i++) {
+        size_t size = 0;
+        const char *value = document_attribute(picture, places[i], &size);
+        if (value != NULL && !(i < 2u ? size == 4 && memcmp(value, "100%", 4) == 0
+                                      : size == 1 && *value == '0'))
+            return NULL;
+    }
+    const char *href = inline_svg_use_href(picture, length);
+    if (href == NULL || *length == 0 || *length >= 2048 || *href == '#'
+        || (*length > 5 && strncasecmp(href, "data:", 5) == 0)) return NULL;
+    return href;
+}
+
 static bool external_svg_identifier_matches(const char *tag, size_t length,
                                              const char *wanted,
                                              size_t wanted_length)
@@ -161,21 +192,22 @@ static bool external_svg_identifier_matches(const char *tag, size_t length,
 }
 
 static const char external_svg_symbol_open[] = "<symbol";
+#define EXTERNAL_SVG_INHERITED_LIMIT 384u
 #define EXTERNAL_SVG_SYMBOL_OPEN_LENGTH (sizeof(external_svg_symbol_open) - 1u)
 /* Distinct symbol tags indexed per sprite; fragments past the limit are
    found by scanning the sprite text. */
 #define EXTERNAL_SVG_SYMBOL_INDEX_LIMIT 4096u
 
-/* A complete <symbol ...> start tag at `at`: its attributes span
-   [*after_name, *end) and source[*end] is the closing '>'. */
-static bool external_svg_symbol_tag(const char *source, size_t length,
-                                    size_t at, size_t *after_name_out,
-                                    size_t *end_out)
+/* A complete start tag `open` ("<symbol", "<svg") at `at`: its attributes
+   span [*after_name, *end) and source[*end] is the closing '>'. */
+static bool external_svg_open_tag(const char *source, size_t length,
+                                  size_t at, const char *open,
+                                  size_t *after_name_out, size_t *end_out)
 {
-    if (source[at] != '<'
-        || strncasecmp(source + at, external_svg_symbol_open,
-                       EXTERNAL_SVG_SYMBOL_OPEN_LENGTH) != 0) return false;
-    size_t after_name = at + EXTERNAL_SVG_SYMBOL_OPEN_LENGTH;
+    size_t open_length = strlen(open);
+    if (length < open_length || at > length - open_length || source[at] != '<'
+        || strncasecmp(source + at, open, open_length) != 0) return false;
+    size_t after_name = at + open_length;
     if (after_name >= length
         || (!isspace((unsigned char) source[after_name])
             && source[after_name] != '>')) return false;
@@ -196,6 +228,44 @@ static bool external_svg_symbol_tag(const char *source, size_t length,
     *after_name_out = after_name;
     *end_out = end;
     return true;
+}
+
+static bool external_svg_symbol_tag(const char *source, size_t length,
+                                    size_t at, size_t *after_name_out,
+                                    size_t *end_out)
+{
+    return external_svg_open_tag(source, length, at, external_svg_symbol_open,
+                                 after_name_out, end_out);
+}
+
+/* A file holding one icon names its root element, not a <symbol>:
+   <use href="menu.svg#menu">. */
+static bool external_svg_root_bounds(const char *source, size_t length,
+                                     const char *identifier,
+                                     size_t identifier_length,
+                                     size_t *attributes_start,
+                                     size_t *open_end, size_t *close_start)
+{
+    static const char close_name[] = "</svg";
+    if (length > EXTERNAL_SVG_SYMBOL_LIMIT) return false;
+    size_t after_name = 0, end = 0, at = 0;
+    while (at < length && !external_svg_open_tag(source, length, at, "<svg",
+                                                 &after_name, &end)) at++;
+    if (at == length || !external_svg_identifier_matches(
+            source + after_name, end - after_name,
+            identifier, identifier_length)) return false;
+    for (size_t close = length; close > end + sizeof(close_name) - 1u;) {
+        close--;
+        if (length - close >= sizeof(close_name) - 1u && source[close] == '<'
+            && strncasecmp(source + close, close_name,
+                           sizeof(close_name) - 1u) == 0) {
+            *attributes_start = after_name;
+            *open_end = end;
+            *close_start = close;
+            return true;
+        }
+    }
+    return false;
 }
 
 static bool external_svg_symbol_close(const char *source, size_t length,
@@ -306,7 +376,9 @@ static bool external_svg_symbol_bounds(const char *source, size_t length,
         return external_svg_symbol_close(source, length, after_name, end,
             attributes_start, open_end, close_start);
     }
-    return false;
+    return external_svg_root_bounds(source, length, identifier,
+                                    identifier_length, attributes_start,
+                                    open_end, close_start);
 }
 
 static bool image_style_chain_for_node(const Stylesheet *sheet,
@@ -897,6 +969,9 @@ typedef struct {
     lxb_dom_node_t *nodes[INLINE_SVG_STYLE_DEPTH_LIMIT + 1u];
     uint32_t colors[INLINE_SVG_STYLE_DEPTH_LIMIT + 1u];
     size_t resolved_depth;
+    /* Bit 0 for a fill, bit 1 for a stroke, that is currentColor there: the
+       keyword inherits, and each element reads its own color. */
+    uint8_t current[INLINE_SVG_STYLE_DEPTH_LIMIT + 1u];
 } InlineSvgStyleChain;
 
 static uint32_t inline_svg_chain_color(InlineSvgStyleChain *chain, size_t depth)
@@ -914,6 +989,31 @@ static uint32_t inline_svg_chain_color(InlineSvgStyleChain *chain, size_t depth)
     }
     chain->resolved_depth = depth;
     return current.color;
+}
+
+/* The rasterizer reads hex and rgb() colors only: settle CSS color functions
+   it does not know (light-dark(), color-mix(), hsl(), ...) to the hex the
+   cascade would compute, and a computed opacity to its number. MDN's logo is
+   filled with light-dark(). */
+static void inline_svg_settle_value(const char *name, char *value,
+                                    size_t capacity)
+{
+    if (strchr(value, '(') != NULL && strncasecmp(value, "url(", 4) != 0
+        && strncasecmp(value, "rgb", 3) != 0
+        && (strcmp(name, "fill") == 0 || strcmp(name, "stroke") == 0
+            || strcmp(name, "stop-color") == 0)) {
+        uint32_t color = 0;
+        uint8_t alpha = 255;
+        if (style_color_parse(value, strlen(value), &color, &alpha)) {
+            if (alpha == 0) snprintf(value, capacity, "none");
+            else snprintf(value, capacity, "#%06x",
+                          (unsigned) (color & UINT32_C(0xffffff)));
+        }
+    }
+    double number = 0.0;
+    if (strstr(name, "opacity") != NULL
+        && style_number_function_parse(value, strlen(value), &number))
+        snprintf(value, capacity, "%.3f", number);
 }
 
 static bool inline_svg_apply_presentation_value(
@@ -953,6 +1053,9 @@ static bool inline_svg_apply_presentation_value(
         }
     }
     bool inherited = inline_svg_inherited_presentation(name);
+    uint8_t paint = strcmp(name, "fill") == 0 ? 1u
+        : strcmp(name, "stroke") == 0 ? 2u : 0u;
+    chain->current[depth] &= (uint8_t) ~paint;
     if (inline_svg_value_is(value, "inherit")
         || (inherited && inline_svg_value_is(value, "unset"))) {
         value[0] = '\0';
@@ -972,6 +1075,8 @@ static bool inline_svg_apply_presentation_value(
             memcpy(value, parent, parent_length);
             value[parent_length] = '\0';
         }
+        if (depth != 0 && (chain->current[depth - 1u] & paint) != 0)
+            snprintf(value, sizeof(value), "currentcolor");
     }
     if (value[0] == '\0') {
         /* The clone still carries the unresolved var() text, which the
@@ -983,23 +1088,9 @@ static bool inline_svg_apply_presentation_value(
         }
         return true;
     }
-    /* The rasterizer reads hex and rgb() colors only: settle CSS color
-       functions it does not know (light-dark(), color-mix(), hsl(), ...)
-       to the hex the cascade would compute. MDN's logo is filled with
-       light-dark(). */
-    if (strchr(value, '(') != NULL && strncasecmp(value, "url(", 4) != 0
-        && strncasecmp(value, "rgb", 3) != 0
-        && (strcmp(name, "fill") == 0 || strcmp(name, "stroke") == 0
-            || strcmp(name, "stop-color") == 0)) {
-        uint32_t color = 0;
-        uint8_t alpha = 255;
-        if (style_color_parse(value, strlen(value), &color, &alpha)) {
-            if (alpha == 0) snprintf(value, sizeof(value), "none");
-            else snprintf(value, sizeof(value), "#%06x",
-                          (unsigned) (color & UINT32_C(0xffffff)));
-        }
-    }
+    inline_svg_settle_value(name, value, sizeof(value));
     if (inline_svg_value_is(value, "currentcolor")) {
+        chain->current[depth] |= paint;
         uint32_t color = inline_svg_chain_color(chain, depth);
         snprintf(value, sizeof(value), "#%06x",
                  (unsigned) (color & UINT32_C(0xffffff)));
@@ -1010,18 +1101,96 @@ static bool inline_svg_apply_presentation_value(
         (const lxb_char_t *) value, strlen(value)) != NULL;
 }
 
+static size_t inline_svg_plain_slot(const lxb_dom_node_t *node)
+{
+    uintptr_t bits = (uintptr_t) node;
+    return (size_t) ((bits >> 4) ^ (bits >> 9))
+        & (INLINE_SVG_PLAIN_ANCESTORS - 1u);
+}
+
+/* Fill in the inherited values the root of an inline SVG does not set itself
+   from the elements around it: `button { fill: red }` colors its icon.
+   Ancestors known to pass nothing on end the walk, so icons that share them
+   look each one up once. */
+static TILEFINCH_OUT_OF_LINE bool inline_svg_inherit_presentation(
+    ImageLoadContext *context, lxb_dom_node_t *root,
+    StyleRetainedPresentationValues *own)
+{
+    uint16_t wanted = 0;
+    for (size_t i = 0; i < STYLE_RETAINED_PRESENTATION_COUNT; i++) {
+        const char *name = style_retained_presentation_name(i);
+        uint16_t bit = (uint16_t) (UINT16_C(1) << i);
+        size_t length = 0;
+        if (name == NULL || !inline_svg_inherited_presentation(name)) continue;
+        bool set = (own->present_mask & bit) != 0;
+        const char *value = set ? own->values[i]
+            : document_attribute(root, name, &length);
+        if (value == NULL || (set && (inline_svg_value_is(value, "inherit")
+                                      || inline_svg_value_is(value, "unset"))))
+            wanted |= bit;
+    }
+    if (wanted == 0) return true;
+    if (context->svg_plain_document_generation
+            != context->document->content_generation
+        || context->svg_plain_stylesheet_generation
+            != context->stylesheet->build_generation) {
+        memset(context->svg_plain_ancestors, 0,
+               sizeof(context->svg_plain_ancestors));
+        context->svg_plain_document_generation =
+            context->document->content_generation;
+        context->svg_plain_stylesheet_generation =
+            context->stylesheet->build_generation;
+    }
+    StyleRetainedPresentationValues outer;
+    lxb_dom_node_t *first = document_flat_parent(root);
+    bool plain = true;
+    size_t walked = 0;
+    for (lxb_dom_node_t *at = first;
+         at != NULL && at->type == LXB_DOM_NODE_TYPE_ELEMENT && wanted != 0
+         && walked < INLINE_SVG_OUTER_ANCESTORS;
+         at = document_flat_parent(at), walked++) {
+        if (context->svg_plain_ancestors[inline_svg_plain_slot(at)] == at)
+            break;
+        if (!style_retained_presentation_values(
+                context->stylesheet, at, &outer)) return false;
+        for (size_t i = 0; i < STYLE_RETAINED_PRESENTATION_COUNT; i++) {
+            uint16_t bit = (uint16_t) (UINT16_C(1) << i);
+            if ((outer.present_mask & bit) == 0
+                || !inline_svg_inherited_presentation(
+                       style_retained_presentation_name(i))
+                || inline_svg_value_is(outer.values[i], "inherit")
+                || inline_svg_value_is(outer.values[i], "unset")) continue;
+            plain = false;
+            if ((wanted & bit) == 0) continue;
+            memcpy(own->values[i], outer.values[i], sizeof(own->values[i]));
+            own->present_mask |= bit;
+            wanted &= (uint16_t) ~bit;
+        }
+    }
+    if (!plain || walked == INLINE_SVG_OUTER_ANCESTORS) return true;
+    for (lxb_dom_node_t *at = first; walked != 0;
+         at = document_flat_parent(at), walked--)
+        context->svg_plain_ancestors[inline_svg_plain_slot(at)] = at;
+    return true;
+}
+
 static bool inline_svg_apply_node_presentation(
     ImageLoadContext *context, lxb_dom_node_t *original,
     lxb_dom_node_t *clone, InlineSvgStyleChain *chain, size_t depth)
 {
     StyleRetainedPresentationValues retained;
     if (!style_retained_presentation_values(
-            context->stylesheet, original, &retained)) return false;
+            context->stylesheet, original, &retained)
+        || (depth == 0 && !inline_svg_inherit_presentation(
+                              context, original, &retained))) return false;
     for (size_t i = 0; i < STYLE_RETAINED_PRESENTATION_COUNT; i++) {
         const char *name = style_retained_presentation_name(i);
         uint16_t bit = (uint16_t) (UINT16_C(1) << i);
         const char *css_value = (retained.present_mask & bit) != 0
             ? retained.values[i] : NULL;
+        /* Layout fades the root's box by its CSS opacity. */
+        if (depth == 0 && css_value != NULL && name != NULL
+            && strcmp(name, "opacity") == 0) css_value = "1";
         if (name == NULL
             || !inline_svg_apply_presentation_value(
                 context->stylesheet, original, clone, chain, depth, name,
@@ -1083,6 +1252,61 @@ static bool inline_svg_non_rendering_attr(const lxb_char_t *name, size_t len,
     return false;
 }
 
+/* The rasterizer reads a style attribute as raw text. Every presentation
+   property it names is an attribute of the clone by now, resolved, and what
+   places the root (transform, opacity, position) is layout's to apply: read
+   again they moved an icon out of its own picture or hid it. Declarations of
+   descendants the attributes do not carry stay. */
+static void inline_svg_settle_style_attribute(lxb_dom_element_t *element,
+                                              bool is_root)
+{
+    size_t length = 0;
+    const char *text = document_attribute(
+        lxb_dom_interface_node(element), "style", &length);
+    if (text == NULL) return;
+    char kept[512];
+    size_t used = 0;
+    for (size_t at = 0; !is_root && at < length;) {
+        size_t start = at, colon = SIZE_MAX;
+        unsigned depth = 0;
+        for (; at < length && (text[at] != ';' || depth != 0); at++) {
+            if (text[at] == '(') depth++;
+            else if (text[at] == ')' && depth != 0) depth--;
+            else if (text[at] == ':' && colon == SIZE_MAX) colon = at;
+        }
+        size_t end = at;
+        if (at < length) at++;
+        while (start < end && isspace((unsigned char) text[start])) start++;
+        if (colon == SIZE_MAX || colon <= start) continue;
+        size_t name_length = colon - start;
+        while (name_length != 0
+               && isspace((unsigned char) text[start + name_length - 1u]))
+            name_length--;
+        bool carried = memchr(text + colon, '%', end - colon) != NULL
+            && name_length == 9
+            && strncasecmp(text + start, "transform", 9) == 0;
+        for (size_t i = 0; !carried && i < STYLE_RETAINED_PRESENTATION_COUNT;
+             i++) {
+            const char *name = style_retained_presentation_name(i);
+            carried = name != NULL && strlen(name) == name_length
+                && strncasecmp(text + start, name, name_length) == 0;
+        }
+        if (carried) continue;
+        if (end - start + 1u > sizeof(kept) - used) break;
+        memcpy(kept + used, text + start, end - start);
+        used += end - start;
+        kept[used++] = ';';
+    }
+    if (used == 0) {
+        (void) lxb_dom_element_remove_attribute(
+            element, (const lxb_char_t *) "style", 5);
+        return;
+    }
+    (void) lxb_dom_element_set_attribute(
+        element, (const lxb_char_t *) "style", 5,
+        (const lxb_char_t *) kept, used);
+}
+
 /* Strip non-rendering DOM metadata after <use> expansion and style inlining
    so visually identical inline icons share one canonical hash and parse. */
 static void inline_svg_strip_non_rendering_attrs(lxb_dom_node_t *node,
@@ -1102,6 +1326,7 @@ static void inline_svg_strip_non_rendering_attrs(lxb_dom_node_t *node,
             }
             attr = next;
         }
+        inline_svg_settle_style_attribute(element, is_root);
     }
     lxb_dom_node_t *child = node->first_child;
     while (child != NULL) {
@@ -1133,6 +1358,21 @@ static int inline_svg_parse_px_attr(lxb_dom_node_t *root, const char *name)
     }
     int px = (int) ceilf(parsed);
     return px > 0 && px <= 32767 ? px : 0;
+}
+
+/* The serializer writes local names, which the parser keeps in lower case;
+   the rasterizer knows gradients by their exact names. */
+static void inline_svg_restore_gradient_names(InlineSvgBuffer *source)
+{
+    static const char tail[] = "gradient";
+    char *at = source->data, *end = at + source->length;
+    while ((size_t) (end - at) > 16u
+           && (at = memchr(at, '<', (size_t) (end - at) - 16u)) != NULL) {
+        at++;
+        char *name = *at == '/' ? at + 1 : at;
+        if ((memcmp(name, "linear", 6) == 0 || memcmp(name, "radial", 6) == 0)
+            && memcmp(name + 6, tail, sizeof(tail) - 1u) == 0) name[6] = 'G';
+    }
 }
 
 static bool inline_svg_serialize_expanded(ImageLoadContext *context,
@@ -1191,6 +1431,7 @@ static bool inline_svg_serialize_expanded(ImageLoadContext *context,
     bool serialized = lxb_html_serialize_tree_cb(
         clone, inline_svg_receive, source) == LXB_STATUS_OK
         && source->data != NULL && source->length != 0;
+    if (serialized) inline_svg_restore_gradient_names(source);
     lxb_dom_node_destroy_deep(clone);
     return serialized;
 }
@@ -1221,6 +1462,62 @@ static void inline_svg_resolve_current_color(InlineSvgBuffer *buffer,
     }
     buffer->length = write;
     buffer->data[write] = '\0';
+}
+
+/* Append ` name="value"` for each presentation value the referencing <svg>
+   and its <use> hand down to artwork kept in another file. The artwork's own
+   attributes follow them and win. */
+static TILEFINCH_OUT_OF_LINE size_t external_svg_inherited_attributes(
+    ImageLoadContext *context, lxb_dom_node_t *root, char *output,
+    size_t capacity)
+{
+    StyleRetainedPresentationValues levels[2];
+    lxb_dom_node_t *nodes[2] = {root->first_child, root};
+    while (nodes[0] != NULL && nodes[0]->type != LXB_DOM_NODE_TYPE_ELEMENT)
+        nodes[0] = nodes[0]->next;
+    output[0] = '\0';
+    if (nodes[0] == NULL
+        || !style_retained_presentation_values(
+               context->stylesheet, nodes[0], &levels[0])
+        || !style_retained_presentation_values(
+               context->stylesheet, root, &levels[1])
+        || !inline_svg_inherit_presentation(context, root, &levels[1]))
+        return 0;
+    size_t used = 0;
+    for (size_t i = 0; i < STYLE_RETAINED_PRESENTATION_COUNT; i++) {
+        const char *name = style_retained_presentation_name(i);
+        if (name == NULL || !inline_svg_inherited_presentation(name)) continue;
+        char value[STYLE_CUSTOM_RESOLVED_CAPACITY];
+        value[0] = '\0';
+        for (size_t level = 0; level < 2u && value[0] == '\0'; level++) {
+            size_t length = 0;
+            const char *text = levels[level].values[i];
+            if ((levels[level].present_mask & (UINT16_C(1) << i)) == 0) {
+                text = document_attribute(nodes[level], name, &length);
+                if (text == NULL || length >= STYLE_RETAINED_VALUE_CAPACITY)
+                    continue;
+            } else length = strlen(text);
+            if (!style_resolve_value_on_node(context->stylesheet, nodes[level],
+                                             text, length, value, sizeof(value))
+                || inline_svg_value_is(value, "inherit")
+                || inline_svg_value_is(value, "unset")) value[0] = '\0';
+        }
+        if (inline_svg_value_is(value, "initial"))
+            snprintf(value, sizeof(value), "%s",
+                     inline_svg_initial_presentation(name));
+        inline_svg_settle_value(name, value, sizeof(value));
+        /* A paint server named here is in the page, not in that file. */
+        if (value[0] == '\0' || strpbrk(value, "\"<>&") != NULL
+            || strncasecmp(value, "url(", 4) == 0) continue;
+        int added = snprintf(output + used, capacity - used, " %s=\"%s\"",
+                             name, value);
+        if (added < 0 || (size_t) added >= capacity - used) {
+            output[used] = '\0';
+            break;
+        }
+        used += (size_t) added;
+    }
+    return used;
 }
 
 static bool external_svg_materialize_symbol(
@@ -1256,17 +1553,30 @@ static bool external_svg_materialize_symbol(
     size_t content_length = close_start - content_start;
     if (attributes_length > EXTERNAL_SVG_SYMBOL_TAG_LIMIT
         || content_length > EXTERNAL_SVG_SYMBOL_LIMIT) return false;
-    size_t capacity = attributes_length + content_length + 192u;
+    char inherited[EXTERNAL_SVG_INHERITED_LIMIT];
+    size_t inherited_length = external_svg_inherited_attributes(
+        context, node, inherited, sizeof(inherited));
+    size_t capacity = attributes_length + content_length + inherited_length
+        + 192u;
     output->budget = context->budget;
     output->data = budget_malloc(context->budget, capacity);
     if (output->data == NULL) return false;
     output->capacity = capacity;
+    /* With a viewBox the artwork scales to the box, whatever size the
+       sprite gives itself; the rasterizer takes the last of two sizes. */
+    char size[48] = "";
+    for (size_t i = attributes_start; i + 8u < open_end; i++) {
+        if (strncasecmp(fetched->data + i, "viewBox=", 8) != 0) continue;
+        snprintf(size, sizeof(size), " width=\"%d\" height=\"%d\"",
+                 width, height);
+        break;
+    }
     int prefix = snprintf(
         output->data, capacity,
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%d\" "
-        "height=\"%d\"%.*s>",
-        width, height, (int) attributes_length,
-        fetched->data + attributes_start);
+        "height=\"%d\"%s%.*s%s>",
+        width, height, inherited, (int) attributes_length,
+        fetched->data + attributes_start, size);
     if (prefix < 0 || (size_t) prefix >= capacity
         || content_length > capacity - (size_t) prefix - 7u) {
         budget_free(context->budget, output->data);

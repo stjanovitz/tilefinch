@@ -14,6 +14,8 @@
 
 #define LAYOUT_SPATIAL_BAND_HEIGHT 128
 #define LAYOUT_GRADIENT_LIMIT 32
+/* Distinct `filter` lists of a page (LayoutDocument.color_filters). */
+#define LAYOUT_COLOR_FILTER_LIMIT 15
 #define LAYOUT_VISUAL_PRIORITY_LIMIT 128
 #define LAYOUT_GENERATED_TEXT_LIMIT 4096
 #define LAYOUT_STICKY_RANGE_LIMIT 64u
@@ -66,15 +68,20 @@
 #define LAYOUT_STROKE_DOTTED UINT8_C(2)
 /* Solid stroke with stable identity for one retained, simple inset shadow. */
 #define LAYOUT_STROKE_FOCUS_INSET UINT8_C(3)
-/* Solid, same-color unequal sides: top/right in text_length, bottom/left
-   in font_size, two bounded unsigned 16-bit widths per word. */
+/* Solid unequal sides: top/right in text_length, bottom/left in font_size,
+   two bounded unsigned 16-bit widths per word. letter_spacing is 0 when one
+   command paints them all, else one more than the only side it paints, out
+   to where that side meets its neighbors in the corners. */
 #define LAYOUT_STROKE_SIDES UINT8_C(4)
-/* A zero-spread, uniform-corner DRAW_SHADOW_RECT paints only outside its
-   element's border box. text_length packs its signed 16-bit x/y offsets. */
+/* A DRAW_SHADOW_RECT that paints only outside its element's border box.
+   text_length packs its signed 16-bit x/y offsets, font_size its spread. */
 #define LAYOUT_SHADOW_OUTSIDE_BOX UINT8_C(1)
 /* Layout-internal: a hard single-axis offset shadow that the decoration
    patch converts to the visible fill strip; never reaches the painter. */
 #define LAYOUT_SHADOW_OFFSET_STRIP UINT8_C(2)
+/* A DRAW_SHADOW_RECT for a soft `inset` layer. Its bounds are the padding
+   box, not a shadow rect; offsets, spread and blur are kept as above. */
+#define LAYOUT_SHADOW_INSIDE_BOX UINT8_C(3)
 /* image_fit is otherwise unused by text commands, so the retained underline
    bit costs no display-list bytes on the PSP. */
 #define LAYOUT_TEXT_DECORATION_UNDERLINE UINT8_C(4)
@@ -82,9 +89,11 @@
    pseudo; image borrows its owner, never an ImageResource. */
 #define LAYOUT_TEXT_FOCUS_PSEUDO_MASK UINT8_C(3)
 /* The remaining text-only bits encode auto (zero) or an integer offset from
-   -15px through +15px.  Image fit values never use these bits. */
+   -15px through +14px. The last code marks struck text, with or without an
+   automatic underline. Image fit values never use these bits. */
 #define LAYOUT_TEXT_UNDERLINE_OFFSET_SHIFT 3
 #define LAYOUT_TEXT_UNDERLINE_OFFSET_MASK UINT8_C(0xf8)
+#define LAYOUT_TEXT_DECORATION_STRUCK UINT8_C(0xf8)
 #define LAYOUT_TEXT_X_FRACTION_MASK 63
 #define LAYOUT_TEXT_FONT_SIZE_FRACTION_SHIFT 6
 #define LAYOUT_TEXT_FONT_SIZE_FRACTION_MASK (63 << 6)
@@ -311,6 +320,7 @@ typedef struct {
 } LayoutBidiCommand;
 
 struct LayoutDocument;
+struct ClipShapePolygon;
 const LayoutBidiCommand *layout_bidi_command_for_index(
     const struct LayoutDocument *layout, size_t command_index);
 /* Map a visual x position to the nearest logical UTF-8 caret boundary. The
@@ -332,7 +342,8 @@ bool layout_bidi_visual_step(
    in bits 0..2, so these additions do not grow the display list. */
 #define LAYOUT_COMMAND_BLEND_SHIFT 3
 #define LAYOUT_COMMAND_BLEND_MASK UINT8_C(0x18)
-#define LAYOUT_COMMAND_FILTER_LOW_AMOUNT UINT8_C(0x20)
+/* The high bit of the filter code (draw_command_filter_code). */
+#define LAYOUT_COMMAND_FILTER_HIGH UINT8_C(0x20)
 #define LAYOUT_COMMAND_BACKDROP_BLUR_SHIFT 6
 #define LAYOUT_COMMAND_BACKDROP_BLUR_MASK UINT8_C(0xc0)
 
@@ -345,7 +356,7 @@ enum {
 
 static inline bool draw_command_font_italic(const DrawCommand *command)
 {
-    return command != NULL
+    return command != NULL && command->type != DRAW_IMAGE
         && (command->font_italic & LAYOUT_COMMAND_FONT_ITALIC) != 0;
 }
 
@@ -367,6 +378,20 @@ static inline void draw_command_set_rotation_quadrants(
            & LAYOUT_COMMAND_ROTATION_MASK));
 }
 
+/* A picture has no slant: its italic bit mirrors it left to right before
+   its quarter turns. */
+static inline bool draw_command_image_mirrored(const DrawCommand *command)
+{
+    return command->type == DRAW_IMAGE
+        && (command->font_italic & LAYOUT_COMMAND_FONT_ITALIC) != 0;
+}
+
+static inline bool draw_command_image_turned(const DrawCommand *command)
+{
+    return draw_command_image_mirrored(command)
+        || draw_command_rotation_quadrants(command) != 0u;
+}
+
 static inline unsigned draw_command_stroke_side(const DrawCommand *command,
                                                 unsigned side)
 {
@@ -380,6 +405,14 @@ static inline void draw_command_set_stroke_sides(DrawCommand *command,
 {
     command->text_length = sides[0] | (sides[1] << 16);
     command->font_size = (int) (sides[2] | (sides[3] << 16));
+}
+
+/* The side a LAYOUT_STROKE_SIDES command alone paints becomes `side`. */
+static inline void draw_command_set_only_stroke_side(DrawCommand *command,
+                                                     unsigned side)
+{
+    if (command->letter_spacing != 0)
+        command->letter_spacing = (int8_t) ((side & 3u) + 1u);
 }
 
 /* DRAW_ROTATED_FILL: the unrotated local width/height (uint16 each, packed
@@ -489,12 +522,15 @@ static inline void draw_command_set_text_font_family(
         | ((family & 32u) != 0 ? LAYOUT_TEXT_FONT_FAMILY_HIGH : 0);
 }
 
+/* One-based index into LayoutDocument.color_filters; 0 for none. */
 static inline unsigned draw_command_filter_code(
     const DrawCommand *command)
 {
     return command == NULL ? 0u
-        : (command->font_family & LAYOUT_COMMAND_FILTER_MASK)
-          >> LAYOUT_COMMAND_FILTER_SHIFT;
+        : (unsigned) ((command->font_family & LAYOUT_COMMAND_FILTER_MASK)
+                      >> LAYOUT_COMMAND_FILTER_SHIFT)
+          | ((command->font_italic & LAYOUT_COMMAND_FILTER_HIGH) != 0
+             ? 8u : 0u);
 }
 
 static inline void draw_command_set_filter_code(
@@ -505,6 +541,9 @@ static inline void draw_command_set_filter_code(
         (command->font_family & LAYOUT_COMMAND_FONT_FAMILY_MASK)
         | ((code << LAYOUT_COMMAND_FILTER_SHIFT)
            & LAYOUT_COMMAND_FILTER_MASK));
+    command->font_italic = (uint8_t) (
+        (command->font_italic & ~LAYOUT_COMMAND_FILTER_HIGH)
+        | ((code & 8u) != 0 ? LAYOUT_COMMAND_FILTER_HIGH : 0));
 }
 
 static inline uint8_t draw_command_font_weight_code(
@@ -676,12 +715,19 @@ static inline bool draw_command_text_has_underline(const DrawCommand *command)
            && (command->image_fit & LAYOUT_TEXT_DECORATION_UNDERLINE) != 0;
 }
 
+static inline bool draw_command_text_is_struck(const DrawCommand *command)
+{
+    return command != NULL
+           && (command->image_fit & LAYOUT_TEXT_UNDERLINE_OFFSET_MASK)
+                  == LAYOUT_TEXT_DECORATION_STRUCK;
+}
+
 static inline void draw_command_set_text_underline_offset(
     DrawCommand *command, int pixels)
 {
     if (command == NULL) return;
     if (pixels < -15) pixels = -15;
-    if (pixels > 15) pixels = 15;
+    if (pixels > 14) pixels = 14;
     command->image_fit = (uint8_t) (
         (command->image_fit & ~LAYOUT_TEXT_UNDERLINE_OFFSET_MASK)
         | ((pixels + 16) << LAYOUT_TEXT_UNDERLINE_OFFSET_SHIFT));
@@ -690,7 +736,7 @@ static inline void draw_command_set_text_underline_offset(
 static inline bool draw_command_text_underline_offset(
     const DrawCommand *command, int *pixels)
 {
-    if (command == NULL) return false;
+    if (command == NULL || draw_command_text_is_struck(command)) return false;
     unsigned code = (command->image_fit
                      & LAYOUT_TEXT_UNDERLINE_OFFSET_MASK)
                     >> LAYOUT_TEXT_UNDERLINE_OFFSET_SHIFT;
@@ -976,7 +1022,8 @@ typedef struct {
     /* The same for overflow-x:hidden, set by flow from the style it laid
        the box out with (only on a box that clips x). */
     uint8_t scroll_hidden_x : 1;
-    uint8_t pointer_events_none : 1;
+    /* `pointer-events: none` or `visibility: hidden`: presses pass through. */
+    uint8_t pointer_transparent : 1;
     /* Paint-tree context order for transparent-layer hit testing, counting
        to LAYOUT_POINTER_ORDER_LIMIT. Zero means this box did not establish
        a retained stacking context. */
@@ -1315,6 +1362,12 @@ typedef struct LayoutRunBounds {
     bool lost;
 } LayoutRunBounds;
 
+/* The box one image of a gradient takes, from its command's top left corner;
+   it repeats over the command. Zero width: the command's own box. */
+typedef struct {
+    int x, y, width, height;
+} LayoutGradientTile;
+
 typedef struct LayoutDocument {
     Budget *budget;
     DrawCommand *commands;
@@ -1404,7 +1457,12 @@ typedef struct LayoutDocument {
        stops getting new ramps (its fills paint their solid colour) instead
        of demanding unbounded storage. */
     StyleGradient gradients[LAYOUT_GRADIENT_LIMIT];
+    LayoutGradientTile gradient_tiles[LAYOUT_GRADIENT_LIMIT];
     size_t gradient_count;
+    /* The filters commands name, deduplicated and bounded the same way: one
+       past the cap is not applied. */
+    uint16_t color_filters[LAYOUT_COLOR_FILTER_LIMIT][STYLE_FILTER_OP_LIMIT];
+    size_t color_filter_count;
     const FontSet *fonts;
     const WebFontSet *web_fonts;
     StickyRange *sticky_ranges;
@@ -1462,6 +1520,9 @@ typedef struct LayoutDocument {
     /* Lazily allocated only when an overflow clip has asymmetric circular
        corners. Zero entries use LayoutNodeBox's compact uniform radius. */
     int32_t *node_clip_radius_codes;
+    /* The outlines those codes name (clip_shape.h). */
+    struct ClipShapePolygon *clip_polygons;
+    size_t clip_polygon_count;
     /* Cached TILEFINCH_TRACE_* environment state, resolved once per build in
        layout_build_context so hot paths never call getenv().  Zero/NULL when
        tracing is compiled out (TILEFINCH_NO_TRACE) or the variables are unset. */
@@ -2286,5 +2347,14 @@ int layout_node_box_clip_radius_code(
     const LayoutDocument *layout, const LayoutNodeBox *box);
 int layout_node_box_effective_clip_radius_code(
     const LayoutDocument *layout, const LayoutNodeBox *box);
+/* The outline a clip code names, or NULL when the code says it all. */
+const struct ClipShapePolygon *layout_clip_polygon(
+    const LayoutDocument *layout, int code);
+bool layout_clip_polygons_equal(const LayoutDocument *a,
+                                const LayoutDocument *b);
+
+/* Settles a style's percentage margins against the containing width. */
+void resolve_margin(const Stylesheet *sheet, ComputedStyle *style,
+                    int containing_inline_width);
 
 #endif

@@ -4,6 +4,7 @@
    from js_runtime.c; shares the runtime internals through
    js_runtime_internal.h. */
 #include "js_runtime_internal.h"
+#include "data_url.h"
 
 #include "tilefinch/script_admission.h"
 #include "tilefinch/script_split.h"
@@ -3283,7 +3284,8 @@ void js_rt_dynamic_task_clear(DomBridge *bridge, ScriptDynamicTask *task,
    network, a 304 or a fresh cache entry, passes here before it can run. A
    classic no-CORS script with integrity must be same-origin, by request
    and by response, or its integrity check would be an oracle on
-   cross-origin bytes. */
+   cross-origin bytes. A data: URL holds its own bytes and counts as
+   same-origin. */
 static bool dynamic_task_integrity_allows(const DomBridge *bridge,
                                           const ScriptDynamicTask *task,
                                           const BrowserSharedBody *body,
@@ -3292,7 +3294,9 @@ static bool dynamic_task_integrity_allows(const DomBridge *bridge,
     if (task->integrity == NULL || task->integrity_length == 0) return true;
     const char *response_url = task->response_url == NULL
         ? task->request_url : task->response_url;
-    if (task->mode != TILEFINCH_REQUEST_MODE_CORS
+    bool data_url = task->request_url != NULL
+        && strncasecmp(task->request_url, "data:", 5) == 0;
+    if (task->mode != TILEFINCH_REQUEST_MODE_CORS && !data_url
         && (bridge->opaque_origin || task->request_url == NULL
             || !tilefinch_url_same_origin(
                    bridge->document_url, task->request_url)
@@ -4195,6 +4199,64 @@ static bool dynamic_task_consume_preload(DomBridge *bridge,
     return true;
 }
 
+/* A data: script's source is its URL. The task becomes ready, or stays
+   queued (*deferred) when its quota cannot be held yet. */
+static void dynamic_task_read_data_url(DomBridge *bridge,
+                                       ScriptDynamicTask *task,
+                                       bool *deferred)
+{
+    unsigned char *source = NULL;
+    size_t length = 0;
+    char media_type[128];
+    task->state = SCRIPT_DYNAMIC_READY;
+    task->success = false;
+    if ((bridge->document != NULL && !tilefinch_csp_allows_request_granted(
+             &bridge->document->content_security_policy,
+             TILEFINCH_DESTINATION_SCRIPT, "data:,",
+             dynamic_script_csp_grant(bridge, task)))
+        || data_url_decode(bridge->budget, task->request_url,
+                           strlen(task->request_url),
+                           bridge->maximum_script_file_bytes, &source,
+                           &length, media_type, sizeof(media_type))
+               != DATA_URL_DECODED) return;
+    if (task->module && !script_module_mime_type_allowed(media_type)) {
+        budget_free(bridge->budget, source);
+        return;
+    }
+    ScriptQuotaReserveResult quota = js_rt_bridge_script_quota_reserve_known(
+        bridge, SCRIPT_QUOTA_PRECOUNTED_EXECUTABLE, length,
+        &task->quota_reservation);
+    if (quota != SCRIPT_QUOTA_RESERVE_GRANTED) {
+        budget_free(bridge->budget, source);
+        if (quota == SCRIPT_QUOTA_RESERVE_DEFERRED) {
+            task->state = SCRIPT_DYNAMIC_QUEUED;
+            if (deferred != NULL) *deferred = true;
+        } else if (bridge->result != NULL) {
+            js_rt_saturating_add_size(
+                &bridge->result->dynamic_scripts_quota_rejected, 1);
+        }
+        return;
+    }
+    if (task->module) {
+        /* No base for its relative imports, however long it is. */
+        budget_free(bridge->budget, task->response_url);
+        task->response_url = js_rt_dynamic_copy_text(
+            bridge->budget,
+            strlen(task->request_url) < TILEFINCH_URL_SERIALIZED_LIMIT
+                ? task->request_url : "data:,");
+    }
+    BrowserSharedBody *body = task->module && task->response_url == NULL
+        ? NULL : browser_shared_body_take(bridge->budget, source, length);
+    if (body == NULL) {
+        budget_free(bridge->budget, source);
+        js_rt_bridge_script_quota_abort(bridge, &task->quota_reservation);
+        return;
+    }
+    if (bridge->result != NULL)
+        js_rt_saturating_add_size(&bridge->result->dynamic_scripts_started, 1);
+    task->success = dynamic_task_take_source(bridge, task, body, length);
+}
+
 bool js_rt_dynamic_start_task(ScriptRuntime *runtime,
                         ScriptDynamicTask *task, bool *deferred)
 {
@@ -4202,6 +4264,10 @@ bool js_rt_dynamic_start_task(ScriptRuntime *runtime,
     if (deferred != NULL) *deferred = false;
     if (task == NULL || !task->active
         || task->state != SCRIPT_DYNAMIC_QUEUED) return true;
+    if (strncasecmp(task->request_url, "data:", 5) == 0) {
+        dynamic_task_read_data_url(bridge, task, deferred);
+        return true;
+    }
     /* Integrity on a cross-origin no-CORS script can never be checked
        (dynamic_task_integrity_allows): refuse it before any request, as
        the parser does (script_integrity_request_eligible). */

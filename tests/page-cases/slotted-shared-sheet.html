@@ -1,0 +1,5 @@
+<!doctype html><meta name=viewport content="width=device-width"><style>body{margin:8px;font:16px/20px Arial}</style><x-a></x-a><div id=o class=q>doc</div><script>
+let sh=new CSSStyleSheet();sh.replaceSync(':host{display:block;padding:10px;background:#cfc}::slotted(b){color:red;padding:5px}.q{height:30px;background:#ccf}');
+class B extends HTMLElement{constructor(){super();let r=this.attachShadow({mode:'open'});r.adoptedStyleSheets=[sh];r.innerHTML='<div class=q>in b</div><slot></slot>'}};customElements.define('x-b',B);
+class A extends HTMLElement{constructor(){super();let r=this.attachShadow({mode:'open'});r.innerHTML='<x-b><b>slotted</b></x-b>'}};customElements.define('x-a',A);
+document.adoptedStyleSheets=[sh];let y=document.createElement('x-b');y.innerHTML='<b>light</b>';document.body.append(y)</script>

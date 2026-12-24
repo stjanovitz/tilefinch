@@ -312,7 +312,7 @@ static bool canvas_fast_frame_candidate_impl(
                          | LAYOUT_COMMAND_LATE_POSITIONED)) != 0
             || (flags != 0 && (flags & LAYOUT_COMMAND_OVERFLOW) == 0)
             || command->image_fit != LAYOUT_IMAGE_FIT_STRETCH
-            || draw_command_rotation_quadrants(command) != 0u
+            || draw_command_image_turned(command)
             || draw_command_image_clip_radius(command) != 0
             || draw_command_filter_code(command) != 0u
             || draw_command_blend_mode(command) != LAYOUT_MIX_BLEND_NORMAL
@@ -836,13 +836,13 @@ static void canvas_overlay_blend_build(CanvasOverlayBlend *blend,
     unsigned sb = (rgb & 0xffu) * alpha + 127u;
     for (unsigned code = 0; code < 32u; code++) {
         unsigned d = tilefinch_rgb5_to_u8(code);
-        blend->red[code] = tilefinch_rgb565_pack_u8(
+        blend->red[code] = tilefinch_rgb565_round_u8(
             tilefinch_div255_u16(sr + d * inverse), 0u, 0u);
-        blend->blue[code] = tilefinch_rgb565_pack_u8(
+        blend->blue[code] = tilefinch_rgb565_round_u8(
             0u, 0u, tilefinch_div255_u16(sb + d * inverse));
     }
     for (unsigned code = 0; code < 64u; code++)
-        blend->green[code] = tilefinch_rgb565_pack_u8(
+        blend->green[code] = tilefinch_rgb565_round_u8(
             0u, tilefinch_div255_u16(
                 sg + tilefinch_rgb6_to_u8(code) * inverse), 0u);
     blend->key = (uint32_t) color << 8 | alpha;

@@ -3,6 +3,7 @@
 #include "tilefinch_test_faults.h"
 
 #include <ctype.h>
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -517,6 +518,69 @@ static bool stylesheet_parse_admitted(ResourceContext *context,
 static bool resource_work(ResourceContext *context, size_t units,
                           bool force);
 
+/* Whether a top-level statement is an @media block for another screen: the
+   parser reads past it and keeps nothing. A comment in the condition is left
+   to the parser. */
+static bool stylesheet_statement_is_skipped_media(
+    const ResourceContext *context, const char *css, size_t length)
+{
+    static const char at_media[] = "@media";
+    const size_t name_length = sizeof(at_media) - 1u;
+    size_t at = 0;
+    while (at < length && isspace((unsigned char) css[at])) at++;
+    if (length - at <= name_length
+        || strncasecmp(css + at, at_media, name_length) != 0) return false;
+    at += name_length;
+    if (css[at] != '(' && !isspace((unsigned char) css[at])) return false;
+    size_t end = at;
+    while (end < length && css[end] != '{') {
+        if (css[end] == '/' || css[end] == ';') return false;
+        end++;
+    }
+    return end < length
+        && !stylesheet_media_matches(context->sheet, css + at, end - at);
+}
+
+/* Under pressure a large sheet keeps the document-relevant rules of all of it,
+   as it would with room, but only as many as fit beside the layout reserve:
+   its first rules alone are often another component's. Zero when fewer would
+   fit than the unconditional head and a useful share of the rest; SIZE_MAX
+   when the work was cancelled. `kept` gets the length of the complete rules
+   and `cost` the estimate for them at that limit. */
+static size_t stylesheet_pressure_rule_limit(ResourceContext *context,
+                                             const char *css, size_t length,
+                                             size_t *kept, size_t *cost)
+{
+    size_t reserved = STYLESHEET_LAYOUT_RESERVE
+        + STYLESHEET_ESTIMATE_GROWTH_BYTES;
+    size_t remaining = budget_remaining(context->budget);
+    if (remaining <= reserved) return 0;
+    size_t at = 0, start = 0, blocks = 0, custom_properties = 0;
+    while (stylesheet_next_statement(css, length, &at, NULL)) {
+        if (!resource_work(context, 1, false)) return SIZE_MAX;
+        if (!stylesheet_statement_is_skipped_media(context, css + start,
+                                                   at - start))
+            stylesheet_source_cost_counts(css + start, at - start,
+                                          &blocks, &custom_properties);
+        start = at;
+    }
+    if (start < STYLESHEET_LARGE_SOURCE_BYTES) return 0;
+    /* The inverse of stylesheet_source_cost for its block count. */
+    size_t payload = (remaining - reserved) / 5u * 4u;
+    size_t custom_bytes = stylesheet_estimate_scale(
+        custom_properties, STYLESHEET_ESTIMATE_CUSTOM_PROPERTY_BYTES);
+    if (payload <= custom_bytes) return 0;
+    size_t limit = (payload - custom_bytes) / STYLESHEET_ESTIMATE_BLOCK_BYTES;
+    if (limit < STYLESHEET_LARGE_SOURCE_HEAD_RULES
+                + STYLESHEET_LARGE_SOURCE_SECONDARY_RULES) return 0;
+    if (limit > STYLESHEET_LARGE_SOURCE_RULE_LIMIT)
+        limit = STYLESHEET_LARGE_SOURCE_RULE_LIMIT;
+    *kept = start;
+    *cost = stylesheet_source_cost(start, blocks < limit ? blocks : limit,
+                                   custom_properties);
+    return limit;
+}
+
 static size_t stylesheet_pressure_prefix(ResourceContext *context,
                                          const char *css, size_t length)
 {
@@ -526,8 +590,10 @@ static size_t stylesheet_pressure_prefix(ResourceContext *context,
     size_t at = 0, kept = 0, blocks = 0, custom_properties = 0;
     while (stylesheet_next_statement(css, length, &at, NULL)) {
         if (!resource_work(context, 1, false)) return SIZE_MAX;
-        stylesheet_source_cost_counts(css + kept, at - kept,
-                                      &blocks, &custom_properties);
+        if (!stylesheet_statement_is_skipped_media(context, css + kept,
+                                                   at - kept))
+            stylesheet_source_cost_counts(css + kept, at - kept,
+                                          &blocks, &custom_properties);
         if (stylesheet_source_cost(at, blocks, custom_properties) > available)
             break;
         kept = at;
@@ -1017,7 +1083,10 @@ static bool pending_stylesheet_set_provenance(
     TilefinchUrl parsed;
     if (response_url == NULL || response_url[0] == '\0'
         || strlen(response_url) >= TILEFINCH_URL_SERIALIZED_LIMIT
-        || !tilefinch_url_parse(response_url, &parsed)
+        /* A data: sheet's name (stylesheet_resolve_reference) is no base a
+           relative address resolves against, nor a referrer. */
+        || (strncmp(response_url, "data:", 5) != 0
+            && !tilefinch_url_parse(response_url, &parsed))
         || !stylesheet_referrer_policy_valid(response_referrer_policy)) {
         return false;
     }
@@ -1254,6 +1323,80 @@ static uint64_t stylesheet_url_hash64(const char *url)
                * UINT64_C(1099511628211);
     }
     return hash;
+}
+
+static bool stylesheet_reference_is_data(const char **reference,
+                                         size_t *length)
+{
+    while (*length != 0 && isspace((unsigned char) **reference)) {
+        (*reference)++;
+        (*length)--;
+    }
+    return *length >= 5u && strncasecmp(*reference, "data:", 5) == 0;
+}
+
+/* Out of line for its buffer. */
+__attribute__((noinline)) bool stylesheet_resolve_reference(
+    const char *base_url, const char *reference, size_t length,
+    char output[STYLESHEET_REFERENCE_SIZE])
+{
+    if (base_url == NULL || reference == NULL) return false;
+    if (stylesheet_reference_is_data(&reference, &length)) {
+        if (length > STYLESHEET_DATA_URL_LIMIT) return false;
+        uint64_t hash = UINT64_C(1469598103934665603);
+        uint32_t second = 2166136261u;
+        for (size_t i = 0; i < length; i++) {
+            unsigned char byte = (unsigned char) reference[i];
+            hash = (hash ^ byte) * UINT64_C(1099511628211);
+            second = (second * 31u) + byte;
+        }
+        snprintf(output, STYLESHEET_REFERENCE_SIZE,
+                 "data:text/css,%zu-%016" PRIx64 "%08" PRIx32, length, hash,
+                 second);
+        return true;
+    }
+    char copy[2048];
+    if (length >= sizeof(copy)) return false;
+    memcpy(copy, reference, length);
+    copy[length] = '\0';
+    return fetch_resolve_url(base_url, copy, output,
+                             STYLESHEET_REFERENCE_SIZE);
+}
+
+/* The sheet a data: reference holds, for `pending` as a fresh response a
+   script may read (a data: response is the page's own). False when it is
+   malformed, not CSS, or does not fit. */
+static bool stylesheet_retain_data_url(
+    ResourceContext *context, PendingStylesheet *pending,
+    const char *reference, size_t length, size_t maximum)
+{
+    unsigned char *data = NULL;
+    size_t data_length = 0;
+    char media_type[128] = {0};
+    if (!stylesheet_reference_is_data(&reference, &length)
+        || data_url_decode(context->budget, reference, length, maximum, &data,
+                           &data_length, media_type, sizeof(media_type))
+               != DATA_URL_DECODED) {
+        return false;
+    }
+    BrowserSharedBody *body = data_length == 0
+        || !stylesheet_mime_matches(media_type) ? NULL
+        : browser_shared_body_take(context->budget, data, data_length);
+    if (body == NULL) budget_free(context->budget, data);
+    bool retained = stylesheet_mime_matches(media_type)
+        && pending_stylesheet_retain_response(
+               context, pending, body, data_length, pending->url, "");
+    browser_shared_body_release(body);
+    if (!retained) return false;
+    pending->resource_grant = (TilefinchResourceGrant) {
+        .destination = TILEFINCH_DESTINATION_STYLE,
+        .cors_validated = true,
+        .mime_validated = true
+    };
+    pending->resource_grant_valid = true;
+    snprintf(pending->content_type, sizeof(pending->content_type),
+             "text/css");
+    return true;
 }
 
 /* Some applications describe their bounded theme set with inert
@@ -1497,7 +1640,9 @@ static size_t matching_parenthesis(const char *text, size_t length,
 
 static bool load_stylesheet_url(ResourceContext *context, const char *url,
                                 unsigned depth,
-                                const StylesheetResponseProvenance *initiator);
+                                const StylesheetResponseProvenance *initiator,
+                                const char *reference,
+                                size_t reference_length);
 static bool load_stylesheet_imports(ResourceContext *context,
                                     const char *css, size_t length,
                                     const StylesheetResponseProvenance *sheet,
@@ -1650,8 +1795,8 @@ static bool stylesheet_parse_deferrable(const ResourceContext *context,
 
 static void stylesheet_prepare_large_source_options(
     ResourceContext *context, const char *css_data, size_t css_length,
-    size_t parse_cost, size_t rules_before, StyleSourceOptions *source,
-    bool *large_dropped_before)
+    size_t parse_cost, size_t rules_before, size_t pressure_rule_limit,
+    StyleSourceOptions *source, bool *large_dropped_before)
 {
     *large_dropped_before = context->sheet->large_source_rules_dropped;
     context->sheet->large_source_rules_dropped = false;
@@ -1689,6 +1834,15 @@ static void stylesheet_prepare_large_source_options(
                 ? SIZE_MAX
                 : source->rule_head_limit_end
                     + STYLESHEET_LARGE_SOURCE_SECONDARY_RULES;
+    if (pressure_rule_limit != 0) {
+        size_t end = stylesheet_estimate_add(rules_before,
+                                             pressure_rule_limit);
+        if (source->rule_limit_end > end) source->rule_limit_end = end;
+        if (source->rule_relevant_limit_end > end)
+            source->rule_relevant_limit_end = end;
+        if (source->rule_secondary_limit_end > end)
+            source->rule_secondary_limit_end = end;
+    }
     source->rule_priority_token_bloom =
         context->priority_token_bloom;
     source->rule_priority_token_bloom_words =
@@ -1856,21 +2010,30 @@ static bool apply_stylesheet_data(ResourceContext *context,
     size_t parse_cost = stylesheet_admitted_source_cost(
         (const char *) css_data, css_length);
     size_t source_length = css_length;
+    size_t pressure_rule_limit = 0;
     if (!stylesheet_parse_admitted(context, css_length, parse_cost)) {
         /* Memory may have admitted the response above its ordinary file
            cap. Once that room is gone, degradation must obey the cap too. */
         size_t bounded_length = css_length < context->maximum_single_bytes
             ? css_length : context->maximum_single_bytes;
-        size_t kept = stylesheet_pressure_prefix(
-            context, (const char *) css_data, bounded_length);
-        if (kept == SIZE_MAX) return false;
-        if (kept == 0) {
-            context->stats->skipped_pressure++;
-            return true;
+        size_t kept = 0;
+        if (bounded_length >= STYLESHEET_LARGE_SOURCE_BYTES)
+            pressure_rule_limit = stylesheet_pressure_rule_limit(
+                context, (const char *) css_data, bounded_length, &kept,
+                &parse_cost);
+        if (pressure_rule_limit == SIZE_MAX) return false;
+        if (pressure_rule_limit == 0) {
+            kept = stylesheet_pressure_prefix(
+                context, (const char *) css_data, bounded_length);
+            if (kept == SIZE_MAX) return false;
+            if (kept == 0) {
+                context->stats->skipped_pressure++;
+                return true;
+            }
+            parse_cost = stylesheet_admitted_source_cost(
+                (const char *) css_data, kept);
         }
         css_length = kept;
-        parse_cost = stylesheet_admitted_source_cost(
-            (const char *) css_data, css_length);
     }
     if (css_length < source_length)
         stylesheet_note_truncated(context, resolved, source_length, css_length);
@@ -1918,7 +2081,8 @@ static bool apply_stylesheet_data(ResourceContext *context,
     if (large_source) {
         stylesheet_prepare_large_source_options(
             context, (const char *) css_data, css_length, parse_cost,
-            rules_before, &source, &large_dropped_before);
+            rules_before, pressure_rule_limit, &source,
+            &large_dropped_before);
     }
     bool fragment_eligible = parsed && css_length != 0
         && context->session != NULL
@@ -2146,8 +2310,7 @@ static bool load_import_statement(ResourceContext *context,
         consumed = end < length ? end + 1 : end;
     }
     trim_span(&reference, &reference_length);
-    if (reference == NULL || reference_length == 0
-        || reference_length >= 2048) {
+    if (reference == NULL || reference_length == 0) {
         context->stats->failed++;
         return true;
     }
@@ -2198,17 +2361,15 @@ static bool load_import_statement(ResourceContext *context,
         context->stats->imports_skipped_depth++;
         return true;
     }
-    char reference_copy[2048];
-    memcpy(reference_copy, reference, reference_length);
-    reference_copy[reference_length] = '\0';
-    char resolved[4096];
-    if (!fetch_resolve_url(sheet->response_url, reference_copy, resolved,
-                           sizeof(resolved))) {
+    char resolved[STYLESHEET_REFERENCE_SIZE];
+    if (!stylesheet_resolve_reference(sheet->response_url, reference,
+                                      reference_length, resolved)) {
         context->stats->failed++;
         return true;
     }
     size_t loaded_before = context->stats->loaded;
-    if (!load_stylesheet_url(context, resolved, depth + 1, sheet)) {
+    if (!load_stylesheet_url(context, resolved, depth + 1, sheet, reference,
+                             reference_length)) {
         return false;
     }
     if (context->stats->loaded > loaded_before) {
@@ -2294,7 +2455,8 @@ static bool stylesheet_count_available(ResourceContext *context,
 
 static bool load_stylesheet_url(
     ResourceContext *context, const char *resolved, unsigned depth,
-    const StylesheetResponseProvenance *initiator)
+    const StylesheetResponseProvenance *initiator, const char *reference,
+    size_t reference_length)
 {
     if (initiator == NULL || !initiator->known
         || initiator->response_url == NULL
@@ -2398,6 +2560,34 @@ static bool load_stylesheet_url(
         return true;
     }
     context->stats->attempted++;
+    if (stylesheet_reference_is_data(&reference, &reference_length)) {
+        PendingStylesheet held = {.url = (char *) resolved};
+        if (!stylesheet_retain_data_url(context, &held, reference,
+                                        reference_length, maximum)) {
+            context->stats->failed++;
+            document_resource_record_failure(
+                context, resolved, NULL, NULL, true);
+            return true;
+        }
+        StylesheetResponseProvenance own = {
+            .response_url = held.retained_response_url,
+            .known = true
+        };
+        BrowserSharedBody *body = held.retained_body;
+        size_t length = body == NULL ? 0 : body->length;
+        bool applied = false;
+        bool parsed = apply_stylesheet_data(
+            context, resolved, &own, body == NULL ? NULL : body->data, length,
+            depth, NULL, true, body, &request_context, &held.resource_grant,
+            false, &applied);
+        if (parsed)
+            document_resource_record_loaded(
+                context, resolved, NULL, &own, body, length, applied, false,
+                false, TILEFINCH_CREDENTIALS_INCLUDE, &held.resource_grant,
+                NULL);
+        pending_stylesheet_release(context, &held);
+        return parsed;
+    }
     const BrowserCacheEntry *cached = NULL;
     BrowserCacheStatus cache_status = context->session == NULL
         || content_blocker_would_block(
@@ -2813,6 +3003,7 @@ static bool flush_stylesheet_batch(ResourceContext *context)
             bool integrity_present = integrity != NULL
                 && integrity_length != 0;
             if (integrity_present && !pending->cors
+                && strncmp(provenance.response_url, "data:", 5) != 0
                 && !tilefinch_url_same_origin(
                        context->document_url, provenance.response_url)) {
                 context->stats->failed++;
@@ -2935,6 +3126,16 @@ static bool flush_stylesheet_batch(ResourceContext *context)
     return parsed;
 }
 
+/* By its attribute, or by its sheet's `disabled`. */
+static bool stylesheet_link_disabled(lxb_dom_node_t *node)
+{
+    return lxb_dom_element_has_attribute(
+               lxb_dom_interface_element(node),
+               (const lxb_char_t *) STYLESHEET_INPUT_DISABLED,
+               sizeof(STYLESHEET_INPUT_DISABLED) - 1u)
+        || document_cssom_sheet_disabled(node);
+}
+
 static bool queue_stylesheet_link(ResourceContext *context,
                                   lxb_dom_node_t *node)
 {
@@ -2943,11 +3144,7 @@ static bool queue_stylesheet_link(ResourceContext *context,
         node, STYLESHEET_INPUT_REL, &rel_length);
     if (rel == NULL) return true;
     bool stylesheet = token_contains(rel, rel_length, "stylesheet");
-    if (stylesheet && lxb_dom_element_has_attribute(
-            lxb_dom_interface_element(node),
-            (const lxb_char_t *) STYLESHEET_INPUT_DISABLED,
-            sizeof(STYLESHEET_INPUT_DISABLED) - 1u))
-        return true;
+    if (stylesheet && stylesheet_link_disabled(node)) return true;
     if (!stylesheet) {
         size_t as_length = 0;
         const char *as = document_attribute(node, "as", &as_length);
@@ -2981,7 +3178,11 @@ static bool queue_stylesheet_link(ResourceContext *context,
     size_t href_length = 0;
     const char *href = document_attribute(
         node, STYLESHEET_INPUT_HREF, &href_length);
-    if (href == NULL || href_length >= 2048) {
+    const char *link_reference = href;
+    size_t link_length = href_length;
+    const bool data = href != NULL
+        && stylesheet_reference_is_data(&link_reference, &link_length);
+    if (href == NULL || (!data && href_length >= 2048)) {
         size_t theme_length = 0, alternate_length = 0;
         const char *theme = document_attribute(
             node, STYLESHEET_INPUT_THEME, &theme_length);
@@ -2995,12 +3196,9 @@ static bool queue_stylesheet_link(ResourceContext *context,
         }
         return true;
     }
-    char reference[2048];
-    memcpy(reference, href, href_length);
-    reference[href_length] = '\0';
-    char resolved[4096];
-    if (!fetch_resolve_url(context->base_url, reference, resolved,
-                           sizeof(resolved))) {
+    char resolved[STYLESHEET_REFERENCE_SIZE];
+    if (!stylesheet_resolve_reference(context->base_url, href, href_length,
+                                      resolved)) {
         context->stats->failed++;
         return true;
     }
@@ -3138,7 +3336,7 @@ static bool queue_stylesheet_link(ResourceContext *context,
     TilefinchRequestContext request_context = stylesheet_request_context(
         context, resolved, pending->cors, pending->credentials);
     request_context.csp_grant = csp_grant;
-    if (integrity_present
+    if (integrity_present && !data
         && !tilefinch_url_same_origin(context->document_url, resolved)
         && !pending->cors) {
         context->stats->failed++;
@@ -3196,6 +3394,20 @@ static bool queue_stylesheet_link(ResourceContext *context,
             return true;
         }
         browser_shared_body_release(temporary);
+    }
+    if (data) {
+        (*attempted)++;
+        if (!stylesheet_retain_data_url(context, pending, href, href_length,
+                                        maximum)) {
+            context->stats->failed++;
+            if (stylesheet)
+                document_resource_record_failure(
+                    context, resolved, NULL, NULL, true);
+            pending_stylesheet_release(context, pending);
+            return true;
+        }
+        context->pending_count++;
+        return true;
     }
     const BrowserCacheEntry *cached = NULL;
     BrowserCacheStatus cache_status = context->session == NULL
@@ -3279,6 +3491,14 @@ static bool process_stylesheet_node(
     if (document_element_name_is(node, "style")) {
         if (!tilefinch_csp_allows_inline_style(
                 context->content_security_policy, node)) return true;
+        if (!stylesheet_style_element_applies(context->sheet, node)) {
+            /* Sheets are noted in document order, the waiting <link>s
+               before this one included. */
+            if (!flush_stylesheet_batch(context)) return false;
+            if (context->halted) return true;
+            stylesheet_note_style_element(context->sheet, node);
+            return true;
+        }
         size_t override_length = 0;
         const char *override = document_cssom_sheet_text(node, &override_length);
         size_t inline_bytes = 0;
@@ -3307,6 +3527,9 @@ static bool process_stylesheet_node(
            cascade. */
         if (!flush_stylesheet_batch(context)) return false;
         if (context->halted) return true;
+        /* Its imported rules are its own: the order recorded for it starts
+           with them. */
+        stylesheet_note_style_element(context->sheet, node);
         StylesheetResponseProvenance inline_sheet = {
             .response_url = context->base_url,
             .known = true
@@ -3334,7 +3557,6 @@ static bool process_stylesheet_node(
                 node->first_child, &css_length);
             if (css != NULL && stylesheet_parse_deferrable(
                     context, 0, css_length)) {
-                stylesheet_note_style_source(context->sheet, node);
                 size_t rules_before = context->sheet->count;
                 size_t variables_before = context->sheet->variable_count;
                 lxb_dom_node_t *previous_element =
@@ -3441,18 +3663,14 @@ static bool reserve_applied_links(ResourceContext *context, lxb_dom_node_t *node
             const char *media = document_attribute(
                 node, STYLESHEET_INPUT_MEDIA, &media_length);
             if (rel != NULL && token_contains(rel, rel_length, "stylesheet")
-                && !lxb_dom_element_has_attribute(lxb_dom_interface_element(node),
-                       (const lxb_char_t *) STYLESHEET_INPUT_DISABLED,
-                       sizeof(STYLESHEET_INPUT_DISABLED) - 1u)
-                && href != NULL && href_length < 2048u
+                && !stylesheet_link_disabled(node)
+                && href != NULL
                 && (media == NULL || media_length == 0u
                     || stylesheet_media_matches_for_parse(
                            context->sheet, media, media_length))) {
-                char reference[2048], resolved[4096];
-                memcpy(reference, href, href_length);
-                reference[href_length] = '\0';
-                if (fetch_resolve_url(context->base_url, reference, resolved,
-                                      sizeof(resolved))) {
+                char resolved[STYLESHEET_REFERENCE_SIZE];
+                if (stylesheet_resolve_reference(context->base_url, href,
+                                                 href_length, resolved)) {
                     StylesheetDocumentResource *entry = document_resource_find(
                         context->document_resources, resolved);
                     if (entry != NULL && entry->rules_applied
@@ -4273,14 +4491,10 @@ bool stylesheet_document_resources_link_applied(
     const StylesheetDocumentResources *resources, const char *base_url,
     const char *href, size_t href_length)
 {
-    if (resources == NULL || href == NULL || base_url == NULL
-        || href_length >= 2048) return false;
-    char reference[2048];
-    memcpy(reference, href, href_length);
-    reference[href_length] = '\0';
-    char resolved[4096];
-    if (!fetch_resolve_url(base_url, reference, resolved,
-                           sizeof(resolved))) return false;
+    char resolved[STYLESHEET_REFERENCE_SIZE];
+    if (resources == NULL
+        || !stylesheet_resolve_reference(base_url, href, href_length,
+                                         resolved)) return false;
     for (size_t i = 0; i < resources->count; i++) {
         const StylesheetDocumentResource *entry = &resources->items[i];
         if (entry->url != NULL && strcmp(entry->url, resolved) == 0) {
@@ -4295,15 +4509,9 @@ StylesheetDocumentResourceState stylesheet_document_resources_link_state(
     const char *href, size_t href_length)
 {
     if (href == NULL) return STYLESHEET_DOCUMENT_RESOURCE_EMPTY;
-    if (base_url == NULL || href_length >= 2048) {
-        return STYLESHEET_DOCUMENT_RESOURCE_TERMINAL_FAILURE;
-    }
-    char reference[2048];
-    memcpy(reference, href, href_length);
-    reference[href_length] = '\0';
-    char resolved[4096];
-    if (!fetch_resolve_url(base_url, reference, resolved,
-                           sizeof(resolved))) {
+    char resolved[STYLESHEET_REFERENCE_SIZE];
+    if (!stylesheet_resolve_reference(base_url, href, href_length,
+                                      resolved)) {
         return STYLESHEET_DOCUMENT_RESOURCE_TERMINAL_FAILURE;
     }
     if (resources == NULL) return STYLESHEET_DOCUMENT_RESOURCE_EMPTY;

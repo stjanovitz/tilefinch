@@ -4,6 +4,7 @@
 
 #include "style_budget_category.h"
 #include "style_internal.h"
+#include "clip_shape.h"
 #include "tilefinch_compiler.h"
 
 #include <math.h>
@@ -61,6 +62,91 @@ static bool parse_empty_clip_rect(const Stylesheet *sheet,
         || (!automatic[0] && !automatic[2]
             && coordinates[2] <= coordinates[0]);
     return true;
+}
+
+/* The quick test for style_separate_signed_numbers, which decides. */
+bool style_value_has_joined_sign(const char *text, size_t length)
+{
+    for (size_t at = 1; at + 1 < length; at++) {
+        if (text[at] != '-' && text[at] != '+') continue;
+        unsigned char before = (unsigned char) text[at - 1];
+        unsigned char after = (unsigned char) text[at + 1];
+        if ((isdigit(before) || before == '%' || before == ')')
+            && (isdigit(after) || after == '.')) return true;
+    }
+    return false;
+}
+
+/* A sign that starts a number right after a plain number, a percentage or a
+   closing parenthesis, as minified values write it: `0-3px` is `0 -3px`.
+   After a unit it is not one (`1px-3px` is a single, unknown dimension).
+   Copies `text` with a space before each such sign; returns the length, or
+   0 when there is none or the copy does not fit. */
+size_t style_separate_signed_numbers(const char *text, size_t length,
+                                     char *output, size_t capacity)
+{
+    size_t written = 0, separated = 0;
+    bool plain = false;
+    for (size_t at = 0; at < length;) {
+        size_t start = at;
+        bool number = plain;
+        plain = false;
+        char c = text[at];
+        size_t digits = at + (c == '-' || c == '+');
+        if (c == '\'' || c == '"') {
+            for (at++; at < length && text[at] != c; at++)
+                if (text[at] == '\\') at++;
+            at++;
+        } else if (digits < length
+                   && (isdigit((unsigned char) text[digits])
+                       || (text[digits] == '.' && digits + 1 < length
+                           && isdigit((unsigned char) text[digits + 1])))) {
+            if (number && digits != at) {
+                if (written + 1 >= capacity) return 0;
+                output[written++] = ' ';
+                separated++;
+            }
+            at = digits;
+            while (at < length && isdigit((unsigned char) text[at])) at++;
+            if (at + 1 < length && text[at] == '.'
+                && isdigit((unsigned char) text[at + 1]))
+                for (at++; at < length
+                         && isdigit((unsigned char) text[at]);) at++;
+            size_t power = at + 1;
+            if (power < length && (text[power] == '-' || text[power] == '+'))
+                power++;
+            if (power < length && (text[at] | 0x20) == 'e'
+                && isdigit((unsigned char) text[power]))
+                for (at = power; at < length
+                         && isdigit((unsigned char) text[at]);) at++;
+            plain = true;
+            if (at < length && text[at] == '%') at++;
+            else if (at < length
+                     && (name_character(text[at]) || text[at] == '\\')
+                     && (text[at] != '-' || (at + 1 < length
+                         && !isdigit((unsigned char) text[at + 1])
+                         && text[at + 1] != '.')))
+                plain = false;
+        }
+        if (at == start || (!plain && at > start && c != '\'' && c != '"')) {
+            /* A name, or a number's unit. */
+            size_t name = at;
+            while (at < length && (name_character(text[at])
+                                   || text[at] == '\\'))
+                at += text[at] == '\\' ? 2u : 1u;
+            if (at == name + 3 && at < length && text[at] == '('
+                && span_case_equal(text + name, 3, "url"))
+                while (at < length && text[at] != ')') at++;
+            if (at == start) plain = text[at++] == ')';
+        }
+        if (at > length) at = length;
+        if (written + (at - start) >= capacity) return 0;
+        memcpy(output + written, text + start, at - start);
+        written += at - start;
+    }
+    if (separated == 0) return 0;
+    output[written] = '\0';
+    return written;
 }
 
 size_t declaration_value_length(const char *value, size_t length)

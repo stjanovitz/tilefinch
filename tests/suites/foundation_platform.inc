@@ -2343,7 +2343,10 @@ static bool test_youtube_lite_document_builder(Budget *layout_budget)
                != NULL;
     bool compact_thumb_css = strstr(document.html,
                   ".compact-results .thumb-wrap{width:106px;height:60px}")
-               != NULL;
+               != NULL
+        /* A 106x60 box needs no more than YouTube's smallest picture. */
+        && strstr(document.html, "i.ytimg.com/vi/abc_DEF-123/default.jpg\"") != NULL
+        && strstr(document.html, "mqdefault") == NULL;
     bool compact_hide_css = strstr(document.html,
                   ".compact-results .snippet{display:none}") != NULL;
     bool compact_duration_overlay = strstr(document.html,
@@ -2768,6 +2771,9 @@ static int test_foundation(void)
     CHECK(test_inline_svg_use_ids_resolve_once(&budget));
     CHECK(test_external_svg_symbol_use_resource(&budget));
     CHECK(test_external_svg_sprite_indexed_once(&budget));
+    CHECK(test_svg_inherits_outer_presentation(&budget));
+    CHECK(test_external_svg_file_icons(&budget));
+    CHECK(test_inline_svg_placement_styles(&budget));
     CHECK(test_compact_adopted_sheet_indices(&budget));
     CHECK(test_stylesheet_shared_cache_body(&budget));
     CHECK(test_stylesheet_transient_retry_recovers(&budget));
@@ -4029,6 +4035,23 @@ static int test_foundation(void)
           && strstr(recovered_tab_bar_body, "Home") != NULL
           && strstr(recovered_tab_bar_body, "Search") != NULL);
     document_destroy(&recovered_tab_bar_document);
+
+    /* Navigation ahead of the main content is the page's own top bar, so a
+       second one is not added above it. */
+    static const char authored_top_bar_page[] =
+        "<!doctype html><title>News</title>"
+        "<meta property=og:site_name content='News'>"
+        "<body><div><nav aria-label=Primary><a href=/access>Access</a>"
+        "<a href=/><svg></svg></a></nav></div>"
+        "<main><h1>Today</h1><nav><a href=/one>One</a><a href=/two>Two</a>"
+        "</nav></main></body>";
+    PocDocument authored_top_bar_document = {0};
+    CHECK(document_parse(&authored_top_bar_document, &budget,
+                         authored_top_bar_page,
+                         sizeof(authored_top_bar_page) - 1u, 19)
+          && !document_install_static_shell_fallback(
+              &authored_top_bar_document, NULL, NULL));
+    document_destroy(&authored_top_bar_document);
 
     static const char ordinary_navigation_page[] =
         "<!doctype html><title>Article</title><body><main><h1>Article</h1>"

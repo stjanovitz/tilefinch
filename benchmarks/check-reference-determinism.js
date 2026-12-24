@@ -78,7 +78,7 @@ function validateReplayEnvironment(environment) {
       || environment.rng_version !== RNG_CONTRACT
       || environment.seed_source !== SEED_SOURCE
       || environment.intl_surface !== INTL_CONTRACT
-      || environment.performance_entries !== "normalized-empty-v1"
+      || environment.performance_entries !== "normalized-navigation-v2"
       || environment.document_timeline !== CLOCK_CONTRACT
       || environment.animation_frame !== CLOCK_CONTRACT) {
     throw new DeterminismError("capture replay environment contract is unsupported");

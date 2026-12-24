@@ -9,8 +9,7 @@
 /* Whether `text` holds "animation" in any ASCII case. Every declaration
    name the motion scan keeps contains it, so a rule without it is skipped
    in one byte pass instead of a declaration-by-declaration parse. */
-static bool stylesheet_text_mentions_animation(const char *text,
-                                               size_t length)
+bool stylesheet_text_mentions_animation(const char *text, size_t length)
 {
     static const char rest[] = "nimation";
     for (size_t at = 0; length >= 9u && at <= length - 9u; at++) {
@@ -27,8 +26,6 @@ static bool stylesheet_text_mentions_animation(const char *text,
    animated style rules it keeps. Past any of them it is bounded out. */
 #define STYLE_MOTION_CSS_MAXIMUM_BYTES (64u * 1024u)
 #define STYLE_MOTION_CSS_MAXIMUM_RULE_BYTES 4096u
-#define STYLE_MOTION_CSS_MAXIMUM_KEYFRAMES 16u
-#define STYLE_MOTION_CSS_MAXIMUM_RULES 128u
 
 /* Optional scheduler metadata. Refusal leaves ordinary styling intact and
    the bootstrap can still discover inline motion from the DOM. Anything
@@ -45,7 +42,11 @@ static void stylesheet_note_motion_source(
         || sheet->motion_css_bounded_out
         || sheet->source.motion_source_blocked
         || sheet->parsing_scoped_source
-        || sheet->current_container_query != 0) return;
+        || sheet->current_container_query != 0) {
+        if (keyframes && !sheet->parsing_adopted_sheet)
+            sheet->motion_keyframes_untracked = true;
+        return;
+    }
     if (!keyframes && !stylesheet_text_mentions_animation(body, body_length))
         return;
     char declarations[maximum_rule_bytes];
@@ -121,6 +122,17 @@ static void stylesheet_note_motion_source(
     memcpy(out + header_length + 1u, body, body_length);
     out[header_length + body_length + 1u] = '}';
     out[header_length + body_length + 2u] = '\n';
+    /* A plain <style>'s first piece numbers it; with the numbers used up,
+       only a rebuild takes it out. */
+    uint8_t *plain = sheet->motion_source_known
+        ? &sheet->style_source_plain[sheet->style_source_count - 1u] : NULL;
+    if (plain != NULL && *plain == 1u)
+        *plain = sheet->motion_source_last == UINT8_MAX - 1u
+            ? 0 : ++sheet->motion_source_last + 1u;
+    size_t chunk = (size_t) sheet->motion_css_rules
+        + sheet->motion_css_keyframes;
+    sheet->motion_css_lengths[chunk] = (uint16_t) added;
+    sheet->motion_css_sources[chunk] = plain == NULL ? 0 : *plain;
     sheet->motion_css_length += added;
     sheet->motion_css[sheet->motion_css_length] = '\0';
     if (keyframes) sheet->motion_css_keyframes++;
@@ -715,7 +727,8 @@ static bool sparse_supports_scale(
     memcpy(text, value, value_length);
     text[value_length] = '\0';
     uint16_t scale = 0;
-    return style_scale_value_q14(text, &scale);
+    bool mirror[2];
+    return style_scale_value_q14(text, &scale, mirror);
 }
 
 static bool sparse_supports_rotate(
@@ -727,7 +740,9 @@ static bool sparse_supports_rotate(
     memcpy(text, value, value_length);
     text[value_length] = '\0';
     uint8_t quadrants = 0;
-    return style_rotate_value_quadrants(text, &quadrants);
+    int16_t rotation = 0;
+    return style_rotate_value_quadrants(text, &quadrants)
+        || style_rotate_value_q6(text, &rotation);
 }
 
 static bool sparse_supports_cursor(
@@ -965,6 +980,18 @@ static bool sparse_supports_column_gap(
     return span_case_equal(value, value_length, "normal")
         || retained_presentation_length(
             sheet, value, value_length, false);
+}
+
+/* The longhands take one part of what the shorthand takes. */
+static bool sparse_supports_column_rule(
+    Stylesheet *sheet, const char *value, size_t value_length)
+{
+    int width = 0;
+    uint32_t color = 0;
+    uint8_t alpha = 255;
+    unsigned line_style = 0;
+    return style_parse_border(sheet, value, value_length, &width, &color,
+                              &alpha, &line_style, 1u) != 0;
 }
 
 /* A count, a width, or one of each in either order. */
@@ -1417,7 +1444,7 @@ static bool supports_selector_pseudo(const char *name, size_t length)
         "last-child", "last-of-type", "link", "modal", "not", "nth-child",
         "nth-last-child", "nth-last-of-type", "nth-of-type", "only-child",
         "only-of-type", "open", "optional", "popover-open", "required",
-        "root", "visited", "where", "-moz-any", "-webkit-any", "host",
+        "root", "scope", "visited", "where", "-moz-any", "-webkit-any", "host",
         "before", "after", "placeholder", "marker"
     };
     for (size_t i = 0; i < sizeof(supported) / sizeof(supported[0]); i++) {
@@ -2200,6 +2227,36 @@ static bool web_font_normal_style(const char *text, size_t length)
     return angles[0] <= 0.0 && angles[1] >= 0.0;
 }
 
+/* Remember `family` as another name for the first built-in face its local()
+   sources name. Sites declare their fallback faces this way. */
+static bool register_local_font(StyleWebFonts *fonts, const char *family,
+                                const char *text, size_t length)
+{
+    for (size_t i = 0; i < fonts->local_count; i++)
+        if (strcmp(fonts->locals[i].name, family) == 0) return true;
+    if (fonts->local_count == STYLE_LOCAL_FONT_LIMIT) return false;
+    for (size_t at = 0; at + 6u < length; at++) {
+        if (strncasecmp(text + at, "local(", 6) != 0) continue;
+        const char *name = text + at + 6u;
+        size_t size = 0;
+        while (size < length - at - 6u && name[size] != ')') size++;
+        trim(&name, &size);
+        if (size >= 2u && (*name == '"' || *name == '\'')
+            && name[size - 1u] == *name) {
+            name++;
+            size -= 2u;
+        }
+        if (size > 5u && strncasecmp(name + size - 5u, " bold", 5) == 0)
+            size -= 5u;
+        StyleLocalFont *local = &fonts->locals[fonts->local_count];
+        if (!style_platform_font_family(name, size, &local->family)) continue;
+        memcpy(local->name, family, strlen(family) + 1u);
+        fonts->local_count++;
+        return true;
+    }
+    return false;
+}
+
 static void register_font_face(Stylesheet *sheet, const char *declarations,
                                size_t length, const char *source_base_url,
                                const char *source_referrer_policy)
@@ -2265,7 +2322,8 @@ static void register_font_face(Stylesheet *sheet, const char *declarations,
     size_t source_count = web_font_sources(sheet, source_value, source_length,
                                            references);
     if (source_count == 0) {
-        fonts->stats.unsupported_sources++;
+        if (!register_local_font(fonts, family, source_value, source_length))
+            fonts->stats.unsupported_sources++;
         return;
     }
     size_t family_slot = fonts->family_count;
@@ -2311,6 +2369,10 @@ static void register_font_face(Stylesheet *sheet, const char *declarations,
     uint8_t text_priority = 0;
     for (uint64_t shared = unicode_pages & demanded_pages; shared != 0;
          shared &= shared - 1u) text_priority++;
+    /* One face loads one file. The one with most of the text comes before
+       any that shares more pages through a few symbols or accents. */
+    if (unicode_pages & (UINT64_C(1) << (sheet->font_primary_page & 63u)))
+        text_priority += 64u;
     for (size_t source = 0; source < source_count; source++) {
         bool duplicate = false;
         for (size_t i = 0; i < destination->source_count; i++) {
@@ -2540,6 +2602,178 @@ static bool nested_selector_expand_one(const char *parent,
     return quote == 0 && square == 0;
 }
 
+/* Keeps the subject of a selector out of what the scope's limit holds. */
+static bool scope_limit_apply(const StyleCssParseContext *context,
+                              char output[STYLE_SELECTOR_CAPACITY])
+{
+    if (context->scope_limit == NULL) return true;
+    /* The limit is a condition on the subject, after its type selector. */
+    size_t total = strlen(output), at = 0;
+    char combinator = 0;
+    at = style_selector_last_combinator(output, total, &at, &combinator)
+        ? at + 1u : 0;
+    while (at < total && isspace((unsigned char) output[at])) at++;
+    while (at < total && output[at] != ':' && output[at] != '.'
+           && output[at] != '#' && output[at] != '[')
+        at += output[at] == '\\' ? 2u : 1u;
+    if (at > total) return false;
+    char tail[STYLE_SELECTOR_CAPACITY];
+    memcpy(tail, output + at, total - at + 1u);
+    int written = snprintf(output + at, STYLE_SELECTOR_CAPACITY - at,
+        ":where(" STYLE_SCOPE_LIMIT_MARK "%s,%s,%s *,%s *)%s",
+        context->scope_start, context->scope_limit, context->scope_start,
+        context->scope_limit, tail);
+    return written > 0 && (size_t) written < STYLE_SELECTOR_CAPACITY - at;
+}
+
+/* Writes one selector of an @scope block as a plain one: `&` and `:scope`
+   are the scope's start, and a selector with neither is a descendant of it
+   (CSS Cascade 6, 2.5). Only `:scope` weighs anything. False if the result
+   does not fit. */
+static bool scope_selector_expand(const StyleCssParseContext *context,
+                                  const char *item, size_t length,
+                                  char output[STYLE_SELECTOR_CAPACITY])
+{
+    static const char scope_class[] = "&:not(.-tilefinch-scope)";
+    char child[STYLE_SELECTOR_CAPACITY];
+    size_t used = 0;
+    trim(&item, &length);
+    for (size_t at = 0; at < length;) {
+        const char *piece = item + at;
+        size_t piece_length = 1, consumed = 1;
+        if (item[at] == ':' && length - at >= 6u
+            && strncasecmp(item + at, ":scope", 6) == 0
+            && (at + 6u == length
+                || !(isalnum((unsigned char) item[at + 6u])
+                     || item[at + 6u] == '-' || item[at + 6u] == '_'))) {
+            piece = scope_class;
+            piece_length = sizeof(scope_class) - 1u;
+            consumed = 6u;
+        } else if (item[at] == '\\' && at + 1u < length) {
+            piece_length = consumed = 2u;
+        }
+        if (used + piece_length >= sizeof(child)) return false;
+        memcpy(child + used, piece, piece_length);
+        used += piece_length;
+        at += consumed;
+    }
+    if (!nested_selector_expand_one(
+            context->scope_start, strlen(context->scope_start), child, used,
+            output)) return false;
+    return scope_limit_apply(context, output);
+}
+
+/* The list as `:where(...)`, each item written for the enclosing scope. */
+static bool scope_boundary(const StyleCssParseContext *context,
+                           const char *list, size_t length,
+                           char output[STYLE_SELECTOR_CAPACITY])
+{
+    size_t used = (size_t) snprintf(output, STYLE_SELECTOR_CAPACITY, ":where(");
+    for (size_t at = 0; at < length;) {
+        size_t end = css_selector_item_end(list, length, at);
+        char one[STYLE_SELECTOR_CAPACITY];
+        const char *item = list + at;
+        size_t item_length = end - at;
+        trim(&item, &item_length);
+        if (context->scope_start != NULL) {
+            if (!scope_selector_expand(context, item, item_length, one))
+                return false;
+            item = one;
+            item_length = strlen(one);
+        }
+        if (item_length == 0
+            || used + item_length + 3u > STYLE_SELECTOR_CAPACITY) return false;
+        if (at != 0) output[used++] = ',';
+        memcpy(output + used, item, item_length);
+        used += item_length;
+        at = end + (end < length);
+    }
+    memcpy(output + used, ")", 2);
+    return length != 0;
+}
+
+/* `(start) to (limit)`. A scope without a start is rooted at the style
+   element's parent, which no selector names: its rules are left out, as is
+   anything too long for a selector. */
+static bool scope_prelude(StyleCssParseContext *context, const char *text,
+                          size_t length, char start[STYLE_SELECTOR_CAPACITY],
+                          char limit[STYLE_SELECTOR_CAPACITY], bool *limited)
+{
+    trim(&text, &length);
+    *limited = false;
+    size_t close = css_function_close(text, length, 0);
+    if (length == 0 || text[0] != '(' || close >= length
+        || !scope_boundary(context, text + 1, close - 1u, start)) return false;
+    text += close + 1u;
+    length -= close + 1u;
+    trim(&text, &length);
+    if (length == 0) return true;
+    if (length < 4u || strncasecmp(text, "to", 2) != 0) return false;
+    text += 2;
+    length -= 2u;
+    trim(&text, &length);
+    close = css_function_close(text, length, 0);
+    if (length == 0 || text[0] != '(' || close + 1u != length) return false;
+    StyleCssParseContext inner = {.scope_start = start};
+    *limited = true;
+    return scope_boundary(&inner, text + 1, close - 1u, limit);
+}
+
+static bool parse_nested_style_block(StyleCssParseContext *context,
+                                     const char *css,
+                                     size_t begin, size_t end,
+                                     const char *selectors,
+                                     size_t selector_length,
+                                     unsigned depth);
+
+/* A style rule of an @scope block, one selector at a time. */
+__attribute__((noinline))
+static bool parse_scoped_style_block(StyleCssParseContext *context,
+                                     const char *css, size_t begin,
+                                     size_t end, const char *selectors,
+                                     size_t selector_length, unsigned depth)
+{
+    for (size_t at = 0; at < selector_length;) {
+        size_t item_end = css_selector_item_end(selectors, selector_length, at);
+        char one[STYLE_SELECTOR_CAPACITY];
+        if (scope_selector_expand(context, selectors + at, item_end - at, one)
+            && !parse_nested_style_block(context, css, begin, end, one,
+                                         strlen(one), depth)) return false;
+        at = item_end + (item_end < selector_length);
+    }
+    return true;
+}
+
+static bool parse_css_range_nested(StyleCssParseContext *context,
+                                   const char *css,
+                                   size_t begin, size_t length,
+                                   unsigned depth, bool font_faces_allowed);
+
+__attribute__((noinline))
+static bool parse_scope_block(StyleCssParseContext *context, const char *css,
+                              size_t begin, size_t end, const char *prelude,
+                              size_t prelude_length, unsigned depth)
+{
+    char start[STYLE_SELECTOR_CAPACITY], limit[STYLE_SELECTOR_CAPACITY];
+    bool limited = false;
+    if (!scope_prelude(context, prelude, prelude_length, start, limit,
+                       &limited)) return true;
+    const char *outer_start = context->scope_start;
+    const char *outer_limit = context->scope_limit;
+    context->scope_start = start;
+    context->scope_limit = limited ? limit : NULL;
+    /* The rules replayed from a parsed IR would lose their proximity. */
+    style_parsed_ir_builder_disqualify(context);
+    /* A resumed parse would come back without the scope. */
+    context->unsplittable_depth++;
+    bool parsed = parse_css_range_nested(context, css, begin, end, depth,
+                                         false);
+    context->unsplittable_depth--;
+    context->scope_start = outer_start;
+    context->scope_limit = outer_limit;
+    return parsed;
+}
+
 static bool css_header_is_keyframes(const char *header, size_t length)
 {
     const char *name = NULL;
@@ -2707,6 +2941,10 @@ static bool parse_nested_style_block(StyleCssParseContext *context,
                                header + child_at, child_end - child_at, one)) {
                         return false;
                     }
+                    if (!scope_limit_apply(context, one)) {
+                        child_at = child_end + (child_end < header_length);
+                        continue;
+                    }
                     size_t one_length = strlen(one);
                     if (expanded_length + one_length
                             + (expanded_length != 0) + 1
@@ -2826,9 +3064,16 @@ static bool parse_css_range_nested(StyleCssParseContext *context,
         const char *condition = NULL;
         size_t condition_length = 0;
         if (header_length != 0 && header[0] != '@') {
-            if (parse_style_rules && !parse_nested_style_block(
-                    context, css, brace + 1, close, header,
-                    header_length, depth + 1)) return false;
+            if (parse_style_rules
+                && !(context->scope_start != NULL
+                     ? parse_scoped_style_block : parse_nested_style_block)(
+                        context, css, brace + 1, close, header,
+                        header_length, depth + 1)) return false;
+        } else if (parse_style_rules
+                   && css_header_rule(header, header_length, "@scope",
+                                      &condition, &condition_length)) {
+            if (!parse_scope_block(context, css, brace + 1, close, condition,
+                                   condition_length, depth + 1)) return false;
         } else if (font_faces_allowed && context->discover_font_faces
             && css_header_rule(header, header_length, "@font-face",
                                &condition, &condition_length)) {
@@ -3180,6 +3425,19 @@ bool style_css_parse_context_finish(StyleCssParseContext *context)
     return completed;
 }
 
+bool stylesheet_style_element_applies(Stylesheet *sheet,
+                                      lxb_dom_node_t *element)
+{
+    size_t length = 0;
+    const char *type = document_attribute(element, "type", &length);
+    if (type != NULL && length != 0
+        && !(length == 8u && strncasecmp(type, "text/css", 8u) == 0))
+        return false;
+    const char *media = document_attribute(element, "media", &length);
+    return media == NULL || length == 0
+        || stylesheet_media_matches_for_parse(sheet, media, length);
+}
+
 /* One <style> element, for a full build and for an appended batch alike:
    it is recorded as a style source, then, when the policy allows inline
    style, its CSSOM override (if script set one) or else its Text children
@@ -3192,9 +3450,9 @@ bool stylesheet_parse_style_element(
     Stylesheet *sheet = context->sheet;
     size_t override_length = 0;
     const char *override = document_cssom_sheet_text(element, &override_length);
-    stylesheet_note_style_source(sheet, element);
-    if (!tilefinch_csp_allows_inline_style(content_security_policy, element))
-        return true;
+    stylesheet_note_style_element(sheet, element);
+    if (!tilefinch_csp_allows_inline_style(content_security_policy, element)
+        || !stylesheet_style_element_applies(sheet, element)) return true;
     unsigned scope_begin = sheet->next_order;
     bool scoped = document_shadow_carrier_containing(element) != NULL;
     /* Do not parse a confined source unless its order range can be

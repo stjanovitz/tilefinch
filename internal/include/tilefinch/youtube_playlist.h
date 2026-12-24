@@ -11,6 +11,11 @@ typedef struct YoutubePlaylistQueue YoutubePlaylistQueue;
    cancellable replay of provider pages, not an unbounded token journal. */
 YoutubePlaylistQueue *youtube_playlist_begin(Budget *, BrowserSession *,
     const char *page_url, size_t index, bool all, const char *expected_video);
+/* The video at `url`, then the videos its cached page suggests. Never makes a
+   request; NULL when that page is not cached or suggests nothing. */
+YoutubePlaylistQueue *youtube_playlist_suggestions(Budget *, BrowserSession *,
+    const char *url);
+bool youtube_playlist_suggested(const YoutubePlaylistQueue *);
 void youtube_playlist_destroy(YoutubePlaylistQueue *);
 bool youtube_playlist_pump(YoutubePlaylistQueue *, const FetchPumpQuota *);
 /* A selection or explicit retry may run even when optional prefetch can't. */

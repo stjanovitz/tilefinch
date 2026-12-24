@@ -757,7 +757,8 @@ strongest recognized algorithm wins and any matching digest at that strength
 admits the response. Malformed recognized metadata and metadata beyond the
 2,048-byte/32-token limits fail closed. Cross-origin integrity requires an
 explicit `crossorigin` attribute and a successful CORS response; those
-responses bypass caches that cannot retain CORS provenance. Integrity failure
+responses bypass caches that cannot retain CORS provenance. A script's `data:`
+URL counts as same-origin and is checked in the same way. Integrity failure
 dispatches the resource error path and the bytes are never compiled or added
 to the cascade.
 

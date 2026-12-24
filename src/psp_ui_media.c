@@ -11,13 +11,15 @@ static const struct {
     const char *label;
 } media_menu_tabs[] = {
     {PSP_UI_MEDIA_TAB_CHAPTERS, "Chapters"}, {PSP_UI_MEDIA_TAB_AUDIO, "Audio"},
-    {PSP_UI_MEDIA_TAB_SUBTITLES, "Subtitles"}, {PSP_UI_MEDIA_TAB_QUEUE, "Queue"}
+    {PSP_UI_MEDIA_TAB_SUBTITLES, "Subtitles"}, {PSP_UI_MEDIA_TAB_VIDEO, "Video"},
+    {PSP_UI_MEDIA_TAB_QUEUE, "Queue"}
 };
+#define MEDIA_MENU_TABS (sizeof(media_menu_tabs) / sizeof(media_menu_tabs[0]))
 
 static unsigned media_menu_tab_column(unsigned tab)
 {
     unsigned column = 0;
-    while (column + 1u < sizeof(media_menu_tabs) / sizeof(media_menu_tabs[0])
+    while (column + 1u < MEDIA_MENU_TABS
            && media_menu_tabs[column].tab != tab) column++;
     return column;
 }
@@ -37,7 +39,7 @@ void psp_ui_preload_media_chrome(void)
                             tilefinch_ui_text("O Back"),
                             tilefinch_ui_text("O Cancel"), "< >"};
     size_t button_count = sizeof(buttons) / sizeof(buttons[0]);
-    size_t tab_count = sizeof(media_menu_tabs) / sizeof(media_menu_tabs[0]);
+    size_t tab_count = MEDIA_MENU_TABS;
     for (size_t label = 0; label < button_count + tab_count; label++) {
         const char *text = label < button_count ? buttons[label]
             : tilefinch_ui_text(media_menu_tabs[label - button_count].label);
@@ -96,22 +98,15 @@ static const char *ui_text_or_legacy(const char *english, const char *legacy)
 static void media_format_time(uint64_t microseconds,
                               char *text, size_t capacity)
 {
-    if (microseconds <= UINT32_MAX) {
-        uint32_t total_seconds = (uint32_t) microseconds / UINT32_C(1000000);
-        uint32_t minutes = total_seconds / 60u;
-        uint32_t seconds = total_seconds % 60u;
-        if (minutes > 999u) minutes = 999u;
-        snprintf(text, capacity, "%lu:%02lu",
-                 (unsigned long) minutes, (unsigned long) seconds);
-    } else {
-        uint64_t total_seconds = microseconds / UINT64_C(1000000);
-        uint64_t minutes = total_seconds / 60u;
-        uint64_t seconds = total_seconds % 60u;
-        if (minutes > 999u) minutes = 999u;
-        snprintf(text, capacity, "%llu:%02llu",
-                 (unsigned long long) minutes,
-                 (unsigned long long) seconds);
-    }
+    /* A 64-bit division only for media past the first 71 minutes. */
+    unsigned long total = microseconds <= UINT32_MAX
+        ? (unsigned long) ((uint32_t) microseconds / UINT32_C(1000000))
+        : (unsigned long) (microseconds / UINT64_C(1000000));
+    unsigned long hours = total / 3600u, minutes = total / 60u % 60u;
+    if (hours > 999u) hours = 999u;
+    if (hours != 0)
+        snprintf(text, capacity, "%lu:%02lu:%02lu", hours, minutes, total % 60u);
+    else snprintf(text, capacity, "%lu:%02lu", minutes, total % 60u);
 }
 
 #define UI_MEDIA_TIMELINE_PIXELS 432u
@@ -724,6 +719,13 @@ static TILEFINCH_OUT_OF_LINE int media_current_chapter(const PspUiMediaState *me
     return chapter;
 }
 
+/* A playlist takes L, R and Triangle; suggestions leave them alone. */
+static bool media_playlist_active(const PspUiMediaState *media)
+{
+    const PspUiMediaPresentation *p = media->presentation;
+    return p != NULL && p->queue_active && !p->queue_suggested;
+}
+
 static bool media_queue_ended(const PspUiMediaState *media)
 {
     const PspUiMediaPresentation *p = media->presentation;
@@ -761,8 +763,35 @@ static TILEFINCH_OUT_OF_LINE unsigned media_menu_count(const PspUiMediaState *me
         : tab == PSP_UI_MEDIA_TAB_QUEUE ? media_queue_ended(media) ? 2u + (p->queue_position != 0)
             : p->queue_active && (p->queue_failed || p->queue_count > 1u)
                 ? (unsigned) (p->queue_count > 6u ? 6u : p->queue_count) + PSP_UI_MEDIA_QUEUE_CONTROL_ROWS : 0u
+        : tab == PSP_UI_MEDIA_TAB_VIDEO ? p->video_choice_count
         : media->seek_enabled && !media->live && media->duration_us != 0
             ? p->chapter_count : 0u;
+}
+
+static bool media_menu_tab_shown(const PspUiMediaState *media, unsigned tab)
+{
+    return media_menu_count(media, tab) != 0
+        || (tab == PSP_UI_MEDIA_TAB_QUEUE && media->presentation->queue_active);
+}
+
+/* Whether Triangle has a menu to open. Captions "Off" alone is not one. */
+static bool media_menu_available(const PspUiMediaState *media)
+{
+    const PspUiMediaPresentation *p = media->presentation;
+    return p != NULL && (p->audio_track_count != 0 || p->subtitle_track_count != 0
+        || p->video_choice_count != 0 || p->queue_active
+        || media_menu_count(media, PSP_UI_MEDIA_TAB_CHAPTERS) != 0);
+}
+
+/* The Video tab's row for a choice, and back: rows end at the last choice. */
+static int media_video_row(const PspUiMediaPresentation *p, int choice)
+{
+    return choice - (PSP_UI_MEDIA_VIDEO_CHOICES - (int) p->video_choice_count);
+}
+
+static unsigned media_video_choice(const PspUiMediaPresentation *p, unsigned row)
+{
+    return row + PSP_UI_MEDIA_VIDEO_CHOICES - p->video_choice_count;
 }
 
 static TILEFINCH_OUT_OF_LINE void media_menu_select_tab(PspUiMediaState *media, unsigned tab)
@@ -772,6 +801,7 @@ static TILEFINCH_OUT_OF_LINE void media_menu_select_tab(PspUiMediaState *media, 
         : tab == PSP_UI_MEDIA_TAB_SUBTITLES ? p->selected_subtitle_track + 1
         : tab == PSP_UI_MEDIA_TAB_QUEUE ? media_queue_ended(media) || p->queue_failed ? 0
             : (int) PSP_UI_MEDIA_QUEUE_CONTROL_ROWS + 1
+        : tab == PSP_UI_MEDIA_TAB_VIDEO ? media_video_row(p, p->selected_video)
         : media_current_chapter(media);
     unsigned count = media_menu_count(media, tab);
     p->track_menu_tab = (uint8_t) tab;
@@ -849,8 +879,8 @@ PspUiMediaIntent psp_ui_media_update(PspUiMediaState *media,
             ? PSP_UI_MEDIA_QUEUE_CONTROL_ROWS + 1u : 0u;
         if (presentation->track_menu_selection >= count)
             presentation->track_menu_selection = 0;
-        if (presentation->track_menu_selection < first)
-            presentation->track_menu_selection = (uint8_t) first;
+        bool moved = presentation->track_menu_selection < first;
+        if (moved) presentation->track_menu_selection = (uint8_t) first;
         if (pressed & PSP_UI_BUTTON_CANCEL) {
             presentation->track_menu_open = false;
             if (media_queue_ended(media)) intent.action = PSP_UI_MEDIA_ACTION_CLOSE;
@@ -861,14 +891,13 @@ PspUiMediaIntent psp_ui_media_update(PspUiMediaState *media,
             media->controls_remaining_ms = 0u;
         } else if ((pressed & (PSP_UI_BUTTON_PAGE_UP
                                | PSP_UI_BUTTON_PAGE_DOWN))) {
-            unsigned tab = presentation->track_menu_tab;
-            unsigned tabs = presentation->queue_active ? 4u : 3u;
-            for (unsigned step = 0; step < tabs; step++) {
-                tab = (tab + ((pressed & PSP_UI_BUTTON_PAGE_DOWN) ? 1u : tabs - 1u)) % tabs;
-                if (media_menu_count(media, tab) != 0
-                    || (tab == PSP_UI_MEDIA_TAB_QUEUE && presentation->queue_active)) break;
+            unsigned column = media_menu_tab_column(presentation->track_menu_tab);
+            for (unsigned step = 0; step < MEDIA_MENU_TABS; step++) {
+                column = (column + ((pressed & PSP_UI_BUTTON_PAGE_DOWN)
+                    ? 1u : MEDIA_MENU_TABS - 1u)) % MEDIA_MENU_TABS;
+                if (media_menu_tab_shown(media, media_menu_tabs[column].tab)) break;
             }
-            media_menu_select_tab(media, tab);
+            media_menu_select_tab(media, media_menu_tabs[column].tab);
         } else if (presentation->queue_active && presentation->track_menu_tab == PSP_UI_MEDIA_TAB_QUEUE
                    && (pressed & PSP_UI_BUTTON_RELOAD)) {
             presentation->automatic_next = !presentation->automatic_next;
@@ -898,6 +927,10 @@ PspUiMediaIntent psp_ui_media_update(PspUiMediaState *media,
                     copy_string(presentation->last_subtitle_label,
                         sizeof(presentation->last_subtitle_label),
                         presentation->subtitle_tracks[intent.track_index].label);
+            } else if (presentation->track_menu_tab == PSP_UI_MEDIA_TAB_VIDEO) {
+                intent.action = PSP_UI_MEDIA_ACTION_SELECT_VIDEO;
+                intent.track_index = (uint8_t) media_video_choice(
+                    presentation, presentation->track_menu_selection);
             } else if (presentation->track_menu_tab == PSP_UI_MEDIA_TAB_QUEUE) {
                 unsigned at = presentation->track_menu_selection;
                 if (media_queue_ended(media)) {
@@ -922,7 +955,7 @@ PspUiMediaIntent psp_ui_media_update(PspUiMediaState *media,
                 || intent.action == PSP_UI_MEDIA_ACTION_QUEUE_RETRY
                 || intent.action == PSP_UI_MEDIA_ACTION_NONE;
         }
-        intent.visual_changed = pressed != 0;
+        intent.visual_changed = pressed != 0 || moved;
         return intent;
     }
     if (pressed == 0 && !media->failed && media->seek_enabled
@@ -971,15 +1004,14 @@ PspUiMediaIntent psp_ui_media_update(PspUiMediaState *media,
         && !media->resolving && (pressed & PSP_UI_BUTTON_MENU)) {
         intent.action = PSP_UI_MEDIA_ACTION_ROTATE;
     } else if (presentation != NULL
-        && ((!media->failed && (!media->resolving || media->seek_in_progress)) || presentation->queue_active)
-        && (pressed & PSP_UI_BUTTON_TOOLBAR)
-        && (presentation->audio_track_count != 0
-            || presentation->subtitle_track_count != 0
-            || media_menu_count(media, 2u) != 0 || presentation->queue_active)) {
+        && ((!media->failed && (!media->resolving || media->seek_in_progress)) || media_playlist_active(media))
+        && (pressed & PSP_UI_BUTTON_TOOLBAR) && media_menu_available(media)) {
         presentation->track_menu_open = true;
-        media_menu_select_tab(media, presentation->queue_active ? 3u : media_menu_count(media, 2u) != 0
-            ? 2u : presentation->audio_track_count == 0 ? 1u : 0u);
-    } else if (presentation != NULL && presentation->queue_active && !media->seek_preview_active
+        media_menu_select_tab(media, media_playlist_active(media) ? 3u : media_menu_count(media, 2u) != 0
+            ? 2u : presentation->audio_track_count != 0 ? 0u
+            : presentation->subtitle_track_count != 0 ? 1u
+            : presentation->video_choice_count != 0 ? PSP_UI_MEDIA_TAB_VIDEO : 3u);
+    } else if (media_playlist_active(media) && !media->seek_preview_active
         && (pressed & (PSP_UI_BUTTON_PAGE_UP | PSP_UI_BUTTON_PAGE_DOWN))) {
         if ((pressed & PSP_UI_BUTTON_PAGE_UP) && presentation->queue_position)
             intent.action = PSP_UI_MEDIA_ACTION_PREVIOUS;
@@ -1126,6 +1158,7 @@ const char *psp_ui_media_parked_note(PspUiMediaAction action)
             return "Chosen video plays after this opens";
         case PSP_UI_MEDIA_ACTION_SELECT_AUDIO_TRACK:
         case PSP_UI_MEDIA_ACTION_SELECT_SUBTITLE_TRACK:
+        case PSP_UI_MEDIA_ACTION_SELECT_VIDEO:
             return "Track changes after this opens";
         case PSP_UI_MEDIA_ACTION_ROTATE:
             return "Rotates after this opens";
@@ -1277,9 +1310,10 @@ static UiRect media_track_menu_rect(const PspUiMediaState *media, int width, int
 /* Equal columns needlessly clip long translated category names in portrait.
    Reserve their compact measured widths, then share the remaining space. The
    painter and pointer use these same bounded edges. */
-static bool media_menu_tab_edges(UiRect box, int edges[5], unsigned count)
+static bool media_menu_tab_edges(UiRect box, int edges[MEDIA_MENU_TABS + 1u],
+                                 unsigned count)
 {
-    int widths[4], total = 0;
+    int widths[MEDIA_MENU_TABS], total = 0;
     for (unsigned at = 0; at < count; at++) {
         const char *label = tilefinch_ui_text(media_menu_tabs[at].label);
         widths[at] = psp_ui_chrome_text_width_bytes(label, strlen(label), 1, true) + 8;
@@ -1293,7 +1327,14 @@ static bool media_menu_tab_edges(UiRect box, int edges[5], unsigned count)
             ? box.x + (int) (at + 1u) * box.width / (int) count
             : box.x + used + (box.width - total) * (int) (at + 1u) / (int) count;
     }
-    return count == 4u && total > box.width;
+    return count > 3u && total > box.width;
+}
+
+/* Chapters, Audio and Subtitles always keep their columns; Video and Queue
+   take theirs only when a video has them. */
+static unsigned media_menu_columns(const PspUiMediaPresentation *p)
+{
+    return p->queue_active ? 5u : p->video_choice_count != 0 ? 4u : 3u;
 }
 
 static bool media_rotation_hint(const PspUiMediaState *media)
@@ -1342,8 +1383,8 @@ PspUiMediaIntent psp_ui_media_activate_at(PspUiMediaState *media,
         PspUiMediaPresentation *p = media->presentation;
         if (!ui_rect_contains(box, x, y)) return intent;
         if (y < box.y + 35) {
-            int edges[5];
-            unsigned columns = p->queue_active ? 4u : 3u;
+            int edges[MEDIA_MENU_TABS + 1u];
+            unsigned columns = media_menu_columns(p);
             if (media_menu_tab_edges(box, edges, columns)) {
                 if (x < box.x + 22 || x >= box.x + box.width - 22) {
                     PspUiInput input = {.pressed = x < box.x + 22
@@ -1355,9 +1396,7 @@ PspUiMediaIntent psp_ui_media_activate_at(PspUiMediaState *media,
             unsigned column = 0;
             while (column + 1u < columns && x >= edges[column + 1u]) column++;
             unsigned tab = media_menu_tabs[column].tab;
-            if (media_menu_count(media, tab) != 0
-                || (tab == PSP_UI_MEDIA_TAB_QUEUE && p->queue_active))
-                media_menu_select_tab(media, tab);
+            if (media_menu_tab_shown(media, tab)) media_menu_select_tab(media, tab);
         } else if (media_queue_upcoming(media)) {
             if (y >= box.y + box.height - 20) {
                 PspUiInput input = {.pressed = PSP_UI_BUTTON_RELOAD};
@@ -2361,10 +2400,7 @@ static void draw_media_control_bar(
     uint16_t text = PSP_THEME_TEXT;
     uint16_t muted = PSP_THEME_TEXT_MUTED;
     uint16_t accent = PSP_THEME_ACCENT;
-    bool tracks_available = media->presentation != NULL
-        && (media->presentation->audio_track_count != 0
-            || media->presentation->subtitle_track_count != 0
-            || media_menu_count(media, 2u) != 0 || media->presentation->queue_active);
+    bool tracks_available = media_menu_available(media);
     draw_media_control_bar_ground(media, pixels, width, height, stride);
     if (media->audio_only && (media->live || media->duration_us == 0)
         && !media->seek_preview_active) {
@@ -2464,7 +2500,7 @@ static void draw_media_control_bar(
     draw_media_button_hint(pixels, width, height, stride, left, height - 31 + offset,
               tilefinch_ui_text(media->seek_preview_active
                   ? "X GO   O CANCEL"
-                  : media->presentation != NULL && media->presentation->queue_active
+                  : media_playlist_active(media)
                       ? (media->playing ? "X PAUSE  TRI QUEUE  L/R VIDEO" : "X PLAY  TRI QUEUE  L/R VIDEO")
                   : tracks_available
                       ? (media->playing
@@ -2768,6 +2804,13 @@ static inline __attribute__((always_inline)) void draw_media_queue_body(
     draw_media_queue_toggle(presentation, pixels, width, height, stride, box);
 }
 
+static const char *media_video_label(unsigned choice)
+{
+    return choice == PSP_UI_MEDIA_VIDEO_360P ? "360p"
+        : choice == PSP_UI_MEDIA_VIDEO_240P ? "240p"
+        : tilefinch_ui_text("Audio-only");
+}
+
 static void draw_media_track_row(
     const PspUiMediaState *media, unsigned first, unsigned at,
     uint16_t *pixels, int width, int height, int stride, UiRect box)
@@ -2781,6 +2824,8 @@ static void draw_media_track_row(
         : presentation->track_menu_tab == PSP_UI_MEDIA_TAB_QUEUE ? !queue_ended && at == PSP_UI_MEDIA_QUEUE_CONTROL_ROWS
         : presentation->track_menu_tab == PSP_UI_MEDIA_TAB_CHAPTERS
             ? (int) at == media_current_chapter(media)
+        : presentation->track_menu_tab == PSP_UI_MEDIA_TAB_VIDEO
+            ? (int) at == media_video_row(presentation, presentation->selected_video)
             : (at == 0 ? presentation->selected_subtitle_track < 0
                    : presentation->selected_subtitle_track
                          == (int) at - 1);
@@ -2797,6 +2842,8 @@ static void draw_media_track_row(
             : at == 0 ? tilefinch_ui_text(presentation->queue_retry ? "Retry queue" : "O Cancel")
             : presentation->queue_titles[at - PSP_UI_MEDIA_QUEUE_CONTROL_ROWS]
         : presentation->track_menu_tab == PSP_UI_MEDIA_TAB_CHAPTERS ? presentation->chapters[at].title
+        : presentation->track_menu_tab == PSP_UI_MEDIA_TAB_VIDEO
+            ? media_video_label(media_video_choice(presentation, at))
         : (at == 0 ? tilefinch_ui_text("Off")
                    : presentation->subtitle_tracks[at - 1u].label);
     int label_x = box.x + 20;
@@ -2880,8 +2927,8 @@ static void draw_media_track_menu_box(
        can clear and redraw it without narrowing the moving video pixels
        to RGB565 on every frame. */
     psp_ui_fill_rect(pixels, width, height, stride, box, PSP_THEME_PANEL, 4);
-    int edges[5];
-    unsigned columns = presentation->queue_active ? 4u : 3u;
+    int edges[MEDIA_MENU_TABS + 1u];
+    unsigned columns = media_menu_columns(presentation);
     bool folded = media_menu_tab_edges(box, edges, columns);
     if (folded) {
         unsigned column = media_menu_tab_column(presentation->track_menu_tab);
@@ -2895,8 +2942,7 @@ static void draw_media_track_menu_box(
     }
     for (unsigned column = 0; !folded && column < columns; column++) {
         unsigned tab = media_menu_tabs[column].tab;
-        if (media_menu_count(media, tab) == 0
-            && !(tab == PSP_UI_MEDIA_TAB_QUEUE && presentation->queue_active)) continue;
+        if (!media_menu_tab_shown(media, tab)) continue;
         psp_ui_draw_fitted_ui_text(pixels, width, height, stride, edges[column] + 4, box.y + 12,
             tilefinch_ui_text(media_menu_tabs[column].label), edges[column + 1u] - 4,
             presentation->track_menu_tab == tab
@@ -2925,7 +2971,8 @@ static void draw_media_track_menu_box(
                     ? tilefinch_ui_text("Loading...")
                     : ui_text_or_legacy("L/R TAB  X SELECT  O BACK",
                                         "L/R  X SELECT  O BACK"),
-              box.x + box.width - (presentation->track_menu_tab >= PSP_UI_MEDIA_TAB_CHAPTERS ? 62 : 16),
+              box.x + box.width - (presentation->track_menu_tab == PSP_UI_MEDIA_TAB_CHAPTERS
+                  || presentation->track_menu_tab == PSP_UI_MEDIA_TAB_QUEUE ? 62 : 16),
               PSP_THEME_TEXT_MUTED, 1, false);
     if (presentation->track_menu_tab == PSP_UI_MEDIA_TAB_CHAPTERS || presentation->track_menu_tab == PSP_UI_MEDIA_TAB_QUEUE) {
         char position[12];
@@ -3222,8 +3269,8 @@ void psp_ui_media_composite_layers(
             psp_ui_fill_round_rect(
                 pixels, width, height, stride, back,
                 PSP_THEME_RADIUS_CHIP, PSP_THEME_SURFACE, 4);
-            const char *back_label = tilefinch_ui_text(media->presentation != NULL
-                && media->presentation->queue_active ? "O Cancel" : "O Back");
+            const char *back_label = tilefinch_ui_text(
+                media_playlist_active(media) ? "O Cancel" : "O Back");
             int back_width = psp_ui_chrome_text_width_bytes(
                 back_label, strlen(back_label), 2, true);
             psp_ui_draw_text_bold(
@@ -3231,8 +3278,8 @@ void psp_ui_media_composite_layers(
                 back.x + (back.width - back_width) / 2,
                 back.y + (back.height - 18) / 2, back_label,
                 TILEFINCH_UI_TRANSLATION_BYTES, text, 2);
-            bool queue_recovery = media->presentation != NULL
-                && media->presentation->queue_active && media->presentation->queue_next
+            bool queue_recovery = media_playlist_active(media)
+                && media->presentation->queue_next
                 && !media->presentation->queue_failed;
             bool quality_recovery = !media->retry_unavailable
                 && (media->audio_only_recovery_available

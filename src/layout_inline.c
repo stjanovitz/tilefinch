@@ -449,6 +449,10 @@ size_t list_marker_text(ListStyleType type, int position,
         symbol = "\xe2\x97\xa6";
     } else if (type == LIST_STYLE_SQUARE) {
         symbol = "\xe2\x96\xaa";
+    } else if (type == LIST_STYLE_DISCLOSURE_CLOSED) {
+        symbol = "\xe2\x96\xba";
+    } else if (type == LIST_STYLE_DISCLOSURE_OPEN) {
+        symbol = "\xe2\x96\xbc";
     }
     if (symbol != NULL) {
         size_t length = strlen(symbol);
@@ -680,6 +684,38 @@ static void resolve_generated_expression(
 }
 
 
+/* `marker`, a list item's own style, takes what its ::marker rules set. The
+   authored content goes to `marker->generated_text`, NULL when the list
+   style decides. False when they remove the marker. */
+__attribute__((noinline))
+bool layout_list_marker_style(LayoutContext *context, lxb_dom_node_t *node,
+                              ComputedStyle *marker)
+{
+    marker->generated_text = NULL;
+    marker->generated_text_length = 0;
+    if (!style_pseudo_may_generate(context->sheet, PSEUDO_MARKER)) return true;
+    ComputedStyle own = style_for_layout_pseudo(context->sheet, node,
+                                                PSEUDO_MARKER, marker);
+    if (own.font_size == 0 && !own.generated_content) return true;
+    if (!own.generated_content) return false;
+    marker->color = own.color;
+    marker->color_alpha = own.color_alpha;
+    marker->font_family = own.font_family;
+    marker->font_weight = own.font_weight;
+    marker->font_bold = own.font_bold;
+    marker->font_scale = own.font_scale;
+    marker->font_size = own.font_size;
+    marker->font_size_fraction = own.font_size_fraction;
+    if (own.generated_text == style_marker_default_text) return true;
+    char text[STYLE_GENERATED_TEXT_CAPACITY];
+    resolve_generated_expression(context, node, &own, text, sizeof(text));
+    if (own.generated_text == NULL || own.generated_text_length == 0
+        || own.generated_image) return false;
+    marker->generated_text = own.generated_text;
+    marker->generated_text_length = own.generated_text_length;
+    return true;
+}
+
 bool generated_pseudo_is_flow_block(const ComputedStyle *style)
 {
     if (style == NULL || !style->generated_content || style->hidden
@@ -713,6 +749,149 @@ static bool generated_text_forms_line(const ComputedStyle *style)
             && c != '\f') return true;
     }
     return false;
+}
+
+static int layout_style_text_width(LayoutContext *context,
+                                   const ComputedStyle *style,
+                                   const char *text, size_t length);
+
+/* Resolves a generated block's horizontal margins (CSS 2.1 10.3.3) so that
+   what they leave of `width` is its border box: a definite width and its
+   limits resolve once, against the containing block, then auto margins
+   share the free space. A relative box's inline offset moves it as a pair
+   of opposite margins. */
+__attribute__((noinline))
+static void generated_block_margins(LayoutContext *context,
+                                    const ComputedStyle *parent,
+                                    ComputedStyle *style, int width)
+{
+    resolve_margin(context->sheet, style, width);
+    int edges = style->padding.left + style->padding.right
+                + style->border.left + style->border.right;
+    int sizing_edges = style->box_sizing_border_box ? 0 : edges;
+    int used = width - style->margin.left - style->margin.right;
+    if (style->width_max_content) {
+        /* Generated text is painted as one line, so its min-content width
+           is that line's too. */
+        int content = layout_style_text_width(
+            context, style, style->generated_text,
+            style->generated_text_length) + edges;
+        if (!computed_style_width_fit_content(style) || content < used)
+            used = content;
+    } else if (style->has_width) {
+        used = resolve_declared_length(context->sheet, style->width,
+                                       style->width_percent, width)
+               + sizing_edges;
+    }
+    int limit = 0;
+    if (style_maximum_width(context->sheet, style, width, &limit)
+        && used > limit + sizing_edges) used = limit + sizing_edges;
+    if (!style->min_width_auto) {
+        limit = style_minimum_width(context->sheet, style, width)
+                + sizing_edges;
+        if (used < limit) used = limit;
+    }
+    if (used < edges) used = edges;
+    int remaining = width - used - style->margin.left - style->margin.right;
+    if (style->margin_left_auto && remaining > 0) {
+        style->margin.left += style->margin_right_auto
+                              ? remaining / 2 : remaining;
+    } else if (!style->margin_left_auto && !style->margin_right_auto
+               && computed_style_direction_rtl(parent)) {
+        style->margin.left += remaining;
+    }
+    if (style->relative_position && (style->has_left || style->has_right)) {
+        style->margin.left += style->has_left
+            ? layout_block_resolve_positioned_inset(
+                  context->sheet, style->left, style->inset_percent_mask,
+                  STYLE_INSET_LEFT_PERCENT, width)
+            : -layout_block_resolve_positioned_inset(
+                  context->sheet, style->right, style->inset_percent_mask,
+                  STYLE_INSET_RIGHT_PERCENT, width);
+    }
+    style->margin.right = width - used - style->margin.left;
+}
+
+/* Whether the text of a generated box takes more lines than one, `width`
+   wide. */
+static bool generated_text_breaks(LayoutContext *context,
+                                  const ComputedStyle *style, int width)
+{
+    uint8_t mode = style->white_space_mode;
+    if (!generated_text_forms_line(style)) return false;
+    if (mode != WHITE_SPACE_NORMAL && mode != WHITE_SPACE_NOWRAP
+        && memchr(style->generated_text, '\n',
+                  style->generated_text_length) != NULL) return true;
+    return mode != WHITE_SPACE_NOWRAP && mode != WHITE_SPACE_PRE
+        && layout_style_text_width(context, style, style->generated_text,
+                                   style->generated_text_length) > width;
+}
+
+/* Lays the text of a generated box out in lines. The border box starts at
+   (x, y); `bottom` receives the end of its last line. */
+static bool generated_text_lines(LayoutContext *context, lxb_dom_node_t *node,
+                                 const ComputedStyle *style, int x, int y,
+                                 int width, int *bottom)
+{
+    int left = x + style->padding.left + style->border.left;
+    LineState line = {
+        .start_x = left, .x = left,
+        .right = x + width - style->padding.right - style->border.right,
+        .y = y + style->padding.top + style->border.top,
+        .layout = context->layout, .command_start = context->layout->count,
+        .link_start = context->layout->link_count,
+        .control_start = context->layout->control_count,
+        .node_box_start = context->layout->node_box_count,
+        .text_align = computed_style_used_text_align(style),
+        .direction_rtl = computed_style_direction_rtl(style),
+        .find_block_start = true
+    };
+    if (!layout_item_text(context, &line, node, style,
+                          style->generated_text, style->generated_text_length,
+                          NULL, 0, NULL)) return false;
+    line_finish_vertical(&line);
+    *bottom = line.y;
+    return true;
+}
+
+/* The content height of a generated box whose margin box is `width` wide. */
+static int generated_content_height(LayoutContext *context,
+                                    lxb_dom_node_t *node,
+                                    const ComputedStyle *style, int width,
+                                    int containing_height)
+{
+    int content_height = style_content_height(context->sheet, style, width,
+                                              containing_height);
+    /* Only an auto height grows to its line: the bold-width reservation
+       idiom (content: attr(...); height: 0; overflow: hidden) takes no
+       room. */
+    bool definite_height = style->has_height
+        && (!style->height_percent || containing_height > 0);
+    if (content_height <= 0 && !definite_height
+        && style->line_height != STYLE_LINE_HEIGHT_ZERO
+        && generated_text_forms_line(style)) {
+        int box = width - style->margin.left - style->margin.right;
+        if (generated_text_breaks(context, style, box - style->padding.left
+                - style->padding.right - style->border.left
+                - style->border.right)) {
+            LayoutAttemptSnapshot before;
+            layout_attempt_snapshot(context, &before);
+            bool laid = generated_text_lines(context, node, style, 0, 0, box,
+                                             &content_height);
+            layout_attempt_restore(context, &before);
+            if (laid) return content_height - style->padding.top
+                - style->border.top;
+        }
+        const FontFace *face = font_context_face_at_weight(
+            context->fonts, context->web_fonts, style->font_family,
+            style->font_italic, style_uses_bold_face(style), computed_style_font_weight(style));
+        int normal_fixed = font_normal_line_height_fixed(
+            face, style->font_family, computed_style_font_size_fixed(style));
+        content_height = style->line_height > 0 ? style->line_height
+            : normal_fixed >= 0 ? layout_fixed_ceil(normal_fixed)
+                                : 7 * style->font_scale;
+    }
+    return content_height;
 }
 
 GeneratedPseudoFlow generated_pseudo_flow(
@@ -754,25 +933,9 @@ GeneratedPseudoFlow generated_pseudo_flow(
     if (!generated_pseudo_is_flow_block(&style)) {
         return (GeneratedPseudoFlow) {0};
     }
-    int content_height = style_content_height(context->sheet, &style, width,
-                                              containing_height);
-    /* Only an auto height grows to its line: the bold-width reservation
-       idiom (content: attr(...); height: 0; overflow: hidden) takes no
-       room. */
-    bool definite_height = style.has_height
-        && (!style.height_percent || containing_height > 0);
-    if (content_height <= 0 && !definite_height
-        && style.line_height != STYLE_LINE_HEIGHT_ZERO
-        && generated_text_forms_line(&style)) {
-        const FontFace *face = font_context_face_at_weight(
-            context->fonts, context->web_fonts, style.font_family,
-            style.font_italic, style_uses_bold_face(&style), computed_style_font_weight(&style));
-        content_height = style.line_height > 0
-            ? style.line_height
-            : font_line_height_at_size(
-                  face, computed_style_font_size_fixed(&style));
-        if (content_height < 0) content_height = 7 * style.font_scale;
-    }
+    generated_block_margins(context, parent, &style, width);
+    int content_height = generated_content_height(context, node, &style,
+                                                  width, containing_height);
     int64_t border_height = (int64_t) content_height + style.padding.top
                             + style.padding.bottom + style.border.top
                             + style.border.bottom;
@@ -853,10 +1016,10 @@ int layout_style_space_width(LayoutContext *context,
     return layout_fixed_ceil(width_fixed);
 }
 
-/* The ceiled advance of `text` in `style`'s font. */
-static int layout_style_text_width(LayoutContext *context,
-                                   const ComputedStyle *style,
-                                   const char *text, size_t length)
+/* The advance of `text` in `style`'s font, in 26.6 pixels. */
+static int layout_style_text_width_fixed(LayoutContext *context,
+                                         const ComputedStyle *style,
+                                         const char *text, size_t length)
 {
     if (context == NULL || style == NULL || text == NULL || length == 0) {
         return 0;
@@ -866,8 +1029,8 @@ static int layout_style_text_width(LayoutContext *context,
         style->font_italic, style_uses_bold_face(style), computed_style_font_weight(style));
     FontFamily metric_family = font_context_metric_family(
         context->web_fonts, style->font_family, face);
-    return measured_flow_text_width(
-        face, metric_family, text, length,
+    return layout_text_measure(
+        context->reuse, face, metric_family, text, length,
         computed_style_font_size_fixed(style),
         style_uses_synthetic_weight(
             context->fonts, context->web_fonts, style, face),
@@ -875,6 +1038,46 @@ static int layout_style_text_width(LayoutContext *context,
         style->letter_spacing_fixed, style->text_transform,
         !computed_style_kerning_none(style));
 }
+
+/* The same, rounded up to whole pixels. */
+static int layout_style_text_width(LayoutContext *context,
+                                   const ComputedStyle *style,
+                                   const char *text, size_t length)
+{
+    return layout_fixed_ceil(
+        layout_style_text_width_fixed(context, style, text, length));
+}
+
+static bool inline_has_border(const ComputedStyle *style)
+{
+    return style->border.top > 0 || style->border.right > 0
+        || style->border.bottom > 0 || style->border.left > 0;
+}
+
+static bool inline_has_background_image(const ComputedStyle *style)
+{
+    return style->background_image_kind == STYLE_BACKGROUND_IMAGE_GRADIENT
+        || (style->background_image != NULL
+            && style->background_image[0] != '\0');
+}
+
+/* Generated content that is an inline box with ink of its own: a border or
+   background around its text, or around nothing (a separator). */
+static bool generated_pseudo_is_inline_box(const ComputedStyle *style)
+{
+    return style->display == DISPLAY_INLINE
+        && (style->mask_image == NULL || style->mask_image[0] == '\0')
+        && (style->has_background || inline_has_border(style)
+            || inline_has_background_image(style));
+}
+
+static bool paint_inline_background(
+    LayoutContext *context, LineState *line, lxb_dom_node_t *node,
+    PseudoElement pseudo, const ComputedStyle *style, size_t index,
+    bool sides, int empty_x, int empty_width);
+static int atomic_inline_spacing_fixed(
+    LayoutContext *context, const ComputedStyle *parent,
+    const LineState *line);
 
 int generated_inline_pseudo_width(LayoutContext *context,
                                   lxb_dom_node_t *node,
@@ -889,14 +1092,17 @@ int generated_inline_pseudo_width(LayoutContext *context,
     resolve_generated_expression(
         context, node, &style,
         generated_text, sizeof(generated_text));
-    bool horizontal_flex = (parent->display == DISPLAY_FLEX
-                             || parent->display == DISPLAY_INLINE_FLEX)
+    bool item = layout_generates_items(parent);
+    bool horizontal_flex = item && parent->display != DISPLAY_GRID
+        && parent->display != DISPLAY_INLINE_GRID
         && (parent->flex_direction == FLEX_ROW
             || parent->flex_direction == FLEX_ROW_REVERSE);
-    bool flow_block = !horizontal_flex && generated_pseudo_is_flow_block(&style);
+    bool flow_block = !horizontal_flex
+        && (item || generated_pseudo_is_flow_block(&style));
     if (style.generated_content && !style.hidden && !style.out_of_flow
         && !style.fixed_position && style.display != DISPLAY_NONE
-        && (style.display == DISPLAY_INLINE_BLOCK || horizontal_flex || flow_block)) {
+        && (style.display == DISPLAY_INLINE_BLOCK || horizontal_flex
+            || flow_block || style.float_mode != FLOAT_NONE)) {
         if (block != NULL) *block = flow_block;
         /* Percentages do not resolve against the viewport during intrinsic
            sizing; their containing inline size is not known yet. */
@@ -918,16 +1124,20 @@ int generated_inline_pseudo_width(LayoutContext *context,
         || style.hidden || style.out_of_flow || style.fixed_position
         || (style.has_width && style.display != DISPLAY_INLINE)
         || (style.mask_image != NULL && style.mask_image[0] != '\0')
-        || (style.background_image != NULL
-            && style.background_image[0] != '\0')
-        || style.has_background
-        || style.border.left > 0 || style.border.right > 0
-        || style.border.top > 0 || style.border.bottom > 0
-        || generated_pseudo_is_flow_block(&style)
-        || style.generated_text == NULL
-        || style.generated_text_length == 0) {
-        return 0;
-    }
+        || generated_pseudo_is_flow_block(&style)) return 0;
+    bool inline_box = generated_pseudo_is_inline_box(&style);
+    resolve_padding(context->sheet, &style, 0);
+    resolve_margin(context->sheet, &style, 0);
+    int box_edges = style.margin.left + style.padding.left
+        + style.border.left + style.border.right + style.padding.right
+        + style.margin.right;
+    if (inline_box && style.generated_text_length == 0) return box_edges;
+    if (!inline_box
+        && ((style.background_image != NULL
+             && style.background_image[0] != '\0')
+            || style.has_background || inline_has_border(&style)
+            || style.generated_text == NULL
+            || style.generated_text_length == 0)) return 0;
     const FontFace *face = font_context_face_at_weight(
         context->fonts, context->web_fonts, style.font_family,
         style.font_italic, style_uses_bold_face(&style), computed_style_font_weight(&style));
@@ -947,8 +1157,7 @@ int generated_inline_pseudo_width(LayoutContext *context,
     if (characters > 1) width_fixed = layout_fixed_add(width_fixed,
         (int) (characters - 1) * style.letter_spacing_fixed);
     int width = layout_fixed_ceil(width_fixed);
-    return width + style.margin.left + style.padding.left
-           + style.padding.right + style.margin.right;
+    return width + box_edges;
 }
 
 /* Text-only generated content participates in the inline flow of its
@@ -960,7 +1169,156 @@ static bool flow_generated_atomic_pseudo(
     PseudoElement pseudo, const ComputedStyle *style, LineState *line,
     bool *flowed);
 
-bool flow_generated_inline_pseudo(LayoutContext *context,
+LineInsetRange layout_line_inset_begin(const LayoutDocument *layout)
+{
+    return (LineInsetRange) {
+        .command_start = (uint32_t) layout->count,
+        .link_start = (uint32_t) layout->link_count,
+        .control_start = (uint32_t) layout->control_count,
+        .node_box_start = (uint32_t) layout->node_box_count
+    };
+}
+
+/* Where a positioned box without insets goes. An inline one sits at the text
+   before it; a block one goes to the start of the next line, as it would in
+   flow, but does not end the line it is written in. */
+void layout_line_static_position(const LineState *line,
+                                 const ComputedStyle *style, int *x, int *y)
+{
+    *x = line->x;
+    *y = line->y;
+    if (!is_block_display(style->display)) return;
+    *x = line->start_x;
+    int y_fixed = line->y_fixed_valid ? line->y_fixed
+        : layout_fixed_from_integer(line->y);
+    if (line->x != line->start_x)
+        y_fixed = layout_fixed_add(
+            y_fixed, line->line_height_fixed != 0 ? line->line_height_fixed
+                : layout_fixed_from_integer(line->line_height));
+    *y = layout_fixed_ceil(y_fixed);
+}
+
+/* Notes what a positioned box added since layout_line_inset_begin when its
+   own left or right placed it, or it starts at the line's edge. An inline
+   one without either sits at the text beside it. */
+void layout_line_inset_end(LineState *line, const ComputedStyle *style,
+                           LineInsetRange range)
+{
+    if ((!style->has_left && !style->has_right
+         && !is_block_display(style->display))
+        || line->inset_count >= LINE_INSET_LIMIT) return;
+    range.command_end = (uint32_t) line->layout->count;
+    range.link_end = (uint32_t) line->layout->link_count;
+    range.control_end = (uint32_t) line->layout->control_count;
+    range.node_box_end = (uint32_t) line->layout->node_box_count;
+    line->inset[line->inset_count++] = range;
+}
+
+/* Keeps the noted command ranges right when an inline box's background or
+   border goes in front of its content. */
+static void line_inset_inserted(LineState *line, size_t index, size_t count)
+{
+    for (unsigned i = 0; i < line->inset_count; i++) {
+        LineInsetRange *range = &line->inset[i];
+        if (range->command_start >= index)
+            range->command_start += (uint32_t) count;
+        if (range->command_end > index)
+            range->command_end += (uint32_t) count;
+    }
+    if (line->marker_end > line->marker_start) {
+        if (line->marker_start >= index) line->marker_start += (uint32_t) count;
+        if (line->marker_end > index) line->marker_end += (uint32_t) count;
+    }
+}
+
+static void line_marker_move(LineState *line, int dx)
+{
+    if (line->marker_start < line->command_start) return;
+    layout_bidi_translate_commands(line->layout, line->marker_start,
+                                   line->marker_end, dx);
+    for (size_t i = line->marker_start;
+         i < line->marker_end && i < line->layout->count; i++)
+        line->layout->commands[i].x += dx;
+}
+
+void layout_line_marker_mirror(LineState *line, int right)
+{
+    if (line->marker_start >= line->marker_end
+        || line->marker_end > line->layout->count) return;
+    int left = INT_MAX, end = INT_MIN;
+    for (size_t i = line->marker_start; i < line->marker_end; i++) {
+        const DrawCommand *command = &line->layout->commands[i];
+        if (command->x < left) left = command->x;
+        if (command->x + command->width > end)
+            end = command->x + command->width;
+    }
+    line_marker_move(line, right - (end - line->start_x) - left);
+}
+
+void layout_line_marker(LineState *line, size_t start, bool outside,
+                        int room)
+{
+    line->marker_start = (uint32_t) start;
+    line->marker_end = (uint32_t) line->layout->count;
+    line->marker_outside = outside;
+    line->marker_room = outside ? 0 : room;
+    if (outside && line->direction_rtl)
+        layout_line_marker_mirror(line, line->right);
+}
+
+/* Puts the noted boxes back after the whole line moved by dx. */
+static void line_inset_restore(LineState *line, int dx)
+{
+    LayoutDocument *layout = line->layout;
+    for (unsigned r = 0; r < line->inset_count; r++) {
+        const LineInsetRange *range = &line->inset[r];
+        /* A block or a break inside the line's inline content started a new
+           line without finishing this one. */
+        if (range->command_start < line->command_start
+            || range->node_box_start < line->node_box_start) continue;
+        layout_bidi_translate_commands(layout, range->command_start,
+                                       range->command_end, -dx);
+        for (size_t i = range->command_start;
+             i < range->command_end && i < layout->count; i++)
+            layout->commands[i].x -= dx;
+        for (size_t i = range->link_start;
+             i < range->link_end && i < layout->link_count; i++)
+            layout->links[i].x -= dx;
+        for (size_t i = range->control_start;
+             i < range->control_end && i < layout->control_count; i++)
+            layout->controls[i].x -= dx;
+        for (size_t i = range->node_box_start;
+             i < range->node_box_end && i < layout->node_box_count; i++)
+            layout->node_boxes[i].x -= dx;
+    }
+}
+
+/* The same for boxes inside the line's inline blocks whose containing block
+   is outside the line, and so has no box yet. */
+__attribute__((noinline))
+static void line_keep_anchored(LineState *line, int dx)
+{
+    LayoutDocument *layout = line->layout;
+    const LayoutContext *context = line->context;
+    for (size_t i = context->inset_anchored_count; i-- != 0;) {
+        const LayoutInsetAnchored *note = &context->inset_anchored[i];
+        const LayoutNodeBox *box = note->fixed_x
+            ? layout_box_for_node(layout, note->node) : NULL;
+        if (box == NULL) continue;
+        size_t at = (size_t) (box - layout->node_boxes);
+        bool stays = at >= line->node_box_start;
+        for (unsigned r = 0; stays && r < line->inset_count; r++)
+            stays = at < line->inset[r].node_box_start
+                || at >= line->inset[r].node_box_end;
+        box = !stays || note->containing_node == NULL ? NULL
+            : layout_box_for_node(layout, note->containing_node);
+        if (stays && (box == NULL || (size_t) (box - layout->node_boxes)
+                                        < line->node_box_start))
+            translate_node_subtree(layout, note->node, -dx, 0);
+    }
+}
+
+static bool flow_generated_inline_content(LayoutContext *context,
                                   lxb_dom_node_t *node,
                                   const ComputedStyle *parent,
                                   PseudoElement pseudo, LineState *line,
@@ -980,8 +1338,18 @@ bool flow_generated_inline_pseudo(LayoutContext *context,
         || style.hidden) return true;
     bool out_of_flow = style.out_of_flow || style.fixed_position;
     if (!out_of_flow && style.float_mode != FLOAT_NONE) {
+        /* A right float shares the line of the text it follows where it
+           fits, as an element's does (layout_place_float). */
+        int shared_y = line->y, shared_space = 0;
         if (line->line_height != 0 || line->line_height_fixed != 0
-            || line->x != line->start_x) layout_flush_line(line);
+            || line->x != line->start_x) {
+            if (style.float_mode == FLOAT_RIGHT
+                && style.clear_mode == CLEAR_NONE)
+                shared_space = line->right - line->x;
+            for (size_t i = 0; i < line->float_count; i++)
+                if (line->floats[i].top > shared_y) shared_space = 0;
+            layout_flush_line(line);
+        }
         /* Generated floats participate in exclusions, not the inline strut.
            Like element floats, later floats cannot rise above earlier ones. */
         for (size_t i = 0; i < line->float_count; i++) {
@@ -1013,6 +1381,10 @@ bool flow_generated_inline_pseudo(LayoutContext *context,
             + style.padding.bottom + style.border.top + style.border.bottom);
         int outer_width = layout_add_coordinate(width,
             style.margin.left + style.margin.right);
+        if (outer_width > 0 && outer_width <= shared_space) {
+            line->y = shared_y;
+            update_float_band(line);
+        }
         for (size_t step = 0; step < ACTIVE_FLOAT_LIMIT
              && outer_width > line->right - line->start_x; step++) {
             int next = INT_MAX;
@@ -1037,6 +1409,7 @@ bool flow_generated_inline_pseudo(LayoutContext *context,
         };
         line->y = normal_y;
         update_float_band(line);
+        layout_line_leave_painted(line);
         if (flowed != NULL) *flowed = true;
         return true;
     }
@@ -1055,9 +1428,17 @@ bool flow_generated_inline_pseudo(LayoutContext *context,
         && !parent->has_transform) {
         int line_height = line->line_height > 0 ? line->line_height
                                                 : parent->line_height;
-        return paint_pseudo(context, node, parent, pseudo, line->x, line->y,
-                            0, line_height, SIZE_MAX, 0,
-                            &line->positioned_box);
+        LineInsetRange added = layout_line_inset_begin(context->layout);
+        LayoutStaticPosition at = {
+            line->x, line->y, line->start_x,
+            line->x == line->start_x ? line->y
+                : layout_add_coordinate(line->y, line_height)
+        };
+        if (!paint_positioned_pseudo(context, node, parent, pseudo, line->x,
+                                     line->y, 0, line_height, SIZE_MAX,
+                                     &line->positioned_box, &at)) return false;
+        layout_line_inset_end(line, &style, added);
+        return true;
     }
     /* Width does not apply to a non-replaced inline, including generated
        text. Its glyphs must still advance the surrounding line cursor. */
@@ -1072,23 +1453,47 @@ bool flow_generated_inline_pseudo(LayoutContext *context,
         return flow_generated_atomic_pseudo(
             context, node, parent, pseudo, &style, line, flowed);
     }
-    if (out_of_flow || own_box || generated_pseudo_is_flow_block(&style)
-        || style.generated_text == NULL
-        || style.generated_text_length == 0) {
+    bool inline_box = generated_pseudo_is_inline_box(&style);
+    if (out_of_flow || (own_box && !inline_box)
+        || generated_pseudo_is_flow_block(&style)
+        || (!inline_box && (style.generated_text == NULL
+                            || style.generated_text_length == 0))) {
         return true;
     }
-    if (style.margin.left + style.padding.left > 0) {
-        line_cursor_set(line, line->x + style.margin.left
-                              + style.padding.left);
-        line->pending_space = false;
-    }
+    int reference = line->base_right - line->base_left;
+    resolve_padding(context->sheet, &style, reference);
+    resolve_margin(context->sheet, &style, reference);
     size_t command_start = context->layout->count;
+    if (inline_box) {
+        if (line->pending_space) {
+            line_cursor_set_fixed(line, layout_fixed_add(
+                line_cursor_fixed(line),
+                atomic_inline_spacing_fixed(context, parent, line)));
+            line->pending_space = false;
+        }
+        DrawCommand placeholder = {
+            .type = DRAW_FILL_RECT, .x = line->x, .y = line->y
+        };
+        if (layout_add_command(context->layout, placeholder) == NULL)
+            return false;
+        line_height_include_fixed(
+            line, layout_inline_style_line_height_fixed(context, &style));
+    }
+    int box_x = line->x + style.margin.left;
+    int left_edges = style.margin.left + style.border.left
+                     + style.padding.left;
+    if (left_edges != 0) line_cursor_set(line, line->x + left_edges);
     size_t link_start = context->layout->link_count;
     size_t control_start = context->layout->control_count;
     size_t node_box_start = context->layout->node_box_count;
-    if (!flow_text(context, line, style.generated_text,
+    if (style.generated_text_length != 0
+        && !flow_text(context, line, style.generated_text,
                    style.generated_text_length, &style, link_url,
                    link_url_length, link_node)) return false;
+    if (inline_box && !paint_inline_background(
+            context, line, node, pseudo, &style, command_start, true, box_x,
+            line->x + style.padding.right + style.border.right - box_x))
+        return false;
     if (style.relative_position) {
         int reference_width = line->right - line->start_x;
         int reference_height = line->line_height > 0 ? line->line_height
@@ -1129,14 +1534,66 @@ bool flow_generated_inline_pseudo(LayoutContext *context,
                 node_box_start, dx, dy, "generated-relative", node);
         }
     }
-    if (style.padding.right + style.margin.right > 0) {
-        line_cursor_set(line, line->x + style.padding.right
-                              + style.margin.right);
-    }
-    line->pending_space = false;
+    /* A space the words end with stays before what follows them. */
+    int right_edges = style.padding.right + style.border.right
+                      + style.margin.right;
+    if (right_edges != 0) line_cursor_set(line, line->x + right_edges);
     if (flowed != NULL) *flowed = true;
     return apply_pseudo_visual_range(context, node, command_start,
                                     context->layout->count, &style);
+}
+
+/* What inline generated content adds to the line's text for bidi: the words
+   themselves, or one `atomic` piece for a box of its own. Neither when the
+   pseudo is absent or out of the line. The words are the ones the line will
+   emit: resolved content is retained once per value. */
+const char *layout_generated_line_text(LayoutContext *context,
+                                       lxb_dom_node_t *node,
+                                       const ComputedStyle *parent,
+                                       PseudoElement pseudo, size_t *length,
+                                       bool *atomic)
+{
+    *length = 0;
+    *atomic = false;
+    ComputedStyle style = layout_style_for_pseudo(context, node, pseudo,
+                                                  parent);
+    if (!style.generated_content || style.out_of_flow || style.fixed_position
+        || style.hidden || style.display == DISPLAY_NONE
+        || style.float_mode != FLOAT_NONE
+        || generated_pseudo_is_flow_block(&style)) return NULL;
+    if (style.display != DISPLAY_INLINE
+        || generated_pseudo_is_inline_box(&style)) {
+        *atomic = true;
+        return NULL;
+    }
+    char generated_text[STYLE_GENERATED_TEXT_CAPACITY];
+    resolve_generated_expression(context, node, &style, generated_text,
+                                 sizeof(generated_text));
+    *length = style.generated_text == NULL ? 0 : style.generated_text_length;
+    return style.generated_text;
+}
+
+bool flow_generated_inline_pseudo(LayoutContext *context,
+                                  lxb_dom_node_t *node,
+                                  const ComputedStyle *parent,
+                                  PseudoElement pseudo, LineState *line,
+                                  const char *link_url,
+                                  size_t link_url_length,
+                                  lxb_dom_node_t *link_node, bool *flowed)
+{
+    LayoutDocument *layout = context->layout;
+    size_t command_start = layout->count, link_start = layout->link_count;
+    size_t control_start = layout->control_count;
+    size_t node_box_start = layout->node_box_count;
+    size_t line_command_start = line->command_start;
+    int cursor = line->x_fixed_valid ? line->x_fixed
+        : layout_fixed_from_integer(line->x);
+    if (!flow_generated_inline_content(context, node, parent, pseudo, line,
+            link_url, link_url_length, link_node, flowed)) return false;
+    layout_bidi_note_atomic(line, node, pseudo, command_start, link_start,
+                            control_start, node_box_start,
+                            line_command_start, cursor);
+    return true;
 }
 
 static bool paint_pseudo_internal(LayoutContext *context, lxb_dom_node_t *node,
@@ -1144,6 +1601,7 @@ static bool paint_pseudo_internal(LayoutContext *context, lxb_dom_node_t *node,
                          int x, int y, int width, int height,
                          size_t insertion_index, int forced_border_height,
                          const PositionedBox *containing,
+                         const LayoutStaticPosition *at,
                          const ComputedStyle *flex_style)
 {
     bool flex_item = flex_style != NULL;
@@ -1202,37 +1660,13 @@ static bool paint_pseudo_internal(LayoutContext *context, lxb_dom_node_t *node,
     const FontFace *face = font_context_face_at_weight(
         context->fonts, context->web_fonts, style.font_family,
         style.font_italic, style_uses_bold_face(&style), computed_style_font_weight(&style));
-    bool metric_bold = style_uses_bold_face(&style);
-    FontFamily metric_family = font_context_metric_family(
-        context->web_fonts, style.font_family, face);
-    bool synthetic_bold = style_uses_synthetic_weight(
-        context->fonts, context->web_fonts, &style, face);
     int text_width = 0;
     int text_height = 0;
     int text_line_height = 0;
     if (style.generated_text != NULL && style.generated_text_length != 0) {
-        int text_width_fixed = font_text_width_for_family_at_size_fixed(
-            face, metric_family, style.generated_text,
-            style.generated_text_length,
-            computed_style_font_size_fixed(&style), synthetic_bold,
-            metric_bold);
-        if (text_width_fixed < 0) {
-            text_width_fixed = (int) utf8_codepoints(style.generated_text,
-                                               style.generated_text_length)
-                         * 6 * style.font_scale * 64;
-        }
-        size_t characters = utf8_codepoints(style.generated_text,
-                                            style.generated_text_length);
-        int minimum_text_width = characters == 0
-                                 ? 0 : text_width_fixed / (int) characters;
-        if (characters > 1) {
-            text_width_fixed = layout_fixed_add(text_width_fixed,
-                (int) (characters - 1) * style.letter_spacing_fixed);
-        }
-        if (text_width_fixed < minimum_text_width) {
-            text_width_fixed = minimum_text_width;
-        }
-        text_width = layout_fixed_ceil(text_width_fixed);
+        text_width = layout_style_text_width(
+            context, &style, style.generated_text,
+            style.generated_text_length);
         text_height = font_line_height_at_size(
             face, computed_style_font_size_fixed(&style));
         if (text_height < 0) text_height = 7 * style.font_scale;
@@ -1250,6 +1684,21 @@ static bool paint_pseudo_internal(LayoutContext *context, lxb_dom_node_t *node,
     bool contained = style.out_of_flow && !style.fixed_position
                      && containing != NULL && containing->width >= 0
                      && forced_border_height <= 0;
+    if (!contained) at = NULL;
+    if (at != NULL) {
+        bool block = is_block_display(style.display);
+        x = block ? at->block_x : at->x;
+        y = block ? at->block_y : at->y;
+    }
+    if (contained && containing->height_provisional
+        && containing->node != node
+        && ((style.has_top && (style.inset_percent_mask
+                               & STYLE_INSET_TOP_PERCENT) != 0)
+            || (style.has_bottom && !style.has_top)
+            || (style.has_height && style.height_percent))
+        && layout_defer_positioned_pseudo(context, node, pseudo,
+                                          containing->node, x, y, width))
+        return true;
     int box_x = x, box_y = y, box_width = width, box_height = height;
     if (contained) {
         box_x = containing->x;
@@ -1259,18 +1708,24 @@ static bool paint_pseudo_internal(LayoutContext *context, lxb_dom_node_t *node,
         resolve_margin(context->sheet, &style, box_width);
         resolve_padding(context->sheet, &style, box_width);
     }
-    int inset_left = contained ? layout_block_resolve_positioned_inset(
+    if (flow_block && !flex_item) {
+        /* generated_block_margins() moved the box already. */
+        style.has_left = style.has_right = false;
+    }
+    /* An in-flow box's percentage block offsets have no definite basis. */
+    int inset_height = style.out_of_flow ? box_height : 0;
+    int inset_left = layout_block_resolve_positioned_inset(
         context->sheet, style.left, style.inset_percent_mask,
-        STYLE_INSET_LEFT_PERCENT, box_width) : style.left;
-    int inset_right = contained ? layout_block_resolve_positioned_inset(
+        STYLE_INSET_LEFT_PERCENT, box_width);
+    int inset_right = layout_block_resolve_positioned_inset(
         context->sheet, style.right, style.inset_percent_mask,
-        STYLE_INSET_RIGHT_PERCENT, box_width) : style.right;
-    int inset_top = contained ? layout_block_resolve_positioned_inset(
+        STYLE_INSET_RIGHT_PERCENT, box_width);
+    int inset_top = layout_block_resolve_positioned_inset(
         context->sheet, style.top, style.inset_percent_mask,
-        STYLE_INSET_TOP_PERCENT, box_height) : style.top;
-    int inset_bottom = contained ? layout_block_resolve_positioned_inset(
+        STYLE_INSET_TOP_PERCENT, inset_height);
+    int inset_bottom = layout_block_resolve_positioned_inset(
         context->sheet, style.bottom, style.inset_percent_mask,
-        STYLE_INSET_BOTTOM_PERCENT, box_height) : style.bottom;
+        STYLE_INSET_BOTTOM_PERCENT, inset_height);
     int margin_left = contained ? style.margin.left : 0;
     int margin_right = contained ? style.margin.right : 0;
     int margin_top = contained ? style.margin.top : 0;
@@ -1287,10 +1742,10 @@ static bool paint_pseudo_internal(LayoutContext *context, lxb_dom_node_t *node,
                           : (text_width > 0
                           ? text_width + style.padding.left
                             + style.padding.right : width));
-    if ((flex_item || style.display == DISPLAY_INLINE_BLOCK
+    if ((flex_item || flow_block || style.display == DISPLAY_INLINE_BLOCK
          || style.float_mode != FLOAT_NONE) && !style.out_of_flow
         && forced_border_height > 0) {
-        /* The inline formatter already resolved the entire border box. Do
+        /* The caller already resolved the entire border box. Do
            not resolve percentages a second time against that box itself. */
         pseudo_width = width;
     }
@@ -1321,7 +1776,9 @@ static bool paint_pseudo_internal(LayoutContext *context, lxb_dom_node_t *node,
         pseudo_height = box_height - inset_top - inset_bottom
                         - margin_top - margin_bottom;
     }
-    if (pseudo_width <= 0 || pseudo_height <= 0) return true;
+    /* A row or grid may still stretch an empty item to its height. */
+    if (pseudo_width <= 0 || pseudo_height < 0
+        || (pseudo_height == 0 && (!flex_item || style.has_height))) return true;
     if (contained && style.has_width && style.has_left && style.has_right) {
         int remaining = box_width - inset_left - inset_right - pseudo_width
             - margin_left - margin_right;
@@ -1346,9 +1803,9 @@ static bool paint_pseudo_internal(LayoutContext *context, lxb_dom_node_t *node,
                    : (style.has_bottom
                       ? box_y + box_height - inset_bottom - margin_bottom
                         - pseudo_height
-                      : (pseudo == PSEUDO_AFTER ? y + height - pseudo_height
-                                                : y) + margin_top);
-    if (style.out_of_flow && !style.has_top && !style.has_bottom
+                      : (pseudo == PSEUDO_AFTER && at == NULL
+                         ? y + height - pseudo_height : y) + margin_top);
+    if (at == NULL && style.out_of_flow && !style.has_top && !style.has_bottom
         && (parent->display == DISPLAY_FLEX
             || parent->display == DISPLAY_INLINE_FLEX)
         && (parent->flex_direction == FLEX_ROW
@@ -1526,6 +1983,8 @@ static bool paint_pseudo_internal(LayoutContext *context, lxb_dom_node_t *node,
             == STYLE_BORDER_SOLID)
             layout_border_triangle(&edge, &style.border, side,
                                    pseudo_x, pseudo_y, pseudo_width, pseudo_height);
+        layout_border_broken_line(&edge, computed_style_border_line(
+            &style, (StyleBorderSide) side), thickness);
         if (next_insertion <= context->layout->count) {
             if (!layout_insert_command(context, next_insertion, edge)) {
                 return false;
@@ -1535,7 +1994,8 @@ static bool paint_pseudo_internal(LayoutContext *context, lxb_dom_node_t *node,
             return false;
         }
     }
-    if (style.generated_text != NULL && style.generated_text_length != 0) {
+    if (style.generated_text != NULL && style.generated_text_length != 0
+        && computed_style_font_size_fixed(&style) != 0) {
         int text_space = pseudo_width - style.padding.left
                          - style.padding.right - style.border.left
                          - style.border.right - text_width;
@@ -1559,6 +2019,8 @@ static bool paint_pseudo_internal(LayoutContext *context, lxb_dom_node_t *node,
             .font_italic = style.font_italic,
             .radius = (int) style.font_size_fraction
                       << LAYOUT_TEXT_FONT_SIZE_FRACTION_SHIFT
+                      | (int) style.text_transform
+                        << LAYOUT_TEXT_TRANSFORM_SHIFT
                       | (computed_style_kerning_none(&style)
                          ? LAYOUT_TEXT_KERNING_NONE : 0),
             .image_fit = text_decoration_bits(&style),
@@ -1624,7 +2086,8 @@ static bool paint_pseudo_internal(LayoutContext *context, lxb_dom_node_t *node,
             context->layout, pseudo_command_start,
             visual_end,
             origin_x_twice, origin_y_twice, style.transform_scale_q14,
-            style.individual_rotate_quadrants, dx, dy);
+            style.individual_rotate_quadrants, style.transform_mirrored,
+            dx, dy);
     }
     return apply_pseudo_visual_range(context, node, pseudo_command_start,
         visual_end, &style);
@@ -1636,8 +2099,54 @@ bool paint_pseudo(LayoutContext *context, lxb_dom_node_t *node,
                          size_t insertion_index, int forced_border_height,
                          const PositionedBox *containing)
 {
+    if (insertion_index == SIZE_MAX && containing == NULL
+        && forced_border_height > 0) {
+        /* A block in the flow: its text may take several lines. */
+        ComputedStyle style = layout_style_for_pseudo(context, node, pseudo,
+                                                      parent);
+        char text[STYLE_GENERATED_TEXT_CAPACITY];
+        resolve_generated_expression(context, node, &style, text,
+                                     sizeof(text));
+        resolve_padding(context->sheet, &style, width);
+        if (generated_pseudo_is_flow_block(&style)
+            && generated_text_breaks(context, &style, width
+                - style.padding.left - style.padding.right
+                - style.border.left - style.border.right)) {
+            /* generated_block_margins() moved it sideways already. */
+            style.has_left = style.has_right = false;
+            if (style.relative_position && (style.has_top || style.has_bottom))
+                y += style.has_top
+                    ? layout_block_resolve_positioned_inset(context->sheet,
+                          style.top, style.inset_percent_mask,
+                          STYLE_INSET_TOP_PERCENT, 0)
+                    : -layout_block_resolve_positioned_inset(context->sheet,
+                          style.bottom, style.inset_percent_mask,
+                          STYLE_INSET_BOTTOM_PERCENT, 0);
+            style.has_top = style.has_bottom = false;
+            size_t start = context->layout->count;
+            int bottom;
+            if (!generated_text_lines(context, node, &style, x, y, width,
+                                      &bottom)) return false;
+            if (style.visibility_hidden) context->layout->count = start;
+            return paint_pseudo_internal(context, node, parent, pseudo, x, y,
+                width, height, start, forced_border_height, NULL, NULL,
+                &style);
+        }
+    }
     return paint_pseudo_internal(context, node, parent, pseudo, x, y,
-        width, height, insertion_index, forced_border_height, containing, NULL);
+        width, height, insertion_index, forced_border_height, containing,
+        NULL, NULL);
+}
+
+bool paint_positioned_pseudo(LayoutContext *context, lxb_dom_node_t *node,
+                             const ComputedStyle *parent, PseudoElement pseudo,
+                             int x, int y, int width, int height,
+                             size_t insertion_index,
+                             const PositionedBox *containing,
+                             const LayoutStaticPosition *at)
+{
+    return paint_pseudo_internal(context, node, parent, pseudo, x, y,
+        width, height, insertion_index, 0, containing, at, NULL);
 }
 
 int layout_generated_flex_width(LayoutContext *context, const FlatItem *item,
@@ -1684,8 +2193,6 @@ bool layout_generated_flex_item(LayoutContext *context, const FlatItem *item,
     ComputedStyle style = item->style;
     resolve_padding(context->sheet, &style, percentage_basis);
     resolve_margin(context->sheet, &style, percentage_basis);
-    int left = style.padding.left + style.border.left;
-    int right = style.padding.right + style.border.right;
     int top = style.padding.top + style.border.top;
     int tail = style.padding.bottom + style.border.bottom;
     int box_width = width - style.margin.left - style.margin.right;
@@ -1693,42 +2200,87 @@ bool layout_generated_flex_item(LayoutContext *context, const FlatItem *item,
     x = layout_add_coordinate(x, style.margin.left);
     y = layout_add_coordinate(y, style.margin.top);
     size_t start = context->layout->count;
-    LineState line = {
-        .start_x = x + left, .x = x + left,
-        .right = x + box_width - right, .y = y + top,
-        .layout = context->layout, .command_start = start,
-        .link_start = context->layout->link_count,
-        .control_start = context->layout->control_count,
-        .node_box_start = context->layout->node_box_count,
-        .text_align = computed_style_used_text_align(&style),
-        .direction_rtl = computed_style_direction_rtl(&style),
-        .find_block_start = true
-    };
+    int text_bottom = 0;
     char text[STYLE_GENERATED_TEXT_CAPACITY];
     resolve_generated_expression(context, item->node, &style, text, sizeof(text));
-    if (style.generated_text_length != 0
-        && !flow_text(context, &line, style.generated_text,
-            style.generated_text_length, &style, NULL, 0, NULL)) return false;
-    layout_flush_line(&line);
-    line_finish_vertical(&line);
+    if (!generated_text_lines(context, item->node, &style, x, y, box_width,
+                              &text_bottom)) return false;
     if (style.visibility_hidden) context->layout->count = start;
     int height = style_content_height(context->sheet, &style, width,
                                       containing_height) + top + tail;
-    if (!style.has_height && line.y + tail - y > height)
-        height = line.y + tail - y;
+    if (!style.has_height && text_bottom + tail - y > height)
+        height = text_bottom + tail - y;
     if (!paint_pseudo_internal(context, item->node, &item->parent_style,
         item->generated_pseudo, x, y, box_width, height, start, height,
-        NULL, &style)) return false;
+        NULL, NULL, &style)) return false;
     if (item->generated_box != NULL) {
         *item->generated_box = (LayoutNodeBox) {
+            .node = item->node,
             .x = x, .y = y, .width = box_width, .height = height,
             .client_width = box_width, .client_height = height,
             .command_start = (uint32_t) start,
             .command_end = (uint32_t) context->layout->count
         };
+        layout_note_generated_box(context, item->generated_box,
+                                  item->generated_pseudo);
     }
     *bottom = layout_add_coordinate(y + height, style.margin.bottom);
     return true;
+}
+
+int layout_generated_item_height(LayoutContext *context, const FlatItem *item,
+                                 int width)
+{
+    ComputedStyle style = item->style;
+    char text[STYLE_GENERATED_TEXT_CAPACITY];
+    resolve_generated_expression(context, item->node, &style, text, sizeof(text));
+    resolve_padding(context->sheet, &style, width);
+    resolve_margin(context->sheet, &style, width);
+    int height = generated_content_height(context, item->node, &style, width,
+                                          0);
+    return layout_clamp_coordinate((int64_t) height + style.padding.top
+        + style.padding.bottom + style.border.top + style.border.bottom
+        + style.margin.top + style.margin.bottom);
+}
+
+bool layout_generated_area_item(LayoutContext *context, const FlatItem *item,
+                                int x, int y, int available, bool stretch,
+                                int containing_height, int *bottom)
+{
+    ComputedStyle style = item->style;
+    resolve_padding(context->sheet, &style, available);
+    resolve_margin(context->sheet, &style, available);
+    int margins = style.margin.left + style.margin.right;
+    int edges = style.padding.left + style.padding.right
+        + style.border.left + style.border.right;
+    int sizing = style.box_sizing_border_box ? 0 : edges;
+    int width = available - margins;
+    if (style.has_width && !style.width_max_content) {
+        width = layout_add_coordinate(resolve_declared_length(context->sheet,
+            style.width, style.width_percent, available), sizing);
+    } else if (!stretch || style.width_max_content || style.margin_left_auto
+               || style.margin_right_auto) {
+        int content = layout_add_coordinate(
+            layout_generated_flex_width(context, item, false), edges);
+        if (content < width) width = content;
+    }
+    int limit = 0;
+    if (style_maximum_width(context->sheet, &style, available, &limit)
+        && width > layout_add_coordinate(limit, sizing))
+        width = layout_add_coordinate(limit, sizing);
+    if (!style.min_width_auto) {
+        limit = layout_add_coordinate(style_minimum_width(
+            context->sheet, &style, available), sizing);
+        if (width < limit) width = limit;
+    }
+    if (width < edges) width = edges;
+    int spare = available - margins - width;
+    if (spare > 0 && style.margin_left_auto)
+        x = layout_add_coordinate(x, style.margin_right_auto
+            ? spare / 2 : spare);
+    return layout_generated_flex_item(context, item, x, y,
+        layout_add_coordinate(width, margins), available, containing_height,
+        bottom);
 }
 
 /* The alt text an unloaded <img> paints in a box that holds its slot (a
@@ -1739,11 +2291,18 @@ bool layout_generated_flex_item(LayoutContext *context, const FlatItem *item,
    the loaded picture's: such alt text is neither a baseline candidate nor
    the text an inline box's background or border is fitted to. Alt text of
    an image with no slot is the box's content and still counts. */
+#define LAYOUT_ALT_LINE_LIMIT 6u
+#define LAYOUT_ALT_WORD_LIMIT 64u
+
 static bool layout_slotted_alt_text(const LayoutDocument *layout, size_t index)
 {
     if (index == 0 || index >= layout->count) return false;
     const DrawCommand *command = &layout->commands[index];
     const DrawCommand *slot = &layout->commands[index - 1];
+    /* Later lines of the same text follow the first. */
+    for (unsigned line = 1; line < LAYOUT_ALT_LINE_LIMIT && index-- > 1u
+             && slot->type == DRAW_TEXT && slot->image == command->image
+             && (slot->radius & LAYOUT_TEXT_IMAGE_ALT) != 0; line++) slot--;
     return command->type == DRAW_TEXT
         && (command->radius & LAYOUT_TEXT_IMAGE_ALT) != 0
         && slot->type == DRAW_IMAGE && slot->image == NULL
@@ -1760,21 +2319,392 @@ static bool layout_slotted_alt_text(const LayoutDocument *layout, size_t index)
 static int line_text_baseline(const LayoutDocument *layout,
                               const DrawCommand *command);
 
-static bool paint_inline_background(LayoutContext *context, LineState *line,
-                                    const ComputedStyle *style, size_t index)
+/* The content area of an inline box (CSS 2.1 10.6.1): its own font's
+   ascent and descent, whatever the line height or the text inside. */
+static bool inline_content_area(const LayoutContext *context,
+                                const ComputedStyle *style,
+                                const FontFace **used_face,
+                                int *ascent, int *height)
+{
+    const FontFace *face = font_context_face_at_weight(
+        context->fonts, context->web_fonts, style->font_family,
+        style->font_italic, style_uses_bold_face(style),
+        computed_style_font_weight(style));
+    *used_face = face;
+    return font_content_area_at_size(
+        face, computed_style_font_size_fixed(style), ascent, height);
+}
+
+/* A bullet's box in browsers: how far left of the text an outside one
+   starts, and its size, both from the ascent. */
+int layout_list_symbol_offset(const LayoutContext *context,
+                              const ComputedStyle *style, int *size)
+{
+    const FontFace *face = NULL;
+    int ascent = 0, height = 0;
+    if (!inline_content_area(context, style, &face, &ascent, &height))
+        ascent = computed_style_font_size_fixed(style) / 64;
+    int offset = ascent * 2 / 3;
+    *size = (offset + 1) / 2;
+    return offset + 8;
+}
+
+int layout_disclosure_offset(const ComputedStyle *style, int *size)
+{
+    int em = computed_style_font_size_fixed(style);
+    *size = em * 2 / 3 / 64;
+    return (em * 2 / 3 + em * 2 / 5) / 64;
+}
+
+bool layout_disclosure_marker(LayoutContext *context, lxb_dom_node_t *node,
+                              const ComputedStyle *style, bool open,
+                              LineState *line)
+{
+    int size = 0, offset = layout_disclosure_offset(style, &size);
+    int x = line->x;
+    size_t start = context->layout->count;
+    if (!style->list_style_inside) x -= offset;
+    int y = layout_add_coordinate(line->y,
+        layout_inline_strut_baseline(context, style, node) - size);
+    if (size > 1) {
+        DrawCommand triangle = {
+            .color = style->color,
+            .opacity_scale = alpha_opacity_scale(style->color_alpha)};
+        /* The one border of an empty box that has a color. */
+        StyleEdges sides = {.top = size / 2, .bottom = size - size / 2,
+                            .left = size};
+        StyleBorderSide side = STYLE_BORDER_LEFT;
+        if (open) {
+            side = STYLE_BORDER_TOP;
+            sides = (StyleEdges) {.left = size / 2, .top = size,
+                                  .right = size - size / 2};
+        } else if (line->direction_rtl) {
+            side = STYLE_BORDER_RIGHT;
+            sides.right = size;
+            sides.left = 0;
+        }
+        layout_border_triangle(&triangle, &sides, side, x, y, size, size);
+        if (layout_add_command(context->layout, triangle) == NULL)
+            return false;
+    }
+    if (style->list_style_inside) line_cursor_set(line, line->x + offset);
+    layout_line_marker(line, start, !style->list_style_inside, offset);
+    line->pending_space = false;
+    return true;
+}
+
+/* Fits a box's vertical extent to the content area around the baseline of
+   `text`, its first text on the line. Text without font metrics keeps its
+   own line box. */
+static int inline_box_extent(const LayoutContext *context,
+                             const ComputedStyle *style,
+                             const DrawCommand *text, int *y, int *height)
+{
+    int baseline = line_text_baseline(context->layout, text);
+    const FontFace *face;
+    int ascent = 0, content = 0;
+    *y = text->y;
+    *height = text->height;
+    if (baseline >= 0
+        && inline_content_area(context, style, &face, &ascent, &content)) {
+        *y = text->y + baseline - ascent;
+        *height = content;
+    }
+    *y -= style->padding.top + style->border.top;
+    *height += style->padding.top + style->padding.bottom
+        + style->border.top + style->border.bottom;
+    return baseline;
+}
+
+/* The commands of the blocks that split the open inline element (CSS 2.1
+   9.2.1.1). Text between two such blocks counts as theirs. */
+static bool inline_split_commands(const LayoutDocument *layout,
+                                  const LineState *line,
+                                  size_t *start, size_t *end)
+{
+    if (line->split_first == NULL) return false;
+    const LayoutNodeBox *first = layout_box_for_node(layout, line->split_first);
+    const LayoutNodeBox *last = layout_box_for_node(layout, line->split_last);
+    if (first == NULL || last == NULL) return false;
+    *start = first->command_start;
+    *end = last->command_end;
+    return *start < *end;
+}
+
+/* A command that moves with the inline box's command before it. */
+#define LAYOUT_INLINE_FOLLOWER INT_MIN
+
+/* What one line fragment of an inline box paints behind its text. The first
+   command holds the fragment's baseline until the line is aligned; images
+   and gradients use the fields that would hold it, so they follow that
+   command (LAYOUT_INLINE_FOLLOWER). */
+typedef struct {
+    DrawCommand commands[11];
+    unsigned count;
+} InlineFragmentPaint;
+
+/* Whether paint_inline_strokes draws the border as one outline. */
+static bool inline_border_uniform(const ComputedStyle *style)
+{
+    unsigned lines = style->paint_stack_state >> STYLE_BORDER_LINES_SHIFT;
+    unsigned line = lines & 3u;
+    return style->border.top > 0
+        && style->border.top == style->border.right
+        && style->border.top == style->border.bottom
+        && style->border.top == style->border.left
+        && line != STYLE_BORDER_NONE && lines == line * 0x55u;
+}
+
+/* Appends the background image or gradient of a fragment's border box `box`.
+   A picture that does not repeat along the line belongs to the unbroken
+   box, so of several fragments the one nearest its position paints it. */
+static void inline_fragment_image(
+    LayoutContext *context, lxb_dom_node_t *node, PseudoElement pseudo,
+    const ComputedStyle *style, const DrawCommand *box, bool first, bool last,
+    InlineFragmentPaint *paint)
+{
+    const StylePaintStack *stack = stylesheet_paint_stack(
+        context->sheet, computed_style_paint_stack_id(style));
+    StylePaintLayer layer = {
+        .flags = style->background_size_flags, .fit = style->background_fit,
+        .width = style->background_width, .height = style->background_height,
+        .position_x = style->background_position_x,
+        .position_y = style->background_position_y
+    };
+    if (stack != NULL && stack->background_count != 0) {
+        layer = stack->backgrounds[
+            (stack->components & STYLE_PAINT_COMPONENT_BACKGROUND_IMAGE) != 0
+                ? stack->background_count - 1u : 0u];
+        if ((stack->components & STYLE_PAINT_COMPONENT_BACKGROUND_BOX) != 0
+            && layer.clip == STYLE_PAINT_BOX_TEXT) return;
+    }
+    int x = box->x + (first ? style->border.left : 0);
+    int right = box->x + box->width - (last ? style->border.right : 0);
+    int y = box->y + style->border.top;
+    int height = box->height - style->border.top - style->border.bottom;
+    if (right <= x || height <= 0) return;
+    DrawCommand image = {
+        .x = x, .y = y, .width = right - x, .height = height,
+        .z_index = LAYOUT_INLINE_FOLLOWER,
+        .opacity_scale = alpha_opacity_scale(255)
+    };
+    if (style->background_image_kind == STYLE_BACKGROUND_IMAGE_GRADIENT) {
+        const StyleGradient *gradient =
+            stylesheet_background_gradient(context->sheet, style);
+        size_t slot = 0;
+        if (gradient == NULL || !layout_intern_gradient(
+                context->layout, gradient, &slot)) return;
+        image.type = DRAW_FILL_RECT;
+        image.scale = 1;
+        draw_command_set_fill_gradient(&image, slot);
+        layout_place_gradient_fill(context, &image, &layer, x, y,
+                                   image.width, height);
+        if (image.width <= 0) return;
+    } else {
+        const ImageResource *resource = images_find_background_source(
+            context->images, node, style->background_image, pseudo);
+        if (!image_resource_available(resource)) {
+            if (first) (void) layout_note_unresolved_external_visual(
+                context, node, style->background_image,
+                IMAGE_PRIORITY_KIND_BACKGROUND, pseudo);
+            return;
+        }
+        if ((layer.flags & STYLE_BACKGROUND_NO_REPEAT_X) != 0
+            && (layer.flags & STYLE_BACKGROUND_WIDTH_PERCENT) == 0
+            && layer.fit == 0) {
+            bool pixels =
+                (layer.flags & STYLE_BACKGROUND_POSITION_PIXELS) != 0
+                || (layer.position_edges & STYLE_PAINT_POSITION_X_PIXELS) != 0;
+            bool at_end = pixels
+                ? (layer.position_edges & STYLE_PAINT_POSITION_FROM_RIGHT) != 0
+                : layer.position_x > 50;
+            if (at_end ? !last : !first) return;
+        }
+        image.type = DRAW_IMAGE;
+        image.image = resource;
+        layout_block_size_paint_image_command(
+            &image, &layer, resource, image.width, height);
+    }
+    paint->commands[paint->count++] = image;
+}
+
+/* Appends the top unblurred box-shadow layer of a fragment's border box: an
+   underline or marker drawn by an offset, or a ring. Like the borders it is
+   open where the box continues on another line. Blurred layers and those
+   below the first are left out. */
+static TILEFINCH_OUT_OF_LINE void inline_fragment_shadow(
+    LayoutContext *context, const ComputedStyle *style,
+    const DrawCommand *box, bool first, bool last, InlineFragmentPaint *paint)
+{
+    size_t count = stylesheet_box_shadow_count(context->sheet, style);
+    for (size_t i = 0; i < count; i++) {
+        const StyleBoxShadow *shadow = stylesheet_box_shadow(
+            context->sheet, style, i);
+        if (shadow == NULL || style_box_shadow_blur(shadow) != 0) continue;
+        bool current = style_box_shadow_uses_current_color(shadow);
+        uint8_t alpha = current ? style->color_alpha
+                                : (uint8_t) (shadow->argb >> 24);
+        if (alpha == 0) continue;
+        bool inset = style_box_shadow_is_inset(shadow);
+        int spread = shadow->spread;
+        int across = shadow->offset_x, down = shadow->offset_y;
+        DrawCommand layer = *box;
+        layer.color = current ? style->color
+                              : shadow->argb & UINT32_C(0x00ffffff);
+        layer.opacity_scale = alpha_opacity_scale(alpha);
+        /* The shadow fills `outer` except for `hole`: left, top, right and
+           bottom of each. */
+        int border[4] = {box->x, box->y, box->x + box->width,
+                         box->y + box->height};
+        int moved[4] = {border[0] + across - spread,
+                        border[1] + down - spread,
+                        border[2] + across + spread,
+                        border[3] + down + spread};
+        int outer[4], hole[4];
+        if (inset) {
+            const int inside[4] = {
+                first ? style->border.left : 0, style->border.top,
+                last ? style->border.right : 0, style->border.bottom};
+            for (unsigned at = 0; at < 4u; at++) {
+                int in = at < 2u ? inside[at] : -inside[at];
+                int by = (at & 1u) != 0 ? down : across;
+                outer[at] = border[at] + in;
+                hole[at] = outer[at] + by + (at < 2u ? spread : -spread);
+            }
+        } else {
+            memcpy(outer, moved, sizeof(outer));
+            memcpy(hole, border, sizeof(hole));
+        }
+        if (!first) outer[0] = hole[0] = box->x;
+        if (!last) outer[2] = hole[2] = box->x + box->width;
+        if (outer[2] <= outer[0] || outer[3] <= outer[1]) return;
+        for (unsigned at = 0; at < 4u; at++) {
+            unsigned axis = at & 1u;
+            if (hole[at] < outer[axis]) hole[at] = outer[axis];
+            if (hole[at] > outer[axis + 2u]) hole[at] = outer[axis + 2u];
+        }
+        if (first && last && across == 0 && down == 0 && spread > 0
+            && style_border_radius_maximum(box->radius) > 0) {
+            layer.type = DRAW_STROKE_RECT;
+            layer.x = outer[0];
+            layer.y = outer[1];
+            layer.width = outer[2] - outer[0];
+            layer.height = outer[3] - outer[1];
+            layer.radius = style_border_radius_adjust(
+                box->radius, inset ? -style->border.left : spread);
+            layer.scale = spread;
+            paint->commands[paint->count++] = layer;
+            return;
+        }
+        layer.radius = 0;
+        for (unsigned side = 0; side < 4u; side++) {
+            bool level = side < 2u;
+            DrawCommand part = layer;
+            part.x = side == 3u ? hole[2] : outer[0];
+            part.y = side == 0u ? outer[1] : side == 1u ? hole[3] : hole[1];
+            part.width = (side == 2u ? hole[0] : outer[2]) - part.x;
+            part.height = (side == 0u ? hole[1]
+                           : level ? outer[3] : hole[3]) - part.y;
+            if (part.width > 0 && part.height > 0)
+                paint->commands[paint->count++] = part;
+        }
+        return;
+    }
+}
+
+/* Fills `paint` for the fragment whose border box is `box`. `sides` leaves a
+   border that paint_inline_strokes draws to it. */
+static __attribute__((noinline)) void inline_fragment_paint(
+    LayoutContext *context, lxb_dom_node_t *node, PseudoElement pseudo,
+    const ComputedStyle *style, const DrawCommand *box, bool first, bool last,
+    bool sides, InlineFragmentPaint *paint)
+{
+    paint->count = 1;
+    paint->commands[0] = *box;
+    if (!style->has_background || style->background_alpha == 0
+        || box->width < 0) paint->commands[0].width = 0;
+    if (inline_has_background_image(style))
+        inline_fragment_image(context, node, pseudo, style, box, first, last,
+                              paint);
+    inline_fragment_shadow(context, style, box, first, last, paint);
+    for (unsigned side = 0; sides && side < 4u; side++) {
+        int thickness = side == 0 ? style->border.top
+            : side == 1 ? style->border.right
+            : side == 2 ? style->border.bottom : style->border.left;
+        if (thickness <= 0 || (side == 1 && !last) || (side == 3 && !first)
+            || computed_style_border_line(style, (StyleBorderSide) side)
+                == STYLE_BORDER_NONE) continue;
+        uint8_t alpha = 255;
+        DrawCommand edge = *box;
+        edge.radius = 0;
+        edge.color = stylesheet_border_color(
+            context->sheet, style, (StyleBorderSide) side, &alpha);
+        edge.opacity_scale = alpha_opacity_scale(alpha);
+        if (side == 0 || side == 2) edge.height = thickness;
+        else edge.width = thickness;
+        if (side == 1) edge.x = box->x + box->width - thickness;
+        if (side == 2) edge.y = box->y + box->height - thickness;
+        if (edge.width > box->width) edge.width = box->width;
+        layout_border_broken_line(&edge, computed_style_border_line(
+            style, (StyleBorderSide) side), thickness);
+        paint->commands[paint->count++] = edge;
+    }
+}
+
+/* Paints an inline box: its color, image and `sides` behind each line
+   fragment of the content after the placeholder at `index`. Without any
+   content the box spans `empty_width` from `empty_x` on the open line. */
+static bool paint_inline_background(
+    LayoutContext *context, LineState *line, lxb_dom_node_t *node,
+    PseudoElement pseudo, const ComputedStyle *style, size_t index,
+    bool sides, int empty_x, int empty_width)
 {
     LayoutDocument *layout = context->layout;
     int radius = stylesheet_border_radius_code(context->sheet, style);
     size_t group_start = SIZE_MAX;
     int group_left = 0, group_right = 0, group_top = 0, group_bottom = 0;
     bool first = true;
-    int fragment_baseline = 0;
+    int fragment_baseline = 0, fragment_y = 0, fragment_height = 0;
+    size_t split_start = 0, split_end = 0;
+    bool split = inline_split_commands(layout, line, &split_start, &split_end);
+    InlineFragmentPaint paint;
+    if (layout->count == index + 1u && index >= line->command_start
+        && empty_width > 0) {
+        const FontFace *face;
+        int ascent = 0, content = 0;
+        int baseline = -1;
+        if (inline_content_area(context, style, &face, &ascent, &content))
+            baseline = font_line_baseline_at_size(
+                face, computed_style_font_size_fixed(style),
+                layout_fixed_ceil(
+                    layout_inline_style_line_height_fixed(context, style)));
+        if (baseline < 0) return true;
+        DrawCommand box = {
+            .type = DRAW_FILL_RECT, .x = empty_x,
+            .y = line->y + baseline - ascent - style->padding.top
+                - style->border.top,
+            .width = empty_width,
+            .height = content + style->padding.top + style->padding.bottom
+                + style->border.top + style->border.bottom,
+            .color = style->background, .radius = radius, .font_size = -2,
+            .text_length = (uint32_t) baseline,
+            .opacity_scale = alpha_opacity_scale(style->background_alpha)
+        };
+        inline_fragment_paint(context, node, pseudo, style, &box, true, true,
+                              sides, &paint);
+        layout->commands[index] = paint.commands[0];
+        for (unsigned i = 1; i < paint.count; i++)
+            if (layout_add_command(layout, paint.commands[i]) == NULL)
+                return false;
+        return true;
+    }
     /* Bounded by the content just laid out; the scan revisits nothing. */
     for (size_t i = index + 1; i <= layout->count; i++) {
         const DrawCommand *command = i < layout->count
             ? &layout->commands[i] : NULL;
         bool text = command != NULL && command->type == DRAW_TEXT
-            && command->width > 0 && !layout_slotted_alt_text(layout, i);
+            && command->width > 0 && !layout_slotted_alt_text(layout, i)
+            && !(split && i >= split_start && i < split_end);
         bool new_line = text && group_start != SIZE_MAX
             && command->y > group_top + (group_bottom - group_top) / 2;
         if (group_start != SIZE_MAX && (command == NULL || new_line)) {
@@ -1785,28 +2715,40 @@ static bool paint_inline_background(LayoutContext *context, LineState *line,
             int x1 = group_right + (last ? style->padding.right + style->border.right : 0);
             DrawCommand fill = {
                 .type = DRAW_FILL_RECT, .x = x0,
-                .y = group_top - style->padding.top - style->border.top,
-                .width = x1 - x0,
-                .height = group_bottom - group_top + style->padding.top
-                          + style->padding.bottom + style->border.top + style->border.bottom,
+                .y = fragment_y, .width = x1 - x0, .height = fragment_height,
                 .color = style->background, .radius = radius,
                 .opacity_scale = alpha_opacity_scale(style->background_alpha)
             };
             /* The fragment follows its text's baseline, not the larger
                surrounding line. Consumed before the display list escapes. */
-            if (group_start >= line->command_start) {
+            bool open = group_start >= line->command_start;
+            if (open) {
                 fill.font_size = -2;
                 fill.text_length = (uint32_t) fragment_baseline;
             }
-            if (fill.width < 0) fill.width = 0;
-            if (first) {
-                layout->commands[index] = fill;
-            } else {
-                if (group_start <= line->command_start)
-                    line->command_start++;
-                if (!layout_insert_command(context, group_start, fill))
-                    return false;
+            inline_fragment_paint(context, node, pseudo, style, &fill, first,
+                                  last, sides, &paint);
+            /* A block inside the element ended the line the placeholder at
+               `index` is on. A fragment on the open line belongs in that
+               line's commands, which its flush aligns; the placeholder then
+               stays empty. */
+            size_t at = group_start;
+            unsigned from = 0;
+            if (first && (index >= line->command_start || !open)) {
+                paint.commands[0].z_index = 0;
+                layout->commands[index] = paint.commands[0];
+                at = index + 1u;
+                from = 1;
+            }
+            for (unsigned c = from; c < paint.count; c++, at++) {
+                DrawCommand added = paint.commands[c];
+                if (!open) added.z_index = 0;
+                if (at < line->command_start) line->command_start++;
+                if (!layout_insert_command(context, at, added)) return false;
+                line_inset_inserted(line, at, 1);
                 i++;
+                if (split) split = inline_split_commands(
+                    layout, line, &split_start, &split_end);
             }
             first = false;
             group_start = SIZE_MAX;
@@ -1822,7 +2764,8 @@ static bool paint_inline_background(LayoutContext *context, LineState *line,
             group_right = command_right;
             group_top = command->y;
             group_bottom = command_bottom;
-            fragment_baseline = line_text_baseline(layout, command);
+            fragment_baseline = inline_box_extent(
+                context, style, command, &fragment_y, &fragment_height);
             continue;
         }
         if (command->x < group_left) group_left = command->x;
@@ -1953,6 +2896,16 @@ static int line_text_baseline(const LayoutDocument *layout,
 
 static int inline_style_line_height_fixed(
     LayoutContext *context, const ComputedStyle *style);
+
+/* A background or border of an inline box, kept beside its text until the
+   line's baseline is known. */
+static bool command_is_inline_box(const DrawCommand *command)
+{
+    return command->font_size == -2
+        && (command->type == DRAW_FILL_RECT
+            || (command->type == DRAW_STROKE_RECT
+                && command->image_fit != LAYOUT_STROKE_SIDES));
+}
 
 /* Bounds of the first-baseline scan's descendant walk: it visits at most
    as many node boxes as atomic_block_baseline does, keeps at most this many
@@ -2097,12 +3050,15 @@ bool layout_box_first_text_baseline(const LayoutDocument *layout,
 
 /* Moves one atomic inline box, its descendants and the interaction
    regions registered after its own box. */
-static void line_translate_atomic(LayoutDocument *layout,
-                                  const LineAtomic *atomic, int dy)
+static void line_translate_atomic(LineState *line, const LineAtomic *atomic,
+                                  int dy)
 {
+    LayoutDocument *layout = line->layout;
     if (dy == 0) return;
     if (atomic->command_end == 0) {
         translate_node_subtree(layout, atomic->node, 0, dy);
+        if (line->context != NULL && line->context->inset_anchored_count != 0)
+            layout_keep_anchored(line->context, atomic->node, false, 0, dy);
     } else {
         for (size_t i = atomic->command_start;
              i < atomic->command_end && i < layout->count; i++) {
@@ -2163,13 +3119,21 @@ static void align_line_text_baselines(LineState *line)
     }
     int target = 0;
     int line_descent = 0;
+    int skip_followers = 0;
     for (size_t i = line->command_start; i < line->layout->count; i++) {
         DrawCommand *command = &line->layout->commands[i];
+        if (skip_followers > 0) {
+            skip_followers--;
+            continue;
+        }
+        if (command->z_index == LAYOUT_INLINE_FOLLOWER) continue;
         if (draw_command_text_baseline_aligned(command)) continue;
-        bool decoration = (command->type == DRAW_FILL_RECT
-            || (command->type == DRAW_STROKE_RECT
-                && command->image_fit != LAYOUT_STROKE_SIDES))
-            && command->font_size == -2;
+        bool decoration = command_is_inline_box(command);
+        if (decoration && command->type == DRAW_FILL_RECT
+            && command->width == 0 && command->height == 0
+            && command->scale > 0) {
+            skip_followers = command->scale;
+        }
         int baseline = decoration ? (int) command->text_length
             : line_text_baseline(line->layout, command);
         if (baseline > target) target = baseline;
@@ -2237,9 +3201,19 @@ static void align_line_text_baselines(LineState *line)
         link->url_length &= LAYOUT_LINK_URL_LENGTH_MASK;
         link->z_index = 0;
     }
-    int used_height = line->line_height;
+    int used_height = line->line_height, box_dy = 0, shift_followers = 0;
     for (size_t i = line->command_start; i < line->layout->count; i++) {
         DrawCommand *command = &line->layout->commands[i];
+        if (shift_followers > 0) {
+            shift_followers--;
+            command->y = layout_add_coordinate(command->y, box_dy);
+            continue;
+        }
+        if (command->z_index == LAYOUT_INLINE_FOLLOWER) {
+            command->z_index = 0;
+            command->y = layout_add_coordinate(command->y, box_dy);
+            continue;
+        }
         if (draw_command_text_baseline_aligned(command)) continue;
         int baseline = command->z_index > 0
             ? command->z_index - 1 : -1;
@@ -2252,6 +3226,12 @@ static void align_line_text_baselines(LineState *line)
                enlarge its line box or carry text-only radius flags. */
             command->font_size = 0;
             command->text_length = 0;
+            if (command->type == DRAW_FILL_RECT && command->width == 0
+                && command->height == 0 && command->scale > 0) {
+                shift_followers = command->scale;
+                command->scale = 0;
+            }
+            box_dy = dy;
             continue;
         }
         int bottom = command->y - line->y + command->height;
@@ -2280,7 +3260,7 @@ static void align_line_text_baselines(LineState *line)
             int top = atomic->top - line->y;
             if (atomic->mode == LINE_ATOMIC_BASELINE) {
                 int dy = line_baseline - (top + atomic->baseline);
-                line_translate_atomic(line->layout, atomic, dy);
+                line_translate_atomic(line, atomic, dy);
                 top += dy;
             }
             int bottom = atomic->mode == LINE_ATOMIC_BOTTOM
@@ -2291,7 +3271,7 @@ static void align_line_text_baselines(LineState *line)
             const LineAtomic *atomic = &stack->entries[i];
             if (atomic->mode != LINE_ATOMIC_BOTTOM) continue;
             line_translate_atomic(
-                line->layout, atomic,
+                line, atomic,
                 used_height - (atomic->top - line->y) - atomic->height);
         }
     }
@@ -2301,6 +3281,14 @@ static void align_line_text_baselines(LineState *line)
     if (!line->has_baseline) line->first_baseline = absolute_baseline;
     line->last_baseline = absolute_baseline;
     line->has_baseline = true;
+}
+
+/* How far `vertical-align: <length>` lifts a box, in whole pixels. */
+static int inline_raise(const ComputedStyle *style)
+{
+    if (style->vertical_align != VERTICAL_LENGTH) return 0;
+    int fixed = style->vertical_raise;
+    return fixed < 0 ? -((31 - fixed) / 64) : (fixed + 32) / 64;
 }
 
 /* Records an atomic inline box placed at the top of `line` so the line
@@ -2344,9 +3332,14 @@ static void line_record_atomic(LineState *line, lxb_dom_node_t *node,
     case VERTICAL_SUB:
         anchor = baseline - parent_size / 4;
         break;
+    case VERTICAL_LENGTH:
+        anchor = baseline + inline_raise(style);
+        break;
     default:
         break;
     }
+    if (mode == LINE_ATOMIC_BASELINE && parent->display == DISPLAY_INLINE)
+        anchor += inline_raise(parent);
     stack->entries[stack->count++] = (LineAtomic) {
         .node = node,
         .command_start = (uint32_t) command_start,
@@ -2398,6 +3391,10 @@ static int atomic_block_baseline(const LayoutContext *context,
         const DrawCommand *command = &layout->commands[i];
         int candidate;
         if (command->type == DRAW_IMAGE) {
+            /* The container's own background is no content. */
+            if (command->image != NULL && command->image->node == node
+                && command->image->is_background
+                && command->image->pseudo == PSEUDO_NONE) continue;
             /* A replaced box in the content sits on its line's baseline
                with its bottom edge. */
             candidate = command->y + command->height - top;
@@ -2566,7 +3563,7 @@ static bool line_ellipsis_marker(LayoutDocument *layout,
     marker.width = marker_width;
     marker.text = marker_text;
     marker.text_length = sizeof(marker_text) - 1;
-    marker.image_fit &= (uint8_t) ~LAYOUT_TEXT_DECORATION_UNDERLINE;
+    marker.image_fit &= LAYOUT_TEXT_FOCUS_PSEUDO_MASK;
     marker.radius &= ~(LAYOUT_TEXT_FIND_SPACE_BEFORE
                        | LAYOUT_TEXT_FIND_BLOCK_START);
     marker.z_index = 0;
@@ -2640,8 +3637,20 @@ static void line_inline_overflow_ellipsis(LineState *line)
 typedef struct InlineCssomOpenBox {
     struct InlineCssomOpenBox *parent;
     lxb_dom_node_t *node;
-    int start_x, height, top_edge, right_margin;
-    bool emitted;
+    /* The style of what the element stands in. */
+    const ComputedStyle *outer_style;
+    /* The box starts at its first text, `left_edge` before it, when a
+       collapsed space precedes it; that space is only placed with it. */
+    size_t command_start;
+    int start_x, height, top_edge, left_edge, right_margin, right_edge;
+    /* Commands placed before the box opened, and the left margin and whole
+       left edge the cursor moved by: an edge with nothing after it wraps
+       with the first content. */
+    size_t open_command;
+    int left_margin, left_advance;
+    /* The fragment last added around its block children, index plus one. */
+    uint16_t block_piece;
+    bool emitted, spaced, carried;
 } InlineCssomOpenBox;
 
 /* A failed flow leaves the open box: the line must not keep pointing at
@@ -2652,9 +3661,34 @@ static bool cssom_box_abandon(LineState *line, InlineCssomOpenBox *open)
     return false;
 }
 
+/* Places the reported box where its content area is painted: around the
+   baseline its text and the line's strut share. */
+static void inline_cssom_content_area(LayoutContext *context,
+                                      const LineState *line,
+                                      const ComputedStyle *style,
+                                      InlineCssomOpenBox *open)
+{
+    const FontFace *face;
+    int ascent = 0, content = 0;
+    if (!inline_content_area(context, style, &face, &ascent, &content)) return;
+    int baseline = font_line_baseline_at_size(
+        face, computed_style_font_size_fixed(style),
+        layout_fixed_ceil(inline_style_line_height_fixed(context, style)));
+    if (line->strut_fixed > 0 && line->strut_baseline > baseline)
+        baseline = line->strut_baseline;
+    open->height = content;
+    open->top_edge -= baseline - ascent;
+}
+
 static void seal_inline_fragment(LineState *line, InlineCssomOpenBox *open,
                                  bool last)
 {
+    if (open->spaced && open->command_start < line->layout->count) {
+        const DrawCommand *text = &line->layout->commands[open->command_start];
+        if (text->type == DRAW_TEXT && text->x - open->left_edge > open->start_x)
+            open->start_x = text->x - open->left_edge;
+        open->spaced = false;
+    }
     int width = line->x - open->start_x - (last ? open->right_margin : 0);
     /* If the first word moved to the next line, don't report a phantom
        fragment on the previous one. An empty inline still has a box. */
@@ -2662,12 +3696,70 @@ static void seal_inline_fragment(LineState *line, InlineCssomOpenBox *open,
     layout_add_inline_fragment(line, open->node, open->start_x,
         line->y - open->top_edge, width > 0 ? width : 0, open->height);
     open->emitted = true;
+    open->block_piece = 0;
+}
+
+/* A block child splits the inline elements it stands in: each has a piece
+   as wide as the line's band around the block. Successive blocks share one
+   piece, so an unknown element around a page's sections stays one entry. */
+static void add_block_child_fragments(LineState *line, lxb_dom_node_t *child,
+                                      int y, int bottom)
+{
+    LayoutDocument *layout = line->layout;
+    if (line->cssom_open == NULL || layout->inline_fragments_disabled) return;
+    const LayoutNodeBox *box = layout_box_for_node(layout, child);
+    if (box != NULL) {
+        y = box->y;
+        bottom = layout_add_coordinate(y, box->height);
+    }
+    int height = layout_subtract_coordinate(bottom, y);
+    if (height < 0) height = 0;
+    for (InlineCssomOpenBox *open = line->cssom_open; open != NULL;
+         open = open->parent) {
+        LayoutInlineFragments *table = layout->inline_fragments;
+        LayoutInlineFragment *piece = table != NULL && open->block_piece != 0
+            && open->block_piece <= table->count
+            ? &table->entries[open->block_piece - 1u] : NULL;
+        if (piece != NULL && piece->node == open->node && y >= piece->y) {
+            int grown = layout_subtract_coordinate(bottom, piece->y);
+            if (grown > piece->height) piece->height = grown;
+            continue;
+        }
+        size_t before = layout_inline_fragment_count(layout);
+        layout_add_inline_fragment(
+            line, open->node, line->base_left, y,
+            layout_subtract_coordinate(line->base_right, line->base_left),
+            height);
+        size_t after = layout_inline_fragment_count(layout);
+        open->block_piece = after > before ? (uint16_t) after : 0;
+        open->emitted = true;
+    }
+}
+
+/* The open line's commands, regions and boxes, all but its fragments. */
+static void line_shift_boxes(LineState *line, int offset)
+{
+    layout_translate_range(line->layout, line->command_start,
+                           line->link_start, line->control_start,
+                           line->node_box_start, offset, 0,
+                           "text-align", NULL);
+    line_inset_restore(line, offset);
+    if (line->context != NULL && line->context->inset_anchored_count != 0)
+        line_keep_anchored(line, offset);
+}
+
+void layout_line_shift(LineState *line, int offset)
+{
+    layout_align_inline_fragments(line, offset, false, 0);
+    line_shift_boxes(line, offset);
 }
 
 void layout_flush_line(LineState *line)
 {
     for (InlineCssomOpenBox *open = line->cssom_open; open != NULL;
-         open = open->parent) seal_inline_fragment(line, open, false);
+         open = open->parent) {
+        if (!open->carried) seal_inline_fragment(line, open, false);
+    }
     if (line->line_height != 0 || line->line_height_fixed != 0
         || line->has_text_character) {
         bool bidi_resolved = layout_bidi_resolve_line(line);
@@ -2700,6 +3792,8 @@ void layout_flush_line(LineState *line)
             for (size_t i = line->command_start;
                  i < line->layout->count; i++) {
                 DrawCommand *command = &line->layout->commands[i];
+                if (line->marker_outside && i >= line->marker_start
+                    && i < line->marker_end) continue;
                 if (command->type == DRAW_TEXT) {
                     int old_x_fixed = draw_command_text_x_fixed(command);
                     int mirrored = layout_fixed_add(
@@ -2752,10 +3846,8 @@ void layout_flush_line(LineState *line)
         layout_align_inline_fragments(line, offset > 0 ? offset : 0,
             line->direction_rtl && !bidi_resolved, layout_fixed_ceil(cursor_fixed));
         if (offset > 0) {
-            layout_translate_range(line->layout, line->command_start,
-                            line->link_start, line->control_start,
-                            line->node_box_start, offset, 0,
-                            "text-align", NULL);
+            line_shift_boxes(line, offset);
+            if (line->marker_outside) line_marker_move(line, -offset);
         }
         int height_fixed = line->line_height_fixed;
         if (height_fixed == 0
@@ -2786,8 +3878,23 @@ void layout_flush_line(LineState *line)
         line->y_fixed = layout_fixed_add(line_y_fixed(line), height_fixed);
         line->y = layout_fixed_floor(line->y_fixed);
         line->y_fixed_valid = true;
+    } else {
+        /* Nothing to align the paint of an empty inline box to. */
+        for (size_t i = line->command_start; i < line->layout->count; i++) {
+            DrawCommand *command = &line->layout->commands[i];
+            if (command->z_index == LAYOUT_INLINE_FOLLOWER)
+                command->z_index = 0;
+            if (command_is_inline_box(command)) {
+                command->font_size = 0;
+                command->text_length = 0;
+                if (command->type == DRAW_FILL_RECT && command->width == 0
+                    && command->height == 0 && command->scale > 0)
+                    command->scale = 0;
+            }
+        }
     }
     line_cursor_set(line, line->start_x);
+    line->box_fraction = 0;
     line->line_height = 0;
     line->line_height_fixed = 0;
     /* font_line_height already includes the face's normal line gap. */
@@ -2804,12 +3911,78 @@ void layout_flush_line(LineState *line)
     line->node_box_start = line->layout->node_box_count;
     line->cssom_line = 0;
     line->relative_count = 0;
+    line->inset_count = 0;
+    line->marker_start = line->marker_end = 0;
+    line->marker_room = 0;
+    line->marker_outside = false;
     if (line->atomics != NULL && line->atomics->count > line->atomic_base) {
         line->atomics->count = line->atomic_base;
     }
     update_float_bounds(line);
     for (InlineCssomOpenBox *open = line->cssom_open; open != NULL;
          open = open->parent) open->start_x = line->start_x;
+}
+
+/* Ends the line because the next content does not fit. The left edges of
+   inline boxes that opened just before that content go with it. */
+static void wrap_line(LineState *line)
+{
+    int x = line->x, advance = 0;
+    size_t end = line->layout->count;
+    InlineCssomOpenBox *kept = line->cssom_open;
+    for (; kept != NULL; kept = kept->parent) {
+        int opened = kept->start_x - kept->left_margin;
+        if (kept->emitted || kept->command_start != end
+            || layout_add_coordinate(opened, kept->left_advance) != x) break;
+        kept->carried = true;
+        advance = layout_add_coordinate(advance, kept->left_advance);
+        x = opened;
+        end = kept->open_command;
+    }
+    if (advance != 0) line_cursor_set(line, x);
+    layout_flush_line(line);
+    x = layout_add_coordinate(line->x, advance);
+    for (InlineCssomOpenBox *open = line->cssom_open; open != kept;
+         open = open->parent) {
+        int opened = layout_subtract_coordinate(x, open->left_advance);
+        open->start_x = layout_add_coordinate(opened, open->left_margin);
+        open->carried = false;
+        x = opened;
+    }
+    if (advance != 0)
+        line_cursor_set(line, layout_add_coordinate(line->x, advance));
+}
+
+/* An atomic box that does not fit the still empty line beside floats goes
+   down until it does, or until no float is left (CSS 2.1 9.5). `height` is
+   the box's own when known, else 0. */
+static TILEFINCH_OUT_OF_LINE void line_drop_below_floats(
+    LineState *line, int width, int fraction, int height)
+{
+    fraction += line->box_fraction;
+    for (;;) {
+        int64_t over = (int64_t) width + line->x - line->right;
+        if (over <= 0 || over * 64 + fraction + line->start_fraction
+                             + line->right_fraction <= 0) return;
+        int end = layout_add_coordinate(line->y, height > 0 ? height : 1);
+        int next = INT_MAX;
+        for (size_t i = 0; i < line->float_count; i++) {
+            const FloatExclusion *exclusion = &line->floats[i];
+            if (exclusion->top < end && exclusion->bottom > line->y
+                && exclusion->bottom < next) next = exclusion->bottom;
+        }
+        if (next == INT_MAX) return;
+        int start = line->start_x, advance = line->x - start;
+        line->y = next;
+        line->y_fixed_valid = false;
+        update_float_band(line);
+        update_float_bounds_for_span(line, height);
+        line->start_x = layout_add_coordinate(line->start_x,
+                                              line->first_line_indent);
+        line_cursor_set(line, layout_add_coordinate(line->start_x, advance));
+        for (InlineCssomOpenBox *open = line->cssom_open; open != NULL;
+             open = open->parent) open->start_x += line->start_x - start;
+    }
 }
 
 static int inline_style_line_height_fixed(
@@ -2830,21 +4003,26 @@ static int inline_style_line_height_fixed(
         style->font_italic, style_uses_bold_face(style), computed_style_font_weight(style));
     int height_fixed = style->line_height > 0
         ? layout_fixed_from_integer(style->line_height)
-        : font_line_height_fixed_at_size(
-            face, computed_style_font_size_fixed(style));
+        : font_normal_line_height_fixed(
+            face, style->font_family, computed_style_font_size_fixed(style));
     return height_fixed >= 0
         ? height_fixed
         : layout_fixed_from_integer(7 * style->font_scale);
 }
 
 static void force_line_break(LayoutContext *context, LineState *line,
-                             const ComputedStyle *style)
+                             const ComputedStyle *style,
+                             const lxb_dom_node_t *node)
 {
     /* A BR creates a line box even when the current line has no painted
        content.  In particular, consecutive BR elements must retain their
        intervening blank line instead of collapsing into one break. */
-    int height_fixed = inline_style_line_height_fixed(context, style);
-    line_height_include_fixed(line, height_fixed);
+    /* Quirks mode's line height quirk: a BR `node` gives no height to a line
+       that has content of its own. */
+    if (node == NULL || (line->line_height == 0 && !line->has_text_character)
+        || node->owner_document->compat_mode != LXB_DOM_DOCUMENT_CMODE_QUIRKS)
+        line_height_include_fixed(
+            line, inline_style_line_height_fixed(context, style));
     if (style->line_height != 0) line->line_gap = 0;
     layout_flush_line(line);
 }
@@ -2853,9 +4031,8 @@ static bool paint_inline_strokes(
     LayoutContext *context, const ComputedStyle *style,
     int x, int y, int width, size_t background_insertion)
 {
-    if (context == NULL || style == NULL || width < 0) {
-        return false;
-    }
+    /* A negative margin inside can take back more than the box adds. */
+    if (width < 0) width = 0;
     int border_radius_code = stylesheet_border_radius_code(
         context->sheet, style);
     int height = 0, baseline = -1;
@@ -2863,23 +4040,17 @@ static bool paint_inline_strokes(
         const DrawCommand *text = &context->layout->commands[i];
         if (text->type != DRAW_TEXT
             || layout_slotted_alt_text(context->layout, i)) continue;
-        y = text->y - style->padding.top - style->border.top;
-        height = text->height + style->padding.top + style->padding.bottom
-            + style->border.top + style->border.bottom;
-        baseline = line_text_baseline(context->layout, text);
+        baseline = inline_box_extent(context, style, text, &y, &height);
+        /* A collapsed space before the box is only placed with its first
+           text, so the box starts from that text. */
+        int start = text->x - style->padding.left - style->border.left;
+        if (start > x && start - x < width) {
+            width -= start - x;
+            x = start;
+        }
         break;
     }
-    unsigned border_lines =
-        style->paint_stack_state >> STYLE_BORDER_LINES_SHIFT;
-    unsigned border_line = border_lines & 3u;
-    bool uniform_border =
-        style->border.top > 0
-        && style->border.top == style->border.right
-        && style->border.top == style->border.bottom
-        && style->border.top == style->border.left
-        && border_line != STYLE_BORDER_NONE
-        && border_lines == border_line * 0x55u;
-    if (uniform_border) {
+    if (inline_border_uniform(style)) {
         uint8_t alpha = 255;
         uint32_t color = stylesheet_border_color(
             context->sheet, style, STYLE_BORDER_TOP, &alpha);
@@ -2893,10 +4064,13 @@ static bool paint_inline_strokes(
             .opacity_scale = alpha_opacity_scale(alpha),
             .image_fit = LAYOUT_STROKE_SOLID
         };
+        layout_border_broken_line(&border, computed_style_border_line(
+            style, STYLE_BORDER_TOP), style->border.top);
         if (!layout_insert_command(
                 context, background_insertion, border)) {
             return false;
         }
+        background_insertion++;
     }
     unsigned outline_width = computed_style_outline_width(style);
     unsigned outline_style = computed_style_outline_style(style);
@@ -2922,6 +4096,85 @@ static bool paint_inline_strokes(
                 context, background_insertion, outline)) {
             return false;
         }
+    }
+    return true;
+}
+
+/* Absolutely positioned generated boxes of a relatively positioned inline
+   box, which is their containing block (CSS 2.1 10.1): it runs from the
+   start of the first line fragment to the end of the last. On the open line
+   they move with the box when the line is aligned. */
+static __attribute__((noinline)) bool paint_inline_positioned_pseudos(
+    LayoutContext *context, lxb_dom_node_t *node, const ComputedStyle *style,
+    LineState *line, size_t command_start, int start_x, int start_y)
+{
+    ComputedStyle pseudos[2];
+    bool painted[2], any = false;
+    for (unsigned i = 0; i < 2u; i++) {
+        pseudos[i] = layout_style_for_pseudo(
+            context, node, i == 0 ? PSEUDO_BEFORE : PSEUDO_AFTER, style);
+        painted[i] = pseudos[i].generated_content && pseudos[i].out_of_flow
+            && !pseudos[i].fixed_position && !pseudos[i].hidden
+            && pseudos[i].display != DISPLAY_NONE;
+        any = any || painted[i];
+    }
+    if (!any) return true;
+    LayoutDocument *layout = context->layout;
+    const FontFace *face;
+    int baseline = -1, y = start_y, height = 0, ascent = 0, content = 0;
+    bool open;
+    for (size_t i = command_start; i < layout->count; i++) {
+        const DrawCommand *text = &layout->commands[i];
+        if (text->type != DRAW_TEXT || layout_slotted_alt_text(layout, i)
+            || (text->radius & LAYOUT_TEXT_OUT_OF_FLOW) != 0) continue;
+        baseline = inline_box_extent(context, style, text, &y, &height);
+        break;
+    }
+    if (height == 0
+        && inline_content_area(context, style, &face, &ascent, &content)) {
+        baseline = font_line_baseline_at_size(
+            face, computed_style_font_size_fixed(style), layout_fixed_ceil(
+                layout_inline_style_line_height_fixed(context, style)));
+        y = start_y + baseline - ascent - style->padding.top
+            - style->border.top;
+        height = content + style->padding.top + style->padding.bottom
+            + style->border.top + style->border.bottom;
+    }
+    open = line->y == start_y && baseline >= 0;
+    PositionedBox box = line->positioned_box;
+    box.node = node;
+    box.height_provisional = false;
+    box.x = start_x + style->border.left;
+    box.y = y + style->border.top;
+    box.width = line->x - style->margin.right - style->border.right - box.x;
+    box.height = height - style->border.top - style->border.bottom;
+    if (box.width < 0) box.width = 0;
+    size_t marker_index = SIZE_MAX;
+    if (open) {
+        DrawCommand marker = {
+            .type = DRAW_FILL_RECT, .x = box.x, .y = y, .font_size = -2,
+            .text_length = (uint32_t) baseline
+        };
+        marker_index = layout->count;
+        if (layout_add_command(layout, marker) == NULL) return false;
+    }
+    for (unsigned i = 0; i < 2u; i++) {
+        LayoutStaticPosition at = {
+            i == 0 ? box.x + style->padding.left
+                   : box.x + box.width - style->padding.right,
+            i == 0 ? start_y : line->y, line->start_x,
+            layout_add_coordinate(box.y, box.height)
+        };
+        if (painted[i] && !paint_positioned_pseudo(
+                context, node, style, i == 0 ? PSEUDO_BEFORE : PSEUDO_AFTER,
+                at.x, box.y, 0, box.height, SIZE_MAX, &box, &at)) return false;
+    }
+    if (marker_index != SIZE_MAX && layout->count > marker_index + 1u) {
+        /* Record how many following commands belong to these pseudos so
+           baseline alignment shifts them without clobbering their z-index. */
+        size_t count = layout->count - (marker_index + 1u);
+        layout->commands[marker_index].scale =
+            count > (size_t) INT_MAX ? INT_MAX : (int) count;
     }
     return true;
 }
@@ -3069,7 +4322,7 @@ static bool flow_generated_atomic_pseudo(
         && line->x != line->start_x
         && (int64_t) line_cursor_fixed(line) + spacing
              + (int64_t) advance * 64 > (int64_t) line->right * 64) {
-        layout_flush_line(line);
+        wrap_line(line);
         spacing = 0;
     }
     int x = layout_fixed_ceil(
@@ -3308,13 +4561,73 @@ static size_t line_segment_length(const char *text, size_t available,
     return used;
 }
 
+/* Can start a line after a hyphen, dash, question mark or ellipsis. */
+static bool line_break_follower(unsigned codepoint)
+{
+    if (codepoint < 0x80u)
+        return isalnum((int) codepoint) || codepoint == '('
+            || codepoint == '[' || codepoint == '@' || codepoint == '#';
+    switch (codepoint) {
+        case 0x00a0u: case 0x00bbu: case 0x2010u: case 0x2011u:
+        case 0x2012u: case 0x2013u: case 0x2014u: case 0x2019u:
+        case 0x201du: case 0x2026u: case 0x202fu: case 0x2060u:
+            return false;
+        default:
+            return !unicode_line_break_extender(codepoint)
+                && !unicode_line_break_closing(codepoint);
+    }
+}
+
+/* The offset of the first opportunity at a mark inside an unspaced run, or
+   zero (Unicode line breaking classes HY, BA, B2, EX and IN, as browsers
+   apply them): after a hyphen, dash, question mark or ellipsis, and before
+   an em dash. A hyphen that starts a word or a number stays with it;
+   `joined` says that other text ends right before the run. The scan ends
+   where line_segment_length ends a segment for another reason, so repeated
+   calls over ideographs stay linear. */
+static size_t line_mark_break(const char *text, size_t length, bool joined)
+{
+    unsigned before = 0, previous = joined ? 'a' : 0;
+    for (size_t at = 0; at < length;) {
+        unsigned codepoint = (unsigned char) text[at];
+        size_t used = 1;
+        if (codepoint >= 0x80u) {
+            used = font_utf8_next(text + at, length - at, &codepoint);
+            if (used == 0 || codepoint == 0x200bu || codepoint == 0x00adu
+                || unicode_line_break_ideograph(codepoint)) return 0;
+        } else if (isspace((int) codepoint)) {
+            return 0;
+        }
+        bool hyphen = previous == '-' || previous == 0x2010u;
+        if (at != 0 && (hyphen || previous == '?' || previous == 0x2013u
+                        || previous == 0x2014u || previous == 0x2026u)
+            && line_break_follower(codepoint)
+            && (!hyphen || before != 0)
+            && (previous != '-' || codepoint < '0' || codepoint > '9'
+                || (before < 0x80u && isalnum((int) before)))) return at;
+        if (codepoint == 0x2014u && at != 0
+            && (previous < 0x80u ? isalnum((int) previous) != 0
+                    || previous == ')' || previous == '.' || previous == ','
+                                 : line_break_follower(previous)
+                                       || previous == 0x201du)) return at;
+        before = previous;
+        previous = codepoint;
+        at += used;
+    }
+    return 0;
+}
+
 size_t utf8_line_segment_length(const char *text, size_t available,
                                bool keep_cjk_together, bool hyphens_none,
                                bool *discard)
 {
-    return line_segment_length(text, available, keep_cjk_together,
-                               hyphens_none, discard, NULL);
+    size_t mark = text == NULL ? 0 : line_mark_break(text, available, false);
+    return line_segment_length(text, mark != 0 ? mark : available,
+                               keep_cjk_together, hyphens_none, discard, NULL);
 }
+
+/* Longer unspaced runs are divided before they are measured. */
+#define FLOW_MARKED_WORD_MEASURE_LIMIT 256u
 
 static bool text_span_has_strong_rtl(const char *text, size_t length)
 {
@@ -3707,26 +5020,64 @@ bool layout_add_replaced_alt_text(
     bool synthetic_bold = style_uses_synthetic_weight(
         context->fonts, context->web_fonts, style, face);
     int font_size_fixed = computed_style_font_size_fixed(style);
-    size_t prefix = fitting_text_prefix(
-        face, metric_family, alt, length, font_size_fixed,
-        synthetic_bold, metric_bold, style->font_scale,
-        style->letter_spacing_fixed, layout_fixed_from_integer(available),
-        TEXT_TRANSFORM_NONE, !computed_style_kerning_none(style));
-    if (prefix > length) prefix = length;
+    if (font_size_fixed == 0) return true;
     int line_height = style->line_height > 0 ? style->line_height
         : font_line_height_at_size(face, font_size_fixed);
     if (line_height < 1) line_height = 7 * style->font_scale;
     if (line_height > height) line_height = height;
+    /* The text fills the box's lines, broken at spaces where it has them. */
+    bool kerning = !computed_style_kerning_none(style);
+    size_t starts[LAYOUT_ALT_LINE_LIMIT], lengths[LAYOUT_ALT_LINE_LIMIT];
+    int widths[LAYOUT_ALT_LINE_LIMIT];
+    unsigned lines = 0, line_limit = (unsigned) (height / line_height);
+    if (line_limit > LAYOUT_ALT_LINE_LIMIT) line_limit = LAYOUT_ALT_LINE_LIMIT;
+    for (size_t at = 0; lines < line_limit; lines++) {
+        while (at < length && isspace((unsigned char) alt[at])) at++;
+        if (at == length) break;
+        /* Whole words, measured once through the retained cache; only a word
+           too wide for a line of its own is cut. */
+        size_t prefix = 0;
+        int line_width = 0;
+        while (at + prefix < length) {
+            size_t end = at + prefix;
+            while (end < length && isspace((unsigned char) alt[end])) end++;
+            size_t word = end;
+            while (end < length && end - word <= LAYOUT_ALT_WORD_LIMIT
+                   && !isspace((unsigned char) alt[end])) end++;
+            if (end == word || end - word > LAYOUT_ALT_WORD_LIMIT) break;
+            int added = layout_text_measure(
+                context->reuse, face, metric_family, alt + at + prefix,
+                end - at - prefix, font_size_fixed, synthetic_bold,
+                metric_bold, style->font_scale, style->letter_spacing_fixed,
+                TEXT_TRANSFORM_NONE, kerning);
+            if (added < 0 || added > layout_fixed_from_integer(available)
+                                     - line_width) break;
+            line_width += added;
+            prefix = end - at;
+        }
+        if (prefix == 0) prefix = fitting_text_prefix(
+            face, metric_family, alt + at, length - at, font_size_fixed,
+            synthetic_bold, metric_bold, style->font_scale,
+            style->letter_spacing_fixed, layout_fixed_from_integer(available),
+            TEXT_TRANSFORM_NONE, kerning);
+        if (prefix > length - at) prefix = length - at;
+        if (prefix == 0) break;
+        starts[lines] = at;
+        /* A cut word fills its line. */
+        widths[lines] = line_width > 0 ? layout_fixed_ceil(line_width)
+                                       : available;
+        lengths[lines] = prefix > UINT32_MAX ? UINT32_MAX : prefix;
+        at += prefix;
+    }
     DrawCommand fallback = {
         .type = DRAW_TEXT,
         .x = x + inset,
-        .y = y + (height - line_height) / 2,
+        /* From the top of the box, as any text in it. */
+        .y = y + (height - (int) lines * line_height >= inset * 2 ? inset : 0),
         .width = available,
         .height = line_height,
         .color = style->color,
-        .text = alt,
         .image = (const ImageResource *) node,
-        .text_length = prefix > UINT32_MAX ? UINT32_MAX : (uint32_t) prefix,
         .scale = style->font_scale,
         .font_size = style->font_size,
         .font_weight = draw_font_weight_code_for_style(style),
@@ -3739,7 +5090,22 @@ bool layout_add_replaced_alt_text(
     };
     draw_command_set_text_font_family(&fallback, style->font_family);
     draw_command_set_text_letter_spacing_fixed(&fallback, style->letter_spacing_fixed);
-    return layout_add_command(context->layout, fallback) != NULL;
+    const bool rtl = computed_style_direction_rtl(style);
+    const bool centered = style->text_align == TEXT_ALIGN_CENTER;
+    const bool right = style->text_align == TEXT_ALIGN_RIGHT
+        || (style->text_align == TEXT_ALIGN_START && rtl)
+        || (style->text_align == TEXT_ALIGN_END && !rtl);
+    for (unsigned i = 0; i < lines; i++, fallback.y += line_height) {
+        fallback.text = alt + starts[i];
+        fallback.text_length = (uint32_t) lengths[i];
+        int slack = widths[i] < available ? available - widths[i] : 0;
+        if (centered) slack /= 2;
+        else if (!right) slack = 0;
+        fallback.x = x + inset + slack;
+        fallback.width = available - slack;
+        if (layout_add_command(context->layout, fallback) == NULL) return false;
+    }
+    return true;
 }
 
 /* A DOM-node quota does not bound work inside a single long text run.
@@ -3752,6 +5118,146 @@ static bool layout_text_work(LayoutContext *context, unsigned *work)
     return (*work & 255u) != 0 || layout_text_cooperate(context, 256);
 }
 
+/* The text joined to the end of a word by markup: the comma in
+   `<a>word</a>, next`. It starts no line of its own, so the word goes to the
+   next line with it. `text` holds the word's own end first. */
+typedef struct {
+    LayoutContext *context;
+    char text[80];
+    size_t tail, used;
+    int width_fixed;
+    /* What percentage margins and padding refer to. */
+    int reference;
+    unsigned nodes;
+    bool keep_cjk, hyphens_none, joined;
+} JoinedText;
+
+/* The first place after the word's end where the line may break. */
+static size_t joined_text_end(const JoinedText *joined)
+{
+    size_t at = 0;
+    while (at < joined->used) {
+        bool discard = false;
+        size_t part = line_segment_length(
+            joined->text + at, joined->used - at, joined->keep_cjk,
+            joined->hyphens_none, &discard, NULL);
+        if (part == 0) return joined->used;
+        size_t mark = line_mark_break(joined->text + at, part,
+                                      at != 0 || joined->joined);
+        at += mark != 0 ? mark : part;
+        if (at >= joined->tail) return at;
+    }
+    return at;
+}
+
+/* Adds what `node` puts after the word, measured when its style is given.
+   False once the joined text has ended. */
+__attribute__((noinline))
+static bool joined_text_visit(JoinedText *joined, lxb_dom_node_t *node,
+                              const ComputedStyle *style, unsigned depth)
+{
+    if (++joined->nodes > 16u || depth > 3u) return false;
+    if (node->type == LXB_DOM_NODE_TYPE_TEXT) {
+        size_t length = 0, taken = 0;
+        const char *text = layout_text_data(node, &length);
+        if (text == NULL) return true;
+        size_t start = joined->used;
+        while (taken < length && !isspace((unsigned char) text[taken])
+               && joined->used < sizeof(joined->text))
+            joined->text[joined->used++] = text[taken++];
+        size_t end = joined_text_end(joined);
+        bool ended = end < joined->used || taken < length;
+        if (end < start) end = start;
+        joined->used = end;
+        if (style != NULL)
+            joined->width_fixed = layout_fixed_add(
+                joined->width_fixed, layout_style_text_width_fixed(
+                    joined->context, style, joined->text + start,
+                    end - start));
+        return !ended;
+    }
+    if (node->type != LXB_DOM_NODE_TYPE_ELEMENT) return true;
+    if (document_node_is_tag(node, LXB_TAG_BR)
+        || layout_replaced_element_tag(node)
+        || document_node_is_tag(node, LXB_TAG_INPUT)
+        || document_node_is_tag(node, LXB_TAG_BUTTON)
+        || document_node_is_tag(node, LXB_TAG_SELECT)
+        || document_node_is_tag(node, LXB_TAG_TEXTAREA)) return false;
+    ComputedStyle own;
+    if (style != NULL) {
+        own = layout_style_for_node(joined->context, node, style);
+        if (own.display == DISPLAY_NONE || own.hidden || own.out_of_flow
+            || own.fixed_position) return true;
+        if (own.display != DISPLAY_INLINE || own.float_mode != FLOAT_NONE
+            || layout_style_for_pseudo(joined->context, node, PSEUDO_BEFORE,
+                                       &own).generated_content) return false;
+        resolve_padding(joined->context->sheet, &own, joined->reference);
+        resolve_margin(joined->context->sheet, &own, joined->reference);
+        joined->width_fixed = layout_fixed_add(
+            joined->width_fixed, layout_fixed_from_integer(
+                own.margin.left + own.border.left + own.padding.left));
+    }
+    for (lxb_dom_node_t *child = document_flat_first_child(node);
+         child != NULL; child = document_flat_next_sibling(child))
+        if (!joined_text_visit(joined, child, style == NULL ? NULL : &own,
+                               depth + 1u)) return false;
+    if (style != NULL)
+        joined->width_fixed = layout_fixed_add(
+            joined->width_fixed, layout_fixed_from_integer(
+                own.margin.right + own.border.right + own.padding.right));
+    return true;
+}
+
+/* The width of the text joined to `word`, the last one of the text `node`.
+   Few words have any, which is known before a style is resolved. */
+__attribute__((noinline))
+static int joined_text_width_fixed(LayoutContext *context,
+                                   const LineState *line,
+                                   lxb_dom_node_t *node,
+                                   const ComputedStyle *style,
+                                   const char *word, size_t length)
+{
+    JoinedText joined = {
+        .context = context,
+        .reference = line->base_right - line->base_left,
+        .keep_cjk = computed_style_word_break(style) == WORD_BREAK_KEEP_ALL,
+        .hyphens_none = computed_style_hyphens_none(style)
+    };
+    size_t from = length > 16u ? length - 16u : 0;
+    while (from != 0 && from < length
+           && ((unsigned char) word[from] & 0xc0u) == 0x80u) from++;
+    joined.joined = from != 0;
+    joined.tail = joined.used = length - from;
+    memcpy(joined.text, word + from, joined.used);
+    for (int measured = 0; measured < 2; measured++) {
+        joined.used = joined.tail;
+        joined.nodes = 0;
+        const ComputedStyle *current = measured != 0 ? style : NULL;
+        const InlineCssomOpenBox *open = line->cssom_open;
+        lxb_dom_node_t *at = node;
+        for (;;) {
+            lxb_dom_node_t *next = document_flat_next_sibling(at);
+            if (next != NULL) {
+                if (!joined_text_visit(&joined, next, current, 0)) break;
+                at = next;
+                continue;
+            }
+            /* Out of an inline element: its parent's text goes on. */
+            at = document_flat_parent(at);
+            if (at == NULL || open == NULL || open->node != at) break;
+            if (current != NULL)
+                joined.width_fixed = layout_fixed_add(
+                    joined.width_fixed, layout_fixed_from_integer(
+                        open->right_margin + open->right_edge));
+            if (current != NULL && open->outer_style != NULL)
+                current = open->outer_style;
+            open = open->parent;
+        }
+        if (joined.used == joined.tail) return 0;
+    }
+    return joined.width_fixed;
+}
+
 bool flow_text(LayoutContext *context, LineState *line,
                       const char *text, size_t length,
                       const ComputedStyle *style,
@@ -3759,6 +5265,8 @@ bool flow_text(LayoutContext *context, LineState *line,
                       lxb_dom_node_t *link_node)
 {
     LAYOUT_FLOW_SCOPE(context, LAYOUT_FLOW_INLINE);
+    lxb_dom_node_t *text_node = line->text_node;
+    line->text_node = NULL;
     if (line->text_overflow_ended) return true;
     if (line->clamp_pending) {
         bool visible = false;
@@ -3778,6 +5286,8 @@ bool flow_text(LayoutContext *context, LineState *line,
     size_t at = 0;
     unsigned text_work = 0;
     size_t previous_decorated_command = SIZE_MAX;
+    /* The end of a word being placed part by part. */
+    size_t marked_word_end = 0;
     size_t previous_decorated_link = SIZE_MAX;
     int scale = style->font_scale;
     int font_size_fixed = computed_style_font_size_fixed(style);
@@ -3800,7 +5310,8 @@ bool flow_text(LayoutContext *context, LineState *line,
     if (space_width_fixed < 0) space_width_fixed = 0;
     int line_height_fixed = style->line_height > 0
         ? layout_fixed_from_integer(style->line_height)
-        : font_line_height_fixed_at_size(face, font_size_fixed);
+        : font_normal_line_height_fixed(face, style->font_family,
+                                        font_size_fixed);
     if (line_height_fixed < 0) {
         line_height_fixed = layout_fixed_from_integer(7 * scale);
     }
@@ -3809,7 +5320,34 @@ bool flow_text(LayoutContext *context, LineState *line,
     int ink_height_fixed = line_height_fixed;
     bool zero_line_height = style->line_height == STYLE_LINE_HEIGHT_ZERO;
     if (zero_line_height) line_height_fixed = 0;
-    int wrap_right = line->right;
+    if (font_size_fixed == 0) {
+        /* No ink and no advance. A space is still a place to wrap, and a
+           word still gives its line a height and a baseline. */
+        size_t word = 0;
+        while (word < length && isspace((unsigned char) text[word])) word++;
+        if (word != 0 || (length != 0
+                          && isspace((unsigned char) text[length - 1u]))) {
+            line->pending_space = true;
+            line->pending_space_fixed = 0;
+            line->pending_space_letter_spacing = 0;
+        }
+        if (word == length) return true;
+        DrawCommand mark = {
+            .type = DRAW_TEXT, .x = line->x, .y = line->y,
+            .height = layout_fixed_ceil(line_height_fixed),
+            .text = text + word, .text_length = 1u, .scale = scale,
+            .font_weight = draw_font_weight_code_for_style(style),
+            .radius = LAYOUT_TEXT_FIND_EXCLUDED
+        };
+        draw_command_set_text_font_family(&mark, style->font_family);
+        line_height_include_fixed(line, line_height_fixed);
+        line->has_text_character = true;
+        line->letter_boundary_spacing = 0;
+        return layout_add_command(context->layout, mark) != NULL;
+    }
+    /* Floats can end on the way down, so the edge follows each new line;
+       a balanced run keeps its own width instead. */
+    int wrap_right = line->right, balanced = 0;
     StyleTextWrap text_wrap = computed_style_text_wrap(style);
     int available_pixels = line->right - line->start_x;
     if (text_wrap != STYLE_TEXT_WRAP_NORMAL
@@ -3837,12 +5375,16 @@ bool flow_text(LayoutContext *context, LineState *line,
                 target_fixed = layout_fixed_add(
                     target_fixed, layout_fixed_add(
                         space_width_fixed, space_width_fixed));
-                int minimum_target = available_fixed * 3 / 4;
-                if (target_fixed < minimum_target) {
+                /* Only `pretty` keeps lines near full: `balance` is as
+                   narrow as the line count allows. */
+                bool balance = text_wrap == STYLE_TEXT_WRAP_BALANCE;
+                int minimum_target = balance ? target_fixed / 2
+                    : available_fixed / 4 * 3;
+                if (balance || target_fixed < minimum_target) {
                     target_fixed = minimum_target;
                 }
                 int target = layout_fixed_ceil(target_fixed);
-                if (target >= available_pixels / 2
+                if ((balance || target >= available_pixels / 2)
                     && target < available_pixels
                     && style->white_space_mode == WHITE_SPACE_NORMAL
                     && computed_style_word_break(style) != WORD_BREAK_ALL) {
@@ -3853,7 +5395,7 @@ bool flow_text(LayoutContext *context, LineState *line,
                         style->text_transform,
                         !computed_style_kerning_none(style), available_fixed,
                         layout_fixed_from_integer(target));
-                    wrap_right = line->start_x + target;
+                    balanced = line->start_x + target;
                 }
             }
         }
@@ -3887,6 +5429,7 @@ bool flow_text(LayoutContext *context, LineState *line,
         if (!layout_text_work(context, &text_work)) return false;
         if (line->clamp_pending) return layout_line_clamp_overflow(line);
         if (layout_preview_limit_reached(context, line->y)) break;
+        wrap_right = balanced != 0 ? balanced : line->right;
         if (flow_guard == 0) {
 #if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
             fprintf(stderr, "layout-work-limit phase=%s bytes=%zu\n",
@@ -3932,7 +5475,7 @@ bool flow_text(LayoutContext *context, LineState *line,
                     line_height_include_fixed(line, line_height_fixed);
                     preserved_space_count--;
                 }
-                force_line_break(context, line, style);
+                force_line_break(context, line, style, NULL);
                 if (line->clamp_pending) {
                     return layout_line_clamp_overflow(line);
                 }
@@ -4018,15 +5561,17 @@ bool flow_text(LayoutContext *context, LineState *line,
         }
         if (preserve_spaces) {
             line->pending_space = false;
-        } else if (separated) {
+        } else if (separated && !line->pending_space) {
             line->pending_space = true;
             line->pending_space_letter_spacing = style->letter_spacing_fixed;
+            line->pending_space_fixed = space_width_fixed;
         }
         bool discard = false, ascii = false;
-        size_t segment = line_segment_length(
-            text + at, length - at,
-            computed_style_word_break(style) == WORD_BREAK_KEEP_ALL,
-            computed_style_hyphens_none(style), &discard, &ascii);
+        size_t segment = at < marked_word_end ? marked_word_end - at
+            : line_segment_length(
+                text + at, length - at,
+                computed_style_word_break(style) == WORD_BREAK_KEEP_ALL,
+                computed_style_hyphens_none(style), &discard, &ascii);
         if (segment == 0) break;
         if (discard) {
             at += segment;
@@ -4040,13 +5585,42 @@ bool flow_text(LayoutContext *context, LineState *line,
             at = end;
             continue;
         }
-        int word_width_fixed = measured_line_text_width_fixed(
-            line, context->reuse,
-            face, metric_family, text + at, end - at, font_size_fixed,
-            synthetic_bold, metric_bold, scale, style->letter_spacing_fixed,
-            style->text_transform, !computed_style_kerning_none(style));
         int boundary_fixed = line->has_text_character
             ? line->letter_boundary_spacing : 0;
+        bool no_wrap = style->white_space_mode == WHITE_SPACE_NOWRAP
+            || style->white_space_mode == WHITE_SPACE_PRE;
+        int word_width_fixed = 0;
+        /* A word that fits stays whole. Only one that does not is divided
+           at its hyphens and dashes, one part a turn. A very long run is
+           divided without measuring all that is left of it each time. */
+        for (bool whole = segment <= FLOW_MARKED_WORD_MEASURE_LIMIT;;
+             whole = true) {
+            if (whole) {
+                word_width_fixed = measured_line_text_width_fixed(
+                    line, context->reuse, face, metric_family, text + at,
+                    end - at, font_size_fixed, synthetic_bold, metric_bold,
+                    scale, style->letter_spacing_fixed,
+                    style->text_transform,
+                    !computed_style_kerning_none(style));
+                int gap_fixed = line->pending_space && line->has_text_character
+                    ? layout_fixed_add(line->pending_space_fixed,
+                                       line->pending_space_letter_spacing)
+                    : 0;
+                if (no_wrap || end - at != segment
+                    || (int64_t) line_cursor_fixed(line) + boundary_fixed
+                               + gap_fixed + word_width_fixed
+                           <= layout_fixed_from_integer(wrap_right)) break;
+            }
+            size_t part = no_wrap ? 0 : line_mark_break(
+                text + at, segment,
+                line->has_text_character && !line->pending_space);
+            if (part != 0) {
+                marked_word_end = at + segment;
+                end = at + part;
+            } else if (whole) {
+                break;
+            }
+        }
         if (wrap_preserved_spaces && rollback.valid
             && line_cursor_fixed(line)
                    != layout_fixed_from_integer(line->start_x)
@@ -4068,6 +5642,7 @@ bool flow_text(LayoutContext *context, LineState *line,
                 rollback.pending_space_letter_spacing;
             line->text_generation = rollback.text_generation;
             at = rollback.at;
+            marked_word_end = 0;
             rollback.valid = false;
             previous_decorated_command = SIZE_MAX;
             previous_decorated_link = SIZE_MAX;
@@ -4077,11 +5652,27 @@ bool flow_text(LayoutContext *context, LineState *line,
             }
             continue;
         }
+        /* A word that may not be divided and is too long for the space
+           beside floats goes below them. */
+        if (line->float_count != 0 && !no_wrap && balanced == 0
+            && computed_style_overflow_wrap(style) == OVERFLOW_WRAP_NORMAL
+            && computed_style_word_break(style) != WORD_BREAK_ALL
+            && computed_style_word_break(style) != WORD_BREAK_LEGACY
+            && word_width_fixed > layout_fixed_from_integer(
+                   wrap_right - line->start_x)) {
+            if (line_cursor_fixed(line)
+                    != layout_fixed_from_integer(line->start_x)) {
+                wrap_line(line);
+                if (line->clamp_pending)
+                    return layout_line_clamp_overflow(line);
+            }
+            line_drop_below_floats(line, layout_fixed_ceil(word_width_fixed),
+                                   0, layout_fixed_ceil(line_height_fixed));
+            wrap_right = balanced != 0 ? balanced : line->right;
+        }
         int empty_line_width_fixed = layout_fixed_subtract(
             layout_fixed_from_integer(wrap_right),
             layout_fixed_from_integer(line->start_x));
-        bool no_wrap = style->white_space_mode == WHITE_SPACE_NOWRAP
-            || style->white_space_mode == WHITE_SPACE_PRE;
         bool ellipsis = no_wrap
             && computed_style_text_overflow_ellipsis(style)
             && (computed_style_overflow_x_hidden(style)
@@ -4098,7 +5689,7 @@ bool flow_text(LayoutContext *context, LineState *line,
             && computed_style_word_break(style) != WORD_BREAK_ALL
             && line_cursor_fixed(line)
                    != layout_fixed_from_integer(line->start_x)) {
-            layout_flush_line(line);
+            wrap_line(line);
             if (line->clamp_pending) {
                 return layout_line_clamp_overflow(line);
             }
@@ -4107,6 +5698,26 @@ bool flow_text(LayoutContext *context, LineState *line,
                             && (computed_style_word_break(style)
                                     == WORD_BREAK_ALL
                                 || emergency_break);
+        if (end == length && text_node != NULL && !no_wrap && !break_inside
+            && (line->pending_space || line->previous_atomic || at != 0)
+            && line_cursor_fixed(line)
+                   != layout_fixed_from_integer(line->start_x)) {
+            int joined_fixed = joined_text_width_fixed(
+                context, line, text_node, style, text + at, end - at);
+            int64_t needed = (int64_t) word_width_fixed + joined_fixed;
+            int gap_fixed = line->pending_space && line->has_text_character
+                ? layout_fixed_add(line->pending_space_fixed,
+                                   line->pending_space_letter_spacing)
+                : 0;
+            if (joined_fixed > 0 && needed <= empty_line_width_fixed
+                && line_cursor_fixed(line) + needed + boundary_fixed
+                           + gap_fixed
+                       > layout_fixed_from_integer(wrap_right)) {
+                wrap_line(line);
+                if (line->clamp_pending)
+                    return layout_line_clamp_overflow(line);
+            }
+        }
         size_t piece_at = at;
         bool first_piece = true;
         bool authored_space_before = line->pending_space;
@@ -4114,6 +5725,7 @@ bool flow_text(LayoutContext *context, LineState *line,
             if (!layout_text_work(context, &text_work)) return false;
             if (line->clamp_pending) return layout_line_clamp_overflow(line);
             if (layout_preview_limit_reached(context, line->y)) break;
+            wrap_right = balanced != 0 ? balanced : line->right;
             if (flow_guard == 0) {
 #if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
                 fprintf(stderr, "layout-work-limit phase=%s bytes=%zu\n",
@@ -4132,7 +5744,7 @@ bool flow_text(LayoutContext *context, LineState *line,
                     space_fixed = layout_fixed_add(
                         space_fixed,
                         layout_fixed_add(
-                            space_width_fixed,
+                            line->pending_space_fixed,
                             line->pending_space_letter_spacing));
                 }
             }
@@ -4160,12 +5772,13 @@ bool flow_text(LayoutContext *context, LineState *line,
                     !computed_style_kerning_none(style));
                 if (width_fixed > available_fixed
                     && cursor_fixed != start_fixed) {
-                    layout_flush_line(line);
+                    wrap_line(line);
                     if (line->clamp_pending) {
                         return layout_line_clamp_overflow(line);
                     }
                     cursor_fixed = line_cursor_fixed(line);
                     space_fixed = 0;
+                    wrap_right = balanced != 0 ? balanced : line->right;
                     available_fixed = layout_fixed_subtract(
                         layout_fixed_from_integer(wrap_right),
                         cursor_fixed);
@@ -4230,7 +5843,7 @@ bool flow_text(LayoutContext *context, LineState *line,
                     && (int64_t) cursor_fixed + space_fixed + width_fixed
                            > layout_fixed_from_integer(wrap_right)
                     && cursor_fixed != start_fixed) {
-                    layout_flush_line(line);
+                    wrap_line(line);
                     if (line->clamp_pending) {
                         return layout_line_clamp_overflow(line);
                     }
@@ -4260,7 +5873,8 @@ bool flow_text(LayoutContext *context, LineState *line,
                                 : (style->vertical_align == VERTICAL_SUB
                                    ? style->font_size / 4
                                    : (style->vertical_align == VERTICAL_MIDDLE
-                                      ? -style->font_size / 8 : 0))),
+                                      ? -style->font_size / 8
+                                      : -inline_raise(style)))),
                 .width = command_width,
                 .height = height,
                 .color = style->color,
@@ -4295,7 +5909,8 @@ bool flow_text(LayoutContext *context, LineState *line,
                 command.radius |= LAYOUT_TEXT_FIND_SPACE_BEFORE;
             if (line->find_block_start)
                 command.radius |= LAYOUT_TEXT_FIND_BLOCK_START;
-            bool underlined = draw_command_text_has_underline(&command);
+            bool underlined = draw_command_text_has_underline(&command)
+                || draw_command_text_is_struck(&command);
             if (underlined && space_fixed > 0
                 && previous_decorated_command < context->layout->count) {
                 DrawCommand *previous = &context->layout->commands[
@@ -4307,7 +5922,8 @@ bool flow_text(LayoutContext *context, LineState *line,
                     && desired_right - previous_right <= INT_MAX
                     ? (int) (desired_right - previous_right) : 0;
                 if (previous->type == DRAW_TEXT
-                    && draw_command_text_has_underline(previous)
+                    && (draw_command_text_has_underline(previous)
+                        || draw_command_text_is_struck(previous))
                     && previous->y == command.y
                     && extension > 0
                     && previous->width <= INT_MAX - extension) {
@@ -4471,7 +6087,7 @@ bool flow_subtree_fallback(LayoutContext *context,
         }
         if (node->type == LXB_DOM_NODE_TYPE_ELEMENT
             && document_node_is_tag(node, LXB_TAG_BR)) {
-            force_line_break(context, line, style);
+            force_line_break(context, line, style, node);
             node = layout_fallback_next(node, root, false);
             continue;
         }
@@ -4528,6 +6144,7 @@ static bool flow_inline_fallback(LayoutContext *context,
 
 typedef struct {
     unsigned nodes, bytes, state;
+    unsigned char last[2];
 } InlineWordProbe;
 
 /* An ordinary inline boundary does not itself create a break. Preserve the
@@ -4567,6 +6184,12 @@ static bool inline_single_word(LayoutContext *context, lxb_dom_node_t *node,
             } else {
                 if (byte < 0x21u || byte > 0x7eu || probe->state == 2u)
                     return false;
+                /* A hyphen or question mark inside is an opportunity. */
+                if ((probe->last[1] == '-' || probe->last[1] == '?')
+                    && isalnum(probe->last[0]) && isalnum(byte))
+                    return false;
+                probe->last[0] = probe->last[1];
+                probe->last[1] = byte;
                 probe->state = 1u;
             }
         }
@@ -4670,8 +6293,8 @@ bool flow_inline(LayoutContext *context, lxb_dom_node_t *node,
                                     &resolved_hidden);
     if (success) {
         layout_bidi_note_atomic(
-            line, node, command_start, link_start, control_start,
-            node_box_start, previous_line_command_start,
+            line, node, PSEUDO_NONE, command_start, link_start,
+            control_start, node_box_start, previous_line_command_start,
             previous_cursor_fixed);
     }
     if (success && parent != NULL
@@ -4683,6 +6306,52 @@ bool flow_inline(LayoutContext *context, lxb_dom_node_t *node,
     }
     layout_tree_leave(context);
     return success && !context->cancelled;
+}
+
+/* Moves what a relatively positioned inline box painted from the given
+   starts by its insets (CSS 2.1 9.4.3), after its place on the line is
+   known. */
+static TILEFINCH_OUT_OF_LINE void inline_shift_relative(
+    LayoutContext *context, lxb_dom_node_t *node, const ComputedStyle *parent,
+    const ComputedStyle *style, LineState *line, size_t commands,
+    size_t links, size_t controls, size_t boxes)
+{
+    if (!style->relative_position) return;
+    int dx = 0, dy = 0;
+    bool right = style->has_right && (!style->has_left
+        || computed_style_direction_rtl(parent));
+    if (style->has_left || right) {
+        (void) resolve_computed_length(context->sheet,
+            right ? style->right : style->left,
+            (style->inset_percent_mask & (right ? STYLE_INSET_RIGHT_PERCENT
+                                                : STYLE_INSET_LEFT_PERCENT)) != 0,
+            line->base_right - line->base_left, &dx);
+        if (right) dx = -dx;
+    }
+    if (style->has_top || style->has_bottom) {
+        bool bottom = !style->has_top;
+        /* A percentage of an automatic height is no offset. */
+        (void) resolve_computed_length(context->sheet,
+            bottom ? style->bottom : style->top,
+            (style->inset_percent_mask & (bottom ? STYLE_INSET_BOTTOM_PERCENT
+                                                 : STYLE_INSET_TOP_PERCENT)) != 0,
+            line->containing_height, &dy);
+        if (bottom) dy = -dy;
+    }
+    if (dx != 0 || dy != 0)
+        layout_translate_range(context->layout, commands, links, controls,
+            boxes, dx, dy, "relative inline", node);
+    /* Lines already flushed were sized before the shift; the open line
+       must not count it toward its height (CSS 2.1 9.4.3). */
+    size_t first = commands > line->command_start
+        ? commands : line->command_start;
+    unsigned slot = line->relative_count;
+    if (dy != 0 && first < context->layout->count && slot < LINE_RELATIVE_LIMIT) {
+        line->relative_start[slot] = (uint32_t) first;
+        line->relative_end[slot] = (uint32_t) context->layout->count;
+        line->relative_dy[slot] = dy;
+        line->relative_count = (uint8_t) (slot + 1);
+    }
 }
 
 static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
@@ -4701,6 +6370,7 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
                 break;
             }
         }
+        line->text_node = node;
         return text == NULL || flow_text(context, line, text, length, parent,
                                          link_url, link_url_length, link_node);
     }
@@ -4716,6 +6386,8 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
     }
     resolve_padding(context->sheet, &style,
                     line->base_right - line->base_left);
+    int margin_fraction = layout_margin_fraction(
+        context->sheet, &style, line->base_right - line->base_left);
     resolve_margin(context->sheet, &style,
                    line->base_right - line->base_left);
     if (style.color_alpha < 255 && LAYOUT_TRACE(context->layout, PAINT)
@@ -4766,14 +6438,22 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
                                        &line->positioned_box,
                                        line->x, line->y);
         }
-        int ignored_bottom = line->y;
+        int ignored_bottom = line->y, static_x, static_y;
+        layout_line_static_position(line, &style, &static_x, &static_y);
+        if (layout_defer_positioned_element(context, node, &style,
+                &line->positioned_box, static_x, static_y, containing_width))
+            return true;
         /* Absolutely positioned descendants do not advance the inline
            formatting cursor, but they still generate their box.  Keep the
            static-position origin at the current cursor while resolving
            percentages against the nearest retained positioned padding box. */
-        return layout_block(context, node, parent, line->x, line->y,
-                            containing_width, containing_height, false,
-                            &line->positioned_box, &ignored_bottom);
+        LineInsetRange added = layout_line_inset_begin(context->layout);
+        if (!layout_block(context, node, parent, static_x, static_y,
+                          containing_width, containing_height, false,
+                          &line->positioned_box, &ignored_bottom))
+            return false;
+        layout_line_inset_end(line, &style, added);
+        return true;
     }
     if (document_node_is_tag(node, LXB_TAG_BR)) {
         /*
@@ -4792,7 +6472,7 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
             clear_line_floats(line, style.clear_mode);
             return true;
         }
-        force_line_break(context, line, parent);
+        force_line_break(context, line, parent, node);
         return true;
     }
     if (document_node_is_tag(node, LXB_TAG_A)) {
@@ -4825,44 +6505,23 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
          * dimensions; place the descendant in the containing block's full
          * inline band and resume a fresh anonymous line after it.
          */
-        bool collapse_top =
-            line->first_inline_block_collapses_top
-            && line->x == line->start_x
-            && line->line_height == 0
-            && line->line_height_fixed == 0;
-        line->first_inline_block_collapses_top = false;
-        layout_flush_line(line);
-        line_finish_vertical(line);
-        int block_y = line->y;
-        if (collapse_top) {
-            block_y = layout_subtract_coordinate(
-                block_y,
-                layout_collapsed_block_top_margin(
-                    context, node, &style));
-        }
-        int block_bottom = block_y;
-        if (!layout_block(
-                context, node, parent, line->base_left, block_y,
-                line->base_right - line->base_left, line->containing_height, false,
-                &line->positioned_box, &block_bottom)) {
-            return false;
-        }
-        line->y = block_bottom;
-        line->y_fixed_valid = false;
+        int block_y = 0, block_bottom = 0;
+        if (!layout_block_in_inline(context, node, parent, &style, line,
+                                    &block_y, &block_bottom)) return false;
+        if (line->split_first == NULL) line->split_first = node;
+        line->split_last = node;
+        add_block_child_fragments(line, node, block_y, block_bottom);
         line->line_height = 0;
         line->line_height_fixed = 0;
         update_float_bounds(line);
         line_cursor_set(line, line->start_x);
-        line->command_start = context->layout->count;
-        line->link_start = context->layout->link_count;
-        line->control_start = context->layout->control_count;
-        line->node_box_start = context->layout->node_box_count;
+        layout_line_leave_painted(line);
         return true;
     }
     if (style.float_mode != FLOAT_NONE) {
         return layout_place_float(
             context, node, parent, &style, line,
-            line->positioned_box.height);
+            line->positioned_box.height, margin_fraction);
     }
     bool replaced_element = style.generated_image || document_node_is_tag(node, LXB_TAG_IMG)
         || document_node_is_tag(node, LXB_TAG_SVG)
@@ -4898,7 +6557,9 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
                 line_cursor_set(line, line->start_x);
             }
         }
-        int available = line->right - line->start_x;
+        /* Floats narrow the line, not the containing block the width
+           refers to (CSS 2.1 10.3.9). */
+        int available = line->base_right - line->base_left;
         int margins = style.margin.left + style.margin.right;
         int width;
         bool explicit_width = style.has_width;
@@ -4911,6 +6572,7 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
                     ? LAYOUT_COORDINATE_LIMIT : available;
                 width = intrinsic_text_width(context, node, parent, limit);
             }
+            width += layout_own_margin_extra(context, node, parent, &style);
             if (width < margins) width = margins;
         } else if (style.has_width) {
             width = resolve_declared_length(
@@ -4922,30 +6584,39 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
                 context, node, parent, &style, available, width, NULL);
             width += margins;
         } else {
-            width = intrinsic_text_width(context, node, parent, available);
+            width = intrinsic_text_width(context, node, parent, available)
+                + layout_own_margin_extra(context, node, parent, &style);
             if (width < margins) width = margins;
             width = constrain_border_box_width(
                 context, node, parent, &style, available,
                 width - margins, NULL) + margins;
         }
-        if (width < 8) width = 8;
         /* A specified inline size may overflow its containing line. Auto
            shrink-to-fit remains bounded by the available inline size. */
         if (!explicit_width && width > available) width = available;
+        int fraction = margin_fraction;
+        if (explicit_width && !style.width_max_content)
+            fraction += layout_width_fraction(
+                context->sheet, &style, style.width, style.width_percent,
+                available, width);
         int spacing_fixed = atomic_inline_spacing_fixed(
             context, parent, line);
         if (parent->white_space_mode != WHITE_SPACE_NOWRAP
             && parent->white_space_mode != WHITE_SPACE_PRE
             && line->x != line->start_x
             && (int64_t) line_cursor_fixed(line) + spacing_fixed
+                       + line->box_fraction + fraction
                        + (int64_t) width * 64
                    > (int64_t) line->right * 64) {
-            layout_flush_line(line);
+            wrap_line(line);
             if (atomic_span_height > 0) {
                 update_float_bounds_for_span(line, atomic_span_height);
             }
             spacing_fixed = 0;
         }
+        if (line->float_count != 0 && line->line_height == 0
+            && line->line_height_fixed == 0 && !line->has_text_character)
+            line_drop_below_floats(line, width, fraction, atomic_span_height);
         int atomic_x = layout_fixed_ceil(
             layout_fixed_add(line_cursor_fixed(line), spacing_fixed));
         /* A wrapped atomic inline begins at the exact accumulated line
@@ -4998,9 +6669,12 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
         }
         int atomic_advance_fixed = layout_single_text_advance_fixed(
             context, node, &style, width);
+        int atomic_end = atomic_x;
+        line->box_fraction = (int8_t) layout_carry_fraction(
+            &atomic_end, line->box_fraction + fraction);
         line_cursor_set_fixed(
             line, layout_fixed_add(
-                layout_fixed_from_integer(atomic_x),
+                layout_fixed_from_integer(atomic_end),
                 atomic_advance_fixed));
         line_height_include_fixed(
             line, layout_fixed_from_integer(atomic_height));
@@ -5016,6 +6690,7 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
         size_t inline_control_command_start = context->layout->count;
         size_t inline_control_link_start = context->layout->link_count;
         size_t inline_control_region_start = context->layout->control_count;
+        size_t inline_control_box_start = context->layout->node_box_count;
         size_t type_length = 0;
         const char *input_type = input_control
             ? document_attribute(node, "type", &type_length) : NULL;
@@ -5028,7 +6703,7 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
         int vertical_edges = style.padding.top + style.padding.bottom
                              + style.border.top + style.border.bottom;
         bool definite_width = style.has_width && !style.width_max_content;
-        int default_width = layout_control_default_width(node);
+        int default_width = layout_control_default_width(node, &style);
         if (default_width <= 0) default_width = 220;
         int specified_width = definite_width
             ? resolve_declared_length(context->sheet, style.width,
@@ -5049,9 +6724,9 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
             const char *label = document_attribute(node, "value",
                                                    &label_length);
             if (label == NULL) {
-                label = type_length == 5 ? "RESET"
+                label = type_length == 5 ? "Reset"
                     : (strncasecmp(input_type, "submit", 6) == 0
-                       ? "SUBMIT" : "");
+                       ? "Submit" : "");
                 label_length = strlen(label);
             }
             specified_width = layout_style_text_width(
@@ -5082,11 +6757,13 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
         int maximum_outer_width = available - style.margin.left
                                   - style.margin.right;
         int minimum_outer_width = input_control_type == CONTROL_TOGGLE
-            ? horizontal_edges + 18 : (push_button ? horizontal_edges : 32);
+            ? horizontal_edges + 18 : horizontal_edges;
         if (maximum_outer_width < minimum_outer_width) {
             maximum_outer_width = minimum_outer_width;
         }
-        if (outer_width > maximum_outer_width) {
+        /* A field keeps its width in a narrower line, as browsers do; an
+           editing host has none of its own. */
+        if (editable_control && !definite_width && outer_width > maximum_outer_width) {
             outer_width = maximum_outer_width;
         }
         if (outer_width < minimum_outer_width) {
@@ -5123,17 +6800,8 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
             if (text_height < 1) text_height = 7 * style.font_scale;
             outer_height = text_height + vertical_edges;
         } else {
-            /* Honor an authored line-height, while `normal` keeps the UA
-               geometry independent of a downloaded face's internal gap. */
-            int text_height = layout_fixed_ceil(
-                computed_style_font_size_fixed(&style));
-            if (style.line_height > 0) {
-                int authored = layout_fixed_ceil(
-                    inline_style_line_height_fixed(context, &style));
-                if (authored > text_height) text_height = authored;
-            }
-            if (text_height < 1) text_height = 7 * style.font_scale;
-            outer_height = text_height + vertical_edges;
+            outer_height = layout_control_line_height(context, &style)
+                + vertical_edges;
         }
         if (has_resized_control
             && (style.resize_mode == STYLE_RESIZE_BOTH
@@ -5151,7 +6819,7 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
             && (int64_t) line_cursor_fixed(line) + spacing_fixed
                        + (int64_t) advance * 64
                    > (int64_t) line->right * 64) {
-            layout_flush_line(line);
+            wrap_line(line);
             spacing_fixed = 0;
         }
         int control_start_x = layout_fixed_ceil(
@@ -5171,7 +6839,8 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
         int border_radius_code = stylesheet_border_radius_code(
             context->sheet, &style);
         bool authored_decoration = border_radius_code != 0
-            || style.background_image_kind != STYLE_BACKGROUND_IMAGE_NONE;
+            || style.background_image_kind != STYLE_BACKGROUND_IMAGE_NONE
+            || layout_control_native_frame(node, &style);
         if (authored_decoration) {
             /* Input controls need the same rounded border and background
                layers as ordinary boxes, not a flat four-side approximation.
@@ -5230,6 +6899,13 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
                 /* The line moves the whole control to its baseline. */
                 .radius = line->atomics != NULL ? LAYOUT_TEXT_BASELINE_ALIGNED : 0
             };
+            if (textarea_control) {
+                /* Lines fill the area from its top. */
+                int line_height = layout_fixed_ceil(
+                    inline_style_line_height_fixed(context, &style));
+                text.y = content_y;
+                if (line_height > text.height) text.height = line_height;
+            }
             size_t text_start = context->layout->count;
             if (layout_control_text_style(context, node, &style, placeholder_value, &text)
                 && layout_add_command(context->layout, text) == NULL) return false;
@@ -5267,7 +6943,7 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
                               style.padding.top + style.padding.bottom,
                               false, false, 0, 0,
                               style.border.left, style.border.top, false,
-                              false, false, true, style.pointer_events_none,
+                              false, false, true, layout_pointer_pass(&style),
                               inline_control_command_start,
                               context->layout->count,
                               inline_control_command_start,
@@ -5306,6 +6982,11 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
                            inline_control_command_start,
                            inline_control_link_start,
                            inline_control_region_start);
+        inline_shift_relative(context, node, parent, &style, line,
+                              inline_control_command_start,
+                              inline_control_link_start,
+                              inline_control_region_start,
+                              inline_control_box_start);
         line_note_atomic(line, parent);
         return true;
     }
@@ -5322,6 +7003,7 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
             context->document, node);
         size_t replaced_link_start = context->layout->link_count;
         size_t replaced_control_start = context->layout->control_count;
+        size_t replaced_box_start = context->layout->node_box_count;
         const ImageResource *image = replaced.image;
         layout_replaced_note_unresolved(context, node, &style, &replaced);
         bool image_available = replaced.available;
@@ -5448,7 +7130,7 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
             && (int64_t) line_cursor_fixed(line) + spacing_fixed
                        + (int64_t) advance * 64
                    > (int64_t) line->right * 64) {
-            layout_flush_line(line);
+            wrap_line(line);
             spacing_fixed = 0;
         }
         if (height < 1) height = 1;
@@ -5548,7 +7230,7 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
                               style.padding.top + style.padding.bottom,
                               false, false, 0, 0,
                               style.border.left, style.border.top, false,
-                              false, false, true, style.pointer_events_none,
+                              false, false, true, layout_pointer_pass(&style),
                               image_command,
                               image_command + ((image_available || fixed_image_slot
                                                 || ratio_image_slot) ? 1u : 0u),
@@ -5572,6 +7254,17 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
         line_record_atomic(line, node, &style, parent, line->y, line_height,
                            line_height, replaced_command_start,
                            replaced_link_start, replaced_control_start);
+        if (!apply_visual_range(
+                context, node, replaced_command_start, replaced_link_start,
+                replaced_control_start, &style, false)) return false;
+        if (style.has_transform)
+            layout_apply_box_transform(
+                context, node, &style, outer_x, outer_y, outer_width,
+                outer_height, replaced_command_start, replaced_link_start,
+                replaced_control_start, replaced_box_start);
+        inline_shift_relative(context, node, parent, &style, line,
+                              replaced_command_start, replaced_link_start,
+                              replaced_control_start, replaced_box_start);
         line_note_atomic(line, parent);
         return true;
     }
@@ -5612,12 +7305,13 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
             && (int64_t) line_cursor_fixed(line) + spacing_fixed
                        + (int64_t) width * 64
                    > (int64_t) line->right * 64) {
-            layout_flush_line(line);
+            wrap_line(line);
             spacing_fixed = 0;
         }
         int mask_x = layout_fixed_ceil(
             layout_fixed_add(line_cursor_fixed(line), spacing_fixed));
         size_t pseudo_insertion_index = context->layout->count;
+        size_t mask_link_start = context->layout->link_count;
         int border_radius_code = stylesheet_border_radius_code(
             context->sheet, &style);
         DrawCommand command = {.type = DRAW_IMAGE, .x = mask_x,
@@ -5646,6 +7340,10 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
         line_cursor_set(line, mask_x + width);
         line_height_include_fixed(
             line, layout_fixed_from_integer(height));
+        inline_shift_relative(context, node, parent, &style, line,
+                              pseudo_insertion_index, mask_link_start,
+                              context->layout->control_count,
+                              context->layout->node_box_count);
         line_note_atomic(line, parent);
         return true;
     }
@@ -5709,20 +7407,27 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
             && (int64_t) line_cursor_fixed(line) + spacing_fixed
                        + (int64_t) group_width * 64
                    > (int64_t) line->right * 64) {
-            layout_flush_line(line);
+            wrap_line(line);
         }
     }
     InlineCssomOpenBox cssom_inline = {
-        .parent = line->cssom_open, .node = node,
+        .parent = line->cssom_open, .node = node, .outer_style = parent,
         .start_x = line->x + style.margin.left,
-        .height = layout_fixed_ceil(computed_style_font_size_fixed(&style))
-            + style.padding.top + style.padding.bottom
-            + style.border.top + style.border.bottom,
+        .height = layout_fixed_ceil(computed_style_font_size_fixed(&style)),
         .top_edge = style.padding.top + style.border.top,
-        .right_margin = style.margin.right
+        .left_edge = style.padding.left + style.border.left,
+        .right_margin = style.margin.right,
+        .right_edge = style.border.right + style.padding.right,
+        .open_command = context->layout->count,
+        .left_margin = style.margin.left,
+        .left_advance = inline_left_edges,
+        .spaced = line->pending_space
     };
+    inline_cssom_content_area(context, line, &style, &cssom_inline);
+    cssom_inline.height += style.padding.top + style.padding.bottom
+        + style.border.top + style.border.bottom;
     line->cssom_open = &cssom_inline;
-    if (inline_left_edges > 0) {
+    if (inline_left_edges != 0) {
         line_cursor_set(line, line->x + inline_left_edges);
     }
     /* An inline box paints its background behind its content area plus
@@ -5731,7 +7436,11 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
        before the content keeps the first fragment's paint order without an
        insertion; later fragments are inserted before their line's text. */
     size_t inline_background_index = SIZE_MAX;
-    if (style.has_background && style.background_alpha != 0
+    const lxb_dom_node_t *outer_split = line->split_first;
+    line->split_first = NULL;
+    if (((style.has_background && style.background_alpha != 0)
+         || inline_has_border(&style) || inline_has_background_image(&style)
+         || stylesheet_box_shadow_count(context->sheet, &style) != 0)
         && !select_control && !button_control && !input_control
         && !textarea_control && !editable_control) {
         DrawCommand placeholder = {
@@ -5743,6 +7452,7 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
         if (layout_add_command(context->layout, placeholder) == NULL)
             return cssom_box_abandon(line, &cssom_inline);
     }
+    cssom_inline.command_start = context->layout->count;
     /* Generated inline content belongs inside the originating inline's
        left padding/border and background, just like its real children. */
     if (!inline_before.active
@@ -5783,17 +7493,42 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
                                      line, &inline_after)) {
         return cssom_box_abandon(line, &cssom_inline);
     }
-    if (inline_right_edges > 0) {
+    if (inline_right_edges != 0)
         line_cursor_set(line, line->x + inline_right_edges);
-        line->pending_space = false;
-    }
+    /* An empty inline box with horizontal padding, borders or (outside
+       quirks mode) margins still makes a line (CSS 2.1 9.4.2). */
+    if (context->layout->count == cssom_inline.command_start
+        && line->y == control_y && line->line_height == 0
+        && line->line_height_fixed == 0
+        && (style.padding.left != 0 || style.padding.right != 0
+            || style.border.left != 0 || style.border.right != 0
+            || ((style.margin.left != 0 || style.margin.right != 0)
+                && node->owner_document->compat_mode
+                       != LXB_DOM_DOCUMENT_CMODE_QUIRKS)))
+        line_height_include_fixed(
+            line, inline_style_line_height_fixed(context, &style));
     seal_inline_fragment(line, &cssom_inline, true);
     line->cssom_open = cssom_inline.parent;
-    if (inline_background_index != SIZE_MAX
-        && !paint_inline_background(context, line, &style,
-                                    inline_background_index)) {
-        return false;
+    size_t bg_added = 0;
+    if (inline_background_index != SIZE_MAX) {
+        size_t bg_before = context->layout->count;
+        if (!paint_inline_background(
+                context, line, node, PSEUDO_NONE, &style,
+                inline_background_index,
+                line->y != control_y || !inline_border_uniform(&style),
+                cssom_inline.start_x, line->x - style.margin.right
+                    - cssom_inline.start_x)) {
+            return false;
+        }
+        if (inline_background_index >= line->command_start
+            && context->layout->count > bg_before) {
+            bg_added = context->layout->count - bg_before;
+        }
     }
+    if (style.relative_position && !paint_inline_positioned_pseudos(
+            context, node, &style, line, cssom_inline.command_start,
+            cssom_inline.start_x, control_y)) return false;
+    if (outer_split != NULL) line->split_first = outer_split;
     bool inline_box_visual =
         style.border.top > 0 || style.border.right > 0
         || style.border.bottom > 0 || style.border.left > 0
@@ -5809,20 +7544,24 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
         return false;
     }
     if (inline_box_visual && line->y == control_y) {
-        if (style.border.top > 0 || style.border.right > 0
-            || style.border.bottom > 0 || style.border.left > 0) {
+        if (inline_has_border(&style)
+            && (line->line_height != 0 || line->line_height_fixed != 0
+                || line->has_text_character)) {
             line_height_include_fixed(
                 line, inline_style_line_height_fixed(context, &style));
         }
         int fragment_x = control_x + style.margin.left;
         int fragment_width = line->x - control_x
                              - style.margin.left - style.margin.right;
+        size_t insertion = inline_background_index == SIZE_MAX
+            ? inline_command_start : inline_background_index + 1u + bg_added;
+        size_t before = context->layout->count;
         if (!paint_inline_strokes(
                 context, &style, fragment_x, control_y,
-                fragment_width, inline_background_index == SIZE_MAX
-                    ? inline_command_start : inline_background_index + 1)) {
+                fragment_width, insertion)) {
             return false;
         }
+        line_inset_inserted(line, insertion, context->layout->count - before);
     }
     if (rtl_fragment) {
         int left_fixed = layout_fixed_from_integer(control_x);
@@ -5876,16 +7615,25 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
         int box_x = control_x + style.margin.left;
         int box_width = line->x - control_x
                         - style.margin.left - style.margin.right;
+        int box_y = control_y, box_height = line->line_height;
+        if (box_width > 0) {
+            /* The box script reads is the painted one (seal_inline_fragment),
+               not the line around it. */
+            box_width -= cssom_inline.start_x - box_x;
+            box_x = cssom_inline.start_x;
+            box_y = layout_subtract_coordinate(control_y, cssom_inline.top_edge);
+            box_height = cssom_inline.height;
+        }
         if (box_width < 0) box_width = 0;
         if (!add_node_box(
-                context->layout, node, box_x, control_y,
-                box_width, line->line_height,
-                box_width, line->line_height,
-                box_width, line->line_height,
+                context->layout, node, box_x, box_y,
+                box_width, box_height,
+                box_width, box_height,
+                box_width, box_height,
                 style.padding.left + style.padding.right,
                 style.padding.top + style.padding.bottom,
                 false, false, 0, 0, 0, 0, false, false, 0, true,
-                style.pointer_events_none,
+                layout_pointer_pass(&style),
                 inline_command_start, context->layout->count,
                 inline_command_start, context->layout->count,
                 inline_link_start, context->layout->link_count,
@@ -5914,51 +7662,46 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
         int baseline = font_line_baseline_at_size(
             face, computed_style_font_size_fixed(&style), height);
         if (baseline < 0) baseline = height * 3 / 4;
-        for (size_t i = aligned_inline_commands; i < context->layout->count; i++) {
+        /* Backwards, so a box moves with the text it was painted around.
+           The fragment then aligns as a whole: its boxes no longer align to
+           the line by themselves. */
+        int text_dy = 0;
+        for (size_t i = context->layout->count; i-- > aligned_inline_commands;) {
             DrawCommand *command = &context->layout->commands[i];
             int child_baseline = line_text_baseline(context->layout, command);
-            if (child_baseline >= 0 && !draw_command_text_baseline_aligned(command))
-                command->y = layout_add_coordinate(aligned_inline_y, baseline - child_baseline);
+            if (child_baseline >= 0 && !draw_command_text_baseline_aligned(command)) {
+                int y = layout_add_coordinate(aligned_inline_y, baseline - child_baseline);
+                text_dy = layout_subtract_coordinate(y, command->y);
+                command->y = y;
+            } else if (command->z_index == LAYOUT_INLINE_FOLLOWER) {
+                command->z_index = 0;
+                command->y = layout_add_coordinate(command->y, text_dy);
+            } else if (command_is_inline_box(command)) {
+                command->y = layout_add_coordinate(command->y, text_dy);
+                command->font_size = 0;
+                command->text_length = 0;
+                if (command->type == DRAW_FILL_RECT && command->width == 0
+                    && command->height == 0 && command->scale > 0) {
+                    size_t followers = (size_t) command->scale;
+                    command->scale = 0;
+                    for (size_t f = 1u; f <= followers
+                         && i + f < context->layout->count; f++) {
+                        context->layout->commands[i + f].y =
+                            layout_add_coordinate(
+                                context->layout->commands[i + f].y, text_dy);
+                    }
+                }
+            }
         }
         line_record_atomic(line, node, &style, parent, aligned_inline_y, height,
             baseline, aligned_inline_commands, aligned_inline_links, aligned_inline_controls);
     }
-    if (style.relative_position) {
-        int dx = 0, dy = 0;
-        bool right = style.has_right && (!style.has_left
-            || computed_style_direction_rtl(parent));
-        if (style.has_left || right) {
-            (void) resolve_computed_length(context->sheet,
-                right ? style.right : style.left,
-                (style.inset_percent_mask & (right ? STYLE_INSET_RIGHT_PERCENT
-                                                   : STYLE_INSET_LEFT_PERCENT)) != 0,
-                line->base_right - line->base_left, &dx);
-            if (right) dx = -dx;
-        }
-        if (style.has_top || style.has_bottom) {
-            bool bottom = !style.has_top;
-            (void) resolve_computed_length(context->sheet,
-                bottom ? style.bottom : style.top,
-                (style.inset_percent_mask & (bottom ? STYLE_INSET_BOTTOM_PERCENT
-                                                    : STYLE_INSET_TOP_PERCENT)) != 0,
-                line->positioned_box.height, &dy);
-            if (bottom) dy = -dy;
-        }
-        if (dx != 0 || dy != 0)
-            layout_translate_range(context->layout, aligned_inline_commands,
-                aligned_inline_links, aligned_inline_controls, aligned_inline_boxes,
-                dx, dy, "relative inline", node);
-        /* Lines already flushed were sized before the shift; the open line
-           must not count it toward its height (CSS 2.1 9.4.3). */
-        size_t first = aligned_inline_commands > line->command_start
-            ? aligned_inline_commands : line->command_start;
-        unsigned slot = line->relative_count;
-        if (dy != 0 && first < context->layout->count && slot < LINE_RELATIVE_LIMIT) {
-            line->relative_start[slot] = (uint32_t) first;
-            line->relative_end[slot] = (uint32_t) context->layout->count;
-            line->relative_dy[slot] = dy;
-            line->relative_count = (uint8_t) (slot + 1);
-        }
-    }
+    if ((style.opacity < 255 || style.has_filter)
+        && !apply_visual_range(context, node, aligned_inline_commands,
+                               aligned_inline_links, aligned_inline_controls,
+                               &style, false)) return false;
+    inline_shift_relative(context, node, parent, &style, line,
+                          aligned_inline_commands, aligned_inline_links,
+                          aligned_inline_controls, aligned_inline_boxes);
     return true;
 }

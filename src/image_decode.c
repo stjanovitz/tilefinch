@@ -1255,11 +1255,14 @@ ImageDecodeStatus image_decode_with_poll(const ImageResource *image, Budget *bud
             return IMAGE_DECODE_DETERMINISTIC_FAILURE;
         if (image_svg_decode_busy()) return IMAGE_DECODE_TRANSIENT_FAILURE;
         size_t failures_before = budget->failure_count;
-        *decoded = image_svg_decode(
+        ImageSvgLimit limit;
+        *decoded = image_svg_decode_deferrable(
             image->encoded, image->encoded_length, budget,
-            (size_t) width * (size_t) height * 4u, &width, &height);
+            (size_t) width * (size_t) height * 4u, &width, &height, NULL,
+            NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, &limit);
         if (*decoded != NULL) return IMAGE_DECODE_SUCCEEDED;
-        return budget->failure_count != failures_before
+        return limit.reason == IMAGE_SVG_LIMIT_BUSY
+                || budget->failure_count != failures_before
             ? IMAGE_DECODE_TRANSIENT_FAILURE
             : IMAGE_DECODE_DETERMINISTIC_FAILURE;
     }

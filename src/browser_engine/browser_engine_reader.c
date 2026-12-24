@@ -905,7 +905,7 @@ static TILEFINCH_OUT_OF_LINE bool browser_engine_reading_sheet(
     if (!style || (unsigned)style->mode > BROWSER_READING_READER) return false;
     unsigned font_percent = style->font_percent;
     /* The Reader/Basic sheet may use its whole limit (the generic
-       content-shape sheet is 7.7 KiB), and the cosmetic and cookie-notice
+       content-shape sheet nearly does), and the cosmetic and cookie-notice
        sheets are appended after it: size for all three, or every extracted
        presentation fails on the default content-blocker settings. */
     char css[SITE_ADAPTER_READER_CSS_LIMIT

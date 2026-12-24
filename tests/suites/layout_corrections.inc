@@ -123,17 +123,183 @@ static int test_grid_unsafe_center_auto_rows(void)
         "#a{display:block;height:60px}</style>"
         "<div class=g><span id=a></span></div>", 480,
         {"a", 0, 80, 480, 60});
-    CHECK_CORRECTION("safe center overflowing auto row",
+    CHECK_CORRECTION("center overflowing auto row",
         "<!doctype html><style>body{margin:0}"
         ".g{display:grid;height:20px;margin-top:100px;align-content:center}"
+        "#a{display:block;height:60px}</style>"
+        "<div class=g><span id=a></span></div>", 480,
+        {"a", 0, 80, 480, 60});
+    CHECK_CORRECTION("safe center overflowing auto row",
+        "<!doctype html><style>body{margin:0}"
+        ".g{display:grid;height:20px;margin-top:100px;"
+        "align-content:safe center}"
         "#a{display:block;height:60px}</style>"
         "<div class=g><span id=a></span></div>", 480,
         {"a", 0, 100, 480, 60});
     return 0;
 }
 
+/* Boxes beside floats, generated text in lines, empty inline boxes and
+   percentage edges, where Chromium puts them. Text is measured only against
+   itself. */
+static int test_inline_corrections(void)
+{
+#define FLOATS "<i></i><i></i>"
+#define CORRECTION_HEAD "<!doctype html><style>body{margin:0;line-height:20px}" \
+        "i{float:left;width:180px;height:60px}b{display:inline-block;" \
+        "width:130px;height:30px;vertical-align:top}"
+    CHECK_CORRECTION("inline-block below floats",
+        CORRECTION_HEAD "</style>" FLOATS "<b id=a></b>", 480,
+        {"a", 0, 60, 130, 30});
+    CHECK_CORRECTION("inline-block after text goes below floats",
+        CORRECTION_HEAD "</style>" FLOATS "x <b id=a style='width:300px'></b>",
+        480, {"a", 0, 60, 300, 30});
+    CHECK_CORRECTION("inline-block that fits stays beside floats",
+        CORRECTION_HEAD "</style>" FLOATS "<b id=a style='width:100px'></b>",
+        480, {"a", 360, 0, 100, 30});
+    CHECK_CORRECTION("percentage width beside a float",
+        CORRECTION_HEAD "</style><i></i><b id=a style='width:50%'></b>", 480,
+        {"a", 180, 0, 240, 30});
+    CHECK_CORRECTION("generated block text wraps",
+        CORRECTION_HEAD "#a::before{content:'one two three';display:block;"
+        "width:40px}#b::before{content:'one two three';display:block;"
+        "width:40px;white-space:nowrap}#c::after{content:'one\\A two';"
+        "white-space:pre;display:block}</style><div id=a></div>"
+        "<div id=b></div><div id=c></div>", 480,
+        {"a", 0, 0, 480, 60}, {"b", 0, 60, 480, 20}, {"c", 0, 80, 480, 40});
+    CHECK_CORRECTION("empty inline boxes and lines",
+        CORRECTION_HEAD "</style><div id=a><span style='padding-left:4px'>"
+        "</span></div><div id=b><span style='border-top:2px solid'></span>"
+        "</div><div id=c><span style='border-left:2px solid'></span></div>",
+        480, {"a", 0, 0, 480, 20}, {"b", 0, 20, 480, 0},
+        {"c", 0, 20, 480, 20});
+    CHECK_CORRECTION("quirks break after an empty padded inline",
+        "<style>body{margin:0;line-height:20px}</style><div id=a>"
+        "<span style='padding:4px'></span><br>x</div>", 480,
+        {"a", 0, 0, 480, 40});
+    CHECK_CORRECTION("negative margin inside a bordered inline",
+        CORRECTION_HEAD "</style><p style='margin:0'><span style='border:1px "
+        "solid'><span style='margin-left:-40px'>a</span></span></p>"
+        "<p id=a style='margin:0'>after</p>", 480, {"a", 0, 20, 480, 20});
+    CHECK_CORRECTION("percentage edges of a generated inline",
+        CORRECTION_HEAD "div{width:200px}#w::before{content:'i';padding-left:"
+        "calc(5% + 2px);margin-left:calc(5% + 1px)}</style><div id=w>"
+        "<b id=a style='width:10px'></b></div>", 480, {"a", 35, 0, 10, 30});
+    CHECK_CORRECTION("percentage edges in a reversed row",
+        CORRECTION_HEAD "#w{display:flex;flex-direction:row-reverse;"
+        "width:200px}</style><div id=w><b id=a style='margin:0 calc(5% + 1px)"
+        " 0 0;width:50px'></b><b id=b style='width:50px;margin:0 5%'></b>"
+        "</div>", 480, {"a", 139, 0, 50, 30}, {"b", 79, 0, 50, 30});
+    CHECK_CORRECTION("floated generated boxes and clear",
+        CORRECTION_HEAD "#w{float:left}#w::before{content:'';float:right;"
+        "width:30px;height:5px}</style><div id=w><i style='clear:left;"
+        "width:50px'></i></div>", 480, {"w", 0, 0, 80, 60});
+    CHECK_CORRECTION("spanning item keeps its relative offset",
+        CORRECTION_HEAD "#w{display:grid;grid-template-columns:60px 60px}"
+        "</style><div id=w><p style='margin:0;height:40px'></p><p id=a "
+        "style='margin:0;grid-row:1/3;grid-column:2;align-self:center;"
+        "position:relative;top:10px;height:20px'></p>"
+        "<p style='margin:0;height:40px'></p></div>", 480,
+        {"a", 60, 40, 60, 20});
+#undef CORRECTION_HEAD
+#undef FLOATS
+    return 0;
+}
+
+/* An implicit row before the first line does not shift what the auto rows
+   beside an fr row are measured into. */
+static int test_grid_seeded_rows_after_implicit(void)
+{
+    CHECK_CORRECTION("auto rows beside fr after an implicit row",
+        "<!doctype html><style>body,p{margin:0}#w{display:grid;height:240px;"
+        "grid-template-rows:auto auto 1fr}p{grid-column:1}s{display:block}"
+        "</style><div id=w><p id=a style='grid-row:-5/-4;height:20px'></p>"
+        "<p id=b style='grid-row:1'><s style='height:40px'></s></p>"
+        "<p id=c style='grid-row:2'><s style='height:25px'></s></p>"
+        "<p id=d style='grid-row:3;height:30px'></p></div>", 480,
+        {"a", 0, 0, 480, 20}, {"b", 0, 20, 480, 40}, {"c", 0, 60, 480, 25},
+        {"d", 0, 85, 480, 30});
+    return 0;
+}
+
+/* A link clipped to a shape takes the pointer only inside the shape. */
+static int test_clip_shape_link_hit(void)
+{
+    static const char page[] =
+        "<!doctype html><style>body{margin:0}"
+        ".s{width:80px;height:80px}a{display:block;width:80px;height:80px}"
+        "</style><div class=s style='clip-path:polygon(50% 0,100% 100%,0 100%)'>"
+        "<a href=/t>t</a></div>"
+        "<div class=s style='clip-path:circle(50%)'><a href=/c>c</a></div>";
+    Budget budget;
+    budget_init(&budget, 8u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    PocDocument doc = {0};
+    Stylesheet sheet = {0};
+    LayoutDocument layout = {0};
+    ViewportContext viewport;
+    CHECK(viewport_context_init(&viewport, 240, 200, 240, 200)
+          && document_parse(&doc, &budget, page, sizeof(page) - 1u, 17)
+          && stylesheet_build(&sheet, &budget, &doc, 240)
+          && layout_build_context(&layout, &budget, &doc, &sheet, NULL, NULL,
+                                  &viewport));
+    static const struct { int x, y; bool hit; } points[] = {
+        {40, 40, true}, {4, 76, true}, {4, 4, false}, {76, 4, false},
+        {40, 120, true}, {2, 82, false}, {77, 157, false}
+    };
+    for (size_t i = 0; i < sizeof(points) / sizeof(points[0]); i++) {
+        bool hit = layout_link_at(&layout, points[i].x, points[i].y) != NULL;
+        if (hit != points[i].hit)
+            fprintf(stderr, "clip shape link at %d,%d: %s\n", points[i].x,
+                    points[i].y, hit ? "hit" : "missed");
+        CHECK(hit == points[i].hit);
+    }
+    layout_destroy(&layout);
+    stylesheet_destroy(&sheet);
+    document_destroy(&doc);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
 /* Relative positioning moves an inline's fragments after line layout; it
    never grows the line box (CSS 2.1 9.4.3). */
+/* A block's first margin leaves its parent through empty inline wrappers,
+   but not past a picture, a control or a line break before it. */
+static int test_margin_after_childless_inline(void)
+{
+    static const struct { const char *lead; int top; } cases[] = {
+        {"", 30}, {"<span></span>", 30}, {"<span><b></b></span>", 30},
+        {"<img width=40 height=40>", 0}, {"<br>", 0}, {"<input>", 0},
+        {"<svg width=40 height=40></svg>", 0},
+        {"<span><img width=40 height=40></span>", 0},
+        {"<canvas width=40 height=40></canvas>", 0},
+    };
+    for (size_t v = 0; v < sizeof(cases) / sizeof(cases[0]); v++) {
+        char page[320];
+        snprintf(page, sizeof(page),
+            "<!doctype html><style>body{margin:0}p{margin:30px 0 0}</style>"
+            "<div id=d>%s<p>text</p></div>", cases[v].lead);
+        Budget budget;
+        budget_init(&budget, 4u * MIB);
+        CHECK(budget_install_lexbor(&budget));
+        PocDocument document = {0};
+        Stylesheet sheet = {0};
+        LayoutDocument layout = {0};
+        CHECK(document_parse(&document, &budget, page, strlen(page), 17)
+              && stylesheet_build(&sheet, &budget, &document, 480)
+              && layout_build(&layout, &budget, &document, &sheet, NULL, NULL,
+                              480));
+        const LayoutNodeBox *d = layout_box_for_node(&layout,
+            find_id(lxb_dom_interface_node(document.html), "d"));
+        CHECK(d != NULL && d->y == cases[v].top);
+        layout_destroy(&layout);
+        stylesheet_destroy(&sheet);
+        document_destroy(&document);
+        CHECK(budget.current == 0u && budget_uninstall_lexbor(&budget));
+    }
+    return 0;
+}
+
 static int test_relative_inline_line_height(void)
 {
     static const char *const offsets[] = {
@@ -2039,11 +2205,17 @@ static int test_layout_corrections(void)
     CHECK(test_grid_large_pixel_floor() == 0);
     puts("test: rtl grid items align to the inline start of their areas");
     CHECK(test_rtl_grid_item_alignment() == 0);
+    puts("test: a picture before a block keeps the block's margin inside");
+    CHECK(test_margin_after_childless_inline() == 0);
     puts("test: relative inline offsets do not grow the line box");
     CHECK(test_relative_inline_line_height() == 0);
     puts("test: stretched column flex keeps logical justify-content");
     CHECK(test_stretched_column_justify() == 0);
     puts("test: grid unsafe center aligns completed auto rows");
     CHECK(test_grid_unsafe_center_auto_rows() == 0);
+    puts("test: inline boxes, floats and percentage edges as in Chromium");
+    CHECK(test_inline_corrections() == 0);
+    CHECK(test_grid_seeded_rows_after_implicit() == 0);
+    CHECK(test_clip_shape_link_hit() == 0);
     return 0;
 }

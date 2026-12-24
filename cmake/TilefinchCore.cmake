@@ -85,6 +85,7 @@ set(TILEFINCH_ENGINE_SOURCES
     src/frame_sandbox.c
     src/page_dialog.c
     src/media_capture.c
+    src/clip_shape.c
     src/font.c
     src/game_audio.c
     src/game_audio_timeline.c
@@ -101,6 +102,7 @@ set(TILEFINCH_ENGINE_SOURCES
     src/js_game_audio.c
     src/js_media_capture.c
     src/js_canvas_bridge.c
+    src/js_collation.c
     src/js_computed_style.c
     src/js_webgl_bridge.c
     src/js_wasm_bridge.c

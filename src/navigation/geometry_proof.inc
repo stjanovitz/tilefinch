@@ -16,6 +16,38 @@ static bool navigation_proof_attribute_styled_only(const char *name)
         || navigation_attribute_is_non_presentational(name);
 }
 
+/* Whether the write can have changed a property layout reads off the sheet
+   itself (style_layout_reads_property), which no row compares: an inline
+   write of one of them, or of something they can take their value from, or
+   any write that selects rules on a page that sets one. */
+static bool navigation_proof_writes_layout_read(
+    const Stylesheet *sheet, const ScriptMutationRecord *record,
+    const char *name, size_t length)
+{
+    const char *property = record->attribute;
+    if (record->kind == SCRIPT_MUTATION_INLINE_STYLE && property[0] != '\0') {
+        size_t property_length = strlen(property);
+        if (style_layout_reads_property(property, property_length))
+            return true;
+        if (!stylesheet_sets_layout_read_property(sheet, NULL, 0))
+            return false;
+        if (property[0] == '-' || strcmp(property, "all") == 0
+            || property_length >= SCRIPT_MUTATION_ATTRIBUTE_LIMIT - 1u)
+            return true;
+    } else if (strcmp(name, "style") == 0) {
+        /* The text is noted when the element is next resolved; ask now. */
+        size_t text_length = 0;
+        const char *text = document_attribute(record->node, "style",
+                                              &text_length);
+        return stylesheet_sets_layout_read_property(sheet, text,
+                                                    text_length);
+    }
+    return stylesheet_sets_layout_read_property(sheet, NULL, 0)
+        && (strcmp(name, "class") == 0
+            || stylesheet_selectors_reference_attribute_prefix(sheet, name,
+                                                               length));
+}
+
 /* Whether record `record` (an attribute or inline-style write to a
    rendered element) can have changed the geometry only through computed
    styles: then the rows decide. Attribute selectors must be confined to
@@ -38,6 +70,8 @@ static NavigationHiddenRefusal navigation_proof_styled_refusal(
     if (!layout_reuse_proof_checks(cache, node)
         && stylesheet_declarations_read_attribute(sheet, name, length))
         return NAVIGATION_HIDDEN_REFUSED("styled-attr");
+    if (navigation_proof_writes_layout_read(sheet, record, name, length))
+        return NAVIGATION_HIDDEN_REFUSED("styled-layout-read");
     if (stylesheet_selectors_reference_attribute_prefix(sheet, name, length)
         && !stylesheet_attribute_selectors_subject_only(sheet, name, length))
         return NAVIGATION_HIDDEN_REFUSED("styled-selector");
@@ -130,6 +164,13 @@ static void navigation_geometry_proof_begin(
     size_t unapplied = 0;
     for (size_t i = 0; i < mutations->count; i++) {
         const ScriptMutationRecord *record = &mutations->records[i];
+        /* Inserted, laid out, then removed. Asked before the journal is
+           applied: settling the record forgets that a build saw it. */
+        if (record->reuse_seen
+            && navigation_mutation_is_transient(mutations, i)) {
+            proof->refusal = NAVIGATION_HIDDEN_REFUSED("transient-seen");
+            return;
+        }
         if (record->reuse_applied) continue;
         if (record->relational) {
             proof->refusal = NAVIGATION_HIDDEN_REFUSED("relational");
@@ -181,10 +222,7 @@ static bool navigation_geometry_proof_finish(
             continue;
         const ScriptMutationRecord *record = &mutations->records[i];
         /* Content inserted and removed again before any build saw it. */
-        if (navigation_mutation_is_transient(mutations, i)) {
-            if (record->reuse_seen) proof->refusal = NAVIGATION_HIDDEN_REFUSED("transient-seen");
-            continue;
-        }
+        if (navigation_mutation_is_transient(mutations, i)) continue;
         NavigationHiddenRefusal hidden = navigation_hidden_record_refusal(
             session, mutations, record, &head_checked);
         if (!hidden) continue;

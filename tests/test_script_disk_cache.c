@@ -1656,7 +1656,8 @@ static int test_full_rebuild_drops_queue_alone(void)
     navigation_enable_scripts(&navigation, 3u * MIB, 1000);
     navigation.relayout_preview_threshold_us = UINT64_MAX;
     static const char html[] =
-        "<!doctype html><style>p{color:#123}</style><body><p id=a>text</p>";
+        "<!doctype html><style>@layer base{p{color:#123}}</style>"
+        "<body><p id=a>text</p>";
     uint64_t generation = navigation_begin(&navigation);
     CHECK(navigation_commit_html(&navigation, generation,
                                  "https://site.test/", html,

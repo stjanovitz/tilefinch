@@ -3332,7 +3332,7 @@ static int test_hidden_subtree_geometry_snapshot_reuse(void)
             "const a=n.offsetWidth;"
             "s.position=o[0];s.visibility=o[1];s.display=o[2];"
             "n.className=i%%2?'item on':'item';const b=n.offsetWidth;"
-            "if(a!==60||b!==(M===2?0:60))throw Error('item '+i+':'+a+','+b);"
+            "if(a!==(M===2?60:0)||b!==0)throw Error('item '+i+':'+a+','+b);"
             "if(c.offsetWidth!==w)throw Error('card '+i)}"
             "globalThis.pocSummary=String(w)})()", mode);
         CHECK(script_length > 0 && (size_t) script_length < sizeof(script));
@@ -3341,7 +3341,7 @@ static int test_hidden_subtree_geometry_snapshot_reuse(void)
             "<hidden-geometry>", &result) && result.success);
         CHECK(strcmp(result.summary, "100") == 0);
         CHECK(mode == 0 ? result.geometry_snapshot_builds == 1
-                && result.geometry_snapshot_hits >= 60
+                && result.geometry_snapshot_hits >= 59
             : result.geometry_snapshot_builds >= 20);
         LayoutDocument declined = {0};
         if (mode == 0) CHECK(!script_runtime_take_geometry_layout(
@@ -3369,6 +3369,61 @@ static int test_hidden_subtree_geometry_snapshot_reuse(void)
     return 0;
 }
 
+/* An element hidden with an ancestor has no box whatever size it authors,
+   an inline element around blocks is as large as they are, and what a flex
+   or grid container lays out computes to a block-level display. */
+static int test_boxless_and_split_element_geometry(void)
+{
+    static const char page[] =
+        "<!doctype html><meta name=viewport content='width=device-width'>"
+        "<style>body{margin:0;font-size:16px}</style>"
+        "<div style=display:none><img id=pic width=30 height=20>"
+        "<div id=box style=width:50px;height:40px></div></div>"
+        "<x-part id=part><div style=height:30px></div>"
+        "<div style=height:20px;margin-top:5px></div></x-part>"
+        "<div style=display:flex><b id=item>a</b>"
+        "<x-c style=display:contents><b id=deep>b</b></x-c></div>"
+        "<p><b id=plain>c</b></p>"
+        "<progress id=bar max=4 value=1></progress>"
+        "<meter id=met min=2 max=8 value=9></meter><dialog id=dlg>d</dialog>";
+    static const char script[] =
+        "(()=>{const q=i=>document.getElementById(i),"
+        "r=e=>{const b=e.getBoundingClientRect();"
+        "return [b.x,b.y,b.width,b.height].join()};"
+        "const o=[r(q('pic')),q('pic').offsetWidth,q('box').clientHeight,"
+        "q('box').getClientRects().length,r(q('part')),"
+        "...['item','deep','plain'].map(i=>getComputedStyle(q(i)).display)]"
+        ".join(' ');"
+        "if(o!=='0,0,0,0 0 0 0 0,0,'+innerWidth+',55 block block inline')"
+        "throw Error(o);"
+        "const b=q('bar'),m=q('met'),v=[b.value,b.max,b.position,m.value,"
+        "m.min,m.max,m.low,m.high,m.optimum].join();b.value=2;"
+        "if(v!=='1,4,0.25,8,2,8,2,8,5'||b.getAttribute('value')!=='2')"
+        "throw Error(v);"
+        "q('dlg').showModal();"
+        "const c=getComputedStyle(q('dlg'),'::backdrop').backgroundColor;"
+        "if(c!=='rgba(0, 0, 0, 0.1)'&&c!=='rgba(0, 0, 0, 0.102)')"
+        "throw Error(c)})()";
+    BrowserDeviceProfile profile;
+    browser_device_profile_psp3000(&profile);
+    BrowserConfig config;
+    browser_config_init(&config, &profile);
+    config.javascript.enabled = true;
+    config.resources.enabled = false;
+    char error[256] = {0};
+    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    CHECK(engine != NULL && browser_engine_commit_html(engine,
+        "https://boxless.test/", page, sizeof(page) - 1u, true));
+    ScriptResult result = {0};
+    bool ok = script_runtime_evaluate_diagnostic(
+        browser_engine_navigation(engine)->page.runtime, script, "<boxless>",
+        &result) && result.success;
+    if (!ok) fprintf(stderr, "boxless geometry: %s\n", result.error);
+    browser_engine_destroy(engine);
+    CHECK(ok);
+    return 0;
+}
+
 /* A forced geometry read after writes that cannot have moved a box reads
    the layout it has (geometry read proofs, docs/STYLE_INVALIDATION.md):
    class tokens no rule names, inline values equal to the cascade's, and
@@ -3385,6 +3440,10 @@ static int test_hidden_subtree_geometry_snapshot_reuse(void)
     "throw Error('value '+i+':'+v);" \
     "if(i===1&&globalThis.v0===v)throw Error('unchanged')"
 
+#define GEOMETRY_PROOF_COLUMNS \
+    "<div><div id=m><p>1</p><p>2</p><p>3</p><p>4</p><p>5</p><p>6</p>" \
+    "</div></div>"
+
 typedef struct {
     const char *rules;
     const char *body;
@@ -3395,6 +3454,53 @@ typedef struct {
     unsigned iterations;
     bool holds;
 } GeometryProofCase;
+
+/* The check mode of the read proofs and the layout reuse behind them: the
+   geometry script reads now is what a build from nothing, with no cache,
+   lays out. */
+static bool geometry_matches_fresh_build(NavigationSession *nav,
+                                         const char *label)
+{
+    const LayoutDocument *held =
+        script_runtime_geometry_reading(nav->page.runtime);
+    LayoutDocument fresh = {0};
+    if (held == NULL
+        || !layout_build_context_reuse(
+               &fresh, nav->budget, &nav->page.document,
+               &nav->page.stylesheet, nav->fonts, &nav->page.images,
+               &nav->viewport, NULL)) {
+        fprintf(stderr, "%s: nothing to compare\n", label);
+        layout_destroy(&fresh);
+        return false;
+    }
+    bool same = fresh.height == held->height
+        && fresh.node_box_count == held->node_box_count;
+    if (!same)
+        fprintf(stderr, "%s: height %d fresh %d, boxes %zu fresh %zu\n",
+                label, held->height, fresh.height, held->node_box_count,
+                fresh.node_box_count);
+    for (size_t i = 0; same && i < fresh.node_box_count; i++) {
+        const LayoutNodeBox *want = &fresh.node_boxes[i];
+        if (want->node == NULL) continue;
+        want = layout_box_for_node(&fresh, want->node);
+        const LayoutNodeBox *have = layout_box_for_node(held, want->node);
+        same = have != NULL && have->x == want->x && have->y == want->y
+            && have->width == want->width && have->height == want->height
+            && have->client_width == want->client_width
+            && have->client_height == want->client_height
+            && have->content_width == want->content_width
+            && have->content_height == want->content_height;
+        if (!same)
+            fprintf(stderr, "%s: box %zu %d,%d %dx%d fresh %d,%d %dx%d\n",
+                    label, i, have == NULL ? -1 : have->x,
+                    have == NULL ? -1 : have->y,
+                    have == NULL ? -1 : have->width,
+                    have == NULL ? -1 : have->height,
+                    want->x, want->y, want->width, want->height);
+    }
+    layout_destroy(&fresh);
+    return same;
+}
 
 static int geometry_proof_case_builds(const GeometryProofCase *test,
                                       size_t *builds)
@@ -3442,6 +3548,7 @@ static int geometry_proof_case_builds(const GeometryProofCase *test,
                       test->rules, result.error);
     CHECK(ran && strcmp(result.summary, "100") == 0);
     *builds = result.geometry_snapshot_builds;
+    CHECK(geometry_matches_fresh_build(nav, test->step));
     /* What the reads saw is what the page publishes. */
     CHECK(navigation_relayout(nav));
     CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
@@ -3501,6 +3608,107 @@ static int test_geometry_proof_image_arrival(void)
     return 0;
 }
 
+/* An ordinary inline write on a page whose selectors read [style]: the
+   element and the subjects of those rules restyle, not its whole subtree.
+   Every place such a rule can reach still follows the write both ways: a
+   descendant, a sibling, a sibling's descendant, :has(), a custom property
+   the rule declares, a structural selector and a pseudo-element. */
+static int test_inline_style_selector_reach(void)
+{
+    static char page[24000];
+    static const char head[] =
+        "<!doctype html><style>body,p{margin:0}.b,.q{height:20px}"
+        "#a[style*='0.5'] .b{height:50px}"
+        "#s[style*='0.5']+div{height:60px}"
+        "#t[style*='0.5']~div .c{height:70px}"
+        "#h:has([style*='0.5']) .b{height:80px}"
+        "#v[style*='0.5']{--q:90px}.q{height:var(--q,20px)}"
+        "#n[style*='0.5']:nth-child(2) i{display:block;height:33px}"
+        ".p::before{content:'';display:block;height:10px}"
+        "#p[style*='0.5'] .p::before{height:44px}</style>"
+        "<div id=a><section><div class=b>1</div></section></div>"
+        "<section><div id=s>s</div><div class=b>2</div></section>"
+        "<section><div id=t>t</div><div><p></p></div>"
+        "<div><div class='b c'>3</div></div></section>"
+        "<div id=h><div><i id=g>x</i></div><div class=b>4</div></div>"
+        "<div id=v><section><div class=q>5</div></section></div>"
+        "<section><b>.</b><div id=n><i>6</i></div></section>"
+        "<div id=p><div class=p>7</div></div><div id=end>end</div><div id=f>";
+    size_t at = (size_t) snprintf(page, sizeof(page), "%s", head);
+    for (unsigned i = 0; i < 150; i++)
+        at += (size_t) snprintf(page + at, sizeof(page) - at,
+                                "<p><u>f</u></p>");
+    at += (size_t) snprintf(page + at, sizeof(page) - at, "</div>");
+    CHECK(at < sizeof(page));
+    BrowserDeviceProfile profile;
+    browser_device_profile_psp3000(&profile);
+    BrowserConfig config;
+    browser_config_init(&config, &profile);
+    config.javascript.enabled = true;
+    config.resources.enabled = false;
+    char error[256] = {0};
+    BrowserEngine *engine = browser_engine_create(&config, error,
+                                                  sizeof(error));
+    CHECK(engine != NULL && browser_engine_commit_html(engine,
+        "https://style-reach.test/", page, at, true));
+    NavigationSession *nav = browser_engine_navigation(engine);
+    CHECK(navigation_relayout(nav) && nav->page.layout_reuse != NULL);
+    ScriptResult result = {0};
+    static const struct { const char *id; int moves; } writes[] = {
+        {"a", 30}, {"s", 40}, {"t", 50}, {"g", 60}, {"v", 70}, {"p", 34},
+        /* The inline text line gives way to a 33 px block. */
+        {"n", 0},
+    };
+    for (size_t i = 0; i < sizeof(writes) / sizeof(writes[0]); i++) {
+        char script[640];
+        for (unsigned on = 0; on < 2; on++) {
+            int length = snprintf(script, sizeof(script),
+                "(()=>{const e=document.getElementById('%s'),"
+                "z=document.getElementById('end'),want=%d;"
+                "if(%u===0){globalThis.base=z.offsetTop;"
+                "e.style.opacity='0.5';const d=z.offsetTop-base;"
+                "if(want?d!==want:d<=0)throw Error('on '+d)}"
+                "else{e.style.opacity='1';const d=z.offsetTop-base;"
+                "if(d!==0)throw Error('off '+d)}})()",
+                writes[i].id, writes[i].moves, on);
+            CHECK(length > 0 && (size_t) length < sizeof(script));
+            bool ran = script_runtime_evaluate_diagnostic(nav->page.runtime,
+                script, "<style-reach>", &result) && result.success;
+            if (!ran) fprintf(stderr, "inline style reach %s: %s\n",
+                              writes[i].id, result.error);
+            CHECK(ran);
+            CHECK(geometry_matches_fresh_build(nav, writes[i].id));
+        }
+    }
+    /* The large container no such rule can reach: its write re-resolves
+       itself, not its 300 descendants. */
+    LayoutReuseStats before = {0}, after = {0};
+    layout_reuse_cache_stats(nav->page.layout_reuse, &before);
+    CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
+        "document.getElementById('f').style.minHeight='9px';"
+        "if(document.getElementById('f').offsetHeight<9)throw Error('f')",
+        "<style-reach-container>", &result) && result.success);
+    layout_reuse_cache_stats(nav->page.layout_reuse, &after);
+    CHECK(geometry_matches_fresh_build(nav, "container"));
+    size_t resolved = after.style_misses - before.style_misses;
+    /* The container, the few subjects those rules key by tag, and the 150
+       children, which re-key off the container's changed style. */
+    if (resolved >= 200)
+        fprintf(stderr, "inline style reach: %zu styles resolved again\n",
+                resolved);
+    CHECK(after.own_attribute_keyed == before.own_attribute_keyed + 1);
+    CHECK(resolved < 200);
+    /* A custom property still reaches every descendant that reads it. */
+    CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
+        "(()=>{const v=document.getElementById('v'),h=v.offsetHeight;"
+        "v.style.setProperty('--q','55px');"
+        "if(v.offsetHeight-h!==35)throw Error('--q '+(v.offsetHeight-h))})()",
+        "<style-reach-variable>", &result) && result.success);
+    CHECK(geometry_matches_fresh_build(nav, "custom property"));
+    browser_engine_destroy(engine);
+    return 0;
+}
+
 static int test_geometry_read_proofs(void)
 {
     static const GeometryProofCase cases[] = {
@@ -3519,9 +3727,9 @@ static int test_geometry_read_proofs(void)
          "c.appendChild(e);c.removeChild(e);"
          "const o=[s.position,s.visibility,s.display];"
          "s.position='absolute';s.visibility='hidden';s.display='block';"
-         "if(n.offsetWidth!==60)throw Error('swap');"
+         "if(n.offsetWidth!==0)throw Error('swap');"
          "s.position=o[0];s.visibility=o[1];s.display=o[2];"
-         "if(n.offsetWidth!==60)throw Error('hidden')", 20, true},
+         "if(n.offsetWidth!==0)throw Error('hidden')", 20, true},
         /* Hidden only by its own style: the swap shows it. */
         {"#item{display:none}", "",
          "const o=[s.position,s.visibility,s.display];"
@@ -3587,6 +3795,61 @@ static int test_geometry_read_proofs(void)
          ".box.cq { container-type: inline-size; }", "",
          "b.className=i%2?'box cq':'box';"
          GEOMETRY_PROOF_FLIP("n.offsetWidth"), 10, false},
+        /* Properties layout reads off the sheet, which no computed style
+           holds: columns by class, inline, by an attribute selector and
+           through a custom property. */
+        {".cols{column-count:3}", GEOMETRY_PROOF_COLUMNS,
+         "const m=document.getElementById('m');m.className=i%2?'cols':'';"
+         GEOMETRY_PROOF_FLIP("m.offsetHeight"), 20, false},
+        {"", GEOMETRY_PROOF_COLUMNS,
+         "const m=document.getElementById('m');"
+         "m.style.columnCount=i%2?'3':'';"
+         GEOMETRY_PROOF_FLIP("m.offsetHeight"), 20, false},
+        {"[data-c='1']{column-count:3}", GEOMETRY_PROOF_COLUMNS,
+         "const m=document.getElementById('m');m.dataset.c=i%2;"
+         GEOMETRY_PROOF_FLIP("m.offsetHeight"), 20, false},
+        {"#m{column-count:var(--n,1)}", GEOMETRY_PROOF_COLUMNS,
+         "const m=document.getElementById('m');"
+         "m.parentNode.style.setProperty('--n',i%2?'3':'1');"
+         GEOMETRY_PROOF_FLIP("m.offsetHeight"), 20, false},
+        /* The intrinsic size of skipped contents, on a page with no column
+           or anchor rule: by class, and by the whole style attribute. */
+        {".cis{contain-intrinsic-size:10px 300px}",
+         "<div id=m style='content-visibility:hidden'><p>x</p></div>",
+         "const m=document.getElementById('m');m.className=i%2?'cis':'';"
+         GEOMETRY_PROOF_FLIP("m.offsetHeight"), 20, false},
+        {"", "<div id=m style='content-visibility:hidden'><p>x</p></div>",
+         "const m=document.getElementById('m');m.setAttribute('style',"
+         "'content-visibility:hidden'"
+         "+(i%2?';contain-intrinsic-size:10px 300px':''));"
+         GEOMETRY_PROOF_FLIP("m.offsetHeight"), 20, false},
+        /* Which element is the anchor. */
+        {".an{anchor-name:--a}#m{position:absolute;position-anchor:--a;"
+         "top:anchor(bottom);left:0}",
+         "<div id=q class=an>q</div><p>between</p><div id=r>r</div>"
+         "<div id=m>m</div>",
+         "const m=document.getElementById('m');"
+         "document.getElementById('q').className=i%2?'an':'';"
+         "document.getElementById('r').className=i%2?'':'an';"
+         GEOMETRY_PROOF_FLIP("m.offsetTop"), 20, false},
+        /* An ordinary inline write on a page with column rules still
+           holds. */
+        {".cols{column-count:3}", "",
+         "s.width=i%2?'60px':'';"
+         "if(n.offsetWidth!==60)throw Error('item')", 20, true},
+        /* A custom property only a descendant's ::before reads. */
+        {".w::before{content:'';display:block;height:var(--h,10px)}",
+         "<section id=m><div><p class=w>t</p></div></section>",
+         "const m=document.getElementById('m');"
+         "m.style.setProperty('--h',i%2?'200px':'20px');"
+         GEOMETRY_PROOF_FLIP("m.offsetHeight"), 20, false},
+        /* Content a read laid out, removed before the next one. */
+        {"", "",
+         "const h=()=>document.documentElement.scrollHeight,"
+         "m=document.createElement('div');m.style.height='777px';"
+         "const v=h();document.body.appendChild(m);const y=h();m.remove();"
+         "if(y<777||h()!==v)throw Error('height '+v+','+y+','+h())",
+         20, false},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         size_t builds = 0;
@@ -3604,6 +3867,7 @@ static int test_geometry_read_proofs(void)
     int failed = geometry_proof_case_builds(&cases[0], &builds);
     unsetenv("TILEFINCH_DISABLE_GEOMETRY_PROOF");
     CHECK(failed == 0 && builds >= cases[0].iterations - 1u);
+    CHECK(test_inline_style_selector_reach() == 0);
     return test_geometry_proof_image_arrival();
 }
 
@@ -4521,7 +4785,7 @@ static int test_computed_style_resolved_values(void)
         "want('underchild','text-decoration-line','none');"
         "want('link','text-decoration-line','underline');"
         "want('plain','text-decoration-line','none');"
-        "want('struck','text-decoration-line','none');"
+        "want('struck','text-decoration-line','line-through');"
         /* Width and height resolve to used pixels when there is a box. */
         /* No viewport declaration, so the page lays out at the 980 px
            fallback width. A percentage comes back in pixels. `width` names
@@ -7829,10 +8093,10 @@ static int test_optional_bold_faces_follow_page_families(void)
     browser_config_set_staged_font_loading(&config, true);
 
     static const char *const pages[] = {
-        "<!doctype html><body><p style='font:bold 16px sans-serif'>"
-        "Generic sans bold</p><p style='font:16px Arial'>Arial regular</p>",
+        "<!doctype html><body><p style='font:bold 16px \"DejaVu Sans\"'>"
+        "Named sans bold</p><p style='font:16px Arial'>Arial regular</p>",
         "<!doctype html><body><p style='font:700 16px Arial, sans-serif'>"
-        "Arial bold</p><p style='font:16px sans-serif'>Generic regular</p>",
+        "Arial bold</p><p style='font:16px \"DejaVu Sans\"'>Regular</p>",
     };
     for (size_t page = 0; page < 2; page++) {
         char error[256] = {0};

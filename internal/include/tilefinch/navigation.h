@@ -674,12 +674,14 @@ typedef struct {
        (navigation_settle_read_sheets): the relayout that consumes the
        journal owes the image pass that change asked for. `hosts` are the
        shadow hosts the new rules reach; a node retirement in between
-       drops them for the whole document. */
+       drops them for the whole document. `reparsed_bytes`: the <style>
+       text reads parsed again since the last relayout. */
     struct {
         bool pending;
         bool images;
         bool whole_document;
         uint8_t host_count;
+        uint32_t reparsed_bytes;
         lxb_dom_node_t *hosts[NAVIGATION_READ_SHEET_HOST_LIMIT];
     } read_sheet_settle;
 } NavigationPage;

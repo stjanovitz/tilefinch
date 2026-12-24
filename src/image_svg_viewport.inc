@@ -47,6 +47,18 @@ typedef struct {
 
 typedef struct SvgShadowScan SvgShadowScan;
 typedef struct SvgTextList SvgTextList;
+struct SvgRaster;
+
+enum { SVG_ANCHOR_START, SVG_ANCHOR_MIDDLE, SVG_ANCHOR_END };
+enum {
+    SVG_BASELINE_ALPHABETIC, SVG_BASELINE_MIDDLE, SVG_BASELINE_CENTRAL,
+    SVG_BASELINE_HANGING
+};
+/* The inherited properties NanoSVG does not keep: text's, and visibility. */
+typedef struct {
+    uint8_t anchor, baseline, family;
+    bool bold, italic, hidden;
+} SvgTextStyle;
 
 typedef struct {
     NSVGparser *parser;
@@ -54,7 +66,21 @@ typedef struct {
     unsigned depth;
     bool failed;
     SvgClipUse *clip_stack[NSVG_MAX_ATTR];
+    SvgTextStyle text_styles[NSVG_MAX_ATTR];
     unsigned element_depth, clip_count, definition_count;
+    /* While the document of an <image> is read: the depth of that element,
+       and until its root is read the element's attributes. */
+    unsigned image_depth;
+    const char **image_attributes;
+    /* The rest of that document is not drawn. */
+    bool image_refused;
+    /* Raster pictures in document order (image_svg_raster.inc); while
+       rasterizing, the one being painted and the next to look for. */
+    struct SvgRaster *rasters, *rasters_tail, *raster, *raster_cursor;
+    unsigned raster_count;
+    /* The depth of the outermost open <pattern>, whose content is not
+       artwork, or 0. */
+    unsigned pattern_depth;
     /* Nonzero inside a clipPath or mask past the definition limit: its
        content is dropped rather than drawn as artwork. */
     unsigned discard_depth;
@@ -316,6 +342,28 @@ static bool svg_clip_local_id(const char *value, char id[64])
 #include "image_svg_shadows.inc"
 #include "image_svg_text.inc"
 
+static void svg_image_start(SvgViewportParser *context,
+                            const char **attributes);
+/* The document of an <image> is its own: it takes the place, opacity and
+   visibility of the element, and none of the paint around it. */
+static void svg_image_paint_reset(NSVGattrib *attribute)
+{
+    attribute->fillColor = attribute->strokeColor = NSVG_RGB(0, 0, 0);
+    attribute->fillOpacity = attribute->strokeOpacity = 1.0f;
+    attribute->fillGradient[0] = attribute->strokeGradient[0] = '\0';
+    attribute->strokeWidth = 1.0f;
+    attribute->strokeDashCount = 0;
+    attribute->strokeLineJoin = NSVG_JOIN_MITER;
+    attribute->strokeLineCap = NSVG_CAP_BUTT;
+    attribute->miterLimit = 4.0f;
+    attribute->fillRule = NSVG_FILLRULE_NONZERO;
+    attribute->fontSize = 0.0f;
+    attribute->hasFill = 1;
+    attribute->hasStroke = 0;
+}
+
+#include "image_svg_raster.inc"
+
 static void svg_viewport_start(void *opaque, const char *name,
                                 const char **attributes)
 {
@@ -328,6 +376,10 @@ static void svg_viewport_start(void *opaque, const char *name,
     }
     SvgClipUse *clip = context->element_depth != 0
         ? context->clip_stack[context->element_depth - 1] : NULL;
+    SvgTextStyle *text_style = &context->text_styles[context->element_depth];
+    *text_style = context->element_depth != 0 ? text_style[-1]
+        : (SvgTextStyle) {.family = FONT_SANS};
+    svg_text_style_read(text_style, attributes);
     context->clip_stack[context->element_depth++] = clip;
     if (context->discard_depth != 0) return;
     if (context->clip_parser != NULL) {
@@ -390,7 +442,8 @@ static void svg_viewport_start(void *opaque, const char *name,
     NSVGshape *tail = p->shapesTail;
     float parent_transform[6];
     memcpy(parent_transform, nsvg__getAttr(p)->xform, sizeof(parent_transform));
-    bool nested = strcmp(name, "svg") == 0 && context->depth != 0;
+    bool viewport = strcmp(name, "svg") == 0;
+    bool nested = viewport && context->depth != 0;
     float rectangle[4] = {0, 0, p->viewWidth, p->viewHeight};
     if (nested) {
         for (unsigned i = 0; attributes[i] != NULL; i += 2) {
@@ -412,7 +465,25 @@ static void svg_viewport_start(void *opaque, const char *name,
     }
     svg_viewport_start_native(context, name, attributes);
     if (context->failed) return;
+    if (viewport && !nested) {
+        /* Without a viewBox the picture's own size is what percentages
+           refer to. */
+        float width = p->image->width, height = p->image->height;
+        if (p->viewWidth == 0 && width > 0 && isfinite(width))
+            p->viewWidth = width;
+        if (p->viewHeight == 0 && height > 0 && isfinite(height))
+            p->viewHeight = height;
+    }
+    if (context->pattern_depth == 0 && strcmp(name, "pattern") == 0)
+        context->pattern_depth = context->element_depth;
+    else if (strcmp(name, "image") == 0) {
+        svg_raster_start(context, attributes);
+        if (context->failed) return;
+    }
     NSVGshape *first = tail != NULL ? tail->next : p->image->shapes;
+    if (text_style->hidden || context->pattern_depth != 0)
+        for (NSVGshape *shape = first; shape != NULL; shape = shape->next)
+            shape->flags &= (unsigned char) ~NSVG_FLAGS_VISIBLE;
     svg_shadow_bind(context, first);
     const char *overflow = svg_clip_attribute(attributes, "overflow");
     if (nested && (overflow == NULL || strncmp(overflow, "visible", 7) != 0)) {
@@ -464,14 +535,27 @@ static void svg_viewport_start(void *opaque, const char *name,
         }
         context->bindings[context->binding_count++] = (SvgClipBinding) {shape, clip};
     }
+    if (strcmp(name, "image") == 0) svg_image_start(context, attributes);
+}
+
+/* Whether an <image>'s document is being read, outside its root element. */
+static bool svg_image_outside_root(const SvgViewportParser *context)
+{
+    return context->image_depth != 0
+        && (context->image_refused
+            || context->element_depth <= context->image_depth);
 }
 
 static void svg_viewport_end(void *opaque, const char *name)
 {
     SvgViewportParser *context = opaque;
     if (context->failed) return;
+    /* The document of an <image> cannot close elements around it. */
+    if (svg_image_outside_root(context)) return;
     if (context->element_depth == 0) { context->failed = true; return; }
     svg_shadow_end(context);
+    if (context->element_depth == context->pattern_depth)
+        context->pattern_depth = 0;
     if (context->discard_depth != 0) {
         if (context->element_depth == context->discard_depth)
             context->discard_depth = 0;
@@ -496,11 +580,14 @@ static void svg_viewport_end(void *opaque, const char *name)
 static void svg_viewport_content(void *opaque, const char *text)
 {
     SvgViewportParser *context = opaque;
-    if (context->failed || context->discard_depth != 0) return;
+    if (context->failed || context->discard_depth != 0
+        || svg_image_outside_root(context)) return;
     if (context->clip_parser == NULL) svg_text_content(context, text);
     nsvg__content(context->clip_parser != NULL
         ? context->clip_parser : context->parser, text);
 }
+
+#include "image_svg_nested.inc"
 
 static void svg_clip_root_transform(SvgViewportParser *context, NSVGparser *p)
 {
@@ -609,6 +696,10 @@ static bool svg_raster_coverage(void *opaque, unsigned char *coverage,
         for (int x = first; x <= last; x++)
             coverage[x] = inside && x >= rect[0] && x < rect[2]
                 ? (unsigned char) nsvg__div255(coverage[x] * mask[x]) : 0;
+    }
+    if (svg_clips->raster != NULL) {
+        svg_raster_row(r, coverage, first, last, row);
+        return false;
     }
     return true;
 }
@@ -812,6 +903,9 @@ static void svg_raster_shape(void *opaque, int width, int height, float scale)
     if (context == NULL) return;
     if (!context->mask_capture) {
         svg_text_paint_before_shape(context, (const NSVGshape *) opaque);
+        if (context->rasters != NULL)
+            svg_raster_shape_start(context, (const NSVGshape *) opaque,
+                                   scale);
     }
     context->mask_active = false;
     if (context->binding_cursor == context->binding_count

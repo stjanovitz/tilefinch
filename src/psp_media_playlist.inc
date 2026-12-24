@@ -13,6 +13,7 @@ static void psp_media_playlist_projection(PspMediaSession *media)
                                       sizeof(entries[i].title));
     bool held = psp_ui_media_fence_acquire(&media->ui);
     p->queue_active = media->playlist != NULL;
+    p->queue_suggested = youtube_playlist_suggested(media->playlist);
     p->queue_count = (uint8_t) count;
     p->queue_position = (uint32_t) youtube_playlist_position(media->playlist);
     p->queue_next = youtube_playlist_has_next(media->playlist);
@@ -27,6 +28,17 @@ static void psp_media_playlist_projection(PspMediaSession *media)
         memcpy(p->queue_titles[i], entries[i].title, sizeof(p->queue_titles[i]));
     snprintf(p->queue_error, sizeof(p->queue_error), "%s", youtube_playlist_error(media->playlist));
     psp_ui_media_fence_release(&media->ui, held);
+}
+
+/* A video opened by itself is followed by what its own page suggests, when
+   that page is still cached. Nothing plays until it is chosen. */
+static void psp_media_adopt_suggestions(PspMediaSession *media, const char *url)
+{
+    media->playlist = tilefinch_media_suggestions(media->access, url);
+    if (media->playlist == NULL) return;
+    media->playlist_end_handled = false;
+    media->ui_presentation.automatic_next = false;
+    psp_media_playlist_projection(media);
 }
 
 bool psp_media_open_playlist_route(PspMediaSession *media, const char *url,
@@ -62,9 +74,9 @@ static bool psp_media_playlist_tick(PspMediaSession *media)
                                    &media->playlist_end_handled)) {
         if (media->ui_presentation.automatic_next && youtube_playlist_has_next(media->playlist))
             changed = youtube_playlist_step(media->playlist, 1);
-        else if (!youtube_playlist_has_next(media->playlist)) {
-            /* At the actual end, keep recovery and return discoverable rather
-               than leaving a stopped picture with no next video. */
+        else {
+            /* Show what follows, or recovery and return at the actual end,
+               rather than leave a stopped picture. Nothing starts by itself. */
             media->ui_presentation.track_menu_open = true;
             media->ui_presentation.track_menu_tab = PSP_UI_MEDIA_TAB_QUEUE;
             media->ui_presentation.track_menu_selection = 0;

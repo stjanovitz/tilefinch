@@ -575,7 +575,7 @@
               &interactive.page.script_result)
           && strcmp(interactive.page.script_result.summary,
                     "ellipsis|hidden|2px|dashed|rgb(18, 52, 86)|-3px|"
-                    "inset(7% round 4px)|brightness(0.75)|collapse") == 0);
+                    "inset(7% round 4px)|brightness(0.5)|collapse") == 0);
     /* An image-bearing inline declaration re-derives the image table
        alone; the sheet is untouched, so this is not a full rebuild. */
     CHECK(script_runtime_evaluate_diagnostic(
@@ -1696,7 +1696,8 @@
     {
         static const char html[] =
             "<!doctype html><style>p{color:#334455}</style><body>"
-            "<div id=holder><style>p{color:#ff0000}</style></div>"
+            "<div id=holder><style>@layer base{p{padding:1px}}"
+            "p{color:#ff0000}</style></div>"
             "<p>removed-style-probe</p>";
         CHECK(navigation_init(&interactive, &budget, 4));
         navigation_enable_scripts(&interactive, 4 * MIB, 1000);
@@ -1706,7 +1707,8 @@
             480, NULL, NULL, true));
         CHECK(late_init_text_color(&interactive.page.layout,
             "removed-style-probe") == 0xff0000);
-        /* Allocate before removal: reusing the retired style's address can
+        /* A layered sheet cannot be taken out in place. Allocate before
+           removal: reusing the retired style's address can
            accidentally trigger the known-source fallback and mask the bug. */
         CHECK(script_runtime_evaluate_diagnostic(interactive.page.runtime,
             "var added=document.createElement('style');"
@@ -2103,6 +2105,8 @@
     CHECK(test_resize_observer_reads_engine_style(&budget));
     puts("test: a dense match set keeps the shadow context order");
     CHECK(test_shadow_cascade_dense_matches(&budget));
+    puts("test: slotted boxes follow the shadow boxes that hold them");
+    CHECK(test_slotted_boxes_follow_shadow_boxes(&budget));
     puts("test: inner important rules beat inline important");
     CHECK(test_shadow_cascade_inline_important(&budget));
     puts("test: adopted sheets keep cascade order and leave when dropped");
@@ -2115,6 +2119,8 @@
     CHECK(test_constructed_sheet_source_bound_keeps_confinement(&budget));
     puts("test: an adopted sheet changes scope without a reparse");
     CHECK(test_constructed_sheet_scope_moves(&budget));
+    puts("test: page rules stop at shadow trees and slots keep their rules");
+    CHECK(test_shadow_tree_isolation(&budget));
     puts("test: a rebuild replays an adopted sheet's cached parse");
     CHECK(test_constructed_sheet_parse_cache(&budget));
     puts("test: the rule index leaves shadow-scoped rules out of the light DOM");
@@ -4657,12 +4663,13 @@
     const LayoutNodeBox *popover_box = layout_box_for_node(
         &modal_navigation.page.layout, popover_node);
     CHECK(modal_style.fixed_position && modal_style.has_z_index
-          && modal_style.z_index == 10000 && modal_style.width == 180
+          && modal_style.z_index > 1000000 && modal_style.width == 180
           && closed_style.display == DISPLAY_NONE
           && popover_style.fixed_position && popover_style.has_z_index
-          && popover_style.z_index == 10001 && popover_style.width == 120
-          && modal_box != NULL && modal_box->width == 204
-          && popover_box != NULL && popover_box->width == 120
+          && popover_style.z_index > modal_style.z_index
+          && popover_style.width == 120
+          && modal_box != NULL && modal_box->width == 218
+          && popover_box != NULL && popover_box->width == 134
           && modal_navigation.page.layout.fixed_count == 2);
     navigation_destroy(&modal_navigation);
     CHECK(budget.current == 0);

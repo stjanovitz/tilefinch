@@ -54,7 +54,7 @@ typedef struct {
     bool valid;
     bool smoothed;
     /* Uses pre-existing padding on the host and 32-bit PSP ABI. */
-    uint8_t humanist_profile : 2;
+    uint8_t humanist_profile : 3;
     uint8_t x_phase : 2;
     uint64_t last_used;
     size_t bytes;

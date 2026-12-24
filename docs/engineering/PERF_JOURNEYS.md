@@ -313,7 +313,7 @@ The census traces start from the site census corpus
 | `wiki-abc` | `wiki-revisit*` | the same article URL served three times, as three articles that share their `<head>` stylesheets |
 | `ia-search-thumbs` | `ia-search` | Internet Archive search results for "psp", with stand-in thumbnails |
 | `bbc-home`, `www-reddit` | `bbc-home-load*`, `www-reddit-load` | census captures |
-| `youtube-bbb` | `youtube-bbb` | see below |
+| `youtube-bbb-compact` | `youtube-bbb` | see below |
 | `chatgpt-ask-send76` | `chatgpt-ask` | a PSP capture of the chatgpt.com journey |
 
 Re-capturing a trace is a new baseline (`--record`), not a ratchet.
@@ -373,8 +373,10 @@ does not yield to queued input (`psp_validation_paces_image_admission`), so
 each batch is what the page ranked and the scheduler could take; the press
 is served when the admitting pump returns.
 
-The `youtube-bbb` trace is a PSP capture of the `youtube-bbb` scenario. It has
-19 records:
+The `youtube-bbb-compact` trace is a PSP capture of the `youtube-bbb` scenario
+with its list thumbnails relabelled: the capture holds `mqdefault.jpg`
+pictures, and Compact asks for `default.jpg`. The picture bytes are the
+captured ones, so replay does not show the smaller download. It has 19 records:
 - the provider's results for the scenario's query;
 - the first result's watch page;
 - fourteen result thumbnails, the watch page's large thumbnail and one

@@ -29,6 +29,15 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
           toString: () => text,
         }));
       };
+    /* What a rule's declaration reads and writes. */
+    const blockAccess = {
+      read: (rule) => rule.__block,
+      write(rule, text) {
+        const old = rule.__block;
+        rule.__block = text;
+        rule.__changed(() => { rule.__block = old; });
+      },
+    };
     class CSSRule {
       constructor(token) {
         if (token !== ruleToken) throw new TypeError("Illegal constructor");
@@ -70,11 +79,7 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
       }
       /* The block's declaration, made on first read of `style`. */
       __declaration() {
-        return this.__style ||= makeTextStyle(() => this.__block, (text) => {
-          const old = this.__block;
-          this.__block = text;
-          this.__changed(() => { this.__block = old; });
-        });
+        return this.__style ||= makeTextStyle(this, blockAccess);
       }
       __blockText() {
         const block = String(this.__block).trim();

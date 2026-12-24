@@ -112,6 +112,9 @@ typedef struct {
     uint64_t slice_deadline_us;
     size_t slice_items;
     unsigned unsplittable_depth;
+    /* The @scope being parsed: `:where(START)` and `:where(LIMIT)`, with
+       any enclosing scope written in. The limit is optional. */
+    const char *scope_start, *scope_limit;
     bool suspended;
     bool resuming;
     unsigned resume_levels;
@@ -146,7 +149,8 @@ enum {
     STYLE_SPARSE_PRESENCE_MULTICOLUMN,
     STYLE_SPARSE_PRESENCE_CURSOR,
     STYLE_SPARSE_PRESENCE_SCROLL,
-    STYLE_SPARSE_PRESENCE_ANCHOR
+    STYLE_SPARSE_PRESENCE_ANCHOR,
+    STYLE_SPARSE_PRESENCE_INTRINSIC
 };
 
 typedef struct {
@@ -291,5 +295,16 @@ void stylesheet_prepare_custom_rule_index(Stylesheet *sheet);
 bool style_rule_is_dead_never_match(const Stylesheet *sheet,
                                            size_t rule_index);
 bool stylesheet_parse_ir_body(StyleCssParseContext *parse, const void *opaque);
+
+/* A polygon's vertices make clip-path the one retained property with long
+   values, admitted beside the long custom ones. */
+static inline size_t style_retained_value_capacity(const char *name,
+                                                   size_t length)
+{
+    return length == 9u && memcmp(name, "clip-path", 9u) == 0
+        ? STYLE_CUSTOM_RESOLVED_CAPACITY : STYLE_RETAINED_VALUE_CAPACITY;
+}
+
+bool stylesheet_text_mentions_animation(const char *text, size_t length);
 
 #endif /* TILEFINCH_STYLE_SHEET_PRIVATE_H */

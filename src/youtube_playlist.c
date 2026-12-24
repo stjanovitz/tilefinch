@@ -50,6 +50,23 @@ YoutubePlaylistQueue *youtube_playlist_begin(Budget *budget, BrowserSession *ses
     return q;
 }
 
+YoutubePlaylistQueue *youtube_playlist_suggestions(Budget *budget,
+    BrowserSession *session, const char *url)
+{
+    YoutubePlaylistPage page;
+    if (!budget || !youtube_lite_copy_suggestions(session, url, &page)) return NULL;
+    YoutubePlaylistQueue *q = budget_calloc_category(budget, BUDGET_CATEGORY_RESOURCE, 1, sizeof(*q));
+    if (!q) return NULL;
+    q->budget = budget;
+    /* Entry 0 is already opening; without a playlist address there is
+       nothing to fetch, so the queue is complete as it stands. */
+    if (youtube_playlist_accept_page(q, &page)) return q;
+    budget_free(budget, q);
+    return NULL;
+}
+
+bool youtube_playlist_suggested(const YoutubePlaylistQueue *q) { return q && !q->root[0]; }
+
 void youtube_playlist_destroy(YoutubePlaylistQueue *q)
 {
     if (!q) return;

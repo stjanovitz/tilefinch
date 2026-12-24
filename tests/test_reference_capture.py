@@ -85,7 +85,7 @@ def reference_environment_state() -> dict[str, object]:
             "intersection_observer": 0,
             "idle_callback_start": 0,
         },
-        "performance_entries": "normalized-empty-v1",
+        "performance_entries": "normalized-navigation-v2",
         "document_timeline": "dual-domain-ms-call-v2",
         "animation_frame": "dual-domain-ms-call-v2",
     }

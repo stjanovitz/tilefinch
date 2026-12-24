@@ -1564,8 +1564,9 @@ static bool runtime_load_lazy_bootstrap_module(
         }
         JS_FreeValue(runtime->context, global);
     } else if (feature == LAZY_BOOTSTRAP_INTL) {
-        /* Hand intl.js the time zone Date's local time uses through a
-           temporary global, deleted as soon as the module has captured it.
+        /* Hand intl.js its collation natives, and the time zone Date's local
+           time uses, through temporary globals deleted as soon as the module
+           has captured them.
            Only TRUE counts: a page's non-configurable binding of the name
            refuses the definition, and the module would read the page's
            value (or call its getter) in its place. */
@@ -1575,7 +1576,14 @@ static bool runtime_load_lazy_bootstrap_module(
         JSValue global = JS_GetGlobalObject(runtime->context);
         JSAtom zone_atom = JS_NewAtom(
             runtime->context, "__tilefinchDefaultTimeZone");
+        static const JsRtNative collation[] = {
+            { "__tilefinchCollationSettings", js_collation_settings, 2,
+              JS_RT_NATIVE_TRANSIENT },
+            { "__tilefinchCollationCompare", js_collation_compare, 3,
+              JS_RT_NATIVE_TRANSIENT | JS_RT_NATIVE_UNPROFILED },
+        };
         bool zone_ready = !JS_IsException(global)
+            && JS_RT_INSTALL_NATIVES(runtime->context, global, collation)
             && zone_atom != JS_ATOM_NULL
             && JS_DefinePropertyValue(
                    runtime->context, global, zone_atom,
@@ -1590,6 +1598,13 @@ static bool runtime_load_lazy_bootstrap_module(
                 false, trace, &total_us, &compile_us);
             (void) JS_DeleteProperty(
                 runtime->context, global, zone_atom, 0);
+        }
+        for (size_t i = 0; !JS_IsException(global)
+                 && i < sizeof(collation) / sizeof(collation[0]); i++) {
+            JSAtom atom = JS_NewAtom(runtime->context, collation[i].name);
+            if (atom != JS_ATOM_NULL)
+                (void) JS_DeleteProperty(runtime->context, global, atom, 0);
+            JS_FreeAtom(runtime->context, atom);
         }
         if (zone_atom != JS_ATOM_NULL)
             JS_FreeAtom(runtime->context, zone_atom);
@@ -2323,6 +2338,7 @@ static JSValue js_runtime_create_worker_realm(
     JSValue global = JS_GetGlobalObject(realm);
     bool ok = !JS_IsException(global)
         && js_wasm_guard_buffer_transfer(realm)
+        && js_collation_install(realm)
         && JS_SetPrototype(realm, global, argv[1]) >= 0
         && js_runtime_copy_scope_properties(context, realm, global, argv[0])
         && JS_DefinePropertyValueStr(

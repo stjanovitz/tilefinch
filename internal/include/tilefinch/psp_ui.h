@@ -1112,7 +1112,8 @@ typedef enum {
     PSP_UI_MEDIA_ACTION_PREVIOUS,
     PSP_UI_MEDIA_ACTION_AUTOMATIC_NEXT,
     PSP_UI_MEDIA_ACTION_QUEUE_SELECT,
-    PSP_UI_MEDIA_ACTION_QUEUE_RETRY
+    PSP_UI_MEDIA_ACTION_QUEUE_RETRY,
+    PSP_UI_MEDIA_ACTION_SELECT_VIDEO /* track_index: PspUiMediaVideoChoice */
 } PspUiMediaAction;
 
 typedef struct {
@@ -1143,13 +1144,22 @@ typedef struct {
 
 /* PspUiMediaPresentation.track_menu_tab. The values are stored, hashed into
    the menu cache key and logged; the painted order is Chapters, Audio,
-   Subtitles, Queue (media_menu_tabs in psp_ui_media.c). */
+   Subtitles, Video, Queue (media_menu_tabs in psp_ui_media.c). */
 typedef enum {
     PSP_UI_MEDIA_TAB_AUDIO = 0,
     PSP_UI_MEDIA_TAB_SUBTITLES = 1,
     PSP_UI_MEDIA_TAB_CHAPTERS = 2,
-    PSP_UI_MEDIA_TAB_QUEUE = 3
+    PSP_UI_MEDIA_TAB_QUEUE = 3,
+    PSP_UI_MEDIA_TAB_VIDEO = 4
 } PspUiMediaTab;
+
+/* The Video tab's rows, best first. */
+typedef enum {
+    PSP_UI_MEDIA_VIDEO_360P,
+    PSP_UI_MEDIA_VIDEO_240P,
+    PSP_UI_MEDIA_VIDEO_AUDIO_ONLY,
+    PSP_UI_MEDIA_VIDEO_CHOICES
+} PspUiMediaVideoChoice;
 
 /* A hold on whoever else may draw a presentation while it is written: on the
    PSP, the loading supervisor's presentation fence (AU-05). acquire returns
@@ -1175,6 +1185,10 @@ typedef struct {
     uint8_t chapter_count;
     int8_t selected_audio_track;
     int8_t selected_subtitle_track;
+    /* How many PspUiMediaVideoChoice values are offered, counted from the
+       last: 0 (no Video tab), 2 (no 360p) or 3; and the one in use. */
+    uint8_t video_choice_count;
+    uint8_t selected_video;
     uint8_t subtitle_size;
     /* subtitle_text is already in display order, one row per line. */
     bool subtitle_right_to_left;
@@ -1206,6 +1220,9 @@ typedef struct {
     MediaChapter chapters[MEDIA_CHAPTER_LIMIT];
     char subtitle_text[PSP_UI_MEDIA_SUBTITLE_TEXT_CAPACITY];
     bool queue_active, queue_loading, queue_failed, queue_next, automatic_next;
+    /* The queue is one video's own suggestions, not a playlist: the player
+       keeps an ordinary video's buttons and only adds the Queue tab. */
+    bool queue_suggested;
     bool queue_retry;
     bool queue_terminal;
     uint8_t queue_count;

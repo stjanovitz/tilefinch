@@ -352,6 +352,8 @@ int main(int argc, char **argv)
     RUN_TEST(test_progressive_preview_waits_for_external_visuals);
     RUN_TEST(test_markup_priority_survives_preview_pressure);
     RUN_TEST(test_markup_priority_skips_hidden_images);
+    RUN_TEST(test_inline_svg_gradient_is_painted);
+    RUN_TEST(test_inline_svg_shape_reads_own_color);
     RUN_TEST(test_svg_sprite_sheet_is_not_an_image);
     RUN_TEST(test_background_images_continue_after_useful_paint);
     RUN_TEST(test_background_image_failure_retains_visible_prefix);

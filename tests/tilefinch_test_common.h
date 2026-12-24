@@ -109,9 +109,15 @@ static const DrawCommand *text_command(const LayoutDocument *layout,
 }
 static uint16_t test_rgb565(uint32_t color)
 {
-    return (uint16_t) (((color >> 19) << 11)
-                       | (((color >> 10) & 0x3fu) << 5)
-                       | ((color >> 3) & 0x1fu));
+    return tilefinch_rgb565_round_u8(
+        (color >> 16) & 0xffu, (color >> 8) & 0xffu, color & 0xffu);
+}
+
+/* Decoded pictures and canvas pixels keep their high bits instead. */
+static inline uint16_t test_image_rgb565(uint32_t color)
+{
+    return tilefinch_rgb565_pack_u8(
+        (color >> 16) & 0xffu, (color >> 8) & 0xffu, color & 0xffu);
 }
 
 #endif /* TILEFINCH_TEST_COMMON_H */

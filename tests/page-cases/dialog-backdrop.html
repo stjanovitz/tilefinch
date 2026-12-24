@@ -1,0 +1,5 @@
+<!doctype html><meta name=viewport content="width=device-width"><style>body{margin:0;font:16px Arial;background:#fff}p{margin:4px}
+#d{border:2px solid #246;padding:12px;width:200px}#d::backdrop{background:rgba(0,0,0,.6)}</style>
+<p>Text behind the dialog one</p><p>Text behind two</p><p>Text behind three</p><p>Text behind four</p><div style="height:900px;background:linear-gradient(#cfc,#fcc)">tall</div>
+<dialog id=d><b>Hello</b><p>Modal text here</p><button>OK</button></dialog>
+<script>d.showModal();window.R=['d = '+(function(r){return [r.left,r.top,r.width,r.height].map(Math.round)})(d.getBoundingClientRect()),'pos = '+getComputedStyle(d).position,'bd = '+getComputedStyle(d,'::backdrop').backgroundColor].join('\n')</script>

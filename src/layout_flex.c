@@ -22,6 +22,225 @@ AlignItems flex_item_alignment(const ComputedStyle *container,
     return container->align_items;
 }
 
+/* An item's style as the cascade left it holds percentage margins and
+   padding as percentages. Both refer to the width of its containing block:
+   `width`, the content box of the flex container, for one in flow, else the
+   padding box of the ancestor layout placed it against. */
+static void resolve_item_edges(const LayoutContext *context, FlatItem *item,
+                               int width)
+{
+    if (item->style.out_of_flow) {
+        const LayoutDocument *layout = context->layout;
+        const LayoutNodeBox *box = flex_item_box(layout, item);
+        unsigned distance = box == NULL
+            ? 0 : box->positioned_ancestor_distance;
+        lxb_dom_node_t *owner = item->node;
+        if (distance == UINT8_MAX) width = layout->width;
+        else if (distance != 0) {
+            while (distance-- != 0) owner = document_flat_parent(owner);
+            box = owner == NULL ? NULL : layout_box_for_node(layout, owner);
+            if (box != NULL) width = box->client_width;
+        }
+    }
+    resolve_margin(context->sheet, &item->style, width);
+    resolve_padding(context->sheet, &item->style, width);
+}
+
+/* `height`, the size an item would stretch to, within its maximum. Both are
+   in terms of its `height` property; `containing_height` is negative where a
+   percentage has nothing definite to refer to. */
+static int flex_stretch_within_maximum(const LayoutContext *context,
+                                       const ComputedStyle *style, int height,
+                                       int containing_height)
+{
+    int maximum = 0;
+    if (style->max_height == STYLE_LENGTH_NONE
+        || style->max_height == STYLE_LENGTH_MIN_CONTENT
+        || (style->max_height_percent && containing_height < 0)
+        || !resolve_computed_length(context->sheet, style->max_height,
+               style->max_height_percent, containing_height, &maximum)
+        || maximum < 0) return height;
+    return height < maximum ? height : maximum;
+}
+
+/* An item's border-box height; an estimate for a generated item this plan
+   did not place, -1 for an item with no box. */
+static int flex_item_height(LayoutContext *context, const FlatItem *item,
+                            int width)
+{
+    LayoutNodeBox plain;
+    const LayoutNodeBox *box = flex_item_flow_box(context, item, &plain);
+    if (box != NULL) return box->height;
+    if (item->generated_pseudo == PSEUDO_NONE) return -1;
+    int height = layout_generated_item_height(context, item, width)
+        - item->style.margin.top - item->style.margin.bottom;
+    return height > 0 ? height : 0;
+}
+
+/* The next item in flow, with its edges resolved. */
+static bool flex_next_in_flow(FlexItemIterator *iterator, FlatItem *item,
+                              int width)
+{
+    do {
+        if (!flex_iterator_next(iterator, item)) return false;
+    } while (item->style.out_of_flow || item->style.fixed_position);
+    resolve_item_edges(iterator->source.context, item, width);
+    return true;
+}
+
+/* Places an absolutely positioned child of a flex container on each axis
+   where both its insets are auto: where it would be as the container's only
+   item (Flexbox 4.1). The rectangle is the container's content box. The
+   child's margins are resolved; an auto one counts as zero. */
+void layout_align_positioned_flex_item(LayoutContext *context,
+    const ComputedStyle *style, int content_x, int content_y,
+    int content_width, int content_height, const FlatItem *item)
+{
+    LayoutNodeBox plain;
+    const LayoutNodeBox *box = flex_item_flow_box(context, item, &plain);
+    if (box == NULL || item->style.fixed_position) return;
+    bool column = style->flex_direction == FLEX_COLUMN
+        || style->flex_direction == FLEX_COLUMN_REVERSE;
+    bool reversed = style->flex_direction == FLEX_ROW_REVERSE
+        || style->flex_direction == FLEX_COLUMN_REVERSE;
+    bool rtl = computed_style_direction_rtl(style);
+    int moved[2] = {0, 0};
+    for (int axis = 0; axis < 2; axis++) {
+        bool vertical = axis != 0;
+        if (vertical ? item->style.has_top || item->style.has_bottom
+                     : item->style.has_left || item->style.has_right) continue;
+        const StyleEdges *margin = &item->style.margin;
+        int before = vertical ? margin->top : margin->left;
+        int after = vertical ? margin->bottom : margin->right;
+        int space = (vertical ? content_height - box->height
+                              : content_width - box->width) - before - after;
+        bool flipped;
+        JustifyContent justify;
+        if (vertical == column) {
+            justify = style->justify_content & (JustifyContent) ~JUSTIFY_FLAGS;
+            flipped = reversed != (!column && rtl);
+            /* The physical sides are the start of a column. */
+            if (justify == JUSTIFY_LEFT || justify == JUSTIFY_RIGHT)
+                justify = column ? JUSTIFY_START_EXPLICIT
+                    : (justify == JUSTIFY_RIGHT) != flipped
+                        ? JUSTIFY_END : JUSTIFY_FLEX_START;
+            justify = style_align_content_in_axis(
+                justify | (style->justify_content & JUSTIFY_SAFE), reversed);
+        } else {
+            AlignItems align = flex_item_alignment(style, &item->style);
+            justify = align == ALIGN_CENTER ? JUSTIFY_CENTER
+                : align == ALIGN_END ? JUSTIFY_END : JUSTIFY_START;
+            flipped = style->flex_wrap_reverse != (column && rtl);
+        }
+        int unused_gap = 0;
+        int offset = layout_content_offset(justify, space, 1, &unused_gap);
+        if (flipped) offset = space - offset;
+        moved[axis] = (vertical ? content_y - box->y : content_x - box->x)
+            + before + offset;
+    }
+    if (moved[0] != 0 || moved[1] != 0)
+        translate_flex_item(context, item, moved[0], moved[1]);
+}
+
+/* The same, when the container's box and its style's edges are final. */
+static void realign_positioned_flex_item(LayoutContext *context,
+    const ComputedStyle *style, const LayoutNodeBox *box, const FlatItem *item)
+{
+    int left = style->border.left + style->padding.left;
+    int top = style->border.top + style->padding.top;
+    layout_align_positioned_flex_item(context, style,
+        layout_add_coordinate(box->x, left), layout_add_coordinate(box->y, top),
+        box->width - left - style->border.right - style->padding.right,
+        box->height - top - style->border.bottom - style->padding.bottom, item);
+}
+
+static LayoutGeneratedBox *generated_box_find(LayoutContext *context,
+                                              const lxb_dom_node_t *node,
+                                              PseudoElement pseudo)
+{
+    for (size_t i = context->generated_box_count; i != 0; i--) {
+        LayoutGeneratedBox *box = &context->generated_boxes[i - 1u];
+        if (box->node == node && box->pseudo == pseudo) return box;
+    }
+    return NULL;
+}
+
+void layout_note_generated_box(LayoutContext *context,
+                               const LayoutNodeBox *box, PseudoElement pseudo)
+{
+    LayoutGeneratedBox *boxes = context->generated_boxes;
+    if (context->generated_box_count == LAYOUT_GENERATED_BOX_LIMIT) {
+        /* Containers are resized soon after they are laid out. */
+        context->generated_box_count /= 2u;
+        memmove(boxes, boxes + context->generated_box_count,
+                context->generated_box_count * sizeof(*boxes));
+    } else if (context->generated_box_count
+               == context->generated_box_capacity) {
+        size_t capacity = context->generated_box_capacity == 0
+            ? 16u : context->generated_box_capacity * 2u;
+        boxes = budget_realloc(context->layout->budget, boxes,
+                               capacity * sizeof(*boxes));
+        if (boxes == NULL) return;
+        context->generated_boxes = boxes;
+        context->generated_box_capacity = capacity;
+    }
+    const DrawCommand *first = box->command_start < box->command_end
+        ? &context->layout->commands[box->command_start] : NULL;
+    boxes[context->generated_box_count++] = (LayoutGeneratedBox) {
+        .node = box->node, .pseudo = pseudo,
+        .start = box->command_start, .end = box->command_end,
+        .dx = first == NULL ? 0 : box->x - first->x,
+        .dy = first == NULL ? 0 : box->y - first->y,
+        .width = box->width, .height = box->height
+    };
+}
+
+/* Gives a plan the generated items laid out before it was built. */
+void flex_plan_recall_generated(LayoutContext *context,
+                                const lxb_dom_node_t *node,
+                                const ComputedStyle *style,
+                                FlexOrderPlan *plan)
+{
+    plan->generated_boxes = plan->inline_generated_boxes;
+    plan->no_generated_items = !layout_generates_items(style);
+    if (plan->no_generated_items) return;
+    for (unsigned i = 0; i < 2u; i++) {
+        const LayoutGeneratedBox *kept = generated_box_find(
+            context, node, i == 0 ? PSEUDO_BEFORE : PSEUDO_AFTER);
+        if (kept == NULL || kept->end > context->layout->count) continue;
+        const DrawCommand *first = kept->start < kept->end
+            ? &context->layout->commands[kept->start] : NULL;
+        plan->inline_generated_boxes[i] = (LayoutNodeBox) {
+            .node = (lxb_dom_node_t *) node,
+            .x = first == NULL ? 0 : first->x + kept->dx,
+            .y = first == NULL ? 0 : first->y + kept->dy,
+            .width = kept->width, .height = kept->height,
+            .client_width = kept->width, .client_height = kept->height,
+            .command_start = kept->start, .command_end = kept->end
+        };
+    }
+}
+
+/* `node`'s padding box grew by `delta` to `height`: the boxes anchored to
+   its bottom follow. */
+__attribute__((noinline))
+static void shift_bottom_anchored(LayoutContext *context,
+                                  const lxb_dom_node_t *node,
+                                  int height, int delta)
+{
+    for (size_t i = 0; i < context->inset_anchored_count; i++) {
+        const LayoutInsetAnchored *note = &context->inset_anchored[i];
+        if (note->containing_node != node || !note->from_bottom) continue;
+        int dy = delta;
+        if (note->percent)
+            dy -= resolve_declared_length(context->sheet, note->bottom, true,
+                                          height)
+                - resolve_declared_length(context->sheet, note->bottom, true,
+                                          height - delta);
+        translate_node_subtree(context->layout, note->node, 0, dy);
+    }
+}
+
 /* Expand an auto-sized row-flex item to its used cross size after the line's
    tallest item is known. The retained background/border geometry and the
    item's own full-box interaction region grow in place. Ordinary block
@@ -78,7 +297,10 @@ static void stretch_flex_item_cross(LayoutContext *context,
             continue;
         }
         if (style->border.bottom > 0
-            && command->y == old_bottom - style->border.bottom
+            && (command->y == old_bottom - style->border.bottom
+                /* A collapsed border lies half outside its cell. */
+                || (style->display == DISPLAY_TABLE_CELL
+                    && command->y == old_bottom - style->border.bottom / 2))
             && command->height == style->border.bottom) {
             command->y += delta;
         } else if (command->y == box->y
@@ -94,6 +316,9 @@ static void stretch_flex_item_cross(LayoutContext *context,
     if (generated) {
         box->height = target_height;
         box->client_height += delta;
+        LayoutGeneratedBox *kept = generated_box_find(
+            context, node, item->generated_pseudo);
+        if (kept != NULL) kept->height = target_height;
         return;
     }
     size_t link_start =
@@ -126,30 +351,45 @@ static void stretch_flex_item_cross(LayoutContext *context,
     }
     box->height = target_height;
     box->client_height += delta;
+    layout_box_stretched(layout, box, delta);
     if (box->content_height < box->client_height) {
         box->content_height = box->client_height;
     }
+    if (context->inset_anchored_count != 0)
+        shift_bottom_anchored(context, node, target_height
+            - style->border.top - style->border.bottom, delta);
     /* A nested auto-height row was aligned at its natural height before
        its parent stretched it. Its own center/end-aligned children must
        follow the new used cross size, not remain pinned to the top. Apply
        only the difference: replaying alignment would double the old offset.
        Wrapping rows require line distribution and stay on their existing
-       path; this is the single-line cross-axis correction. */
-    if ((style->display == DISPLAY_FLEX
-         || style->display == DISPLAY_INLINE_FLEX)
-        && (style->flex_direction == FLEX_ROW
-            || style->flex_direction == FLEX_ROW_REVERSE)
-        && !style->flex_wrap) {
+       path; this is the single-line cross-axis correction. An absolutely
+       positioned child is alone in its container whatever the direction. */
+    if (style->display == DISPLAY_FLEX
+        || style->display == DISPLAY_INLINE_FLEX) {
+        bool single_row = (style->flex_direction == FLEX_ROW
+                           || style->flex_direction == FLEX_ROW_REVERSE)
+                          && !style->flex_wrap;
         int edges = style->padding.top + style->padding.bottom
                     + style->border.top + style->border.bottom;
         int old_content = old_height - edges;
         int new_content = target_height - edges;
-        FlatItemIterator iterator;
+        int content_width = box->width
+            - style->padding.left - style->padding.right
+            - style->border.left - style->border.right;
+        FlexOrderPlan generated_items = {0};
+        flex_plan_recall_generated(context, node, style, &generated_items);
+        if (!single_row) generated_items.no_generated_items = true;
+        FlexItemIterator iterator;
         FlatItem item;
-        flat_iterator_init(&iterator, context, node, style);
-        while (flat_iterator_next(&iterator, &item)) {
-            if (item.style.out_of_flow || item.style.fixed_position) continue;
-            const LayoutNodeBox *child = layout_box_for_node(layout, item.node);
+        flex_iterator_init(&iterator, context, node, style, &generated_items);
+        while (flex_iterator_next(&iterator, &item)) {
+            resolve_item_edges(context, &item, content_width);
+            if (item.style.out_of_flow)
+                realign_positioned_flex_item(context, style, box, &item);
+            if (!single_row || item.style.out_of_flow
+                || item.style.fixed_position) continue;
+            const LayoutNodeBox *child = flex_item_box(layout, &item);
             if (child == NULL) continue;
             int outer = child->height + item.style.margin.top
                         + item.style.margin.bottom;
@@ -165,39 +405,58 @@ static void stretch_flex_item_cross(LayoutContext *context,
                     offset = new_free / 2 - old_free / 2;
                 else if (alignment == ALIGN_END)
                     offset = new_free - old_free;
+                else if (alignment == ALIGN_STRETCH && !item.style.has_height
+                         && item.generated_pseudo != PSEUDO_NONE)
+                    stretch_flex_item_cross(context, &item, &item.style,
+                        new_content - item.style.margin.top
+                            - item.style.margin.bottom, false);
             }
             if (offset != 0)
-                translate_node_subtree(layout, item.node, 0, offset);
+                translate_flex_item(context, &item, 0, offset);
         }
     }
 }
 
-static void translate_flex_item(LayoutDocument *layout, const FlatItem *item,
-                                int dx, int dy);
+static FlexMainItem *plan_measured_column(
+    LayoutContext *context, lxb_dom_node_t *node, const ComputedStyle *style,
+    const FlexOrderPlan *order, int width, int height, int extent,
+    size_t count, bool definite, bool shrink);
 
 /* Final content-sized grid tracks are definite for stretched items. Carry
    that size through percentage-height descendants, including lifted
-   display:contents children, without laying out the entire row twice. */
+   display:contents children, without laying out the entire row twice. The
+   item's edges are resolved.
+   `column_growth`: the height is a flexed main size, definite for
+   percentages only if the column's own is (`definite_percent`). */
 static void stretch_definite_item(LayoutContext *context, const FlatItem *item,
                                   int target_height, unsigned depth,
                                   bool flex_cross, bool definite_percent,
                                   bool column_growth)
 {
+    if (item->generated_pseudo != PSEUDO_NONE) {
+        /* It has no children to size, and `node` is its container. */
+        stretch_flex_item_cross(context, item, &item->style, target_height,
+                                false);
+        return;
+    }
     const LayoutNodeBox *box = flex_item_box(context->layout, item);
     if (box == NULL || target_height < 0 || depth >= 16 ||
         (target_height == box->height && column_growth) ||
         (!flex_cross && !column_growth && target_height <= box->height) ||
         (target_height < box->height && !definite_percent)) return;
-    if (flex_cross && !box->unresolved_descendant_height) {
+    bool grid = item->style.display == DISPLAY_GRID
+        || item->style.display == DISPLAY_INLINE_GRID;
+    if (flex_cross && !box->unresolved_descendant_height && !grid) {
         stretch_flex_item_cross(context, item, &item->style,
                                 target_height, definite_percent);
         return;
     }
     int old_height = box->height;
     ComputedStyle style = item->style;
-    resolve_padding(context->sheet, &style, box->width);
     int edges = style.padding.top + style.padding.bottom
                 + style.border.top + style.border.bottom;
+    int content_width = box->width - style.padding.left - style.padding.right
+        - style.border.left - style.border.right;
     ComputedStyle sized = style;
     sized.has_height = true;
     sized.height_percent = false;
@@ -217,6 +476,7 @@ static void stretch_definite_item(LayoutContext *context, const FlatItem *item,
         && !column && !style.flex_wrap;
     FlexOrderPlan order = {0};
     if (column && !flex_order_plan_build(&order, context, item->node, &style)) return;
+    flex_plan_recall_generated(context, item->node, &style, &order);
     stretch_flex_item_cross(context, item, &style, target_height, definite_percent);
     box = flex_item_box(context->layout, item);
     if (box == NULL || box->height != target_height) {
@@ -239,6 +499,8 @@ static void stretch_definite_item(LayoutContext *context, const FlatItem *item,
                 command->height = content;
         }
     }
+    if (grid) grid = layout_restretch_grid(context, item->node, &style,
+                                           content_width, content);
     bool reverse = style.flex_direction == FLEX_COLUMN_REVERSE;
     FlexItemIterator iterator;
     FlatItem child;
@@ -248,33 +510,52 @@ static void stretch_definite_item(LayoutContext *context, const FlatItem *item,
     int used = 0;
     if (column) {
         flex_iterator_init(&iterator, context, item->node, &style, &order);
-        while (flex_iterator_next(&iterator, &child)) {
-            if (child.style.out_of_flow || child.style.fixed_position) continue;
-            const LayoutNodeBox *child_box = flex_item_box(context->layout, &child);
-            if (child_box == NULL) continue;
+        while (flex_next_in_flow(&iterator, &child, content_width)) {
+            int child_height = flex_item_height(context, &child, content_width);
+            if (child_height < 0) continue;
             if (count++) used = layout_add_coordinate(used, style.row_gap);
             if (child.style.flex_grow) growers++;
-            used = layout_add_coordinate(used, child_box->height
+            used = layout_add_coordinate(used, child_height
                 + child.style.margin.top + child.style.margin.bottom);
             auto_margins += child.style.margin_top_auto
                             + child.style.margin_bottom_auto;
         }
     }
     int growth = 0;
-    flex_iterator_init(&iterator, context, item->node, &style, column ? &order : NULL);
+    /* A nested column that just acquired a definite size distributes its
+       surplus among its own growers. */
+    bool resolves_percent = !column_growth || definite_percent;
+    FlexMainItem *plan = growers != 0 && content > used
+        ? plan_measured_column(context, item->node, &style, &order,
+                               content_width, content, 0, count,
+                               resolves_percent, false)
+        : NULL;
+    size_t planned = 0;
+    flex_iterator_init(&iterator, context, item->node, &style, &order);
     while (flex_iterator_next(&iterator, &child)) {
-        if (child.style.fixed_position) continue;
+        if (child.style.fixed_position || (grid && !child.style.out_of_flow))
+            continue;
         const LayoutNodeBox *child_box = flex_item_box(context->layout, &child);
-        if (child_box == NULL) continue;
+        if (child_box == NULL) {
+            if (child.generated_pseudo != PSEUDO_NONE) planned++;
+            continue;
+        }
+        const FlexMainItem *main = plan != NULL && !child.style.out_of_flow
+            ? &plan[planned++] : NULL;
         int old_child_height = child_box->height;
-        resolve_padding(context->sheet, &child.style, box->width);
+        resolve_item_edges(context, &child, content_width);
         int child_edges = child.style.padding.top + child.style.padding.bottom
             + child.style.border.top + child.style.border.bottom;
         bool positioned = child.style.out_of_flow
             && (style.relative_position || style.out_of_flow);
         int reference = positioned
             ? target_height - style.border.top - style.border.bottom : content;
-        if (!child.anonymous_text && child.generated_pseudo == PSEUDO_NONE
+        if (main != NULL && main->grow != 0) {
+            stretch_definite_item(context, &child, main->result
+                - child.style.margin.top - child.style.margin.bottom,
+                depth + 1, false, resolves_percent, true);
+        } else if (resolves_percent && !child.anonymous_text
+            && child.generated_pseudo == PSEUDO_NONE
             && child.style.has_height && child.style.height_percent) {
             int height = style_content_height(context->sheet, &child.style,
                                               box->width, reference);
@@ -294,43 +575,21 @@ static void stretch_definite_item(LayoutContext *context, const FlatItem *item,
             stretch_definite_item(context, &child, height, depth + 1,
                                   flex_cross, flex_cross || column_growth,
                                   column_growth);
-        } else if (column_growth && column && growers == 1
-                   && child.style.flex_grow >= 1000 && !child.style.has_height
-                   && !child.style.out_of_flow && !child.anonymous_text
-                   && child.generated_pseudo == PSEUDO_NONE
-                   && child.style.max_height == STYLE_LENGTH_NONE
-                   && content > used) {
-            /* A nested column that just acquired a definite size can
-               distribute its surplus to a single auto-sized grower. */
-            stretch_definite_item(context, &child,
-                layout_add_coordinate(old_child_height, content - used),
-                depth + 1, false, false, true);
         } else if (row && !child.style.out_of_flow && !child.style.has_height
                    && !child.style.margin_top_auto && !child.style.margin_bottom_auto
                    && flex_item_alignment(&style, &child.style) == ALIGN_STRETCH) {
             stretch_definite_item(context, &child, content
                 - child.style.margin.top - child.style.margin.bottom, depth + 1,
-                flex_cross, false, column_growth);
+                flex_cross, column_growth && definite_percent, column_growth);
         }
         child_box = flex_item_box(context->layout, &child);
         int added = child_box != NULL ? child_box->height - old_child_height : 0;
-        if (column_growth && positioned && !child.style.has_top
-            && child.style.has_bottom
-            && !(child.style.inset_percent_mask & STYLE_INSET_BOTTOM_PERCENT))
-            translate_flex_item(context->layout, &child, 0, content - old_content - added);
-        /* An absolutely positioned child of a flex box keeps its static
-           cross alignment when the box and its own percentages change. */
-        if (column_growth && positioned && row
-            && !child.style.has_top && !child.style.has_bottom) {
-            AlignItems alignment = flex_item_alignment(&style, &child.style);
-            int delta = content - old_content - added;
-            if (alignment == ALIGN_CENTER)
-                translate_flex_item(context->layout, &child, 0,
-                    (content - old_child_height - added) / 2
-                    - (old_content - old_child_height) / 2);
-            else if (alignment == ALIGN_END)
-                translate_flex_item(context->layout, &child, 0, delta);
-        }
+        if (positioned && added != 0 && !child.style.has_top
+            && child.style.has_bottom)
+            translate_flex_item(context, &child, 0, -added);
+        /* Its own percentage height may have changed since. */
+        if ((row || column) && child.style.out_of_flow && added != 0)
+            realign_positioned_flex_item(context, &style, box, &child);
         if (row && !child.style.out_of_flow && added != 0) {
             int old_outer = old_child_height + child.style.margin.top + child.style.margin.bottom;
             int before = content > old_outer ? content - old_outer : 0;
@@ -342,11 +601,11 @@ static void stretch_definite_item(LayoutContext *context, const FlatItem *item,
             else if (!child.style.margin_bottom_auto)
                 offset = alignment == ALIGN_CENTER ? after / 2 - before / 2
                     : alignment == ALIGN_END ? after - before : 0;
-            if (offset) translate_flex_item(context->layout, &child, 0, offset);
+            if (offset) translate_flex_item(context, &child, 0, offset);
         }
         if ((column || (flex_cross && !row)) && !child.style.out_of_flow) {
             int offset = reverse ? -growth - added : growth;
-            if (offset) translate_flex_item(context->layout, &child, 0, offset);
+            if (offset) translate_flex_item(context, &child, 0, offset);
             growth = layout_add_coordinate(growth, added);
         }
     }
@@ -355,13 +614,14 @@ static void stretch_definite_item(LayoutContext *context, const FlatItem *item,
         int before = old_content > used ? old_content - used : 0;
         int after = content > used + growth ? content - used - growth : 0;
         /* `end`/`start` follow the writing mode, not the reversed main axis;
-           unsafe center keeps centering when nothing overflows. */
-        JustifyContent justify = style_align_content_in_axis(style.justify_content, reverse);
-        if (justify == JUSTIFY_UNSAFE_CENTER) justify = JUSTIFY_CENTER;
+           `before` and `after` are never an overflow. */
+        JustifyContent justify = style_align_content_for_space(
+            style_align_content_in_axis(style.justify_content, reverse), 0);
         flex_iterator_init(&iterator, context, item->node, &style, &order);
         while (flex_iterator_next(&iterator, &child)) {
             if (child.style.out_of_flow || child.style.fixed_position
-                || flex_item_box(context->layout, &child) == NULL) continue;
+                || (child.generated_pseudo == PSEUDO_NONE
+                    && flex_item_box(context->layout, &child) == NULL)) continue;
             int extra = after - before;
             int offset = 0;
             if (auto_margins) {
@@ -381,12 +641,13 @@ static void stretch_definite_item(LayoutContext *context, const FlatItem *item,
                 offset = tilefinch_mul_div_int(after, index + 1, count + 1)
                     - tilefinch_mul_div_int(before, index + 1, count + 1);
             if (reverse) offset = target_height - old_height - offset;
-            if (offset) translate_flex_item(context->layout, &child, 0, offset);
+            if (offset) translate_flex_item(context, &child, 0, offset);
             if (auto_margins) seen_margins += reverse ? child.style.margin_top_auto
                                                      : child.style.margin_bottom_auto;
             index++;
         }
     }
+    if (plan != NULL) budget_free(order.budget, plan);
     flex_order_plan_destroy(&order);
 }
 
@@ -516,76 +777,214 @@ bool layout_simple_column_basis(LayoutContext *context, const FlatItem *item,
     return true;
 }
 
-int layout_fit_column_grower(LayoutContext *context, lxb_dom_node_t *node,
-    const ComputedStyle *style, const FlexOrderPlan *order, int width, int height)
+static int flex_limit_main(const FlexMainItem *item, int value)
 {
-    if (height <= 0 || style->flex_wrap) return 0;
+    if (value > item->maximum) value = item->maximum;
+    return value < item->minimum ? item->minimum : value;
+}
+
+/* Flexbox 9.7 for a single-line column whose items are already laid out at
+   their natural heights, which stand in for content sizes. The result is in
+   iterator order. An item with a height of its own shrinks to its content's
+   (order->natural_heights), a scroll container and one without an automatic
+   minimum further; the rest keep their natural height. `extent`: the
+   column's natural height, if generated content beside the items may take
+   part of it. `definite`: percentages resolve against `height`. NULL when no
+   item can change, or for a column this does not cover; the caller frees the
+   result. */
+__attribute__((noinline))
+static FlexMainItem *plan_measured_column(
+    LayoutContext *context, lxb_dom_node_t *node, const ComputedStyle *style,
+    const FlexOrderPlan *order, int width, int height, int extent,
+    size_t count, bool definite, bool shrink)
+{
+    if (count == 0 || count > LAYOUT_MEASURED_COLUMN_LIMIT) return NULL;
+    FlexMainItem *items = budget_malloc_category(
+        order->budget, BUDGET_CATEGORY_LAYOUT, count * sizeof(*items));
+    if (items == NULL) return NULL;
+    const Stylesheet *sheet = context->sheet;
+    int available = layout_subtract_coordinate(height, layout_clamp_coordinate(
+        (int64_t) style->row_gap * (int64_t) (count - 1u)));
+    int64_t used = 0, hypothetical = 0;
+    size_t i = 0;
     FlexItemIterator iterator;
     FlatItem item;
-    lxb_dom_node_t *grower = NULL;
-    bool expand_panel = false;
-    bool shrinkable_sibling = false;
-    int used = 0, old_height = 0;
-    size_t count = 0;
     flex_iterator_init(&iterator, context, node, style, order);
     while (flex_iterator_next(&iterator, &item)) {
-        if (item.style.out_of_flow || item.style.fixed_position) continue;
-        const LayoutNodeBox *box = flex_item_box(context->layout, &item);
-        if (box == NULL) return 0;
-        if (count++) used = layout_add_coordinate(used, style->row_gap);
-        used = layout_add_coordinate(used,
-            box->height + item.style.margin.top + item.style.margin.bottom);
-        if (item.style.flex_grow <= 0) {
-            shrinkable_sibling |= item.style.has_height && item.style.flex_shrink > 0;
+        ComputedStyle *s = &item.style;
+        if (s->out_of_flow || s->fixed_position) continue;
+        resolve_padding(sheet, s, width);
+        resolve_margin(sheet, s, width);
+        int box_height = flex_item_height(context, &item, width);
+        if (box_height < 0 || i == count) goto decline;
+        int margin = s->margin.top + s->margin.bottom;
+        int measured = layout_add_coordinate(box_height, margin);
+        used += measured;
+        FlexMainItem *main = &items[i++];
+        *main = (FlexMainItem) {
+            .basis = measured, .inner = box_height, .minimum = measured,
+            .natural = measured,
+            .maximum = LAYOUT_COORDINATE_LIMIT
+        };
+        if (item.anonymous_text || item.generated_pseudo != PSEUDO_NONE) {
+            if (!item.anonymous_text) main->grow = s->flex_grow;
+            hypothetical += measured;
             continue;
         }
-        /* Other flexible items require full main-axis distribution. This
-           retained fast path has one flexible viewport and content-sized
-           siblings, whose automatic minima remain at their measured sizes. */
-        if (grower != NULL || item.anonymous_text
-            || item.generated_pseudo != PSEUDO_NONE || item.style.has_height
-            || item.style.min_height > 0
-            || item.style.max_height != STYLE_LENGTH_NONE)
-            return 0;
-        if (!item.style.overflow_y_scroll || item.style.overflow_y_clip_only) {
-            /* A single zero-basis panel can take the remaining height
-               after complex non-growing siblings have been measured.
-               Only grow here; never shrink retained panel content. */
-            if (style->flex_direction != FLEX_COLUMN
-                || item.style.flex_grow < 1000 || item.style.min_height_auto
-                || !item.style.has_flex_basis
-                || item.style.flex_basis != 0) return 0;
-            expand_panel = true;
+        int edge = s->padding.top + s->padding.bottom
+            + s->border.top + s->border.bottom;
+        int offset = margin + (s->box_sizing_border_box ? 0 : edge);
+        main->grow = s->flex_grow;
+        main->shrink = s->flex_shrink;
+        main->inner = box_height > edge ? box_height - edge : 0;
+        if (s->has_flex_basis && s->flex_basis >= 0
+            && s->flex_basis < STYLE_LENGTH_FIT_CONTENT
+            && (definite || !s->flex_basis_percent)) {
+            int basis = resolve_declared_length(sheet, s->flex_basis,
+                s->flex_basis_percent, height);
+            if (s->box_sizing_border_box)
+                basis = layout_subtract_coordinate(basis, edge);
+            main->inner = basis > 0 ? basis : 0;
+            main->basis = layout_add_coordinate(main->inner, edge + margin);
         }
-        grower = item.node;
-        old_height = box->height;
+        int natural = order->natural_heights == NULL ? 0
+            : order->natural_heights[i - 1u];
+        if (!s->min_height_auto
+            || (s->overflow_y_scroll && !s->overflow_y_clip_only)
+            || document_node_is_tag(item.node, LXB_TAG_TEXTAREA)) {
+            int minimum = definite || !s->min_height_percent
+                ? resolve_declared_length(sheet, s->min_height,
+                                          s->min_height_percent, height) : 0;
+            main->minimum = layout_add_coordinate(minimum, offset);
+            if (main->minimum < edge + margin) main->minimum = edge + margin;
+        } else if (natural != 0 && natural - 1 < box_height
+                   && !layout_replaced_element_tag(item.node)) {
+            main->minimum = layout_add_coordinate(natural - 1, margin);
+        }
+        int maximum;
+        if (s->max_height != STYLE_LENGTH_NONE
+            && (definite || !s->max_height_percent)
+            && resolve_computed_length(sheet, s->max_height,
+                                       s->max_height_percent, height, &maximum))
+            main->maximum = layout_add_coordinate(maximum, offset);
+        hypothetical += flex_limit_main(main, main->basis);
     }
-    if (grower == NULL || (!expand_panel && shrinkable_sibling)) return 0;
-    int target = layout_subtract_coordinate(height, used - old_height);
-    if (expand_panel && target <= old_height) return 0;
-    int delta = 0;
-    bool after = false;
+    if (extent > used + (height - available))
+        available = layout_subtract_coordinate(available,
+            layout_clamp_coordinate(extent - used - (height - available)));
+    if (!shrink && hypothetical > available)
+        available = layout_clamp_coordinate(hypothetical);
+    if (i == count) {
+        flex_resolve_main(items, count, available);
+        for (size_t at = 0; at < count; at++)
+            if (items[at].result != items[at].natural) return items;
+    }
+decline:
+    budget_free(order->budget, items);
+    return NULL;
+}
+
+static int distribute_column(LayoutContext *context, lxb_dom_node_t *node,
+    const ComputedStyle *style, const FlexOrderPlan *order, int width,
+    int height, int extent, size_t count, bool definite, bool shrink,
+    unsigned depth);
+
+/* A column item shrank below its content. When it is a column too, its own
+   items shrink to fit before anything overflows: the scroll area of a
+   dialog, above buttons that stay in view. */
+static void shrink_nested_column(LayoutContext *context, const FlatItem *item,
+                                 bool definite, unsigned depth)
+{
+    const ComputedStyle *style = &item->style;
+    const LayoutNodeBox *box = flex_item_box(context->layout, item);
+    if (box == NULL || depth >= 16 || style->flex_wrap
+        || style->flex_direction != FLEX_COLUMN
+        || (style->display != DISPLAY_FLEX
+            && style->display != DISPLAY_INLINE_FLEX)) return;
+    int width = box->width - style->padding.left - style->padding.right
+        - style->border.left - style->border.right;
+    int height = box->height - style->padding.top - style->padding.bottom
+        - style->border.top - style->border.bottom;
+    if (width <= 0 || height <= 0) return;
+    FlexOrderPlan order = {0};
+    if (!flex_order_plan_build(&order, context, item->node, style)) return;
+    flex_plan_recall_generated(context, item->node, style, &order);
+    FlexItemIterator iterator;
+    FlatItem child;
+    size_t count = 0;
+    int64_t used = 0;
+    flex_iterator_init(&iterator, context, item->node, style, &order);
+    while (flex_next_in_flow(&iterator, &child, width)) {
+        int child_height = flex_item_height(context, &child, width);
+        if (child_height < 0) continue;
+        if (count++) used += style->row_gap;
+        used += (int64_t) child_height + child.style.margin.top
+            + child.style.margin.bottom;
+    }
+    int moved = count == 0 || used <= height ? 0
+        : distribute_column(context, item->node, style, &order, width, height,
+                            0, count, definite, true, depth);
+    flex_order_plan_destroy(&order);
+    LayoutNodeBox *shrunk = layout_box_for_node_mutable(context->layout,
+                                                        item->node);
+    if (shrunk == NULL || moved >= 0) return;
+    shrunk->content_height += moved;
+    if (shrunk->content_height < shrunk->client_height)
+        shrunk->content_height = shrunk->client_height;
+}
+
+int layout_distribute_column(LayoutContext *context, lxb_dom_node_t *node,
+    const ComputedStyle *style, const FlexOrderPlan *order, int width,
+    int height, int extent, size_t count, bool definite, bool shrink)
+{
+    return distribute_column(context, node, style, order, width, height,
+                             extent, count, definite, shrink, 0);
+}
+
+static int distribute_column(LayoutContext *context, lxb_dom_node_t *node,
+    const ComputedStyle *style, const FlexOrderPlan *order, int width,
+    int height, int extent, size_t count, bool definite, bool shrink,
+    unsigned depth)
+{
+    if (style->flex_wrap) return 0;
+    FlexMainItem *items = plan_measured_column(
+        context, node, style, order, width, height, extent, count, definite,
+        shrink);
+    if (items == NULL) return 0;
+    int moved = 0;
+    size_t i = 0;
+    FlexItemIterator iterator;
+    FlatItem item;
     flex_iterator_init(&iterator, context, node, style, order);
-    while (flex_iterator_next(&iterator, &item)) {
-        if (item.style.out_of_flow || item.style.fixed_position) continue;
-        if (item.node == grower) {
-            resolve_padding(context->sheet, &item.style, width);
-            int edges = item.style.padding.top + item.style.padding.bottom
-                + item.style.border.top + item.style.border.bottom;
-            if (target < edges) target = edges;
-            if (expand_panel)
-                stretch_definite_item(context, &item, target, 0, false, false, true);
-            else
-                stretch_flex_item_cross(context, &item, &item.style, target, false);
-            const LayoutNodeBox *box = flex_item_box(context->layout, &item);
-            if (box == NULL) return 0;
-            delta = box->height - old_height;
-            after = true;
-        } else if (after && delta != 0) {
-            translate_flex_item(context->layout, &item, 0, delta);
+    while (i < count && flex_next_in_flow(&iterator, &item, width)) {
+        LayoutNodeBox plain;
+        const LayoutNodeBox *box = flex_item_flow_box(context, &item,
+                                                      &plain);
+        if (box == NULL) {
+            if (item.generated_pseudo == PSEUDO_NONE) break;
+            i++;
+            continue;
         }
+        int old_height = box->height;
+        int target = items[i++].result - item.style.margin.top
+            - item.style.margin.bottom;
+        if (moved != 0) translate_flex_item(context, &item, 0, moved);
+        if (item.anonymous_text || target == old_height) continue;
+        if (target > old_height) {
+            stretch_definite_item(context, &item, target, 0, false, definite, true);
+        } else if (item.style.overflow_y_scroll
+                   && !item.style.overflow_y_clip_only) {
+            stretch_flex_item_cross(context, &item, &item.style, target, false);
+        } else {
+            stretch_definite_item(context, &item, target, 0, false, true, true);
+        }
+        if (target < old_height)
+            shrink_nested_column(context, &item, definite, depth + 1);
+        box = flex_item_flow_box(context, &item, &plain);
+        if (box != NULL) moved += box->height - old_height;
     }
-    return delta;
+    budget_free(order->budget, items);
+    return moved;
 }
 
 /* Move the in-flow contents of a table cell within its row-height shell.  An
@@ -723,11 +1122,13 @@ void flex_order_plan_destroy(FlexOrderPlan *plan)
     }
     budget_free(plan->budget, plan->baselines);
     budget_free(plan->budget, plan->main_items);
+    budget_free(plan->budget, plan->natural_heights);
     budget_free(plan->budget, plan->ordered_nodes);
     budget_free(plan->budget, plan->line_starts);
     plan->ordered_nodes = NULL;
     plan->line_starts = NULL;
     plan->main_items = NULL;
+    plan->natural_heights = NULL;
     plan->baselines = NULL;
     plan->baseline_count = 0;
     plan->values = NULL;
@@ -745,9 +1146,7 @@ bool flex_order_plan_build(FlexOrderPlan *plan,
     *plan = (FlexOrderPlan) {.budget = context->layout->budget};
     /* One proof per plan, not two empty ComputedStyles per iterator pass.
        CSSOM changes produce a fresh plan on the next layout. */
-    bool row = (style->display == DISPLAY_FLEX || style->display == DISPLAY_INLINE_FLEX)
-        && (style->flex_direction == FLEX_ROW || style->flex_direction == FLEX_ROW_REVERSE);
-    plan->no_generated_row_items = !row
+    plan->no_generated_items = !layout_generates_items(style)
         || (!style_pseudo_may_generate(context->sheet, PSEUDO_BEFORE)
             && !style_pseudo_may_generate(context->sheet, PSEUDO_AFTER));
     plan->generated_boxes = plan->inline_generated_boxes;
@@ -848,19 +1247,28 @@ bool flex_order_plan_build(FlexOrderPlan *plan,
     return true;
 }
 
-/* Generated children are virtual flex items: their geometry is transient
-   in the container's plan, never a fabricated DOM node or retained handle. */
+bool layout_generates_items(const ComputedStyle *style)
+{
+    if (style->display == DISPLAY_GRID || style->display == DISPLAY_INLINE_GRID)
+        return true;
+    if (style->display != DISPLAY_FLEX && style->display != DISPLAY_INLINE_FLEX)
+        return false;
+    /* A clamped vertical box flows as a block (layout_block_impl). */
+    return style->flex_direction == FLEX_ROW
+        || style->flex_direction == FLEX_ROW_REVERSE
+        || computed_style_line_clamp(style) == 0;
+}
+
+/* Generated children are virtual flex or grid items: their geometry is
+   transient in the container's plan, never a fabricated DOM node or
+   retained handle. */
 static bool flex_source_next(FlexItemIterator *iterator, FlatItem *item)
 {
     FlatItemIterator *source = &iterator->source;
-    if (iterator->plan != NULL && iterator->plan->no_generated_row_items)
+    if (iterator->plan != NULL && iterator->plan->no_generated_items)
         return flat_iterator_next(source, item);
     const ComputedStyle *parent = &source->container_style;
-    bool row = (parent->display == DISPLAY_FLEX
-                 || parent->display == DISPLAY_INLINE_FLEX)
-        && (parent->flex_direction == FLEX_ROW
-            || parent->flex_direction == FLEX_ROW_REVERSE);
-    if (!row) return flat_iterator_next(source, item);
+    if (!layout_generates_items(parent)) return flat_iterator_next(source, item);
     for (;;) {
         unsigned phase = iterator->generated_phase;
         if (phase == 1 && flat_iterator_next(source, item)) return true;
@@ -935,15 +1343,73 @@ bool flex_iterator_next(FlexItemIterator *iterator, FlatItem *item)
 const LayoutNodeBox *flex_item_box(const LayoutDocument *layout,
                                   const FlatItem *item)
 {
-    return item->generated_pseudo != PSEUDO_NONE
-        ? item->generated_box : layout_box_for_node(layout, item->node);
+    if (item->generated_pseudo == PSEUDO_NONE)
+        return layout_box_for_node(layout, item->node);
+    /* A plan built after layout never placed it. */
+    return item->generated_box != NULL && item->generated_box->node != NULL
+        ? item->generated_box : NULL;
 }
 
-static void translate_flex_item(LayoutDocument *layout, const FlatItem *item,
+const LayoutNodeBox *flex_item_flow_box(const LayoutContext *context,
+                                       const FlatItem *item,
+                                       LayoutNodeBox *plain)
+{
+    const LayoutDocument *layout = context->layout;
+    const LayoutNodeBox *box = flex_item_box(layout, item);
+    const ComputedStyle *style = &item->style;
+    if (box == NULL || item->generated_pseudo != PSEUDO_NONE
+        || (layout->untransformed_count == 0 && !style->relative_position))
+        return box;
+    layout_box_untransformed(layout, box, plain);
+    if (style->relative_position && !item->anonymous_text) {
+        /* A percentage has no one base here, and is rare. */
+        if ((style->has_left || style->has_right)
+            && (style->inset_percent_mask & (STYLE_INSET_LEFT_PERCENT
+                                             | STYLE_INSET_RIGHT_PERCENT)) == 0)
+            plain->x -= style->has_left
+                ? resolve_declared_length(context->sheet, style->left, false, 0)
+                : -resolve_declared_length(context->sheet, style->right,
+                                           false, 0);
+        if ((style->has_top || style->has_bottom)
+            && (style->inset_percent_mask & (STYLE_INSET_TOP_PERCENT
+                                             | STYLE_INSET_BOTTOM_PERCENT)) == 0)
+            plain->y -= style->has_top
+                ? resolve_declared_length(context->sheet, style->top, false, 0)
+                : -resolve_declared_length(context->sheet, style->bottom,
+                                           false, 0);
+    }
+    return plain;
+}
+
+__attribute__((noinline))
+void layout_keep_anchored(LayoutContext *context, const lxb_dom_node_t *root,
+                          bool contents, int dx, int dy)
+{
+    if (dx == 0 && dy == 0) return;
+    for (size_t i = 0; i < context->inset_anchored_count; i++) {
+        const LayoutInsetAnchored *note = &context->inset_anchored[i];
+        int back_x = note->fixed_x ? -dx : 0, back_y = note->fixed_y ? -dy : 0;
+        if (back_x == 0 && back_y == 0) continue;
+        for (lxb_dom_node_t *at = document_flat_parent(note->node);
+             at != NULL; at = document_flat_parent(at)) {
+            if (at == root && (contents || at != note->containing_node)) {
+                translate_node_subtree(context->layout, note->node,
+                                       back_x, back_y);
+                break;
+            }
+            if (at == note->containing_node) break;
+        }
+    }
+}
+
+void translate_flex_item(LayoutContext *context, const FlatItem *item,
                                  int dx, int dy)
 {
+    LayoutDocument *layout = context->layout;
     if (item->generated_pseudo == PSEUDO_NONE) {
         translate_node_subtree(layout, item->node, dx, dy);
+        if (context->inset_anchored_count != 0)
+            layout_keep_anchored(context, item->node, false, dx, dy);
         return;
     }
     LayoutNodeBox *box = item->generated_box;
@@ -967,8 +1433,8 @@ void flat_text_link(lxb_dom_node_t *node, lxb_dom_node_t *container,
     *url = NULL;
     *url_length = 0;
     *link_node = NULL;
-    for (lxb_dom_node_t *at = node != NULL ? node->parent : NULL;
-         at != NULL && at != container; at = at->parent) {
+    for (lxb_dom_node_t *at = document_flat_parent(node);
+         at != NULL && at != container; at = document_flat_parent(at)) {
         if (!document_node_is_tag(at, LXB_TAG_A)) continue;
         const char *href = document_attribute(at, "href", url_length);
         if (href != NULL && *url_length != 0) {
@@ -1003,9 +1469,9 @@ bool layout_container_link(const lxb_dom_node_t *node,
     lxb_dom_node_t *found_node = NULL;
     bool anchor_seen = false;
     size_t steps = 0;
-    for (lxb_dom_node_t *at = node->parent;
+    for (lxb_dom_node_t *at = document_flat_parent(node);
          at != NULL && steps < LAYOUT_TREE_CALL_DEPTH_LIMIT;
-         at = at->parent, steps++) {
+         at = document_flat_parent(at), steps++) {
         if (at == container) {
             if (found_url == NULL) return false;
             *url = found_url;
@@ -1026,6 +1492,28 @@ bool layout_container_link(const lxb_dom_node_t *node,
     return false;
 }
 
+bool layout_item_text(LayoutContext *context, LineState *line,
+                      lxb_dom_node_t *node, const ComputedStyle *style,
+                      const char *text, size_t length, const char *link_url,
+                      size_t link_length, lxb_dom_node_t *link_node)
+{
+    if (text != NULL && length != 0
+        && (context->document_bidi_text_present
+            || context->document_bidi_markup_present
+            || (context->sheet != NULL
+                && context->sheet->has_bidi_declarations)))
+        line->bidi_flow = layout_bidi_flow_create(
+            context, node, style, text, length,
+            &line->bidi_pipeline_expected);
+    bool flowed = text == NULL || length == 0
+        || flow_text(context, line, text, length, style,
+                     link_url, link_length, link_node);
+    if (flowed) layout_flush_line(line);
+    layout_bidi_flow_destroy(line->bidi_flow);
+    line->bidi_flow = NULL;
+    return flowed;
+}
+
 bool layout_anonymous_text(LayoutContext *context,
                                   const FlatItem *item,
                                   lxb_dom_node_t *container,
@@ -1035,7 +1523,7 @@ bool layout_anonymous_text(LayoutContext *context,
     LineState line = {
         .start_x = x,
         .x = x,
-        .right = x + (width < 8 ? 8 : width),
+        .right = x + (width < 1 ? 1 : width),
         .y = y,
         .line_gap = 0,
         .layout = context->layout,
@@ -1053,10 +1541,10 @@ bool layout_anonymous_text(LayoutContext *context,
     size_t link_length = 0;
     lxb_dom_node_t *link_node = NULL;
     flat_text_link(item->node, container, &link_url, &link_length, &link_node);
-    if (text != NULL
-        && !flow_text(context, &line, text, length, &item->style,
-                      link_url, link_length, link_node)) return false;
-    layout_flush_line(&line);
+    if (!layout_item_text(context, &line,
+            item->node->parent != NULL ? item->node->parent : container,
+            &item->style, text, length, link_url, link_length, link_node))
+        return false;
     line_finish_vertical(&line);
     /* Collapsible whitespace at the start or end of an anonymous inline box
        does not generate a line box.  In particular, indentation around block
@@ -1069,7 +1557,7 @@ bool layout_anonymous_text(LayoutContext *context,
                       item->style.padding.top + item->style.padding.bottom,
                       false, false, 0, 0, 0, 0,
                       false, false,
-                      false, true, item->style.pointer_events_none,
+                      false, true, layout_pointer_pass(&item->style),
                       command_start, context->layout->count,
                       command_start, context->layout->count,
                       line.link_start, context->layout->link_count,
@@ -1145,8 +1633,11 @@ static int flex_measure_basis(LayoutContext *context, const FlatItem *item,
                                     child_style->aspect_height);
         explicit_size = true;
     } else {
-        basis = intrinsic_text_width(context, item->node,
-                                     &item->parent_style, content_width);
+        basis = layout_ratio_only_item_width(context, item->node,
+            &item->parent_style, child_style, content_width);
+        if (basis == 0)
+            basis = intrinsic_text_width(context, item->node,
+                                         &item->parent_style, content_width);
     }
     int edges = child_style->padding.left + child_style->padding.right
                 + child_style->border.left + child_style->border.right;
@@ -1171,6 +1662,8 @@ static int flex_measure_basis(LayoutContext *context, const FlatItem *item,
         if (percentage_padding > 0) {
             basis = layout_add_coordinate(basis, percentage_padding);
         }
+        basis = layout_add_coordinate(basis, layout_own_margin_extra(
+            context, item->node, &item->parent_style, child_style));
     }
     if (basis < margins) basis = margins;
     if (clamp) {
@@ -1195,18 +1688,11 @@ int flex_child_basis(LayoutContext *context, const FlatItem *item,
     return flex_measure_basis(context, item, content_width, content_height, true);
 }
 
-static int flex_limit_main(const FlexMainItem *item, int value)
-{
-    if (value > item->maximum) value = item->maximum;
-    return value < item->minimum ? item->minimum : value;
-}
-
 int layout_content_offset(JustifyContent alignment, int space, int tracks,
                           int *gap)
 {
-    if (alignment == JUSTIFY_UNSAFE_CENTER) return space / 2;
-    if (space <= 0 || tracks <= 0) return 0;
-    switch (alignment) {
+    if (space == 0 || tracks <= 0) return 0;
+    switch (style_align_content_for_space(alignment, space)) {
     case JUSTIFY_CENTER: return space / 2;
     case JUSTIFY_END: return space;
     case JUSTIFY_SPACE_BETWEEN:
@@ -1238,8 +1724,17 @@ static int flex_free_space(int available, int64_t occupied)
 int flex_resolve_main(FlexMainItem *items, size_t count, int available)
 {
     int64_t hypothetical = 0, occupied = 0;
+    int carried = 0;
     for (size_t i = 0; i < count; i++) {
         FlexMainItem *item = &items[i];
+        if (item->fraction != 0) {
+            int basis = item->basis;
+            carried = layout_carry_fraction(&basis, carried + item->fraction);
+            if (item->minimum == item->basis) item->minimum = basis;
+            if (item->maximum == item->basis) item->maximum = basis;
+            item->basis = basis;
+            item->fraction = 0;
+        }
         item->result = flex_limit_main(item, item->basis);
         hypothetical += item->result;
     }
@@ -1316,32 +1811,59 @@ void flex_measure_row_main(LayoutContext *context, FlatItem *item,
     int basis = flex_measure_basis(context, item, width, height, false);
     ComputedStyle *s = &item->style;
     resolve_padding(context->sheet, s, width);
+    int fraction = layout_margin_fraction(context->sheet, s, width);
     resolve_margin(context->sheet, s, width);
+    fraction += s->has_flex_basis
+        ? layout_width_fraction(context->sheet, s, s->flex_basis,
+                                s->flex_basis_percent, width, basis)
+        : layout_width_fraction(context->sheet, s, s->width,
+                                s->has_width && s->width_percent
+                                    && !s->width_max_content, width, basis);
     int edge = s->padding.left + s->padding.right + s->border.left + s->border.right;
     int margin = s->margin.left + s->margin.right;
-    if (stretch_height && !s->has_height && !s->has_width && !s->has_flex_basis
-        && s->aspect_width > 0 && s->aspect_height > 0
+    int ratio_width = s->aspect_width, ratio_height = s->aspect_height;
+    int transferred = 0;
+    if (stretch_height && (ratio_width <= 0 || ratio_height <= 0)
+        && layout_replaced_element_tag(item->node)) {
+        LayoutReplacedInfo replaced;
+        layout_replaced_info(context, item->node, s, &replaced);
+        if (replaced.available) {
+            ratio_width = replaced.natural_width;
+            ratio_height = replaced.natural_height;
+        }
+    }
+    if (stretch_height && !s->has_height && !s->has_width
+        && ratio_width > 0 && ratio_height > 0
         && !s->margin_top_auto && !s->margin_bottom_auto) {
         int cross = height - s->margin.top - s->margin.bottom;
         if (!s->box_sizing_border_box)
             cross -= s->padding.top + s->padding.bottom + s->border.top + s->border.bottom;
-        if (cross > 0) basis = layout_add_coordinate(
-            tilefinch_mul_div_int(cross, s->aspect_width, s->aspect_height),
+        cross = flex_stretch_within_maximum(context, s, cross, height);
+        if (cross > 0) transferred = layout_add_coordinate(
+            tilefinch_mul_div_int(cross, ratio_width, ratio_height),
             margin + (s->box_sizing_border_box ? 0 : edge));
+        if (cross > 0 && !s->has_flex_basis) basis = transferred;
     }
     int maximum = 0;
     bool has_max = style_maximum_width(context->sheet, s, width, &maximum);
     int minimum = flex_child_row_minimum(context, item, width, false);
     int noncontent = margin + edge;
+    maximum = has_max
+        ? layout_add_coordinate(maximum, margin + (s->box_sizing_border_box ? 0 : edge))
+        : LAYOUT_COORDINATE_LIMIT;
+    /* Nor is a picture's automatic minimum more than its height gives it. */
+    if (s->min_width_auto && transferred > 0 && minimum > transferred
+        && layout_replaced_element_tag(item->node)) minimum = transferred;
+    /* A definite maximum caps the content-based minimum (Flexbox 4.5). */
+    if (s->min_width_auto && minimum > maximum) minimum = maximum;
     if (minimum < noncontent) minimum = noncontent;
     *main = (FlexMainItem){
         .basis = basis,
         .inner = basis > noncontent
             ? layout_subtract_coordinate(basis, noncontent) : 0,
-        .minimum = minimum, .maximum = has_max
-            ? layout_add_coordinate(maximum, margin + (s->box_sizing_border_box ? 0 : edge))
-            : LAYOUT_COORDINATE_LIMIT,
-        .grow = s->flex_grow, .shrink = s->flex_shrink
+        .minimum = minimum, .maximum = maximum,
+        .grow = s->flex_grow, .shrink = s->flex_shrink,
+        .fraction = (int16_t) fraction
     };
 }
 
@@ -1376,6 +1898,9 @@ static int flex_child_minimum(LayoutContext *context, const FlatItem *item,
            minimum for clip, while hidden/auto/scroll suppress it. */
         if (style->overflow_x_scroll
             && !style->overflow_x_clip_only) return 0;
+        /* Browsers clip an inline SVG by default (`svg:not(:root)
+           {overflow:hidden}`), so it has no automatic minimum either. */
+        if (document_node_is_tag(item->node, LXB_TAG_SVG)) return 0;
         int margins = style->margin.left + style->margin.right;
         int edges = style->padding.left + style->padding.right
                     + style->border.left + style->border.right;
@@ -1390,9 +1915,9 @@ static int flex_child_minimum(LayoutContext *context, const FlatItem *item,
         }
         /* A flex item's definite width remains its automatic minimum even
            when padding on the parent leaves a smaller nominal content box.
-           Measure through that width so fixed-size replaced controls (for
-           example SVG icons) can overflow the content box instead of being
-           silently squeezed below their authored size. */
+           Measure through that width so fixed-size replaced content can
+           overflow the content box instead of being silently squeezed below
+           its authored size. */
         int measurement_limit = content_width;
         if (definite_width && specified > measurement_limit) {
             measurement_limit = specified;
@@ -1405,10 +1930,9 @@ static int flex_child_minimum(LayoutContext *context, const FlatItem *item,
             minimum = intrinsic_min_text_width_internal(context, item->node,
                 &item->parent_style, LAYOUT_COORDINATE_LIMIT, true);
         bool replaced = document_node_is_tag(item->node, LXB_TAG_IMG)
-            || document_node_is_tag(item->node, LXB_TAG_SVG)
             || document_node_is_tag(item->node, LXB_TAG_VIDEO)
             || document_node_is_tag(item->node, LXB_TAG_IFRAME);
-        /* An unloaded image or inline SVG can have no independently known
+        /* An unloaded image can have no independently known
            intrinsic width even though its authored definite width reserves
            real geometry. In that one replaced-element case, the specified
            size is the only automatic-minimum suggestion; permitting a zero
@@ -1467,6 +1991,7 @@ FlexLineMetrics flex_line_metrics(LayoutContext *context,
                                          int gap, FlexMainItem *sizes, size_t capacity)
 {
     FlexLineMetrics metrics = {0};
+    int carried = 0;
     lxb_dom_node_t *first = iterator->source.cursor;
     size_t order = iterator->order_index;
     unsigned phase = iterator->generated_phase;
@@ -1474,7 +1999,7 @@ FlexLineMetrics flex_line_metrics(LayoutContext *context,
         if (item->style.out_of_flow || item->style.fixed_position) {
             continue;
         }
-        int basis;
+        int basis, fraction = 0;
         if (sizes && metrics.count < capacity) {
             FlexMainItem *main = &sizes[metrics.count];
             bool previous = context->intrinsic_pair_mode;
@@ -1482,6 +2007,7 @@ FlexLineMetrics flex_line_metrics(LayoutContext *context,
             flex_measure_row_main(context, item, main, content_width, content_height, false);
             context->intrinsic_pair_mode = previous;
             basis = flex_limit_main(main, main->basis);
+            if (basis == main->basis) fraction = main->fraction;
         } else {
             basis = flex_child_basis(context, item, content_width, content_height);
         }
@@ -1492,18 +2018,21 @@ FlexLineMetrics flex_line_metrics(LayoutContext *context,
             occupied = layout_add_coordinate(occupied, gaps);
         }
         if (metrics.count != 0
-            && layout_add_coordinate(occupied, basis) > content_width) break;
+            && (int64_t) layout_add_coordinate(occupied, basis) * 64
+                   + carried + fraction > (int64_t) content_width * 64) break;
         if (sizes && metrics.count == capacity) {
             /* The line itself exceeded the workspace. Restart it once
                using the same streaming bases as the placement pass. */
             sizes = NULL;
             metrics = (FlexLineMetrics) {0};
+            carried = 0;
             iterator->source.cursor = first;
             iterator->order_index = order;
             iterator->generated_phase = phase;
             continue;
         }
         metrics.count++;
+        carried += fraction;
         metrics.basis = layout_add_coordinate(metrics.basis, basis);
         metrics.grow = layout_add_coordinate(
             metrics.grow, item->style.flex_grow);
@@ -1520,11 +2049,12 @@ FlexLineMetrics flex_line_metrics(LayoutContext *context,
     return metrics;
 }
 
-static bool flex_item_cross_metrics(const LayoutDocument *layout,
+static bool flex_item_cross_metrics(const LayoutContext *context,
                                     const FlatItem *item,
                                     int *origin, int *height)
 {
-    const LayoutNodeBox *box = flex_item_box(layout, item);
+    LayoutNodeBox plain;
+    const LayoutNodeBox *box = flex_item_flow_box(context, item, &plain);
     if (box == NULL) return false;
     *origin = box->y - item->style.margin.top;
     *height = box->height + item->style.margin.top
@@ -1575,8 +2105,11 @@ void reverse_flex_row_items(LayoutContext *context,
     flex_iterator_init(&iterator, context, container, style, order_plan);
     while (flex_iterator_next(&iterator, &item)) {
         if (item.style.out_of_flow || item.style.fixed_position) continue;
-        const LayoutNodeBox *box = flex_item_box(context->layout, &item);
+        LayoutNodeBox plain;
+        const LayoutNodeBox *box = flex_item_flow_box(context, &item,
+                                                      &plain);
         if (box == NULL) continue;
+        resolve_margin(context->sheet, &item.style, content_width);
         int target_x = content_x + content_width
                        - (box->x - content_x) - box->width
                        + item.style.margin.left - item.style.margin.right;
@@ -1586,7 +2119,7 @@ void reverse_flex_row_items(LayoutContext *context,
                                    item.node, style->align_items,
                                    content_x, content_width, box->x,
                                    box->width, target_x, dx);
-            translate_flex_item(context->layout, &item, dx, 0);
+            translate_flex_item(context, &item, dx, 0);
         }
     }
 }
@@ -1595,21 +2128,23 @@ static void reflect_flex_items_y(LayoutContext *context,
                                  lxb_dom_node_t *container,
                                  const ComputedStyle *style,
                                  const FlexOrderPlan *order_plan,
-                                 int content_top, int content_height)
+                                 int content_width, int content_top,
+                                 int content_height)
 {
     FlexItemIterator iterator;
     FlatItem item;
     flex_iterator_init(&iterator, context, container, style, order_plan);
-    while (flex_iterator_next(&iterator, &item)) {
-        if (item.style.out_of_flow || item.style.fixed_position) continue;
-        const LayoutNodeBox *box = flex_item_box(context->layout, &item);
+    while (flex_next_in_flow(&iterator, &item, content_width)) {
+        LayoutNodeBox plain;
+        const LayoutNodeBox *box = flex_item_flow_box(context, &item,
+                                                      &plain);
         if (box == NULL) continue;
         int target_y = content_top + content_height
                        - (box->y - content_top) - box->height
                        + item.style.margin.top - item.style.margin.bottom;
         int dy = target_y - box->y;
         if (dy != 0) {
-            translate_flex_item(context->layout, &item, 0, dy);
+            translate_flex_item(context, &item, 0, dy);
         }
     }
 }
@@ -1623,23 +2158,25 @@ void reverse_flex_cross_items(LayoutContext *context,
                               lxb_dom_node_t *container,
                               const ComputedStyle *style,
                               const FlexOrderPlan *order_plan,
-                              int content_top, int content_height)
+                              int content_width, int content_top,
+                              int content_height)
 {
     if (!style->flex_wrap_reverse || content_height <= 0) return;
     reflect_flex_items_y(context, container, style, order_plan,
-                         content_top, content_height);
+                         content_width, content_top, content_height);
 }
 
 void reverse_flex_column_items(LayoutContext *context,
                                lxb_dom_node_t *container,
                                const ComputedStyle *style,
                                const FlexOrderPlan *order_plan,
-                               int content_top, int content_height)
+                               int content_width, int content_top,
+                               int content_height)
 {
     if (style->flex_direction != FLEX_COLUMN_REVERSE
         || content_height <= 0) return;
     reflect_flex_items_y(context, container, style, order_plan,
-                         content_top, content_height);
+                         content_width, content_top, content_height);
 }
 
 /* Pack a column-axis flex container after its children have been measured.
@@ -1671,9 +2208,10 @@ bool place_wrapped_flex_columns(LayoutContext *context,
     flex_iterator_init(&scan, context, container, style, order_plan);
     size_t column = 0;
     int used_height = 0;
-    while (flex_iterator_next(&scan, &item)) {
-        if (item.style.out_of_flow || item.style.fixed_position) continue;
-        const LayoutNodeBox *box = flex_item_box(context->layout, &item);
+    while (flex_next_in_flow(&scan, &item, content_width)) {
+        LayoutNodeBox plain;
+        const LayoutNodeBox *box = flex_item_flow_box(context, &item,
+                                                      &plain);
         if (box == NULL) continue;
         int outer_height = box->height + item.style.margin.top
                            + item.style.margin.bottom;
@@ -1697,8 +2235,8 @@ bool place_wrapped_flex_columns(LayoutContext *context,
     }
     used_heights[column] = used_height;
     size_t column_count = column + 1;
-    JustifyContent justify = style_align_content_in_axis(style->justify_content,
-        style->flex_direction == FLEX_COLUMN_REVERSE);
+    const JustifyContent column_justify = style_align_content_in_axis(
+        style->justify_content, style->flex_direction == FLEX_COLUMN_REVERSE);
     int natural_width = style->gap * (int) (column_count - 1);
     for (size_t i = 0; i < column_count; i++) {
         natural_width = layout_add_coordinate(natural_width, widths[i]);
@@ -1709,6 +2247,7 @@ bool place_wrapped_flex_columns(LayoutContext *context,
     int stretch_remainder = 0;
     JustifyContent align = style_align_content_in_axis(style->align_content,
                                                       style->flex_wrap_reverse);
+    align = style_align_content_for_space(align, free_width);
     int initial_offset = layout_content_offset(align, free_width, (int) column_count,
                                               &between_extra);
     if (align == JUSTIFY_STRETCH && free_width > 0) {
@@ -1742,9 +2281,10 @@ bool place_wrapped_flex_columns(LayoutContext *context,
     used_height = 0;
     int item_index = 0;
     int auto_margin_seen = 0;
-    while (flex_iterator_next(&place, &item)) {
-        if (item.style.out_of_flow || item.style.fixed_position) continue;
-        const LayoutNodeBox *box = flex_item_box(context->layout, &item);
+    while (flex_next_in_flow(&place, &item, content_width)) {
+        LayoutNodeBox plain;
+        const LayoutNodeBox *box = flex_item_flow_box(context, &item,
+                                                      &plain);
         if (box == NULL) continue;
         int outer_height = box->height + item.style.margin.top
                            + item.style.margin.bottom;
@@ -1761,7 +2301,8 @@ bool place_wrapped_flex_columns(LayoutContext *context,
         int before = used_height == 0 ? 0 : style->row_gap;
         used_height += before;
         int free_height = content_height - used_heights[column];
-        if (free_height < 0 && justify != JUSTIFY_UNSAFE_CENTER) free_height = 0;
+        JustifyContent justify = style_align_content_for_space(
+            column_justify, free_height);
         int main_offset = 0;
         if (auto_margins[column] != 0 && free_height > 0) {
             bool auto_before = style->flex_direction == FLEX_COLUMN_REVERSE
@@ -1770,7 +2311,7 @@ bool place_wrapped_flex_columns(LayoutContext *context,
             if (auto_before) auto_margin_seen++;
             main_offset = tilefinch_mul_div_int(
                 free_height, auto_margin_seen, auto_margins[column]);
-        } else if (justify == JUSTIFY_CENTER || justify == JUSTIFY_UNSAFE_CENTER) {
+        } else if (justify == JUSTIFY_CENTER) {
             main_offset = free_height / 2;
         } else if (justify == JUSTIFY_END) {
             main_offset = free_height;
@@ -1800,7 +2341,7 @@ bool place_wrapped_flex_columns(LayoutContext *context,
             ? origins[column] + track_width - item.style.margin.right
               - box->width
             : origins[column] + item.style.margin.left;
-        translate_flex_item(context->layout, &item,
+        translate_flex_item(context, &item,
                                target_x - box->x, target_y - box->y);
         used_height += outer_height;
         if (auto_margins[column] != 0) {
@@ -1829,7 +2370,8 @@ int distribute_flex_rows(LayoutContext *context,
                                 lxb_dom_node_t *container,
                                 const ComputedStyle *style,
                                 const FlexOrderPlan *order_plan,
-                                int declared, int *stretch_free,
+                                int width, int declared,
+                                int *stretch_free,
                                 size_t *stretch_lines)
 {
     *stretch_free = 0;
@@ -1845,11 +2387,10 @@ int distribute_flex_rows(LayoutContext *context,
     int natural_top = 0;
     int natural_bottom = 0;
     size_t index = 0;
-    while (flex_iterator_next(&scan, &item)) {
-        if (item.style.out_of_flow || item.style.fixed_position) continue;
+    while (flex_next_in_flow(&scan, &item, width)) {
         size_t current = index++;
         int origin = 0, height = 0;
-        if (!flex_item_cross_metrics(context->layout, &item,
+        if (!flex_item_cross_metrics(context, &item,
                                      &origin, &height)) continue;
         if (line_count == 0 || flex_new_line(order_plan, current, origin, line_origin)) {
             line_origin = origin;
@@ -1859,10 +2400,10 @@ int distribute_flex_rows(LayoutContext *context,
         if (origin + height > natural_bottom) natural_bottom = origin + height;
     }
     int free_cross = declared - (natural_bottom - natural_top);
+    align = style_align_content_for_space(align, free_cross);
     if (line_count == 0
         || align == JUSTIFY_START) return declared;
-    if (free_cross > 0
-        && style->align_content == JUSTIFY_STRETCH) {
+    if (free_cross > 0 && align == JUSTIFY_STRETCH) {
         *stretch_free = free_cross;
         *stretch_lines = line_count;
     }
@@ -1872,11 +2413,10 @@ int distribute_flex_rows(LayoutContext *context,
     bool have_line = false;
     line_origin = 0;
     index = 0;
-    while (flex_iterator_next(&place, &item)) {
-        if (item.style.out_of_flow || item.style.fixed_position) continue;
+    while (flex_next_in_flow(&place, &item, width)) {
         size_t current = index++;
         int origin = 0, height = 0;
-        if (!flex_item_cross_metrics(context->layout, &item,
+        if (!flex_item_cross_metrics(context, &item,
                                      &origin, &height)) continue;
         if (!have_line) {
             line_origin = origin;
@@ -1886,35 +2426,27 @@ int distribute_flex_rows(LayoutContext *context,
             line_index++;
         }
         int offset = 0;
-        if (align == JUSTIFY_CENTER || align == JUSTIFY_UNSAFE_CENTER) {
+        if (align == JUSTIFY_CENTER) {
             offset = free_cross / 2;
         } else if (align == JUSTIFY_END) {
             offset = free_cross;
-        } else if (style->align_content == JUSTIFY_SPACE_BETWEEN) {
-            if (free_cross > 0 && line_count > 1) {
+        } else if (align == JUSTIFY_SPACE_BETWEEN) {
+            if (line_count > 1) {
                 offset = tilefinch_mul_div_int(
                     free_cross, line_index, line_count - 1);
             }
-        } else if (style->align_content == JUSTIFY_SPACE_AROUND) {
-            /* The overflow fallback for distributed space-around is safe
-               center; it must translate the intact line group rather than
-               distributing a negative gap through it. */
-            offset = free_cross < 0
-                ? free_cross / 2
-                : tilefinch_mul_div_int(
-                    free_cross, 2 * line_index + 1, 2 * line_count);
-        } else if (style->align_content == JUSTIFY_SPACE_EVENLY) {
-            offset = free_cross < 0
-                ? free_cross / 2
-                : tilefinch_mul_div_int(
-                    free_cross, line_index + 1, line_count + 1);
-        } else if (style->align_content == JUSTIFY_STRETCH
-                   && free_cross > 0) {
+        } else if (align == JUSTIFY_SPACE_AROUND) {
+            offset = tilefinch_mul_div_int(
+                free_cross, 2 * line_index + 1, 2 * line_count);
+        } else if (align == JUSTIFY_SPACE_EVENLY) {
+            offset = tilefinch_mul_div_int(
+                free_cross, line_index + 1, line_count + 1);
+        } else if (align == JUSTIFY_STRETCH) {
             offset = tilefinch_mul_div_int(
                 free_cross, line_index, line_count);
         }
         if (offset != 0) {
-            translate_flex_item(context->layout, &item, 0, offset);
+            translate_flex_item(context, &item, 0, offset);
         }
     }
     return declared;
@@ -1929,8 +2461,8 @@ void align_flex_row_items(LayoutContext *context,
                                  lxb_dom_node_t *container,
                                  const ComputedStyle *style,
                                  const FlexOrderPlan *order_plan,
-                                 int declared, int stretch_free,
-                                 size_t stretch_lines)
+                                 int width, int declared, bool definite,
+                                 int stretch_free, size_t stretch_lines)
 {
     FlexItemIterator next_line;
     flex_iterator_init(&next_line, context, container, style, order_plan);
@@ -1949,11 +2481,10 @@ void align_flex_row_items(LayoutContext *context,
         bool boundary = false;
         while (true) {
             FlexItemIterator before = scan;
-            if (!flex_iterator_next(&scan, &item)) break;
-            if (item.style.out_of_flow || item.style.fixed_position) continue;
+            if (!flex_next_in_flow(&scan, &item, width)) break;
             size_t current = index++;
             int origin = 0, height = 0;
-            if (!flex_item_cross_metrics(context->layout, &item,
+            if (!flex_item_cross_metrics(context, &item,
                                          &origin, &height)) continue;
             if (line_items == 0) line_origin = origin;
             else if (style->flex_wrap && flex_new_line(order_plan, current, origin, line_origin)) {
@@ -1982,7 +2513,13 @@ void align_flex_row_items(LayoutContext *context,
         }
         if (line_items == 0) break;
         if (!style->flex_wrap) {
-            if (declared > line_height) line_height = declared;
+            /* The one line of a flex container with a definite height is
+               that height, even when an item is taller. */
+            if (declared > line_height
+                || (definite && declared >= 0
+                    && (style->display == DISPLAY_FLEX
+                        || style->display == DISPLAY_INLINE_FLEX)))
+                line_height = declared;
         }
         if (stretch_free > 0 && line_index < stretch_lines) {
             int before = tilefinch_mul_div_int(
@@ -2001,14 +2538,15 @@ void align_flex_row_items(LayoutContext *context,
         }
         FlexItemIterator place = line_start;
         size_t placed = 0;
-        while (placed < line_items && flex_iterator_next(&place, &item)) {
-            if (item.style.out_of_flow || item.style.fixed_position) continue;
-            if (shift) translate_flex_item(context->layout, &item, 0, shift);
+        while (placed < line_items
+               && flex_next_in_flow(&place, &item, width)) {
+            if (shift) translate_flex_item(context, &item, 0, shift);
             int origin = 0, height = 0;
-            if (!flex_item_cross_metrics(context->layout, &item,
+            if (!flex_item_cross_metrics(context, &item,
                                          &origin, &height)) continue;
             int free_cross = line_height - height;
-            bool table_cell = style->display == DISPLAY_TABLE_ROW
+            bool table_cell = (style->display == DISPLAY_TABLE_ROW
+                               || style->display == DISPLAY_TABLE)
                               && !item.anonymous_text
                               && item.style.display == DISPLAY_TABLE_CELL;
             if (table_cell) {
@@ -2050,7 +2588,7 @@ void align_flex_row_items(LayoutContext *context,
                        ? free_cross / 2 : free_cross)
                     : 0;
                 if (offset > 0) {
-                    translate_flex_item(context->layout, &item,
+                    translate_flex_item(context, &item,
                                            0, offset);
                 }
                 placed++;
@@ -2059,6 +2597,12 @@ void align_flex_row_items(LayoutContext *context,
             if (alignment == ALIGN_STRETCH && !item.style.has_height) {
                 int target_height = line_height - item.style.margin.top
                                     - item.style.margin.bottom;
+                int edges = item.style.box_sizing_border_box ? 0
+                    : item.style.padding.top + item.style.padding.bottom
+                        + item.style.border.top + item.style.border.bottom;
+                target_height = edges + flex_stretch_within_maximum(
+                    context, &item.style, target_height - edges,
+                    definite ? declared : -1);
                 if (target_height > 0) {
                     if (item.anonymous_text || item.generated_pseudo != PSEUDO_NONE)
                         stretch_flex_item_cross(context, &item, &item.style,
@@ -2076,7 +2620,7 @@ void align_flex_row_items(LayoutContext *context,
                                        &baseline)) {
                     int offset = baseline_ascent - baseline;
                     if (offset > 0) {
-                        translate_flex_item(context->layout, &item,
+                        translate_flex_item(context, &item,
                                                0, offset);
                     }
                 }
@@ -2086,8 +2630,8 @@ void align_flex_row_items(LayoutContext *context,
             int offset = alignment == ALIGN_CENTER
                          ? free_cross / 2 : free_cross;
             if ((alignment == ALIGN_CENTER || alignment == ALIGN_END)
-                && offset > 0) {
-                translate_flex_item(context->layout, &item, 0, offset);
+                && offset != 0) {
+                translate_flex_item(context, &item, 0, offset);
             }
             placed++;
         }

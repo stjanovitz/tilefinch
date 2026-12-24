@@ -2,6 +2,7 @@
    Text editing and activation remain controller/runtime responsibilities. */
 
 #include "layout_internal.h"
+#include "tilefinch_compiler.h"
 #include "tilefinch/media_discovery.h"
 
 #include <math.h>
@@ -87,22 +88,56 @@ static int control_button_label_width(lxb_dom_node_t *node)
     return width < 32 ? 32 : (width > 480 ? 480 : width);
 }
 
-int layout_control_default_width(lxb_dom_node_t *node)
+/* The border-box width of a field `characters` wide: that many average
+   characters of its font, plus the overhang of a wide one or the space for a
+   scroll bar. */
+static int control_text_field_width(const ComputedStyle *style,
+                                    int characters, bool textarea)
 {
-    if (document_node_is_tag(node, LXB_TAG_TEXTAREA)) return 220;
+    int size = computed_style_font_size_fixed(style);
+    if (size <= 0) size = 7 * 64 * style->font_scale;
+    if (characters > 256) characters = 256;
+    int64_t width = style->font_family == FONT_MONOSPACE
+        ? (int64_t) characters * size * 3 / 5
+        : (int64_t) characters * ((size / 2 + 32) / 64) * 64;
+    width += textarea ? 16 * 64 : (int64_t) size * 3 / 8;
+    width = (width + 32) / 64 + style->padding.left + style->padding.right
+        + style->border.left + style->border.right;
+    return width < 1 ? 1 : (width > 480 ? 480 : (int) width);
+}
+
+int layout_control_line_height(LayoutContext *context,
+                               const ComputedStyle *style)
+{
+    int height = computed_style_font_size_fixed(style) * 115 / 6400;
+    if (style->line_height > 0) {
+        int authored = layout_fixed_ceil(
+            layout_inline_style_line_height_fixed(context, style));
+        if (authored > height) height = authored;
+    }
+    return height < 1 ? 7 * style->font_scale : height;
+}
+
+int layout_control_default_width(lxb_dom_node_t *node,
+                                 const ComputedStyle *style)
+{
+    if (document_node_is_tag(node, LXB_TAG_TEXTAREA)) {
+        int columns = control_ascii_attribute_integer(node, "cols");
+        return control_text_field_width(
+            style, columns > 0 ? columns : 20, true);
+    }
     if (!document_node_is_tag(node, LXB_TAG_INPUT)) return 0;
     switch (layout_input_control_type(node)) {
     case CONTROL_TOGGLE: return 18;
     case CONTROL_RANGE: return 160;
     case CONTROL_BUTTON: return control_button_label_width(node);
     default: {
-        int characters = control_ascii_attribute_integer(node, "size");
-        if (characters <= 0) return 220;
-        if (characters > 64) characters = 64;
-        /* HTML size= is a character-cell hint. Keep it bounded and use the
-           native control face's measured average advance plus chrome. */
-        int width = characters * 7 + 12;
-        return width < 32 ? 32 : (width > 480 ? 480 : width);
+        /* `size` does not apply to numbers and dates (HTML 4.10.5.1). */
+        int characters = attribute_is(node, "type", "number")
+            || attribute_is(node, "type", "date")
+            ? 0 : control_ascii_attribute_integer(node, "size");
+        return control_text_field_width(
+            style, characters > 0 ? characters : 20, false);
     }
     }
 }
@@ -113,7 +148,7 @@ int layout_textarea_rows_content_height(
     if (context == NULL || style == NULL
         || !document_node_is_tag(node, LXB_TAG_TEXTAREA)) return 0;
     int rows = control_ascii_attribute_integer(node, "rows");
-    if (rows <= 0) return 0;
+    if (rows <= 0) rows = 2;
     if (rows > 64) rows = 64;
     int line = layout_fixed_ceil(
         layout_inline_style_line_height_fixed(context, style));
@@ -531,31 +566,157 @@ const char *layout_control_value_text(lxb_dom_node_t *node, bool input,
     }
     if (!authored_value && input_type == CONTROL_BUTTON && type != NULL) {
         if (file_input) {
-            value = "CHOOSE FILE";
+            value = "Choose File";
             value_length = 11;
         } else if ((type_length == 6 && strncasecmp(type, "submit", 6) == 0)
                    || (type_length == 5
                        && strncasecmp(type, "image", 5) == 0)) {
-            value = "SUBMIT";
+            value = "Submit";
             value_length = 6;
         } else if (type_length == 5 && strncasecmp(type, "reset", 5) == 0) {
-            value = "RESET";
+            value = "Reset";
             value_length = 5;
         }
     }
-    static const char password_mask[] = "********************************";
+#define PASSWORD_DOT "\xE2\x80\xA2"
+#define PASSWORD_DOTS PASSWORD_DOT PASSWORD_DOT PASSWORD_DOT PASSWORD_DOT \
+    PASSWORD_DOT PASSWORD_DOT PASSWORD_DOT PASSWORD_DOT
+    static const char password_mask[] =
+        PASSWORD_DOTS PASSWORD_DOTS PASSWORD_DOTS PASSWORD_DOTS;
     if (!placeholder_value && type != NULL && type_length == 8
         && strncasecmp(type, "password", 8) == 0
         && value != NULL && value_length != 0) {
-        if (value_length > sizeof(password_mask) - 1) {
-            value_length = sizeof(password_mask) - 1;
+        size_t dot = sizeof(PASSWORD_DOT) - 1u, masked = 0;
+        for (size_t at = 0; at < value_length
+                 && masked < sizeof(password_mask) - 1u; at++) {
+            if (((unsigned char) value[at] & 0xc0u) != 0x80u) masked += dot;
         }
+        value_length = masked;
         value = password_mask;
     }
     if (value == NULL) value_length = 0;
     *length = value_length;
     *placeholder = placeholder_value;
     return value;
+}
+
+bool layout_control_native_frame(const lxb_dom_node_t *node,
+                                 const ComputedStyle *style)
+{
+    if (node->ns != LXB_NS_HTML
+        || (style->appearance & STYLE_APPEARANCE_MASK) == APPEARANCE_NONE
+        || !style->has_background || style->background_alpha != 255
+        || style->background_image_kind != STYLE_BACKGROUND_IMAGE_NONE
+        || style->border_radius != 0
+        || computed_style_border_color_set(style) != 0) return false;
+    unsigned face = 0xffffff, line = 0x767676;
+    int width = 2;
+    switch (node->local_name) {
+    case LXB_TAG_INPUT:
+    case LXB_TAG_BUTTON:
+        if (style->border_color == 0) {
+            face = 0xefefef;  /* a push button */
+            line = 0x000000;
+        }
+        break;
+    case LXB_TAG_SELECT: case LXB_TAG_TEXTAREA:
+        width = 1;
+        break;
+    default:
+        return false;
+    }
+    if (style->background != face || style->border_color != line
+        || style->border.top != width || style->border.right != width
+        || style->border.bottom != width || style->border.left != width)
+        return false;
+    for (unsigned side = 0; side < STYLE_BORDER_SIDE_COUNT; side++) {
+        if (computed_style_border_line(style, (StyleBorderSide) side)
+                != STYLE_BORDER_SOLID) return false;
+    }
+    return true;
+}
+
+/* A number attribute of a <progress> or <meter>. */
+static double control_bar_number(lxb_dom_node_t *node, const char *name,
+                                 double fallback)
+{
+    double value = 0;
+    return input_numeric_attribute(node, name, &value) ? value : fallback;
+}
+
+/* A <progress> or <meter>: a rounded gray track filled up to its value. A
+   meter's fill tells how far the value lies from its optimum
+   (HTML 4.10.14). */
+static TILEFINCH_OUT_OF_LINE bool layout_paint_bar_control(
+    LayoutContext *context, lxb_dom_node_t *node, const ComputedStyle *style,
+    int x, int y, int width, int height)
+{
+    bool meter = document_node_is_tag(node, LXB_TAG_METER);
+    double low = meter ? control_bar_number(node, "min", 0) : 0;
+    double high = control_bar_number(node, "max", 1);
+    if (meter ? high < low : high <= 0) high = meter ? low : 1;
+    double value = control_bar_number(node, "value", low);
+    if (value < low) value = low;
+    if (value > high) value = high;
+    unsigned fill = 0x0075ff;
+    if (meter) {
+        double below = control_bar_number(node, "low", low);
+        if (below < low) below = low;
+        if (below > high) below = high;
+        double above = control_bar_number(node, "high", high);
+        if (above < below) above = below;
+        if (above > high) above = high;
+        double optimum = control_bar_number(
+            node, "optimum", low / 2 + high / 2);
+        int zone = value < below ? 0 : (value > above ? 2 : 1);
+        int best = optimum < below ? 0 : (optimum > above ? 2 : 1);
+        int distance = zone > best ? zone - best : best - zone;
+        static const unsigned fills[] = {0x107c10, 0xffb900, 0xd83b01};
+        fill = fills[distance];
+    }
+    /* The bar is thinner than its box and centered in it. */
+    bool native = (style->appearance & STYLE_APPEARANCE_MASK)
+        != APPEARANCE_NONE;
+    int thickness = native ? height / 2 : height;
+    if (thickness < 1) thickness = 1;
+    /* Guard both overflow (DBL_MAX - (-DBL_MAX)) and subnormal underflow
+       (high / 2 == low / 2) before converting to pixels. */
+    double fraction = 0.0;
+    if (high > low) {
+        double span = high - low;
+        if (isfinite(span) && span > 0.0) {
+            fraction = (value - low) / span;
+        } else {
+            double half_span = high * 0.5 - low * 0.5;
+            fraction = half_span > 0.0
+                ? (value * 0.5 - low * 0.5) / half_span : 0.0;
+        }
+    }
+    if (!isfinite(fraction) || fraction < 0.0) fraction = 0.0;
+    if (fraction > 1.0) fraction = 1.0;
+    int filled = (int) (fraction * width + 0.5);
+    DrawCommand track = {
+        .type = DRAW_FILL_RECT, .x = x, .y = y + (height - thickness) / 2,
+        .width = width, .height = thickness,
+        .color = native ? 0xefefef : 0x808080,
+        .radius = native ? thickness / 2 : 0,
+        .opacity_scale = 256
+    };
+    if (layout_add_command(context->layout, track) == NULL) return false;
+    if (native) {
+        DrawCommand edge = track;
+        edge.type = DRAW_STROKE_RECT;
+        edge.color = 0xb2b2b2;
+        edge.scale = 1;
+        if (layout_add_command(context->layout, edge) == NULL) return false;
+    } else {
+        fill = 0x008000;
+    }
+    if (filled <= 0) return true;
+    track.width = filled;
+    track.color = fill;
+    if (track.radius > filled / 2) track.radius = filled / 2;
+    return layout_add_command(context->layout, track) != NULL;
 }
 
 /* A resizable textarea's 12px CONTROL_RESIZE hit region and the three-line
@@ -604,6 +765,12 @@ bool layout_block_control_paint(LayoutContext *context, lxb_dom_node_t *node,
                                 int outer_y, int outer_width,
                                 int border_height, int content_bottom)
 {
+    if (document_node_is_tag(node, LXB_TAG_PROGRESS)
+        || document_node_is_tag(node, LXB_TAG_METER)) {
+        return outer_width <= 0 || border_height <= 0
+            || layout_paint_bar_control(context, node, style, outer_x, outer_y,
+                                        outer_width, border_height);
+    }
     bool audio_controls = layout_audio_has_controls(node);
     size_t block_editable_length = 0;
     const char *block_editable = document_attribute(

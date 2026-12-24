@@ -1,4 +1,5 @@
 #include "../src/psp_media_session_internal.h"
+#include "../src/media_backend_psp_policy.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -32,6 +33,9 @@ static PspMediaNetworkStatus prepare_network(void *opaque, bool begin)
 }
 
 bool media_psp_backend_quarantined(void) { return quarantined; }
+static bool wide_rejected;
+bool media_psp_backend_wide_program_rejected(void) { return wide_rejected; }
+int media_psp_backend_wide_program(void) { return PSP_MEDIA_WIDE_PROGRAM_WIDE; }
 uint64_t psp_media_recovery_position_us(const PspMediaSession *media)
 {
     return media->clock_us;
@@ -348,6 +352,65 @@ int main(void)
         CHECK(!media.continuation.playing);
         CHECK(!psp_media_target_commit_pending(&media.pending_target));
     }
+
+    /* The Video menu: what it offers, and a choice reopening the same video
+       at its position with its play state. */
+    static PspMediaSession opening;
+    opening = media;
+    memset(&media, 0, sizeof(media));
+    PspUiMediaPresentation *menu = &media.ui_presentation;
+    media.machine = psp_media_machine_initial();
+    media.machine.state = PSP_MEDIA_SESSION_PLAYING;
+    media.machine.resume_target = PSP_MEDIA_RESUME_PLAYING;
+    strcpy(media.source, "https://www.youtube.com/watch?v=TFTEST00001");
+    media.requested_quality = BROWSER_YOUTUBE_QUALITY_360P;
+    media.stream.width = 640; media.stream.height = 360;
+    psp_media_publish_video_choices(&media);
+    CHECK(menu->video_choice_count == 3 && menu->selected_video == PSP_UI_MEDIA_VIDEO_360P);
+    media.clock_us = 31000000;
+    destroyed = 0;
+    psp_media_select_video(&media, PSP_UI_MEDIA_VIDEO_360P); /* Already playing it. */
+    CHECK(destroyed == 0 && !media.open_service_pending);
+    media.quality_fallback_attempted = true;
+    psp_media_select_video(&media, PSP_UI_MEDIA_VIDEO_240P);
+    CHECK(destroyed == 1 && media.open_service_pending && !media.audio_only
+          && !media.quality_fallback_attempted
+          && media.requested_quality == BROWSER_YOUTUBE_QUALITY_240P
+          && media.continuation.position_us == 31000000 && media.continuation.playing
+          && media.machine.state == PSP_MEDIA_SESSION_OPENING);
+    psp_media_clear_resolved_stream(&media);
+    CHECK(menu->video_choice_count == 0); /* Nothing to choose until it resolves. */
+    media.stream.width = 432; media.stream.height = 240;
+    psp_media_publish_video_choices(&media);
+    CHECK(menu->video_choice_count == 3 && menu->selected_video == PSP_UI_MEDIA_VIDEO_240P);
+    psp_media_select_video(&media, PSP_UI_MEDIA_VIDEO_AUDIO_ONLY);
+    CHECK(destroyed == 2 && media.audio_only
+          && media.continuation.position_us == 31000000);
+    psp_media_publish_video_choices(&media);
+    CHECK(menu->selected_video == PSP_UI_MEDIA_VIDEO_AUDIO_ONLY);
+    /* Asked for 360p and got 240p: the video has no 360p to offer. */
+    psp_media_select_video(&media, PSP_UI_MEDIA_VIDEO_360P);
+    CHECK(!media.audio_only && media.requested_quality == BROWSER_YOUTUBE_QUALITY_360P);
+    psp_media_publish_video_choices(&media);
+    CHECK(menu->video_choice_count == 2 && menu->selected_video == PSP_UI_MEDIA_VIDEO_240P);
+    media.stream.width = 272; media.stream.height = 480; /* Portrait 360p. */
+    psp_media_publish_video_choices(&media);
+    CHECK(menu->video_choice_count == 3);
+    wide_rejected = true;
+    psp_media_publish_video_choices(&media);
+    CHECK(menu->video_choice_count == 2);
+    wide_rejected = false;
+    media.stream.live_hls = true;
+    psp_media_publish_video_choices(&media);
+    CHECK(menu->video_choice_count == 0);
+    media.stream.live_hls = false;
+    media.page_source = true;
+    psp_media_publish_video_choices(&media);
+    CHECK(menu->video_choice_count == 0);
+    destroyed = 0;
+    psp_media_select_video(&media, PSP_UI_MEDIA_VIDEO_240P);
+    CHECK(destroyed == 0);
+    media = opening;
 
     media.platform.prepare_network = prepare_network;
     network_status = PSP_MEDIA_NETWORK_FAILED;

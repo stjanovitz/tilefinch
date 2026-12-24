@@ -386,6 +386,47 @@ static const PageCase hash_case = {
     .expected = "10",
 };
 
+/* The sheet's list of <style> and <link> elements is in document order,
+   which adding rules to it relies on, though a <style> for another medium is
+   listed without waiting for the linked sheets before it. */
+static const PageRecord style_order_resources[] = {
+    {.url = "https://csp.test/first.css", .content_type = "text/css",
+     .body = "p{color:#0000aa}"},
+    {.url = "https://csp.test/second.css", .content_type = "text/css",
+     .body = "p{color:#00aa00}"},
+};
+
+static bool style_sources_ordered(NavigationSession *navigation)
+{
+    const Stylesheet *sheet = &navigation->page.stylesheet;
+    static const char order[] = "abcd";
+    bool ordered = sheet->style_source_count == 4u;
+    for (size_t i = 0; ordered && i < 4u; i++) {
+        size_t length = 0;
+        const char *id = document_attribute(
+            (lxb_dom_node_t *) sheet->style_source_nodes[i], "id", &length);
+        ordered = id != NULL && length == 1u && id[0] == order[i];
+    }
+    if (!ordered)
+        fprintf(stderr, "style sources out of order (%u)\n",
+                (unsigned) sheet->style_source_count);
+    return ordered;
+}
+
+static const PageCase style_order_case = {
+    .name = "order of linked and unused sheets",
+    .html =
+        "<!doctype html><head>"
+        "<link id=a rel=stylesheet href='https://csp.test/first.css'>"
+        "<style id=b media=print>p{color:red}</style>"
+        "<link id=c rel=stylesheet href='https://csp.test/second.css'>"
+        "<style id=d type='text/plain'>p{color:red}</style>"
+        "</head><body><p>x</p></body>",
+    .resources = style_order_resources,
+    .resource_count = 2,
+    .check = style_sources_ordered,
+};
+
 /* style-src nonces on <style> and <link rel=stylesheet>. */
 static const PageRecord style_resources[] = {
     {.url = "https://cdn.test/good.css", .content_type = "text/css",
@@ -824,6 +865,88 @@ static const PageCase long_base_import_case = {
     .resource_count = 1,
     .probe = "globalThis.pocSummary=String(globalThis.longBase)",
     .expected = "ok|TypeError",
+};
+
+/* A data: module that never runs leaves nothing behind: its URL is its
+   source, and the registry would hold every one until the page goes. */
+static bool refused_data_modules_forgotten(NavigationSession *navigation)
+{
+    const ScriptRuntime *runtime = navigation->page.runtime;
+    size_t held = 0;
+    for (size_t i = 0; i < runtime->module_base_count; i++)
+        held += strlen(runtime->module_bases[i].request_url);
+    if (held >= 8192u)
+        fprintf(stderr, "refused data: modules hold %zu bytes\n", held);
+    return held < 8192u;
+}
+
+#define IMPORT_REPEATEDLY(prefix, body) \
+    "(async()=>{var n=0;for(var i=0;i<12;i++)try{await import('" prefix \
+    "/*'+i+'x'.repeat(9000)+'*/" body "')}catch(e){n++}" \
+    "globalThis.refused=(globalThis.refused||0)+n})()"
+static const PageCase policy_refused_data_modules_case = {
+    .name = "data: modules a policy refuses",
+    .policy = "script-src 'unsafe-inline'",
+    .html =
+        "<!doctype html><head><script>"
+        IMPORT_REPEATEDLY("data:text/javascript,", "")
+        "</script></head><body></body>",
+    .probe = "globalThis.pocSummary=String(globalThis.refused)",
+    .expected = "12",
+    .check = refused_data_modules_forgotten,
+};
+
+/* `with { type: 'json' }` makes a data: URL's JSON the default export; the
+   type and the attribute must agree. */
+static const PageCase json_data_module_case = {
+    .name = "JSON modules from data: URLs",
+    .html =
+        "<!doctype html><head></head><body><script type=module>"
+        "import data from 'data:application/json,{\"a\":[1,\"\\u00e9\"]}' "
+        "with { type: 'json' };"
+        "const name=e=>e instanceof Error?e.name:'other',"
+        "load=(url,options)=>import(url,options).then("
+        "m=>JSON.stringify(m.default)+Object.keys(m),name),"
+        "json={with:{type:'json'}};"
+        "globalThis.jsonModules=[JSON.stringify(data),"
+        "await load('data:text/json;base64,WzEsMl0=',json),"
+        "await load('data:application/ld+json;charset=utf-8,true',json),"
+        "await load('data:application/json,{bad',json),"
+        "await load('data:text/plain,1',json),"
+        "await load('data:text/javascript,export default 1',json),"
+        "await load('data:application/json,3'),"
+        "(await import('data:application/json,[4]',json)).default"
+        "===(await import('data:application/json,[4]',json)).default"
+        "].join('|')</script></body>",
+    .probe = "globalThis.pocSummary=String(globalThis.jsonModules)",
+    .expected = "{\"a\":[1,\"\303\251\"]}|[1,2]default|truedefault|"
+        "SyntaxError|TypeError|TypeError|TypeError|true",
+};
+
+static const PageCase broken_data_modules_case = {
+    .name = "data: modules that do not compile or decode",
+    .html =
+        "<!doctype html><head><script>"
+        IMPORT_REPEATEDLY("data:text/javascript,", "not a script") ";"
+        IMPORT_REPEATEDLY("data:text/plain,", "")
+        "</script></head><body></body>",
+    .probe = "globalThis.pocSummary=String(globalThis.refused)",
+    .expected = "24",
+    .check = refused_data_modules_forgotten,
+};
+
+/* data: modules count among the page's scripts, of which 16 may run: the
+   inline one and 15 of these. */
+static const PageCase data_module_quota_case = {
+    .name = "data: modules within the script limit",
+    .html =
+        "<!doctype html><head><script>(async()=>{var ran=0,names='';"
+        "for(var i=0;i<20;i++)try{ran+=(await import("
+        "'data:text/javascript,export default 1//'+i)).default}"
+        "catch(e){names=e.name}globalThis.quota=ran+names})()"
+        "</script></head><body></body>",
+    .probe = "globalThis.pocSummary=String(globalThis.quota)",
+    .expected = "15RangeError",
 };
 
 /* A redirected module preload stays out of the module HTTP cache: a hit
@@ -2471,6 +2594,9 @@ int main(void)
         &inflight_preload_case, &inflight_module_preload_case,
         &parser_module_preload_case, &import_module_preload_case,
         &integrity_module_preload_case, &long_base_import_case,
+        &policy_refused_data_modules_case, &json_data_module_case,
+        &policy_refused_data_modules_case, &broken_data_modules_case,
+        &data_module_quota_case, &style_order_case,
         &root_import_module_preload_case, &redirected_module_preload_case,
         &meta_after_preload_case,
         &replaced_url_preload_case, &settled_module_preload_case,

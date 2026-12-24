@@ -2,7 +2,9 @@
    spatial bands, sticky/fixed ranges, and visual-range transforms.
    Split out of layout.c. */
 
+#include "clip_shape.h"
 #include "layout_internal.h"
+#include "tilefinch_compiler.h"
 
 void layout_border_triangle(DrawCommand *command, const StyleEdges *borders,
                             unsigned side, int x, int y, int width, int height)
@@ -125,6 +127,22 @@ void layout_transform_origin_twice(
     if (origin_y_twice != NULL) {
         *origin_y_twice = bounded_origin_twice(box_y, box_height, y);
     }
+}
+
+static int rotate_radius(int code, unsigned quadrants)
+{
+    if (!style_border_radius_is_packed(code)) return code;
+    int corner[4];
+    for (unsigned i = 0; i < 4; i++)
+        corner[i] = style_border_radius_corner(code, (i + 4u - quadrants) & 3u);
+    return style_border_radius_pack(corner[0], corner[1], corner[2], corner[3]);
+}
+
+static bool command_has_shadow_offset(const DrawCommand *command)
+{
+    return command->type == DRAW_SHADOW_RECT
+        && (command->image_fit == LAYOUT_SHADOW_OUTSIDE_BOX
+            || command->image_fit == LAYOUT_SHADOW_INSIDE_BOX);
 }
 
 /* CSS transforms alter painted and hit-test geometry but do not change normal
@@ -267,11 +285,13 @@ void layout_scale_range(LayoutDocument *layout, size_t command_start,
                 ? layout_scale_radius_code(command->scale, scale_q14, 16384)
                 : scale_dimension(command->scale, scale_q14);
         }
-        if (command->type == DRAW_SHADOW_RECT
-            && command->image_fit == LAYOUT_SHADOW_OUTSIDE_BOX)
+        if (command_has_shadow_offset(command)) {
             draw_command_set_shadow_offset(command,
                 scale_around_center((int16_t) command->text_length, 0, scale_q14),
                 scale_around_center((int16_t) (command->text_length >> 16), 0, scale_q14));
+            command->font_size =
+                scale_around_center(command->font_size, 0, scale_q14);
+        }
     }
     for (size_t i = link_start; i < layout->link_count; i++) {
         LinkRegion *link = &layout->links[i];
@@ -308,17 +328,28 @@ void layout_scale_range(LayoutDocument *layout, size_t command_start,
         box->scroll_x = scale_dimension(box->scroll_x, scale_q14);
         box->scroll_y = scale_dimension(box->scroll_y, scale_q14);
         int clip_radius_code = layout_node_box_clip_radius_code(layout, box);
-        clip_radius_code = layout_scale_radius_code(
-            clip_radius_code, scale_q14, 16384);
+        clip_radius_code = clip_shape_code_kind(clip_radius_code)
+                != CLIP_SHAPE_CODE_NONE
+            ? clip_shape_scale_code(clip_radius_code, scale_q14, 16384)
+            : layout_scale_radius_code(
+                clip_radius_code, scale_q14, 16384);
         int clip_radius = style_border_radius_maximum(clip_radius_code);
         int clip_margin = scale_dimension(
             (int) layout_node_box_clip_margin(box), scale_q14);
         layout_node_box_set_clip_geometry(
             box, (unsigned) clip_radius, (unsigned) clip_margin,
             layout_node_box_clip_box(box));
+        int inset_left = scale_dimension(box->clip_inset_left, scale_q14);
+        int inset_top = scale_dimension(box->clip_inset_top, scale_q14);
+        box->clip_inset_left = (uint8_t)
+            (inset_left > UINT8_MAX ? UINT8_MAX : inset_left);
+        box->clip_inset_top = (uint8_t)
+            (inset_top > UINT8_MAX ? UINT8_MAX : inset_top);
         if (layout->node_clip_radius_codes != NULL) {
             layout->node_clip_radius_codes[i] =
                 style_border_radius_is_packed(clip_radius_code)
+                        || clip_shape_code_kind(clip_radius_code)
+                               != CLIP_SHAPE_CODE_NONE
                     ? clip_radius_code : 0;
         }
     }
@@ -389,6 +420,28 @@ static void rotate_rect_quadrants(int *x, int *y, int *width, int *height,
     *height = bottom_px < top ? 0 : bottom_px - top;
 }
 
+/* Turns a box's clip insets and its clip corners or shape with it. The box
+   still has its size from before the turn. */
+static void rotate_box_clip(LayoutDocument *layout, size_t index,
+                            unsigned quadrants)
+{
+    LayoutNodeBox *box = &layout->node_boxes[index];
+    int32_t *code = layout->node_clip_radius_codes == NULL
+        ? NULL : &layout->node_clip_radius_codes[index];
+    if (code != NULL && clip_shape_code_kind(*code) != CLIP_SHAPE_CODE_NONE) {
+        *code = clip_shape_rotate_code(*code, quadrants,
+            box->width - 2 * box->clip_inset_left,
+            box->height - 2 * box->clip_inset_top);
+    } else if (code != NULL) {
+        *code = rotate_radius(*code, quadrants);
+    }
+    if ((quadrants & 1u) != 0) {
+        uint8_t inset = box->clip_inset_left;
+        box->clip_inset_left = box->clip_inset_top;
+        box->clip_inset_top = inset;
+    }
+}
+
 /* The PSP display list is axis-aligned. Individual rotate therefore retains
    exact quarter turns: their painted bounds, hit regions, and descendants
    remain representable without an offscreen surface or per-command growth.
@@ -426,6 +479,21 @@ void layout_rotate_range_quadrants(LayoutDocument *layout,
             for (unsigned side = 0; side < 4; side++)
                 sides[side] = draw_command_stroke_side(command, (side + 4u - quadrants) & 3u);
             draw_command_set_stroke_sides(command, sides);
+            draw_command_set_only_stroke_side(
+                command, (unsigned) command->letter_spacing - 1u + quadrants);
+        }
+        if (command->type == DRAW_FILL_RECT || command->type == DRAW_STROKE_RECT
+            || command->type == DRAW_SHADOW_RECT)
+            command->radius = rotate_radius(command->radius, quadrants);
+        if (command_has_shadow_offset(command)) {
+            int dx = (int16_t) command->text_length;
+            int dy = (int16_t) (command->text_length >> 16);
+            for (unsigned turn = quadrants; turn != 0; turn--) {
+                int across = -dy;
+                dy = dx;
+                dx = across;
+            }
+            draw_command_set_shadow_offset(command, dx, dy);
         }
         draw_command_set_rotation_quadrants(command, combined);
         if (command->type == DRAW_TEXT)
@@ -453,6 +521,7 @@ void layout_rotate_range_quadrants(LayoutDocument *layout,
             &x, &y, &width, &height,
             origin_x_twice, origin_y_twice, quadrants);
         layout_record_box_transform(layout, box, x, y);
+        rotate_box_clip(layout, i, quadrants);
         box->x = x;
         box->y = y;
         box->width = width;
@@ -468,26 +537,142 @@ void layout_rotate_range_quadrants(LayoutDocument *layout,
     }
 }
 
+static void mirror_rect(int *x, int width, int origin_x_twice)
+{
+    int64_t left = (int64_t) origin_x_twice - *x - width;
+    *x = left > INT_MAX ? INT_MAX : left < INT_MIN ? INT_MIN : (int) left;
+}
+
+static int mirror_radius(int code)
+{
+    if (!style_border_radius_is_packed(code)) return code;
+    return style_border_radius_pack(
+        style_border_radius_corner(code, 1), style_border_radius_corner(code, 0),
+        style_border_radius_corner(code, 3), style_border_radius_corner(code, 2));
+}
+
+/* Mirrors a range left to right about the transform origin. Pictures turn
+   over; text keeps its reading direction at its mirrored place, so a box
+   and a descendant that both mirror read normally. */
+void layout_mirror_range(LayoutDocument *layout, size_t command_start,
+                         size_t link_start, size_t control_start,
+                         size_t node_box_start, int origin_x_twice,
+                         lxb_dom_node_t *source)
+{
+    if (layout == NULL) return;
+    LayoutInlineFragments *fragments = layout->inline_fragments;
+    for (size_t i = fragments == NULL ? 0 : fragments->count; i-- != 0;) {
+        LayoutInlineFragment *f = &fragments->entries[i];
+        if (f->command < command_start) break;
+        if (source != NULL
+            && !layout_node_within(f->node, source)) continue;
+        mirror_rect(&f->x, f->width, origin_x_twice);
+    }
+    for (size_t i = command_start; i < layout->count; i++) {
+        DrawCommand *command = &layout->commands[i];
+        int old_text_x_fixed = command->type == DRAW_TEXT
+            ? draw_command_text_x_fixed(command) : 0;
+        unsigned turn = draw_command_rotation_quadrants(command);
+        mirror_rect(&command->x, command->width, origin_x_twice);
+        draw_command_set_rotation_quadrants(command, (4u - turn) & 3u);
+        if (command->type == DRAW_IMAGE)
+            command->font_italic ^= LAYOUT_COMMAND_FONT_ITALIC;
+        else if (command->type == DRAW_TEXT)
+            layout_bidi_rebase_command(layout, i, old_text_x_fixed);
+        else if (command->type == DRAW_BORDER_TRIANGLE) {
+            unsigned width = (unsigned) ((turn & 1u) != 0
+                ? command->height : command->width);
+            if (command->text_length <= width)
+                command->text_length = width - command->text_length;
+            if ((command->image_fit & 1u) != 0) command->image_fit ^= 2u;
+        } else if (command->type == DRAW_ROTATED_FILL
+                   || command->type == DRAW_SHEARED_FILL) {
+            /* The fill then starts from what was the far end of its first
+               edge, which keeps its two edges in their order. */
+            int width = ((turn & 1u) != 0 ? command->height : command->width)
+                * 1024;
+            if (command->type == DRAW_SHEARED_FILL) {
+                command->radius = width - command->radius
+                    - (int) command->text_length * 1024;
+                command->scale = -command->scale;
+            } else {
+                int cosine = draw_command_rotated_cosine(command);
+                int sine = draw_command_rotated_sine(command);
+                int edge = (int) draw_command_rotated_width(command);
+                command->radius = width - command->radius - edge * cosine / 16;
+                command->scale += edge * sine / 16;
+                draw_command_set_rotated_basis(command, cosine, -sine);
+            }
+        } else {
+            if (command_has_shadow_offset(command))
+                draw_command_set_shadow_offset(command,
+                    -(int16_t) command->text_length,
+                    (int16_t) (command->text_length >> 16));
+            command->radius = mirror_radius(command->radius);
+        }
+        if (command->type == DRAW_STROKE_RECT
+            && command->image_fit == LAYOUT_STROKE_SIDES) {
+            unsigned sides[4];
+            for (unsigned side = 0; side < 4; side++)
+                sides[side] = draw_command_stroke_side(
+                    command, (side & 1u) != 0 ? side ^ 2u : side);
+            draw_command_set_stroke_sides(command, sides);
+            unsigned only = (unsigned) command->letter_spacing - 1u;
+            draw_command_set_only_stroke_side(
+                command, (only & 1u) != 0 ? only ^ 2u : only);
+        }
+    }
+    for (size_t i = link_start; i < layout->link_count; i++)
+        mirror_rect(&layout->links[i].x, layout->links[i].width,
+                    origin_x_twice);
+    for (size_t i = control_start; i < layout->control_count; i++)
+        mirror_rect(&layout->controls[i].x, layout->controls[i].width,
+                    origin_x_twice);
+    for (size_t i = node_box_start; i < layout->node_box_count; i++) {
+        LayoutNodeBox *box = &layout->node_boxes[i];
+        if (source != NULL && !layout_node_within(box->node, source)) continue;
+        if (box->command_start < command_start
+            || box->command_end > layout->count) continue;
+        int x = box->x;
+        mirror_rect(&x, box->width, origin_x_twice);
+        layout_record_box_transform(layout, box, x, box->y);
+        box->x = x;
+        if (layout->node_clip_radius_codes != NULL
+            && clip_shape_code_kind(layout->node_clip_radius_codes[i])
+                == CLIP_SHAPE_CODE_NONE)
+            layout->node_clip_radius_codes[i] =
+                mirror_radius(layout->node_clip_radius_codes[i]);
+    }
+}
 
 /* Intern a gradient ramp into the bounded per-document table, reusing an
    identical existing slot.  Returns false once the cap is reached, which
    leaves the caller with the solid fill it already emitted. */
-bool layout_intern_gradient(LayoutDocument *layout,
-                            const StyleGradient *gradient, size_t *slot)
+bool layout_intern_gradient_tile(LayoutDocument *layout,
+                                 const StyleGradient *gradient,
+                                 LayoutGradientTile tile, size_t *slot)
 {
     if (layout == NULL || gradient == NULL || slot == NULL) return false;
     if (gradient->stop_count < 2) return false;
     for (size_t i = 0; i < layout->gradient_count; i++) {
-        if (memcmp(&layout->gradients[i], gradient,
-                   sizeof(*gradient)) == 0) {
+        if (memcmp(&layout->gradients[i], gradient, sizeof(*gradient)) == 0
+            && memcmp(&layout->gradient_tiles[i], &tile, sizeof(tile)) == 0) {
             *slot = i;
             return true;
         }
     }
     if (layout->gradient_count >= LAYOUT_GRADIENT_LIMIT) return false;
     layout->gradients[layout->gradient_count] = *gradient;
+    layout->gradient_tiles[layout->gradient_count] = tile;
     *slot = layout->gradient_count++;
     return true;
+}
+
+bool layout_intern_gradient(LayoutDocument *layout,
+                            const StyleGradient *gradient, size_t *slot)
+{
+    return layout_intern_gradient_tile(layout, gradient,
+                                       (LayoutGradientTile) {0}, slot);
 }
 
 static DrawCommand layout_normalize_command(DrawCommand command)
@@ -515,22 +700,61 @@ DrawCommand *layout_add_command(LayoutDocument *layout, DrawCommand command)
     return &layout->commands[layout->count++];
 }
 
+/* Copies of the text that paint below it: its shadows, then its stroke. */
+#define TEXT_STROKE_COPIES 8u
+#define TEXT_UNDERLAY_LIMIT (STYLE_BOX_SHADOW_LIMIT + TEXT_STROKE_COPIES)
+#define TEXT_STROKE_REACH_LIMIT 16
+
+/* A stroke straddles the outline. Copies of the glyphs moved outward by half
+   its width show its outer half; the text covers its inner half. A reach
+   under a pixel is a fainter pixel. Appends to `copies`. */
+static __attribute__((noinline)) size_t layout_build_text_stroke_commands(
+    const ComputedStyle *style, const StylePaintStack *paint,
+    const DrawCommand *text, DrawCommand copies[TEXT_UNDERLAY_LIMIT],
+    size_t count)
+{
+    static const int8_t direction[TEXT_STROKE_COPIES][2] = {
+        {0, -1}, {1, 0}, {0, 1}, {-1, 0}, {1, -1}, {1, 1}, {-1, 1}, {-1, -1}
+    };
+    if (paint->text_stroke_width <= 1u) return count;
+    unsigned reach_fixed = (paint->text_stroke_width - 1u) / 2u;
+    int reach = (int) ((reach_fixed + 32u) / 64u);
+    if (reach < 1) reach = 1;
+    if (reach > TEXT_STROKE_REACH_LIMIT) reach = TEXT_STROKE_REACH_LIMIT;
+    int corner = (reach * 181 + 128) / 256;
+    uint32_t argb = paint->text_stroke_color == STYLE_TEXT_STROKE_COLOR_ARGB
+        ? paint->text_stroke_argb
+        : ((uint32_t) style->color_alpha << 24)
+              | (style->color & UINT32_C(0x00ffffff));
+    unsigned alpha = argb >> 24;
+    if (reach_fixed < 64u) alpha = alpha * reach_fixed / 64u;
+    if (alpha == 0) return count;
+    for (unsigned i = 0; i < (reach == 1 ? 4u : TEXT_STROKE_COPIES); i++) {
+        int step = i < 4u ? reach : corner;
+        DrawCommand *copy = &copies[count++];
+        *copy = *text;
+        copy->x = layout_add_coordinate(copy->x, direction[i][0] * step);
+        copy->y = layout_add_coordinate(copy->y, direction[i][1] * step);
+        copy->color = argb & UINT32_C(0x00ffffff);
+        copy->opacity_scale = alpha_opacity_scale((uint8_t) alpha);
+        draw_command_set_text_shadow_blur(copy, 0);
+    }
+    return count;
+}
+
 static size_t layout_build_text_shadow_commands(
     const LayoutContext *context, const ComputedStyle *style,
     const DrawCommand *text,
-    DrawCommand shadows[STYLE_BOX_SHADOW_LIMIT])
+    DrawCommand shadows[TEXT_UNDERLAY_LIMIT])
 {
     if (context == NULL || context->layout == NULL
         || context->sheet == NULL || style == NULL || text == NULL
         || text->type != DRAW_TEXT) return 0;
     const StylePaintStack *paint = stylesheet_paint_stack(
         context->sheet, computed_style_paint_stack_id(style));
-    if (paint == NULL
-        || (paint->components & STYLE_PAINT_COMPONENT_TEXT_SHADOW) == 0
-        || paint->text_shadow_count == 0) {
-        return 0;
-    }
-    size_t count = paint->text_shadow_count;
+    if (paint == NULL) return 0;
+    size_t count = (paint->components & STYLE_PAINT_COMPONENT_TEXT_SHADOW) != 0
+        ? paint->text_shadow_count : 0;
     if (count > STYLE_BOX_SHADOW_LIMIT) count = STYLE_BOX_SHADOW_LIMIT;
     /* CSS paints the first listed shadow above later shadows. Emit in reverse
        order, then let the caller append the foreground text. */
@@ -550,14 +774,15 @@ static size_t layout_build_text_shadow_commands(
         draw_command_set_text_shadow_blur(
             shadow, style_box_shadow_blur(source));
     }
-    return count;
+    return layout_build_text_stroke_commands(style, paint, text, shadows,
+                                             count);
 }
 
 bool layout_add_text_shadow_commands(
     LayoutContext *context, const ComputedStyle *style,
     const DrawCommand *text)
 {
-    DrawCommand shadows[STYLE_BOX_SHADOW_LIMIT];
+    DrawCommand shadows[TEXT_UNDERLAY_LIMIT];
     size_t count = layout_build_text_shadow_commands(
         context, style, text, shadows);
     for (size_t i = 0; i < count; i++) {
@@ -699,7 +924,8 @@ bool layout_insert_commands(LayoutContext *context, size_t index,
         layout->performance.command_insert_visits +=
             context->stacking_context_count
             + context->visibility_range_count
-            + context->positioned_range_count;
+            + context->positioned_range_count
+            + context->generated_box_count;
         for (size_t i = 0; i < context->stacking_context_count; i++) {
             LayoutStackingContext *range = &context->stacking_contexts[i];
             if (index <= range->command_start) range->command_start += count;
@@ -713,6 +939,11 @@ bool layout_insert_commands(LayoutContext *context, size_t index,
         }
         for (size_t i = 0; i < context->positioned_range_count; i++) {
             LayoutPositionedRange *range = &context->positioned_ranges[i];
+            if (index <= range->start) range->start += (uint32_t) count;
+            if (index < range->end) range->end += (uint32_t) count;
+        }
+        for (size_t i = 0; i < context->generated_box_count; i++) {
+            LayoutGeneratedBox *range = &context->generated_boxes[i];
             if (index <= range->start) range->start += (uint32_t) count;
             if (index < range->end) range->end += (uint32_t) count;
         }
@@ -799,7 +1030,7 @@ bool layout_insert_text_shadow_commands(
     LayoutContext *context, const ComputedStyle *style,
     const DrawCommand *text, size_t index, size_t *inserted)
 {
-    DrawCommand shadows[STYLE_BOX_SHADOW_LIMIT];
+    DrawCommand shadows[TEXT_UNDERLAY_LIMIT];
     size_t count = layout_build_text_shadow_commands(
         context, style, text, shadows);
     if (inserted != NULL) *inserted = count;
@@ -1066,9 +1297,9 @@ bool layout_positioned_command_escapes_clip_indexed(
            Carry the remaining distance just as scroll placement does. */
         unsigned distance = positioned->positioned_ancestor_distance;
         unsigned steps = 0;
-        for (lxb_dom_node_t *ancestor = positioned->node->parent;
+        for (lxb_dom_node_t *ancestor = document_flat_parent(positioned->node);
              ancestor != NULL && steps < UINT8_MAX;
-             ancestor = ancestor->parent, steps++) {
+             ancestor = document_flat_parent(ancestor), steps++) {
             if (ancestor == clip_box->node) return distance > 1;
             if (distance > 0) distance--;
             if (distance == 0) {
@@ -1201,7 +1432,7 @@ void translate_node_subtree(LayoutDocument *layout,
 
     /*
      * Node boxes are appended post-order, so they are not a simple index
-     * interval. Walk this DOM subtree and use the existing box hash rather
+     * interval. Walk this subtree, slotted content included, and use the existing box hash rather
      * than testing every document box with another ancestor walk. Boxes of
      * a nested fixed element stay with its (unmoved) commands.
      */
@@ -1220,18 +1451,20 @@ void translate_node_subtree(LayoutDocument *layout,
         if (box != NULL && !box_fixed
             && box->command_start >= command_start
             && box->command_end <= command_end
-            && box->positioned_ancestor_distance != UINT8_MAX) {
+            /* A viewport-fixed box that paints nothing has no range. */
+            && (box->positioned_ancestor_distance != UINT8_MAX
+                || box->command_start != box->command_end)) {
             box->x += dx;
             box->y += dy;
         }
         if (!box_fixed)
             layout_move_node_inline_fragments(layout, at, dx, dy);
-        if (at->first_child != NULL) {
-            at = at->first_child;
-            continue;
+        lxb_dom_node_t *next = document_flat_first_child(at);
+        while (next == NULL && at != NULL && at != node) {
+            next = document_flat_next_sibling(at);
+            if (next == NULL) at = document_flat_parent(at);
         }
-        while (at != node && at->next == NULL) at = at->parent;
-        at = at == node ? NULL : at->next;
+        at = next;
     }
 }
 
@@ -1329,6 +1562,9 @@ static uint32_t paint_unit_place(const PaintTreeSortContext *sort,
                                  uint32_t other_start, uint32_t other_end)
 {
     uint32_t place = start;
+    /* A stacking context that painted nothing can start past the last
+       command, where no box holds it. */
+    if (start >= sort->layout->count) return place;
     for (uint32_t unit = sort->unit[start]; unit != PAINT_TREE_NONE;
          unit = sort->unit_parent[unit]) {
         const LayoutPositionedRange *range =
@@ -1683,9 +1919,9 @@ bool build_paint_order(LayoutDocument *layout, LayoutContext *context)
             ? root : (uint32_t) (
                 layout->count + stack[context_stack_count - 1u]);
         if (parent == root) {
-            const lxb_dom_node_t *ancestor = range->node == NULL
+            lxb_dom_node_t *ancestor = range->node == NULL
                 ? NULL : (range->generated_pseudo
-                          ? range->node : range->node->parent);
+                          ? range->node : document_flat_parent(range->node));
             while (ancestor != NULL) {
                 size_t slot = layout_pointer_hash(ancestor)
                               & (context_map_capacity - 1u);
@@ -1701,7 +1937,7 @@ bool build_paint_order(LayoutDocument *layout, LayoutContext *context)
                     if (!paint_order_work(context, &work)) goto cancelled;
                 }
                 if (ancestor == NULL) break;
-                ancestor = ancestor->parent;
+                ancestor = document_flat_parent(ancestor);
                 ancestry_work++;
                 if (!paint_order_work(context, &work)) goto cancelled;
                 if (ancestry_work >= LAYOUT_FALLBACK_VISIT_LIMIT) {
@@ -2356,8 +2592,8 @@ static int root_scroll_extent_after_clipping(LayoutDocument *layout,
                 & LAYOUT_COMMAND_FIXED) != 0) continue;
         bool clipped = false;
         if (clip_set != NULL) {
-            for (const lxb_dom_node_t *at = candidate->node;
-                 at != NULL && !clipped; at = at->parent) {
+            for (lxb_dom_node_t *at = candidate->node;
+                 at != NULL && !clipped; at = document_flat_parent(at)) {
                 if (!spatial_range_work(context, &work)) goto cancelled;
                 size_t slot = scroll_clip_slot(at, clip_capacity);
                 while (clip_set[slot].node != NULL) {
@@ -2566,16 +2802,74 @@ void layout_translate_range(LayoutDocument *layout, size_t command_start,
     }
 }
 
-/* A solid fill or an already rasterized canvas can rotate without another
-   surface. Decline other primitives before mutating any command. */
+/* A round dot or ring looks the same at any angle: only its place turns,
+   and the one side it paints, to the nearest quarter. */
+static bool rotated_round_command(const DrawCommand *source,
+    int origin_x_twice, int origin_y_twice, int cosine, int sine,
+    DrawCommand *result)
+{
+    if ((source->type != DRAW_FILL_RECT && source->type != DRAW_STROKE_RECT)
+        || source->width != source->height || source->width <= 0
+        || source->width > 32767 || source->radius == 0) return false;
+    if (source->type == DRAW_FILL_RECT
+        ? source->font_size != 0 || draw_command_backdrop_blur(source) != 0
+        : draw_command_stroke_side(source, 0) != draw_command_stroke_side(source, 1)
+            || draw_command_stroke_side(source, 1) != draw_command_stroke_side(source, 2)
+            || draw_command_stroke_side(source, 2) != draw_command_stroke_side(source, 3))
+        return false;
+    int radii[4];
+    style_border_radius_resolve_corners(source->radius, source->width,
+                                        source->height, radii);
+    for (size_t i = 0; i < 4; i++)
+        if (radii[i] * 2 < source->width - 1) return false;
+    int64_t dx = (int64_t) source->x * 2 + source->width - origin_x_twice;
+    int64_t dy = (int64_t) source->y * 2 + source->height - origin_y_twice;
+    int64_t x = (int64_t) (origin_x_twice - source->width) * 16384
+        + dx * cosine - dy * sine;
+    int64_t y = (int64_t) (origin_y_twice - source->height) * 16384
+        + dx * sine + dy * cosine;
+    x = (x + 16384) >> 15;
+    y = (y + 16384) >> 15;
+    if (x < INT_MIN || x > INT_MAX || y < INT_MIN || y > INT_MAX) return false;
+    *result = *source;
+    result->x = (int) x;
+    result->y = (int) y;
+    if (source->type == DRAW_STROKE_RECT
+        && source->image_fit == LAYOUT_STROKE_SIDES)
+        draw_command_set_only_stroke_side(result,
+            (unsigned) source->letter_spacing - 1u
+            + (abs(cosine) >= abs(sine) ? (cosine < 0 ? 2u : 0u)
+               : (sine < 0 ? 3u : 1u)));
+    return true;
+}
+
+/* Corners this small cannot be told from square ones once turned. */
+static bool rotated_corners_negligible(const DrawCommand *source)
+{
+    if (source->radius == 0) return true;
+    int thickness = source->width < source->height
+        ? source->width : source->height;
+    return thickness <= 4 || style_border_radius_maximum(source->radius) <= 4;
+}
+
+/* A solid fill or a stretched picture can rotate without another surface.
+   Decline other primitives before mutating any command. */
 static bool rotated_solid_command(const DrawCommand *source,
     int origin_x_twice, int origin_y_twice, int cosine, int sine,
     DrawCommand *result)
 {
     if (source->type == DRAW_IMAGE) {
-        if (!source->image || !source->image->is_canvas || source->scale
+        if (!source->image || source->scale
             || source->image_fit != LAYOUT_IMAGE_FIT_STRETCH) return false;
-    } else if (source->type != DRAW_FILL_RECT || source->radius != 0
+        if (draw_command_image_turned(source)) return false;
+        if (!source->image->is_canvas
+            && (draw_command_image_clip_radius(source) != 0
+                || draw_command_mask_gradient(source, NULL))) return false;
+    } else if (rotated_round_command(source, origin_x_twice, origin_y_twice,
+                                     cosine, sine, result)) {
+        return true;
+    } else if (source->type != DRAW_FILL_RECT
+               || !rotated_corners_negligible(source)
                || source->font_size != 0 || draw_command_backdrop_blur(source) != 0)
         return false;
     if (source->width <= 0 || source->height <= 0
@@ -2602,6 +2896,8 @@ static bool rotated_solid_command(const DrawCommand *source,
     if (left < INT_MIN || top < INT_MIN || right > INT_MAX || bottom > INT_MAX
         || right - left > 65535 || bottom - top > 65535) return false;
     *result = *source;
+    /* Quarter turns moved a plain fill's bounds and changed nothing else. */
+    draw_command_set_rotation_quadrants(result, 0);
     if (source->type == DRAW_IMAGE) result->image_fit = LAYOUT_IMAGE_FIT_ROTATED;
     else result->type = DRAW_ROTATED_FILL;
     draw_command_set_rotated_extent(result, (unsigned) source->width,
@@ -2698,7 +2994,7 @@ bool layout_skew_solid_command_span(LayoutDocument *layout, size_t start,
 void layout_transform_command_span(
     LayoutDocument *layout, size_t command_start, size_t command_end,
     int origin_x_twice, int origin_y_twice, uint16_t scale_q14,
-    uint8_t rotate_quadrants, int dx, int dy)
+    uint8_t rotate_quadrants, bool mirrored, int dx, int dy)
 {
     if (layout == NULL || command_start >= command_end
         || command_start >= layout->count) return;
@@ -2706,6 +3002,8 @@ void layout_transform_command_span(
     LayoutDocument span = {0};
     span.commands = layout->commands + command_start;
     span.count = command_end - command_start;
+    if (mirrored)
+        layout_mirror_range(&span, 0, 0, 0, 0, origin_x_twice, NULL);
     layout_scale_range(&span, 0, 0, 0, 0, origin_x_twice,
                        origin_y_twice, scale_q14, NULL);
     layout_rotate_range_quadrants(&span, 0, 0, 0, 0, origin_x_twice,
@@ -2747,6 +3045,60 @@ static void layout_record_positioned_range(LayoutContext *context,
         };
 }
 
+/* The code of the filter that applies the one `inner` names and then `ops`,
+   added to the document's table when new; `inner` when it is full. */
+static unsigned layout_intern_filter(LayoutDocument *layout, unsigned inner,
+                                     const uint16_t ops[STYLE_FILTER_OP_LIMIT])
+{
+    uint16_t list[STYLE_FILTER_OP_LIMIT] = {0};
+    size_t count = 0;
+    if (inner != 0 && inner <= layout->color_filter_count) {
+        memcpy(list, layout->color_filters[inner - 1u], sizeof(list));
+        while (count < STYLE_FILTER_OP_LIMIT && list[count] != 0) count++;
+    }
+    size_t held = count;
+    for (size_t i = 0; i < STYLE_FILTER_OP_LIMIT && ops[i] != 0
+             && count < STYLE_FILTER_OP_LIMIT; i++) {
+        if (style_filter_op_kind(ops[i]) != STYLE_FILTER_OPACITY
+            && !style_filter_op_is_identity(ops[i])) list[count++] = ops[i];
+    }
+    if (count == held) return inner;
+    for (size_t i = 0; i < layout->color_filter_count; i++) {
+        if (memcmp(layout->color_filters[i], list, sizeof(list)) == 0)
+            return (unsigned) i + 1u;
+    }
+    if (layout->color_filter_count == LAYOUT_COLOR_FILTER_LIMIT) return inner;
+    memcpy(layout->color_filters[layout->color_filter_count], list,
+           sizeof(list));
+    return (unsigned) ++layout->color_filter_count;
+}
+
+/* An element's filter over all it painted, its descendants' own filters
+   first. */
+static TILEFINCH_OUT_OF_LINE void apply_filter_span(
+    LayoutDocument *layout, size_t start, size_t end,
+    const uint16_t ops[STYLE_FILTER_OP_LIMIT])
+{
+    unsigned opacity = STYLE_FILTER_OP_ONE;
+    for (size_t i = 0; i < STYLE_FILTER_OP_LIMIT; i++) {
+        if (style_filter_op_kind(ops[i]) == STYLE_FILTER_OPACITY)
+            opacity = opacity * style_filter_op_amount(ops[i])
+                / STYLE_FILTER_OP_ONE;
+    }
+    unsigned inner = UINT_MAX, code = 0;
+    for (size_t i = start; i < end; i++) {
+        DrawCommand *command = &layout->commands[i];
+        if (inner != draw_command_filter_code(command)) {
+            inner = draw_command_filter_code(command);
+            code = layout_intern_filter(layout, inner, ops);
+        }
+        draw_command_set_filter_code(command, code);
+        if (opacity != STYLE_FILTER_OP_ONE)
+            command->opacity_scale = (uint16_t) (
+                command->opacity_scale * opacity / STYLE_FILTER_OP_ONE);
+    }
+}
+
 static bool apply_visual_span(LayoutContext *context, lxb_dom_node_t *node,
                         size_t command_start, size_t command_end, size_t link_start,
                         size_t control_start, const ComputedStyle *style,
@@ -2771,17 +3123,9 @@ static bool apply_visual_span(LayoutContext *context, lxb_dom_node_t *node,
             }
         }
     }
-    if (computed_style_filter_code(style) != STYLE_FILTER_NONE) {
-        for (size_t i = command_start; i < command_end; i++) {
-            draw_command_set_filter_code(
-                &layout->commands[i], computed_style_filter_code(style));
-            if (paint != NULL
-                && (paint->reserved & STYLE_PAINT_FILTER_LOW_AMOUNT) != 0) {
-                layout->commands[i].font_italic |=
-                    LAYOUT_COMMAND_FILTER_LOW_AMOUNT;
-            }
-        }
-    }
+    if (paint != NULL && paint->filter_ops[0] != 0)
+        apply_filter_span(layout, command_start, command_end,
+                          paint->filter_ops);
     if (blend_mode != STYLE_MIX_BLEND_NORMAL) {
         for (size_t i = command_start; i < command_end; i++) {
             draw_command_set_blend_mode(&layout->commands[i], blend_mode);

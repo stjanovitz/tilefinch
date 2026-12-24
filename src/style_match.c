@@ -853,7 +853,12 @@ bool style_attribute_identity_test_parse(const char *text, size_t length,
         }
         if (at == length) return false;
     } else {
-        while (at < length && !isspace((unsigned char) text[at])) at++;
+        /* `[class*=\ card-]`: an escaped space is part of the value. */
+        while (at < length && !isspace((unsigned char) text[at])) {
+            size_t end = text[at] == '\\'
+                ? skip_selector_identifier(text, length, at) : at + 1;
+            at = end > at ? end : at + 1;
+        }
     }
     size_t wanted_source_length = at - wanted_start;
     if (quote != 0) at++;
@@ -1492,9 +1497,45 @@ static const StyleFunctionalArgument *functional_argument_prepared(
 static bool selector_list_matches_node(
     const Stylesheet *sheet, lxb_dom_node_t *node,
     const char *text, size_t length, unsigned functional_depth,
+    const lxb_dom_node_t *scope);
+
+/* Whether `node` is under a scope's start with no limit in between
+   (STYLE_SCOPE_LIMIT_MARK). */
+__attribute__((noinline))
+static bool style_scope_limit_matches(
+    const Stylesheet *sheet, lxb_dom_node_t *node,
+    const char *text, size_t length, unsigned functional_depth,
+    const lxb_dom_node_t *scope)
+{
+    size_t start = sizeof(STYLE_SCOPE_LIMIT_MARK) - 1u;
+    size_t start_end = style_selector_list_option_end(text, length, start);
+    size_t limit = start_end + (start_end < length);
+    size_t limit_end = style_selector_list_option_end(text, length, limit);
+    unsigned depth = 0;
+    for (lxb_dom_node_t *at = node;
+         at != NULL && at->type == LXB_DOM_NODE_TYPE_ELEMENT
+             && depth < STYLE_RELATIVE_SELECTOR_DEPTH_LIMIT;
+         at = at->parent, depth++) {
+        if (!style_selector_cooperate_visit(sheet, at)) return false;
+        if (selector_list_matches_node(sheet, at, text + start,
+                start_end - start, functional_depth + 1u, scope)) return true;
+        if (selector_list_matches_node(sheet, at, text + limit,
+                limit_end - limit, functional_depth + 1u, scope)) return false;
+    }
+    return false;
+}
+
+static bool selector_list_matches_node(
+    const Stylesheet *sheet, lxb_dom_node_t *node,
+    const char *text, size_t length, unsigned functional_depth,
     const lxb_dom_node_t *scope)
 {
     if (functional_depth >= 8) return false;
+    if (length > sizeof(STYLE_SCOPE_LIMIT_MARK) - 1u
+        && memcmp(text, STYLE_SCOPE_LIMIT_MARK,
+                  sizeof(STYLE_SCOPE_LIMIT_MARK) - 1u) == 0)
+        return style_scope_limit_matches(sheet, node, text, length,
+                                         functional_depth, scope);
     const StyleFunctionalArgument *prepared =
         functional_argument_prepared(sheet, text, length);
     if (prepared != NULL) {
@@ -2118,7 +2159,8 @@ static bool compound_matches_depth(
             size_t end = at + 1;
             char quote = 0;
             while (end < length) {
-                if (quote != 0) { if (text[end] == quote) quote = 0; }
+                if (text[end] == '\\' && end + 1 < length) end++;
+                else if (quote != 0) { if (text[end] == quote) quote = 0; }
                 else if (text[end] == '\'' || text[end] == '"') quote = text[end];
                 else if (text[end] == ']') break;
                 end++;
@@ -2240,6 +2282,21 @@ static bool compound_matches_depth(
     return true;
 }
 
+bool style_selector_escaped(const char *text, size_t at)
+{
+    size_t digits = at;
+    if (isspace((unsigned char) text[at]))
+        while (digits != 0 && at - digits < 6u
+               && isxdigit((unsigned char) text[digits - 1])) digits--;
+    for (;;) {
+        size_t slash = digits;
+        while (slash != 0 && text[slash - 1] == '\\') slash--;
+        if (((digits - slash) & 1u) != 0) return true;
+        if (digits == at) return false;
+        digits = at;
+    }
+}
+
 /* In a shadow-root-scoped query the carrier stands for the root, a
    fragment: only a bare :scope compound matches it, and it has no
    ancestors or element features to match. */
@@ -2269,7 +2326,8 @@ static bool style_selector_matches_internal(const Stylesheet *sheet,
                && isspace((unsigned char) text[left - 1])) left--;
         if (left != 0 && (text[left - 1] == '>'
                           || text[left - 1] == '+'
-                          || text[left - 1] == '~')) {
+                          || text[left - 1] == '~')
+            && !style_selector_escaped(text, left - 1)) {
             split = left - 1;
             combinator = text[left - 1];
         } else {
@@ -2728,8 +2786,9 @@ bool style_rule_selector_matches_subject(
 {
     if (sheet == NULL || rule_index >= sheet->count) return false;
     const StyleRule *rule = &sheet->rules[rule_index];
-    if (!style_adopted_rule_in_scope(sheet, rule->order, rule->selector,
-                                     rule->selector_length, node, subject))
+    if (!style_adopted_rule_in_scope(sheet, rule->origin, rule->order,
+                                     rule->selector, rule->selector_length,
+                                     node, subject))
         return false;
     if (sheet->selector_program_ready
         && sheet->selector_program_offsets != NULL

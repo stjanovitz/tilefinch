@@ -1297,6 +1297,14 @@ JS_RT_GUARDED_NATIVE(static, js_element_geometry)(JSContext *context,
         inline_box.height = bottom - top;
         box = &inline_box;
     }
+    /* Hidden with an ancestor: known to have no box, so nothing is guessed
+       from its own authored size (a lazy loader took such pictures for
+       visible ones). */
+    bool undisplayed = box == NULL && !unknown && !viewport_root
+        && node != NULL && layout != NULL
+        && node->type == LXB_DOM_NODE_TYPE_ELEMENT
+        && js_rt_bridge_node_undisplayed(bridge, node);
+    if (undisplayed) unknown = true;
     int x = box == NULL ? 0 : box->x;
     int y = box == NULL ? unknown_y : box->y;
     LayoutScrollPlacement placement;
@@ -1319,8 +1327,8 @@ JS_RT_GUARDED_NATIVE(static, js_element_geometry)(JSContext *context,
             y += placement.dy;
         }
     } else for (lxb_dom_node_t *parent =
-             node == NULL || untransformed ? NULL : node->parent;
-         parent != NULL; parent = parent->parent) {
+             untransformed ? NULL : document_flat_parent(node);
+         parent != NULL; parent = document_flat_parent(parent)) {
         if (bridge != NULL && bridge->result != NULL) {
             bridge->result->geometry_ancestor_visits++;
         }
@@ -1347,6 +1355,7 @@ JS_RT_GUARDED_NATIVE(static, js_element_geometry)(JSContext *context,
                 layout, node, bridge->page_scroll_y, bridge->viewport_height);
     }
     y += viewport_dy;
+    if (undisplayed) x = y = 0;
     if (mode == -5 && argc >= 5 && bridge) {
         uint32_t from, to;
         if (!JS_IsNumber(argv[3]) || !JS_IsNumber(argv[4])) return JS_NULL;
@@ -1370,7 +1379,8 @@ JS_RT_GUARDED_NATIVE(static, js_element_geometry)(JSContext *context,
 #define SET_GEOMETRY(name, value) (values[GEOMETRY_##name] = (value))
     SET_GEOMETRY(x, x);
     SET_GEOMETRY(y, y);
-    SET_GEOMETRY(retained, box != NULL);
+    SET_GEOMETRY(retained,
+                 box != NULL || (undisplayed && !fragments_requested));
     SET_GEOMETRY(
         authoritative,
         unknown || (fragments_requested && box == NULL
@@ -1447,7 +1457,8 @@ JS_RT_GUARDED_NATIVE(static, js_element_geometry)(JSContext *context,
            The runtime can also run without a layout owner (unit/worker
            contexts); those still get their initial notification. */
         SET_GEOMETRY(inRoot, layout == NULL && !unknown && bridge != NULL
-                     && bridge->expect_navigation_layout ? -1 : in_root);
+                     && bridge->expect_navigation_layout ? -1
+                     : in_root && !undisplayed);
     }
 #undef SET_GEOMETRY
     /* getBoundingClientRect passes its own array to refill, indexed in
@@ -1545,9 +1556,10 @@ static bool frame_realm_prepare(JSContext *caller, ScriptRuntime *host,
         JS_Throw(caller, JS_GetException(realm));
         return false;
     }
-    /* The new ArrayBuffer intrinsics exist now and no author code has run
-       in this realm since they were created. */
-    if (!js_wasm_guard_buffer_transfer(realm)) {
+    /* The new ArrayBuffer and string intrinsics exist now and no author
+       code has run in this realm since they were created. */
+    if (!js_wasm_guard_buffer_transfer(realm)
+        || !js_collation_install(realm)) {
         host->frame_realms[slot].intrinsic_state = 3;
         JS_RetireContext(realm);
         JS_Throw(caller, JS_GetException(realm));
@@ -3421,6 +3433,8 @@ static const JsRtNative runtime_natives_first[] = {
       JS_RT_NATIVE_TRANSIENT },
     { "__tilefinchConstructedSheetText",
       js_dom_constructed_sheet_text, 2, JS_RT_NATIVE_TRANSIENT },
+    { "__tilefinchSheetDisabled",
+      js_dom_sheet_disabled, 3, JS_RT_NATIVE_TRANSIENT },
     { "__tilefinchSheetRevision",
       js_dom_sheet_revision, 1, JS_RT_NATIVE_TRANSIENT },
     { "__tilefinchCssStatementEnds",
@@ -3476,7 +3490,7 @@ static const JsRtNative runtime_natives_first[] = {
     { "__tilefinchNodeType", js_dom_node_type, 1, 0 },
     { "__tilefinchDescendants", js_dom_descendants, 2, 0 },
     { "__tilefinchCustomElementCandidates",
-      js_dom_custom_element_candidates, 2, 0 },
+      js_dom_custom_element_candidates, 3, 0 },
     { "__tilefinchTraverse", js_dom_traverse, 4, 0 },
     { "__tilefinchObserveParserInsertions",
       js_dom_observe_parser_insertions, 1, 0 },
@@ -3588,6 +3602,8 @@ static const JsRtNative runtime_natives_third[] = {
     { "__tilefinchCryptoDigest", js_rt_crypto_digest, 3, 0 },
     { "__tilefinchCryptoKey", js_rt_crypto_key, 1, JS_RT_NATIVE_TRANSIENT },
     { "__tilefinchCryptoRun", js_rt_crypto_run, 6, JS_RT_NATIVE_TRANSIENT },
+    { "__tilefinchReadDataURL", js_rt_data_url_read, 1,
+      JS_RT_NATIVE_TRANSIENT },
     { "__tilefinchVerifyResourceIntegrity",
       js_rt_resource_integrity_verify, 2, 0 },
     { "__tilefinchBase64EncodeBytes", js_rt_base64_encode_bytes, 1, 0 },

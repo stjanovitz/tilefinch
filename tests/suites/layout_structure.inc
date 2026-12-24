@@ -2259,7 +2259,8 @@ static int test_control_text_visual_order(Budget *budget)
     CHECK(latin != NULL && latin->width == 200
           && layout_bidi_command_for_index(
                  &layout, (size_t) (latin - layout.commands)) == NULL);
-    const DrawCommand *mask = text_command(&layout, "********");
+    const DrawCommand *mask = text_command(
+        &layout, "\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2");
     CHECK(mask != NULL
           && layout_bidi_command_for_index(
                  &layout, (size_t) (mask - layout.commands)) == NULL);
@@ -2495,7 +2496,7 @@ static int test_font_publication_style_reuse(Budget *budget)
 {
     static const char page[] = "<!doctype html><style>"
         "#plain{color:#123456;width:50px}"
-        "#metric{font:20px serif;width:20ch}"
+        "#metric{font:20px Georgia;width:20ch}"
         "#child{width:inherit}</style><body><div id=plain>Plain</div>"
         "<div id=metric><span id=child>Metric</span></div></body>";
     PocDocument document = {0};
@@ -3240,7 +3241,7 @@ static int test_css_table_implicit_row(Budget *budget)
         "max-width:410px}.icon,.copy{display:table-cell}.icon{width:56px;"
         "height:40px}.copy{font-size:19px;line-height:25px}"
         ".search{display:table;width:432px}.entry{display:block}"
-        ".entry input{display:block;width:100%;height:50px}"
+        ".entry input{display:block;width:100%;height:50px;box-sizing:border-box}"
         ".submit{display:table-cell;width:1%}.submit button{display:block;"
         "width:50px;height:50px}"
         ".plain-search{width:432px}.plain-entry,.plain-submit{display:table-cell}"
@@ -3978,24 +3979,24 @@ static int test_table_and_control_ua_box_models(Budget *budget)
           && table_style.box_sizing_border_box
           && table_box->width == 480 && layout.scroll_width == 480
           && input_style.has_width && input_style.width_percent
-          && input_style.box_sizing_border_box
+          && !input_style.box_sizing_border_box
           && input_style.border.left == 2 && input_style.padding.left == 2
           && label != NULL && input_control != NULL
           && input_control->y > label->y
-          && input_control->x == 24 && input_control->width == 432
-          && size_control != NULL && size_control->width == 257
+          && input_control->x == 20 && input_control->width == 440
+          && size_control != NULL && size_control->width == 258
           && submit_control != NULL);
     /* A push button is as wide as a <button> with the same label: its
        measured text at the 13.33px control font plus 1px 6px padding and
        2px borders (Chromium: 58.25px). Its content box is one 1.15em line
-       of the control font (21px tall, as in Chromium); the text field keeps
-       its font-size content box (14 + 6). */
+       of the control font (21px tall, as in Chromium); so is the text
+       field's (15 + 2px padding + 4px borders). */
     const LayoutNodeBox *button_box = layout_box_for_node(
         &layout, find_id(root, "search-button"));
     CHECK(button_box != NULL
           && submit_control->width == button_box->width
           && submit_control->height == 21
-          && input_control->height == 20);
+          && input_control->height == 21);
     layout_destroy(&layout);
     stylesheet_destroy(&sheet);
     document_destroy(&document);
@@ -5827,7 +5828,7 @@ static int test_modern_mobile_css_interaction_and_presentation(Budget *budget)
         "textarea{display:block;width:100px;height:40px;resize:both}"
         "@supports (translate:10px 20px) and (rotate:90deg) and "
         "(scale:2){#support{width:37px}}"
-        "@supports (rotate:45deg){#unsupported{display:none}}"
+        "@supports (rotate:45px){#unsupported{display:none}}"
         "</style><div id=policy><span id=child>CHILD</span></div>"
         "<div id=transform>TURN</div><div id=transform-list></div>"
         "<div id=transform-matrix></div><div id=transform-rejected></div>"
@@ -5938,7 +5939,7 @@ static int test_modern_mobile_css_interaction_and_presentation(Budget *budget)
           && stylesheet_supports_matches(
                  &sheet, "(text-wrap:balance) and (isolation:isolate)",
                  strlen("(text-wrap:balance) and (isolation:isolate)"))
-          && !stylesheet_supports_matches(
+          && stylesheet_supports_matches(
                  &sheet, "(rotate:45deg)", strlen("(rotate:45deg)")));
     CHECK(layout_build(&layout, budget, &document, &sheet,
                        NULL, NULL, 480));

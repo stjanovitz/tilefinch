@@ -18,10 +18,11 @@ typedef struct TilefinchGlyphProvider TilefinchGlyphProvider;
 #define TILEFINCH_BITMAP_FONT_SCALE_LIMIT 32
 #define TILEFINCH_WEB_FONT_FAMILY_LIMIT 8
 #define TILEFINCH_WEB_FONT_WEIGHT_LIMIT 6
-#define TILEFINCH_FONT_SYNTHETIC_WEIGHT 550u
-#define TILEFINCH_FONT_BOLD_FACE_WEIGHT 650u
-#define TILEFINCH_WEB_FONT_FAMILY_STRIDE 6
-#define TILEFINCH_WEB_FONT_BASE 16
+/* From here text uses the bold face, or synthetic emboldening without one:
+   CSS weight matching paints 600 bold when a family has only 400 and 700. */
+#define TILEFINCH_FONT_BOLD_FACE_WEIGHT 550u
+#define TILEFINCH_WEB_FONT_FAMILY_STRIDE 7
+#define TILEFINCH_WEB_FONT_BASE 8
 #define TILEFINCH_WEB_FONT_GLYPH_PIXEL_LIMIT (64u * 1024u)
 
 typedef enum {
@@ -49,9 +50,15 @@ enum {
     FONT_HUMANIST_SANS,
     /* Modern system stacks reuse the metric sans outlines with their own
        bounded Latin advances; no additional font data is retained. */
-    FONT_SYSTEM_SANS
+    FONT_SYSTEM_SANS,
+    /* `serif` and Times stacks: the serif outlines at the size and advances
+       of that narrower face. FONT_SERIF is the wider Georgia. */
+    FONT_METRIC_SERIF
 };
 
+_Static_assert(FONT_METRIC_SERIF < TILEFINCH_WEB_FONT_FAMILY_STRIDE
+                   && FONT_METRIC_SERIF < TILEFINCH_WEB_FONT_BASE,
+               "every built-in family can stand in for a web font");
 _Static_assert(TILEFINCH_WEB_FONT_BASE
                    + TILEFINCH_WEB_FONT_FAMILY_LIMIT
                      * TILEFINCH_WEB_FONT_FAMILY_STRIDE
@@ -222,6 +229,12 @@ void font_set_destroy(FontSet *fonts);
 const FontFace *font_set_face(const FontSet *fonts, FontFamily family);
 const FontFace *font_set_face_style(const FontSet *fonts, FontFamily family,
                                     bool italic);
+/* The application's font set, for text inside pictures: SVG decoding has no
+   page to take one from. The set is borrowed until it is withdrawn;
+   font_set_destroy withdraws it too. */
+void font_set_publish(const FontSet *fonts);
+void font_set_withdraw(const FontSet *fonts);
+const FontSet *font_set_published(void);
 const FontFace *font_set_face_variant(const FontSet *fonts, FontFamily family,
                                       bool italic, bool bold);
 bool font_set_face_is_bold(const FontSet *fonts, const FontFace *face);
@@ -291,8 +304,15 @@ int font_line_height(const FontFace *face, int pixel_height);
 int font_line_height_at_size(const FontFace *face, int pixel_height_fixed);
 int font_line_height_fixed_at_size(const FontFace *face,
                                    int pixel_height_fixed);
+/* CSS `line-height: normal` for text of `family` drawn with `face`. */
+int font_normal_line_height_fixed(const FontFace *face, FontFamily family,
+                                  int pixel_height_fixed);
 int font_ascent(const FontFace *face, int pixel_height);
 int font_ascent_at_size(const FontFace *face, int pixel_height_fixed);
+/* An inline box's content area: ascent and descent, each rounded to a
+   pixel. False without scalable metrics. */
+bool font_content_area_at_size(const FontFace *face, int pixel_height_fixed,
+                               int *ascent, int *height);
 /* Returns the baseline relative to the top of a used line box, including
    bounded CSS half-leading for an explicit used line-height. */
 int font_line_baseline(const FontFace *face, int pixel_height,
@@ -321,8 +341,17 @@ bool font_glyph_load_at_size(const FontFace *face, unsigned codepoint,
                              FontGlyph *glyph);
 /* Optional cold-raster horizontal ink fitting for trusted platform faces.
    Profiles 1/2/3 are qualified humanist regular/bold/italic; 0 is unchanged.
-   Other profiles, non-2048 em faces and authored FreeType faces decline it.
-   Native advances and kerning are never changed. */
+   Non-2048 em faces and authored FreeType faces decline it. Native advances
+   and kerning are never changed by those three. FONT_FIT_* fit a whole
+   application face to another's proportions, advances included. */
+enum {
+    FONT_FIT_SERIF = 4,
+    FONT_FIT_METRIC_SERIF,
+    FONT_FIT_METRIC_SERIF_BOLD,
+    FONT_FIT_MONOSPACE
+};
+/* The fit `family` text is drawn with, or zero. */
+unsigned font_family_fit(FontFamily family, bool bold);
 bool font_glyph_load_at_size_profile(const FontFace *face, unsigned codepoint,
                                     int pixel_height_fixed, bool bold,
                                     unsigned humanist_profile,

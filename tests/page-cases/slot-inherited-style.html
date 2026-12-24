@@ -1,0 +1,5 @@
+<!doctype html><meta name=viewport content="width=device-width"><style>body{margin:0;font:16px Arial}x-a{display:block}</style>
+<x-a id=a><span id=s>ab</span></x-a><x-a id=b><span id=t>ab</span></x-a><x-a id=c><span id=u>abcdefghij klm</span></x-a><x-a id=d>text</x-a>
+<script>customElements.define('x-a',class extends HTMLElement{constructor(){super();this.attachShadow({mode:'open'}).innerHTML='<style>.w{display:inline-flex;background:#ddd}.f{display:flex}.g{display:grid;grid-template-columns:auto 1fr;background:#eee}</style><div class=w><div class=f><slot></slot></div></div><div class=g><b class=k><slot name=z></slot></b><i>x</i></div>'}});
+var L=[];function m(n){['a','b','c','d'].forEach(function(i){var s=document.getElementById(i).shadowRoot;L.push(n+i+' = '+[s.querySelector('.w').offsetWidth,s.querySelector('.f').offsetWidth,s.querySelector('.k').offsetWidth])})}
+m(0);s.textContent='abcdefgh';m(1);t.style.width='90px';t.style.display='inline-block';u.textContent='a';m(2);d.firstChild.data='some longer text';m(3);s.style.fontSize='30px';m(4);t.slot='z';m(5);t.textContent='zzzzzzzzzzzzzzzzzz';t.style.width='';m(6);u.remove();m(7);R=L.join('\n')</script>

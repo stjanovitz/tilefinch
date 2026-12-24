@@ -1,0 +1,3 @@
+<!doctype html><meta name=viewport content="width=device-width"><style>.n{appearance:none;background:none}.r{color:red}</style>
+<button>a</button><button class=r>a</button><button class=n>a</button><button style="background:#06c">a</button><input><input class=n><textarea></textarea><select><option>1</select><input type=submit><button disabled>x</button><input disabled><fieldset>x</fieldset>
+<script>R=[].map.call(document.querySelectorAll('button,input,select,textarea,fieldset'),function(e){var s=getComputedStyle(e);return [e.tagName,s.borderTopColor,s.borderTopWidth,s.borderTopStyle,s.backgroundColor,s.color,s.borderTopLeftRadius,s.opacity].join(' ')}).join('\n')</script>

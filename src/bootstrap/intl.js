@@ -13,6 +13,8 @@
   const { TypeError, RangeError, WeakMap, Array, Date, claimHooks } =
     globalThis.__tilefinchEventInterfaces;
   const publish = claimHooks?.();
+  const collationSettings = globalThis.__tilefinchCollationSettings,
+    collationCompare = globalThis.__tilefinchCollationCompare;
   if (globalThis.Intl === undefined) {
     const localeTag = (value) =>
       String(value === undefined ? "en-US" : value).replace(/_/g, "-");
@@ -711,73 +713,56 @@
           throw new RangeError("Invalid language tag");
         return text;
       },
-      supportedLocales = (locales) =>
-        (Array.isArray(locales) ? locales : [locales])
-          .filter((value) => value !== undefined)
-          .map(canonicalLocale);
-    class TilefinchCollator {
-      constructor(locales, options = {}) {
-        this.locale = canonicalLocale(
-          Array.isArray(locales) ? locales[0] : locales,
+      /* CanonicalizeLocaleList: a tag, an Intl.Locale, or a list of them,
+         which any other object is by its length. */
+      supportedLocales = (locales) => {
+        if (locales === undefined) return [];
+        const single =
+          locales === null ||
+          typeof locales === "string" ||
+          (locales.length === undefined &&
+            typeof locales.language === "string");
+        return (single
+          ? [locales]
+          : /* A hole is no locale. */
+            Array.prototype.filter.call(locales, () => true)
+        ).map(
+          (value) => {
+            if (
+              value === null ||
+              (typeof value !== "string" && typeof value !== "object")
+            )
+              throw new TypeError("Incorrect locale information provided");
+            return canonicalLocale(value);
+          },
         );
-        this.usage = options.usage === "search" ? "search" : "sort";
-        this.sensitivity = ["base", "accent", "case", "variant"].includes(
-          options.sensitivity,
-        )
-          ? options.sensitivity
-          : "variant";
-        this.ignorePunctuation = !!options.ignorePunctuation;
-        this.numeric = !!options.numeric;
-        this.caseFirst = ["upper", "lower", "false"].includes(options.caseFirst)
-          ? options.caseFirst
-          : "false";
+      };
+    /* The sort settings are bits js_collation.c assigns; it also orders the
+       strings, as it does for String.prototype.localeCompare. */
+    class TilefinchCollator {
+      constructor(locales, options) {
+        this._settings = collationSettings(locales, options);
+        this.locale = supportedLocales(locales)[0] || "en-US";
         this._boundCompare = null;
       }
       get compare() {
-        if (!this._boundCompare)
-          this._boundCompare = (left, right) => this._compare(left, right);
+        if (!this._boundCompare) {
+          const settings = this._settings;
+          this._boundCompare = (left, right) =>
+            collationCompare(left, right, settings);
+        }
         return this._boundCompare;
       }
-      _fold(value) {
-        let text = String(value);
-        if (this.sensitivity === "base" || this.sensitivity === "case")
-          text = text.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-        if (this.sensitivity === "base" || this.sensitivity === "accent")
-          text = text.toLowerCase();
-        if (this.ignorePunctuation)
-          text = text.replace(/[\s!"#$%&'()*+,./:;<=>?@[\\\]^_`{|}~-]+/g, "");
-        return text;
-      }
-      _compare(left, right) {
-        const a = this._fold(left),
-          b = this._fold(right);
-        if (a === b) return 0;
-        if (this.numeric) {
-          const aa = a.match(/\d+|\D+/g) || [],
-            bb = b.match(/\d+|\D+/g) || [],
-            length = Math.min(aa.length, bb.length);
-          for (let at = 0; at < length; at++) {
-            if (aa[at] === bb[at]) continue;
-            if (/^\d+$/.test(aa[at]) && /^\d+$/.test(bb[at])) {
-              const av = Number(aa[at]),
-                bv = Number(bb[at]);
-              if (av !== bv) return av < bv ? -1 : 1;
-            }
-            return aa[at] < bb[at] ? -1 : 1;
-          }
-          if (aa.length !== bb.length) return aa.length < bb.length ? -1 : 1;
-        }
-        return a < b ? -1 : 1;
-      }
       resolvedOptions() {
+        const settings = this._settings;
         return {
           locale: this.locale,
-          usage: this.usage,
-          sensitivity: this.sensitivity,
-          ignorePunctuation: this.ignorePunctuation,
+          usage: settings & 64 ? "search" : "sort",
+          sensitivity: ["variant", "accent", "case", "base"][settings & 3],
+          ignorePunctuation: (settings & 32) !== 0,
           collation: "default",
-          numeric: this.numeric,
-          caseFirst: this.caseFirst,
+          numeric: (settings & 4) !== 0,
+          caseFirst: settings & 16 ? "upper" : settings & 8 ? "lower" : "false",
         };
       }
       static supportedLocalesOf(locales) {
@@ -848,22 +833,25 @@
             this.numeric === "auto" ? auto[name]?.[String(number)] : undefined;
           if (automatic !== undefined) return automatic;
           const magnitude = Math.abs(number),
+            plural = magnitude === 1 ? "" : "s",
+            /* CLDR: narrow joins the number, short abbreviates. */
+            short = {
+              second: ["s", " sec."],
+              minute: ["m", " min."],
+              hour: ["h", " hr."],
+              day: ["d", " day" + plural],
+              week: ["w", " wk."],
+              month: ["mo", " mo."],
+              quarter: ["q", " qtr" + plural + "."],
+              year: ["y", " yr."],
+            }[name],
             label =
-              this.style === "narrow"
-                ? {
-                    second: "s",
-                    minute: "m",
-                    hour: "h",
-                    day: "d",
-                    week: "w",
-                    month: "mo",
-                    quarter: "q",
-                    year: "y",
-                  }[name]
-                : name + (magnitude === 1 ? "" : "s");
+              this.style === "long"
+                ? " " + name + plural
+                : short[this.style === "narrow" ? 0 : 1];
           return number < 0
-            ? magnitude + " " + label + " ago"
-            : "in " + magnitude + " " + label;
+            ? magnitude + label + " ago"
+            : "in " + magnitude + label;
         }
         formatToParts(value, unit) {
           const text = this.format(value, unit),
@@ -875,7 +863,7 @@
                 { type: "literal", value: text.slice(0, at) },
                 { type: "integer", value: number, unit: units[String(unit)] },
                 { type: "literal", value: text.slice(at + number.length) },
-              ];
+              ].filter((part) => part.value !== "");
         }
         resolvedOptions() {
           return {

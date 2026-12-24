@@ -182,12 +182,12 @@ static int test_ua_body_spacing(Budget *budget)
     } ua_blocks[] = {
         {"ua-p", "UA-P", 16, 16},
         {"ua-p-large", "UA-P-LARGE", 20, 20},
-        {"ua-h1", "UA-H1", 19, 19},
-        {"ua-h2", "UA-H2", 17, 17},
-        {"ua-h3", "UA-H3", 20, 20},
-        {"ua-h4", "UA-H4", 0, 0},
-        {"ua-h5", "UA-H5", 0, 0},
-        {"ua-h6", "UA-H6", 0, 0},
+        {"ua-h1", "UA-H1", 21, 21},
+        {"ua-h2", "UA-H2", 20, 20},
+        {"ua-h3", "UA-H3", 19, 19},
+        {"ua-h4", "UA-H4", 21, 21},
+        {"ua-h5", "UA-H5", 22, 22},
+        {"ua-h6", "UA-H6", 25, 25},
         {"resized-h1", "RESIZED", 16, 16},
         {"reset-h1", "RESET", 0, 0}
     };
@@ -234,7 +234,8 @@ static int test_ua_body_spacing(Budget *budget)
     CHECK(budget->current == 0);
 
     static const char zero_margin_page[] =
-        "<!doctype html><style>#physical{border-top-width:4px;"
+        "<!doctype html><style>#physical{border-style:solid;"
+        "border-top-width:4px;"
         "border-right-width:3px;border-bottom-width:2px;"
         "border-left-width:1px;border-top-color:#123456}"
         "#author-form{margin:0}</style>"
@@ -1616,10 +1617,10 @@ static int test_table_column_and_rowspan_construction(Budget *budget)
     CHECK(grid_box != NULL && grid_box->width == 300
           && first_box != NULL && second_box != NULL
           && span_box != NULL && span_box->width >= 80
-          && b_box != NULL && b_box->x == span_box->x + span_box->width
+          && b_box != NULL && b_box->x == span_box->x + span_box->width + 2
           && c_box != NULL && c_box->width >= 60
           && wide_box != NULL && wide_box->x == b_box->x
-          && wide_box->width == b_box->width + c_box->width
+          && wide_box->width == b_box->width + 2 + c_box->width
           && second_box->y >= first_box->y + first_box->height
           && caption_box != NULL
           && caption_box->y >= second_box->y + second_box->height
@@ -1677,7 +1678,9 @@ static int test_flex_percentage_image_minimum(Budget *budget)
     return 0;
 }
 
-static int test_flex_definite_replaced_auto_minimum(Budget *budget)
+/* An inline SVG is clipped by default, so its declared width is no automatic
+   minimum: a row too small for it shrinks it, as Chromium does. */
+static int test_flex_definite_svg_shrinks(Budget *budget)
 {
     static const char page[] =
         "<!doctype html><style>body{margin:0}button{display:flex;"
@@ -1698,7 +1701,8 @@ static int test_flex_definite_replaced_auto_minimum(Budget *budget)
     const LayoutNodeBox *icon = layout_box_for_node(
         &layout, find_id(root, "icon"));
     CHECK(button != NULL && button->width == 42
-          && icon != NULL && icon->width == 24 && icon->height == 24);
+          && icon != NULL && icon->x == 16
+          && icon->width == 10 && icon->height == 24);
     layout_destroy(&layout);
     stylesheet_destroy(&sheet);
     document_destroy(&document);
@@ -2040,6 +2044,98 @@ static int test_reuse_image_load_in_place(Budget *budget)
         stylesheet_destroy(&sheet);
         document_destroy(&document);
     }
+    CHECK(budget->current == 0);
+    return 0;
+}
+
+/* A slotted image that loads changes the width of the boxes around its slot,
+   which are not its light ancestors. */
+static int test_reuse_slotted_image_load(Budget *budget)
+{
+    static const char html[] =
+        "<!doctype html><style>body{margin:0}</style><body>"
+        "<div id=host><img id=a slot=s><div id=tree><div style='float:left' id=float>"
+        "<slot name=s></slot></div></div></div>";
+    PocDocument document = {0};
+    Stylesheet sheet = {0};
+    LayoutDocument layout = {0};
+    ViewportContext viewport;
+    CHECK(document_parse(&document, budget, html, sizeof(html) - 1, 19)
+        && viewport_context_init(&viewport, 480, 272, 480, 272)
+        && stylesheet_build_context(&sheet, budget, &document, &viewport));
+    lxb_dom_node_t *root = lxb_dom_interface_node(document.html);
+    lxb_dom_node_t *host = find_id(root, "host");
+    lxb_dom_node_t *slot = find_id(root, "float")->first_child;
+    CHECK(document_mark_shadow_carrier(find_id(root, "tree"))
+        && document_flat_slot_above(find_id(root, "a")) == slot
+        && document_flat_slot_above(slot) == NULL
+        && document_flat_slot_above(host) == NULL);
+    static unsigned char pixel[4] = {0xff, 0xff, 0xff, 0xff};
+    ImageResource items[1] = {{.node = find_id(root, "a")}};
+    ImageResources images = {.items = items, .count = 1};
+    LayoutReuseCache *reuse = layout_reuse_cache_create(budget);
+    CHECK(reuse != NULL);
+    layout_reuse_cache_update_images(reuse, &images);
+    CHECK(layout_build_context_reuse(&layout, budget, &document, &sheet,
+        NULL, &images, &viewport, reuse));
+    layout_destroy(&layout);
+    items[0].pixels = pixel;
+    items[0].width = 40;
+    items[0].height = 20;
+    layout_reuse_cache_update_images(reuse, &images);
+    CHECK(layout_build_context_reuse(&layout, budget, &document, &sheet,
+        NULL, &images, &viewport, reuse));
+    const LayoutNodeBox *box = layout_box_for_node(
+        &layout, find_id(root, "float"));
+    if (box == NULL || box->width != 40)
+        fprintf(stderr, "slotted image: %d wide\n",
+                box == NULL ? -1 : box->width);
+    CHECK(box != NULL && box->width == 40);
+    layout_destroy(&layout);
+    layout_reuse_cache_destroy(reuse);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    CHECK(budget->current == 0);
+    return 0;
+}
+
+/* An <svg> takes its viewBox's ratio before its picture is drawn: with an
+   empty box, no look for pictures near the reader would find it. */
+static int test_undrawn_svg_size(Budget *budget)
+{
+    static const char html[] =
+        "<!doctype html><style>body{margin:0}svg{display:block}</style><body>"
+        "<svg id=a viewBox='0 0 20 10'></svg>"
+        "<div style='width:40px'><svg id=b viewBox='0,0,20,10'></svg></div>"
+        "<svg id=c viewBox='0 0 20 10' style='height:30px'></svg>"
+        "<svg id=d viewBox='0 0 20'></svg>";
+    static const struct { const char *id; int width, height; } sizes[] = {
+        {"a", 480, 240}, {"b", 40, 20}, {"c", 60, 30}
+    };
+    PocDocument document = {0};
+    Stylesheet sheet = {0};
+    LayoutDocument layout = {0};
+    ViewportContext viewport;
+    CHECK(document_parse(&document, budget, html, sizeof(html) - 1, 19)
+        && viewport_context_init(&viewport, 480, 272, 480, 272)
+        && stylesheet_build_context(&sheet, budget, &document, &viewport)
+        && layout_build_context(&layout, budget, &document, &sheet, NULL,
+                                NULL, &viewport));
+    lxb_dom_node_t *root = lxb_dom_interface_node(document.html);
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        const LayoutNodeBox *box = layout_box_for_node(
+            &layout, find_id(root, sizes[i].id));
+        if (box == NULL || box->content_width != sizes[i].width
+            || box->height != sizes[i].height) {
+            fprintf(stderr, "undrawn svg %s: %dx%d\n", sizes[i].id,
+                    box == NULL ? -1 : box->content_width,
+                    box == NULL ? -1 : box->height);
+            CHECK(false);
+        }
+    }
+    layout_destroy(&layout);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
     CHECK(budget->current == 0);
     return 0;
 }
@@ -2574,9 +2670,9 @@ static int test_intrinsic_keywords_line_clamp_and_content_visibility(
         "<div id=legacy><span id=legacy-a>A</span><span>B</span></div>"
         "<div id=prefixed><span>PREFIXED</span></div>"
         "<span id=text-fill>FILL</span>"
-        "<div id=hidden><span>HIDDEN-CONTENT</span></div>"
+        "<div id=hidden><span>HIDDEN_CONTENT</span></div>"
         "<div id=intrinsic><span>INTRINSIC-CONTENT</span></div>"
-        "<div id=auto><span>AUTO-CONTENT</span></div>"
+        "<div id=auto><span>AUTO_CONTENT</span></div>"
         "</body>";
     PocDocument document = {0};
     Stylesheet sheet = {0};
@@ -2630,11 +2726,11 @@ static int test_intrinsic_keywords_line_clamp_and_content_visibility(
         const DrawCommand *command = &layout.commands[i];
         if (command->type != DRAW_TEXT || command->text == NULL) continue;
         if (command->text_length == 14
-            && memcmp(command->text, "HIDDEN-CONTENT", 14) == 0) {
+            && memcmp(command->text, "HIDDEN_CONTENT", 14) == 0) {
             hidden_text = true;
         }
         if (command->text_length == 12
-            && memcmp(command->text, "AUTO-CONTENT", 12) == 0) {
+            && memcmp(command->text, "AUTO_CONTENT", 12) == 0) {
             auto_text = true;
         }
         if (command->text_length == 3
@@ -2951,7 +3047,8 @@ static int test_flex_overlay_used_size_and_paint_order(Budget *budget)
     ComputedStyle em = style_for_node(&sheet, find_id(root, "em"), NULL);
     CHECK(hero_box != NULL && asset_box != NULL && content_box != NULL
           && hero_box->height == 100
-          && asset_box->x == hero_box->x && asset_box->y == hero_box->y
+          /* Automatic insets: the content box's corner, below the padding. */
+          && asset_box->x == hero_box->x && asset_box->y == hero_box->y + 20
           && asset_box->width == 160 && asset_box->height == 100
           && content_box->height == 80
           && percent.line_height == 40 && em.line_height == 40);
@@ -5849,6 +5946,24 @@ static int test_stylesheet_append_matches_rebuild(Budget *budget)
     CHECK(commands_equal(&retained, &reference));
     layout_destroy(&reference);
     layout_destroy(&retained);
+    /* In front of an empty last <style>, which starts where the new rules
+       do: no rule moves, but the source takes its place in the list. */
+    lxb_dom_node_t *empty = insert_style_element(&document, body, NULL, "");
+    CHECK(empty != NULL && stylesheet_append_style_elements_tracked(
+        &appended, &empty, 1, &document.content_security_policy, 4, &result));
+    stylesheet_append_result_release(&appended, &result);
+    lxb_dom_node_t *last = insert_style_element(
+        &document, body, empty, "p.z{color:#121212}");
+    CHECK(last != NULL && stylesheet_append_style_elements_tracked(
+        &appended, &last, 1, &document.content_security_policy, 4, &result));
+    stylesheet_append_result_release(&appended, &result);
+    stylesheet_destroy(&rebuilt);
+    CHECK(stylesheet_build_context(&rebuilt, budget, &document, &viewport));
+    CHECK(rebuilt.style_source_count == 6 && appended.style_source_count == 6);
+    for (size_t i = 0; i < 6; i++)
+        CHECK(appended.style_source_nodes[i] == rebuilt.style_source_nodes[i]
+            && appended.style_source_first_order[i]
+                   == rebuilt.style_source_first_order[i]);
     layout_reuse_cache_destroy(reuse);
     stylesheet_destroy(&rebuilt);
     stylesheet_destroy(&appended);

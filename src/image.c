@@ -29,6 +29,7 @@
 #include "style_paint_internal.h"
 #include "style_cache_internal.h"
 #include "diagnostic_trace.h"
+#include "tilefinch_compiler.h"
 #include "tilefinch_test_faults.h"
 
 #include <lexbor/html/serialize.h>
@@ -92,11 +93,17 @@ static void image_trace(const char *reason, const char *source,
 #define INLINE_SVG_USE_DEPTH_LIMIT 8u
 #define INLINE_SVG_EXPANSION_NODE_LIMIT 512u
 #define INLINE_SVG_STYLE_DEPTH_LIMIT 48u
+/* A power of two: a slot per ancestor, by address. */
+#define INLINE_SVG_PLAIN_ANCESTORS 32u
+#define INLINE_SVG_OUTER_ANCESTORS 64u
 #define INLINE_SVG_STYLE_NODE_LIMIT 2048u
 #define EXTERNAL_SVG_SYMBOL_LIMIT (64u * 1024u)
 #define EXTERNAL_SVG_SYMBOL_ID_LIMIT 96u
 #define EXTERNAL_SVG_SYMBOL_TAG_LIMIT 4096u
 #define EXTERNAL_SVG_SPRITE_FETCH_LIMIT (768u * 1024u)
+/* Distinct sprite files one image pass fetches. Some sites keep one icon to
+   a file. */
+#define EXTERNAL_SVG_SPRITE_SOURCE_LIMIT 16u
 #define IMAGE_DATA_URL_SOURCE_LIMIT (256u * 1024u)
 #define IMAGE_TRAVERSAL_PENDING_LIMIT 2048u
 #define IMAGE_TRAVERSAL_NODE_LIMIT 65536u
@@ -237,6 +244,11 @@ typedef struct {
     uint64_t refresh_document_generation;
     uint64_t refresh_stylesheet_generation;
     uint64_t refresh_container_generation;
+    /* Elements that hand no SVG presentation value to an icon below them,
+       themselves or from above; valid for the two generations beside it. */
+    const lxb_dom_node_t *svg_plain_ancestors[INLINE_SVG_PLAIN_ANCESTORS];
+    uint64_t svg_plain_document_generation;
+    uint64_t svg_plain_stylesheet_generation;
     PendingImageFetch pending[IMAGE_FETCH_CONCURRENCY];
     ImageOriginHealth unhealthy_origins[
         IMAGE_FETCH_UNHEALTHY_ORIGIN_LIMIT];
@@ -244,7 +256,7 @@ typedef struct {
     size_t pending_count;
     size_t pending_reserved_bytes;
     size_t external_svg_sprite_attempts;
-    uint64_t external_svg_sprite_sources[4];
+    uint64_t external_svg_sprite_sources[EXTERNAL_SVG_SPRITE_SOURCE_LIMIT];
     /* Symbol tags of the sprite whose siblings are being materialized. */
     const struct ExternalSvgSymbolIndex *external_svg_symbols;
     double deadline_ms;
@@ -2113,6 +2125,53 @@ static const ImageResource *image_preview_svg_lender(
     return NULL;
 }
 
+typedef struct {
+    const ComputedStyle *style;
+    size_t raster_limit;
+    int viewport_width;
+    /* The size display retargeting may grow the raster to. */
+    int full_width;
+    int full_height;
+} InlineSvgOversize;
+
+/* An icon exported at 1000x1000 and drawn at 20px: its attributes give a
+   raster past the limit, so take one the size CSS gives it, or no wider than
+   the page. Its natural size stays, and display retargeting draws it again
+   at the painted size. */
+static bool inline_svg_oversize_target(void *opaque, int source_width,
+                                       int source_height, bool painted,
+                                       int *width, int *height)
+{
+    InlineSvgOversize *oversize = opaque;
+    if (painted || source_width <= 0 || source_height <= 0
+        || oversize->viewport_width <= 0) return false;
+    const ComputedStyle *style = oversize->style;
+    int across = source_width < oversize->viewport_width
+        ? source_width : oversize->viewport_width;
+    oversize->full_width = across;
+    oversize->full_height = (int) (((int64_t) source_height * across
+                                    + source_width - 1) / source_width);
+    if (style != NULL && style->has_width && !style->width_percent
+        && style->width_offset == 0 && style->width > 0) {
+        if (style->width < across) across = style->width;
+    } else if (style != NULL && style->has_height && !style->height_percent
+               && style->height > 0 && style->height < source_height) {
+        int64_t derived = ((int64_t) source_width * style->height
+                           + source_height - 1) / source_height;
+        if (derived > 0 && derived < across) across = (int) derived;
+    }
+    int64_t down = ((int64_t) source_height * across + source_width - 1)
+        / source_width;
+    /* What still does not fit is refused, which lets a look at the reader's
+       position make room for it, rather than drawn too small. */
+    if (across <= 0 || down <= 0 || down > INT_MAX
+        || (uint64_t) across * (uint64_t) down > oversize->raster_limit / 4u)
+        return false;
+    *width = across;
+    *height = (int) down;
+    return true;
+}
+
 static bool load_inline_svg_source(
     ImageLoadContext *context, lxb_dom_node_t *node,
     const ComputedStyle *style, const FetchResult *sprite,
@@ -2257,12 +2316,19 @@ static bool load_inline_svg_source(
     }
     unsigned char *pixels = NULL;
     bool limited = false;
+    int source_width = 0, source_height = 0;
+    InlineSvgOversize oversize = {
+        .style = style, .raster_limit = raster_limit,
+        .viewport_width = context->viewport_width
+    };
     uint64_t rasterize_started = 0;
     ImageSvgDecodeProfile decode_before;
     if (lent_body != NULL) {
         pixels = lender->pixels;
         width = lender->width;
         height = lender->height;
+        source_width = width;
+        source_height = height;
         images->stats.inline_svg_preview_reused++;
         image_trace("inline-svg-preview-share", "", 0);
     } else {
@@ -2273,7 +2339,9 @@ static bool load_inline_svg_source(
         image_svg_decode_profile(&decode_before);
         pixels = image_svg_decode_bounded(
             source.data, source.length, context->budget, raster_limit,
-            &width, &height, NULL, NULL, NULL, NULL, &limited);
+            &width, &height, sprite == NULL && !count_exhausted
+                ? inline_svg_oversize_target : NULL, &oversize,
+            &source_width, &source_height, &limited);
     }
     if (rasterize_started != 0) {
         images->stats.inline_svg_rasterize_us +=
@@ -2316,13 +2384,16 @@ static bool load_inline_svg_source(
         .pixel_body = lent_body,
         .cross_origin = sprite != NULL && image_response_cross_origin(
             sprite_grant, sprite->effective_url),
-        .source_width = width, .source_height = height,
+        .source_width = source_width, .source_height = source_height,
         .width = width, .height = height, .owns_pixels = true,
+        .full_width = oversize.full_width,
+        .full_height = oversize.full_height,
         .shared_svg_raster = lent_body != NULL
     };
     /* The serialized markup is the rasterizer's whole input, so display
        retargeting can rasterize it again at the painted size. */
-    if (image_svg_keeps_source(decoded, source.length)
+    if ((width != source_width || height != source_height
+         || image_svg_keeps_source(decoded, source.length))
         && (sprite == NULL || (images->stats.encoded_bytes <= context->maximum_total_encoded_bytes
             && source.length <= context->maximum_total_encoded_bytes - images->stats.encoded_bytes))) {
         char *kept = budget_realloc(context->budget, source.data,
@@ -3093,6 +3164,9 @@ typedef struct {
     const ImageLayoutBoxes *boxes;
     int viewport_width;
     size_t decoded_limit;
+    /* The size asked for before the decoded quota halved it. */
+    int full_width;
+    int full_height;
     /* Set by the decoder's painted call: the document has no natural
        size. */
     bool no_natural_size;
@@ -3181,6 +3255,8 @@ static bool image_svg_oversize_target(void *opaque, int source_width,
         *height = (int) (product / (size_t) source_width
             + (product % (size_t) source_width != 0));
     }
+    context->full_width = *width;
+    context->full_height = *height;
     while ((size_t) *width * (size_t) *height
                > context->decoded_limit / 4u && (*width > 1 || *height > 1)) {
         *width = *width > 1 ? (*width + 1) / 2 : 1;
@@ -3764,6 +3840,9 @@ static bool finish_image_fetch(ImageLoadContext *context,
     ImageSvgLimit svg_limit = {0};
     bool svg_deferred = false, svg_far = false;
     bool svg_no_natural_size = false;
+    /* The size this use asks for, when what is left of the decoded quota
+       only holds a smaller raster. */
+    int full_width = 0, full_height = 0;
     const PendingImageTarget *svg_limit_target = NULL;
     /* The parse of a large SVG background left for the layout that follows,
        kept so that layout's raster does not parse it again. */
@@ -3790,6 +3869,8 @@ static bool finish_image_fetch(ImageLoadContext *context,
             &svg_limit);
         svg_no_natural_size = oversize.no_natural_size;
         svg_limit_target = oversize.limit_target;
+        full_width = oversize.full_width;
+        full_height = oversize.full_height;
         /* The decoder reclaims its own scratch, including what NanoSVG
            leaks on malformed input, through its allocation owner. Anything
            else allocated meanwhile (by a cooperation hook) is not ours. */
@@ -3812,8 +3893,13 @@ static bool finish_image_fetch(ImageLoadContext *context,
        raster's: no failure record and no error event. Only markup no
        decoder takes failed for good. */
     if (pixels == NULL && svg_limited) {
+        if (svg_limit.reason == IMAGE_SVG_LIMIT_BUSY && probe_busy != NULL) {
+            *probe_busy = true;
+            return true;
+        }
         images->stats.skipped_limit++;
-        if (svg_limit.reason != IMAGE_SVG_LIMIT_TRANSIENT) {
+        if (svg_limit.reason != IMAGE_SVG_LIMIT_TRANSIENT
+            && svg_limit.reason != IMAGE_SVG_LIMIT_BUSY) {
             bool intrinsic_css = false;
             if (svg_limit.reason == IMAGE_SVG_LIMIT_OTHER)
                 svg_limit_target = NULL;
@@ -3924,6 +4010,8 @@ static bool finish_image_fetch(ImageLoadContext *context,
         }
         /* Detached images may become canvas sources. Don't report an image
            with unaddressable source pixels just to fit the last few bytes. */
+        full_width = width;
+        full_height = height;
         while (!detached && decoded > decoded_limit && (width > 1 || height > 1)) {
             width = width > 1 ? (width + 1) / 2 : 1;
             height = height > 1 ? (height + 1) / 2 : 1;
@@ -3965,6 +4053,12 @@ static bool finish_image_fetch(ImageLoadContext *context,
         resource.full_width = source_width;
         resource.full_height = source_height;
         resource.retarget_flags |= IMAGE_RETARGET_SHRUNK;
+    }
+    if (resource.full_width == 0
+        && (full_width > width || full_height > height)) {
+        /* Display retargeting grows it back once the quota has room. */
+        resource.full_width = full_width;
+        resource.full_height = full_height;
     }
     if (await_layout) {
         resource.full_width = width;
@@ -5282,7 +5376,8 @@ static bool image_process_node(
             bool attempted = false;
             for (size_t i = 0; i < context->external_svg_sprite_attempts; i++)
                 if (context->external_svg_sprite_sources[i] == source) attempted = true;
-            if (attempted || context->external_svg_sprite_attempts == 4u) {
+            if (attempted || context->external_svg_sprite_attempts
+                                 == EXTERNAL_SVG_SPRITE_SOURCE_LIMIT) {
                 context->images->stats.skipped_limit++;
             } else {
                 context->external_svg_sprite_sources[context->external_svg_sprite_attempts++] = source;
@@ -5290,6 +5385,10 @@ static bool image_process_node(
                         context, node, external, external_length,
                         false, false, PSEUDO_NONE)) return false;
             }
+        } else if ((external = inline_svg_linked_picture(
+                        node, &external_length)) != NULL) {
+            if (!load_document_image_node(context, node, external,
+                    external_length, false, false, PSEUDO_NONE)) return false;
         } else if (!load_inline_svg(context, node, style)) {
             return false;
         }
@@ -5379,6 +5478,11 @@ static bool image_process_node(
             context->images->stats.style_resolve_us += elapsed;
             context->images->stats.pseudo_style_resolve_us += elapsed;
         }
+        if (generated.generated_content && generated.generated_image
+            && !load_stylesheet_image_node(
+                   context, node, generated.generated_text,
+                   strlen(generated.generated_text), false, true, pseudo))
+            return false;
         const StylePaintStack *generated_paint = stylesheet_paint_stack(
             context->stylesheet,
             computed_style_paint_stack_id(&generated));
@@ -5857,6 +5961,7 @@ static bool images_load_external_impl(
         images->stats.cooperative_yields = 0;
     }
     double started_ms = image_now_ms();
+    images->decoded_limit = maximum_decoded_bytes;
     ImageLoadContext context = {
         .document = document,
         .images = images,
@@ -7177,7 +7282,9 @@ bool images_rasterize_inline_svgs(
     };
     for (size_t i = 0; i < node_count; i++) {
         lxb_dom_node_t *node = nodes[i];
+        size_t linked = 0;
         if (node == NULL || !document_node_is_tag(node, LXB_TAG_SVG)
+            || inline_svg_linked_picture(node, &linked) != NULL
             || images_find_node(images, node) != NULL
             || image_inline_svg_is_sprite_sheet(node)
             || inline_svg_external_use_href(node, NULL) != NULL) continue;

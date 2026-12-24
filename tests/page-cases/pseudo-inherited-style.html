@@ -1,0 +1,7 @@
+<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><style>body{margin:0;font:20px/30px sans-serif}
+#a{text-transform:uppercase}#a::before{content:"new "}#b{visibility:hidden}#b::before{content:"hidden "}#c::after{content:"block text";display:block}#c{line-height:50px;text-align:center}#d{text-indent:40px}#d::before{content:"ind";display:block}
+#e::before{content:"x";display:inline-block;width:80px;background:#ff0}#e{text-align:right;line-height:2;font-style:italic}#f{line-height:1}#f::before{content:"one two three";display:block;width:60px}
+.r span{padding-right:20px;background:#ff0}.n i{margin-right:-10px}</style>
+<div id=a>text</div><div id=b>text</div><div id=c>c</div><div id=d>d</div><div id=e>e</div><div id=f>f</div><div class=r><span id=g>pad </span>after <span id=h>pad</span> after</div><div class=n><i id=i>mm</i><u id=j>mm</u> <i>mm </i><u id=k>mm</u></div><div><u id=l style="margin-left:-10px">first</u></div>
+<div style="float:left;background:#eee" id=m>aa<u style="margin-left:-10px">bb</u></div>
+<script>window.R=[].map.call(document.querySelectorAll('[id]'),function(k){var b=k.getBoundingClientRect();return k.id+' = '+[b.left,b.top,b.width,b.height].map(Math.round).join('/')}).join('\n')</script>

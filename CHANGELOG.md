@@ -8,6 +8,12 @@ mechanics.
 
 ## Unreleased
 
+## 0.1.68 — 2026-12-23
+
+- Change YouTube video quality or switch to Audio-only during playback. Videos opened from their details page can also show Up next when they finish.
+- Cleaner Basic view for more sites.
+- Improved website compatibility.
+
 ## 0.1.67 — 2026-12-21
 
 - Faster page loading and improved responsiveness.

@@ -429,6 +429,43 @@ static int property_descriptor_exceptions(void)
     return okay ? 0 : 1;
 }
 
+/* Refuses each allocation of a context's setup in turn. A block the failed
+   setup released twice is handed out twice: objects of the next context in
+   the same runtime then share it. */
+static int context_setup_refusal(void)
+{
+    static const char script[] =
+        "const made=[];for(let i=0;i<300;i++)made.push({i});"
+        "typeof Proxy==='function'&&made.every((o,i)=>o.i===i)";
+    unsigned refused = 0;
+    for (unsigned nth = 1;; nth++) {
+        JSRuntime *runtime = JS_NewRuntime();
+        if (runtime == NULL) return 1;
+        JS_TestRefuseAllocation(nth);
+        JSContext *context = JS_NewContext(runtime);
+        bool complete = JS_TestRefusalPending() != 0;
+        JS_TestRefuseAllocation(0);
+        if (context == NULL) context = JS_NewContext(runtime);
+        JSValue result = context == NULL ? JS_EXCEPTION
+            : JS_Eval(context, script, sizeof(script) - 1u,
+                      "<after-refusal>", JS_EVAL_TYPE_GLOBAL);
+        bool works = JS_IsBool(result) && JS_ToBool(context, result) == 1;
+        if (context != NULL) {
+            JS_FreeValue(context, result);
+            JS_FreeContext(context);
+        }
+        JS_FreeRuntime(runtime);
+        if (!works) {
+            fprintf(stderr, "context setup: refused allocation %u\n", nth);
+            return 1;
+        }
+        if (complete) break;
+        refused++;
+    }
+    printf("context setup refusal: PASS (%u)\n", refused);
+    return refused < 100u;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--bigint-only") == 0)
@@ -447,8 +484,11 @@ int main(int argc, char **argv)
         return ownkeys_allocation_bounds();
     if (argc == 2 && strcmp(argv[1], "--descriptor-only") == 0)
         return property_descriptor_exceptions();
+    if (argc == 2 && strcmp(argv[1], "--context-only") == 0)
+        return context_setup_refusal();
     return unicode_refusal() || bigint_truncation()
         || symbol_key_ownership() || captured_reference_limit()
         || promise_publication_refusal() || append_publication_refusal()
-        || ownkeys_allocation_bounds() || property_descriptor_exceptions();
+        || ownkeys_allocation_bounds() || property_descriptor_exceptions()
+        || context_setup_refusal();
 }

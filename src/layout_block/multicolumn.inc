@@ -239,6 +239,59 @@ static bool multicolumn_items_fit(const int *heights, size_t count,
     return true;
 }
 
+/* The lines between the columns, down the middle of each gap. A dotted or
+   dashed one is drawn solid. */
+__attribute__((noinline))
+static bool multicolumn_rules(LayoutContext *context, lxb_dom_node_t *node,
+                              const ComputedStyle *style,
+                              const MulticolumnLayout *multi,
+                              unsigned columns, int x, int y, int height)
+{
+    static const char *const names[] = {
+        "column-rule", "column-rule-width", "column-rule-style",
+        "column-rule-color"
+    };
+    int width = 3;
+    uint32_t color = UINT32_MAX;
+    uint8_t alpha = 255;
+    unsigned line = STYLE_BORDER_NONE;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        char value[96];
+        if (!style_retained_presentation_value(
+                context->sheet, node, names[i], strlen(names[i]),
+                value, sizeof(value))) continue;
+        int part_width = 0;
+        uint32_t part_color = UINT32_MAX;
+        uint8_t part_alpha = 255;
+        unsigned part_line = STYLE_BORDER_NONE;
+        if (style_parse_border(context->sheet, value, strlen(value),
+                &part_width, &part_color, &part_alpha, &part_line, 1u) == 0)
+            continue;
+        if (i == 0 || i == 1) width = part_width;
+        if (i == 0 || i == 2) line = part_line;
+        if (i == 0 || i == 3) {
+            color = part_color;
+            alpha = part_alpha;
+        }
+    }
+    if (line == STYLE_BORDER_NONE || width <= 0 || height <= 0) return true;
+    if (color == UINT32_MAX) {
+        color = style->color;
+        alpha = style->color_alpha;
+    }
+    for (unsigned i = 1; i < columns; i++) {
+        DrawCommand rule = {
+            .type = DRAW_FILL_RECT,
+            .x = x + (int) i * (multi->column_width + multi->gap)
+                 - (multi->gap + width) / 2,
+            .y = y, .width = width, .height = height,
+            .color = color, .opacity_scale = alpha_opacity_scale(alpha)
+        };
+        if (layout_add_command(context->layout, rule) == NULL) return false;
+    }
+    return true;
+}
+
 __attribute__((noinline))
 static bool multicolumn_redistribute(
     LayoutContext *context, lxb_dom_node_t *node,
@@ -304,11 +357,9 @@ static bool multicolumn_redistribute(
         int outer = item.style.margin.top + box->height
                     + item.style.margin.bottom;
         if (outer < 0) outer = 0;
-        size_t remaining_items = multi->item_count - item_index;
-        unsigned remaining_columns = multi->count - column - 1u;
+        /* The last columns stay empty when the earlier ones hold it all. */
         if (column + 1u < multi->count && used != 0
-            && (outer > target || used > target - outer
-                || remaining_items <= remaining_columns)) {
+            && (outer > target || used > target - outer)) {
             if (used > maximum) maximum = used;
             column++;
             used = 0;
@@ -331,5 +382,11 @@ static bool multicolumn_redistribute(
     }
     if (used > maximum) maximum = used;
     *flow_bottom = layout_add_coordinate(content_top, maximum);
-    return true;
+    /* Columns fill from the other side in right-to-left text. */
+    unsigned first = computed_style_direction_rtl(style)
+        ? multi->count - column - 1u : 0;
+    return multicolumn_rules(
+        context, node, style, multi, column + 1u,
+        content_x + (int) first * (multi->column_width + multi->gap),
+        content_top, definite_height > 0 ? definite_height : maximum);
 }

@@ -1856,6 +1856,8 @@ void psp_media_prepare_route(
         media, url, generation, PSP_MEDIA_ROUTE_DOCUMENT, offline_autoplay);
 }
 
+static void psp_media_adopt_suggestions(PspMediaSession *media, const char *url);
+
 bool psp_media_open_provider_route_prepared(
     PspMediaSession *media, const char *url, uint64_t backing_generation,
     YoutubeResolveJob **prepared_resolver_job)
@@ -1882,6 +1884,7 @@ bool psp_media_open_provider_route_prepared(
         *prepared_resolver_job = NULL;
     }
     if (!accepted) media->provider_direct_route = false;
+    else if (media->playlist == NULL) psp_media_adopt_suggestions(media, url);
     return accepted;
 }
 
@@ -2627,6 +2630,9 @@ void psp_media_execute_intent(PspMediaSession *media,
                     psp_media_request_track_reopen(media);
                 }
             }
+            break;
+        case PSP_UI_MEDIA_ACTION_SELECT_VIDEO:
+            psp_media_select_video(media, intent.track_index);
             break;
         case PSP_UI_MEDIA_ACTION_SELECT_SUBTITLE_TRACK:
             if (intent.track_index == UINT8_MAX) {

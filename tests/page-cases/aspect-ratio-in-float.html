@@ -1,0 +1,9 @@
+<!doctype html><meta name=viewport content="width=device-width"><style>body{margin:0}.o{width:60px;float:left;margin:4px}</style>
+<div class=o id=a><div class=r style="aspect-ratio:1"></div></div>
+<div class=o id=b><div class=r style="aspect-ratio:1;height:100%"></div></div>
+<div class=o id=c><div class=r style="aspect-ratio:1;height:100%;width:100%"></div></div>
+<div class=o id=d><div class=r style="aspect-ratio:1;height:100%;display:flex"></div></div>
+<div class=o id=e><div class=r style="aspect-ratio:1;display:flex"></div></div>
+<div class=o id=f><div class=r style="aspect-ratio:1;height:100%"><i style="position:absolute"></i></div></div>
+<div class=o id=g><div class=r style="aspect-ratio:1;height:100%;position:relative;overflow:hidden"></div></div>
+<script>R=[].map.call(document.querySelectorAll('.o'),function(e){var r=e.querySelector('.r').getBoundingClientRect();return e.id+':'+Math.round(r.width)+'x'+Math.round(r.height)}).join(' ')</script>

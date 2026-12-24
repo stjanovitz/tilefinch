@@ -1567,7 +1567,7 @@ int main(void)
           && strcmp(copied, "/poster.jpg?exact=1") == 0);
     CHECK(media_structured_video_copy_duration(
               &videos.candidates[0], copied, sizeof(copied))
-          && strcmp(copied, "PT1M30S") == 0);
+          && strcmp(copied, "1:30") == 0);
     MediaDeclaredVideo declared = {0};
     CHECK(media_discover_declared_video(
               &video_declaration_document, &declared)

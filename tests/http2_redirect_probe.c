@@ -46,7 +46,7 @@ static int fetch_one(FetchScheduler *scheduler, Budget *budget,
                request->method, url, result.status_code,
                fetch_http_version_name(result.negotiated_http_version),
                result.effective_url, result.error);
-        fetch_result_free(&result);
+        fetch_result_destroy(&result);
         return ok ? 0 : 1;
     }
     fprintf(stderr, "%s did not finish\n", url);

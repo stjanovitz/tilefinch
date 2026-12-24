@@ -1,0 +1,23 @@
+<!doctype html><meta name=viewport content="width=device-width"><style>body{margin:0;font:13px Arial}.t{width:60px;height:20px;background:red}</style>
+<div style="display:flex"><div class=t style="transform:rotate(90deg)"></div><div>a</div></div>
+<div style="display:flex;align-items:center"><div class=t style="transform:rotate(90deg)"></div><div>a</div></div>
+<div><div class=t style="transform:rotate(90deg)"></div></div>
+<div style="display:grid"><div class=t style="transform:rotate(90deg)"></div></div>
+<div style="display:flex"><div class=t style="transform:rotate(45deg)"></div></div>
+<div style="display:flex"><div class=t style="transform:scale(3)"></div></div>
+<div style="display:flex"><div class=t style="transform:translateY(30px)"></div></div>
+<div><span class=t style="display:inline-block;transform:rotate(90deg)"></span></div>
+<div style="display:flex;flex-direction:column"><div class=t style="transform:rotate(90deg)"></div><div>b</div></div>
+<div style="display:flex"><svg class=t style="transform:rotate(90deg)"></svg></div>
+<div style="display:flex;flex-wrap:wrap"><div class=t style="transform:rotate(90deg)"></div></div>
+<div style="display:inline-flex"><div class=t style="transform:rotate(90deg)"></div></div>
+<div style="float:left"><div class=t style="transform:rotate(90deg)"></div></div>
+<div style="display:flex;clear:both"><div class=t style="position:relative;top:30px"></div></div>
+<div style="display:grid"><div class=t style="position:relative;top:30px"></div></div>
+<div style="display:flex;height:50px"><div style="transform:translateY(5px);width:20px" class=m>a</div><div class=m style="align-self:center;transform:rotate(90deg);width:60px">b</div><div class=m style="align-self:flex-end;transform:scale(2)">c</div></div>
+<div style="display:grid;grid-template-columns:100px 100px;justify-items:center;align-items:end"><div class=m style="transform:rotate(90deg);width:60px">a</div><div class=m style="height:40px;width:10px;transform:rotate(90deg)">b</div></div>
+<div style="display:flex;flex-direction:column;align-items:center;height:90px;justify-content:space-between"><div class=m style="transform:rotate(90deg);width:60px">a</div><div class=m style="flex:1;transform:translateX(9px)">b</div></div>
+<div style="display:flex;flex-direction:row-reverse"><div class=m style="transform:rotate(90deg);width:60px">a</div><div class=m>b</div></div>
+<div style="display:flex;align-items:center;gap:6px"><b>More</b><i class=ch></i></div><style>.ch{width:8px;height:8px;border:solid;border-width:0 2px 2px 0;transform:rotate(45deg)}.pc{display:flex}.pc::after{content:"";width:8px;height:30px;background:red;transform:rotate(90deg)}.pd::after{transform:translateY(20px)}</style>
+<div class=pc></div><div class="pc pd"></div>
+<script>R=[].map.call(document.querySelectorAll('body>div'),function(e,i){return i+' = '+[e.offsetTop,e.offsetWidth,e.offsetHeight]}).join('\n')+'\n'+[].map.call(document.querySelectorAll('.m'),function(e,i){var r=e.getBoundingClientRect();return 'm'+i+' = '+[r.left,r.top,r.width,r.height,e.offsetHeight].map(Math.round)}).join('\n')</script>

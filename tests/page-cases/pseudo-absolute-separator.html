@@ -1,0 +1,10 @@
+<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><style>body{margin:4px;font:14px Arial}ul{margin:0 0 6px;padding:0}li{position:relative;display:inline-block;margin-right:6px}
+.a li::after{content:"";position:absolute;height:10px;width:1px;background:#d00;margin:3px 0}.a a{display:inline-block;padding:0 9px;margin-left:-9px}
+.b li::after{content:"|";position:absolute;color:#d00}.c span{position:relative}.c span::after{content:"";position:absolute;height:10px;width:2px;background:#d00}
+.d{position:relative}.d::before{content:"";position:absolute;width:8px;height:8px;background:#d00}
+.f{display:flex;flex-direction:column;position:relative;background:#def;margin-bottom:6px}.f::before{content:"";border-top:1px solid #888;padding-bottom:8px}
+.g{display:flex;position:relative;background:#def;margin-bottom:6px}.g::before{content:"";border-left:1px solid #888;padding-right:8px}
+.h{display:flex;flex-direction:column;background:#def;gap:4px}.h::after{content:"";border-top:1px solid #888;width:50%}
+</style><ul class=a><li><a>Privacy</a></li><li><a>Terms of Use</a></li><li><a>Legal</a></li></ul>
+<ul class=b><li>One</li><li>Two</li></ul><p class=c><span>inline</span> <span>text</span> end</p><p class=d>before</p>
+<div class=f><div>column</div></div><div class=g><div>row</div></div><div class=h><div>after</div></div><p>end

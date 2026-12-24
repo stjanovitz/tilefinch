@@ -52,6 +52,27 @@ static bool compile_literal_generated_content(
     return true;
 }
 
+/* Cuts `content` before the alternative text (`"*" / "new"`), which is read
+   out and never drawn. */
+static void style_content_drop_alternative(char *value)
+{
+    unsigned depth = 0;
+    for (char *at = value; *at != '\0';) {
+        if (depth == 0 && (*at == '\'' || *at == '"')) {
+            at = (char *) generated_content_string_end(at);
+            continue;
+        }
+        if (*at == '(') depth++;
+        else if (*at == ')' && depth != 0) depth--;
+        else if (*at == '/' && depth == 0) {
+            while (at != value && isspace((unsigned char) at[-1])) at--;
+            if (at != value) *at = '\0';
+            return;
+        }
+        at++;
+    }
+}
+
 static bool style_property_content(const StylePropertyParse *parse)
 {
     Stylesheet *sheet = parse->sheet;
@@ -62,8 +83,15 @@ static bool style_property_content(const StylePropertyParse *parse)
             char resolved[STYLE_CUSTOM_RESOLVED_CAPACITY];
         if (style_resolve_value(sheet, value, value_length, resolved,
                           sizeof(resolved), 0)) {
-            style->generated_content = strcmp(resolved, "none") != 0
-                                       && strcmp(resolved, "normal") != 0;
+            style_content_drop_alternative(resolved);
+            static const char *const no_content[] = {
+                "none", "normal", "unset", "initial", "revert", "revert-layer"
+            };
+            style->generated_content = true;
+            for (size_t i = 0;
+                 i < sizeof(no_content) / sizeof(no_content[0]); i++)
+                if (strcmp(resolved, no_content[i]) == 0)
+                    style->generated_content = false;
             style->generated_attr = NULL;
             style->generated_attr_length = 0;
             style->generated_expression = false;
@@ -165,44 +193,41 @@ static bool style_property_clip_path(const StylePropertyParse *parse)
         || strcmp(text, "unset") == 0 || strcmp(text, "revert") == 0
         || strcmp(text, "revert-layer") == 0) {
         state = STYLE_CLIP_PATH_NONE;
-    } else if (strncasecmp(text, "circle(", 7) == 0) {
-        state = STYLE_CLIP_PATH_CIRCLE
-            | (UINT16_C(63) << STYLE_CLIP_PATH_RADIUS_SHIFT);
-    } else if (strncasecmp(text, "inset(", 6) == 0) {
-        char *at = text + 6;
-        while (isspace((unsigned char) *at)) at++;
-        char *unit = NULL;
-        double value = strtod(at, &unit);
-        if (unit == at || !isfinite(value) || value < 0.0) return true;
-        bool percent = *unit == '%';
-        if (percent) unit++;
-        else if (unit[0] == 'p' && unit[1] == 'x') unit += 2;
-        else if (value != 0.0) return true;
-        /* Clamp before converting: a double past UINT_MAX has no unsigned
-           value. */
-        unsigned inset = value >= 127.0 ? 127u : (unsigned) (value + 0.5);
-        if (inset > 127u) inset = 127u;
-        unsigned radius = 0;
-        char *round = strstr(unit, "round");
-        if (round != NULL) {
-            round += 5;
-            while (isspace((unsigned char) *round)) round++;
-            char *radius_unit = NULL;
-            double parsed = strtod(round, &radius_unit);
-            if (radius_unit != round && isfinite(parsed) && parsed > 0.0) {
-                radius = parsed >= 63.0 ? 63u : (unsigned) (parsed + 0.5);
-                if (radius > 63u) radius = 63u;
-            }
-        }
-        state = (uint16_t) (
-            STYLE_CLIP_PATH_INSET
-            | (inset << STYLE_CLIP_PATH_INSET_SHIFT)
-            | (percent ? STYLE_CLIP_PATH_INSET_PERCENT : 0u)
-            | (radius << STYLE_CLIP_PATH_RADIUS_SHIFT));
     } else {
-        /* polygon(), path() and geometry boxes are not approximated: an
-           incorrect security/visibility clip is worse than dropping it. */
-        return true;
+        /* path() and geometry boxes are not approximated: an incorrect
+           security/visibility clip is worse than dropping it. */
+        ClipShape shape;
+        if (!clip_shape_parse(text, &shape)) return true;
+        unsigned inset = 0;
+        bool percent = false;
+        if (clip_shape_always_empty(&shape)) {
+            state = STYLE_CLIP_PATH_INSET | STYLE_CLIP_PATH_INSET_PERCENT
+                | (UINT16_C(50) << STYLE_CLIP_PATH_INSET_SHIFT);
+        } else if (shape.kind == CLIP_SHAPE_CIRCLE
+                   && strncasecmp(text, "circle()", 8) == 0) {
+            state = STYLE_CLIP_PATH_CIRCLE
+                | (UINT16_C(63) << STYLE_CLIP_PATH_RADIUS_SHIFT);
+        } else if (clip_shape_uniform_inset(&shape, 127u, &inset, &percent)) {
+            unsigned radius = 0;
+            const char *round = strstr(text, "round");
+            if (round != NULL) {
+                round += 5;
+                while (isspace((unsigned char) *round)) round++;
+                char *radius_unit = NULL;
+                double parsed = strtod(round, &radius_unit);
+                if (radius_unit != round && isfinite(parsed) && parsed > 0.0) {
+                    radius = parsed >= 63.0 ? 63u : (unsigned) (parsed + 0.5);
+                    if (radius > 63u) radius = 63u;
+                }
+            }
+            state = (uint16_t) (
+                STYLE_CLIP_PATH_INSET
+                | (inset << STYLE_CLIP_PATH_INSET_SHIFT)
+                | (percent ? STYLE_CLIP_PATH_INSET_PERCENT : 0u)
+                | (radius << STYLE_CLIP_PATH_RADIUS_SHIFT));
+        } else {
+            state = STYLE_CLIP_PATH_SHAPE;
+        }
     }
     parse->style->clip_path_state = state;
     *parse->mask_high |= S2_CLIP_PATH;
@@ -651,7 +676,7 @@ static bool style_property_text_shadow(const StylePropertyParse *parse)
     memcpy(stack.text_shadows, shadows, sizeof(shadows));
     stack.text_shadow_count = count;
     stack.components |= STYLE_PAINT_COMPONENT_TEXT_SHADOW;
-    uint8_t id = 0;
+    uint16_t id = 0;
     StylePaintInternResult result =
         style_intern_paint_stack(parse->sheet, &stack, &id);
     if (result == STYLE_PAINT_INTERN_LIMIT) return true;
@@ -659,6 +684,72 @@ static bool style_property_text_shadow(const StylePropertyParse *parse)
     computed_style_set_paint_stack_id(parse->style, id);
     /* Optional paint components share one presence lane; apply_paint_values
        merges only the component bits present in this declaration. */
+    *parse->mask_high |= S2_BACKGROUND_BOX;
+    return true;
+}
+
+/* -webkit-text-stroke and its two longhands. All inherit. */
+static bool style_property_text_stroke(const StylePropertyParse *parse)
+{
+    char value[STYLE_CUSTOM_RESOLVED_CAPACITY];
+    if (!style_resolve_value(parse->sheet, parse->value, parse->value_length,
+                             value, sizeof(value), 0)) return true;
+    size_t length = strlen(value);
+    if (span_case_equal(value, length, "inherit")
+        || span_case_equal(value, length, "unset")) return true;
+    bool shorthand = parse->name_length == strlen("-webkit-text-stroke");
+    bool takes_width = shorthand || span_case_equal(
+        parse->name, parse->name_length, "-webkit-text-stroke-width");
+    bool takes_color = shorthand || !takes_width;
+    uint16_t width = 0;
+    uint8_t color = STYLE_TEXT_STROKE_COLOR_UNSET;
+    uint32_t argb = 0;
+    size_t cursor = 0, at = 0, end = 0;
+    bool initial = span_case_equal(value, length, "initial");
+    while (!initial
+           && style_next_top_level_token(value, length, &cursor, &at, &end)) {
+        const char *token = value + at;
+        size_t token_length = end - at;
+        uint32_t rgb = 0;
+        uint8_t alpha = 255;
+        int16_t fixed = 0;
+        int keyword = 0;
+        if (takes_width && width == 0
+            && style_line_width_keyword(token, token_length, &keyword)) {
+            width = (uint16_t) (keyword * 64 + 1);
+        } else if (takes_width && width == 0
+                   && style_parse_letter_spacing(parse->sheet, token,
+                                                 token_length, &fixed)
+                   && fixed >= 0) {
+            width = (uint16_t) (fixed + 1);
+        } else if (!takes_color || color != STYLE_TEXT_STROKE_COLOR_UNSET) {
+            return true;
+        } else if (span_case_equal(token, token_length, "currentcolor")) {
+            color = STYLE_TEXT_STROKE_COLOR_CURRENT;
+        } else if (style_parse_color_with_alpha(
+                       parse->sheet, token, token_length, &rgb, &alpha)) {
+            color = STYLE_TEXT_STROKE_COLOR_ARGB;
+            argb = ((uint32_t) alpha << 24) | (rgb & UINT32_C(0x00ffffff));
+        } else {
+            return true;
+        }
+    }
+    StylePaintStack stack = {0};
+    const StylePaintStack *current = stylesheet_paint_stack(
+        parse->sheet, computed_style_paint_stack_id(parse->style));
+    if (current != NULL) stack = *current;
+    if (takes_width) stack.text_stroke_width = width == 0 ? 1u : width;
+    if (takes_color) {
+        stack.text_stroke_color = color == STYLE_TEXT_STROKE_COLOR_UNSET
+            ? STYLE_TEXT_STROKE_COLOR_CURRENT : color;
+        stack.text_stroke_argb = argb;
+    }
+    uint16_t id = 0;
+    StylePaintInternResult result =
+        style_intern_paint_stack(parse->sheet, &stack, &id);
+    if (result == STYLE_PAINT_INTERN_LIMIT) return true;
+    if (result != STYLE_PAINT_INTERN_RETAINED) return false;
+    computed_style_set_paint_stack_id(parse->style, id);
     *parse->mask_high |= S2_BACKGROUND_BOX;
     return true;
 }

@@ -614,10 +614,10 @@ static bool focus_selector_side_effects_are_local(
                 break;
             }
             if (reach == FOCUS_TOKEN_SUBJECT && rule->pseudo != PSEUDO_NONE
-                && (!allow_pseudos || rule->pseudo == PSEUDO_PLACEHOLDER)
+                && (!allow_pseudos || rule->pseudo >= PSEUDO_PLACEHOLDER)
                 && style_rule_selector_matches(sheet, i, node)) {
                 if (pseudo_retry != NULL && !allow_pseudos
-                    && rule->pseudo != PSEUDO_PLACEHOLDER) *pseudo_retry = true;
+                    && rule->pseudo < PSEUDO_PLACEHOLDER) *pseudo_retry = true;
                 return false;
             }
             at += token_length - 1;
@@ -993,7 +993,8 @@ static bool focus_pseudo_translation(
         || normal->transform_x_percent || normal->transform_y_percent
         || focused->transform_x_percent || focused->transform_y_percent
         || normal->transform_scale_q14 != 16384 || focused->transform_scale_q14 != 16384
-        || normal->individual_rotate_quadrants || focused->individual_rotate_quadrants)
+        || normal->individual_rotate_quadrants || focused->individual_rotate_quadrants
+        || normal->transform_mirrored || focused->transform_mirrored)
         return false;
     StylePaintStack paint = style_paint_stack_copy(sheet, normal);
     if (paint.components != 0 || !focus_paint_equal(sheet, normal, focused)) return false;
@@ -1018,6 +1019,7 @@ static bool focus_color_reaches_text_only(const Stylesheet *sheet,
     return !style->background_current_color && style->mask_image == NULL
         && !style->list_item
         && paint.box_shadow_count == 0 && paint.text_shadow_count == 0
+        && paint.text_stroke_width <= 1u
         && paint.mask_count == 0 && paint.background_count == 0;
 }
 

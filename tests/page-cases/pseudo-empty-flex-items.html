@@ -1,0 +1,12 @@
+<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><style>body{margin:4px;font:14px Arial}div{margin-bottom:3px}.f{background:#def}
+.f::before{content:"";background:#d33}.f::after{content:"";background:#383}
+.r{display:flex}.r::before{border-left:2px solid #333;padding-right:6px}.r::after{width:20px;margin-left:auto}
+.r2{display:flex;align-items:center;height:30px}.r2::before{width:10px;height:10px}.r2::after{content:"txt";padding:2px}
+.c{display:flex;flex-direction:column}.c::before{border-top:2px solid #333;padding-bottom:4px}.c::after{height:3px;width:40px}
+.c2{display:flex;flex-direction:column;align-items:center}.c2::before{content:"title";}.c2::after{width:40px;height:4px;margin-top:3px}
+.c3{display:flex;flex-direction:column;align-items:flex-end}.c3::before{content:"end"}.c3::after{content:"after";align-self:flex-start}
+.g{display:grid;gap:3px}.g::before{height:4px}.g::after{border-bottom:2px solid #333}
+.g2{display:grid;grid-template-columns:30px 1fr 30px}.g2::before{content:"a"}.g2::after{content:"z"}
+.b2{display:flex;gap:6px;align-items:center}.b2::before,.b2::after{flex:1;border-top:1px solid #333}
+.o{display:flex;flex-direction:column}.o::before{content:"moved";order:2}
+</style><div class="f r">row</div><div class="f r2">centered</div><div class="f c">column</div><div class="f c2">column centered</div><div class="f c3">column end</div><div class="f g">grid</div><div class="f g2">grid columns</div><div class="f b2">or</div><div class="f o">first</div>

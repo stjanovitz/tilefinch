@@ -517,7 +517,10 @@ function installReplayEnvironment(configuration) {
         value: new Proxy(descriptor.value, {
           apply(target, thisArgument, argumentsList) {
             Reflect.apply(target, thisArgument, argumentsList);
-            return [];
+            /* Scripts index the page's navigation entry without a check. */
+            return name === "getEntriesByType"
+                && String(argumentsList[0]) === "navigation"
+              ? replayPerformanceEntries.slice(0, 1) : [];
           },
         }),
       });
@@ -525,7 +528,8 @@ function installReplayEnvironment(configuration) {
     /* Do not merely hide Chromium's timeline: mark()/measure() would continue
        growing its host store behind the empty getters.  Mirror the native
        128-entry store (one protected navigation slot plus oldest-non-navigation
-       eviction) and keep all public discovery normalized empty. */
+       eviction) and keep all public discovery but the navigation entry
+       normalized empty. */
     class ReplayPerformanceEntry {
       constructor(name, entryType, startTime = 0, duration = 0) {
         this.name = String(name);
@@ -588,6 +592,16 @@ function installReplayEnvironment(configuration) {
     const replayPerformanceEntries = [new ReplayPerformanceNavigationTiming(
       String(globalThis.location && location.href || "about:blank"),
     )];
+    /* Fixed nonzero marks once the document reaches each stage. */
+    const navigationReached = (...names) => () => {
+      for (const name of names) replayPerformanceEntries[0][name] = 1;
+    };
+    globalThis.document?.addEventListener?.("DOMContentLoaded",
+      navigationReached("domInteractive", "domContentLoadedEventStart"),
+      { capture: true, once: true });
+    globalThis.addEventListener?.("load",
+      navigationReached("domContentLoadedEventEnd", "loadEventStart"),
+      { capture: true, once: true });
     const createPerformanceEntry = (name, entryType, startTime, duration, detail) => {
       const entry = new ReplayPerformanceEntry(name, entryType, startTime, duration);
       entry.detail = detail;
@@ -4878,7 +4892,8 @@ async function evaluateCaptureEvidence(page, scenario, hostOperations = null) {
           capabilityEvidence:
             globalThis.__tilefinchOfflineCapabilityEvidence || null,
           performanceEntriesEmpty: performance.getEntries().length === 0
-            && performance.getEntriesByType("navigation").length === 0
+            && performance.getEntriesByType("navigation").length === 1
+            && performance.getEntriesByType("navigation")[0].duration === 0
             && performance.getEntriesByType("resource").length === 0
             && performance.getEntriesByType("paint").length === 0,
           performanceTimeOrigin: performance.timeOrigin,
@@ -6413,7 +6428,7 @@ async function captureReference(options) {
         clockEvidence && clockEvidence.monotonicObservations,
       monotonic_samples: clockEvidence && clockEvidence.monotonicSamples,
       clock_sources: clockEvidence && clockEvidence.clockSources,
-      performance_entries: "normalized-empty-v1",
+      performance_entries: "normalized-navigation-v2",
       document_timeline: environment.clockContract,
       animation_frame: environment.clockContract,
     },

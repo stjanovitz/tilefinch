@@ -27,6 +27,17 @@ uint32_t stylesheet_anchor_name_hash(const Stylesheet *sheet,
     return sheet->anchor_name_hashes[anchor_name_id - 1u];
 }
 
+/* One lh in pixels. Whoever resolves an element compares the count of reads
+   to learn whether its own line height matters to its other values. */
+static double style_line_height_unit(const Stylesheet *sheet)
+{
+    if (sheet == NULL || sheet->resolve_scratch == NULL
+        || sheet->resolve_scratch->line_height_basis <= 0)
+        return STYLE_DEFAULT_FONT_PX * 1.15;
+    ((Stylesheet *) sheet)->line_height_reads++;
+    return sheet->resolve_scratch->line_height_basis / 64.0;
+}
+
 static bool style_math_intern_anchor_name(Stylesheet *sheet,
                                           const char *name, size_t length,
                                           uint8_t *id_out)
@@ -737,6 +748,8 @@ static int style_math_parse_primary(StyleMathParser *parser)
             && !parser->sheet->resolve_scratch->font_ch_basis_active) {
             parser->sheet->resolve_scratch->font_ch_pending = true;
         }
+    } else if (span_case_equal(unit, unit_length, "lh")) {
+        pixels *= style_line_height_unit(parser->sheet);
     } else if (span_case_equal(unit, unit_length, "pc")) {
         pixels *= 16.0;
     } else if (span_case_equal(unit, unit_length, "pt")) {
@@ -1302,6 +1315,25 @@ bool parse_dimension_length(Stylesheet *sheet, const char *text,
                                         has_percent);
 }
 
+bool style_parse_margin_length(const Stylesheet *sheet, const char *text,
+                               size_t length, int *value, bool *percent)
+{
+    /* Plain lengths need no expression parser. */
+    if (memchr(text, '(', length) == NULL && memchr(text, '%', length) == NULL) {
+        *value = style_parse_length(sheet, text, length, INT_MIN, percent);
+        return *value != INT_MIN;
+    }
+    StyleLength parsed = 0;
+    if (!parse_dimension_length((Stylesheet *) sheet, text, length, &parsed,
+                                percent)) return false;
+    *value = parsed;
+    /* What needs the containing width is marked as a percentage. */
+    if (parsed > STYLE_LENGTH_DIRECT_LIMIT
+        || parsed < -STYLE_LENGTH_DIRECT_LIMIT) *percent = true;
+    if (*percent && sheet != NULL) ((Stylesheet *) sheet)->percent_margins = true;
+    return true;
+}
+
 void style_math_restore(Stylesheet *sheet, size_t program_count,
                                size_t instruction_count)
 {
@@ -1336,9 +1368,10 @@ static int style_math_round_used(int64_t value)
 static TILEFINCH_OUT_OF_LINE bool style_math_resolve_instructions_anchor(
     const StyleMathInstruction *instructions, size_t count,
     uint8_t stack_depth, int reference,
-    StyleAnchorLengthResolver resolver, void *resolver_opaque, int *pixels)
+    StyleAnchorLengthResolver resolver, void *resolver_opaque,
+    int64_t *used_q8)
 {
-    if (instructions == NULL || pixels == NULL || count == 0
+    if (instructions == NULL || used_q8 == NULL || count == 0
         || stack_depth == 0 || stack_depth > STYLE_MATH_STACK_LIMIT) {
         return false;
     }
@@ -1419,7 +1452,7 @@ static TILEFINCH_OUT_OF_LINE bool style_math_resolve_instructions_anchor(
         }
     }
     if (depth != 1) return false;
-    *pixels = style_math_round_used(stack[0]);
+    *used_q8 = stack[0];
     return true;
 }
 
@@ -1427,8 +1460,13 @@ bool style_math_resolve_instructions(
     const StyleMathInstruction *instructions, size_t count,
     uint8_t stack_depth, int reference, int *pixels)
 {
-    return style_math_resolve_instructions_anchor(
-        instructions, count, stack_depth, reference, NULL, NULL, pixels);
+    int64_t used_q8 = 0;
+    if (pixels == NULL
+        || !style_math_resolve_instructions_anchor(
+               instructions, count, stack_depth, reference, NULL, NULL,
+               &used_q8)) return false;
+    *pixels = style_math_round_used(used_q8);
+    return true;
 }
 
 bool style_length_uses_anchor(const Stylesheet *sheet, StyleLength value)
@@ -1448,27 +1486,26 @@ bool style_length_uses_anchor(const Stylesheet *sheet, StyleLength value)
     return false;
 }
 
-bool style_length_resolve_anchor(
+static bool style_length_used_q8(
     const Stylesheet *sheet, StyleLength value, int reference,
-    StyleAnchorLengthResolver resolver, void *resolver_opaque, int *pixels)
+    StyleAnchorLengthResolver resolver, void *resolver_opaque,
+    int64_t *used_q8)
 {
-    if (pixels == NULL || value == STYLE_LENGTH_NONE) return false;
+    if (value == STYLE_LENGTH_NONE) return false;
     int64_t basis = reference;
     if (basis > STYLE_LENGTH_DIRECT_LIMIT) basis = STYLE_LENGTH_DIRECT_LIMIT;
     if (basis < -STYLE_LENGTH_DIRECT_LIMIT) {
         basis = -STYLE_LENGTH_DIRECT_LIMIT;
     }
     if (value < STYLE_LENGTH_PERCENT_TAG) {
-        *pixels = value;
+        *used_q8 = (int64_t) value * 256;
         return true;
     }
     if (value <= STYLE_LENGTH_PERCENT_END) {
         int64_t percent_q16 = (int64_t) value
                               - STYLE_LENGTH_PERCENT_TAG
                               - STYLE_LENGTH_PERCENT_BIAS;
-        int64_t used_q8 = basis * percent_q16 * 256
-                          / (100 * STYLE_MATH_Q16);
-        *pixels = style_math_round_used(used_q8);
+        *used_q8 = basis * percent_q16 * 256 / (100 * STYLE_MATH_Q16);
         return true;
     }
     if (value < STYLE_LENGTH_PROGRAM_TAG || value > STYLE_LENGTH_PROGRAM_END
@@ -1481,7 +1518,34 @@ bool style_length_resolve_anchor(
         || program->stack_depth > STYLE_MATH_STACK_LIMIT) return false;
     return style_math_resolve_instructions_anchor(
         sheet->math_instructions + program->first, program->count,
-        program->stack_depth, reference, resolver, resolver_opaque, pixels);
+        program->stack_depth, reference, resolver, resolver_opaque, used_q8);
+}
+
+bool style_length_resolve_anchor(
+    const Stylesheet *sheet, StyleLength value, int reference,
+    StyleAnchorLengthResolver resolver, void *resolver_opaque, int *pixels)
+{
+    if (pixels == NULL) return false;
+    if (value < STYLE_LENGTH_PERCENT_TAG && value != STYLE_LENGTH_NONE) {
+        *pixels = value;
+        return true;
+    }
+    int64_t used_q8 = 0;
+    if (!style_length_used_q8(sheet, value, reference, resolver,
+                              resolver_opaque, &used_q8)) return false;
+    *pixels = style_math_round_used(used_q8);
+    return true;
+}
+
+int style_length_fraction(const Stylesheet *sheet, StyleLength value,
+                          int reference)
+{
+    int64_t used_q8 = 0;
+    if (value < STYLE_LENGTH_PERCENT_TAG
+        || !style_length_used_q8(sheet, value, reference, NULL, NULL,
+                                 &used_q8) || used_q8 <= 0) return 0;
+    return (int) (used_q8 / 4
+                  - (int64_t) style_math_round_used(used_q8) * 64);
 }
 
 bool style_length_resolve(const Stylesheet *sheet, StyleLength value,
@@ -1491,249 +1555,63 @@ bool style_length_resolve(const Stylesheet *sheet, StyleLength value,
                                        NULL, NULL, pixels);
 }
 
-static int parse_length_depth(const Stylesheet *sheet, const char *text,
-                              size_t length, int fallback, bool *percent,
-                              unsigned depth);
-
-static bool parse_calc_scalar(const char *text, size_t length, double *result)
+/* A math function as whole pixels, or as a whole percentage; a bare number
+   counts as pixels. An expression that mixes the two is the caller's
+   fallback: parse_style_length keeps it. */
+static TILEFINCH_OUT_OF_LINE bool style_math_whole_length(
+    const Stylesheet *sheet, const char *text, size_t length, int *value,
+    bool *percent)
 {
-    if (text == NULL || result == NULL) return false;
-    trim(&text, &length);
-    if (length == 0 || length >= 64) return false;
-    char value[64];
-    memcpy(value, text, length);
-    value[length] = '\0';
-    char *end = NULL;
-    double parsed = strtod(value, &end);
-    if (end == value) return false;
-    while (isspace((unsigned char) *end)) end++;
-    if (*end != '\0' || !isfinite(parsed)) return false;
-    *result = parsed;
+    const StyleResolveScratch *scratch =
+        sheet == NULL ? NULL : sheet->resolve_scratch;
+    int em = scratch != NULL && scratch->font_resolution_active
+        ? scratch->font_resolution_inherited : STYLE_DEFAULT_FONT_PX;
+    int rem = scratch != NULL && scratch->font_resolution_active
+        ? scratch->font_resolution_root : STYLE_DEFAULT_FONT_PX;
+    if (em <= 0) em = STYLE_DEFAULT_FONT_PX;
+    if (rem <= 0) rem = STYLE_DEFAULT_FONT_PX;
+    int ch = scratch != NULL && scratch->font_ch_basis_active
+        ? scratch->font_ch_basis : (em + 1) / 2;
+    StyleMathParser parser = {
+        .sheet = sheet, .text = text, .length = length,
+        .viewport_width = sheet != NULL ? sheet->viewport_width : 0,
+        .viewport_height = sheet != NULL ? sheet->viewport_height : 0,
+        .em_basis = em, .rem_basis = rem, .ch_basis = ch > 0 ? ch : em / 2
+    };
+    int root = style_math_parse_root(&parser);
+    style_math_skip_space(&parser);
+    if (parser.failed || root < 0 || parser.at != parser.length
+        || !parser.nodes[root].folded) return false;
+    const StyleMathNode *node = &parser.nodes[root];
+    int64_t scaled = node->a, unit = STYLE_MATH_Q16;
+    *percent = false;
+    if (node->type == STYLE_MATH_TYPE_LENGTH) {
+        *percent = node->a == 0 && node->b != 0;
+        if (!*percent && node->b != 0) return false;
+        if (*percent) scaled = node->b;
+        else unit = 256;
+    } else if (node->type != STYLE_MATH_TYPE_NUMBER) {
+        return false;
+    }
+    int64_t whole = (scaled + (scaled < 0 ? -unit / 2 : unit / 2)) / unit;
+    *value = whole > 32767 ? 32767 : whole < -32767 ? -32767 : (int) whole;
     return true;
 }
 
-/* CSS calc() permits scalar products such as `16px * 2` and division by a
-   number.  Keep this evaluator deliberately typed and bounded: one length
-   factor may be combined with unitless scalars, while multiplying lengths or
-   dividing by a length is rejected.  Addition remains in parse_length_depth
-   so multiplication has the required precedence without a general-purpose
-   expression tree. */
-static int parse_calc_product(const Stylesheet *sheet, const char *text,
-                              size_t length, int fallback, bool *percent,
-                              unsigned depth)
-{
-    double result = 0.0;
-    bool started = false;
-    bool have_length = false;
-    bool result_percent = false;
-    char operation = '*';
-    size_t start = 0;
-    int nesting = 0;
-    size_t factors = 0;
-    for (size_t i = 0; i <= length; i++) {
-        if (i < length && text[i] == '(') nesting++;
-        else if (i < length && text[i] == ')' && nesting > 0) nesting--;
-        bool split = i == length
-                     || (nesting == 0 && (text[i] == '*' || text[i] == '/'));
-        if (!split) continue;
-        if (++factors > 8) return fallback;
-        const char *factor = text + start;
-        size_t factor_length = i - start;
-        trim(&factor, &factor_length);
-        if (factor_length == 0) return fallback;
-        double value = 0.0;
-        bool factor_is_length = !parse_calc_scalar(
-            factor, factor_length, &value);
-        bool factor_percent = false;
-        if (factor_is_length) {
-            int parsed = parse_length_depth(
-                sheet, factor, factor_length, INT_MIN, &factor_percent,
-                depth + 1);
-            if (parsed == INT_MIN || operation == '/' || have_length) {
-                return fallback;
-            }
-            value = parsed;
-            have_length = true;
-            result_percent = factor_percent;
-        }
-        if (!started) {
-            result = value;
-            started = true;
-        } else if (operation == '*') {
-            result *= value;
-        } else {
-            if (value == 0.0) return fallback;
-            result /= value;
-        }
-        if (!isfinite(result) || result > 32767.0 || result < -32767.0) {
-            return fallback;
-        }
-        if (i < length) operation = text[i];
-        start = i + 1;
-    }
-    if (!started) return fallback;
-    if (percent != NULL) *percent = result_percent;
-    return (int) (result < 0.0 ? result - 0.5 : result + 0.5);
-}
-
-static bool calc_additive_operator(const char *text, size_t start, size_t at)
-{
-    if (text == NULL || at <= start
-        || (text[at] != '+' && text[at] != '-')) return false;
-
-    /* A sign after another operator starts the following numeric factor; it
-       is not calc() addition/subtraction.  This matters for framework output
-       such as `calc(var(--spacing) * -2)`. */
-    size_t previous = at;
-    while (previous > start
-           && isspace((unsigned char) text[previous - 1u])) previous--;
-    if (previous == start) return false;
-    char prior = text[previous - 1u];
-    if (prior == '+' || prior == '-' || prior == '*'
-        || prior == '/' || prior == '(' || prior == ',') return false;
-
-    /* CSS numbers may contain an exponent sign.  A directly adjacent e/E is
-       part of that number rather than an additive operator. */
-    if (previous == at && (prior == 'e' || prior == 'E')) return false;
-    return true;
-}
-
-/* The arguments of env(<name> [, <fallback>]?), without its parentheses,
-   as the math compiler resolves them: the four safe-area insets are 0 on
-   the PSP panel, any other name takes its fallback, and a fallback that
-   is present must itself be a length. */
-static int parse_env_length(const Stylesheet *sheet, const char *text,
-                            size_t length, int fallback, bool *percent,
-                            unsigned depth)
-{
-    size_t at = 0;
-    while (at < length && isspace((unsigned char) text[at])) at++;
-    size_t name_start = at;
-    while (at < length && (isalnum((unsigned char) text[at])
-                           || text[at] == '-')) at++;
-    size_t name_length = at - name_start;
-    const char *name = text + name_start;
-    bool safe_area = span_case_equal(name, name_length, "safe-area-inset-top")
-        || span_case_equal(name, name_length, "safe-area-inset-right")
-        || span_case_equal(name, name_length, "safe-area-inset-bottom")
-        || span_case_equal(name, name_length, "safe-area-inset-left");
-    while (at < length && isspace((unsigned char) text[at])) at++;
-    if (name_length == 0 || (at < length && text[at] != ',')) return fallback;
-    if (at == length) {
-        if (!safe_area) return fallback;
-        if (percent != NULL) *percent = false;
-        return 0;
-    }
-    int parsed = parse_length_depth(sheet, text + at + 1, length - at - 1,
-                                    INT_MIN, percent, depth + 1);
-    if (parsed == INT_MIN) return fallback;
-    if (safe_area) {
-        if (percent != NULL) *percent = false;
-        return 0;
-    }
-    return parsed;
-}
-
-static int parse_length_depth(const Stylesheet *sheet, const char *text,
-                              size_t length, int fallback, bool *percent,
-                              unsigned depth)
+int style_parse_length(const Stylesheet *sheet, const char *text,
+                       size_t length, int fallback, bool *percent)
 {
     if (percent != NULL) *percent = false;
     char value[STYLE_MATH_SOURCE_CAPACITY];
     if (!style_resolve_value(sheet, text, length, value, sizeof(value), 0)) return fallback;
     size_t value_length = strlen(value);
-    if (depth < 4 && value_length > 1 && value[value_length - 1] == ')') {
-        enum { LENGTH_NONE, LENGTH_MIN, LENGTH_MAX, LENGTH_CLAMP,
-               LENGTH_CALC } function = LENGTH_NONE;
-        size_t prefix = 0;
-        if (strncmp(value, "min(", 4) == 0) {
-            function = LENGTH_MIN; prefix = 4;
-        } else if (strncmp(value, "max(", 4) == 0) {
-            function = LENGTH_MAX; prefix = 4;
-        } else if (strncmp(value, "clamp(", 6) == 0) {
-            function = LENGTH_CLAMP; prefix = 6;
-        } else if (strncmp(value, "calc(", 5) == 0) {
-            function = LENGTH_CALC; prefix = 5;
-        } else if (strncasecmp(value, "env(", 4) == 0) {
-            return parse_env_length(sheet, value + 4, value_length - 5,
-                                    fallback, percent, depth);
-        } else if (value[0] == '(' && depth > 0) {
-            /* A parenthesized term inside a math function:
-               calc((15rem + 2rem) * 2). A whole value is never one. */
-            function = LENGTH_CALC; prefix = 1;
-        }
-        if (function != LENGTH_NONE) {
-            const char *inside = value + prefix;
-            size_t inside_length = value_length - prefix - 1;
-            int values[8] = {0};
-            bool percentages[8] = {false};
-            size_t count = 0, start = 0;
-            int nesting = 0;
-            int calc_sign = 1;
-            for (size_t i = 0; i <= inside_length && count < 8; i++) {
-                if (i < inside_length && inside[i] == '(') nesting++;
-                else if (i < inside_length && inside[i] == ')'
-                         && nesting > 0) nesting--;
-                bool split = i == inside_length
-                    || (function != LENGTH_CALC && nesting == 0
-                        && inside[i] == ',')
-                    || (function == LENGTH_CALC && nesting == 0
-                        && i < inside_length
-                        && calc_additive_operator(inside, start, i));
-                if (!split) continue;
-                size_t part_start = start, part_length = i - start;
-                const char *part = value + prefix + part_start;
-                trim(&part, &part_length);
-                if (part_length == 0) return fallback;
-                /* Terms report failure as INT_MIN, never as the caller's
-                   fallback: a fallback such as line-height's INT_MIN + 1
-                   was otherwise negated or summed as a term. */
-                int parsed = function == LENGTH_CALC
-                    ? parse_calc_product(sheet, part, part_length, INT_MIN,
-                                         &percentages[count], depth + 1)
-                    : parse_length_depth(sheet, part, part_length, INT_MIN,
-                                         &percentages[count], depth + 1);
-                /* INT_MIN is the failure sentinel used by declaration
-                   parsers.  Negating it is signed overflow and previously
-                   converted a malformed term into an enormous valid margin. */
-                if (parsed == INT_MIN) return fallback;
-                values[count] = calc_sign < 0 ? -parsed : parsed;
-                count++;
-                if (function == LENGTH_CALC && i < inside_length) {
-                    calc_sign = inside[i] == '-' ? -1 : 1;
-                    start = i + 1;
-                } else {
-                    start = i + 1;
-                }
-            }
-            if (count == 0) return fallback;
-            for (size_t i = 1; i < count; i++) {
-                if (percentages[i] != percentages[0]) return fallback;
-            }
-            int result = values[0];
-            if (function == LENGTH_MIN || function == LENGTH_MAX) {
-                for (size_t i = 1; i < count; i++) {
-                    if ((function == LENGTH_MIN && values[i] < result)
-                        || (function == LENGTH_MAX && values[i] > result)) {
-                        result = values[i];
-                    }
-                }
-            } else if (function == LENGTH_CLAMP) {
-                if (count != 3) return fallback;
-                result = values[1] < values[0] ? values[0] : values[1];
-                if (result > values[2]) result = values[2];
-            } else {
-                /* Terms saturate at INT_MAX, so eight of them can overflow
-                   an int. Sum wide and keep clear of the INT_MIN sentinel. */
-                long long sum = 0;
-                for (size_t i = 0; i < count; i++) sum += values[i];
-                if (sum > INT_MAX) sum = INT_MAX;
-                if (sum < -INT_MAX) sum = -INT_MAX;
-                result = (int) sum;
-            }
-            if (percent != NULL) *percent = percentages[0];
-            return result;
-        }
+    if (value_length > 1 && value[value_length - 1] == ')') {
+        int whole = 0;
+        bool whole_percent = false;
+        if (!style_math_whole_length(sheet, value, value_length, &whole,
+                                     &whole_percent)) return fallback;
+        if (percent != NULL) *percent = whole_percent;
+        return whole;
     }
     char *end = NULL;
     double number = strtod(value, &end);
@@ -1758,6 +1636,7 @@ static int parse_length_depth(const Stylesheet *sheet, const char *text,
         number *= scratch != NULL && scratch->font_ch_basis_active
             ? scratch->font_ch_basis : (em_basis + 1) / 2;
     }
+    else if (strcmp(end, "lh") == 0) number *= style_line_height_unit(sheet);
     else if (strcmp(end, "pt") == 0) number *= 4.0 / 3.0;
     else if (strcmp(end, "pc") == 0) number *= 16.0;
     else if (strcmp(end, "in") == 0) number *= 96.0;
@@ -1822,10 +1701,4 @@ static int parse_length_depth(const Stylesheet *sheet, const char *text,
     if (number > 32767.0) number = 32767.0;
     if (number < -32767.0) number = -32767.0;
     return (int) (number < 0.0 ? number - 0.5 : number + 0.5);
-}
-
-int style_parse_length(const Stylesheet *sheet, const char *text,
-                        size_t length, int fallback, bool *percent)
-{
-    return parse_length_depth(sheet, text, length, fallback, percent, 0);
 }

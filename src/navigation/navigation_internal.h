@@ -956,6 +956,11 @@ bool navigation_commit_try_append_style_sources(
 void navigation_style_image_scope_merge(NavigationStyleImageScope *scope,
     bool whole_document, lxb_dom_node_t *const *hosts, size_t host_count);
 bool navigation_settle_read_sheets(void *opaque);
+/* For a document whose source fingerprint is the one the page sheet was
+   built from: whether the sheet holds the elements that are in the document.
+   The fingerprint does not tell a <style> from its copy, so one that took
+   the place of another is noted in its stead. */
+bool navigation_style_sources_held(NavigationSession *session);
 bool navigation_rescope_unchanged_sources(NavigationSession *session);
 
 /* navigation/layout_reuse.inc */

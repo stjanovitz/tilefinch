@@ -1,0 +1,10 @@
+<!doctype html><meta name=viewport content="width=device-width"><style>body{margin:0;font:14px Arial}.r{width:220px;height:56px;border:1px solid #ddd;margin:1px;display:flex;float:left}</style>
+<div class=r><img style="max-height:30px" src="pic.png"></div>
+<div class=r><img style="max-height:30px;border:2px solid red" src="pic.png"></div>
+<div class=r><svg style="max-height:30px" viewBox="0 0 24 6"><rect width=24 height=6 fill=orange /></svg></div>
+<div class=r><img style="max-height:50%" src="pic.png"></div>
+<div class=r><img style="max-width:60px" src="pic.png"></div>
+<div class=r><img style="flex:1" src="pic.png"></div>
+<div class=r><img style="flex:1;min-width:0" src="pic.png"><b>text</b></div>
+<div class=r><img style="flex:0 0 40px" src="pic.png"><b>text</b></div>
+<script>Object.defineProperty(window,'R',{get:function(){return [].map.call(document.querySelectorAll('.r'),function(r,i){var a=r.firstChild.getBoundingClientRect();return i+' = '+[a.width,a.height].map(Math.round)}).join('\n')}})</script>

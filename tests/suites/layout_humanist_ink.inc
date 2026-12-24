@@ -2,6 +2,54 @@
 #include "../../src/humanist_ink_bounds.inc"
 #include "../../src/render/humanist_ink_membership.inc"
 
+/* The faces installed on the PSP: a symbol only the metric family has is
+   lent to the others, and one nobody has stays blank at every weight. */
+static int test_missing_symbol_from_other_face(void)
+{
+    puts("test: application faces lend each other missing symbols");
+    static const char arrow[] = "\xe2\x97\x84", none[] = "\xe2\xb0\x80";
+    Budget budget;
+    budget_init(&budget, 16 * MIB);
+    budget_install_lexbor(&budget);
+    FontSet fonts;
+    CHECK(font_set_load(&fonts, &budget,
+        TILEFINCH_TEST_SOURCE_DIR "/fonts/DejaVuSans-Latin.ttf",
+        TILEFINCH_TEST_SOURCE_DIR "/fonts/DejaVuSerif-Latin.ttf",
+        TILEFINCH_TEST_SOURCE_DIR "/fonts/DejaVuSans-Oblique-Latin.ttf",
+        TILEFINCH_TEST_SOURCE_DIR "/fonts/DejaVuSans-Bold-Latin.ttf",
+        TILEFINCH_TEST_SOURCE_DIR "/fonts/DejaVuSerif-Bold-Latin.ttf",
+        TILEFINCH_TEST_SOURCE_DIR "/fonts/TilefinchSans-Regular.ttf",
+        TILEFINCH_TEST_SOURCE_DIR "/fonts/TilefinchSans-Bold.ttf", 2 * MIB));
+    font_set_publish(&fonts);
+    FontGlyph lent = {0};
+    CHECK(font_glyph_load_at_size(&fonts.metric_sans, 0x25c4, 768, false,
+                                  &lent) && lent.width > 0);
+    const FontFace *faces[] = {
+        &fonts.sans, &fonts.sans_bold, &fonts.sans_italic, &fonts.serif_bold
+    };
+    for (size_t i = 0; i < sizeof(faces) / sizeof(faces[0]); i++) {
+        FontGlyph glyph = {0};
+        CHECK(font_glyph_load_at_size(faces[i], 0x25c4, 768, false, &glyph)
+              && glyph.width == lent.width && glyph.height == lent.height
+              && memcmp(glyph.pixels, lent.pixels,
+                        (size_t) (lent.width * lent.height)) == 0
+              && font_text_width_at_size_fixed(
+                     faces[i], arrow, sizeof(arrow) - 1u, 768, false)
+                     == glyph.advance_fixed);
+        font_glyph_destroy(faces[i], &glyph);
+        CHECK(font_glyph_load_at_size(faces[i], 0x2c00, 768, false, &glyph)
+              && glyph.width == 0
+              && font_text_width_at_size_fixed(
+                     faces[i], none, sizeof(none) - 1u, 768, false)
+                     == glyph.advance_fixed);
+        font_glyph_destroy(faces[i], &glyph);
+    }
+    font_glyph_destroy(&fonts.metric_sans, &lent);
+    font_set_destroy(&fonts);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
 static int test_humanist_ink_fitting(void)
 {
     puts("test: humanist cold glyph fitting preserves metrics and ownership");
@@ -9,8 +57,9 @@ static int test_humanist_ink_fitting(void)
        These are the exact cold metadata and warm normalization functions. */
     for (unsigned profile = 0; profile <= 4; profile++) {
         for (unsigned codepoint = 0; codepoint <= 127; codepoint++) {
-            unsigned expected = humanist_ink_bound(profile, codepoint)
-                ? profile : 0;
+            /* A fitted family changes every glyph, so all keep its key. */
+            unsigned expected = profile >= FONT_FIT_SERIF
+                || humanist_ink_bound(profile, codepoint) ? profile : 0;
             CHECK(glyph_cache_ink_profile(profile, codepoint) == expected);
         }
     }
@@ -71,11 +120,11 @@ static int test_humanist_ink_fitting(void)
     static const char page[] =
         "<!doctype html><style>html,body{margin:0;background:white}"
         "div{font:14.666667px Verdana,sans-serif;line-height:24px}"
-        ".native{font-family:sans-serif}.bold{font-weight:700}"
-        ".italic{font-style:italic}.synthetic{font-weight:600}"
+        ".native{font-family:'DejaVu Sans'}.bold{font-weight:700}"
+        ".italic{font-style:italic}.semibold{font-weight:600}"
         "</style><div>Jasper Java</div><div class=native>Jasper Java</div>"
         "<div class=bold>Jasper Java</div><div class=italic>Jasper Java</div>"
-        "<div class=synthetic>Jasper Java</div>"
+        "<div class=semibold>Jasper Java</div>"
         "<div class='bold italic'>Jasper Java</div>";
     PocDocument document = {0};
     Stylesheet sheet = {0};
@@ -95,7 +144,7 @@ static int test_humanist_ink_fitting(void)
     }
     CHECK(text_count == 12);
     static const int expected_widths[] = {
-        48, 34, 46, 32, 54, 39, 48, 34, 50, 36, 57, 40
+        48, 34, 46, 32, 54, 39, 48, 34, 54, 39, 57, 40
     };
     CHECK(fingerprint == UINT64_C(13452059951604937083)
           && memcmp(widths, expected_widths, sizeof(widths)) == 0);
@@ -135,25 +184,21 @@ static int test_humanist_ink_fitting(void)
     /* The pre-fix renderer has only the raw J and fails this assertion. */
     CHECK(raw_regular && fitted_regular && fitted_bold && fitted_italic
           && shared_native_a == 1);
-    FontGlyph raw_synthetic = {0}, raw_bold_italic = {0};
-    CHECK(font_glyph_load_at_size(&fonts.sans, 'J', 939, true,
-                                  &raw_synthetic)
-          && font_glyph_load_at_size(&fonts.sans_italic, 'J', 939, true,
-                                     &raw_bold_italic));
-    bool synthetic_unchanged = false, bold_italic_unchanged = false;
+    /* Semi-bold shares the bold face; only bold italic is synthesized. */
+    FontGlyph raw_bold_italic = {0};
+    CHECK(font_glyph_load_at_size(&fonts.sans_italic, 'J', 939, true,
+                                  &raw_bold_italic));
+    bool bold_italic_unchanged = false;
     for (size_t i = 0; i < cache.glyph_cache_capacity; i++) {
         const GlyphCacheEntry *entry = &cache.glyph_cache[i];
         if (!entry->valid || entry->codepoint != 'J' || !entry->bold) continue;
-        const FontGlyph *expected = entry->face == &fonts.sans
-            ? &raw_synthetic : &raw_bold_italic;
-        CHECK(entry->glyph.x_offset == expected->x_offset - 1
-              && entry->glyph.width == expected->width + 2
-              && entry->glyph.advance_fixed == expected->advance_fixed);
-        synthetic_unchanged |= entry->face == &fonts.sans;
-        bold_italic_unchanged |= entry->face == &fonts.sans_italic;
+        CHECK(entry->face == &fonts.sans_italic
+              && entry->glyph.x_offset == raw_bold_italic.x_offset - 1
+              && entry->glyph.width == raw_bold_italic.width + 2
+              && entry->glyph.advance_fixed == raw_bold_italic.advance_fixed);
+        bold_italic_unchanged = true;
     }
-    CHECK(synthetic_unchanged && bold_italic_unchanged);
-    font_glyph_destroy(&fonts.sans, &raw_synthetic);
+    CHECK(bold_italic_unchanged);
     font_glyph_destroy(&fonts.sans_italic, &raw_bold_italic);
     size_t misses = cache.glyph_cache_misses;
     size_t allocations = budget.allocation_count;
@@ -226,12 +271,13 @@ static int test_humanist_ink_fitting(void)
                            &synthetic_sheet, &synthetic_fonts, NULL, 480)
           && tile_cache_init(&cache, &budget, &layout, 4));
     frame = budget_calloc(&budget, 480u * 64u, sizeof(*frame));
+    FontGlyph raw_synthetic = {0};
     CHECK(frame != NULL
           && tile_cache_set_frame(&cache, frame, 480u * 64u)
           && tile_cache_render_frame(&cache, 0, 480, 64, NULL)
           && font_glyph_load_at_size(&fonts.sans, 'J', 939, true,
                                      &raw_synthetic));
-    synthetic_unchanged = false;
+    bool synthetic_unchanged = false;
     for (size_t i = 0; i < cache.glyph_cache_capacity; i++) {
         const GlyphCacheEntry *entry = &cache.glyph_cache[i];
         if (!entry->valid || entry->codepoint != 'J') continue;

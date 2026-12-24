@@ -566,7 +566,7 @@ static bool transition_computed(
                 || !style_container_query_matches(
                        sheet, rule->container_query, node)
                 || !style_adopted_rule_in_scope(
-                       sheet, rule->order >> 8, rule->selector,
+                       sheet, rule->origin, rule->order >> 8, rule->selector,
                        rule->selector_length, node, NULL)
                 || !style_selector_matches_profiled(
                        sheet, node, rule->selector, rule->selector_length))

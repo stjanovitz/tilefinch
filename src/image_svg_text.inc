@@ -1,7 +1,7 @@
 /* Lightweight bounded SVG <text> / <tspan> capture and rasterization.
    NanoSVG skips <text> elements; capturing them here keeps labels such as
-   clock dials, badges, and diagrams visible on the PSP without extra font
-   state or retained heap allocations. */
+   clock dials, badges, and diagrams visible on the PSP. Text is drawn with
+   the application's faces, or with the 5x7 face below when none is loaded. */
 
 #define SVG_TEXT_LIMIT 64u
 #define SVG_TEXT_CHAR_LIMIT 64u
@@ -13,8 +13,9 @@ typedef struct {
     float xform[6];
     uint32_t color;
     uint8_t opacity;
-    uint8_t anchor;   /* 0=start, 1=middle, 2=end */
-    uint8_t baseline; /* 0=alphabetic, 1=middle/central, 2=hanging/top */
+    SvgTextStyle style;
+    /* textLength in user units, or 0: the width the text is spread to. */
+    float text_length;
     bool visible;
     bool has_x;
     bool has_y;
@@ -34,6 +35,9 @@ typedef struct SvgTextList {
     uint16_t next_group_id;
     size_t active_index;
     size_t paint_cursor;
+    /* Shapes and the text between them are composited premultiplied; the
+       rasterizer then converts the pixels, so the text after them is not. */
+    bool straight_alpha;
     unsigned char *raster_pixels;
     int raster_width;
     int raster_height;
@@ -95,22 +99,73 @@ static const uint8_t svg_font5x7[96][7] = {
     ['}'-' ']={8,4,4,2,4,4,8},       ['~'-' ']={0,8,21,2,0,0,0}
 };
 
-static uint8_t svg_text_parse_anchor(const char *value)
+static void svg_text_style_apply(SvgTextStyle *style, const char *name,
+                                 const char *value)
 {
-    if (value == NULL) return 0u;
-    if (strstr(value, "middle") != NULL) return 1u;
-    if (strstr(value, "end") != NULL) return 2u;
-    return 0u;
+    while (isspace((unsigned char) *value)) value++;
+    size_t length = strcspn(value, ";!");
+    while (length != 0 && (value[length - 1] == ' '
+                           || value[length - 1] == '\t')) length--;
+    /* These properties inherit. */
+    if ((length == 7u && strncasecmp(value, "inherit", length) == 0)
+        || (length == 5u && strncasecmp(value, "unset", length) == 0)) return;
+    FontFamily family;
+    uint16_t weight;
+    if (strcmp(name, "text-anchor") == 0) {
+        style->anchor = strncmp(value, "middle", 6) == 0 ? SVG_ANCHOR_MIDDLE
+            : strncmp(value, "end", 3) == 0 ? SVG_ANCHOR_END
+            : SVG_ANCHOR_START;
+    } else if (strcmp(name, "font-family") == 0) {
+        if (style_platform_font_family(value, length, &family))
+            style->family = (uint8_t) family;
+    } else if (strcmp(name, "font-weight") == 0) {
+        if (style_parse_font_weight_component(value, length, &weight))
+            style->bold = weight >= 600;
+    } else if (strcmp(name, "font-style") == 0) {
+        style->italic = strncasecmp(value, "italic", 6) == 0
+            || strncasecmp(value, "oblique", 7) == 0;
+    } else if (strcmp(name, "visibility") == 0) {
+        style->hidden = strncasecmp(value, "hidden", 6) == 0
+            || strncasecmp(value, "collapse", 8) == 0;
+    } else if (strncmp(value, "middle", 6) == 0) {
+        style->baseline = SVG_BASELINE_MIDDLE;
+    } else if (strncmp(value, "central", 7) == 0) {
+        style->baseline = SVG_BASELINE_CENTRAL;
+    } else {
+        style->baseline = strncmp(value, "hanging", 7) == 0
+                || strncmp(value, "text-before-edge", 16) == 0
+                || strncmp(value, "before-edge", 11) == 0
+            ? SVG_BASELINE_HANGING : SVG_BASELINE_ALPHABETIC;
+    }
 }
 
-static uint8_t svg_text_parse_baseline(const char *value)
+/* These properties inherit through every element, <g> and <svg> included. */
+static void svg_text_style_read(SvgTextStyle *style, const char **attributes)
 {
-    if (value == NULL) return 0u;
-    if (strstr(value, "middle") != NULL || strstr(value, "central") != NULL)
-        return 1u;
-    if (strstr(value, "hanging") != NULL || strstr(value, "before-edge") != NULL)
-        return 2u;
-    return 0u;
+    static const char *const names[] = {
+        "text-anchor", "font-family", "font-weight", "font-style",
+        "dominant-baseline", "alignment-baseline", "visibility"
+    };
+    const char *declarations = NULL;
+    for (unsigned i = 0; attributes[i] != NULL; i += 2) {
+        const char *key = attributes[i];
+        if (strcmp(key, "style") == 0) declarations = attributes[i + 1];
+        if (*key != 't' && *key != 'f' && *key != 'd' && *key != 'a'
+            && *key != 'v') continue;
+        for (size_t n = 0; n < sizeof(names) / sizeof(names[0]); n++)
+            if (strcmp(key, names[n]) == 0)
+                svg_text_style_apply(style, key, attributes[i + 1]);
+    }
+    if (declarations == NULL || (strstr(declarations, "font") == NULL
+            && strstr(declarations, "text-anchor") == NULL
+            && strstr(declarations, "baseline") == NULL
+            && strstr(declarations, "visibility") == NULL)) return;
+    for (size_t n = 0; n < sizeof(names) / sizeof(names[0]); n++) {
+        bool in_style = false;
+        const char *value = svg_clip_attribute_from(attributes, names[n],
+                                                    &in_style);
+        if (in_style) svg_text_style_apply(style, names[n], value);
+    }
 }
 
 static bool svg_text_start(SvgViewportParser *context, const char *name,
@@ -142,8 +197,6 @@ static bool svg_text_start(SvgViewportParser *context, const char *name,
         tmpl.x = parent->x;
         tmpl.y = parent->y;
         tmpl.font_size = parent->font_size;
-        tmpl.anchor = parent->anchor;
-        tmpl.baseline = parent->baseline;
         tmpl.group_id = parent->group_id;
     } else {
         tmpl.font_size = 12.0f;
@@ -151,6 +204,7 @@ static bool svg_text_start(SvgViewportParser *context, const char *name,
         tmpl.has_x = true;
         tmpl.has_y = true;
     }
+    tmpl.style = context->text_styles[context->element_depth - 1u];
     NSVGattrib *attr = nsvg__getAttr(p);
     if (attr->fontSize > 0.0f) tmpl.font_size = attr->fontSize;
     memcpy(tmpl.xform, attr->xform, sizeof(tmpl.xform));
@@ -159,7 +213,8 @@ static bool svg_text_start(SvgViewportParser *context, const char *name,
     if (alpha_f < 0.0f) alpha_f = 0.0f;
     if (alpha_f > 1.0f) alpha_f = 1.0f;
     tmpl.opacity = (uint8_t) (alpha_f * 255.0f + 0.5f);
-    tmpl.visible = attr->visible != 0 && attr->hasFill != 0 && tmpl.opacity != 0;
+    tmpl.visible = attr->visible != 0 && attr->hasFill != 0
+        && tmpl.opacity != 0 && !tmpl.style.hidden;
     for (unsigned i = 0; attributes[i] != NULL; i += 2) {
         const char *key = attributes[i], *val = attributes[i + 1];
         if (strcmp(key, "x") == 0) {
@@ -175,16 +230,9 @@ static bool svg_text_start(SvgViewportParser *context, const char *name,
         } else if (strcmp(key, "font-size") == 0) {
             float sz = nsvg__parseCoordinate(p, val, 0.0f, p->viewHeight);
             if (sz > 0.0f) tmpl.font_size = sz;
-        } else if (strcmp(key, "text-anchor") == 0) {
-            tmpl.anchor = svg_text_parse_anchor(val);
-        } else if (strcmp(key, "dominant-baseline") == 0
-                   || strcmp(key, "alignment-baseline") == 0) {
-            tmpl.baseline = svg_text_parse_baseline(val);
-        } else if (strcmp(key, "style") == 0) {
-            const char *ta = strstr(val, "text-anchor:");
-            if (ta != NULL) tmpl.anchor = svg_text_parse_anchor(ta + 12);
-            const char *db = strstr(val, "dominant-baseline:");
-            if (db != NULL) tmpl.baseline = svg_text_parse_baseline(db + 18);
+        } else if (strcmp(key, "textLength") == 0) {
+            tmpl.text_length = nsvg__parseCoordinate(p, val, 0.0f,
+                                                     p->viewWidth);
         }
     }
     list->style_stack[list->stack_depth] = tmpl;
@@ -206,6 +254,12 @@ static bool svg_text_end(SvgViewportParser *context, const char *name)
     }
     nsvg__popAttr(context->parser);
     list->stack_depth--;
+    if (is_text && list->count != 0) {
+        SvgTextRun *last = &list->items[list->count - 1u];
+        if (last->group_id == list->style_stack[list->stack_depth].group_id
+            && last->length != 0 && last->text[last->length - 1u] == ' ')
+            last->text[--last->length] = '\0';
+    }
     /* Any text following a closing </tspan> resumes the parent's style at the
        current pen position rather than resetting x/y to the parent origin. */
     if (list->stack_depth != 0) {
@@ -218,6 +272,17 @@ static bool svg_text_end(SvgViewportParser *context, const char *name)
     return true;
 }
 
+/* Drops the open text elements deeper than the current element. */
+static void svg_text_unwind(SvgViewportParser *context)
+{
+    SvgTextList *list = context->texts;
+    if (list == NULL) return;
+    while (list->stack_depth != 0
+           && list->depth_stack[list->stack_depth - 1u]
+                  > context->element_depth) list->stack_depth--;
+    list->active_index = SVG_TEXT_LIMIT;
+}
+
 static void svg_text_content(SvgViewportParser *context, const char *text)
 {
     SvgTextList *list = context->texts;
@@ -228,15 +293,32 @@ static void svg_text_content(SvgViewportParser *context, const char *text)
          && cleaned_len + 1u < sizeof(cleaned); s++) {
         unsigned char c = (unsigned char) *s;
         if (c == '\r' || c == '\n' || c == '\t') c = ' ';
-        if (c == ' '
-            && (cleaned_len == 0 || cleaned[cleaned_len - 1u] == ' ')) {
-            continue;
-        }
+        if (c == ' ' && cleaned_len != 0
+            && cleaned[cleaned_len - 1u] == ' ') continue;
         cleaned[cleaned_len++] = (char) c;
     }
-    while (cleaned_len > 0 && cleaned[cleaned_len - 1u] == ' ') cleaned_len--;
     if (cleaned_len == 0) return;
     if (list->active_index >= SVG_TEXT_LIMIT) {
+        /* Spaces at the start of a <text>, or after another, collapse. */
+        const SvgTextRun *last = list->count != 0
+            ? &list->items[list->count - 1u] : NULL;
+        if (cleaned[0] == ' '
+            && (last == NULL || last->length == 0
+                || last->group_id
+                       != list->style_stack[list->stack_depth - 1u].group_id
+                || last->text[last->length - 1u] == ' ')) {
+            memmove(cleaned, cleaned + 1, --cleaned_len);
+            if (cleaned_len == 0) return;
+        }
+        /* A space alone goes with the text before it. */
+        if (cleaned_len == 1u && cleaned[0] == ' '
+            && last->text_length == 0.0f
+            && last->length + 1u < sizeof(last->text)) {
+            SvgTextRun *run = &list->items[list->count - 1u];
+            run->text[run->length++] = ' ';
+            run->text[run->length] = '\0';
+            return;
+        }
         if (list->count >= SVG_TEXT_LIMIT) return;
         SvgTextRun *run = &list->items[list->count];
         *run = list->style_stack[list->stack_depth - 1u];
@@ -250,10 +332,8 @@ static void svg_text_content(SvgViewportParser *context, const char *text)
     SvgTextRun *run = &list->items[list->active_index];
     for (size_t i = 0; i < cleaned_len && run->length + 1u < sizeof(run->text);
          i++) {
-        if (cleaned[i] == ' '
-            && (run->length == 0 || run->text[run->length - 1u] == ' ')) {
-            continue;
-        }
+        if (cleaned[i] == ' ' && run->length != 0
+            && run->text[run->length - 1u] == ' ') continue;
         run->text[run->length++] = cleaned[i];
     }
     run->text[run->length] = '\0';
@@ -272,14 +352,149 @@ static float svg_text_run_font_px(const SvgViewportParser *context,
         * (root_sx < root_sy ? root_sx : root_sy) * scale;
 }
 
+typedef struct {
+    const FontFace *face;
+    FontFamily metric_family;
+    bool synthetic_bold, bold;
+    int size_fixed;
+} SvgTextFace;
+
+/* False when no application face is loaded: the text is drawn with the 5x7
+   face. */
+static bool svg_text_face(const SvgTextRun *run, float font_px,
+                          SvgTextFace *used)
+{
+    const FontSet *fonts = font_set_published();
+    FontFamily family = (FontFamily) run->style.family;
+    used->face = font_set_face_variant(fonts, family, run->style.italic,
+                                       run->style.bold);
+    if (used->face == NULL || !used->face->loaded) return false;
+    used->metric_family = font_context_metric_family(NULL, family, used->face);
+    used->bold = run->style.bold;
+    used->synthetic_bold = used->bold
+        && !font_set_face_is_bold(fonts, used->face);
+    used->size_fixed = (int) (font_px * 64.0f + 0.5f);
+    return true;
+}
+
+/* The advance of the character at `at`, in pixels, and its byte length.
+   `face` is NULL for the 5x7 face. */
+static float svg_text_advance(const SvgTextRun *run, const SvgTextFace *face,
+                              float font_px, size_t at, unsigned *codepoint,
+                              size_t *bytes)
+{
+    *bytes = font_utf8_next(run->text + at, run->length - at, codepoint);
+    if (*bytes == 0) *bytes = 1;
+    if (face == NULL) return font_px * 0.72f * (6.0f / 7.0f);
+    int width = font_text_width_for_family_at_size_fixed(
+        face->face, face->metric_family, run->text + at, *bytes,
+        face->size_fixed, face->synthetic_bold, face->bold);
+    return width > 0 ? (float) width / 64.0f : 0.0f;
+}
+
+/* The run's advance, and the space textLength adds after each character. */
+static float svg_text_width(const SvgViewportParser *context,
+                            const SvgTextRun *run, float scale,
+                            float *spacing)
+{
+    *spacing = 0.0f;
+    float font_px = svg_text_run_font_px(context, run, scale);
+    if (!(font_px >= 2.0f) || font_px > 256.0f) return 0.0f;
+    SvgTextFace face;
+    bool scalable = svg_text_face(run, font_px, &face);
+    float width = 0.0f;
+    unsigned count = 0, codepoint = 0;
+    for (size_t at = 0, bytes = 0; at < run->length; at += bytes, count++)
+        width += svg_text_advance(run, scalable ? &face : NULL, font_px, at,
+                                  &codepoint, &bytes);
+    float target = run->text_length * font_px / run->font_size;
+    if (target > 0.0f && count > 1u) {
+        *spacing = (target - width) / (float) (count - 1u);
+        width = target;
+    }
+    return width;
+}
+
+static void svg_text_blend(unsigned char *dst, uint32_t color, unsigned a,
+                           bool straight)
+{
+    if (a == 0) return;
+    unsigned under = (dst[3] * (255u - a) + 127u) / 255u;
+    for (unsigned i = 0; i < 3; i++) {
+        unsigned source = (color >> (8u * i)) & 0xffu;
+        dst[i] = (unsigned char) (straight
+            ? (source * a + dst[i] * under + (a + under) / 2u) / (a + under)
+            : (source * a + dst[i] * (255u - a) + 127u) / 255u);
+    }
+    dst[3] = (unsigned char) (a + under > 255u ? 255u : a + under);
+}
+
+static void svg_text_paint_glyph(const SvgTextList *list,
+                                 const SvgTextRun *run,
+                                 const SvgTextFace *face, unsigned codepoint,
+                                 int pen, int baseline)
+{
+    /* What a face caches outlives the picture, so it is not its scratch. */
+    BudgetAllocationOwner scratch = budget_allocation_owner_enter(
+        svg_budget, svg_caller_owner);
+    FontGlyph glyph = {0};
+    if (font_glyph_load_at_size(face->face, codepoint, face->size_fixed,
+                                face->synthetic_bold, &glyph)) {
+        for (int row = 0; glyph.pixels != NULL && row < glyph.height; row++) {
+            int y = baseline + glyph.y_offset + row;
+            if (y < 0 || y >= list->raster_height) continue;
+            for (int column = 0; column < glyph.width; column++) {
+                int x = pen + glyph.x_offset + column;
+                if (x < 0 || x >= list->raster_width) continue;
+                unsigned coverage = glyph.pixels[
+                    (size_t) row * (size_t) glyph.width + (size_t) column];
+                svg_text_blend(list->raster_pixels
+                    + ((size_t) y * (size_t) list->raster_width
+                       + (size_t) x) * 4u, run->color,
+                    (coverage * run->opacity + 127u) / 255u,
+                    list->straight_alpha);
+            }
+        }
+        font_glyph_destroy(face->face, &glyph);
+    }
+    budget_allocation_owner_leave(svg_budget, scratch);
+}
+
+static void svg_text_paint_bitmap(const SvgTextList *list,
+                                  const SvgTextRun *run, unsigned codepoint,
+                                  float cx, float top_y, float glyph_h)
+{
+    float cell_w = glyph_h * (5.0f / 7.0f);
+    if (codepoint < ' ' || codepoint > '~') codepoint = '?';
+    const uint8_t *rows = svg_font5x7[codepoint - ' '];
+    int bx0 = (int) floorf(cx);
+    int by0 = (int) floorf(top_y);
+    int bx1 = (int) ceilf(cx + cell_w);
+    int by1 = (int) ceilf(top_y + glyph_h);
+    if (bx0 < 0) bx0 = 0;
+    if (by0 < 0) by0 = 0;
+    if (bx1 > list->raster_width) bx1 = list->raster_width;
+    if (by1 > list->raster_height) by1 = list->raster_height;
+    for (int y = by0; y < by1; y++) {
+        int row = (int) floorf(((float) y + 0.5f - top_y) * 7.0f / glyph_h);
+        if (row < 0 || row >= 7 || rows[row] == 0) continue;
+        for (int x = bx0; x < bx1; x++) {
+            int col = (int) floorf(((float) x + 0.5f - cx) * 5.0f / cell_w);
+            if (col < 0 || col >= 5
+                || (rows[row] & (1u << (4 - col))) == 0) continue;
+            svg_text_blend(list->raster_pixels
+                + ((size_t) y * (size_t) list->raster_width + (size_t) x) * 4u,
+                run->color, run->opacity, list->straight_alpha);
+        }
+    }
+}
+
 static void svg_text_paint_run(const SvgViewportParser *context,
                                SvgTextList *list, size_t index)
 {
-    unsigned char *pixels = list->raster_pixels;
-    int width = list->raster_width;
-    int height = list->raster_height;
     float scale = list->raster_scale;
-    if (pixels == NULL || width <= 0 || height <= 0 || !(scale > 0.0f)) return;
+    if (list->raster_pixels == NULL || list->raster_width <= 0
+        || list->raster_height <= 0 || !(scale > 0.0f)) return;
     const SvgTextRun *run = &list->items[index];
     if (run->length == 0) return;
     const float *rt = context->root_transform;
@@ -287,10 +502,8 @@ static void svg_text_paint_run(const SvgViewportParser *context,
     float root_sy = fabsf(rt[3]) > 0.0f ? fabsf(rt[3]) : 1.0f;
     float font_px = svg_text_run_font_px(context, run, scale);
     if (!(font_px >= 2.0f) || font_px > 256.0f) return;
-    float glyph_h = font_px * 0.72f;
-    float cell_w = glyph_h * (5.0f / 7.0f);
-    float adv = glyph_h * (6.0f / 7.0f);
-    float total_w = (float) run->length * adv - (adv - cell_w);
+    float spacing = 0.0f;
+    float total_w = svg_text_width(context, run, scale, &spacing);
     bool continues_group = list->cursor_valid
         && list->cursor_group == run->group_id;
     float px, py;
@@ -300,21 +513,18 @@ static void svg_text_paint_run(const SvgViewportParser *context,
         float gx = lx * run->xform[0] + ly * run->xform[2] + run->xform[4];
         float ix = gx * rt[0] + rt[4];
         px = ix * scale;
-        if (run->anchor != 0u) {
+        if (run->style.anchor != SVG_ANCHOR_START) {
             /* Measure contiguous unpositioned runs in the same <text> group so
                middle/end anchoring aligns the combined text chunk. */
             float chunk_w = total_w;
             for (size_t j = index + 1u; j < list->count; j++) {
                 const SvgTextRun *next = &list->items[j];
-                if (next->group_id != run->group_id || next->has_x
-                    || next->length == 0) break;
-                float nfp = svg_text_run_font_px(context, next, scale);
-                if (!(nfp >= 2.0f) || nfp > 256.0f) continue;
-                float nadv = nfp * 0.72f * (6.0f / 7.0f);
-                chunk_w += (float) next->length * nadv;
+                if (next->group_id != run->group_id || next->has_x) break;
+                float next_spacing = 0.0f;
+                chunk_w += svg_text_width(context, next, scale, &next_spacing);
             }
-            if (run->anchor == 1u) px -= chunk_w * 0.5f;
-            else if (run->anchor == 2u) px -= chunk_w;
+            px -= run->style.anchor == SVG_ANCHOR_MIDDLE ? chunk_w * 0.5f
+                                                         : chunk_w;
         }
     } else {
         float xform_sx = sqrtf(run->xform[0] * run->xform[0]
@@ -334,60 +544,42 @@ static void svg_text_paint_run(const SvgViewportParser *context,
         if (!(xform_sy > 0.0f)) xform_sy = 1.0f;
         py = list->cursor_y + run->dy * xform_sy * root_sy * scale;
     }
-    float start_x = px;
     list->cursor_valid = true;
     list->cursor_group = run->group_id;
-    list->cursor_x = start_x + (float) run->length * adv;
+    list->cursor_x = px + total_w;
     list->cursor_y = py;
-    if (!run->visible) return;
-    float top_y = py;
-    if (run->baseline == 0u) top_y -= glyph_h * 0.85f;
-    else if (run->baseline == 1u) top_y -= glyph_h * 0.5f;
-    unsigned r = run->color & 0xffu;
-    unsigned g = (run->color >> 8) & 0xffu;
-    unsigned b = (run->color >> 16) & 0xffu;
-    unsigned a = run->opacity;
-    for (size_t c = 0; c < run->length; c++) {
-        unsigned char ch = (unsigned char) run->text[c];
-        if (ch < ' ' || ch > '~') ch = '?';
-        const uint8_t *rows = svg_font5x7[ch - ' '];
-        float cx = start_x + (float) c * adv;
-        int bx0 = (int) floorf(cx);
-        int by0 = (int) floorf(top_y);
-        int bx1 = (int) ceilf(cx + cell_w);
-        int by1 = (int) ceilf(top_y + glyph_h);
-        if (bx0 < 0) bx0 = 0;
-        if (by0 < 0) by0 = 0;
-        if (bx1 > width) bx1 = width;
-        if (by1 > height) by1 = height;
-        for (int y = by0; y < by1; y++) {
-            float fy = ((float) y + 0.5f - top_y) * 7.0f / glyph_h;
-            int row = (int) floorf(fy);
-            if (row < 0 || row >= 7) continue;
-            uint8_t bits = rows[row];
-            if (bits == 0) continue;
-            for (int x = bx0; x < bx1; x++) {
-                float fx = ((float) x + 0.5f - cx) * 5.0f / cell_w;
-                int col = (int) floorf(fx);
-                if (col < 0 || col >= 5) continue;
-                if ((bits & (1u << (4 - col))) == 0) continue;
-                unsigned char *dst = pixels
-                    + ((size_t) y * (size_t) width + (size_t) x) * 4u;
-                if (a == 255u) {
-                    dst[0] = (unsigned char) r;
-                    dst[1] = (unsigned char) g;
-                    dst[2] = (unsigned char) b;
-                    dst[3] = 255u;
-                } else {
-                    unsigned inv = 255u - a;
-                    dst[0] = (unsigned char) ((r * a + dst[0] * inv + 127u) / 255u);
-                    dst[1] = (unsigned char) ((g * a + dst[1] * inv + 127u) / 255u);
-                    dst[2] = (unsigned char) ((b * a + dst[2] * inv + 127u) / 255u);
-                    unsigned out_a = a + (dst[3] * inv + 127u) / 255u;
-                    dst[3] = (unsigned char) (out_a > 255u ? 255u : out_a);
-                }
-            }
-        }
+    if (!run->visible || !(fabsf(px) < 65536.0f) || !(fabsf(py) < 65536.0f))
+        return;
+    SvgTextFace face;
+    bool scalable = svg_text_face(run, font_px, &face);
+    float glyph_h = font_px * 0.72f;
+    unsigned baseline = run->style.baseline;
+    if (scalable) {
+        float ascent = (float) font_ascent_at_size(face.face, face.size_fixed);
+        float height = (float) font_metric_height_at_size(face.face,
+                                                          face.size_fixed);
+        /* Middle is half the x-height, central half the em box. */
+        if (baseline == SVG_BASELINE_MIDDLE) py += font_px * 0.26f;
+        else if (baseline == SVG_BASELINE_CENTRAL) py += ascent - height * 0.5f;
+        else if (baseline == SVG_BASELINE_HANGING) py += ascent * 0.8f;
+    } else if (baseline == SVG_BASELINE_ALPHABETIC) {
+        py -= glyph_h * 0.85f;
+    } else if (baseline != SVG_BASELINE_HANGING) {
+        py -= glyph_h * 0.5f;
+    }
+    unsigned codepoint = 0;
+    for (size_t at = 0, bytes = 0; at < run->length; at += bytes) {
+        /* textLength can spread the characters out of any picture. */
+        if (!(fabsf(px) < 65536.0f)) break;
+        float advance = svg_text_advance(run, scalable ? &face : NULL,
+                                         font_px, at, &codepoint, &bytes);
+        if (!scalable)
+            svg_text_paint_bitmap(list, run, codepoint, px, py, glyph_h);
+        else if (codepoint != ' ')
+            svg_text_paint_glyph(list, run, &face, codepoint,
+                                 (int) floorf(px + 0.5f),
+                                 (int) floorf(py + 0.5f));
+        px += advance + spacing;
     }
 }
 
@@ -406,6 +598,7 @@ static void svg_text_prepare_order(SvgViewportParser *context,
     list->raster_scale = scale;
     list->paint_cursor = 0;
     list->cursor_valid = false;
+    list->straight_alpha = false;
     if (svg == NULL || list->count == 0) return;
     const NSVGshape *first_visible = NULL;
     for (const NSVGshape *s = svg->shapes; s != NULL; s = s->next) {
@@ -447,6 +640,7 @@ static void svg_text_paint_remaining(const SvgViewportParser *context)
 {
     if (context == NULL || context->texts == NULL) return;
     SvgTextList *list = context->texts;
+    list->straight_alpha = true;
     while (list->paint_cursor < list->count) {
         svg_text_paint_run(context, list, list->paint_cursor++);
     }

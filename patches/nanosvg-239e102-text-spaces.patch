@@ -1,0 +1,16 @@
+diff --git a/src/nanosvg.h b/src/nanosvg.h
+--- a/src/nanosvg.h
++++ b/src/nanosvg.h
+@@ -248,11 +248,10 @@
+ static void nsvg__parseContent(char* s,
+ 							   void (*contentCb)(void* ud, const char* s),
+ 							   void* ud)
+ {
+-	// Trim start white spaces
+-	while (*s && nsvg__isspace(*s)) s++;
++	// Leading and lone spaces are text too: the callback collapses them.
+ 	if (!*s) return;
+ 
+ 	if (contentCb)
+ 		(*contentCb)(ud, s);
+ }

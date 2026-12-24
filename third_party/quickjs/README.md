@@ -114,14 +114,14 @@ suites. `quickjs-oom` stands for `tilefinch-quickjs-oom-tests`, whose
 | `realm-retirement` / `retired-async-state` | `JS_RetireContext` and `JS_SetGlobalThis` for retired worker/frame realms; resuming a retired async function/generator throws cleanly. | `quickjs-oom` |
 | `scope-oom` | A scope resolution refused for memory is not treated as a bytecode cursor; `resolve_variables` checks `dbuf_error(&fd->byte_code)`. | `quickjs-oom` |
 | `latin1-string` / `repeat-rope-eval` / `repeat-rope-eval-scan` / `single-char-string-buffer` | Bounded Latin-1 constructors, repeat ropes with memoized eval prefix scanning, and 1-char `StringBuffer` sharing. | `quickjs-oom` |
-| `compact-char-array` / `compact-byte-array` / `compact-array-repack` | Dense arrays of 1-char Latin-1 strings (with COW) and 8/16-bit integers are packed and repacked on stores. | `quickjs-oom` |
+| `compact-char-array` / `compact-byte-array` / `compact-array-repack` | Dense arrays of 1-char Latin-1 strings (with COW) and 8/16-bit integers are packed and repacked on stores; `shift`, `unshift`, `pop` and `splice` work on them in place. | `quickjs-oom` |
 | `host-get-code-for-eval` | `JS_SetHostGetCodeForEval`, the HTML HostGetCodeForEval hook. | `tilefinch-tests` |
 | `near-limit-array-growth` / `array-length-shrink` / `native-string-gc` | Paced realloc-only array growth, sparse array `length` shrink fix, and paced pre-allocation GC for native strings. | `quickjs-oom` |
 | `float-array-indexed-store` | Numeric writes to in-bounds Float32Array/Float64Array run in the interpreter. | `quickjs-oom` |
 | `heap-detail` | Host/validation `JS_ComputeMemoryDetail` (`CONFIG_TILEFINCH_HEAP_DETAIL`) heap composition walk. | — |
 | `json-direct` | `JSON.parse` tokenizes strings in place without a UTF-8 copy. | `tilefinch-quickjs-json-parse-tests` |
 | `external-source` | `JS_SetExternalSourceHooks`: stripped scripts record offsets into embedder-held text for `toString()` and lazy compiles. | `tilefinch-quickjs-external-source-tests` |
-| `allocation-safety` | Transactional array append (`length` published after commit), `Promise.withResolvers` refusal cleanup, and 32-bit proxy-key length bounds. | `tilefinch-quickjs-read-refusal-tests` |
+| `allocation-safety` | Transactional array append (`length` published after commit), `Promise.withResolvers` and `Proxy` setup refusal cleanup, and 32-bit proxy-key length bounds. | `tilefinch-quickjs-read-refusal-tests` |
 | `compact-line-tables` | Denser lossless pc2line encoding (~73% of upstream bytes on minified code). | `tilefinch-quickjs-line-table-tests` |
 | `interface-snapshot` | Copy-on-write twin objects and pinned globals isolating embedder browser code from author monkey-patching. | `tilefinch-quickjs-interface-snapshot-tests` |
 | `class-field-position` | Class field-initializer function starts at `s->token.ptr` instead of offset 0, avoiding quadratic line/column rescans. | `tilefinch-quickjs-class-field-position-tests` |

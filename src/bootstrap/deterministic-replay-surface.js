@@ -3,6 +3,10 @@
   /* Date's clock is deterministic already. Keep the same bounded Intl
      implementation used by ordinary pages and the Chrome replay contract. */
   const empty = () => [];
+  /* Every page has its navigation entry, and scripts index it without a
+     check. Its network phases stay 0, and its lifecycle marks follow the
+     deterministic clock. */
+  const navigation = performance.getEntriesByType("navigation");
   Object.defineProperties(performance, {
     getEntries: {
       value: empty,
@@ -11,7 +15,7 @@
       configurable: true,
     },
     getEntriesByType: {
-      value: empty,
+      value: (type) => String(type) === "navigation" ? navigation.slice() : [],
       writable: true,
       enumerable: true,
       configurable: true,

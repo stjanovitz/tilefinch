@@ -110,6 +110,12 @@ YoutubePlaylistQueue *tilefinch_media_playlist(TilefinchMediaAccess *access,
         url, index, all, expected_video) : NULL;
 }
 
+YoutubePlaylistQueue *tilefinch_media_suggestions(TilefinchMediaAccess *access,
+    const char *url)
+{
+    return access ? youtube_playlist_suggestions(access->budget, access->session, url) : NULL;
+}
+
 size_t tilefinch_media_chapters(TilefinchMediaAccess *access,
     const char *url, MediaChapter *chapters, size_t limit)
 {

@@ -291,10 +291,10 @@ typedef struct {
 
 static void glyph_ink_init(GlyphInk *ink, uint32_t color)
 {
-    ink->packed = rgb565(color);
     ink->red = (color >> 16) & 0xffu;
     ink->green = (color >> 8) & 0xffu;
     ink->blue = color & 0xffu;
+    ink->packed = tilefinch_rgb565_round_u8(ink->red, ink->green, ink->blue);
 }
 
 /* blend_rgb565 with the source channels already extracted. */
@@ -312,7 +312,7 @@ uint16_t glyph_ink_blend(const GlyphInk *ink, uint16_t destination,
     unsigned blue = tilefinch_div255_u16(
         ink->blue * alpha + tilefinch_rgb5_to_u8(
             tilefinch_rgb565_blue_code(destination)) * inverse + 127u);
-    return tilefinch_rgb565_pack_u8(red, green, blue);
+    return tilefinch_rgb565_round_u8(red, green, blue);
 }
 
 /* blend_at_index for a normal-mode ink. */
@@ -381,6 +381,8 @@ static unsigned glyph_humanist_profile(const FontSet *fonts,
                                        bool synthetic_bold,
                                        bool synthetic_italic)
 {
+    if (fonts != NULL && metric_family != FONT_HUMANIST_SANS)
+        return font_family_fit(metric_family, metric_bold);
     if (metric_family != FONT_HUMANIST_SANS
         || fonts == NULL || synthetic_bold || synthetic_italic) return 0;
     const FontFace *qualified_face = metric_bold ? &fonts->sans_bold
@@ -780,9 +782,7 @@ static void rasterize_truetype_text(TileCache *cache, RasterTarget *target,
                         }
                     } else if (x >= span_x0 && x < span_x1
                         && (!rounded
-                            || point_in_rounded_clips(
-                                   target->rounded_clips,
-                                   target->rounded_clip_count, x, y))) {
+                            || point_in_rounded_clips(target, x, y))) {
                         uint32_t glyph_color = command->color;
                         if (authored_color) {
                             glyph_color = authored_glyph_color(
@@ -802,10 +802,7 @@ static void rasterize_truetype_text(TileCache *cache, RasterTarget *target,
                         if (bold_alpha != 0 && bold_x >= span_x0
                             && bold_x < span_x1
                             && (!rounded
-                                || point_in_rounded_clips(
-                                       target->rounded_clips,
-                                       target->rounded_clip_count,
-                                       bold_x, y))) {
+                                || point_in_rounded_clips(target, bold_x, y))) {
                             blend_at_index(
                                 target,
                                 row_index + (size_t) (bold_x - span_x0),
@@ -839,11 +836,10 @@ static void rasterize_truetype_text(TileCache *cache, RasterTarget *target,
     }
 }
 
-static void rasterize_text_underline(TileCache *cache, RasterTarget *target,
-                                     const DrawCommand *command)
+static void rasterize_text_line(TileCache *cache, RasterTarget *target,
+                                const DrawCommand *command, bool struck)
 {
-    if (!draw_command_text_has_underline(command)
-        || command->width <= 0 || command->height <= 0) return;
+    if (command->width <= 0 || command->height <= 0) return;
     const FontFace *face = draw_command_face(cache->layout, command);
     int pixel_height_fixed = draw_command_text_font_size_fixed(command);
     if (pixel_height_fixed > TILEFINCH_FONT_RASTER_PIXEL_LIMIT * 64) {
@@ -862,7 +858,12 @@ static void rasterize_text_underline(TileCache *cache, RasterTarget *target,
     bool has_explicit_offset = draw_command_text_underline_offset(
         command, &explicit_offset);
     int64_t offset_wide;
-    if (has_explicit_offset) {
+    if (struck) {
+        /* Halfway up the lower-case letters. */
+        offset_wide = (baseline > 0 ? (int64_t) baseline
+                                    : (int64_t) source_height * 4 / 5)
+                      - (pixel_height_fixed * 9 / 32 + 32) / 64;
+    } else if (has_explicit_offset) {
         /* CSS lengths are measured from the underline zero position (the
            alphabetic baseline for the supported horizontal auto position),
            not from the UA-chosen automatic underline location. */
@@ -928,12 +929,19 @@ static void rasterize_text_underline(TileCache *cache, RasterTarget *target,
                                 &index, &rounded)) continue;
         for (int x = span_x0; x < span_x1; x++, index++) {
             if (rounded
-                && !point_in_rounded_clips(target->rounded_clips,
-                                           target->rounded_clip_count,
-                                           x, y)) continue;
+                && !point_in_rounded_clips(target, x, y)) continue;
             blend_at_index(target, index, command->color, alpha);
         }
     }
+}
+
+static void rasterize_text_underline(TileCache *cache, RasterTarget *target,
+                                     const DrawCommand *command)
+{
+    if (draw_command_text_has_underline(command))
+        rasterize_text_line(cache, target, command, false);
+    if (draw_command_text_is_struck(command))
+        rasterize_text_line(cache, target, command, true);
 }
 
 static void rasterize_blurred_text_shadow(

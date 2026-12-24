@@ -44,9 +44,9 @@
      chatgpt.com's streaming renderer spreads a style declaration; without
      an iterator the proxy answered "" for Symbol.iterator and threw. */
   const declaredNames = (text) => {
-      const names = [];
+      const names = new Set();
       let depth = 0, start = 0, source = String(text || "");
-      for (let at = 0; at <= source.length && names.length < 128; at++) {
+      for (let at = 0; at <= source.length && names.size < 512; at++) {
         const character = source[at];
         if (character === "(") depth++;
         else if (character === ")" && depth > 0) depth--;
@@ -55,39 +55,44 @@
           start = at + 1;
           if (colon <= 0) continue;
           const name = cssName(part.slice(0, colon).trim());
-          if (name && !names.includes(name)) names.push(name);
+          if (name) names.add(name);
         }
       }
-      return names;
+      return [...names];
     },
-    declarationProxy = (base, names, set) => {
-      base.item = (index) => names()[Number(index) >>> 0] ?? "";
-      return new Proxy(base, {
-        get(target, name) {
-          if (typeof name === "symbol")
-            return name === Symbol.iterator
-              ? function* () { yield* names(); }
+    /* One handler serves every declaration of a kind: `names(target)`
+       lists its properties. A shared method reached through the proxy
+       finds its declaration under `declarationTarget`. */
+    declarationTarget = Symbol(),
+    declarationHandler = (names, set) => ({
+      get(target, name) {
+        if (typeof name === "symbol")
+          return name === declarationTarget
+            ? target
+            : name === Symbol.iterator
+              ? function* () { yield* names(target); }
               : name === Symbol.toStringTag
                 ? "CSSStyleDeclaration"
                 : undefined;
-          if (name === "length") return names().length;
-          if (/^(?:0|[1-9][0-9]*)$/.test(name)) return names()[Number(name)];
-          return name in target ? target[name] : target.getPropertyValue(name);
-        },
-        /* `prop in style` is how jQuery and Modernizr find a property and
-           its vendor prefix: answer the declaration's own members, its
-           indices and every property name Tilefinch implements. */
-        has(target, name) {
-          if (name in target) return true;
-          if (typeof name !== "string") return name === Symbol.iterator;
-          if (name === "length" || name === "parentRule") return true;
-          if (/^(?:0|[1-9][0-9]*)$/.test(name))
-            return Number(name) < names().length;
-          return supportedStyleProperty(name);
-        },
-        set,
-      });
-    };
+        if (name === "length") return names(target).length;
+        const first = name.charCodeAt(0);
+        if (first >= 48 && first <= 57 && /^(?:0|[1-9][0-9]*)$/.test(name))
+          return names(target)[Number(name)];
+        return name in target ? target[name] : target.getPropertyValue(name);
+      },
+      /* `prop in style` is how jQuery and Modernizr find a property and
+         its vendor prefix: answer the declaration's own members, its
+         indices and every property name Tilefinch implements. */
+      has(target, name) {
+        if (name in target) return true;
+        if (typeof name !== "string") return name === Symbol.iterator;
+        if (name === "length" || name === "parentRule") return true;
+        if (/^(?:0|[1-9][0-9]*)$/.test(name))
+          return Number(name) < names(target).length;
+        return supportedStyleProperty(name);
+      },
+      set,
+    });
   /* Property names as CSSOM exposes them: camelCase (cssFloat, webkitFoo
      and WebkitFoo for -webkit-foo) and the dashed spelling. Custom
      properties are not attributes of the declaration. Answers come from
@@ -130,6 +135,8 @@
           : Math.round((alphaByte / 255) * 1000) / 1000,
       ];
     };
+  const valueNumbers = /-?(?:[0-9]*\.)?[0-9]+/g,
+    unitPattern = /^(?:%|[a-z]*)/i;
   const interpolatorFor = (from, to) => {
     const fromColor = colorValue(from),
       toColor = colorValue(to);
@@ -140,11 +147,20 @@
         );
         return `rgba(${Math.round(values[0])}, ${Math.round(values[1])}, ${Math.round(values[2])}, ${Math.round(values[3] * 1000) / 1000})`;
       };
-    const numberPattern = /-?(?:[0-9]*\.)?[0-9]+/g,
-      fromParts = String(from).split(numberPattern),
-      toParts = String(to).split(numberPattern),
-      fromNumbers = String(from).match(numberPattern)?.map(Number) || [],
-      toNumbers = String(to).match(numberPattern)?.map(Number) || [];
+    const fromParts = String(from).split(valueNumbers),
+      toParts = String(to).split(valueNumbers),
+      fromNumbers = String(from).match(valueNumbers)?.map(Number) || [],
+      toNumbers = String(to).match(valueNumbers)?.map(Number) || [];
+    /* A zero may leave its unit out: it takes the other end's. */
+    if (fromParts.length === toParts.length)
+      for (let index = 0; index < fromNumbers.length; index++) {
+        const fromUnit = unitPattern.exec(fromParts[index + 1])[0],
+          toUnit = unitPattern.exec(toParts[index + 1])[0];
+        if (!fromUnit && toUnit && fromNumbers[index] === 0)
+          fromParts[index + 1] = toUnit + fromParts[index + 1];
+        else if (!toUnit && fromUnit && toNumbers[index] === 0)
+          toParts[index + 1] = fromUnit + toParts[index + 1];
+      }
     if (
       fromNumbers.length &&
       fromNumbers.length === toNumbers.length &&
@@ -165,6 +181,115 @@
     }
     return null;
   };
+  /* A transform or filter list with every function at its identity, which
+     `none` interpolates with; null when a function has no such form here. */
+  const identityList = (value) => {
+    const list = String(value);
+    if (/matrix|url\(/i.test(list) || !list.includes("(")) return null;
+    return list.replace(
+      /([a-z0-9-]+)\(([^()]*)\)/gi,
+      (whole, name, values) => name + "(" + values.replace(valueNumbers,
+        /^(?:scale|brightness|contrast|opacity|saturate)/i.test(name)
+          ? "1" : "0") + ")");
+  };
+  /* A script animation has a value at every point: what cannot be
+     interpolated flips half-way, and what is shown at either end of a
+     visibility or display change stays shown between them. */
+  const animationInterpolator = (property, from, to) => {
+    from = String(from);
+    to = String(to);
+    if (from === to) return () => to;
+    let smooth = null;
+    if (property === "transform" || property === "filter")
+      smooth = from === "none" ? interpolatorFor(identityList(to) || "", to)
+        : to === "none" ? interpolatorFor(from, identityList(from) || "")
+        : null;
+    if (!smooth) smooth = interpolatorFor(from, to);
+    if (smooth)
+      return (progress) =>
+        progress <= 0 ? from : progress >= 1 ? to : smooth(progress);
+    const hidden = property === "visibility" ? /^(?:hidden|collapse)$/
+      : property === "display" ? /^none$/ : null;
+    if (hidden && hidden.test(from) !== hidden.test(to)) {
+      const shown = hidden.test(from) ? to : from;
+      return (progress) =>
+        progress <= 0 ? from : progress >= 1 ? to : shown;
+    }
+    return (progress) => (progress < 0.5 ? from : to);
+  };
+  /*
+   * What script animations put in an inline declaration, kept apart from
+   * what the page wrote there. A slot is one property of one element: its
+   * layers are the animations in effect, in the order they started, and the
+   * last one with a value is drawn. With none left, the page's own
+   * declaration returns. A held (finished, forwards-filling) layer replaces
+   * the held ones under it, so a slot keeps at most one beside the running
+   * ones. Slots hold no element: a WeakMap value may not reach its key.
+   */
+  const animatedNodes = new NativeWeakMap();
+  let anyAnimatedNode = false;
+  const importantValue = /!\s*important\s*$/i,
+    inlineValue = (handle, property) =>
+      String(__tilefinchStyleGet(handle, property) ?? ""),
+    slotFor = (handle, property) => {
+      const node = anyAnimatedNode ? globalThis.__tilefinchWrap?.(handle) : null;
+      return node ? animatedNodes.get(node)?.slots.get(property) : undefined;
+    },
+    openSlot = (node, property, authored) => {
+      let entry = animatedNodes.get(node);
+      if (!entry) {
+        entry = {
+          bare: __tilefinchGetAttribute(node.__handle, "style") === null,
+          slots: new Map(),
+        };
+        animatedNodes.set(node, entry);
+        anyAnimatedNode = true;
+      }
+      let slot = entry.slots.get(property);
+      if (!slot) {
+        slot = {
+          authored: authored ?? inlineValue(node.__handle, property),
+          source: undefined,
+          drawn: undefined,
+          layers: [],
+        };
+        entry.slots.set(property, slot);
+      }
+      return slot;
+    },
+    /* A declaration that is not the one drawn was written past the style
+       object (cssText, setAttribute): it is the page's. */
+    readSlot = (handle, property, slot) => {
+      const current = inlineValue(handle, property);
+      if (slot.drawn !== undefined && current !== slot.drawn) {
+        slot.authored = current;
+        slot.drawn = undefined;
+      }
+      return slot.authored;
+    },
+    drawSlot = (node, property, slot) => {
+      const handle = node.__handle,
+        authored = readSlot(handle, property, slot);
+      let value;
+      /* An important declaration outranks an animation. */
+      if (!importantValue.test(authored))
+        for (let at = slot.layers.length - 1; at >= 0; at--)
+          if ((value = slot.layers[at].value) !== undefined) break;
+      if (value === undefined) value = authored;
+      if (slot.drawn === undefined || slot.source !== value) {
+        __tilefinchStyleSet(handle, property, value);
+        slot.source = value;
+        slot.drawn = inlineValue(handle, property);
+      }
+      if (slot.layers.length !== 0) return;
+      const entry = animatedNodes.get(node);
+      if (!entry || entry.slots.get(property) !== slot) return;
+      entry.slots.delete(property);
+      if (entry.slots.size !== 0) return;
+      animatedNodes.delete(node);
+      if (entry.bare && __tilefinchGetAttribute(handle, "style") === "")
+        __tilefinchRemoveAttribute(handle, "style");
+    };
   /*
    * The transition lifecycle: transitionrun when a transition is created,
    * transitionstart after its delay, transitionend after its duration and
@@ -388,14 +513,13 @@
         delay: delays[index % delays.length] || 0,
       };
     };
-  const cancelEffect = (key, restore) => {
+  const cancelEffect = (key) => {
     const effect = activeEffects.get(key);
     if (!effect) return;
     effect.cancelled = true;
     activeEffects.delete(key);
     authoredTargets.delete(key);
     if (effect.transition) cancelTransition(key);
-    if (restore !== undefined) effect.writeRaw(effect.property, restore);
   };
   /* The effect frame takes a slot reserved for browser clocks, so a page
      that fills the author timer table cannot freeze every effect. */
@@ -437,10 +561,14 @@
       return false;
     }
     if (effect.state === "paused") return false;
-    if (effect.started === undefined) effect.started = now + effect.delay;
-    const elapsed = Math.max(0, (now - effect.started) * effect.rate);
+    /* A new, sought or resumed effect goes on from its time at the first
+       frame, whose clock is not performance.now(). It is negative during
+       the delay. */
+    if (effect.started === undefined)
+      effect.started = now - effect.currentTime / effect.rate;
+    const elapsed = (now - effect.started) * effect.rate;
     effect.currentTime = elapsed;
-    if (now < effect.started) return true;
+    if (elapsed < 0) return true;
     if (effect.ticks === 0) {
       effect.transition?.started();
       if (effect.cancelled || activeEffects.get(key) !== effect)
@@ -465,12 +593,28 @@
       now - effect.lastPresented < frameInterval
     )
       return true;
+    if (complete) {
+      completeEffect(key, effect);
+      effect.transition?.ended();
+      return true;
+    }
+    effect.writeRaw(effect.property, effectValue(effect, elapsed));
+    effect.frames++;
+    effect.lastPresented = now;
+    return true;
+  }
+  /* The effect's value `elapsed` into its active time. */
+  function effectValue(effect, elapsed) {
+    if (effect.backward)
+      elapsed = Math.max(0, effect.duration * effect.iterations - elapsed);
     const cycle = Math.min(
         effect.iterations - 1,
-        Math.floor(elapsed / effect.duration),
+        effect.duration > 0 ? Math.floor(elapsed / effect.duration)
+          : effect.backward ? 0 : Infinity,
       ),
-      cycleTime = elapsed - cycle * effect.duration,
-      linear = Math.min(1, cycleTime / effect.duration);
+      linear = effect.duration > 0
+        ? Math.min(1, (elapsed - cycle * effect.duration) / effect.duration)
+        : effect.backward ? 0 : 1;
     let directed = linear;
     if (
       effect.direction === "reverse" ||
@@ -481,18 +625,10 @@
     /* The effect's easing shapes the iteration's progress, then the
        starting keyframe's easing its interval (the only one: an effect
        interpolates its first and last keyframes). */
-    const eased = easeProgress(
+    return effect.interpolate(easeProgress(
       effect.keyframeEasing,
       easeProgress(effect.easing, directed),
-    );
-    effect.writeRaw(effect.property, effect.interpolate(eased));
-    effect.frames++;
-    effect.lastPresented = now;
-    if (complete) {
-      completeEffect(key, effect);
-      effect.transition?.ended();
-    }
-    return true;
+    ));
   }
   /* Every easing but linear is drawn as smoothstep, which ease resembles. */
   function easeProgress(easing, progress) {
@@ -500,24 +636,15 @@
       ? progress
       : progress * progress * (3 - 2 * progress);
   }
-  /* Writes an effect's end value and retires it. */
+  /* Draws an effect's end and retires it: its end value, or for a script
+     animation without a forwards fill the page's own declaration. */
   function completeEffect(key, effect) {
-    effect.writeRaw(
-      effect.property,
-      effect.interpolate(
-        effect.direction === "reverse" ||
-          (effect.direction === "alternate" &&
-            effect.iterations % 2 === 0) ||
-          (effect.direction === "alternate-reverse" &&
-            effect.iterations % 2 === 1)
-          ? 0
-          : 1,
-      ),
-    );
+    const end = effectValue(effect, effect.duration * effect.iterations);
     activeEffects.delete(key);
     authoredTargets.delete(key);
     effect.state = "finished";
-    effect.resolve?.(effect);
+    if (effect.settle) effect.settle(end);
+    else effect.writeRaw(effect.property, end);
   }
   /* A transition completed early (the running-transition bound) ends its
      visual effect too; the caller dispatches its events. */
@@ -538,7 +665,6 @@
     easing = "ease",
     keyframeEasing = "linear",
     writeRaw,
-    restore,
   }) => {
     const interpolate = interpolatorFor(from, to);
     if (!interpolate || duration <= 0 ||
@@ -554,9 +680,8 @@
       lastPresented: undefined,
       property,
       writeRaw,
-      restore,
       state: "running",
-      currentTime: 0,
+      currentTime: -delay,
       rate: 1,
       delay,
       duration,
@@ -577,13 +702,57 @@
      cancelled, for getAnimations(). Bounded by effectLimit through
      scheduleEffect: an animation with no running effect is never listed. */
   const liveAnimations = new Map();
+  let animationSequence = 0;
   globalThis.__tilefinchElementAnimations = (node) => {
     const listed = [];
     for (const [animation, target] of liveAnimations)
       if (node === null || target === node) listed.push(animation);
     return listed;
   };
-  const keyframeMembers = new Set(["offset", "easing", "composite"]);
+  const keyframeMembers = new Set(["offset", "easing", "composite"]),
+    keyframeLimit = 16,
+    /* Keyframes as a list with an offset each, from either form: a list,
+       or an object of per-property value lists. */
+    keyframeList = (keyframes) => {
+      if (keyframes === null || keyframes === undefined) return [];
+      if (typeof keyframes !== "object")
+        throw new TypeError("Keyframes must be an object or a list");
+      let frames;
+      if (typeof keyframes[Symbol.iterator] === "function") {
+        frames = [...keyframes].map((frame) => ({ ...frame }));
+        /* The first and last keyframes carry the animation. */
+        if (frames.length > keyframeLimit)
+          frames.splice(keyframeLimit - 1, frames.length - keyframeLimit);
+      } else {
+        const byOffset = new Map(),
+          list = (value) => Array.isArray(value) ? value
+            : value === undefined ? [] : [value],
+          offsets = list(keyframes.offset),
+          easings = list(keyframes.easing);
+        for (const name of Object.keys(keyframes)) {
+          if (keyframeMembers.has(name)) continue;
+          const values = list(keyframes[name]);
+          for (let at = 0; at < values.length; at++) {
+            if (at >= keyframeLimit - 1 && at < values.length - 1) continue;
+            const offset = typeof offsets[at] === "number" ? offsets[at]
+              : values.length === 1 ? 1 : at / (values.length - 1);
+            let frame = byOffset.get(offset);
+            if (!frame) byOffset.set(offset, (frame = { offset }));
+            frame[name] = values[at];
+          }
+        }
+        frames = [...byOffset.values()].sort((a, b) => a.offset - b.offset);
+        frames.forEach((frame, at) => {
+          if (easings.length) frame.easing = easings[at % easings.length];
+        });
+      }
+      frames.forEach((frame, at) => {
+        frame.computedOffset = typeof frame.offset === "number" ? frame.offset
+          : frames.length === 1 ? 1 : at / (frames.length - 1);
+      });
+      return frames;
+    };
+  keyframeMembers.add("computedOffset");
   /* A validated easing option, linear when absent; throws on an invalid
      one. */
   const timingOption = (value) => {
@@ -595,9 +764,7 @@
   };
   globalThis.__tilefinchAnimateElement = (node, keyframes, options = {}) => {
     options = options == null ? {} : options;
-    const frames = Array.isArray(keyframes)
-        ? keyframes.slice(0, 16)
-        : [keyframes || {}, keyframes || {}],
+    const frames = keyframeList(keyframes),
       first = frames[0] || {},
       last = frames[frames.length - 1] || {},
       duration =
@@ -611,6 +778,12 @@
         iterationLimit,
         Math.max(1, Math.floor(Number(options.iterations) || 1)),
       ),
+      endless = Number(options.iterations) === Infinity,
+      fill = String(options.fill),
+      /* The iteration bound stops an endless animation: it rests at its
+         end, unfinished. */
+      fillForwards = endless || fill === "forwards" || fill === "both",
+      fillBackwards = fill === "backwards" || fill === "both",
       delay = Math.min(
         durationLimit,
         Math.max(0, Number(options.delay) || 0),
@@ -632,127 +805,314 @@
       keyframeEasing = timingOption(
         Array.isArray(first.easing) ? first.easing[0] : first.easing,
       ),
-      /* offset, easing and composite are keyframe members, not
-         properties to animate. */
-      properties = Object.keys(last)
-        .filter((name) => !keyframeMembers.has(name))
-        .slice(0, 8),
-      effects = [];
-    if (!node || !node.style || !duration) properties.length = 0;
-    for (const authoredName of properties) {
-      const property = cssName(authoredName),
-        from =
-          first[authoredName] ??
-          getComputedStyle(node).getPropertyValue(property),
-        to = last[authoredName],
-        old = node.style.getPropertyValue(property),
-        effect = scheduleEffect({
-          handle: node.__handle,
-          property,
-          from,
-          to,
-          duration,
-          delay,
-          iterations,
-          direction,
-          easing,
-          keyframeEasing,
-          writeRaw: (name, value) =>
-            __tilefinchStyleSet(node.__handle, name, value),
-          restore: old,
+      properties = [],
+      effects = [],
+      length = duration * iterations;
+    for (const frame of frames)
+      for (const name of Object.keys(frame))
+        if (!keyframeMembers.has(name) && properties.length < 8 &&
+            !properties.includes(name)) properties.push(name);
+    let state = "running",
+      playbackRate = 1,
+      backward = false,
+      remaining = 0,
+      resolveFinished,
+      rejectFinished,
+      finished;
+    const renewFinished = () => {
+        finished = new Promise((resolve, reject) => {
+          resolveFinished = resolve;
+          rejectFinished = reject;
         });
-      if (effect) effects.push(effect);
-      else __tilefinchStyleSet(node.__handle, property, String(to));
-    }
-    let resolveFinishedPromise;
-    const finished = new Promise((resolve) => {
-        resolveFinishedPromise = resolve;
-      }),
-      resolveFinished = (value) => {
+      },
+      handlers = { finish: null, cancel: null },
+      announce = (type) =>
+        queueMicrotask(() => {
+          try {
+            animation.dispatchEvent(
+              globalThis.__tilefinchCreateEvent(type, {}, "Event"));
+          } catch (error) {
+            globalThis.__tilefinchReportUncaught?.(error, "animation event");
+          }
+        }),
+      settled = () => {
         liveAnimations.delete(animation);
-        resolveFinishedPromise(value);
-      };
-    let remaining = effects.length,
-      playbackRate = 1;
-    for (const effect of effects)
-      effect.resolve = () => {
-        if (--remaining === 0) resolveFinished(animation);
-      };
-    const animation = {
-      get currentTime() {
-        return effects[0]?.currentTime || 0;
-      },
-      set currentTime(value) {
-        const time = Math.max(0, Number(value) || 0);
-        for (const effect of effects) effect.currentTime = time;
-      },
-      get playState() {
-        return effects[0]?.state || "finished";
-      },
-      get playbackRate() {
-        return effects[0]?.rate ?? playbackRate;
-      },
-      set playbackRate(value) {
-        this.updatePlaybackRate(value);
-      },
-      /* Keeps each effect's current time and changes how fast it advances
-         from here, as the Web Animations model does. */
-      updatePlaybackRate(value) {
-        const rate = Number(value);
-        if (!Number.isFinite(rate) || rate <= 0) return;
-        playbackRate = rate;
-        const now = performance.now();
-        for (const effect of effects) {
-          if (effect.started !== undefined)
-            effect.started = now - effect.currentTime / rate;
-          effect.rate = rate;
-        }
-      },
-      effect:
-        typeof globalThis.KeyframeEffect === "function"
-          ? new globalThis.KeyframeEffect(node, frames, options)
-          : null,
-      finished,
-      play() {
-        for (const effect of effects) effect.state = "running";
-        requestEffectFrame();
-      },
-      pause() {
-        for (const effect of effects) effect.state = "paused";
-      },
-      cancel() {
-        for (const effect of effects)
-          cancelEffect(
-            effectKey(node.__handle, effect.property),
-            effect.restore,
-          );
-        remaining = 0;
+        if (endless) return;
+        state = "finished";
         resolveFinished(animation);
+        announce("finish");
       },
-      finish() {
-        for (const property of properties)
-          __tilefinchStyleSet(
-            node.__handle,
-            cssName(property),
-            String(last[property]),
-          );
-        for (const effect of effects) {
-          effect.state = "finished";
-          cancelEffect(effectKey(node.__handle, effect.property));
-        }
-        remaining = 0;
-        resolveFinished(animation);
-      },
-    };
+      begin = () => {
+        remaining = effects.length;
+        for (const effect of effects) effect.begin();
+        if (remaining !== 0) liveAnimations.set(animation, node);
+        else if (effects.length === 0) settled();
+      };
+    renewFinished();
+    for (const authoredName of node?.style ? properties : []) {
+      const property = cssName(authoredName),
+        holding = frames.filter((frame) => frame[authoredName] !== undefined),
+        from = holding[0]?.computedOffset === 0
+          ? holding[0][authoredName] : undefined,
+        to = holding[holding.length - 1]?.computedOffset === 1
+          ? holding[holding.length - 1][authoredName] : undefined;
+      /* Only the first and last keyframes are drawn. */
+      if (from === undefined && to === undefined) continue;
+      const transitionKey = effectKey(node.__handle, property),
+        transition = activeEffects.get(transitionKey),
+        underlying = from === undefined || to === undefined
+          ? getComputedStyle(node).getPropertyValue(property) : "",
+        key = transitionKey + "#" + ++animationSequence,
+        layer = { value: undefined, held: false },
+        authored = transition ? String(transition.to) : undefined;
+      cancelEffect(transitionKey);
+      let slot = null;
+      const effect = {
+        ticks: 0,
+        frames: 0,
+        property,
+        state: "running",
+        currentTime: 0,
+        rate: 1,
+        backward: false,
+        delay,
+        duration,
+        direction,
+        easing,
+        keyframeEasing,
+        iterations,
+        interpolate: animationInterpolator(
+          property, from ?? underlying, to ?? underlying),
+        writeRaw(name, value) {
+          layer.value = value;
+          drawSlot(node, property, slot);
+        },
+        begin() {
+          effect.cancelled = false;
+          effect.ticks = 0;
+          /* Backward it starts at the end, past the delay. */
+          effect.delay = backward ? 0 : delay;
+          effect.currentTime = -effect.delay;
+          effect.started = effect.lastPresented = undefined;
+          effect.state = "running";
+          effect.backward = backward;
+          effect.rate = playbackRate;
+          effect.leave();
+          slot = openSlot(node, property, authored);
+          slot.layers.push(layer);
+          layer.held = false;
+          layer.value = effect.delay === 0 || fillBackwards
+            ? effectValue(effect, 0) : undefined;
+          drawSlot(node, property, slot);
+          if (duration === 0 && effect.delay === 0) completeEffect(key, effect);
+          else if (activeEffects.size >= effectLimit) {
+            /* Covered animations end first; else this one is not drawn. */
+            for (const [other, covered] of activeEffects)
+              if (covered.covered?.()) {
+                completeEffect(other, covered);
+                break;
+              }
+            if (activeEffects.size >= effectLimit) completeEffect(key, effect);
+            else activeEffects.set(key, effect);
+          } else activeEffects.set(key, effect);
+          requestEffectFrame();
+        },
+        covered: () =>
+          slot !== null && slot.layers[slot.layers.length - 1] !== layer,
+        leave() {
+          const at = slot === null ? -1 : slot.layers.indexOf(layer);
+          if (at >= 0) slot.layers.splice(at, 1);
+          return at >= 0;
+        },
+        /* The end: held, dropping the held layers it covers, or gone. */
+        settle(end) {
+          effect.currentTime = length;
+          if (backward ? fillBackwards : fillForwards) {
+            layer.value = end;
+            layer.held = true;
+            const at = slot.layers.indexOf(layer);
+            slot.layers = slot.layers.filter(
+              (other, index) => index >= at || !other.held);
+          } else effect.leave();
+          drawSlot(node, property, slot);
+          if (--remaining === 0) settled();
+        },
+        commit() {
+          if (layer.value === undefined || !slot) return;
+          slot.authored = layer.value;
+          drawSlot(node, property, slot);
+        },
+        /* Moves the effect to a point of its active time, also when paused:
+           then what is drawn follows at once. */
+        seek(time) {
+          effect.currentTime = time;
+          effect.started = undefined;
+          if (effect.state !== "paused") return;
+          const drawn = time < 0
+            ? (backward ? fillForwards : fillBackwards)
+            : time < length || (backward ? fillBackwards : fillForwards);
+          effect.writeRaw(property, drawn
+            ? effectValue(effect, Math.min(length, Math.max(0, time)))
+            : undefined);
+        },
+        /* Its time on the animation's timeline, the delay included, and
+           back: what script reads and writes. */
+        get localTime() {
+          return delay +
+            (backward ? length - effect.currentTime : effect.currentTime);
+        },
+        set localTime(time) {
+          effect.seek(backward ? length + delay - time : time - delay);
+        },
+        stop() {
+          effect.state = "idle";
+          effect.cancelled = true;
+          activeEffects.delete(key);
+          if (effect.leave()) drawSlot(node, property, slot);
+        },
+        finish() {
+          if (activeEffects.get(key) === effect) completeEffect(key, effect);
+        },
+      };
+      effects.push(effect);
+    }
+    const animation = Object.defineProperties(
+      new globalThis.EventTarget(),
+      ownDescriptors({
+        id: options.id === undefined ? "" : String(options.id),
+        replaceState: "active",
+        pending: false,
+        get currentTime() {
+          return state === "idle" ? null : effects[0]?.localTime || 0;
+        },
+        set currentTime(value) {
+          const time = Number(value) || 0;
+          for (const effect of effects) effect.localTime = time;
+        },
+        get playState() {
+          return state;
+        },
+        get playbackRate() {
+          return backward ? -playbackRate : playbackRate;
+        },
+        set playbackRate(value) {
+          this.updatePlaybackRate(value);
+        },
+        /* Keeps each effect's current time and changes how fast it advances
+           from here, as the Web Animations model does. */
+        updatePlaybackRate(value) {
+          const rate = Number(value);
+          if (!Number.isFinite(rate) || rate <= 0) return;
+          playbackRate = rate;
+          for (const effect of effects) {
+            effect.rate = rate;
+            effect.started = undefined;
+          }
+        },
+        effect:
+          typeof globalThis.KeyframeEffect === "function"
+            ? new globalThis.KeyframeEffect(node, frames, options)
+            : null,
+        get finished() {
+          return finished;
+        },
+        get ready() {
+          return Promise.resolve(animation);
+        },
+        get onfinish() {
+          return handlers.finish;
+        },
+        set onfinish(value) {
+          setHandler("finish", value);
+        },
+        get oncancel() {
+          return handlers.cancel;
+        },
+        set oncancel(value) {
+          setHandler("cancel", value);
+        },
+        play() {
+          if (state === "paused") {
+            state = "running";
+            for (const effect of effects) {
+              if (effect.state !== "paused") continue;
+              effect.started = undefined;
+              effect.state = "running";
+            }
+            requestEffectFrame();
+          } else if (state !== "running") {
+            if (state === "finished") renewFinished();
+            state = "running";
+            begin();
+          }
+        },
+        pause() {
+          if (state !== "running") return;
+          state = "paused";
+          for (const effect of effects)
+            if (effect.state === "running") effect.state = "paused";
+        },
+        /* Runs back from where it is, or from the far end when that way
+           there is nothing left. */
+        reverse() {
+          const times = effects.map((effect) => effect.localTime);
+          backward = !backward;
+          if (state !== "finished" && state !== "idle")
+            for (let at = 0; at < effects.length; at++) {
+              const effect = effects[at], time = times[at], end = delay + length;
+              effect.backward = backward;
+              effect.localTime = backward
+                ? (time <= 0 || time > end ? end : time)
+                : (time < 0 || time >= end ? 0 : time);
+            }
+          this.play();
+        },
+        cancel() {
+          if (state === "idle") return;
+          const unfinished = state !== "finished";
+          state = "idle";
+          liveAnimations.delete(animation);
+          for (const effect of effects) effect.stop();
+          if (unfinished) {
+            /* Marked handled: only a page that waits hears of it. */
+            finished.catch(() => {});
+            rejectFinished(
+              new DOMException("The animation was canceled", "AbortError"));
+          }
+          renewFinished();
+          announce("cancel");
+        },
+        finish() {
+          if (state === "idle") {
+            state = "running";
+            begin();
+          }
+          for (const effect of effects) effect.finish();
+        },
+        /* Makes what is drawn now the page's own inline declarations. */
+        commitStyles() {
+          for (const effect of effects) effect.commit();
+        },
+        persist() {},
+      }),
+    );
+    /* One listener per handler: it is listed while the handler is set. */
+    const callHandler = (event) =>
+        handlers[event.type]?.call(animation, event),
+      setHandler = (type, value) => {
+        const next = typeof value === "function" ? value : null;
+        if (next === null) animation.removeEventListener(type, callHandler);
+        else if (handlers[type] === null)
+          animation.addEventListener(type, callHandler);
+        handlers[type] = next;
+      };
     if (animation.effect)
       globalThis.__tilefinchBindEffectClock?.(animation.effect, () =>
-        effects.length === 0
+        effects.length === 0 || state === "idle"
           ? null
-          : (effects[0].currentTime || 0) + (effects[0].started === undefined
-              ? 0 : effects[0].delay),
+          : effects[0].localTime,
       );
-    if (remaining === 0) resolveFinished(animation);
-    else liveAnimations.set(animation, node);
+    begin();
     return animation;
   };
   const canonicalDisplay = (value) => {
@@ -1699,6 +2059,17 @@
         const handle = this.handle;
         const key = effectKey(handle, name);
         cancelEffect(key);
+        /* Under a script animation the page's value waits for its end. */
+        const slot = slotFor(handle, name);
+        if (slot) {
+          /* Written, then read back as the style engine spells it; a value
+             it refuses changes nothing. */
+          if (!__tilefinchStyleSet(handle, name, value)) return true;
+          slot.authored = inlineValue(handle, name);
+          slot.drawn = undefined;
+          drawSlot(globalThis.__tilefinchWrap(handle), name, slot);
+          return true;
+        }
         if (
           value === "" ||
           name.startsWith("transition") ||
@@ -1718,10 +2089,10 @@
            Avoid computing the property's old value on the overwhelmingly
            common path where this element has no transition declaration. */
         /* Inline transition declarations live in the style attribute, so
-           one read and a case-insensitive scan rule them out before the two
-           declaration lookups. */
-        const transitionHint =
-          (/transition/i.test(this.authoredStyle()) &&
+           one read and a plain search (a pattern walks a long attribute many
+           times slower) rule them out before the two declaration lookups. */
+        const authored = this.authoredStyle(), transitionHint =
+          ((authored.includes("ransition") || authored.includes("RANSITION")) &&
             (__tilefinchStyleGet(handle, "transition-duration") ||
               __tilefinchStyleGet(handle, "transition"))) ||
           this.cssomFallback?.get("transition-duration") ||
@@ -1778,6 +2149,10 @@
     },
   };
   const descriptors = ownDescriptors({
+      item(index) {
+        return declaredNames(states.get(this).authoredStyle())[
+          Number(index) >>> 0] ?? "";
+      },
       get cssText() {
         return states.get(this).authoredStyle();
       },
@@ -1892,7 +2267,9 @@
           }
           return "";
         }
-        const target = authoredTargets.get(effectKey(state.handle, name));
+        const slot = slotFor(state.handle, name),
+          target = slot ? readSlot(state.handle, name, slot)
+            : authoredTargets.get(effectKey(state.handle, name));
         const marginSide = marginSideIndex[name], paddingSide = paddingSideIndex[name],
           side = marginSide ?? paddingSide ?? borderWidthIndex[name];
         if (target === undefined && side !== undefined) {
@@ -1966,6 +2343,9 @@
     else target.setProperty(name, value);
     return true;
   };
+  const handler = declarationHandler(
+    (target) => declaredNames(states.get(target).authoredStyle()),
+    setDeclaration);
   return (handle) => {
     const state = createObject(prototype),
       base = defineProperties({}, descriptors);
@@ -1973,8 +2353,7 @@
     state.cssomFallback = null;
     state.writeDepth = 0;
     states.set(base, state);
-    const proxy = declarationProxy(base, () => declaredNames(state.authoredStyle()),
-                                   setDeclaration);
+    const proxy = new Proxy(base, handler);
     states.set(proxy, state);
     return proxy;
   };
@@ -1985,117 +2364,165 @@
     return inlineStyleFactory(handle);
   };
   /* A declaration block kept as text: a detached element's style
-     attribute, or a stylesheet rule's block (custom-elements.js). `read`
-     gives the text once; each change hands `write` the new text. */
-  const makeTextStyle = (read, write) => {
-    let text = "", values = Object.create(null), priorities = Object.create(null),
-      count = 0;
-    const limit = 128,
-      splitDeclarations = (source) => {
-        const parts = [];
-        let start = 0, depth = 0, quote = "";
-        for (let i = 0; i < source.length; i++) {
-          const ch = source[i];
-          if (quote) {
-            if (ch === "\\" && i + 1 < source.length) { i++; continue; }
-            if (ch === quote) quote = "";
-            continue;
-          }
-          if (ch === '"' || ch === "'") quote = ch;
-          else if (ch === "(") depth++;
-          else if (ch === ")" && depth > 0) depth--;
-          else if (ch === ";" && depth === 0) {
-            parts.push(source.slice(start, i));
-            start = i + 1;
-          }
+     attribute, or a stylesheet rule's block (custom-elements.js).
+     `access.read(owner)` gives the text and `access.write(owner, text)`
+     takes each change. A page may hold one for every rule of its sheets:
+     the methods and the handler are shared, built with the first one, and
+     the text is split into declarations only when one is asked for. */
+  const makeTextStyleFactory = () => {
+  const blockOwner = Symbol(), blockAccess = Symbol(), blockText = Symbol(),
+    blockValues = Symbol(), blockImportant = Symbol(),
+    declarationLimit = 512,
+    splitDeclarations = (source) => {
+      if (!/["'(\\]/.test(source)) return source.split(";");
+      const parts = [];
+      let start = 0, depth = 0, quote = "";
+      for (let i = 0; i < source.length; i++) {
+        const ch = source[i];
+        if (quote) {
+          if (ch === "\\" && i + 1 < source.length) { i++; continue; }
+          if (ch === quote) quote = "";
+          continue;
         }
-        if (start < source.length) parts.push(source.slice(start));
-        return parts;
-      },
-      parse = (source) => {
-        text = String(source).slice(0, 16 * 1024);
-        values = Object.create(null);
-        priorities = Object.create(null);
-        count = 0;
-        for (const part of splitDeclarations(text)) {
-          const at = part.indexOf(":"), name = cssName(part.slice(0, at).trim());
-          if (at > 0 && name) {
-            const exists = name in values;
-            if (!exists && count >= limit) continue;
-            let value = part.slice(at + 1).trim();
-            let important = false;
-            if (/!\s*important\s*$/i.test(value)) {
-              important = true;
-              value = value.replace(/!\s*important\s*$/i, "").trim();
-            }
-            if (exists && priorities[name] && !important) continue;
-            values[name] = value;
-            if (important) priorities[name] = "important";
-            else delete priorities[name];
-            if (!exists) count++;
-          }
+        if (ch === '"' || ch === "'") quote = ch;
+        else if (ch === "(") depth++;
+        else if (ch === ")" && depth > 0) depth--;
+        else if (ch === ";" && depth === 0) {
+          parts.push(source.slice(start, i));
+          start = i + 1;
         }
+      }
+      if (start < source.length) parts.push(source.slice(start));
+      return parts;
+    },
+    /* The declarations by name; the important names apart, once there is
+       one. */
+    blockDeclarations = (block) => {
+      if (block[blockValues] !== null) return block[blockValues];
+      const values = Object.create(null);
+      let important = null, count = 0;
+      for (const part of splitDeclarations(block[blockText])) {
+        const at = part.indexOf(":");
+        if (at <= 0) continue;
+        const name = cssName(part.slice(0, at).trim());
+        if (!name) continue;
+        const exists = name in values;
+        if (!exists && count >= declarationLimit) continue;
+        let value = part.slice(at + 1).trim(), priority = false;
+        if (value.includes("!") && /!\s*important\s*$/i.test(value)) {
+          priority = true;
+          value = value.replace(/!\s*important\s*$/i, "").trim();
+        }
+        if (exists && important?.[name] && !priority) continue;
+        values[name] = value;
+        if (priority) (important ||= Object.create(null))[name] = true;
+        if (!exists) count++;
+      }
+      block[blockImportant] = important;
+      return (block[blockValues] = values);
+    },
+    setBlockText = (block, text) => {
+      block[blockText] = String(text).slice(0, 16 * 1024);
+      block[blockValues] = block[blockImportant] = null;
+    },
+    writeBlock = (block) => {
+      const access = block[blockAccess], owner = block[blockOwner];
+      try {
+        access.write(owner, block[blockText]);
+      } catch (error) {
+        setBlockText(block, access.read(owner));
+        throw error;
+      }
+    },
+    publishBlock = (block) => {
+      const values = blockDeclarations(block), important = block[blockImportant];
+      block[blockText] = Object.keys(values).slice(0, declarationLimit)
+        .map((name) => name + ": " + values[name] +
+          (important?.[name] ? " !important" : "")).join("; ");
+      writeBlock(block);
+    },
+    textStyleMethods = {
+      get cssText() { return this[declarationTarget][blockText]; },
+      set cssText(value) {
+        const block = this[declarationTarget];
+        setBlockText(block, value === null ? "" : value);
+        publishBlock(block);
       },
-      publish = () => {
-        text = Object.keys(values).slice(0, limit)
-          .map((name) => name + ": " + values[name] +
-            (priorities[name] ? " !important" : "")).join("; ");
-        try { write(text); } catch (error) { parse(read()); throw error; }
+      setProperty(name, value, priority = "") {
+        const block = this[declarationTarget], values = blockDeclarations(block);
+        name = cssName(name);
+        value = value === null ? "" : String(value);
+        priority = priority === null ? "" : String(priority).toLowerCase();
+        const present = name in values;
+        if (!name || (!present &&
+            Object.keys(values).length >= declarationLimit)) return;
+        if (value === "") {
+          delete values[name];
+          if (block[blockImportant]) delete block[blockImportant][name];
+        } else if (priority !== "" && priority !== "important") {
+          return;
+        } else {
+          const canonical = canonicalValue(name, value);
+          if (canonical === null) return;
+          values[name] = canonical;
+          if (priority) (block[blockImportant] ||= Object.create(null))[name] = true;
+          else if (block[blockImportant]) delete block[blockImportant][name];
+        }
+        publishBlock(block);
       },
-      base = {
-        get cssText() { return text; },
-        set cssText(value) { parse(value === null ? "" : value); publish(); },
-        setProperty(name, value, priority = "") {
-          name = cssName(name);
-          value = value === null ? "" : String(value);
-          priority = priority === null ? "" : String(priority).toLowerCase();
-          const present = name in values;
-          if (!name || (!present && count >= limit)) return;
-          if (value === "") {
-            if (present) count--;
-            delete values[name];
-            delete priorities[name];
-          } else if (priority !== "" && priority !== "important") {
-            return;
-          } else {
-            const canonical = canonicalValue(name, value);
-            if (canonical === null) return;
-            if (!present) count++;
-            values[name] = canonical;
-            if (priority) priorities[name] = priority;
-            else delete priorities[name];
-          }
-          publish();
-        },
-        getPropertyValue(name) { return values[cssName(name)] || ""; },
-        getPropertyPriority(name) {
-          return priorities[cssName(name)] || "";
-        },
-        removeProperty(name) {
-          name = cssName(name);
-          const old = values[name] || "";
-          if (name in values) {
-            delete values[name];
-            delete priorities[name];
-            count--;
-          }
-          publish();
-          return old;
-        },
-      };
-    parse(read());
-    return declarationProxy(base, () => Object.keys(values), (
-      target, name, value) => {
-        if (name === "cssText") target.cssText = value;
-        else target.setProperty(name, value);
-        return true;
-      });
+      getPropertyValue(name) {
+        return blockDeclarations(this[declarationTarget])[cssName(name)] || "";
+      },
+      getPropertyPriority(name) {
+        const block = this[declarationTarget];
+        blockDeclarations(block);
+        return block[blockImportant]?.[cssName(name)] ? "important" : "";
+      },
+      removeProperty(name) {
+        const block = this[declarationTarget], values = blockDeclarations(block);
+        name = cssName(name);
+        const old = values[name] || "";
+        delete values[name];
+        if (block[blockImportant]) delete block[blockImportant][name];
+        publishBlock(block);
+        return old;
+      },
+      item(index) {
+        return Object.keys(blockDeclarations(this[declarationTarget]))[
+          Number(index) >>> 0] ?? "";
+      },
+    };
+  Object.defineProperty(textStyleMethods, declarationTarget, {
+    get() { return this; },
+  });
+  const textStyleHandler = declarationHandler(
+    (block) => Object.keys(block[blockValues] || blockDeclarations(block)),
+    (target, name, value) => {
+      if (name === "cssText") target.cssText = value;
+      else target.setProperty(name, value);
+      return true;
+    });
+  return (owner, access) => {
+    const block = Object.create(textStyleMethods);
+    block[blockOwner] = owner;
+    block[blockAccess] = access;
+    setBlockText(block, access.read(owner));
+    return new Proxy(block, textStyleHandler);
+  };
+  };
+  let textStyleFactory;
+  const makeTextStyle = (owner, access) => {
+    textStyleFactory ||= makeTextStyleFactory();
+    return textStyleFactory(owner, access);
   };
   globalThis.__tilefinchMakeTextStyle = makeTextStyle;
-  globalThis.__tilefinchMakeDetachedStyle = (node) => makeTextStyle(
-    () => node.getAttribute("style") || "",
-    (text) => {
+  const detachedStyleAccess = {
+    read: (node) => node.getAttribute("style") || "",
+    write(node, text) {
       if (text) node.setAttribute("style", text);
       else node.removeAttribute("style");
-    });
+    },
+  };
+  globalThis.__tilefinchMakeDetachedStyle = (node) =>
+    makeTextStyle(node, detachedStyleAccess);
 })();

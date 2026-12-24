@@ -465,8 +465,12 @@ const unsigned char *render_image_pixels_for_command(
        a smooth photo enlargement with the same immutable pixel backing. */
     if (image->is_mask || image->is_background) identity = image;
     uint64_t serial = image_cache_serial(cache, image);
-    int scaled_width = command->width;
-    int scaled_height = command->height;
+    /* The size the picture is painted at, before any quarter turn. */
+    bool sideways = (draw_command_rotation_quadrants(command) & 1u) != 0;
+    int box_width = sideways ? command->height : command->width;
+    int box_height = sideways ? command->width : command->height;
+    int scaled_width = box_width;
+    int scaled_height = box_height;
     /* Mutable canvas pixels are replaced every animation frame. Building a
        second, destination-sized RGBA copy makes a viewport canvas pay for a
        full scale allocation and copy immediately before the tile rasterizer
@@ -489,30 +493,30 @@ const unsigned char *render_image_pixels_for_command(
         && scaled_width <= image->width && scaled_height <= image->height;
     bool compact_command = !image->is_mask && !image->is_background
         && command->image_fit == LAYOUT_IMAGE_FIT_STRETCH
-        && draw_command_rotation_quadrants(command) == 0
+        && !draw_command_image_turned(command)
         && draw_command_image_clip_radius(command) == 0;
     if (command->image_fit == LAYOUT_IMAGE_FIT_COVER && encoded_raster
-        && command->width > 0 && command->height > 0
-        && (size_t) command->width
+        && box_width > 0 && box_height > 0
+        && (size_t) box_width
                <= SIZE_MAX / (size_t) image->height
-        && (size_t) command->height
+        && (size_t) box_height
                <= SIZE_MAX / (size_t) image->width) {
-        size_t width_scale = (size_t) command->width
+        size_t width_scale = (size_t) box_width
                              * (size_t) image->height;
-        size_t height_scale = (size_t) command->height
+        size_t height_scale = (size_t) box_height
                               * (size_t) image->width;
         if (width_scale >= height_scale) {
             size_t product = (size_t) image->height
-                             * (size_t) command->width;
-            scaled_width = command->width;
+                             * (size_t) box_width;
+            scaled_width = box_width;
             scaled_height = (int) (product / (size_t) image->width
                 + (product % (size_t) image->width != 0));
         } else {
             size_t product = (size_t) image->width
-                             * (size_t) command->height;
+                             * (size_t) box_height;
             scaled_width = (int) (product / (size_t) image->height
                 + (product % (size_t) image->height != 0));
-            scaled_height = command->height;
+            scaled_height = box_height;
         }
         direct_scaled = scaled_width > 0 && scaled_height > 0
             && scaled_width <= image->width
@@ -530,7 +534,7 @@ const unsigned char *render_image_pixels_for_command(
         .pixel_width = scaled_width, .pixel_height = scaled_height
     };
     bool allow_rgb565 = !image->is_mask && !image->canvas_premultiplied
-        && draw_command_rotation_quadrants(command) == 0
+        && !draw_command_image_turned(command)
         && (command->image_fit == LAYOUT_IMAGE_FIT_STRETCH
             || command->image_fit == LAYOUT_IMAGE_FIT_COVER);
     if (wants_scaled) {

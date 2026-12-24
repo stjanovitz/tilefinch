@@ -114,7 +114,7 @@ static const char responsive_page[] =
     ".variable-scope{--accent:#224466;--base-edge:5px;--edge:var(--base-edge)}"
     ".variable-scope .variable-child{color:var(--accent);border-left:var(--edge) solid var(--accent);padding-left:calc(var(--edge) + 2px)}"
     ".fallback-variable{color:var(--missing,#112244)}"
-    ".logical-box{position:absolute;margin-inline:auto 6px;padding-block:3px 4px;inset-inline:7px 9px;inset-block:11px 13px;border-inline:2px solid #456789;border-block-start:3px solid #456789;border-block-end-width:4px}"
+    ".logical-box{position:absolute;margin-inline:auto 6px;padding-block:3px 4px;inset-inline:7px 9px;inset-block:11px 13px;border-inline:2px solid #456789;border-block-start:3px solid #456789;border-block-end-width:4px;border-block-end-style:solid}"
     ".important{color:#111111 ! important;background:#111111 !/**/IMPORTANT;padding-left:var(--important-edge)!important;padding-left:1px}"
     "#important{color:#999999;background:#999999}"
     "#specificity{color:#111111}"
@@ -248,6 +248,7 @@ static const char responsive_page[] =
 #include "suites/layout_news_compat.inc"
 #include "suites/layout_site_parity.inc"
 #include "suites/layout_picture_paint.inc"
+#include "suites/layout_site_survey.inc"
 #include "suites/layout_text_cache.inc"
 
 static int test_inline_border_command_parity(void)
@@ -754,8 +755,58 @@ static int test_column_flex_minimum_height(void)
     return 0;
 }
 
+/* Columns whose items have real content: the natural pass measures them and
+   the free space is shared out afterwards. Heights show in the position of
+   the item below. */
+static int test_column_flex_shares_free_space(void)
+{
+    puts("test: a column shares its free space among growing items");
+    static const char page[] =
+        "<!doctype html><style>body{margin:0}i{display:block;height:20px}"
+        ".c{display:flex;flex-direction:column;width:100px}.h{height:200px}"
+        ".m{flex:1}.g{flex-grow:1}.row{display:flex}.s{overflow:auto}</style>"
+        /* A sticky footer. */
+        "<div class=c style='min-height:200px'><div><i></i></div>"
+        "<div class=m><i></i></div><div id=footer><i></i></div></div>"
+        /* Equal shares whatever the content, then shares of the surplus. */
+        "<div class='c h'><div class=m><i></i></div>"
+        "<div class=m id=equal><i></i><i></i></div></div>"
+        "<div class='c h'><div class=g><i></i></div>"
+        "<div class=g id=surplus><i></i><i></i></div></div>"
+        /* A card stretched by its row pushes its button down. */
+        "<div class=row><div class=c><div><i></i></div>"
+        "<div class=g><i></i></div><div id=button><i></i></div></div>"
+        "<div class=h></div></div>"
+        /* Only the list gives way under a maximum height. */
+        "<div class=c style='max-height:100px'><div><i></i></div>"
+        "<div class=s><i></i><i></i><i></i><i></i><i></i><i></i></div>"
+        "<div id=below><i></i></div></div>"
+        /* A nested column shares what its own share gave it. */
+        "<div class='c h'><div class='c m'><div><i></i></div>"
+        "<div class=m><i></i></div><div class=m id=nested><i></i></div></div>"
+        "<div id=last><i></i></div></div>"
+        /* A panel among more siblings than a row lays out as one line. */
+#define TEN(item) item item item item item item item item item item
+        "<div class='c h'>" TEN(TEN("<b></b><b></b>"))
+        "<div class='m s'><i></i></div><div id=many><i></i></div></div>";
+#undef TEN
+    static const GridTrackExpectation expected[] = {
+        { "footer", 0, 180, -1 },
+        { "equal", 0, 300, -1 },
+        { "surplus", 0, 490, -1 },
+        { "button", 0, 780, -1 },
+        { "below", 0, 880, -1 },
+        { "nested", 0, 1000, -1 },
+        { "last", 0, 1080, -1 },
+        { "many", 0, 1280, -1 },
+    };
+    return check_grid_track_page(page, 480, expected,
+                                 sizeof(expected) / sizeof(expected[0]));
+}
+
 static int test_column_flex_scroller_height(void)
 {
+    CHECK(test_column_flex_shares_free_space() == 0);
     CHECK(test_column_flex_minimum_height() == 0);
     for (unsigned nested = 0; nested < 3; nested++) {
         if (nested == 0) {
@@ -1233,8 +1284,8 @@ static int test_legacy_mobile_style_fallbacks(void)
     ComputedStyle icon = style_for_node(&page.sheet, find_id(root, "icon"), NULL);
     ComputedStyle plain = style_for_node(&page.sheet, find_id(root, "plain"), NULL);
     CHECK(rounded.border_radius == 8);
-    CHECK(icon.has_filter && computed_style_filter_code(&icon) == STYLE_FILTER_INVERT);
-    CHECK(!plain.has_filter && computed_style_filter_code(&plain) == 0);
+    CHECK(icon.has_filter && computed_style_filters_colors(&icon));
+    CHECK(!plain.has_filter && !computed_style_filters_colors(&plain));
     CHECK(style_parse_length(&page.sheet, "2remnant", 8, -123, NULL) == -123);
     CHECK(style_parse_length(&page.sheet, "0\\9", 3, -123, NULL) == -123);
     CHECK(style_parse_length(&page.sheet, "2rem", 4, -123, NULL) == 32);
@@ -1793,6 +1844,7 @@ int main(int argc, char **argv)
         return 1;
     }
     CHECK(test_humanist_ink_fitting() == 0);
+    CHECK(test_missing_symbol_from_other_face() == 0);
     puts("test: picture paints a replaced image through clipping");
     CHECK(test_picture_replaced_paint() == 0);
     CHECK(test_inline_border_command_parity() == 0);
@@ -1801,5 +1853,6 @@ int main(int argc, char **argv)
     CHECK(test_column_order_plan_refusal_release() == 0);
     CHECK(test_news_compat() == 0);
     CHECK(test_site_parity() == 0);
+    CHECK(test_site_survey() == 0);
     return test_layout();
 }

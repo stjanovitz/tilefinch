@@ -396,6 +396,8 @@ JSValue js_rt_utf8_encode(JSContext *context,
                               int argc, JSValueConst *argv);
 JSValue js_rt_blob_utf8_chunk(JSContext *context, JSValueConst this_value,
                                  int argc, JSValueConst *argv);
+JSValue js_rt_data_url_read(JSContext *context, JSValueConst this_value,
+                                int argc, JSValueConst *argv);
 JSValue js_rt_media_matches(JSContext *context, JSValueConst this_value,
                                 int argc, JSValueConst *argv);
 JSValue js_rt_crypto_random_fill(JSContext *context,

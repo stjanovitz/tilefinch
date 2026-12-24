@@ -1,0 +1,3 @@
+<!doctype html><meta name=viewport content="width=device-width"><style>body{margin:8px;font:14px Arial}</style>
+<div id=a style="width:200px"><input id=b style="width:100%"></div><div style="width:200px"><input id=c style="width:300px;box-sizing:border-box"></div><div style="width:100px"><input id=d></div><div style="width:100px"><textarea id=e></textarea></div><div style="width:100px;display:flex"><input id=f></div><div style="width:100px;display:flex"><input id=g style="flex:1;min-width:0"></div>
+<script>R=[].map.call(document.querySelectorAll('[id]'),function(e){var r=e.getBoundingClientRect();return [e.id,r.x,r.y,r.width,r.height].map(function(v){return typeof v=='number'?Math.round(v):v}).join(' ')}).join('\n')</script>

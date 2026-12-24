@@ -254,6 +254,74 @@
     navigation_destroy(&registered_navigation);
     CHECK(budget.current == 0);
 
+    /* The sheet keeps a long address apart from the value naming it; a
+       script reads the value whole. */
+    puts("test: scripts read long CSS picture addresses whole");
+    static const char long_address_page[] =
+        "<!doctype html><style id=s></style><div id=a></div><div id=b></div>"
+        "<script>const u='data:image/png;base64,'+'QUJD'.repeat(900);"
+        "document.getElementById('s').textContent="
+        "':root{--i:url(\"'+u+'\");--two:url('+u+') 0 0,url(x.png)}'"
+        "+'#a{background-image:var(--i)}';"
+        "</script>";
+    static NavigationSession long_address_navigation;
+    CHECK(navigation_init(&long_address_navigation, &budget, 2));
+    navigation_enable_scripts(&long_address_navigation, 4 * MIB, 1000);
+    uint64_t long_address_generation =
+        navigation_begin(&long_address_navigation);
+    CHECK(navigation_commit_html(&long_address_navigation,
+        long_address_generation, "https://address.test/", long_address_page,
+        sizeof(long_address_page) - 1u, 480, NULL, NULL, true));
+    ScriptResult long_address_probe = {0};
+    CHECK(script_runtime_evaluate_diagnostic(
+        long_address_navigation.page.runtime,
+        "pocSummary=(()=>{const u='data:image/png;base64,'+'QUJD'.repeat(900),"
+        "v=(i,n)=>getComputedStyle(document.getElementById(i))"
+        ".getPropertyValue(n).trim();"
+        "document.getElementById('b').style.backgroundImage='url(\"'+u+'\")';"
+        "return [v('a','background-image')==='url(\"'+u+'\")',"
+        "v('b','background-image')==='url(\"'+u+'\")',"
+        "v('a','--i')==='url(\"'+u+'\")',"
+        "v('a','--two')==='url('+u+') 0 0,url(x.png)',"
+        /* Theme scripts set many properties on one element. */
+        "(()=>{const s=document.documentElement.style,n=200;"
+        "for(let i=0;i<n;i++)s.setProperty('--theme-'+i,'value-'+i);"
+        "s.setProperty('--theme-7','changed');s.removeProperty('--theme-8');"
+        "const c=getComputedStyle(document.body);let held=0;"
+        "for(let i=0;i<n;i++)held+=c.getPropertyValue('--theme-'+i).trim()"
+        "===(i===7?'changed':i===8?'':'value-'+i);"
+        "return held+'/'+s.length})()].join()})()",
+        "<long-address>", &long_address_probe));
+    if (strcmp(long_address_probe.summary,
+               "true,true,true,true,200/199") != 0)
+        fprintf(stderr, "long addresses: %s\n", long_address_probe.summary);
+    CHECK(strcmp(long_address_probe.summary,
+                 "true,true,true,true,200/199") == 0);
+    /* A sanitizer keeps a template document's methods and calls them on the
+       documents it parses; the fragment it answers moves into the page. */
+    ScriptResult sanitizer_probe = {0};
+    CHECK(script_runtime_evaluate_diagnostic(
+        long_address_navigation.page.runtime,
+        "pocSummary=(()=>{const d=document,"
+        "t=d.createElement('template').content.ownerDocument,"
+        "p=new DOMParser().parseFromString('<b id=k>x</b>y','text/html'),"
+        "f=t.createDocumentFragment.call(p),h=d.createElement('div'),"
+        "n=t.getElementsByTagName.call(p,'b').length"
+        "+t.querySelectorAll.call(p,'b').length;"
+        "while(p.body.firstChild)f.appendChild(p.body.firstChild);"
+        "const c=d.importNode(f,true),k=f.getElementById('k')!==null;"
+        "h.appendChild(c);h.appendChild(f);"
+        "return [n,c instanceof DocumentFragment,c.nodeName,k,h.innerHTML,"
+        "f.childNodes.length].join()})()",
+        "<sanitizer>", &sanitizer_probe));
+    if (strcmp(sanitizer_probe.summary, "2,true,#document-fragment,true,"
+               "<b id=\"k\">x</b>y<b id=\"k\">x</b>y,0") != 0)
+        fprintf(stderr, "sanitizer: %s\n", sanitizer_probe.summary);
+    CHECK(strcmp(sanitizer_probe.summary, "2,true,#document-fragment,true,"
+                 "<b id=\"k\">x</b>y<b id=\"k\">x</b>y,0") == 0);
+    navigation_destroy(&long_address_navigation);
+    CHECK(budget.current == 0);
+
     /* @property and CSS.registerProperty() apply one set of rules. They
        used to disagree: @property accepted any syntax string and relative
        <length> initial values, while the API refused every syntax but "*"

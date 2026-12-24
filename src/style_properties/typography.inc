@@ -1,3 +1,26 @@
+/* `inherit` and `unset` on an inherited text property. Inheriting is not the
+   same as saying nothing: an earlier rule, or a form control's own defaults,
+   may have set the property. Resolved against the parent on application. */
+static bool style_text_inherits(const StylePropertyParse *parse, uint64_t bit)
+{
+    if (!span_case_equal(parse->value, parse->value_length, "inherit")
+        && !span_case_equal(parse->value, parse->value_length, "unset")) {
+        return false;
+    }
+    *parse->inherit_mask |= bit;
+    *parse->mask &= ~bit;
+    return true;
+}
+
+/* A value of its own, which also ends an `inherit` earlier in the block
+   (`font: inherit; font-weight: 700`). */
+static void style_text_own_value(const StylePropertyParse *parse,
+                                 uint64_t bits)
+{
+    *parse->mask |= bits;
+    *parse->inherit_mask &= ~bits;
+}
+
 static bool style_property_font(const StylePropertyParse *parse)
 {
     if (span_case_equal(parse->value, parse->value_length, "inherit")) {
@@ -16,7 +39,6 @@ static bool style_property_font(const StylePropertyParse *parse)
     const char *value = parse->value;
     size_t value_length = parse->value_length;
     ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
             ComputedStyle font = {0};
         if (style_parse_font_shorthand(sheet, value, value_length, &font)) {
             style->font_scale = font.font_scale;
@@ -28,8 +50,8 @@ static bool style_property_font(const StylePropertyParse *parse)
             style->font_bold = font.font_bold;
             style->font_italic = font.font_italic;
             style->line_height = font.line_height;
-            *mask |= S_FONT_SCALE | S_FONT_FAMILY | S_FONT_WEIGHT
-                     | S_FONT_STYLE | S_LINE_HEIGHT;
+            style_text_own_value(parse, S_FONT_SCALE | S_FONT_FAMILY
+                | S_FONT_WEIGHT | S_FONT_STYLE | S_LINE_HEIGHT);
         }
     
     return true;
@@ -59,23 +81,23 @@ static bool style_property_font_size(const StylePropertyParse *parse)
         parse->style->font_size_fraction = 0;
         parse->style->font_size_unit = FONT_SIZE_UNIT_ABSOLUTE;
         parse->style->font_scale = 2;
-        *parse->mask |= S_FONT_SCALE;
+        style_text_own_value(parse, S_FONT_SCALE);
         return true;
     }
     Stylesheet *sheet = parse->sheet;
     const char *value = parse->value;
     size_t value_length = parse->value_length;
     ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-            int pixels = style_parse_font_size(
-            sheet, value, value_length, &style->font_size_unit,
-            &style->font_size_fraction);
+        uint8_t unit = FONT_SIZE_UNIT_ABSOLUTE, fraction = 0;
+        int pixels = style_parse_font_size(
+            sheet, value, value_length, &unit,
+            &fraction);
+        if (pixels < 0) return true;
+        style->font_size_unit = unit;
+        style->font_size_fraction = fraction;
         if (style->font_size_unit == FONT_SIZE_UNIT_ABSOLUTE) {
             int fixed = pixels * 64 + style->font_size_fraction;
-            if (fixed < 6 * 64) fixed = 6 * 64;
-            if (fixed > STYLE_FONT_MAX_PX * 64) {
-                fixed = STYLE_FONT_MAX_PX * 64;
-            }
+            fixed = style_used_font_size_fixed(fixed);
             pixels = style_font_size_from_fixed(
                 fixed, &style->font_size_fraction);
         }
@@ -83,7 +105,7 @@ static bool style_property_font_size(const StylePropertyParse *parse)
         int fixed = computed_style_font_size_fixed(style);
         style->font_scale = fixed >= 20 * 64 ? 3
                             : (fixed >= 13 * 64 ? 2 : 1);
-        *mask |= S_FONT_SCALE;
+        style_text_own_value(parse, S_FONT_SCALE);
     
     return true;
 }
@@ -164,19 +186,20 @@ static bool style_property_font_family(const StylePropertyParse *parse)
 
 static bool style_property_word_spacing(const StylePropertyParse *parse)
 {
+    if (style_text_inherits(parse, S_WORD_SPACING)) return true;
     Stylesheet *sheet = parse->sheet;
     const char *value = parse->value;
     size_t value_length = parse->value_length;
     ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
             char resolved[STYLE_MATH_SOURCE_CAPACITY];
         if (style_resolve_value(sheet, value, value_length, resolved,
                           sizeof(resolved), 0)) {
-            style->word_spacing = strstr(resolved, "normal") != NULL
-                                  ? 0 : style_parse_length(
-                                      sheet, resolved,
-                                      strlen(resolved), 0, NULL);
-            *mask |= S_WORD_SPACING;
+            int spacing = strstr(resolved, "normal") != NULL
+                ? 0 : style_parse_length(sheet, resolved, strlen(resolved), 0,
+                                         NULL);
+            style->word_spacing = spacing < INT16_MIN || spacing > INT16_MAX
+                ? 0 : (int16_t) spacing;
+            style_text_own_value(parse, S_WORD_SPACING);
         }
     
     return true;
@@ -184,20 +207,21 @@ static bool style_property_word_spacing(const StylePropertyParse *parse)
 
 static bool style_property_letter_spacing(const StylePropertyParse *parse)
 {
+    if (style_text_inherits(parse, S_LETTER_SPACING)) return true;
     Stylesheet *sheet = parse->sheet;
     const char *value = parse->value;
     size_t value_length = parse->value_length;
     ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
     char resolved[STYLE_MATH_SOURCE_CAPACITY];
     if (style_resolve_value(sheet, value, value_length, resolved,
                             sizeof(resolved), 0)) {
         int16_t spacing = 0;
         if (strcmp(resolved, "normal") == 0
+            || strcmp(resolved, "initial") == 0
             || style_parse_letter_spacing(sheet, resolved,
                 strlen(resolved), &spacing)) {
             style->letter_spacing_fixed = spacing;
-            *mask |= S_LETTER_SPACING;
+            style_text_own_value(parse, S_LETTER_SPACING);
         }
     }
 
@@ -206,11 +230,11 @@ static bool style_property_letter_spacing(const StylePropertyParse *parse)
 
 static bool style_property_font_weight(const StylePropertyParse *parse)
 {
+    if (style_text_inherits(parse, S_FONT_WEIGHT)) return true;
     Stylesheet *sheet = parse->sheet;
     const char *value = parse->value;
     size_t value_length = parse->value_length;
     ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
             char resolved[STYLE_MATH_SOURCE_CAPACITY];
         if (style_resolve_value(sheet, value, value_length, resolved,
                           sizeof(resolved), 0)) {
@@ -218,11 +242,12 @@ static bool style_property_font_weight(const StylePropertyParse *parse)
             const char *weight_text = resolved;
             size_t weight_length = strlen(resolved);
             trim(&weight_text, &weight_length);
-            if (style_parse_font_weight_component(
+            if (span_case_equal(weight_text, weight_length, "initial")
+                || style_parse_font_weight_component(
                     weight_text, weight_length, &weight)) {
                 style->font_weight = weight;
                 style->font_bold = weight >= 600;
-                *mask |= S_FONT_WEIGHT;
+                style_text_own_value(parse, S_FONT_WEIGHT);
             }
         }
     
@@ -231,17 +256,17 @@ static bool style_property_font_weight(const StylePropertyParse *parse)
 
 static bool style_property_font_style(const StylePropertyParse *parse)
 {
+    if (style_text_inherits(parse, S_FONT_STYLE)) return true;
     Stylesheet *sheet = parse->sheet;
     const char *value = parse->value;
     size_t value_length = parse->value_length;
     ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
             char resolved[STYLE_CUSTOM_RESOLVED_CAPACITY];
         if (style_resolve_value(sheet, value, value_length, resolved,
                           sizeof(resolved), 0)) {
             style->font_italic = strstr(resolved, "italic") != NULL
                                  || strstr(resolved, "oblique") != NULL;
-            *mask |= S_FONT_STYLE;
+            style_text_own_value(parse, S_FONT_STYLE);
         }
     
     return true;
@@ -255,6 +280,25 @@ static bool style_property_font_variation_settings(const StylePropertyParse *par
     /* Like the other declaration handlers, ignore unsupported values rather
        than failing the whole stylesheet. @supports validates normal only. */
     return true;
+}
+
+/* A length, or a percentage of the element's own line height. */
+static bool style_parse_vertical_raise(const Stylesheet *sheet,
+                                       const char *text, int16_t *raise)
+{
+    size_t length = strlen(text);
+    char lines[32];
+    if (length > 1u && length < 16u && text[length - 1u] == '%') {
+        char *end = NULL;
+        double percent = strtod(text, &end);
+        if (end != text + length - 1u || !isfinite(percent)) return false;
+        if (percent < -10000.0) percent = -10000.0;
+        if (percent > 10000.0) percent = 10000.0;
+        length = (size_t) snprintf(lines, sizeof(lines), "%.4flh",
+                                   percent / 100.0);
+        text = lines;
+    }
+    return style_parse_letter_spacing(sheet, text, length, raise);
 }
 
 static bool style_property_vertical_align(const StylePropertyParse *parse)
@@ -281,6 +325,9 @@ static bool style_property_vertical_align(const StylePropertyParse *parse)
                 style->vertical_align = VERTICAL_TEXT_TOP;
             } else if (strcmp(resolved, "text-bottom") == 0) {
                 style->vertical_align = VERTICAL_TEXT_BOTTOM;
+            } else if (style_parse_vertical_raise(sheet, resolved,
+                                                  &style->vertical_raise)) {
+                style->vertical_align = VERTICAL_LENGTH;
             } else {
                 style->vertical_align = VERTICAL_BASELINE;
             }
@@ -305,18 +352,17 @@ static bool style_property_line_height(const StylePropertyParse *parse)
         /* The initial line-height is `normal`, represented by zero until
            layout resolves it against the selected face. */
         parse->style->line_height = 0;
-        *parse->mask |= S_LINE_HEIGHT;
+        style_text_own_value(parse, S_LINE_HEIGHT);
         return true;
     }
     Stylesheet *sheet = parse->sheet;
     const char *value = parse->value;
     size_t value_length = parse->value_length;
     ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
     int parsed = style_parse_line_height(sheet, value, value_length);
     if (parsed == STYLE_LINE_HEIGHT_INVALID) return true;
     style->line_height = parsed;
-    *mask |= S_LINE_HEIGHT;
+    style_text_own_value(parse, S_LINE_HEIGHT);
     
     return true;
 }
@@ -328,10 +374,11 @@ static bool style_property_text_decoration(const StylePropertyParse *parse)
     size_t value_length = parse->value_length;
     ComputedStyle *style = parse->style;
     uint64_t *mask_high = parse->mask_high;
-        bool underline = false, inherit = false;
-        if (style_parse_text_decoration_underline(
-                sheet, value, value_length, &underline, &inherit)) {
+        bool underline = false, struck = false, inherit = false;
+        if (style_parse_text_decoration_lines(
+                sheet, value, value_length, &underline, &struck, &inherit)) {
             style_set_text_underline(style, underline);
+            style_set_text_struck(style, struck);
             style->text_decoration_state = (uint16_t) (
                 (style->text_decoration_state & ~STYLE_TEXT_DECORATION_INHERIT)
                 | (inherit ? STYLE_TEXT_DECORATION_INHERIT : 0));
@@ -362,11 +409,11 @@ static bool style_property_text_underline_offset(const StylePropertyParse *parse
 
 static bool style_property_text_align(const StylePropertyParse *parse)
 {
+    if (style_text_inherits(parse, S_TEXT_ALIGN)) return true;
     Stylesheet *sheet = parse->sheet;
     const char *value = parse->value;
     size_t value_length = parse->value_length;
     ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
             char resolved[STYLE_KEYWORD_RESOLVED_CAPACITY];
         if (style_resolve_value(sheet, value, value_length, resolved,
                           sizeof(resolved), 0)) {
@@ -381,7 +428,7 @@ static bool style_property_text_align(const StylePropertyParse *parse)
             } else {
                 style->text_align = TEXT_ALIGN_START;
             }
-            *mask |= S_TEXT_ALIGN;
+            style_text_own_value(parse, S_TEXT_ALIGN);
         }
     
     return true;
@@ -614,10 +661,12 @@ static bool style_property_text_transform(const StylePropertyParse *parse)
     TextTransformMode mode;
     if (strcmp(resolved, "none") == 0
         || strcmp(resolved, "initial") == 0
-        || strcmp(resolved, "unset") == 0
         || strcmp(resolved, "revert") == 0
         || strcmp(resolved, "revert-layer") == 0) {
         mode = TEXT_TRANSFORM_NONE;
+    } else if (strcmp(resolved, "inherit") == 0
+               || strcmp(resolved, "unset") == 0) {
+        mode = TEXT_TRANSFORM_INHERIT;
     } else if (strcmp(resolved, "uppercase") == 0) {
         mode = TEXT_TRANSFORM_UPPERCASE;
     } else if (strcmp(resolved, "lowercase") == 0) {

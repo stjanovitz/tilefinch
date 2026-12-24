@@ -1073,7 +1073,7 @@ static int test_textarea_rows_geometry_on_clock(void)
         "(()=>{const h=id=>document.getElementById(id)"
         ".getBoundingClientRect().height,"
         "got=['block','plain','three','native','inline'].map(h).join();"
-        "if(got!=='24,24,72,64,24')throw Error('heights '+got)})()",
+        "if(got!=='24,24,72,48,24')throw Error('heights '+got)})()",
         "<textarea-rows>", &navigation->page.script_result));
     /* Control text sits in its line box like ordinary text: 16 px text in
        a 24 px line starts half the leading below the line's top. It was
@@ -2328,6 +2328,9 @@ static int computed_style_geometry_records_case(int mode)
     browser_config_init(&config, &profile);
     config.memory_limit = 24u * MIB;
     config.javascript.enabled = true;
+    /* The uncached reference walk is slow in a sanitizer build; this case
+       compares values, not time. */
+    config.javascript.runtime_timeout_ms = 120000;
     config.resources.enabled = false;
     char page[2048];
     int page_length = snprintf(page, sizeof(page),

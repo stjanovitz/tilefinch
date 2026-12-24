@@ -283,7 +283,12 @@ static int test_linear_gradient_parse(Budget *budget)
                                  &modern_color, &modern_alpha));
     }
 
-    static const char *const rejected[] = {"lonely", "hinted", "dangling"};
+    const StyleGradient *hinted = GRADIENT_OF("hinted");
+    CHECK(hinted != NULL && hinted->stop_count == 3
+          && hinted->stop_argb[1] == 0xff808080u
+          && hinted->stop_position[1] == 128);
+
+    static const char *const rejected[] = {"lonely", "dangling"};
     for (size_t i = 0; i < sizeof(rejected) / sizeof(rejected[0]); i++) {
         ComputedStyle style = style_for_node(
             &sheet, find_id(root, rejected[i]), NULL);
@@ -357,8 +362,7 @@ static int test_compact_visual_css_extensions(Budget *budget)
           && outline_style.outline_color == 0x123456
           && computed_style_clip_path_type(&clip_style)
                  == STYLE_CLIP_PATH_CIRCLE
-          && computed_style_filter_code(&filter_style)
-                 == STYLE_FILTER_GRAYSCALE
+          && computed_style_filters_colors(&filter_style)
           && layer_style.background_image_kind
                  == STYLE_BACKGROUND_IMAGE_GRADIENT
           && computed_style_background_overlay_gradient(&layer_style) != 0
@@ -398,6 +402,9 @@ static int test_compact_visual_css_extensions(Budget *budget)
         filtered_fill = filtered_fill
             || (command->type == DRAW_FILL_RECT
                 && draw_command_filter_code(command)
+                       == 1u
+                && layout.color_filter_count == 1u
+                && style_filter_op_kind(layout.color_filters[0][0])
                        == STYLE_FILTER_GRAYSCALE);
     }
     CHECK(marker && dashed_outline && filtered_fill);
@@ -441,10 +448,8 @@ static int test_bounded_typography_and_compositing(Budget *budget)
     CHECK(computed_style_tab_size(&type_style) == 4
           && computed_style_hyphens_none(&type_style)
           && computed_style_kerning_none(&type_style)
-          && computed_style_filter_code(&contrast_style)
-                 == STYLE_FILTER_CONTRAST
-          && computed_style_filter_code(&saturate_style)
-                 == STYLE_FILTER_SATURATE);
+          && computed_style_filters_colors(&contrast_style)
+          && computed_style_filters_colors(&saturate_style));
     bool text_no_kerning = false, contrast_low = false;
     bool saturate_high = false, multiply = false, blur_two = false;
     const LayoutNodeBox *boxes[5] = {
@@ -462,15 +467,13 @@ static int test_bounded_typography_and_compositing(Budget *budget)
             if (box == 0 && command->type == DRAW_TEXT) {
                 text_no_kerning |= draw_command_text_kerning_none(command);
             } else if (box == 1 && command->type == DRAW_FILL_RECT) {
-                contrast_low |= draw_command_filter_code(command)
-                                    == STYLE_FILTER_CONTRAST
-                    && (command->font_italic
-                        & LAYOUT_COMMAND_FILTER_LOW_AMOUNT) != 0;
+                contrast_low |= draw_command_filter_code(command) == 1u
+                    && layout.color_filters[0][0]
+                           == (STYLE_FILTER_CONTRAST << 12 | 64);
             } else if (box == 2 && command->type == DRAW_FILL_RECT) {
-                saturate_high |= draw_command_filter_code(command)
-                                     == STYLE_FILTER_SATURATE
-                    && (command->font_italic
-                        & LAYOUT_COMMAND_FILTER_LOW_AMOUNT) == 0;
+                saturate_high |= draw_command_filter_code(command) == 2u
+                    && layout.color_filters[1][0]
+                           == (STYLE_FILTER_SATURATE << 12 | 256);
             } else if (box == 3 && command->type == DRAW_FILL_RECT) {
                 multiply |= draw_command_blend_mode(command)
                             == LAYOUT_MIX_BLEND_MULTIPLY;
@@ -705,7 +708,7 @@ static int test_retained_paint_stack_addresses_are_stable(Budget *budget)
     StylePaintStack first = {0};
     first.components = STYLE_PAINT_COMPONENT_TRANSFORM_ORIGIN;
     first.transform_origin_x = 17;
-    uint8_t first_id = 0;
+    uint16_t first_id = 0;
     CHECK(style_intern_paint_stack(&sheet, &first, &first_id)
               == STYLE_PAINT_INTERN_RETAINED
           && first_id == 1);
@@ -716,7 +719,7 @@ static int test_retained_paint_stack_addresses_are_stable(Budget *budget)
     for (uint16_t value = 18; value <= 20; value++) {
         StylePaintStack next = first;
         next.transform_origin_x = value;
-        uint8_t id = 0;
+        uint16_t id = 0;
         CHECK(style_intern_paint_stack(&sheet, &next, &id)
                   == STYLE_PAINT_INTERN_RETAINED
               && id != 0);
@@ -728,7 +731,7 @@ static int test_retained_paint_stack_addresses_are_stable(Budget *budget)
     CHECK(barrier != NULL);
     StylePaintStack fifth = first;
     fifth.transform_origin_x = 21;
-    uint8_t fifth_id = 0;
+    uint16_t fifth_id = 0;
     CHECK(style_intern_paint_stack(&sheet, &fifth, &fifth_id)
               == STYLE_PAINT_INTERN_RETAINED
           && fifth_id == 5
@@ -1035,7 +1038,7 @@ static int test_bounded_shared_paint_stack(Budget *budget)
           && table_paint->table_spacing_y == 7);
 
     /* Exhausting an optional-quality table must not reject a later
-       stylesheet.  Fill every representable one-byte ID, verify that the
+       stylesheet.  Fill every representable ID, verify that the
        outcome is distinguishable from OOM, then parse declarations through
        every retained-paint property family which previously could fail the
        whole page. */
@@ -1047,7 +1050,7 @@ static int test_bounded_shared_paint_stack(Budget *budget)
         unique.components = STYLE_PAINT_COMPONENT_TRANSFORM_ORIGIN;
         unique.transform_origin_x = (uint16_t) candidate;
         unique.transform_origin_y = (uint16_t) (candidate ^ 0x5a5au);
-        uint8_t id = 0;
+        uint16_t id = 0;
         StylePaintInternResult result =
             style_intern_paint_stack(&sheet, &unique, &id);
         CHECK(result == STYLE_PAINT_INTERN_RETAINED
@@ -1058,7 +1061,7 @@ static int test_bounded_shared_paint_stack(Budget *budget)
     overflow.components = STYLE_PAINT_COMPONENT_TEXT_SHADOW;
     overflow.text_shadow_count = 1;
     overflow.text_shadows[0].argb = UINT32_C(0xff123456);
-    uint8_t overflow_id = 99;
+    uint16_t overflow_id = 99;
     CHECK(style_intern_paint_stack(&sheet, &overflow, &overflow_id)
               == STYLE_PAINT_INTERN_LIMIT
           && overflow_id == 0
@@ -1091,7 +1094,7 @@ static int test_bounded_shared_paint_stack(Budget *budget)
     Stylesheet failure_sheet = {.budget = &failure_budget};
     StylePaintStack first = {0};
     first.components = STYLE_PAINT_COMPONENT_TRANSFORM_ORIGIN;
-    uint8_t failed_id = 99;
+    uint16_t failed_id = 99;
     CHECK(style_intern_paint_stack(&failure_sheet, &first, &failed_id)
               == STYLE_PAINT_INTERN_OOM
           && failed_id == 0);
@@ -1107,7 +1110,7 @@ static int test_style_value_transactionality(Budget *budget)
         "<!doctype html><style>"
         "#parent{opacity:.4;visibility:hidden}"
         "#child{opacity:inherit;visibility:inherit}"
-        "#box{margin:7px;padding:6px;border-width:5px;gap:4px;"
+        "#box{margin:7px;padding:6px;border:5px solid;gap:4px;"
         "margin:bogus;padding:-2px;border-width:nope;gap:-3px}"
         "#thin{border:thin red}#dash{border:dashed thick red}"
         "#badstyle{border-style:dashed;"
@@ -1117,7 +1120,7 @@ static int test_style_value_transactionality(Budget *budget)
         "#logical{writing-mode:vertical-rl;direction:ltr;"
         "border-inline-start-color:#123456;"
         "border-block-end-color:#abcdef}"
-        "#percent{gap:10% 50%;border-width:2px;"
+        "#percent{gap:10% 50%;border:2px solid;"
         "border-top-width:50%;border-right-width:calc(10% + 1px)}"
         "</style><div id=parent><span id=child></span></div>"
         "<div id=box></div><div id=thin></div><div id=dash></div>"
@@ -1152,7 +1155,7 @@ static int test_style_value_transactionality(Budget *budget)
         &sheet, find_id(root, "thin"), NULL);
     ComputedStyle dash = style_for_node(
         &sheet, find_id(root, "dash"), NULL);
-    CHECK(thin.border.top == 1
+    CHECK(thin.border.top == 0
           && computed_style_border_line(&thin, STYLE_BORDER_TOP)
              == STYLE_BORDER_NONE
           && dash.border.top == 5
@@ -1792,6 +1795,450 @@ static int test_rgb565_neutral_coordination(Budget *budget)
 
     tile_cache_destroy(&cache);
     budget_free(budget, frame);
+    layout_destroy(&layout);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    CHECK(budget->current == 0);
+    return 0;
+}
+
+/* Pale tints keep their hue on the 16-bit display, whether they come from a
+   plain background, a one-color gradient or a translucent fill. */
+static int test_rgb565_tint_hue(Budget *budget)
+{
+    enum { SIDE = 8, ROWS = 7 };
+    static const char page[] =
+        "<!doctype html><style>html,body{margin:0;background:#fff}"
+        "div{height:8px}</style>"
+        "<div style='background:#f8f9fb'></div>"
+        "<div style='background:linear-gradient(#f7f7f7,#f7f7f7)'></div>"
+        "<div style='background:#f5f5f7'></div>"
+        "<div style='background:rgba(0,0,0,.05)'></div>"
+        "<div style='background:linear-gradient(#0000,#0000)'></div>"
+        "<div style='background:#e8f0fe'></div>"
+        "<div style='background:#ececef'></div>";
+    PocDocument document = {0};
+    Stylesheet sheet = {0};
+    LayoutDocument layout = {0};
+    TileCache cache = {0};
+    uint16_t frame[SIDE * SIDE * ROWS];
+    CHECK(document_parse(&document, budget, page, strlen(page), 14)
+          && stylesheet_build(&sheet, budget, &document, SIDE)
+          && layout_build(&layout, budget, &document, &sheet, NULL, NULL,
+                          SIDE)
+          && tile_cache_init(&cache, budget, &layout, 4)
+          && tile_cache_set_frame(&cache, frame, SIDE * SIDE * ROWS)
+          && tile_cache_render_frame(&cache, 0, SIDE, SIDE * ROWS, NULL));
+    for (unsigned row = 0; row < ROWS; row++) {
+        uint16_t pixel = frame[(row * SIDE + 4u) * SIDE + 4u];
+        int red = tilefinch_rgb5_to_u8(tilefinch_rgb565_red_code(pixel));
+        int green = tilefinch_rgb6_to_u8(tilefinch_rgb565_green_code(pixel));
+        int blue = tilefinch_rgb5_to_u8(tilefinch_rgb565_blue_code(pixel));
+        if (row == 4) CHECK(pixel == 0xffffu);
+        else if (row == 5)
+            CHECK(red < green && green < blue && blue == 255);
+        else CHECK(abs(red - green) <= 2 && abs(green - blue) <= 2
+                   && pixel != 0xffffu);
+    }
+    tile_cache_destroy(&cache);
+    layout_destroy(&layout);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    CHECK(budget->current == 0);
+    return 0;
+}
+
+/* A fixed bar with only a backdrop filter paints no color of its own: the
+   translucent bar inside it lies over the page, not over black. */
+typedef struct {
+    uint8_t x, y;
+    uint32_t color;
+} FrameColor;
+
+enum { FRAME_COLOR_WIDTH = 80, FRAME_COLOR_HEIGHT = 160 };
+
+/* Draws `page` without pictures or fonts and compares pixels of its first
+   frame. */
+static int check_frame_colors(Budget *budget, const char *page,
+                              const FrameColor *expected, size_t count)
+{
+    PocDocument document = {0};
+    Stylesheet sheet = {0};
+    LayoutDocument layout = {0};
+    TileCache cache = {0};
+    static uint16_t frame[FRAME_COLOR_WIDTH * FRAME_COLOR_HEIGHT];
+    CHECK(document_parse(&document, budget, page, strlen(page), 14)
+          && stylesheet_build(&sheet, budget, &document, FRAME_COLOR_WIDTH)
+          && layout_build(&layout, budget, &document, &sheet, NULL, NULL,
+                          FRAME_COLOR_WIDTH)
+          && tile_cache_init(&cache, budget, &layout, 4)
+          && tile_cache_set_frame(&cache, frame, FRAME_COLOR_WIDTH * FRAME_COLOR_HEIGHT)
+          && tile_cache_render_frame(&cache, 0, FRAME_COLOR_WIDTH,
+                                     FRAME_COLOR_HEIGHT, NULL));
+    for (size_t i = 0; i < count; i++) {
+        uint32_t color = expected[i].color;
+        uint16_t pixel = frame[expected[i].y * FRAME_COLOR_WIDTH + expected[i].x];
+        if (pixel != tilefinch_rgb565_pack_u8(color >> 16, color >> 8 & 255u,
+                                              color & 255u))
+            fprintf(stderr, "frame pixel %u,%u: %04x\n", expected[i].x,
+                    expected[i].y, pixel);
+        CHECK(pixel == tilefinch_rgb565_pack_u8(
+                  color >> 16, color >> 8 & 255u, color & 255u));
+    }
+    tile_cache_destroy(&cache);
+    layout_destroy(&layout);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    CHECK(budget->current == 0);
+    return 0;
+}
+
+/* Turned and mirrored paint, and clips whose rows have several stretches or
+   whose insets are wide. */
+static int test_turned_and_clipped_paint(Budget *budget)
+{
+    static const char *const head = "<!doctype html><style>html,body{margin:0;"
+        "background:#fff}div{position:absolute;box-sizing:border-box}";
+    static const struct {
+        const char *name, *page;
+        FrameColor points[8];
+        unsigned count;
+    } cases[] = {
+        {"quarter turn and angle",
+         "</style><div style='left:10px;top:20px;width:60px;height:10px;"
+         "background:red;rotate:90deg;transform:rotate(30deg)'></div>",
+         {{30, 42, 0xff0000}, {50, 8, 0xff0000}, {57, 35, 0xffffff}}, 3},
+        {"shadow offsets and mirrored angle",
+         "div{width:20px;height:10px;background:#0f0;box-shadow:10px 4px red}"
+         ".p{box-shadow:none;background:none}</style>"
+         "<div style='left:20px;top:60px;transform:scaleX(-1)'></div>"
+         "<div style='left:50px;top:90px;transform:rotate(90deg)'></div>"
+         "<div class=p style='top:120px;width:80px;height:40px;"
+         "transform:scaleX(-1)'><div style='box-shadow:none;left:10px;"
+         "top:15px;width:30px;height:6px;transform:rotate(30deg)'></div></div>",
+         {{12, 68, 0xff0000}, {48, 68, 0xffffff}, {52, 112, 0xff0000},
+          {68, 112, 0xffffff}, {45, 144, 0x00ff00}, {45, 132, 0xffffff}}, 6},
+        {"concave clips",
+         ".k{width:80px;height:80px;clip-path:polygon(0 0,40% 0,40% 60%,"
+         "60% 60%,60% 0,100% 0,100% 100%,0 100%)}</style>"
+         "<div class=k><div style='left:10px;top:30px;width:60px;height:20px;"
+         "background:#00f;transform:rotate(20deg)'></div></div>"
+         "<div class=k style='top:80px'><div style='width:80px;height:80px;"
+         "background:#00f;clip-path:polygon(0 0,20% 0,20% 90%,45% 90%,45% 0,"
+         "100% 0,100% 100%,0 100%)'></div></div>",
+         {{40, 38, 0xffffff}, {21, 33, 0x0000ff}, {59, 47, 0x0000ff},
+          {40, 156, 0x0000ff}, {25, 140, 0xffffff}, {55, 140, 0x0000ff},
+          {8, 100, 0x0000ff}, {40, 110, 0xffffff}}, 8},
+        {"wide uneven inset",
+         "</style><div style='left:-300px;width:900px;height:30px;"
+         "background:#00f;clip-path:inset(5px 570px 0 310px)'></div>",
+         {{5, 15, 0xffffff}, {12, 15, 0x0000ff}, {28, 15, 0x0000ff},
+          {33, 15, 0xffffff}, {20, 2, 0xffffff}}, 5},
+        {"meter over the whole range of a number",
+         "</style><meter min='-1e308' max='1e308' value=0 style='appearance:"
+         "none;position:absolute;top:0;left:0;width:40px;height:20px'>"
+         "</meter>", {{15, 10, 0x008000}, {25, 10, 0x808080}}, 2},
+        {"turned ring side and corner",
+         "div{left:20px;width:40px;height:40px}</style>"
+         "<div style='top:40px;border:6px solid #0f0;border-top-color:red;"
+         "border-radius:50%;transform:rotate(100deg)'></div>"
+         "<div style='top:100px;background:red;border-radius:20px 0 0 0;"
+         "rotate:90deg'></div>",
+         {{57, 60, 0xff0000}, {40, 43, 0x00ff00}, {22, 102, 0xff0000},
+          {58, 102, 0xffffff}}, 4},
+    };
+    size_t failures = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char page[1024];
+        int length = snprintf(page, sizeof(page), "%s%s", head,
+                              cases[i].page);
+        CHECK(length > 0 && (size_t) length < sizeof(page));
+        if (check_frame_colors(budget, page, cases[i].points,
+                               cases[i].count) == 0) continue;
+        fprintf(stderr, "paint: %s\n", cases[i].name);
+        failures++;
+        break;
+    }
+    CHECK(failures == 0);
+    return 0;
+}
+
+/* Sizes, positions and pixel stops of gradients, and the boxes they repeat
+   in. Each strip is 20px high and 80px wide. */
+static int test_gradient_geometry(Budget *budget)
+{
+    static const char page[] =
+        "<!doctype html><style>html,body{margin:0;background:#fff}"
+        "div{height:20px}"
+        ".a{background:radial-gradient(circle 10px at 20px 50%,#f00 100%,"
+        "#00f 0)}"
+        ".b{background:radial-gradient(circle,#f00 3px,#0000 3px) 0 0/"
+        "20px 20px}"
+        ".c{background:linear-gradient(90deg,#f00 10px,#00f 10px "
+        "calc(100% - 10px),#0f0 0)}"
+        ".d{background:repeating-linear-gradient(90deg,#f00 0 10px,"
+        "#00f 10px 20px)}"
+        ".e{background:radial-gradient(closest-side at right 10px center,"
+        "#f00 90%,#00f 0)}"
+        ".f{background:linear-gradient(#f00 4px,#0000 4px) 0 0/100% 10px}"
+        ".g{background:radial-gradient(50% 50% at 0 0,#f00 99%,#00f 0) "
+        "0 0/200% 100%}"
+        ".h{background:#0f0;background:radial-gradient(circle 1px 2px,#f00,"
+        "#00f)}"
+        "</style><div class=a></div><div class=b></div><div class=c></div>"
+        "<div class=d></div><div class=e></div><div class=f></div>"
+        "<div class=g></div><div class=h></div>";
+    static const FrameColor expected[] = {
+        {20, 10, 0xff0000}, {28, 10, 0xff0000}, {32, 10, 0x0000ff},
+        {20, 2, 0xff0000}, {28, 1, 0x0000ff},
+        {10, 30, 0xff0000}, {30, 30, 0xff0000}, {70, 30, 0xff0000},
+        {20, 30, 0xffffff}, {10, 22, 0xffffff},
+        {5, 50, 0xff0000}, {15, 50, 0x0000ff}, {65, 50, 0x0000ff},
+        {75, 50, 0x00ff00},
+        {5, 70, 0xff0000}, {15, 70, 0x0000ff}, {45, 70, 0xff0000},
+        {75, 70, 0x0000ff},
+        {70, 90, 0xff0000}, {78, 90, 0xff0000}, {55, 90, 0x0000ff},
+        {40, 102, 0xff0000}, {40, 107, 0xffffff}, {40, 112, 0xff0000},
+        {40, 117, 0xffffff},
+        {40, 121, 0xff0000}, {76, 121, 0xff0000}, {5, 132, 0x0000ff},
+        {40, 150, 0x00ff00}
+    };
+    CHECK(check_frame_colors(budget, page, expected,
+              sizeof(expected) / sizeof(expected[0])) == 0);
+    return 0;
+}
+
+/* Boxes of solid shapes turn by any angle; one holding text does not. */
+static int test_rotated_boxes(Budget *budget)
+{
+    static const char page[] =
+        "<!doctype html><style>html,body{margin:0;background:#fff}"
+        "div{position:absolute;left:20px;width:20px;height:20px}"
+        "#a{top:10px;background:#f00;border-radius:2px;"
+        "transform:rotate(45deg)}"
+        "#b{top:50px;box-sizing:border-box;border:solid #00f;"
+        "border-width:0 4px 4px 0;transform:rotate(45deg)}"
+        "#c{top:90px;background:#0f0;rotate:45deg}"
+        "#d{top:130px;left:40px;width:10px;height:10px;background:#f00;"
+        "border-radius:50%;transform:rotate(45deg);transform-origin:0 0}"
+        "#e{top:130px;left:0;background:#0f0;transform:rotate(45deg)}"
+        "</style><div id=a></div><div id=b></div><div id=c></div>"
+        "<div id=d></div><div id=e>x</div>";
+    static const FrameColor expected[] = {
+        {30, 20, 0xff0000}, {30, 8, 0xff0000}, {22, 12, 0xffffff},
+        {30, 72, 0x0000ff}, {19, 60, 0x0000ff}, {40, 60, 0x0000ff},
+        {30, 60, 0xffffff}, {30, 50, 0xffffff}, {38, 68, 0xffffff},
+        {30, 88, 0x00ff00}, {22, 92, 0xffffff},
+        {40, 137, 0xff0000}, {37, 137, 0xff0000}, {47, 133, 0xffffff},
+        {1, 131, 0x00ff00}, {18, 148, 0x00ff00}
+    };
+    CHECK(check_frame_colors(budget, page, expected,
+              sizeof(expected) / sizeof(expected[0])) == 0);
+    return 0;
+}
+
+/* Border sides of their own colors or widths follow rounded corners and meet
+   there, turned and mirrored with their box. */
+static int test_rounded_border_sides(Budget *budget)
+{
+#define ROUNDED_SIDES_STYLE \
+        "<!doctype html><style>html,body{margin:0;background:#fff}" \
+        "div{position:absolute;left:20px;width:40px;height:40px;" \
+        "box-sizing:border-box}"
+    static const char page[] = ROUNDED_SIDES_STYLE
+        "#a{top:10px;border:4px solid #f00;border-top-color:#00f;"
+        "border-radius:50%}"
+        "#b{top:60px;border-left:6px solid #f00;border-radius:12px}"
+        "#c{top:110px;border:4px solid #f00;border-right-color:#00f;"
+        "border-radius:12px;transform:rotate(90deg)}"
+        "</style><div id=a></div><div id=b></div><div id=c></div>";
+    static const char more[] = ROUNDED_SIDES_STYLE
+        "#d{top:10px;border:4px solid #f00;border-right-color:#00f;"
+        "border-radius:12px;transform:scaleX(-1)}"
+        "#e{top:60px;border:4px solid #f00;border-bottom:0;"
+        "border-radius:12px 12px 0 0}"
+        "</style><div id=d></div><div id=e></div>";
+    static const FrameColor expected[] = {
+        {40, 11, 0x0000ff}, {21, 30, 0xff0000}, {58, 30, 0xff0000},
+        {40, 48, 0xff0000}, {22, 12, 0xffffff}, {57, 47, 0xffffff},
+        {40, 30, 0xffffff},
+        {22, 80, 0xff0000}, {21, 61, 0xffffff}, {21, 98, 0xffffff},
+        {30, 80, 0xffffff}, {58, 80, 0xffffff},
+        {40, 148, 0x0000ff}, {40, 111, 0xff0000}, {58, 130, 0xff0000},
+        {21, 111, 0xffffff}
+    };
+    static const FrameColor rest[] = {
+        {21, 30, 0x0000ff}, {58, 30, 0xff0000}, {40, 11, 0xff0000},
+        {21, 61, 0xffffff}, {40, 61, 0xff0000}, {21, 98, 0xff0000},
+        {40, 98, 0xffffff}
+    };
+    CHECK(check_frame_colors(budget, page, expected,
+              sizeof(expected) / sizeof(expected[0])) == 0);
+    CHECK(check_frame_colors(budget, more, rest,
+              sizeof(rest) / sizeof(rest[0])) == 0);
+#undef ROUNDED_SIDES_STYLE
+    return 0;
+}
+
+/* Dashed and dotted sides leave gaps, on blocks and inline boxes. */
+static int test_broken_border_sides(Budget *budget)
+{
+    static const char page[] =
+        "<style>body{margin:0;background:#fff}div{height:20px}"
+        "#a{border-top:4px dashed #f00}#b{border-left:4px dotted #00f}"
+        "#c{border:2px dashed #f00}span{border-top:4px dotted #0f0}"
+        "</style><div id=a></div><div id=b></div><div id=c></div>"
+        "<span>mmmm</span>";
+    static const FrameColor expected[] = {
+        {2, 2, 0xff0000}, {7, 2, 0xff0000}, {9, 2, 0xffffff},
+        {13, 2, 0xff0000}, {21, 2, 0xffffff},
+        {2, 26, 0x0000ff}, {2, 30, 0xffffff}, {2, 34, 0x0000ff},
+        {1, 45, 0xff0000}, {7, 45, 0xffffff}, {11, 45, 0xff0000}
+    };
+    CHECK(check_frame_colors(budget, page, expected,
+              sizeof(expected) / sizeof(expected[0])) == 0);
+    return 0;
+}
+
+/* `border-color: inherit` takes the parent's four colors, until a later
+   declaration of the rule replaces it. */
+static int test_inherited_border_colors(Budget *budget)
+{
+    static const char page[] =
+        "<style>body{margin:0;background:#fff}"
+        "div{border:4px solid;height:20px;width:60px}"
+        "#p{border-color:#f00 #0f0 #00f #ff0;height:80px}"
+        "#a{border-color:inherit}#b{border-color:inherit;border-color:#f0f}"
+        "</style><div id=p><div id=a></div><div id=b></div></div>";
+    static const FrameColor expected[] = {
+        {20, 6, 0xff0000}, {20, 30, 0x0000ff}, {6, 18, 0xffff00},
+        {70, 18, 0x00ff00}, {62, 18, 0xffffff}, {20, 34, 0xff00ff},
+        {6, 45, 0xff00ff}
+    };
+    CHECK(check_frame_colors(budget, page, expected,
+              sizeof(expected) / sizeof(expected[0])) == 0);
+    return 0;
+}
+
+/* A page may need more paint records than one byte counts: the ones past 255
+   keep their own shadow and gradient. */
+static int test_many_paint_records(Budget *budget)
+{
+    enum { RULES = 300, SIDE = 80 };
+    static char page[RULES * 64 + 512];
+    size_t used = (size_t) snprintf(page, sizeof(page), "<!doctype html><style>"
+        "html,body{margin:0;background:#fff}div{height:20px}");
+    for (unsigned i = 0; i < RULES; i++)
+        used += (size_t) snprintf(page + used, sizeof(page) - used,
+            ".g%u{background:linear-gradient(#%06x,#fff)}", i,
+            0x200000u + i * 4099u);
+    used += (size_t) snprintf(page + used, sizeof(page) - used,
+        ".s{text-shadow:1px 1px 1px #0008}"
+        ".t{background:linear-gradient(#f00,#f00)}"
+        ".v{filter:invert(1);background:#ff0}</style>"
+        "<div class=s></div><div class=t></div><div class=v></div>");
+    CHECK(used < sizeof(page));
+    PocDocument document = {0};
+    Stylesheet sheet = {0};
+    LayoutDocument layout = {0};
+    TileCache cache = {0};
+    static uint16_t frame[SIDE * SIDE];
+    CHECK(document_parse(&document, budget, page, used, 512)
+          && stylesheet_build(&sheet, budget, &document, SIDE)
+          && layout_build(&layout, budget, &document, &sheet, NULL, NULL,
+                          SIDE)
+          && tile_cache_init(&cache, budget, &layout, 4)
+          && tile_cache_set_frame(&cache, frame, SIDE * SIDE)
+          && tile_cache_render_frame(&cache, 0, SIDE, SIDE, NULL));
+    CHECK(sheet.paint_storage->count > RULES
+          && frame[10 * SIDE + 40] == tilefinch_rgb565_pack_u8(255, 255, 255)
+          && frame[30 * SIDE + 40] == tilefinch_rgb565_pack_u8(255, 0, 0)
+          && frame[50 * SIDE + 40] == tilefinch_rgb565_pack_u8(0, 0, 255));
+    tile_cache_destroy(&cache);
+    layout_destroy(&layout);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    CHECK(budget->current == 0);
+    return 0;
+}
+
+/* `filter` applies every function of its list, in order and by its amount,
+   an inner element's before an outer one's; values that change nothing need
+   no entry of the page's table. */
+static int test_filter_lists_apply_amounts(Budget *budget)
+{
+    enum { SIDE = 80 };
+    static const char page[] =
+        "<!doctype html><style>html,body{margin:0;background:#fff}"
+        "p{margin:0;height:8px;background:#0066cc}</style>"
+        "<p style='filter:invert(0) brightness(100%)'></p>"
+        "<p style='filter:invert(1)'></p>"
+        "<p style='filter:brightness(0) invert(100%)'></p>"
+        "<p style='filter:brightness(0)'></p>"
+        "<div style='filter:invert(1)'><p style='filter:brightness(0)'></p>"
+        "</div>"
+        "<p style='filter:opacity(50%)'></p>"
+        "<p style='filter:hue-rotate(360deg)'></p>"
+        "<p style='filter:invert(1);filter:invert(-1)'></p>";
+    PocDocument document = {0};
+    Stylesheet sheet = {0};
+    LayoutDocument layout = {0};
+    TileCache cache = {0};
+    static uint16_t frame[SIDE * SIDE];
+    CHECK(document_parse(&document, budget, page, strlen(page), 14)
+          && stylesheet_build(&sheet, budget, &document, SIDE)
+          && layout_build(&layout, budget, &document, &sheet, NULL, NULL,
+                          SIDE)
+          && tile_cache_init(&cache, budget, &layout, 4)
+          && tile_cache_set_frame(&cache, frame, SIDE * SIDE)
+          && tile_cache_render_frame(&cache, 0, SIDE, SIDE, NULL));
+    CHECK(layout.color_filter_count == 3u);
+    static const uint32_t expected[] = {
+        0x0066cc, 0xff9933, 0xffffff, 0x000000, 0xffffff, 0x80b2e6,
+        0x0066cc, 0xff9933
+    };
+    for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
+        uint16_t pixel = frame[(i * 8u + 4u) * SIDE + 8u];
+        int red = (int) tilefinch_rgb5_to_u8(tilefinch_rgb565_red_code(pixel));
+        int green = (int) tilefinch_rgb6_to_u8(
+            tilefinch_rgb565_green_code(pixel));
+        int blue = (int) tilefinch_rgb5_to_u8(
+            tilefinch_rgb565_blue_code(pixel));
+        CHECK(abs(red - (int) (expected[i] >> 16)) <= 9
+              && abs(green - (int) (expected[i] >> 8 & 255u)) <= 9
+              && abs(blue - (int) (expected[i] & 255u)) <= 9);
+    }
+    tile_cache_destroy(&cache);
+    layout_destroy(&layout);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    CHECK(budget->current == 0);
+    return 0;
+}
+
+static int test_backdrop_filter_paints_no_color(Budget *budget)
+{
+    enum { SIDE = 32 };
+    static const char page[] =
+        "<!doctype html><style>html,body{margin:0;background:#fff}"
+        "nav{position:fixed;top:0;left:0;right:0;height:16px;"
+        "backdrop-filter:saturate(180%) blur(20px)}"
+        "nav div{height:16px;background:rgba(255,255,255,.8)}"
+        "main{height:32px}</style><nav><div></div></nav><main></main>";
+    PocDocument document = {0};
+    Stylesheet sheet = {0};
+    LayoutDocument layout = {0};
+    TileCache cache = {0};
+    uint16_t frame[SIDE * SIDE];
+    CHECK(document_parse(&document, budget, page, strlen(page), 14)
+          && stylesheet_build(&sheet, budget, &document, SIDE)
+          && layout_build(&layout, budget, &document, &sheet, NULL, NULL,
+                          SIDE)
+          && tile_cache_init(&cache, budget, &layout, 4)
+          && tile_cache_set_frame(&cache, frame, SIDE * SIDE)
+          && tile_cache_render_frame(&cache, 0, SIDE, SIDE, NULL));
+    CHECK(frame[8 * SIDE + 8] == 0xffffu && frame[24 * SIDE + 8] == 0xffffu);
+    tile_cache_destroy(&cache);
     layout_destroy(&layout);
     stylesheet_destroy(&sheet);
     document_destroy(&document);

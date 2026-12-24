@@ -1192,7 +1192,7 @@ static bool stylesheet_rule_affects_discovery(const Stylesheet *sheet,
     }
     const uint64_t discovery_mask = S_DISPLAY | S_VISIBILITY
         | S_BACKGROUND_IMAGE | S_MASK_IMAGE | S_CONTENT;
-    uint8_t stack_id = 0;
+    uint16_t stack_id = 0;
     if ((declaration->values_flags
             & STYLE_DECLARATION_VALUES_PAINT_STACK) != 0) {
         ComputedStyle values;
@@ -1402,6 +1402,8 @@ static void stylesheet_prepare_rule_filters(Stylesheet *sheet,
             filters[i].pseudo_image = may_image ? 1u : 0u;
             if (may_generate) pseudo_bits |= (uint8_t) (1u << rule->pseudo);
             if (may_image) pseudo_bits |= (uint8_t) (1u << (4u + rule->pseudo));
+        } else if (rule->pseudo == PSEUDO_MARKER) {
+            pseudo_bits |= STYLE_PSEUDO_MARKER_BIT;
         }
         /* What an inline SVG raster resolves: currentColor and em sizes
            inherit from any matched element, var() may feed either, and the
@@ -2401,7 +2403,8 @@ void stylesheet_prepare_rule_index(Stylesheet *sheet)
     stylesheet_prepare_rule_groups(sheet);
     const uint16_t *groups = sheet->rule_index_groups;
     _Static_assert(PSEUDO_NONE == 0 && PSEUDO_BEFORE == 1 && PSEUDO_AFTER == 2
-                   && PSEUDO_PLACEHOLDER == 3 && PSEUDO_COUNT == 4,
+                   && PSEUDO_PLACEHOLDER == 3 && PSEUDO_BACKDROP == 4
+                   && PSEUDO_MARKER == 5 && PSEUDO_COUNT == 6,
                    "rule-index partitions must cover every pseudo element");
     size_t skipped_dead = 0;
     uint8_t *dead_bits = budget_calloc(

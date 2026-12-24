@@ -1072,6 +1072,11 @@ static bool run_cases(void)
         "const custom=call('candidates',"
         "()=>__tilefinchCustomElementCandidates(other));"
         "soft(custom.length===1&&own(custom,0),'custom candidates');"
+        "soft(__tilefinchCustomElementCandidates(other,false).length===1"
+        "&&__tilefinchCustomElementCandidates(other,true)===true"
+        "&&__tilefinchCustomElementCandidates(other,true,'x-none ')===false"
+        "&&__tilefinchCustomElementCandidates(other,false,'x-none y ')"
+        ".length===0,'named candidates');"
         "}finally{untrap()}"
         "check(!bad.length,bad.join('; '));"
         "globalThis.pocSummary='OK'})()", true);

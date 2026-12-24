@@ -566,6 +566,9 @@ typedef struct ImageResources {
         size_t distant_input_restores;
         uint64_t us;
     } retarget;
+    /* The last load's decoded quota (stats.decoded_bytes), which display
+       retargeting keeps to when it grows a surface; zero for none. */
+    size_t decoded_limit;
     /* Bounded, generation-keyed display-size scan, owned by this table. */
     struct ImageRetargetPlan *retarget_plan;
     /* Parses of large SVG backgrounds a load left for the layout that
@@ -939,6 +942,18 @@ bool stylesheet_document_resources_note_dynamic_tokens(
 bool stylesheet_document_resources_link_applied(
     const StylesheetDocumentResources *resources, const char *base_url,
     const char *href, size_t href_length);
+/* An address a sheet reference may hold: a data: URL up to this long, any
+   other up to 2048 bytes. */
+#define STYLESHEET_DATA_URL_LIMIT (256u * 1024u)
+#define STYLESHEET_REFERENCE_SIZE 4096u
+
+/* The absolute address of a <link>'s or an @import's sheet, the name the
+   ledger, its events and the deduplication know it by. A data: URL, which
+   may hold the whole sheet, is named by its length and hash instead. */
+bool stylesheet_resolve_reference(const char *base_url, const char *reference,
+                                  size_t length,
+                                  char output[STYLESHEET_REFERENCE_SIZE]);
+
 /* Resolve a link's bounded href against its document base and return the
    transport ledger state. Present-but-invalid href values are deterministic
    terminal failures, allowing DOM event dispatchers to settle them without

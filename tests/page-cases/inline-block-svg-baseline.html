@@ -1,0 +1,14 @@
+<!doctype html><meta name=viewport content="width=device-width"><meta charset=utf-8><style>body{margin:8px;font:14px Arial}.b{width:20px;height:20px;display:inline-block;position:relative}.f{display:inline-flex}x-i{outline:1px solid #ccc}</style>
+<span class=b id=s1><div><svg viewBox="0 0 24 24"><path d="M2 2h20v20h-20z"/></svg></div></span>
+<x-i id=s2></x-i>
+<button style="display:inline-flex;align-items:center">Text<x-i id=s3></x-i></button>
+<div class=f>Tab<x-i id=s4 size=big></x-i></div>
+<x-j id=s5></x-j>
+<div style="display:inline-block" id=s6><svg viewBox="0 0 24 24"><path d="M2 2h20v20h-20z"/></svg></div>
+<script>
+class I extends HTMLElement{constructor(){super();const s=new CSSStyleSheet();s.replaceSync(`:host{--sp:var(--sp,absolute);--tp:var(--tp,-12%);display:var(--disp,inline-block);position:relative;width:var(--sz,1em);min-width:var(--sz,1em);height:var(--sz,1em);min-height:var(--sz,1em);box-sizing:content-box;line-height:1}
+:host svg{position:var(--sp);top:var(--tp);height:auto;fill:currentColor}
+:host([size='big']){--sz:2rem}`);const r=this.attachShadow({mode:'open'});r.adoptedStyleSheets=[s];r.innerHTML='<div><svg viewBox="0 0 24 24"><path d="M2 2h20v20h-20z"/></svg></div>'}}
+customElements.define('x-i',I);
+customElements.define('x-j',class extends HTMLElement{constructor(){super();this.attachShadow({mode:'open'}).innerHTML='<style>:host{display:inline-block;width:20px;height:20px}</style><div><svg viewBox="0 0 24 24"><path d="M2 2h20v20h-20z"/></svg></div>'}});
+</script>

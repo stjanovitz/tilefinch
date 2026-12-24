@@ -171,15 +171,28 @@ bool style_shadow_scope_admits(const Stylesheet *sheet, unsigned order,
 unsigned style_rule_shadow_context(const Stylesheet *sheet,
                                    const char *selector, size_t length);
 
+/* Whether an author rule may apply to `node` as far as shadow trees go: a
+   rule of the document applies outside them only. A rule confined to a tree
+   passes; style_shadow_scope_admits judges those. */
+bool style_document_rule_admits(const Stylesheet *sheet, unsigned order,
+                                const char *selector, size_t selector_length,
+                                const lxb_dom_node_t *node,
+                                const StyleMatchSubject *subject);
+
 /* `subject` (NULL when none is prepared) memoizes the element's scope for
-   the rest of its resolution. */
+   the rest of its resolution. `origin` is the rule's cascade origin: 0 for
+   author rules; user rules apply in every tree. */
 static inline bool style_adopted_rule_in_scope(const Stylesheet *sheet,
-                                               unsigned order,
+                                               unsigned origin, unsigned order,
                                                const char *selector,
                                                size_t selector_length,
                                                const lxb_dom_node_t *node,
                                                const StyleMatchSubject *subject)
 {
+    if (origin == 0 && document_shadow_trees_present()
+        && !style_document_rule_admits(sheet, order, selector, selector_length,
+                                       node, subject))
+        return false;
     return (sheet->scopes.adopted_shadow_only_mask == 0
             && sheet->scopes.shadow_scope_count == 0
             && !style_adopted_scopes_document_only(sheet))

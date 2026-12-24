@@ -260,7 +260,8 @@ async function main() {
         .every((value) => Function.prototype.toString.call(value).includes("[native code]")),
       dateInstance: new Date() instanceof Date,
       dateConstructor: Date.prototype.constructor === Date,
-      entries: [performance.getEntries(), performance.getEntriesByType("navigation")],
+      entries: [performance.getEntries(),
+        performance.getEntriesByType("navigation").map((entry) => entry.entryType)],
       observerTypes: PerformanceObserver.supportedEntryTypes,
       observerDescriptor: {
         configurable: observerDescriptor.configurable,
@@ -314,7 +315,7 @@ async function main() {
   assert.equal(shape.native, true);
   assert.equal(shape.dateInstance, true);
   assert.equal(shape.dateConstructor, true);
-  assert.deepEqual(shape.entries, [[], []]);
+  assert.deepEqual(shape.entries, [[], ["navigation"]]);
   assert.deepEqual(shape.observerTypes, []);
   assert.deepEqual(shape.observerDescriptor, {
     configurable: true, enumerable: true, writable: false,

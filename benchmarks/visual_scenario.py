@@ -1380,7 +1380,7 @@ def _validate_replay_environment(
         or monotonic_elapsed != host_elapsed + monotonic_observations
     ):
         reasons.append(f"{side}-replay-environment-domain-clock")
-    if environment.get("performance_entries") != "normalized-empty-v1":
+    if environment.get("performance_entries") != "normalized-navigation-v2":
         reasons.append(f"{side}-replay-environment-performance-entries")
     if environment.get("document_timeline") != clock_contract:
         reasons.append(f"{side}-replay-environment-document-timeline")
@@ -2480,7 +2480,7 @@ def candidate_evidence_from_log(
         "seed-source": REPLAY_SEED_SOURCE,
         "rng": REPLAY_RNG_CONTRACT,
         "clock-scope": REPLAY_CLOCK_SCOPE,
-        "performance-entries": "normalized-empty-v1",
+        "performance-entries": "normalized-navigation-v2",
         "intl": REPLAY_INTL_CONTRACT,
         "replay-mode": "response-keyed",
         "route-selection": REFERENCE_ROUTE_SELECTION,
@@ -2735,7 +2735,7 @@ def candidate_state_from_log(
         "monotonic_observations": evidence["monotonic_observations"],
         "monotonic_samples": evidence["monotonic_samples"],
         "clock_sources": evidence["clock_sources"],
-        "performance_entries": "normalized-empty-v1",
+        "performance_entries": "normalized-navigation-v2",
         "document_timeline": evidence["clock_contract"],
         "animation_frame": evidence["clock_contract"],
         "requested_origin_ms": origin_ms,

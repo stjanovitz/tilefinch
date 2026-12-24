@@ -388,5 +388,5 @@ youtube-bbb	sheets.returned.head_takes	0	0.0
 youtube-bbb	sheets.returned.sheet_compiles	2	0.0
 youtube-bbb	sheets.returned.unrestored	0	0.0
 youtube-bbb	ui.compose_avg_us	2661	266.1
-youtube-bbb	ui.compose_max_us	5437	815.5
+youtube-bbb	ui.compose_max_us	6692	1003.8
 youtube-bbb	ui.over_33ms	0	1.0

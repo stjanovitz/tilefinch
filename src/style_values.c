@@ -3,6 +3,7 @@
    Split out of style.c. */
 
 #include "style_budget_category.h"
+#include "style_cssom.h"
 #include "style_internal.h"
 #include "tilefinch/url.h"
 
@@ -154,9 +155,11 @@ static bool background_position_pixel_component(
     return true;
 }
 
-bool style_parse_background_position(const Stylesheet *sheet,
-                                      const char *text, size_t length,
-                                      ComputedStyle *style)
+/* `edges` receives which axes hold pixels when they differ; without it a
+   mixed pair keeps its pixels and aligns the other axis to its start. */
+static bool background_position_axes(const Stylesheet *sheet,
+                                     const char *text, size_t length,
+                                     ComputedStyle *style, uint8_t *edges)
 {
     char resolved[STYLE_CUSTOM_RESOLVED_CAPACITY];
     if (style == NULL
@@ -192,6 +195,26 @@ bool style_parse_background_position(const Stylesheet *sheet,
             pixel_mode = true;
         }
     }
+    /* One pixel axis beside a percentage or keyword. Zero is the same place
+       in either unit, so most pairs still share one. */
+    int other = 50;
+    size_t pixel_axis = pixel_components[0] ? 0u : 1u;
+    if (pixel_mode && (edges != NULL || pixel_values[pixel_axis] == 0)
+        && !(pixel_components[0] && pixel_components[1])
+        && (count == 1
+            || background_position_component(
+                   parts[1u - pixel_axis], part_lengths[1u - pixel_axis],
+                   pixel_axis == 1u, &other))
+        && other != 0) {
+        int axes[2] = {other, other};
+        axes[pixel_axis] = pixel_values[pixel_axis];
+        style->background_position_x = (int16_t) axes[0];
+        style->background_position_y = (int16_t) axes[1];
+        if (pixel_values[pixel_axis] != 0)
+            *edges = pixel_axis == 0 ? STYLE_PAINT_POSITION_X_PIXELS
+                                     : STYLE_PAINT_POSITION_Y_PIXELS;
+        return true;
+    }
     if (pixel_mode) {
         long values[2] = {0, 0};
         for (size_t i = 0; i < count; i++) {
@@ -209,6 +232,12 @@ bool style_parse_background_position(const Stylesheet *sheet,
                            && memcmp(parts[0], "top", 3) == 0)
         || (part_lengths[0] == 6
             && memcmp(parts[0], "bottom", 6) == 0);
+    /* `center right`: the keyword that names its axis decides. */
+    if (count == 2 && ((part_lengths[1] == 4
+                        && memcmp(parts[1], "left", 4) == 0)
+                       || (part_lengths[1] == 5
+                           && memcmp(parts[1], "right", 5) == 0)))
+        first_vertical = true;
     if (count == 1) {
         if (first_vertical) {
             if (!background_position_component(
@@ -227,6 +256,13 @@ bool style_parse_background_position(const Stylesheet *sheet,
     style->background_position_x = (int16_t) x;
     style->background_position_y = (int16_t) y;
     return true;
+}
+
+bool style_parse_background_position(const Stylesheet *sheet,
+                                      const char *text, size_t length,
+                                      ComputedStyle *style)
+{
+    return background_position_axes(sheet, text, length, style, NULL);
 }
 
 static size_t transform_arguments(const char *text, size_t length,
@@ -255,8 +291,21 @@ static size_t transform_arguments(const char *text, size_t length,
     return count;
 }
 
+/* A number a math function gives: scale(calc(1 - var(--filled))). */
+bool style_number_function_parse(const char *text, size_t length,
+                                 double *number)
+{
+    int64_t thousandths = 0;
+    if (text == NULL || length == 0 || memchr(text, '(', length) == NULL
+        || !style_math_resolve_number_thousandths_wide(
+               NULL, text, length, &thousandths)) return false;
+    *number = (double) thousandths / 1000.0;
+    return true;
+}
+
 static bool transform_number(const char *text, size_t length, double *number)
 {
+    if (style_number_function_parse(text, length, number)) return true;
     char buffer[40];
     if (length == 0 || length >= sizeof(buffer)) return false;
     memcpy(buffer, text, length);
@@ -267,9 +316,10 @@ static bool transform_number(const char *text, size_t length, double *number)
     return end != buffer && *end == '\0' && isfinite(*number);
 }
 
-static bool transform_scale_number(const char *text, size_t length,
+bool style_parse_number_or_percent(const char *text, size_t length,
                                    double *number)
 {
+    if (style_number_function_parse(text, length, number)) return true;
     char buffer[40];
     if (length == 0 || length >= sizeof(buffer)) return false;
     memcpy(buffer, text, length);
@@ -364,6 +414,64 @@ static int transform_translation_length(Stylesheet *sheet, const char *text,
     return pixels;
 }
 
+/* A translation as a pixel and a percentage part; calc() may mix them. */
+static bool transform_translation_parts(Stylesheet *sheet, const char *text,
+    size_t length, double *pixels, double *percentage)
+{
+    char number[32];
+    *pixels = *percentage = 0.0;
+    if (length > 1u && length < sizeof(number) && text[length - 1u] == '%') {
+        memcpy(number, text, length - 1u);
+        number[length - 1u] = '\0';
+        char *end = NULL;
+        *percentage = strtod(number, &end);
+        return end == number + length - 1u && isfinite(*percentage);
+    }
+    bool percent = false;
+    int value = transform_translation_length(sheet, text, length, &percent);
+    if (value != INT_MIN) {
+        *(percent ? percentage : pixels) = value;
+        return true;
+    }
+    StyleLength mixed;
+    bool relative = false;
+    int at[3];
+    if (!parse_style_length(sheet, text, length, &mixed, &relative))
+        return false;
+    for (int i = 0; i < 3; i++)
+        if (!style_length_resolve(sheet, mixed, i * 10000, &at[i]))
+            return false;
+    /* min() and max() bend: only a sum has two parts. */
+    if (abs(at[2] - 2 * at[1] + at[0]) > 2) return false;
+    *pixels = at[0];
+    *percentage = (at[1] - at[0]) / 100.0;
+    return true;
+}
+
+/* One axis of the finished translation: an integer of either unit, or a
+   length program for a mix or a fraction of a percent. */
+static void transform_store_translation(Stylesheet *sheet, double pixels,
+    double percentage, StyleLength *value, bool *percent)
+{
+    bool fraction = fabs(percentage - round(percentage)) > 0.0005;
+    if (fabs(percentage) > 0.000001 && (fraction || fabs(pixels) > 0.000001)) {
+        char text[64];
+        bool relative = false;
+        int length = snprintf(text, sizeof(text), "calc(%.3f%% + %.2fpx)",
+                              percentage, pixels);
+        *percent = false;
+        if (length > 0 && (size_t) length < sizeof(text)
+            && parse_style_length(sheet, text, (size_t) length, value,
+                                  &relative)) return;
+    }
+    *percent = fabs(percentage) > 0.000001;
+    double final = *percent ? percentage : pixels;
+    double limit = *percent ? 32767.0 : STYLE_LENGTH_DIRECT_LIMIT;
+    if (final < -limit) final = -limit;
+    if (final > limit) final = limit;
+    *value = (int) (final < 0 ? final - 0.5 : final + 0.5);
+}
+
 /* Compose the practical 2D subset into one uniform-scale/quarter-turn/
    translation tuple.  Parsing the complete function list fixes the former
    first-function-only behaviour while preserving the display list's exact,
@@ -378,6 +486,7 @@ void style_parse_transform_translation(Stylesheet *sheet,
     style->has_transform = false;
     style->transform_scale_q14 = 16384;
     style->individual_rotate_quadrants = 0;
+    style->transform_mirrored = style->transform_turned_over = false;
     style->transform_x = style->transform_y = 0;
     style->transform_x_percent = style->transform_y_percent = false;
     StylePaintStack prior_paint = style_paint_stack_copy(sheet, style);
@@ -405,7 +514,7 @@ void style_parse_transform_translation(Stylesheet *sheet,
     bool single_y = strncasecmp(value, "translateY(", 11) == 0;
     if ((single_x || single_y) && value_length > 12u
         && value[value_length - 1u] == ')'
-        && strncasecmp(value + 11, "calc(", 5) == 0) {
+        && isalpha((unsigned char) value[11])) {
         StyleLength translated;
         bool has_percent = false;
         if (parse_style_length(sheet, value + 11, value_length - 12u,
@@ -413,15 +522,15 @@ void style_parse_transform_translation(Stylesheet *sheet,
             style->transform_x = single_x ? translated : 0;
             style->transform_y = single_y ? translated : 0;
             style->has_transform = true;
+            return;
         }
-        return;
     }
 
     double a = 1.0, b = 0.0, c = 0.0, d = 1.0;
     double tx = 0.0, ty = 0.0;
     double pxw = 0.0, pxh = 0.0, pyw = 0.0, pyh = 0.0;
     const char *cursor = value;
-    bool any = false;
+    bool any = false, turned_over = false, perspective = false;
     while (*cursor != '\0') {
         while (isspace((unsigned char) *cursor)) cursor++;
         if (*cursor == '\0') break;
@@ -455,28 +564,37 @@ void style_parse_transform_translation(Stylesheet *sheet,
                              && strncasecmp(name, "translate3d", 11) == 0);
         if (translate || translate_x || translate_y) {
             if (count == 0 || count > (translate ? 3u : 1u)) return;
-            int x = 0, y = 0;
-            bool xp = false, yp = false;
-            if (!translate_y
-                && (x = transform_translation_length(
-                        sheet, parts[0], part_lengths[0], &xp)) == INT_MIN) return;
-            if (translate_y) {
-                if ((y = transform_translation_length(
-                        sheet, parts[0], part_lengths[0], &yp)) == INT_MIN) return;
-            } else if (translate && count >= 2
-                       && (y = transform_translation_length(
-                               sheet, parts[1], part_lengths[1],
-                               &yp)) == INT_MIN) return;
+            double x = 0.0, y = 0.0, xp = 0.0, yp = 0.0;
+            if (translate_y
+                ? !transform_translation_parts(sheet, parts[0],
+                                               part_lengths[0], &y, &yp)
+                : !transform_translation_parts(sheet, parts[0],
+                                               part_lengths[0], &x, &xp))
+                return;
+            if (translate && count >= 2
+                && !transform_translation_parts(sheet, parts[1],
+                                                part_lengths[1], &y, &yp))
+                return;
+            /* Depth shows only through a perspective. */
             if (translate && count == 3) {
                 bool zp = false;
                 int z = style_parse_length(sheet, parts[2], part_lengths[2],
                                            INT_MIN, &zp);
-                if (z != 0 || zp) return;
+                if (z == INT_MIN || zp || (z != 0 && perspective)) return;
             }
-            if (xp) { pxw += a * x; pyw += b * x; }
-            else { tx += a * x; ty += b * x; }
-            if (yp) { pxh += c * y; pyh += d * y; }
-            else { tx += c * y; ty += d * y; }
+            pxw += a * xp; pyw += b * xp;
+            tx += a * x; ty += b * x;
+            pxh += c * yp; pyh += d * yp;
+            tx += c * y; ty += d * y;
+        } else if (name_length == 10
+                   && strncasecmp(name, "translatez", 10) == 0) {
+            bool zp = false;
+            int z = count != 1 ? INT_MIN : style_parse_length(
+                sheet, parts[0], part_lengths[0], INT_MIN, &zp);
+            if (z == INT_MIN || zp || (z != 0 && perspective)) return;
+        } else if (name_length == 11
+                   && strncasecmp(name, "perspective", 11) == 0) {
+            perspective = true;
         } else if ((name_length == 4 && strncasecmp(name, "skew", 4) == 0)
                    || (name_length == 5
                        && strncasecmp(name, "skewx", 5) == 0)
@@ -497,26 +615,52 @@ void style_parse_transform_translation(Stylesheet *sheet,
                        && strncasecmp(name, "scale3d", 7) == 0)) {
             if (count == 0 || count > (name_length == 7 ? 3u : 2u)) return;
             double sx = 0.0, sy = 0.0;
-            if (!transform_scale_number(parts[0], part_lengths[0], &sx)) return;
+            if (!style_parse_number_or_percent(parts[0], part_lengths[0], &sx)) return;
             sy = sx;
             if (count >= 2
-                && !transform_scale_number(parts[1], part_lengths[1], &sy))
+                && !style_parse_number_or_percent(parts[1], part_lengths[1], &sy))
                 return;
             if (count == 3) {
                 double sz = 0.0;
                 if (!transform_number(parts[2], part_lengths[2], &sz)
                     || sz != 1.0) return;
             }
-            if (fabs(sx - sy) > 0.000001) return;
+            /* Flattened to a line, nothing shows. */
+            if (sx == 0.0 || sy == 0.0) sx = sy = 0.0;
+            if (fabs(fabs(sx) - fabs(sy)) > 0.000001) return;
             a *= sx; b *= sx; c *= sy; d *= sy;
         } else if (name_length == 6
                    && (strncasecmp(name, "scalex", 6) == 0
                        || strncasecmp(name, "scaley", 6) == 0)) {
             /* An identity axis scale in a generated transform list
-               does not make its preceding translate unsupported. */
+               does not make its preceding translate unsupported, and -1
+               only mirrors. */
             double scale = 0.0;
-            if (count != 1 || !transform_scale_number(parts[0], part_lengths[0], &scale)
-                || scale != 1.0) return;
+            if (count != 1 || !style_parse_number_or_percent(parts[0], part_lengths[0], &scale)
+                || (scale != 0.0 && fabs(scale) != 1.0)) return;
+            if (scale == 0.0) a = b = c = d = 0.0;
+            if (tolower((unsigned char) name[5]) == 'x') {
+                a *= scale; b *= scale;
+            } else {
+                c *= scale; d *= scale;
+            }
+        } else if (name_length == 7
+                   && (strncasecmp(name, "rotatex", 7) == 0
+                       || strncasecmp(name, "rotatey", 7) == 0)) {
+            /* Seen flat, a half turn about an axis in the page mirrors the
+               box across it. */
+            double angle = 0;
+            if (count != 1
+                || !transform_angle_degrees(parts[0], part_lengths[0], &angle)
+                || fabs(remainder(angle, 180.0)) > 0.000001) return;
+            if (fabs(remainder(angle, 360.0)) > 0.000001) {
+                turned_over = !turned_over;
+                if (tolower((unsigned char) name[6]) == 'y') {
+                    a = -a; b = -b;
+                } else {
+                    c = -c; d = -d;
+                }
+            }
         } else if ((name_length == 6
                     && strncasecmp(name, "rotate", 6) == 0)
                    || (name_length == 7
@@ -574,6 +718,9 @@ void style_parse_transform_translation(Stylesheet *sheet,
         any = true;
     }
     if (!any || fabs(pxh) > 0.000001 || fabs(pyw) > 0.000001) return;
+    /* A mirrored matrix is a sideways mirror followed by a plain one. */
+    bool mirrored = a * d - b * c < 0.0;
+    if (mirrored) { a = -a; b = -b; }
     double scale = hypot(a, b);
     double shear = 0.0;
     int16_t rotation_q6 = 0;
@@ -601,29 +748,22 @@ void style_parse_transform_translation(Stylesheet *sheet,
         } else if (fabs(c - expected_c) > 0.000001
                    || fabs(d - expected_d) > 0.000001) return;
     } else if (fabs(c) > 0.000001 || fabs(d) > 0.000001) return;
-    if ((fabs(tx) > 0.000001 && fabs(pxw) > 0.000001)
-        || (fabs(ty) > 0.000001 && fabs(pyh) > 0.000001)) return;
     double fixed = scale * (double) STYLE_TRANSFORM_SCALE_Q14_ONE;
     if (fixed > (double) STYLE_TRANSFORM_SCALE_Q14_MAX)
         fixed = (double) STYLE_TRANSFORM_SCALE_Q14_MAX;
     style->transform_scale_q14 = (uint16_t) (fixed + 0.5);
     style->individual_rotate_quadrants = (uint8_t) quadrants;
-    style->transform_x_percent = fabs(pxw) > 0.000001;
-    style->transform_y_percent = fabs(pyh) > 0.000001;
-    double final_x = style->transform_x_percent ? pxw : tx;
-    double final_y = style->transform_y_percent ? pyh : ty;
-    double x_limit = style->transform_x_percent ? 32767.0
-        : STYLE_LENGTH_DIRECT_LIMIT;
-    double y_limit = style->transform_y_percent ? 32767.0
-        : STYLE_LENGTH_DIRECT_LIMIT;
-    if (final_x < -x_limit) final_x = -x_limit;
-    if (final_x > x_limit) final_x = x_limit;
-    if (final_y < -y_limit) final_y = -y_limit;
-    if (final_y > y_limit) final_y = y_limit;
-    style->transform_x = (int) (final_x < 0 ? final_x - 0.5 : final_x + 0.5);
-    style->transform_y = (int) (final_y < 0 ? final_y - 0.5 : final_y + 0.5);
+    style->transform_mirrored = mirrored;
+    style->transform_turned_over = turned_over;
+    StyleLength x = style->transform_x, y = style->transform_y;
+    transform_store_translation(sheet, tx, pxw, &x,
+                                &style->transform_x_percent);
+    transform_store_translation(sheet, ty, pyh, &y,
+                                &style->transform_y_percent);
+    style->transform_x = x;
+    style->transform_y = y;
     style->has_transform = style->transform_scale_q14 != 16384
-        || quadrants != 0 || style->transform_x != 0 || style->transform_y != 0
+        || quadrants != 0 || mirrored || style->transform_x != 0 || style->transform_y != 0
         || shear != 0.0 || rotation_q6 != 0;
     if (shear != 0.0 || rotation_q6 != 0) {
         StylePaintStack stack = style_paint_stack_copy(sheet, style);
@@ -1433,11 +1573,14 @@ bool stylesheet_select_image_source_slot(Stylesheet *sheet,
     return true;
 }
 
+_Static_assert(STYLE_IMAGE_LONG_URL_CAPACITY <= UINT16_MAX,
+               "a stored address's length is sixteen bits");
+
 static const char *store_image_url(Stylesheet *sheet, const char *text,
                                    size_t length)
 {
     if (sheet == NULL || text == NULL || length == 0
-        || length >= STYLE_IMAGE_URL_CAPACITY) return NULL;
+        || length >= STYLE_IMAGE_LONG_URL_CAPACITY) return NULL;
     uint8_t source_slot = 0;
     if (!stylesheet_current_image_source_slot(sheet, &source_slot)) {
         return NULL;
@@ -1460,6 +1603,9 @@ static const char *store_image_url(Stylesheet *sheet, const char *text,
     const size_t bytes = sizeof(StyleImageReference) + length + 1u;
     const size_t allowance = STYLE_IMAGE_FULL_LENGTH_REFERENCES
         * (sizeof(StyleImageReference) + STYLE_IMAGE_URL_CAPACITY + sizeof(char *));
+    const bool long_url = length >= STYLE_IMAGE_URL_CAPACITY;
+    const size_t short_bytes =
+        sheet->image_url_bytes - sheet->image_url_long_bytes;
     if (sheet->image_url_count >= STYLE_IMAGE_REFERENCE_LIMIT) return NULL;
     size_t capacity = sheet->image_url_capacity;
     if (sheet->image_url_count == capacity) {
@@ -1468,7 +1614,9 @@ static const char *store_image_url(Stylesheet *sheet, const char *text,
         capacity = capacity == 0 ? 8 : capacity * 2u;
         if (capacity > limit) capacity = limit;
     }
-    if (sheet->image_url_bytes > allowance - capacity * sizeof(char *) - bytes)
+    if (long_url
+            ? bytes > STYLE_IMAGE_LONG_URL_BYTES - sheet->image_url_long_bytes
+            : short_bytes > allowance - capacity * sizeof(char *) - bytes)
         return NULL;
     if (capacity != sheet->image_url_capacity) {
         char **urls = budget_realloc(
@@ -1481,11 +1629,12 @@ static const char *store_image_url(Stylesheet *sheet, const char *text,
     StyleImageReference *reference = budget_malloc(sheet->budget, bytes);
     if (reference == NULL) return NULL;
     reference->source_slot = source_slot;
-    reference->length = (uint8_t) length;
+    reference->length = (uint16_t) length;
     memcpy(reference->reference, text, length);
     reference->reference[length] = '\0';
     sheet->image_urls[sheet->image_url_count++] = reference->reference;
     sheet->image_url_bytes += bytes;
+    if (long_url) sheet->image_url_long_bytes += bytes;
     return reference->reference;
 }
 
@@ -1523,47 +1672,57 @@ bool stylesheet_image_url_source(const Stylesheet *sheet,
     return false;
 }
 
-bool style_parse_image_url(Stylesheet *sheet, const char *text,
-                            size_t length, const char **output)
+/* An address in a value: the span between the quotes, or between the
+   parentheses without the blanks around it. */
+typedef struct {
+    const char *start, *end;
+    /* Just past the closing parenthesis. */
+    const char *after;
+    char quote;
+} StyleUrlSpan;
+
+/* Reads the address after `url(`. An unterminated one ends the value. */
+static bool style_url_span(const char *at, const char *end, StyleUrlSpan *span)
 {
-    if (output == NULL) return false;
-    char resolved[STYLE_CUSTOM_RESOLVED_CAPACITY];
-    if (!style_resolve_value(sheet, text, length, resolved, sizeof(resolved), 0)) {
-        return false;
+    while (at < end && isspace((unsigned char) *at)) at++;
+    span->quote = at < end && (*at == '\'' || *at == '"') ? *at++ : '\0';
+    span->start = at;
+    const char stop = span->quote != '\0' ? span->quote : ')';
+    while (at < end && *at != stop) at += *at == '\\' && at + 1 < end ? 2 : 1;
+    if (at >= end && span->quote != '\0') return false;
+    span->end = at < end ? at : end;
+    if (span->quote != '\0') {
+        at++;
+        while (at < end && isspace((unsigned char) *at)) at++;
     }
-    const char *start = strstr(resolved, "url(");
-    if (start == NULL) {
-        if (strcmp(resolved, "none") == 0) {
-            *output = NULL;
-            return true;
-        }
-        return false;
-    }
-    start += 4;
-    while (isspace((unsigned char) *start)) start++;
-    char quote = (*start == '\'' || *start == '"') ? *start++ : '\0';
-    char decoded[STYLE_IMAGE_URL_CAPACITY];
+    span->after = at < end && *at == ')' ? at + 1 : at < end ? at : end;
+    return true;
+}
+
+/* Decodes a span's escapes into `output`, NUL-terminated. */
+static bool style_url_decode(const StyleUrlSpan *span, char *output,
+                             size_t output_size, size_t *output_length)
+{
     size_t url_length = 0;
-    const char *at = start;
-    while (*at != '\0'
-           && ((quote != '\0' && *at != quote)
-               || (quote == '\0' && *at != ')'))) {
+    const char *at = span->start, *const end = span->end;
+    while (at < end) {
         uint32_t codepoint = (unsigned char) *at++;
         if (codepoint == '\\') {
-            if (*at == '\0') return false;
+            if (at == end) return false;
             if (*at == '\n' || *at == '\f') {
                 at++;
                 continue;
             }
             if (*at == '\r') {
                 at++;
-                if (*at == '\n') at++;
+                if (at < end && *at == '\n') at++;
                 continue;
             }
             if (isxdigit((unsigned char) *at)) {
                 codepoint = 0;
                 size_t digits = 0;
-                while (digits < 6 && isxdigit((unsigned char) *at)) {
+                while (digits < 6 && at < end
+                       && isxdigit((unsigned char) *at)) {
                     unsigned char digit = (unsigned char) *at++;
                     codepoint = codepoint * 16u
                         + (digit >= '0' && digit <= '9'
@@ -1571,8 +1730,8 @@ bool style_parse_image_url(Stylesheet *sheet, const char *text,
                            : (unsigned) (tolower(digit) - 'a' + 10));
                     digits++;
                 }
-                if (isspace((unsigned char) *at)) {
-                    if (*at == '\r' && at[1] == '\n') at++;
+                if (at < end && isspace((unsigned char) *at)) {
+                    if (*at == '\r' && at + 1 < end && at[1] == '\n') at++;
                     at++;
                 }
                 if (codepoint == 0 || codepoint > 0x10ffffu
@@ -1607,25 +1766,237 @@ bool style_parse_image_url(Stylesheet *sheet, const char *text,
             encoded[3] = (unsigned char) (0x80u | (codepoint & 0x3fu));
             encoded_length = 4;
         }
-        if (encoded_length > sizeof(decoded) - 1u - url_length) {
-            return false;
-        }
-        memcpy(decoded + url_length, encoded, encoded_length);
+        if (encoded_length > output_size - 1u - url_length) return false;
+        memcpy(output + url_length, encoded, encoded_length);
         url_length += encoded_length;
     }
-    if (quote != '\0' && *at != quote) return false;
-    if (quote == '\0') {
+    if (span->quote == '\0') {
         while (url_length != 0
-               && isspace((unsigned char) decoded[url_length - 1])) {
+               && isspace((unsigned char) output[url_length - 1])) {
             url_length--;
         }
     }
-    if (url_length == 0 || url_length >= STYLE_IMAGE_URL_CAPACITY) return false;
-    decoded[url_length] = '\0';
-    const char *stored = store_image_url(sheet, decoded, url_length);
+    output[url_length] = '\0';
+    *output_length = url_length;
+    return url_length != 0;
+}
+
+/* A kept address's token: this byte, which no address starts with, and four
+   hex digits, its place in the sheet's table. */
+#define STYLE_IMAGE_TOKEN_MARK '\x01'
+#define STYLE_IMAGE_TOKEN_LENGTH 5u
+
+static const char *style_image_token(const Stylesheet *sheet, const char *text,
+                                     size_t length)
+{
+    if (length < STYLE_IMAGE_TOKEN_LENGTH || text[0] != STYLE_IMAGE_TOKEN_MARK)
+        return NULL;
+    size_t index = 0;
+    for (size_t i = 1; i < STYLE_IMAGE_TOKEN_LENGTH; i++) {
+        unsigned char digit = (unsigned char) text[i];
+        if (!isxdigit(digit)) return NULL;
+        index = index * 16u + (size_t) (digit <= '9' ? digit - '0'
+                                        : tolower(digit) - 'a' + 10);
+    }
+    return index < sheet->image_url_count ? sheet->image_urls[index] : NULL;
+}
+
+/* The next `url(` outside quotes from *at, or NULL. */
+static const char *style_next_url(const char *at, const char *end)
+{
+    char quote = '\0';
+    for (const char *start = at; at < end; at++) {
+        if (*at == '\\') at++;
+        else if (quote != '\0') {
+            if (*at == quote) quote = '\0';
+        } else if (*at == '\'' || *at == '"') quote = *at;
+        else if (end - at > 4 && strncasecmp(at, "url(", 4) == 0
+                 && (at == start || !(isalnum((unsigned char) at[-1])
+                                      || at[-1] == '-' || at[-1] == '_')))
+            return at;
+    }
+    return NULL;
+}
+
+static __attribute__((noinline)) const char *style_keep_long_url(
+    Stylesheet *sheet, const StyleUrlSpan *span)
+{
+    size_t length = (size_t) (span->end - span->start);
+    if (length >= STYLE_IMAGE_LONG_URL_CAPACITY) return NULL;
+    if (span->quote == '\0') {
+        /* A quote, a parenthesis or an inner blank needs quotes or an
+           escape; without, the address is malformed. */
+        while (length != 0
+               && isspace((unsigned char) span->start[length - 1u])) length--;
+        for (size_t i = 0; i < length; i++) {
+            unsigned char byte = (unsigned char) span->start[i];
+            if (byte == '\\') {
+                /* Hex digits take the one blank that ends them. */
+                unsigned digits = 0;
+                while (digits < 6u && i + 1u < length
+                       && isxdigit((unsigned char) span->start[i + 1u])) {
+                    i++;
+                    digits++;
+                }
+                if (digits == 0
+                    || (i + 1u < length
+                        && isspace((unsigned char) span->start[i + 1u]))) i++;
+            } else if (byte == '"' || byte == '\'' || byte == '('
+                       || isspace(byte)) return NULL;
+        }
+    } else if (memchr(span->start, '\\', length) == NULL
+               && memchr(span->start, '\n', length) != NULL) return NULL;
+    if (memchr(span->start, '\\', length) == NULL)
+        return store_image_url(sheet, span->start, length);
+    /* Decoding never makes an address longer than three bytes for the two of
+       an escaped NUL. */
+    size_t capacity = length + length / 2u + 1u, decoded_length = 0;
+    char *decoded = budget_malloc(sheet->budget, capacity);
+    const char *stored = NULL;
+    if (decoded != NULL
+        && style_url_decode(span, decoded, capacity, &decoded_length))
+        stored = store_image_url(sheet, decoded, decoded_length);
+    budget_free(sheet->budget, decoded);
+    return stored;
+}
+
+bool style_shorten_image_urls(Stylesheet *sheet, const char **text,
+                              size_t *length, char *buffer, size_t size)
+{
+    if (sheet == NULL || sheet->budget == NULL
+        || sheet->resolve_scratch == NULL) return false;
+    const char *at = *text, *const end = at + *length;
+    size_t written = 0;
+    bool replaced = false;
+    for (;;) {
+        const char *url = style_next_url(at, end);
+        size_t plain = (size_t) ((url == NULL ? end : url + 4) - at);
+        if (plain >= size - written) return false;
+        memcpy(buffer + written, at, plain);
+        written += plain;
+        if (url == NULL) break;
+        StyleUrlSpan span;
+        if (!style_url_span(url + 4, end, &span)) return false;
+        size_t address = (size_t) (span.end - span.start);
+        if (address <= STYLE_IMAGE_TOKEN_LENGTH
+            || span.start[0] == STYLE_IMAGE_TOKEN_MARK) {
+            size_t rest = (size_t) (span.after - (url + 4));
+            if (rest >= size - written) return false;
+            memcpy(buffer + written, url + 4, rest);
+            written += rest;
+        } else {
+            const char *stored = style_keep_long_url(sheet, &span);
+            if (stored == NULL) return false;
+            size_t index = sheet->image_url_count;
+            while (index != 0 && sheet->image_urls[index - 1u] != stored)
+                index--;
+            if (index == 0 || size - written < STYLE_IMAGE_TOKEN_LENGTH + 4u)
+                return false;
+            const char quote[2] = {span.quote, '\0'};
+            written += (size_t) snprintf(
+                buffer + written, size - written, "%s%c%04x%s)", quote,
+                STYLE_IMAGE_TOKEN_MARK, (unsigned) (index - 1u), quote);
+            replaced = true;
+        }
+        at = span.after;
+    }
+    if (!replaced) return false;
+    buffer[written] = '\0';
+    *text = buffer;
+    *length = written;
+    return true;
+}
+
+char *style_expand_image_urls(const Stylesheet *sheet, const char *text)
+{
+    if (sheet == NULL || text == NULL
+        || strchr(text, STYLE_IMAGE_TOKEN_MARK) == NULL) return NULL;
+    char *output = NULL;
+    size_t written = 0;
+    /* Measured, then written. */
+    for (unsigned pass = 0; pass < 2; pass++) {
+        written = 0;
+        char before = '\0';
+        for (const char *at = text; *at != '\0';) {
+            const char *stored = style_image_token(sheet, at, strlen(at));
+            if (stored == NULL) {
+                if (pass != 0) output[written] = *at;
+                written++;
+                before = *at++;
+                continue;
+            }
+            for (const char *c = stored; *c != '\0'; c++) {
+                /* As it must be written where the token stands. */
+                bool escaped = *c == '\\' || (before != '(' ? *c == before
+                    : *c == ')' || *c == '(' || *c == '"' || *c == '\''
+                      || *c == ' ');
+                if (pass != 0 && escaped) output[written] = '\\';
+                if (escaped) written++;
+                if (pass != 0) output[written] = *c;
+                written++;
+            }
+            at += STYLE_IMAGE_TOKEN_LENGTH;
+        }
+        if (pass == 0) {
+            output = budget_malloc(sheet->budget, written + 1u);
+            if (output == NULL) return NULL;
+        }
+    }
+    output[written] = '\0';
+    return output;
+}
+
+bool style_parse_image_url(Stylesheet *sheet, const char *text,
+                            size_t length, const char **output)
+{
+    if (output == NULL) return false;
+    char resolved[STYLE_CUSTOM_RESOLVED_CAPACITY];
+    if (!style_resolve_value(sheet, text, length, resolved, sizeof(resolved), 0)) {
+        return false;
+    }
+    const char *start = strstr(resolved, "url(");
+    if (start == NULL) {
+        if (strcmp(resolved, "none") == 0) {
+            *output = NULL;
+            return true;
+        }
+        return false;
+    }
+    StyleUrlSpan span;
+    if (!style_url_span(start + 4, resolved + strlen(resolved), &span))
+        return false;
+    const char *stored = style_image_token(
+        sheet, span.start, (size_t) (span.end - span.start));
+    if (stored == NULL) {
+        char decoded[STYLE_IMAGE_URL_CAPACITY];
+        size_t url_length = 0;
+        if (!style_url_decode(&span, decoded, sizeof(decoded), &url_length))
+            return false;
+        stored = store_image_url(sheet, decoded, url_length);
+    }
     if (stored == NULL) return false;
     *output = stored;
     return true;
+}
+
+bool style_background_layers_invalid(const Stylesheet *sheet,
+                                     const char *text, size_t length)
+{
+    size_t layer = 0, start = 0, end = 0;
+    while (style_next_top_level(text, length, ',', &layer, &start, &end)
+           && layer <= length) {
+        size_t cursor = 0, at = 0, stop = 0;
+        while (style_next_top_level_token(text + start, end - start,
+                                          &cursor, &at, &stop)) {
+            uint32_t color = 0;
+            uint8_t alpha = 0;
+            const char *token = text + start + at;
+            if (span_case_equal(token, stop - at, "currentcolor")
+                || style_parse_color_with_alpha(sheet, token, stop - at,
+                                                &color, &alpha)) return true;
+        }
+    }
+    return false;
 }
 
 bool style_parse_background_shorthand_color(const Stylesheet *sheet,
@@ -1644,6 +2015,11 @@ bool style_parse_background_shorthand_color(const Stylesheet *sheet,
     *transparent = false;
     *current_color = false;
     size_t cursor = 0, at = 0, end = 0;
+    /* Only the last layer may hold the color. */
+    size_t layer = 0, last = 0;
+    while (style_next_top_level(resolved, length, ',', &layer, &at, &end))
+        last = at;
+    cursor = last;
     while (style_next_top_level_token(resolved, length, &cursor, &at, &end)) {
         uint32_t candidate = 0;
         uint8_t candidate_alpha = 255;
@@ -1848,76 +2224,220 @@ static bool gradient_angle_value(const char *text, size_t length,
     return true;
 }
 
-/* A stop offset, restricted to percentages and a bare zero.  Lengths would
-   need the gradient line's used length, which is not available at parse
-   time, so they are left unparseable. */
-static bool gradient_stop_position(const char *text, size_t length,
-                                   uint8_t *position)
+static int16_t gradient_fixed(double value, double scale)
 {
+    value *= scale;
+    if (value > INT16_MAX) return INT16_MAX;
+    if (value < INT16_MIN) return INT16_MIN;
+    return (int16_t) (value < 0.0 ? value - 0.5 : value + 0.5);
+}
+
+static __attribute__((noinline)) bool gradient_math_length(
+    const Stylesheet *sheet, const char *text, size_t length,
+    double *percent, double *pixels)
+{
+    StyleMathParser parser;
+    StyleMathCandidate candidate;
+    int root = -1;
+    const StyleResolveScratch *scratch =
+        sheet == NULL ? NULL : sheet->resolve_scratch;
+    bool active = scratch != NULL && scratch->font_resolution_active;
+    int em = active ? scratch->font_resolution_inherited
+                    : STYLE_DEFAULT_FONT_PX;
+    int rem = active ? scratch->font_resolution_root : STYLE_DEFAULT_FONT_PX;
+    if (!style_math_candidate(sheet, text, length, &parser, &candidate, &root,
+                              em, rem, (em + 1) / 2)
+        || !parser.nodes[root].folded
+        || parser.nodes[root].type != STYLE_MATH_TYPE_LENGTH) return false;
+    *pixels = (double) parser.nodes[root].a / 256.0;
+    *percent = (double) parser.nodes[root].b / 65536.0;
+    return true;
+}
+
+/* A length, a percentage or a calc() of both; a bare number only where it is
+   zero. */
+static bool gradient_length(const Stylesheet *sheet, const char *text,
+                            size_t length, double *percent, double *pixels)
+{
+    *percent = *pixels = 0.0;
+    if (length == 0) return false;
+    if (memchr(text, '(', length) != NULL)
+        return gradient_math_length(sheet, text, length, percent, pixels);
     char buffer[32];
-    if (length == 0 || length >= sizeof(buffer)) return false;
+    if (length >= sizeof(buffer)) return false;
     memcpy(buffer, text, length);
     buffer[length] = '\0';
     char *end = NULL;
     double parsed = strtod(buffer, &end);
     if (end == buffer || !isfinite(parsed)) return false;
-    while (isspace((unsigned char) *end)) end++;
-    if (*end == '%') {
-        end++;
-        while (isspace((unsigned char) *end)) end++;
-    } else if (!(*end == '\0' && parsed == 0.0)) {
-        return false;
-    }
-    if (*end != '\0') return false;
-    if (parsed < 0.0) parsed = 0.0;
-    if (parsed > 100.0) parsed = 100.0;
-    *position = (uint8_t) (parsed * 255.0 / 100.0 + 0.5);
+    if (strcmp(end, "%") == 0) *percent = parsed;
+    else if (strcasecmp(end, "px") == 0) *pixels = parsed;
+    else if (*end != '\0') {
+        bool relative = false;
+        int value = style_parse_length(sheet, text, length, INT_MIN,
+                                       &relative);
+        if (value == INT_MIN || relative) return false;
+        *pixels = value;
+    } else if (parsed != 0.0) return false;
     return true;
 }
 
-static bool gradient_radial_header(const char *text, size_t length,
-                                   bool *circle)
+typedef struct {
+    int16_t position;
+    int16_t pixels;
+} GradientOffset;
+
+static bool gradient_stop_offset(const Stylesheet *sheet, const char *text,
+                                 size_t length, GradientOffset *offset)
 {
-    char normalized[96];
-    size_t out = 0;
-    for (size_t i = 0; i < length; i++) {
-        unsigned char c = (unsigned char) text[i];
-        if (isspace(c)) {
-            if (out == 0 || normalized[out - 1] == ' ') continue;
-            c = ' ';
-        }
-        if (out + 1 >= sizeof(normalized)) return false;
-        normalized[out++] = (char) tolower(c);
+    double percent = 0.0, pixels = 0.0;
+    if (!gradient_length(sheet, text, length, &percent, &pixels)) return false;
+    offset->position = gradient_fixed(percent * 255.0 / 100.0, 1.0);
+    offset->pixels = gradient_fixed(pixels, 4.0);
+    return true;
+}
+
+/* The next word of a value; a function's arguments belong to its word, and
+   the word ends with them. */
+static bool gradient_next_word(const char *text, size_t length, size_t *at,
+                               const char **word, size_t *word_length)
+{
+    while (*at < length && isspace((unsigned char) text[*at])) (*at)++;
+    if (*at >= length) return false;
+    size_t start = *at;
+    unsigned depth = 0;
+    while (*at < length) {
+        char c = text[*at];
+        if (depth == 0 && isspace((unsigned char) c)) break;
+        (*at)++;
+        if (c == '(') depth++;
+        else if (c == ')' && depth != 0 && --depth == 0) break;
     }
-    while (out != 0 && normalized[out - 1] == ' ') out--;
-    normalized[out] = '\0';
-    static const char *const ellipse_headers[] = {
-        "ellipse", "farthest-corner", "ellipse farthest-corner",
-        "at center", "at 50% 50%",
-        "ellipse at center", "ellipse at 50% 50%",
-        "ellipse farthest-corner at center",
-        "ellipse farthest-corner at 50% 50%"
+    *word = text + start;
+    *word_length = *at - start;
+    return true;
+}
+
+/* The <position> after `at`: one to four words. */
+static bool gradient_center(const Stylesheet *sheet, const char *text,
+                            size_t length, StyleGradient *gradient)
+{
+    double percent[2] = {50.0, 50.0}, pixels[2] = {0.0, 0.0};
+    bool set[2] = {false, false};
+    const char *word;
+    size_t word_length, at = 0;
+    unsigned words = 0;
+    int edge = -1;      /* The axis whose side keyword may take an offset. */
+    bool far_edge = false, swapped = false;
+    while (gradient_next_word(text, length, &at, &word, &word_length)) {
+        if (++words > 4u) return false;
+        int axis = -1;
+        bool far = false;
+        if (span_case_equal(word, word_length, "left")) axis = 0;
+        else if (span_case_equal(word, word_length, "right"))
+            axis = 0, far = true;
+        else if (span_case_equal(word, word_length, "top")) axis = 1;
+        else if (span_case_equal(word, word_length, "bottom"))
+            axis = 1, far = true;
+        if (axis >= 0) {
+            if (set[axis]) {
+                /* `center left`: the center was the other axis's. */
+                if (words != 2u || swapped || axis != 0 || percent[0] != 50.0)
+                    return false;
+                set[1] = true;
+            }
+            set[axis] = true;
+            swapped = swapped || (axis == 1 && words == 1u);
+            percent[axis] = far ? 100.0 : 0.0;
+            edge = axis;
+            far_edge = far;
+            continue;
+        }
+        double value_percent = 50.0, value_pixels = 0.0;
+        bool center = span_case_equal(word, word_length, "center");
+        if (!center && !gradient_length(sheet, word, word_length,
+                                        &value_percent, &value_pixels))
+            return false;
+        if (!center && edge >= 0 && (words > 2u || at < length)) {
+            percent[edge] = far_edge ? 100.0 - value_percent : value_percent;
+            pixels[edge] = far_edge ? -value_pixels : value_pixels;
+            edge = -1;
+            continue;
+        }
+        axis = swapped ? 0 : set[0] ? 1 : 0;
+        if (set[axis]) return false;
+        set[axis] = true;
+        percent[axis] = value_percent;
+        pixels[axis] = value_pixels;
+        edge = -1;
+    }
+    if (words == 0) return false;
+    for (unsigned axis = 0; axis < 2u; axis++) {
+        gradient->center[axis].percent_q6 = gradient_fixed(percent[axis], 64.0);
+        gradient->center[axis].pixels_q2 = gradient_fixed(pixels[axis], 4.0);
+    }
+    return true;
+}
+
+/* `[<shape> || <size>]? [at <position>]?` of a radial gradient. */
+static bool gradient_radial_header(const Stylesheet *sheet, const char *text,
+                                   size_t length, StyleGradient *gradient)
+{
+    static const char *const extents[] = {
+        [STYLE_GRADIENT_FARTHEST_CORNER] = "farthest-corner",
+        [STYLE_GRADIENT_CLOSEST_SIDE] = "closest-side",
+        [STYLE_GRADIENT_CLOSEST_CORNER] = "closest-corner",
+        [STYLE_GRADIENT_FARTHEST_SIDE] = "farthest-side"
     };
-    static const char *const circle_headers[] = {
-        "circle", "circle farthest-corner", "circle at center",
-        "circle at 50% 50%", "circle farthest-corner at center",
-        "circle farthest-corner at 50% 50%"
-    };
-    for (size_t i = 0;
-         i < sizeof(ellipse_headers) / sizeof(ellipse_headers[0]); i++) {
-        if (strcmp(normalized, ellipse_headers[i]) == 0) {
-            *circle = false;
-            return true;
+    const char *word;
+    size_t word_length, at = 0;
+    unsigned radii = 0;
+    bool circle = false, ellipse = false, extent = false, any = false;
+    while (gradient_next_word(text, length, &at, &word, &word_length)) {
+        any = true;
+        if (span_case_equal(word, word_length, "at")) {
+            if (!gradient_center(sheet, text + at, length - at, gradient))
+                return false;
+            break;
         }
-    }
-    for (size_t i = 0;
-         i < sizeof(circle_headers) / sizeof(circle_headers[0]); i++) {
-        if (strcmp(normalized, circle_headers[i]) == 0) {
-            *circle = true;
-            return true;
+        if (span_case_equal(word, word_length, "circle")) {
+            if (circle || ellipse) return false;
+            circle = true;
+            continue;
         }
+        if (span_case_equal(word, word_length, "ellipse")) {
+            if (circle || ellipse) return false;
+            ellipse = true;
+            continue;
+        }
+        bool matched = false;
+        for (uint8_t i = 0; i < 4u && !matched; i++) {
+            matched = span_case_equal(word, word_length, extents[i]);
+            if (matched) gradient->flags |= i;
+        }
+        if (matched) {
+            if (extent) return false;
+            extent = true;
+            continue;
+        }
+        double percent = 0.0, pixels = 0.0;
+        if (radii == 2u || !gradient_length(sheet, word, word_length,
+                                            &percent, &pixels)
+            || percent < 0.0 || (percent == 0.0 && pixels < 0.0))
+            return false;
+        gradient->radius[radii].percent_q6 = gradient_fixed(percent, 64.0);
+        gradient->radius[radii++].pixels_q2 = gradient_fixed(pixels, 4.0);
     }
-    return false;
+    if (!any || (radii != 0 && extent) || (radii == 1u && ellipse)
+        || (radii == 2u && circle)
+        || (radii == 1u && gradient->radius[0].percent_q6 != 0)) return false;
+    if (radii == 1u) {
+        gradient->radius[1] = gradient->radius[0];
+        circle = true;
+    }
+    if (radii != 0) gradient->flags |= STYLE_GRADIENT_RADII;
+    if (circle) gradient->angle |= STYLE_GRADIENT_RADIAL_CIRCLE;
+    return true;
 }
 
 /* A gradient header without its colour interpolation method (CSS Images 4:
@@ -1964,10 +2484,23 @@ static bool gradient_header_without_interpolation(
    darkening/readability overlay. */
 #define STYLE_GRADIENT_PARSE_STOP_LIMIT 32u
 
-/* Static linear and centred radial gradients with a hard retained stop cap.
+/* The color halfway between two stops, weighed by alpha as the ramp is. */
+static uint32_t gradient_halfway(uint32_t from, uint32_t to)
+{
+    unsigned from_alpha = from >> 24, to_alpha = to >> 24;
+    unsigned weight = from_alpha + to_alpha;
+    if (weight == 0) return from & 0x00ffffffu;
+    uint32_t color = (uint32_t) ((weight + 1u) / 2u) << 24;
+    for (unsigned bits = 0; bits < 24u; bits += 8u)
+        color |= (uint32_t) (((from >> bits & 255u) * from_alpha
+                              + (to >> bits & 255u) * to_alpha
+                              + weight / 2u) / weight) << bits;
+    return color;
+}
+
+/* Static linear and radial gradients with a hard retained stop cap.
    Colour interpolation clauses are accepted and resolved into the engine's
-   sRGB ramp; custom radial centres and length stops remain outside this
-   bounded representation. */
+   sRGB ramp; a midpoint between two stops becomes a stop halfway in color. */
 bool style_parse_gradient(const Stylesheet *sheet, const char *text,
                           size_t length, StyleGradient *gradient)
 {
@@ -1996,10 +2529,14 @@ bool style_parse_gradient(const Stylesheet *sheet, const char *text,
     size_t inner_length = value_length - prefix_length - 1;
 
     uint16_t angle = 180;
-    bool radial_circle = false;
-    uint8_t positions[STYLE_GRADIENT_PARSE_STOP_LIMIT];
+    StyleGradient header_gradient = {0};
+    header_gradient.center[0].percent_q6 = 50 * 64;
+    header_gradient.center[1].percent_q6 = 50 * 64;
+    GradientOffset positions[STYLE_GRADIENT_PARSE_STOP_LIMIT];
     bool positioned[STYLE_GRADIENT_PARSE_STOP_LIMIT];
     uint32_t colors[STYLE_GRADIENT_PARSE_STOP_LIMIT];
+    uint32_t hints = 0;
+    bool lengths = false;
     size_t count = 0;
     bool first_segment = true;
     size_t cursor = 0, start = 0, end = 0;
@@ -2022,114 +2559,120 @@ bool style_parse_gradient(const Stylesheet *sheet, const char *text,
             if (!radial) {
                 if (gradient_side_angle(head, head_length, &angle)) continue;
                 if (gradient_angle_value(head, head_length, &angle)) continue;
-            } else if (gradient_radial_header(
-                           head, head_length, &radial_circle)) {
-                continue;
+            } else {
+                StyleGradient parsed = header_gradient;
+                if (gradient_radial_header(sheet, head, head_length,
+                                           &parsed)) {
+                    header_gradient = parsed;
+                    continue;
+                }
             }
         }
         if (count >= STYLE_GRADIENT_PARSE_STOP_LIMIT) return false;
-        /* Split the stop into <color> and an optional trailing offset.  A
-           segment that is nothing but an offset is a colour interpolation
-           hint, which this pass does not support. */
-        size_t split = segment_length;
-        while (split != 0 && !isspace((unsigned char) segment[split - 1])) {
-            split--;
-        }
-        uint8_t position = 0;
-        bool has_position = false;
+        /* Split the stop into <color> and up to two trailing offsets; a
+           segment that is nothing but an offset is a midpoint. */
         size_t color_length = segment_length;
-        if (split != 0
-            && gradient_stop_position(segment + split,
-                                      segment_length - split, &position)) {
-            has_position = true;
+        GradientOffset offsets[2];
+        unsigned offset_count = 0;
+        while (offset_count < 2u) {
+            size_t split = color_length;
+            unsigned depth = 0;
+            while (split != 0) {
+                char c = segment[split - 1];
+                if (depth == 0 && (isspace((unsigned char) c)
+                                   || (c == ')' && split != color_length)))
+                    break;
+                if (c == ')') depth++;
+                else if (c == '(' && depth != 0) depth--;
+                split--;
+            }
+            if (!gradient_stop_offset(sheet, segment + split,
+                                      color_length - split,
+                                      &offsets[offset_count])) break;
+            offset_count++;
             color_length = split;
             while (color_length != 0
                    && isspace((unsigned char) segment[color_length - 1])) {
                 color_length--;
             }
+            if (color_length == 0) break;
         }
-        uint8_t second_position = 0;
-        bool has_second_position = false;
-        if (has_position) {
-            size_t second_split = color_length;
-            while (second_split != 0
-                   && !isspace((unsigned char) segment[second_split - 1])) {
-                second_split--;
-            }
-            if (second_split != 0
-                && gradient_stop_position(segment + second_split,
-                                          color_length - second_split,
-                                          &second_position)) {
-                has_second_position = true;
-                color_length = second_split;
-                while (color_length != 0
-                       && isspace((unsigned char)
-                                  segment[color_length - 1])) color_length--;
-            }
+        for (unsigned i = 0; i < offset_count; i++)
+            lengths = lengths || offsets[i].pixels != 0;
+        if (color_length == 0) {
+            if (offset_count != 1u || count == 0
+                || (hints & UINT32_C(1) << (count - 1u)) != 0) return false;
+            hints |= UINT32_C(1) << count;
+            colors[count] = 0;
+            positions[count] = offsets[0];
+            positioned[count++] = true;
+            continue;
         }
-        if (color_length == 0) return false;
         uint32_t color = 0;
         uint8_t alpha = 255;
         if (!style_parse_color_with_alpha(sheet, segment, color_length,
                                           &color, &alpha)) {
             return false;
         }
-        colors[count] = ((uint32_t) alpha << 24) | (color & 0x00ffffffu);
-        positions[count] = position;
-        positioned[count] = has_position;
-        count++;
-        if (has_second_position) {
+        /* Two offsets duplicate the complete stop; they were read last to
+           first. */
+        for (unsigned i = offset_count == 2u ? 2u : 1u; i-- != 0;) {
             if (count >= STYLE_GRADIENT_PARSE_STOP_LIMIT) return false;
-            /* Duplicate the complete stop, including its alpha channel. */
-            colors[count] = colors[count - 1u];
-            positions[count] = position;
-            positioned[count] = true;
-            positions[count - 1] = second_position;
-            count++;
+            colors[count] = ((uint32_t) alpha << 24) | (color & 0x00ffffffu);
+            positioned[count] = offset_count != 0;
+            positions[count++] = offset_count != 0
+                ? offsets[i] : (GradientOffset) {0, 0};
         }
     }
-    if (count < 2) return false;
+    if (count < 2 || (hints & UINT32_C(1) << (count - 1u)) != 0) return false;
+    for (size_t i = 1; i + 1 < count; i++)
+        if ((hints & UINT32_C(1) << i) != 0)
+            colors[i] = gradient_halfway(colors[i - 1], colors[i + 1]);
 
     /* Fill in omitted offsets: the ends default to 0% and 100%, interior
        runs are distributed evenly between their bracketing neighbours, and
        the whole list is forced non-decreasing (CSS 'Coloring the Gradient
-       Line'). */
-    if (!positioned[0]) { positions[0] = 0; positioned[0] = true; }
+       Line'). Pixels compare with percentages only once the line's length
+       is known, so a ramp that mixes them is completed when painted. */
+    if (!positioned[0]) positioned[0] = true;
     if (!positioned[count - 1]) {
-        positions[count - 1] = 255;
+        positions[count - 1].position = 255;
         positioned[count - 1] = true;
     }
-    for (size_t i = 1; i + 1 < count; i++) {
+    for (size_t i = 1; !lengths && i + 1 < count; i++) {
         if (positioned[i]) continue;
         size_t next = i + 1;
         while (next < count && !positioned[next]) next++;
-        int low = positions[i - 1];
-        int high = positions[next];
+        int low = positions[i - 1].position;
+        int high = positions[next].position;
         size_t gaps = next - (i - 1);
         for (size_t j = i; j < next; j++) {
-            positions[j] = (uint8_t) (low
+            positions[j].position = (int16_t) (low
                 + (high - low) * (int) (j - (i - 1)) / (int) gaps);
             positioned[j] = true;
         }
         i = next - 1;
     }
-    for (size_t i = 1; i < count; i++) {
-        if (positions[i] < positions[i - 1]) positions[i] = positions[i - 1];
+    for (size_t i = 1; !lengths && i < count; i++) {
+        if (positions[i].position < positions[i - 1].position)
+            positions[i].position = positions[i - 1].position;
     }
 
-    memset(gradient, 0, sizeof(*gradient));
-    gradient->angle = angle
+    *gradient = header_gradient;
+    if (!radial) memset(gradient, 0, sizeof(*gradient));
+    gradient->angle |= angle
         | (radial ? STYLE_GRADIENT_RADIAL : 0)
-        | (radial_circle ? STYLE_GRADIENT_RADIAL_CIRCLE : 0)
         | (repeating ? STYLE_GRADIENT_REPEATING : 0);
+    if (lengths) gradient->flags |= STYLE_GRADIENT_PIXEL_STOPS;
     size_t retained = count < STYLE_GRADIENT_STOP_LIMIT
         ? count : STYLE_GRADIENT_STOP_LIMIT;
     gradient->stop_count = (uint8_t) retained;
     for (size_t i = 0; i < retained; i++) {
-        size_t source = retained == 1 ? 0
-            : i * (count - 1u) / (retained - 1u);
+        size_t source = i * (count - 1u) / (retained - 1u);
         gradient->stop_argb[i] = colors[source];
-        gradient->stop_position[i] = positions[source];
+        gradient->stop_position[i] = positions[source].position;
+        gradient->stop_pixels[i] = positions[source].pixels;
+        if (!positioned[source]) gradient->stop_auto |= (uint8_t) (1u << i);
     }
     return true;
 }
@@ -2137,7 +2680,7 @@ bool style_parse_gradient(const Stylesheet *sheet, const char *text,
 static bool style_length_unit_supported(const char *unit)
 {
     static const char *const units[] = {
-        "px", "em", "rem", "ch", "pt", "pc", "in", "cm", "mm", "q",
+        "px", "em", "rem", "ch", "lh", "pt", "pc", "in", "cm", "mm", "q",
         "vw", "vh", "vi", "vb", "vmin", "vmax",
         "dvw", "dvh", "dvi", "dvb", "dvmin", "dvmax",
         "svw", "svh", "svi", "svb", "svmin", "svmax",
@@ -2353,6 +2896,11 @@ static StylePaintStack *style_paint_storage_prepare_slot(
             capacity = STYLE_PAINT_STACK_BLOCK_COUNT;
         }
         size_t old_capacity = storage->capacity;
+        uint16_t *hashes = budget_realloc(
+            sheet->budget, storage->hashes,
+            capacity * STYLE_PAINT_STACK_BLOCK_SIZE * sizeof(*hashes));
+        if (hashes == NULL) return NULL;
+        storage->hashes = hashes;
         StylePaintStack **blocks = budget_realloc(
             sheet->budget, storage->blocks,
             capacity * sizeof(*blocks));
@@ -2371,8 +2919,22 @@ static StylePaintStack *style_paint_storage_prepare_slot(
     return style_paint_storage_slot(storage, index);
 }
 
+static uint16_t style_paint_stack_hash(const StylePaintStack *stack)
+{
+    uint32_t words[sizeof(*stack) / sizeof(uint32_t)];
+    _Static_assert(sizeof(words) == sizeof(*stack),
+                   "a paint stack is whole words");
+    memcpy(words, stack, sizeof(words));
+    uint32_t hash = 0;
+    for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
+        hash = (hash ^ words[i]) * UINT32_C(0x01000193);
+        hash ^= hash >> 15;
+    }
+    return (uint16_t) (hash ^ hash >> 16);
+}
+
 StylePaintInternResult style_intern_paint_stack(
-    Stylesheet *sheet, const StylePaintStack *stack, uint8_t *id)
+    Stylesheet *sheet, const StylePaintStack *stack, uint16_t *id)
 {
     if (id != NULL) *id = 0;
     if (sheet == NULL || sheet->budget == NULL || stack == NULL
@@ -2380,12 +2942,14 @@ StylePaintInternResult style_intern_paint_stack(
         return STYLE_PAINT_INTERN_INVALID;
     }
     StylePaintStorage *storage = sheet->paint_storage;
+    uint16_t hash = style_paint_stack_hash(stack);
     for (size_t i = 0; storage != NULL && i < storage->count; i++) {
+        if (storage->hashes[i] != hash) continue;
         const StylePaintStack *candidate =
             style_paint_storage_const_slot(storage, i);
         if (candidate != NULL
             && memcmp(candidate, stack, sizeof(*stack)) == 0) {
-            *id = (uint8_t) (i + 1u);
+            *id = (uint16_t) (i + 1u);
             return STYLE_PAINT_INTERN_RETAINED;
         }
     }
@@ -2402,53 +2966,35 @@ StylePaintInternResult style_intern_paint_stack(
         style_paint_storage_prepare_slot(sheet, storage, index);
     if (retained == NULL) return STYLE_PAINT_INTERN_OOM;
     *retained = *stack;
+    storage->hashes[index] = hash;
     storage->count++;
-    *id = (uint8_t) (index + 1u);
+    *id = (uint16_t) (index + 1u);
     return STYLE_PAINT_INTERN_RETAINED;
 }
 
-StylePaintInternResult style_intern_text_shadow(
-    Stylesheet *sheet, const StylePaintStack *source, uint8_t *id)
+bool style_paint_inherits(const StylePaintStack *paint)
+{
+    return paint != NULL
+        && ((paint->components & STYLE_PAINT_COMPONENT_TEXT_SHADOW) != 0
+            || paint->text_stroke_width != 0
+            || paint->text_stroke_color != STYLE_TEXT_STROKE_COLOR_UNSET);
+}
+
+StylePaintInternResult style_intern_inherited_paint(
+    Stylesheet *sheet, const StylePaintStack *source, uint16_t *id)
 {
     if (id != NULL) *id = 0;
-    if (sheet == NULL || sheet->budget == NULL || source == NULL
-        || id == NULL
-        || (source->components & STYLE_PAINT_COMPONENT_TEXT_SHADOW) == 0) {
-        return STYLE_PAINT_INTERN_INVALID;
-    }
-    size_t shadow_bytes = sizeof(source->text_shadows);
-    StylePaintStorage *storage = sheet->paint_storage;
-    for (size_t i = 0; storage != NULL && i < storage->count; i++) {
-        const StylePaintStack *candidate =
-            style_paint_storage_const_slot(storage, i);
-        if (candidate == NULL) continue;
-        if (candidate->components == STYLE_PAINT_COMPONENT_TEXT_SHADOW
-            && candidate->text_shadow_count == source->text_shadow_count
-            && memcmp(candidate->text_shadows, source->text_shadows,
-                      shadow_bytes) == 0) {
-            *id = (uint8_t) (i + 1u);
-            return STYLE_PAINT_INTERN_RETAINED;
-        }
-    }
-    if (storage != NULL && storage->count >= STYLE_PAINT_STACK_LIMIT) {
-        return STYLE_PAINT_INTERN_LIMIT;
-    }
-    if (storage == NULL) {
-        storage = budget_calloc(sheet->budget, 1, sizeof(*storage));
-        if (storage == NULL) return STYLE_PAINT_INTERN_OOM;
-        sheet->paint_storage = storage;
-    }
-    size_t index = storage->count;
-    StylePaintStack *retained =
-        style_paint_storage_prepare_slot(sheet, storage, index);
-    if (retained == NULL) return STYLE_PAINT_INTERN_OOM;
-    memset(retained, 0, sizeof(*retained));
-    retained->components = STYLE_PAINT_COMPONENT_TEXT_SHADOW;
-    retained->text_shadow_count = source->text_shadow_count;
-    memcpy(retained->text_shadows, source->text_shadows, shadow_bytes);
-    storage->count++;
-    *id = (uint8_t) (index + 1u);
-    return STYLE_PAINT_INTERN_RETAINED;
+    if (!style_paint_inherits(source)) return STYLE_PAINT_INTERN_INVALID;
+    StylePaintStack inherited = {
+        .components = source->components & STYLE_PAINT_COMPONENT_TEXT_SHADOW,
+        .text_shadow_count = source->text_shadow_count,
+        .text_stroke_argb = source->text_stroke_argb,
+        .text_stroke_width = source->text_stroke_width,
+        .text_stroke_color = source->text_stroke_color
+    };
+    memcpy(inherited.text_shadows, source->text_shadows,
+           sizeof(inherited.text_shadows));
+    return style_intern_paint_stack(sheet, &inherited, id);
 }
 
 /* A full optional-paint table is a bounded-quality limit, not a stylesheet
@@ -2497,7 +3043,7 @@ bool style_apply_paint_stack(
         if (retained != NULL) *retained = true;
         return true;
     }
-    uint8_t id = 0;
+    uint16_t id = 0;
     StylePaintInternResult result =
         style_intern_paint_stack(sheet, stack, &id);
     if (retained != NULL) {
@@ -2513,7 +3059,7 @@ bool style_apply_paint_stack(
 StylePaintStack style_paint_stack_copy(
     const Stylesheet *sheet, const ComputedStyle *style)
 {
-    uint8_t id = computed_style_paint_stack_id(style);
+    uint16_t id = computed_style_paint_stack_id(style);
     if (sheet == NULL || sheet->paint_storage == NULL
         || id == 0 || id > sheet->paint_storage->count) {
         StylePaintStack result = {0};
@@ -2966,8 +3512,9 @@ static bool style_parse_paint_position_value(
     if (count == 0 || trailing != length) return false;
     if (count <= 2) {
         ComputedStyle parsed = {0};
-        if (!style_parse_background_position(
-                sheet, value, length, &parsed)) return false;
+        uint8_t axes = 0;
+        if (!background_position_axes(
+                sheet, value, length, &parsed, &axes)) return false;
         layer->position_x = parsed.background_position_x;
         layer->position_y = parsed.background_position_y;
         layer->position_edges = 0;
@@ -2982,9 +3529,10 @@ static bool style_parse_paint_position_value(
             | STYLE_PAINT_POSITION_Y_PIXELS);
         if ((parsed.background_size_flags
              & STYLE_BACKGROUND_POSITION_PIXELS) != 0) {
-            layer->position_edges |= STYLE_PAINT_POSITION_X_PIXELS
-                                     | STYLE_PAINT_POSITION_Y_PIXELS;
+            axes = STYLE_PAINT_POSITION_X_PIXELS
+                | STYLE_PAINT_POSITION_Y_PIXELS;
         }
+        layer->position_edges |= axes;
         return true;
     }
 
@@ -3300,15 +3848,9 @@ static void style_parse_background_layer_shorthand_geometry(
         }
     }
     ComputedStyle parsed = {0};
-    if (position_length != 0 && style_parse_background_position(
-            sheet, position, position_length, &parsed)) {
-        layer->position_x = parsed.background_position_x;
-        layer->position_y = parsed.background_position_y;
-        layer->flags = (uint8_t) (
-            layer->flags
-            | (parsed.background_size_flags
-               & STYLE_BACKGROUND_POSITION_PIXELS));
-    }
+    if (position_length != 0)
+        (void) style_parse_paint_position_value(
+            sheet, position, position_length, layer);
     if (strstr(copy, "no-repeat") != NULL) {
         layer->flags |= STYLE_BACKGROUND_NO_REPEAT_X
                         | STYLE_BACKGROUND_NO_REPEAT_Y;
@@ -3474,6 +4016,17 @@ bool style_parse_background_shorthand_image(Stylesheet *sheet,
         style->background_position_y = paint->position_y;
         style->background_fit = paint->fit;
         style->background_size_flags = paint->flags;
+        /* These fields hold one unit for both axes: a lone pixel axis is
+           kept and the other one starts at its edge. */
+        uint8_t axes = paint->position_edges
+            & (STYLE_PAINT_POSITION_X_PIXELS | STYLE_PAINT_POSITION_Y_PIXELS);
+        if (axes != 0) {
+            style->background_size_flags |= STYLE_BACKGROUND_POSITION_PIXELS;
+            if ((axes & STYLE_PAINT_POSITION_X_PIXELS) == 0)
+                style->background_position_x = 0;
+            if ((axes & STYLE_PAINT_POSITION_Y_PIXELS) == 0)
+                style->background_position_y = 0;
+        }
     }
     bool retained = false;
     return style_apply_paint_stack(sheet, style, &stack, &retained)
@@ -3595,9 +4148,10 @@ uint64_t style_parse_margin_box(const Stylesheet *sheet, const char *text,
     while (style_next_top_level_token(text, length, &cursor, &at, &end)) {
         if (count == 4) return 0;
         automatic[count] = style_length_is_auto(sheet, text + at, end - at);
-        values[count] = automatic[count] ? 0 : style_parse_length(
-            sheet, text + at, end - at, INT_MIN, &percentages[count]);
-        if (!automatic[count] && values[count] == INT_MIN) return 0;
+        if (!automatic[count]
+            && !style_parse_margin_length(sheet, text + at, end - at,
+                                          &values[count], &percentages[count]))
+            return 0;
         count++;
     }
     if (count == 0) return 0;
@@ -3759,6 +4313,28 @@ unsigned style_border_line_style(const char *text, size_t length)
     return UINT_MAX;
 }
 
+bool style_parse_border_color(const Stylesheet *sheet, const char *text,
+                              size_t length, uint32_t *color, uint8_t *alpha)
+{
+    /* A variable can hold the keyword; everything else parses without
+       resolving the value here first. */
+    char resolved[STYLE_CUSTOM_RESOLVED_CAPACITY];
+    trim(&text, &length);
+    if (style_parse_color_with_alpha(sheet, text, length, color, alpha))
+        return true;
+    if (length > 4 && span_case_equal(text, 4, "var(")) {
+        if (!style_resolve_value(sheet, text, length, resolved,
+                                 sizeof(resolved), 0)) return false;
+        text = resolved;
+        length = strlen(resolved);
+        trim(&text, &length);
+    }
+    if (!span_case_equal(text, length, "currentcolor")) return false;
+    *color = UINT32_MAX;
+    *alpha = 255;
+    return true;
+}
+
 uint64_t style_parse_border(
     const Stylesheet *sheet, const char *text, size_t length,
     int *width, uint32_t *color, uint8_t *alpha, unsigned *line_style,
@@ -3805,7 +4381,7 @@ uint64_t style_parse_border(
             parsed_style = candidate_style;
             has_style = true;
             recognized = true;
-        } else if (style_parse_color_with_alpha(sheet, text + at, end - at,
+        } else if (style_parse_border_color(sheet, text + at, end - at,
                                    &candidate, &candidate_alpha)) {
             *color = candidate;
             *alpha = candidate_alpha;
@@ -3843,9 +4419,11 @@ bool style_parse_pair_with_auto(const Stylesheet *sheet, const char *text,
            && style_next_top_level_token(text, length, &cursor, &at, &end)) {
         automatic[count] = style_length_is_auto(sheet, text + at, end - at);
         bool percent = false;
-        values[count] = automatic[count] ? 0 : style_parse_length(
-            sheet, text + at, end - at, INT_MIN, &percent);
-        if (!automatic[count] && values[count] == INT_MIN) return false;
+        values[count] = 0;
+        if (!automatic[count]
+            && !style_parse_margin_length(sheet, text + at, end - at,
+                                          &values[count], &percent))
+            return false;
         if (percentages != NULL) percentages[count] = percent;
         count++;
     }
@@ -3915,15 +4493,17 @@ int style_parse_line_height(const Stylesheet *sheet, const char *text,
     return pixels == 0 ? STYLE_LINE_HEIGHT_ZERO : pixels;
 }
 
-bool style_parse_text_decoration_underline(const Stylesheet *sheet,
-                                            const char *text, size_t length,
-                                            bool *underline, bool *inherit)
+bool style_parse_text_decoration_lines(const Stylesheet *sheet,
+                                       const char *text, size_t length,
+                                       bool *underline, bool *struck,
+                                       bool *inherit)
 {
     char resolved[STYLE_CUSTOM_RESOLVED_CAPACITY];
-    if (underline == NULL || inherit == NULL
+    if (underline == NULL || struck == NULL || inherit == NULL
         || !style_resolve_value(sheet, text, length, resolved,
                           sizeof(resolved), 0)) return false;
     *inherit = span_case_equal(resolved, strlen(resolved), "inherit");
+    *struck = false;
     if (*inherit) {
         *underline = false;
         return true;
@@ -3940,6 +4520,8 @@ bool style_parse_text_decoration_underline(const Stylesheet *sheet,
         if (end == at) break;
         if (span_case_equal(resolved + at, end - at, "underline")) {
             saw_underline = true;
+        } else if (span_case_equal(resolved + at, end - at, "line-through")) {
+            *struck = true;
         } else if (span_case_equal(resolved + at, end - at, "none")
                    || span_case_equal(resolved + at, end - at, "initial")
                    || span_case_equal(resolved + at, end - at, "unset")
@@ -3950,7 +4532,7 @@ bool style_parse_text_decoration_underline(const Stylesheet *sheet,
         }
         at = end;
     }
-    if (!saw_underline && !saw_none) return false;
+    if (!saw_underline && !*struck && !saw_none) return false;
     *underline = saw_underline;
     return true;
 }
@@ -4035,6 +4617,7 @@ static bool font_size_keyword(const char *text, size_t length, int *size,
     return true;
 }
 
+/* -1 when the value is not a font size. */
 int style_parse_font_size(const Stylesheet *sheet, const char *text,
                            size_t length, uint8_t *unit,
                            uint8_t *fraction)
@@ -4042,7 +4625,7 @@ int style_parse_font_size(const Stylesheet *sheet, const char *text,
     char value[STYLE_MATH_SOURCE_CAPACITY];
     *unit = FONT_SIZE_UNIT_ABSOLUTE;
     *fraction = 0;
-    if (!style_resolve_value(sheet, text, length, value, sizeof(value), 0)) return 14;
+    if (!style_resolve_value(sheet, text, length, value, sizeof(value), 0)) return -1;
     const char *math = value;
     size_t math_length = strlen(value);
     trim(&math, &math_length);
@@ -4065,7 +4648,7 @@ int style_parse_font_size(const Stylesheet *sheet, const char *text,
             StyleMathParser parser;
             StyleMathCandidate candidate;
             int root = -1;
-            int parsed = 14;
+            int parsed = -1;
             if (style_math_candidate(sheet, math, math_length, &parser,
                                      &candidate, &root, inherited, root_basis,
                                      (inherited + 1) / 2)
@@ -4074,7 +4657,7 @@ int style_parse_font_size(const Stylesheet *sheet, const char *text,
                     candidate.stack_depth, inherited, &parsed)) {
                 return parsed;
             }
-            return 14;
+            return -1;
         }
     }
     int keyword_size = 0;
@@ -4082,7 +4665,7 @@ int style_parse_font_size(const Stylesheet *sheet, const char *text,
         return keyword_size;
     char *end = NULL;
     double number = strtod(value, &end);
-    if (end == value || !isfinite(number) || number < 0.0) return 14;
+    if (end == value || !isfinite(number) || number < 0.0) return -1;
     while (isspace((unsigned char) *end)) end++;
     if (strcmp(end, "%") == 0) {
         if (number > 10000.0) number = 10000.0;
@@ -4105,8 +4688,13 @@ int style_parse_font_size(const Stylesheet *sheet, const char *text,
     else if (strcmp(end, "cm") == 0) number *= 96.0 / 2.54;
     else if (strcmp(end, "mm") == 0) number *= 96.0 / 25.4;
     else if (strcmp(end, "q") == 0) number *= 96.0 / 101.6;
+    else if (*end != '\0' && strcasecmp(end, "px") != 0) {
+        int pixels = style_parse_length(sheet, math, math_length, INT_MIN,
+                                        NULL);
+        return pixels < 0 ? -1 : pixels;
+    }
     int fixed = 0;
-    if (!font_size_pixels_to_fixed(number, &fixed)) return 14;
+    if (!font_size_pixels_to_fixed(number, &fixed)) return -1;
     return style_font_size_from_fixed(fixed, fraction);
 }
 
@@ -4306,7 +4894,7 @@ static bool parse_font_line_height_component(const Stylesheet *sheet,
         return true;
     }
     static const char *fixed_units[] = {
-        "px", "rem", "vw", "vh", "vi", "vb", "dvw", "dvh", "dvi",
+        "px", "rem", "lh", "vw", "vh", "vi", "vb", "dvw", "dvh", "dvi",
         "dvb", "svw", "svh", "svi", "svb", "lvw", "lvh", "lvi",
         "lvb"
     };
@@ -4336,6 +4924,15 @@ bool style_parse_font_weight_component(const char *text, size_t length,
     }
     if (span_case_equal(text, length, "lighter")) {
         *weight = 300;
+        return true;
+    }
+    if (length > 5 && memchr(text, '(', length) != NULL) {
+        /* `clamp(400, var(--weight), 700)`; math clamps to the range. */
+        int64_t thousandths = 0;
+        if (!style_math_resolve_number_thousandths_wide(
+                NULL, text, length, &thousandths)) return false;
+        *weight = thousandths < 1000 ? 1 : thousandths > 1000000 ? 1000
+            : (uint16_t) ((thousandths + 500) / 1000);
         return true;
     }
     double number = 0.0;
@@ -4379,18 +4976,35 @@ static bool select_platform_font_family(const char *text, size_t length,
     if (text == NULL || family == NULL) return false;
     trim(&text, &length);
     if (span_case_equal(text, length, "monospace")
-        || span_case_equal(text, length, "ui-monospace")) {
+        || span_case_equal(text, length, "ui-monospace")
+        || span_case_equal(text, length, "menlo")
+        || span_case_equal(text, length, "monaco")
+        || span_case_equal(text, length, "consolas")
+        || span_case_equal(text, length, "courier")
+        || span_case_equal(text, length, "courier new")
+        || span_case_equal(text, length, "liberation mono")
+        || span_case_equal(text, length, "sfmono-regular")) {
         *family = FONT_MONOSPACE;
         return true;
     }
     if (span_case_equal(text, length, "serif")
-        || span_case_equal(text, length, "ui-serif")) {
+        || span_case_equal(text, length, "ui-serif")
+        || span_case_equal(text, length, "times")
+        || span_case_equal(text, length, "times new roman")
+        || span_case_equal(text, length, "liberation serif")) {
+        *family = FONT_METRIC_SERIF;
+        return true;
+    }
+    if (span_case_equal(text, length, "georgia")
+        || span_case_equal(text, length, "dejavu serif")) {
         *family = FONT_SERIF;
         return true;
     }
     if (span_case_equal(text, length, "arial")
         || span_case_equal(text, length, "helvetica")
         || span_case_equal(text, length, "helvetica neue")
+        || span_case_equal(text, length, "sans-serif")
+        || span_case_equal(text, length, "ui-sans-serif")
         || span_case_equal(text, length, "liberation sans")
         || span_case_equal(text, length, "nimbus sans")
         || span_case_equal(text, length, "nimbus sans l")) {
@@ -4407,10 +5021,30 @@ static bool select_platform_font_family(const char *text, size_t length,
         *family = FONT_SYSTEM_SANS;
         return true;
     }
-    if (span_case_equal(text, length, "sans-serif")
-        || span_case_equal(text, length, "ui-sans-serif")) {
+    if (span_case_equal(text, length, "dejavu sans")) {
         *family = FONT_SANS;
         return true;
+    }
+    return false;
+}
+
+bool style_platform_font_family(const char *text, size_t length,
+                                FontFamily *family)
+{
+    size_t start = 0;
+    for (size_t i = 0; i <= length; i++) {
+        if (i < length && text[i] != ',') continue;
+        const char *name = text + start;
+        size_t name_length = i - start;
+        trim(&name, &name_length);
+        if (name_length >= 2 && (*name == '"' || *name == '\'')
+            && name[name_length - 1] == *name) {
+            name++;
+            name_length -= 2;
+        }
+        if (select_platform_font_family(name, name_length, family))
+            return true;
+        start = i + 1;
     }
     return false;
 }
@@ -4544,6 +5178,25 @@ static bool stylesheet_web_font_slot_named(const Stylesheet *sheet,
     return false;
 }
 
+/* The built-in face an @font-face rule without a downloadable source names. */
+static bool stylesheet_local_font_named(const Stylesheet *sheet,
+                                        const char *name, size_t name_length,
+                                        FontFamily *family)
+{
+    char canonical[STYLE_WEB_FONT_NAME_CAPACITY];
+    if (sheet == NULL || sheet->web_fonts == NULL
+        || sheet->web_fonts->local_count == 0
+        || !style_canonical_font_family_name(name, name_length, canonical))
+        return false;
+    for (size_t i = 0; i < sheet->web_fonts->local_count; i++) {
+        if (strcmp(sheet->web_fonts->locals[i].name, canonical) == 0) {
+            *family = sheet->web_fonts->locals[i].family;
+            return true;
+        }
+    }
+    return false;
+}
+
 static void consider_font_family(const Stylesheet *sheet,
                                  const char *name, size_t name_length,
                                  bool *selected, bool *selected_web,
@@ -4559,7 +5212,8 @@ static void consider_font_family(const Stylesheet *sheet,
         *web_slot = slot;
         return;
     }
-    if (!select_platform_font_family(name, name_length, &platform)) return;
+    if (!stylesheet_local_font_named(sheet, name, name_length, &platform)
+        && !select_platform_font_family(name, name_length, &platform)) return;
     if (!*selected) {
         *selected = true;
         *family = platform;
@@ -4745,10 +5399,7 @@ bool style_parse_font_shorthand(const Stylesheet *sheet, const char *text,
                                   &parsed.font_family)) return false;
     if (parsed.font_size_unit == FONT_SIZE_UNIT_ABSOLUTE) {
         int fixed = computed_style_font_size_fixed(&parsed);
-        if (fixed < 6 * 64) fixed = 6 * 64;
-        if (fixed > STYLE_FONT_MAX_PX * 64) {
-            fixed = STYLE_FONT_MAX_PX * 64;
-        }
+        fixed = style_used_font_size_fixed(fixed);
         parsed.font_size = style_font_size_from_fixed(
             fixed, &parsed.font_size_fraction);
     }
@@ -4950,7 +5601,7 @@ bool style_parse_grid_columns(Stylesheet *sheet, const char *text,
         return false;
     }
     bool simple = strcmp(value, "none") == 0;
-    bool fill = false;
+    bool fill = false, fixed = false;
     StyleLength minimum_column_width = 0;
     const char *repeat = simple ? NULL : strstr(value, "repeat(");
     if (repeat == value) {
@@ -4961,9 +5612,24 @@ bool style_parse_grid_columns(Stylesheet *sheet, const char *text,
             const char *minimum = strstr(argument, "minmax(");
             const char *floor = NULL;
             size_t floor_length = 0;
-            if (minimum != NULL
+            bool ranged = minimum != NULL
                 && grid_minmax_floor(minimum + 7, strlen(minimum + 7),
-                                     &floor, &floor_length)) {
+                                     &floor, &floor_length);
+            if (minimum == NULL) {
+                /* The one repeated size: from the comma to the ")" that
+                   ends repeat(). */
+                size_t length_left = strlen(argument), at = 0, start, end;
+                if (style_next_top_level(argument, length_left, ',', &at,
+                                         &start, &end)
+                    && at < length_left
+                    && argument[length_left - 1u] == ')') {
+                    floor = argument + at;
+                    floor_length = length_left - 1u - at;
+                    trim(&floor, &floor_length);
+                    fixed = true;
+                }
+            }
+            if (ranged || fixed) {
                 /* A percentage or mixed floor (min(100%, 20rem)) stays a
                    tagged StyleLength; layout resolves it against the
                    container's inline size to count the repetitions. */
@@ -4977,12 +5643,13 @@ bool style_parse_grid_columns(Stylesheet *sheet, const char *text,
                     minimum_column_width = parsed;
                 }
             }
+            if (minimum_column_width == 0) fixed = false;
             fill = strncmp(argument, "auto-fill", 9) == 0;
             simple = true;
         }
     }
     if (simple) {
-        computed_style_set_grid_column_count(style, 0);
+        computed_style_set_grid_column_count(style, fixed ? 1u : 0u);
         computed_style_set_grid_auto_fill(style, fill);
         computed_style_set_grid_subgrid_columns(style, false);
         computed_style_set_grid_column_template_id(style, 0);
@@ -5197,15 +5864,37 @@ static bool grid_track_automatic_minimum(const char *text, size_t length)
 }
 
 #define GRID_TRACK_TYPE_PERCENT_FLOOR UINT8_C(0x80)
+#define GRID_TRACK_TYPE_BOUNDED UINT8_C(0x40)
+#define GRID_TRACK_TYPE_FLAGS \
+    (GRID_TRACK_TYPE_PERCENT_FLOOR | GRID_TRACK_TYPE_BOUNDED)
+
+static bool grid_track_is_minmax(const char *text, size_t length)
+{
+    trim(&text, &length);
+    return length > 8 && memcmp(text, "minmax(", 7) == 0
+        && text[length - 1] == ')';
+}
 
 static void grid_store_track(StyleGridTrackTemplate *parsed,
-    uint8_t type, unsigned value, unsigned minimum, bool automatic_minimum)
+    uint8_t type, unsigned value, unsigned minimum, bool automatic_minimum,
+    bool ranged)
 {
     unsigned index = parsed->track_count++;
-    parsed->track_types[index] = type | ((minimum & GRID_TRACK_PERCENT_MINIMUM)
-        ? GRID_TRACK_TYPE_PERCENT_FLOOR : 0);
-    parsed->track_values[index] = value > UINT16_MAX ? UINT16_MAX : (uint16_t) value;
-    parsed->track_minimums[index] = (uint16_t) minimum;
+    bool percent_floor = (minimum & GRID_TRACK_PERCENT_MINIMUM) != 0;
+    unsigned clamped_value = value > UINT16_MAX ? UINT16_MAX : value;
+    unsigned clamped_minimum = percent_floor
+        ? (minimum & ~GRID_TRACK_PERCENT_MINIMUM)
+        : (minimum > UINT16_MAX ? UINT16_MAX : minimum);
+    bool bounded = ranged
+        && ((type == GRID_TRACK_FIXED
+             && (percent_floor || clamped_minimum < clamped_value))
+            || (type == GRID_TRACK_PERCENT
+                && (!percent_floor || clamped_minimum < clamped_value)));
+    parsed->track_types[index] = type
+        | (percent_floor ? GRID_TRACK_TYPE_PERCENT_FLOOR : 0)
+        | (bounded ? GRID_TRACK_TYPE_BOUNDED : 0);
+    parsed->track_values[index] = (uint16_t) clamped_value;
+    parsed->track_minimums[index] = (uint16_t) clamped_minimum;
     if (automatic_minimum)
         parsed->automatic_minimums[index / 8u] |= (uint8_t) (1u << (index % 8u));
 }
@@ -5220,7 +5909,8 @@ static bool grid_append_track(
     if (!style_parse_grid_track(
             sheet, text, length, &type, &value, &minimum)) return false;
     grid_store_track(parsed, type, value, minimum,
-                     grid_track_automatic_minimum(text, length));
+                     grid_track_automatic_minimum(text, length),
+                     grid_track_is_minmax(text, length));
     return true;
 }
 
@@ -5246,8 +5936,10 @@ static bool grid_expand_uniform_repeat(
     if (!style_parse_grid_track(
             sheet, track, track_length, &type, &value, &minimum)) return false;
     bool automatic_minimum = grid_track_automatic_minimum(track, track_length);
+    bool ranged = grid_track_is_minmax(track, track_length);
     for (long i = 0; i < count; i++)
-        grid_store_track(parsed, type, value, minimum, automatic_minimum);
+        grid_store_track(parsed, type, value, minimum, automatic_minimum,
+                         ranged);
     return true;
 }
 
@@ -5788,7 +6480,8 @@ unsigned stylesheet_grid_track_count(
     const StyleGridTrackTemplate *template =
         style_grid_track_template(sheet, container, rows);
     if (template != NULL && !template->subgrid) return template->track_count;
-    if (!rows) return computed_style_grid_column_count(container);
+    if (!rows && !computed_style_grid_repeats_fixed(container))
+        return computed_style_grid_column_count(container);
     return 0;
 }
 
@@ -5800,7 +6493,7 @@ uint8_t stylesheet_grid_track_type(
         style_grid_track_template(sheet, container, rows);
     if (template != NULL && !template->subgrid
         && index < template->track_count)
-        return template->track_types[index] & ~GRID_TRACK_TYPE_PERCENT_FLOOR;
+        return template->track_types[index] & ~GRID_TRACK_TYPE_FLAGS;
     return GRID_TRACK_AUTO;
 }
 
@@ -5840,6 +6533,19 @@ bool stylesheet_grid_track_automatic_minimum(
         && index < template->track_count
         && (template->automatic_minimums[index / 8u]
             & (1u << (index % 8u))) != 0;
+}
+
+/* Whether a track whose ceiling is a length or percentage can be smaller
+   than it, as minmax(0, 640px) or minmax(auto, 50%) can. */
+bool stylesheet_grid_track_bounded(
+    const Stylesheet *sheet, const ComputedStyle *container,
+    bool rows, unsigned index)
+{
+    const StyleGridTrackTemplate *template =
+        style_grid_track_template(sheet, container, rows);
+    return template != NULL && !template->subgrid
+        && index < template->track_count
+        && (template->track_types[index] & GRID_TRACK_TYPE_BOUNDED) != 0;
 }
 
 uint8_t stylesheet_grid_track_line_name(

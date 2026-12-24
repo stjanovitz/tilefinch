@@ -1,0 +1,9 @@
+<!doctype html><meta name=viewport content="width=device-width"><style>body{margin:0;font:14px Arial}.f{height:100%;width:100%}.r{aspect-ratio:1/1;position:relative;display:flex;background:#9cf}.o{width:60px;margin:0 8px 8px 0;float:left;outline:1px solid red}i{position:absolute;width:100%;height:100%;background:#0808}</style>
+<div class=o id=a><div class=f><div class="f r"><i></i></div></div></div>
+<div class=o id=b style="display:flex;flex-wrap:wrap"><div style="width:100%"><div class=f><div class="f r"><i></i></div></div></div></div>
+<div class=o id=c style="display:flex;flex-direction:column"><div style="width:100%"><div class=f><div class="f r"><i></i></div></div></div></div>
+<div class=o id=d style="display:flex"><div style="display:flex;flex-direction:column;width:100%"><div style="display:flex;flex-wrap:wrap;width:100%"><div style="width:100%">text</div><div style="width:100%"><div class=f><div class="f r"><i></i></div></div></div></div></div></div>
+<div class=o id=e style="display:grid"><div><div class=f><div class="f r"><i></i></div></div></div></div>
+<div class=o id=g style="display:flex"><div style="width:100%"><div class=f><div class="f r"><i></i></div></div></div></div>
+<div class=o id=h style="display:flex;flex-direction:column"><div style="flex:1 1 auto;width:100%"><div class="f r"><i></i></div></div></div>
+<script>R=[].map.call(document.querySelectorAll('.o'),function(e){var r=e.querySelector('.r').getBoundingClientRect();return e.id+':'+Math.round(e.getBoundingClientRect().height)+'/'+Math.round(r.width)+'x'+Math.round(r.height)}).join(' ')</script>

@@ -977,6 +977,13 @@ TILEFINCH_OUT_OF_LINE void psp_loop_media_validation(
             psp_media_duration_us(&browser->media);
         psp_media_stability_schedule_seeks(
             app, stability_elapsed_us, duration_us);
+        /* The soak replays its one video, so the choice of what follows,
+           which that video's own suggestions offer, goes. */
+        if (youtube_playlist_suggested(browser->media.playlist)) {
+            youtube_playlist_destroy(browser->media.playlist);
+            browser->media.playlist = NULL;
+            browser->media.ui_presentation.queue_active = false;
+        }
         /* Loop the way a viewer restarts a finished video: Play at the end,
            which rewinds to 0:00 and keeps playing. A clip of 30 s or more
            makes that rewind a full backend reopen, whose resume state is

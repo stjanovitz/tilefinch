@@ -480,8 +480,8 @@ static bool anchor_rect_from_node(const LayoutContext *context,
     if (box == NULL) return false;
     int x = box->x;
     int y = box->y;
-    for (lxb_dom_node_t *anc = anchor_node->parent;
-         anc != NULL && anc != cb_node; anc = anc->parent) {
+    for (lxb_dom_node_t *anc = document_flat_parent(anchor_node);
+         anc != NULL && anc != cb_node; anc = document_flat_parent(anc)) {
         if (anc->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
         const LayoutNodeBox *anc_box = layout_box_for_node(context->layout, anc);
         if (anc_box != NULL) {
@@ -1278,6 +1278,49 @@ static void anchor_attempt_rollback(LayoutContext *context,
         table->job_count = attempt->anchor_jobs;
 }
 
+bool layout_measure_block(LayoutContext *context, const FlatItem *item,
+                          lxb_dom_node_t *container, int x, int y, int width,
+                          int containing_height, bool assigned_width,
+                          const PositionedBox *positioned_box, int limit,
+                          int *height)
+{
+    /* One level only: a measurement inside a measurement would double the
+       work at every nesting level. */
+    if (context->measuring || context->preview_truncated || limit <= 0)
+        return false;
+    LayoutDocument *layout = context->layout;
+    struct LayoutPreviewThrough *through = layout->preview_through;
+    bool inexact = layout->preview_inexact, moved = layout->preview_moved;
+    int moved_top = layout->preview_moved_top;
+    int preview_limit = context->preview_y_limit;
+    bool preview_through = context->preview_through;
+    AnchorAttempt attempt;
+    anchor_attempt_begin(context, &attempt);
+    layout->preview_through = NULL;
+    context->measuring = true;
+    context->preview_through = true;
+    context->preview_y_limit = layout_add_coordinate(y, limit);
+    int bottom = y;
+    bool ok = item->anonymous_text
+        ? layout_anonymous_text(context, item, container, x, y, width, &bottom)
+        : layout_block(context, item->node, &item->parent_style, x, y, width,
+                       containing_height, assigned_width, positioned_box,
+                       &bottom);
+    bool whole = !context->preview_truncated;
+    anchor_attempt_rollback(context, &attempt);
+    context->measuring = false;
+    context->preview_truncated = false;
+    context->preview_through = preview_through;
+    context->preview_y_limit = preview_limit;
+    layout->preview_through = through;
+    layout->preview_inexact = inexact;
+    layout->preview_moved = moved;
+    layout->preview_moved_top = moved_top;
+    if (!ok) return false;
+    *height = whole ? bottom - y : limit;
+    return true;
+}
+
 /* Paints nothing and takes no input from the boxes laid out since
    `attempt` began. */
 static void anchor_hide_attempt(LayoutContext *context,
@@ -1440,8 +1483,8 @@ static bool anchor_is_visible_in_ancestors(const LayoutContext *context,
        up; the viewport pinning of a fixed subtree moves the anchor and
        its clipping ancestors alike. */
     int64_t ax0 = box->x, ay0 = box->y;
-    for (lxb_dom_node_t *anc = anchor->node->parent;
-         anc != NULL && anc != cb_node; anc = anc->parent) {
+    for (lxb_dom_node_t *anc = document_flat_parent(anchor->node);
+         anc != NULL && anc != cb_node; anc = document_flat_parent(anc)) {
         /* Their overflow is the viewport's, which does not hide. */
         if (anc->type != LXB_DOM_NODE_TYPE_ELEMENT
             || document_node_is_tag(anc, LXB_TAG_BODY)
@@ -1472,8 +1515,9 @@ static TILEFINCH_OUT_OF_LINE void anchor_job_parent_style(
     lxb_dom_node_t *chain[LAYOUT_ANCHOR_CHAIN_LIMIT];
     size_t count = 0;
     bool host_in_chain = false;
-    for (lxb_dom_node_t *at = job->node->parent;
-         at != NULL && count < LAYOUT_ANCHOR_CHAIN_LIMIT; at = at->parent) {
+    for (lxb_dom_node_t *at = document_flat_parent(job->node);
+         at != NULL && count < LAYOUT_ANCHOR_CHAIN_LIMIT;
+         at = document_flat_parent(at)) {
         if (at->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
         if (at == job->host) host_in_chain = true;
         chain[count++] = at;
@@ -1735,6 +1779,8 @@ static TILEFINCH_OUT_OF_LINE bool anchor_run_job(
                 : 0;
             int score = area.active && !has_default ? 0
                 : layout_clamp_coordinate((int64_t) span - start - end);
+            /* An area has no negative size: overfull options tie. */
+            if (score < 0) score = 0;
             /* Stable descending order, preserving author order on ties. */
             size_t j = c;
             while (j > 0 && order_score[j - 1u] < score) {

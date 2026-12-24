@@ -481,10 +481,15 @@ preview image; that does not mean the video can play.
   videos can offer WebVTT captions or subtitles in the same picker. A track
   marked as the default by the page starts automatically. Text uses the
   player's caption style, not the website's fonts or cue positioning.
-- Triangle opens the chapter, audio and subtitle picker when available, with
-  Chapters first, followed by Audio and Subtitles. Use L/R to change
-  category, Up/Down to choose an entry, and Cross to select it; Circle
-  dismisses the picker.
+- Triangle opens the picker, whose categories are **Chapters**, **Audio**,
+  **Subtitles**, **Video** and **Queue**; it shows those the video has. Use
+  L/R to change category, Up/Down to choose an entry, and Cross to select it;
+  Circle dismisses the picker.
+- **Video**, for YouTube videos that are not live, chooses **360p**, **240p**
+  or **Audio-only** and marks the one in use. The video reopens at the same
+  position. The choice lasts for that video; the next one follows
+  **Menu → Settings → Video**. **360p** is missing when this PSP cannot play it,
+  or once it turns out that the video has only 240p.
 - Videos with chapters show chapter ticks on the timeline and the current
   chapter's name above it. Scrubbing previews the chapter name; choosing a
   chapter seeks directly to its start.
@@ -691,8 +696,16 @@ a video, and Circle closes playback. Triangle opens **Queue**, which shows
 the playing video and its playlist position above the next five entries,
 with the next video selected. Square turns **Automatic next** on or off (it
 starts Off). L/R switch to the other player menus, and Circle returns to
-playback. After the final video, Queue offers replaying it, returning to the
-previous video, or going back to the playlist.
+playback. When a video ends and **Automatic next** is off, Queue opens by
+itself and waits for you to choose. After the final video, it offers
+replaying it, returning to the previous video, or going back to the playlist.
+
+**A video you play from its own page has a queue too**: the **Up next**
+videos of that page, without its playlists and scheduled broadcasts. Queue
+opens when the video ends, and Triangle then L/R reaches it earlier. Nothing
+plays until you choose it or turn on **Automatic next**, and L/R keep seeking
+a minute. The list is there when the video starts within two minutes of its
+page loading; a video played straight from search results has none.
 
 A video that fails offers **Retry**, R to **Skip**, or Circle to **Cancel**
 when those actions are available; Tilefinch never skips a failed video by

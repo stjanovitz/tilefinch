@@ -25,7 +25,8 @@ mark hook
 tap-live circle
 wait-live 120
 stick-live 18 left
-stick-live 9 down
+# The composer's text field is 149-173 px down the screen, from x 67.
+stick-live 5 down
 wait-live 15
 tap-live cross
 wait-live 300

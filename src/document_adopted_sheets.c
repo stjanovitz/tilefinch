@@ -209,6 +209,7 @@ typedef struct DocumentCssomSheet {
     size_t length, capacity;
     uint32_t revision;
     bool active;
+    bool disabled;
 } DocumentCssomSheet;
 
 struct DocumentCssomSheets {
@@ -231,6 +232,93 @@ static DocumentCssomSheet *cssom_find(const lxb_dom_node_t *node)
 
 const char *document_cssom_sheet_text(const lxb_dom_node_t *node,
                                      size_t *length)
+{
+    if (document_cssom_sheet_disabled(node)) {
+        if (length != NULL) *length = 0;
+        return "";
+    }
+    return document_cssom_sheet_edited_text(node, length);
+}
+
+bool document_cssom_sheet_disabled(const lxb_dom_node_t *node)
+{
+    const DocumentCssomSheet *entry = cssom_find(node);
+    return entry != NULL && entry->disabled;
+}
+
+/* An entry with no edited text yet, and the registry when it is the first. */
+static DocumentCssomSheet *cssom_entry_add(PocDocument *document,
+                                           lxb_dom_node_t *node)
+{
+    struct DocumentCssomSheets *registry = document->cssom_sheets;
+    if (registry != NULL && registry->count == DOCUMENT_CSSOM_SHEET_LIMIT)
+        return NULL;
+    BudgetAllocationOwner previous = document_allocation_owner_enter(document);
+    DocumentCssomSheet *entry = budget_calloc(
+        document->budget, 1, sizeof(*entry));
+    if (entry != NULL && registry == NULL) {
+        registry = budget_calloc(document->budget, 1, sizeof(*registry));
+        if (registry != NULL) registry->budget = document->budget;
+        if (registry == NULL
+            || !document_cssom_registry_attach(document, registry)) {
+            budget_free(document->budget, registry);
+            budget_free(document->budget, entry);
+            entry = NULL;
+        } else {
+            document->cssom_sheets = registry;
+        }
+    }
+    document_allocation_owner_leave(document, previous);
+    if (entry == NULL) return NULL;
+    entry->node = node;
+    entry->next = registry->head;
+    registry->head = entry;
+    registry->count++;
+    return entry;
+}
+
+bool document_cssom_sheet_set_disabled(PocDocument *document,
+                                       lxb_dom_node_t *node, bool disabled,
+                                       bool constructed, bool *active)
+{
+    if (active != NULL) *active = false;
+    if (document == NULL || document->budget == NULL || node == NULL
+        || document->html == NULL
+        || node->owner_document != &document->html->dom_document
+        || node->type != LXB_DOM_NODE_TYPE_ELEMENT
+        || (node->local_name != LXB_TAG_STYLE
+            && node->local_name != LXB_TAG_LINK)) return false;
+    DocumentCssomSheet *entry = cssom_find(node);
+    if ((entry != NULL && entry->disabled) == disabled) return true;
+    if (entry == NULL) entry = cssom_entry_add(document, node);
+    if (entry == NULL) return false;
+    /* A new revision of a constructed sheet: its parsed form is stale. */
+    if (constructed) {
+        if (!document_constructed_sheet_note_text(document, node,
+                                                  entry->length, active))
+            return false;
+    } else if (active != NULL) {
+        *active = node_connected(node);
+    }
+    entry->disabled = disabled;
+    return true;
+}
+
+void document_cssom_enable_subtree(PocDocument *document,
+                                   const lxb_dom_node_t *root)
+{
+    if (document == NULL || document->cssom_sheets == NULL || root == NULL)
+        return;
+    size_t visited = 0;
+    for (DocumentCssomSheet *entry = document->cssom_sheets->head;
+         entry != NULL && visited++ < DOCUMENT_CSSOM_SHEET_LIMIT;
+         entry = entry->next)
+        if (entry->disabled && node_inside(entry->node, root))
+            entry->disabled = false;
+}
+
+const char *document_cssom_sheet_edited_text(const lxb_dom_node_t *node,
+                                             size_t *length)
 {
     DocumentCssomSheet *entry = cssom_find(node);
     if (length != NULL) *length = entry != NULL && entry->active
@@ -347,6 +435,7 @@ void document_cssom_sheet_reset(const lxb_dom_node_t *node)
     registry->bytes -= entry->length;
     entry->length = 0;
     entry->active = false;
+    entry->disabled = false;
     entry->revision++;
 }
 

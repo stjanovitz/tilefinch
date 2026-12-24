@@ -553,6 +553,15 @@ static bool test_visual_publication_cooperate(void *opaque,
     return true;
 }
 
+static size_t test_drawn_pictures(const LayoutDocument *layout)
+{
+    size_t drawn = 0;
+    for (size_t i = 0; i < layout->count; i++)
+        if (layout->commands[i].type == DRAW_IMAGE
+            && layout->commands[i].image != NULL) drawn++;
+    return drawn;
+}
+
 static int test_fixed_image_publication(void)
 {
     ImageResource previous[3] = {{0}}, replacement[2] = {{0}};
@@ -653,7 +662,7 @@ static int test_fixed_image_publication(void)
     CHECK(mkdtemp(replay) != NULL);
     for (size_t i = 0; i < 4; i++) {
         char url[128], file[256];
-        snprintf(url, sizeof(url), "https://i.ytimg.com/vi/%s/mqdefault.jpg", ids[i]);
+        snprintf(url, sizeof(url), "https://i.ytimg.com/vi/%s/default.jpg", ids[i]);
         snprintf(file, sizeof(file), "%s/%04zu.body", replay, i);
         FILE *body = fopen(file, "wb");
         CHECK(body != NULL && fwrite(png, 1, bytes, body) == bytes && fclose(body) == 0);
@@ -741,7 +750,9 @@ static int test_fixed_image_publication(void)
     }
     CHECK(nav->performance.background_images_loaded > 0);
     CHECK(nav->performance.background_image_relayouts == 0);
+    /* Alt text may take several lines: count each picture once. */
     size_t retired_alt = 0;
+    const void *retired_node = NULL;
     for (size_t i = 0; i < nav->page.layout.count; i++) {
         const DrawCommand *command = &nav->page.layout.commands[i];
         if (command->type == DRAW_TEXT && (command->radius & LAYOUT_TEXT_IMAGE_ALT) != 0) {
@@ -749,7 +760,8 @@ static int test_fixed_image_publication(void)
                     (lxb_dom_node_t *) command->image))) {
                 CHECK(command->opacity_scale == 0
                     && (command->radius & LAYOUT_TEXT_FIND_EXCLUDED) != 0);
-                retired_alt++;
+                if (command->image != retired_node) retired_alt++;
+                retired_node = command->image;
             } else CHECK(command->opacity_scale != 0);
         }
     }
@@ -768,16 +780,70 @@ static int test_fixed_image_publication(void)
     size_t reference_count = 0;
     const uint16_t *reference = browser_engine_framebuffer(engine, &reference_count);
     CHECK(reference_count == count && actual == frame_checksum(reference, reference_count));
+    /* A further element of a picture the page already holds loads nothing,
+       yet has to be drawn: queued pictures in turn, then masks. */
+    static const char repeated_html[] =
+        "<!doctype html><title>Repeated picture</title>"
+        "<img id=r1 width=32 height=32 src='https://i.ytimg.com/vi/TFTEST00001/default.jpg'>"
+        "<img id=r2 width=32 height=32 src='https://i.ytimg.com/vi/TFTEST00001/default.jpg'>"
+        "<img id=r3 width=32 height=32 src='https://i.ytimg.com/vi/TFTEST00001/default.jpg'>"
+        "<div id=m1 style='width:24px;height:24px;background:red;mask-image:url(https://i.ytimg.com/vi/TFTEST00002/default.jpg)'></div>"
+        "<div id=m2 style='width:24px;height:24px;background:blue;mask-image:url(https://i.ytimg.com/vi/TFTEST00002/default.jpg)'></div>";
+    fetch_trace_end();
+    CHECK(fetch_trace_replay_begin_response_keyed(replay, error, sizeof(error)));
+    nav->external_resources_enabled = false;
+    CHECK(browser_engine_commit_html(engine, "https://i.ytimg.com/fixture/",
+        repeated_html, sizeof(repeated_html) - 1u, true));
+    nav = browser_engine_navigation(engine);
+    navigation_enable_external_resources(nav, 16, 2u * MIB, 512u * 1024u,
+        24, 4u * MIB, MIB, 4u * MIB, 1000);
+    nav->page.resource_scheduler = fetch_scheduler_create_in_domain(nav->page.fetch_domain, 4, 4u * MIB);
+    nav->page.deferred_image_targets = budget_calloc_category(nav->budget,
+        BUDGET_CATEGORY_RESOURCE, 3, sizeof(ImagePriorityTarget));
+    CHECK(nav->page.resource_scheduler != NULL && nav->page.deferred_image_targets != NULL);
+    for (size_t i = 0; i < 3; i++) {
+        char id[3] = {'r', (char) ('1' + i), '\0'};
+        nav->page.deferred_image_targets[i] = (ImagePriorityTarget) {
+            .node = test_reader_find_id(lxb_dom_interface_node(nav->page.document.html), id),
+            .kind = IMAGE_PRIORITY_KIND_DOCUMENT};
+        CHECK(nav->page.deferred_image_targets[i].node != NULL);
+    }
+    nav->page.deferred_image_count = 3;
+    nav->page.image_continuation_pending = true;
+    for (unsigned tick = 0; nav->page.image_continuation_pending && tick < 256; tick++)
+        CHECK(navigation_run_deferred_image_work(nav));
+    CHECK(!nav->page.image_continuation_pending && nav->page.images.count == 3
+        && nav->page.images.stats.loaded == 1);
+    CHECK(test_drawn_pictures(&nav->page.layout) == 3);
+    for (size_t batch = 0; batch < 2; batch++) {
+        char id[3] = {'m', (char) ('1' + batch), '\0'};
+        lxb_dom_node_t *node = test_reader_find_id(
+            lxb_dom_interface_node(nav->page.document.html), id);
+        CHECK(node != NULL);
+        ComputedStyle mask_style = style_for_node(&nav->page.stylesheet, node, NULL);
+        nav->page.visual_batch_targets = budget_calloc(nav->budget, 1, sizeof(ImagePriorityTarget));
+        CHECK(mask_style.mask_image != NULL && nav->page.visual_batch_targets != NULL);
+        nav->page.visual_batch_targets[0] = (ImagePriorityTarget) {
+            .node = node, .source = mask_style.mask_image,
+            .kind = IMAGE_PRIORITY_KIND_MASK};
+        nav->page.visual_batch_count = 1;
+        for (unsigned tick = 0; tick < 4 && (nav->page.visual_batch_targets != NULL
+                 || nav->page.visual_image_publication_pending); tick++)
+            CHECK(navigation_run_background_resources(nav) == NAVIGATION_BACKGROUND_WORK_SUCCESS);
+    }
+    CHECK(nav->page.images.count == 5 && nav->page.images.stats.loaded == 2);
+    CHECK(test_drawn_pictures(&nav->page.layout) == 5);
+    CHECK(browser_engine_render_frame(engine, NULL));
     /* Intrinsic/block masks still need flow. Interrupt their
        publication before and during flow, including table growth with an
        already-retained image, and prove a later idle retry paints exactly. */
     static const char visual_html[] =
         "<!doctype html><title>Visual publication</title><h1>Icons</h1>"
-        "<img id=kept width=32 height=32 src='https://i.ytimg.com/vi/TFTEST00001/mqdefault.jpg'>"
-        "<img id=next width=32 height=32 alt='Next image' src='https://i.ytimg.com/vi/TFTEST00004/mqdefault.jpg'>"
-        "<div id=m1 style='width:24px;height:24px;background:red;mask-image:url(https://i.ytimg.com/vi/TFTEST00002/mqdefault.jpg)'></div>"
-        "<div id=m2 style='width:24px;height:24px;background:blue;mask-image:url(https://i.ytimg.com/vi/TFTEST00003/mqdefault.jpg)'></div>"
-        "<div id=m3 style='width:24px;height:24px;background:green;mask-image:url(https://i.ytimg.com/vi/TFTEST00004/mqdefault.jpg)'></div>";
+        "<img id=kept width=32 height=32 src='https://i.ytimg.com/vi/TFTEST00001/default.jpg'>"
+        "<img id=next width=32 height=32 alt='Next image' src='https://i.ytimg.com/vi/TFTEST00004/default.jpg'>"
+        "<div id=m1 style='width:24px;height:24px;background:red;mask-image:url(https://i.ytimg.com/vi/TFTEST00002/default.jpg)'></div>"
+        "<div id=m2 style='width:24px;height:24px;background:blue;mask-image:url(https://i.ytimg.com/vi/TFTEST00003/default.jpg)'></div>"
+        "<div id=m3 style='width:24px;height:24px;background:green;mask-image:url(https://i.ytimg.com/vi/TFTEST00004/default.jpg)'></div>";
     for (unsigned mode = 0; mode < 4; mode++) {
         fetch_trace_end();
         CHECK(fetch_trace_replay_begin_response_keyed(replay, error, sizeof(error)));
@@ -878,9 +944,9 @@ static int test_fixed_image_publication(void)
        keep the incumbent commands and match a fresh full-flow raster. */
     static const char fixed_mask_html[] =
         "<!doctype html><title>Fixed inline icons</title><p>Before "
-        "<span id=m1 style='display:inline-block;width:24px;height:24px;background:red;mask-size:100% 100%;mask-image:url(https://i.ytimg.com/vi/TFTEST00002/mqdefault.jpg)'></span>"
-        "<span id=m2 style='display:inline-block;width:24px;height:24px;background:blue;mask-image:url(https://i.ytimg.com/vi/TFTEST00003/mqdefault.jpg)'></span>"
-        "<span id=m3 style='display:inline-block;width:24px;height:24px;background:green;mask-size:100% 100%;mask-image:url(https://i.ytimg.com/vi/TFTEST00004/mqdefault.jpg)'></span> after</p>";
+        "<span id=m1 style='display:inline-block;width:24px;height:24px;background:red;mask-size:100% 100%;mask-image:url(https://i.ytimg.com/vi/TFTEST00002/default.jpg)'></span>"
+        "<span id=m2 style='display:inline-block;width:24px;height:24px;background:blue;mask-image:url(https://i.ytimg.com/vi/TFTEST00003/default.jpg)'></span>"
+        "<span id=m3 style='display:inline-block;width:24px;height:24px;background:green;mask-size:100% 100%;mask-image:url(https://i.ytimg.com/vi/TFTEST00004/default.jpg)'></span> after</p>";
     for (unsigned cancel = 0; cancel < 2; cancel++) {
         fetch_trace_end();
         CHECK(fetch_trace_replay_begin_response_keyed(replay, error, sizeof(error)));
@@ -4198,7 +4264,7 @@ static int test_reader_presentation_adapter(void)
               css, sizeof(css), adapter, sizeof(adapter))
           && strcmp(adapter, "reader-content-shape") == 0
           && strstr(css, "font-size:125%") != NULL
-          && strstr(css, "font-family:serif") != NULL
+          && strstr(css, "font-family:Georgia,serif") != NULL
           && strstr(css, "data-tilefinch-reader-root") != NULL
           && strstr(css, "body:not([data-tilefinch-reader-kind])") == NULL
           && strstr(css, "background:#f7f3ea!important") != NULL
@@ -5901,7 +5967,7 @@ static int test_declared_media_card_recovery(void)
     CHECK(test_reader_text_command(
               &navigation->page.layout, "Fixture title") != NULL
           && test_reader_text_command(
-                 &navigation->page.layout, "PT1M") != NULL);
+                 &navigation->page.layout, "1:00") != NULL);
     static const char blocked_csp[] =
         "content-security-policy: media-src 'none'\n";
     navigation = browser_engine_navigation(engine);
@@ -10251,7 +10317,7 @@ static int test_youtube_recent_history(void)
             "{\"videoRenderer\":{\"videoId\":\"TFTEST00004\",\"title\":{\"simpleText\":\"Older video\"}}}]}",
             lane == 6 ? "true" : "false", lane == 1 || lane == 9 ? "TFTEST00001" : "TFTEST00002",
             lane == 1 || lane == 9 ? "TFTEST00001" : "TFTEST00002",
-            lane == 9 ? "0" : lane == 4 || lane == 7 ? "\"invalid\"" : "75",
+            lane == 9 ? "0" : lane == 4 || lane == 7 ? "\"invalid\"" : lane == 0 ? "4530" : "75",
             lane == 9 ? 0u : lane == 4 ? 101u : 30u);
         CHECK(written > 0 && (size_t) written < sizeof(history));
         const char *body = lane == 2 ? "{\"responseContext\":{\"mainAppWebResponseContext\":{\"loggedOut\":false}},\"contents\":[]}"
@@ -10294,8 +10360,8 @@ static int test_youtube_recent_history(void)
         CHECK(document.result_count == (extra ? 2u : 1u));
         CHECK((strstr(document.html, "id=yt-recent-video") != NULL) == extra);
         if (lane == 0) {
-            CHECK(strstr(document.html, "Continue from 1:15") != NULL);
-            CHECK(strstr(document.html, "watch?v=TFTEST00002&amp;t=75") != NULL);
+            CHECK(strstr(document.html, "Continue from 1:15:30") != NULL);
+            CHECK(strstr(document.html, "watch?v=TFTEST00002&amp;t=4530") != NULL);
             CHECK(strstr(document.html, "30 percent watched") != NULL);
         } else if (lane == 7) {
             CHECK(strstr(document.html, "30% watched") != NULL

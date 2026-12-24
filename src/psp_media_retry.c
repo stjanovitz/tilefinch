@@ -1,9 +1,12 @@
 #include "psp_media_session_internal.h"
+#include "media_backend_psp_policy.h"
 #include <string.h>
 
 #ifndef __PSP__
 /* The host lifecycle test supplies the firmware ownership seam. */
 extern bool media_psp_backend_quarantined(void);
+extern bool media_psp_backend_wide_program_rejected(void);
+extern int media_psp_backend_wide_program(void);
 #endif
 
 void psp_media_clear_resolved_stream(PspMediaSession *media)
@@ -19,6 +22,7 @@ void psp_media_clear_resolved_stream(PspMediaSession *media)
        Avoid repeatedly clearing both label arrays on pending resolver pumps. */
     media->ui_presentation.audio_track_count = 0;
     media->ui_presentation.subtitle_track_count = 0;
+    media->ui_presentation.video_choice_count = 0;
     media->ui_presentation.selected_audio_track = -1;
     media->ui_presentation.selected_subtitle_track = -1;
 }
@@ -62,6 +66,45 @@ void psp_media_request_track_reopen(PspMediaSession *media)
         .audio_only = media->audio_only
     }, "track-switch-open");
     psp_ui_media_set_resolving(&media->ui, "Switching audio");
+}
+
+/* Offer the renditions this YouTube video can be reopened with. 360p is left
+   out when this PSP refused or disabled it, and when it was asked for and the
+   video turned out to have nothing above 240p. */
+void psp_media_publish_video_choices(PspMediaSession *media)
+{
+    PspUiMediaPresentation *p = &media->ui_presentation;
+    bool wide = psp_media_admitted_quality(BROWSER_YOUTUBE_QUALITY_360P,
+        media_psp_backend_wide_program_rejected(),
+        psp_media_wide_program_enabled(media_psp_backend_wide_program()))
+            == BROWSER_YOUTUBE_QUALITY_360P;
+    int shorter = media->stream.width < media->stream.height
+        ? media->stream.width : media->stream.height;
+    if (media->requested_quality == BROWSER_YOUTUBE_QUALITY_360P
+        && !media->audio_only && shorter > 0 && shorter <= 240) wide = false;
+    p->selected_video = media->audio_only ? PSP_UI_MEDIA_VIDEO_AUDIO_ONLY
+        : wide && media->requested_quality == BROWSER_YOUTUBE_QUALITY_360P
+            ? PSP_UI_MEDIA_VIDEO_360P : PSP_UI_MEDIA_VIDEO_240P;
+    p->video_choice_count = media->offline_source || media->page_source
+            || media->stream.live_hls || !youtube_watch_url_supported(media->source)
+        ? 0u : (uint8_t) (PSP_UI_MEDIA_VIDEO_CHOICES - !wide);
+}
+
+/* Reopen this video at another rendition, where it is. The profile keeps
+   its own choice for the next video. */
+void psp_media_select_video(PspMediaSession *media, unsigned choice)
+{
+    const PspUiMediaPresentation *p = &media->ui_presentation;
+    if (p->video_choice_count == 0 || choice == p->selected_video) return;
+    media->audio_only = choice == PSP_UI_MEDIA_VIDEO_AUDIO_ONLY;
+    if (!media->audio_only)
+        media->requested_quality = choice == PSP_UI_MEDIA_VIDEO_360P
+            ? BROWSER_YOUTUBE_QUALITY_360P : BROWSER_YOUTUBE_QUALITY_240P;
+    media->quality_fallback_attempted = false;
+    psp_media_request_track_reopen(media);
+    if (!media->ui.failed)
+        psp_ui_media_set_resolving(&media->ui,
+            psp_media_resolving_title(media, "Opening video"));
 }
 
 void psp_media_request_user_retry(PspMediaSession *media)

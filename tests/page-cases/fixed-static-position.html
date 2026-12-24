@@ -1,0 +1,3 @@
+<!doctype html><meta name=viewport content="width=device-width"><style>body{margin:5px;font:16px/20px Arial}.f{position:fixed;background:#cde}</style>
+<p>First line</p><div class=f id=a style="right:10px">No top</div><p>Second <span class=f id=b>inline</span></p><div class=f id=c style="right:100px;bottom:10px">Bottom</div><div style="text-align:center"><div class=f id=d>Centered parent</div><p>Third</p></div><div style="height:900px"></div><div class=f id=e>Far below</div><div class=f id=g style="margin-top:-800px;left:200px">Pulled up</div>
+<script>addEventListener('load',function(){window.R="abcdeg".split("").map(function(i){var r=document.getElementById(i).getBoundingClientRect();return i+" = "+[r.left,r.top,r.width,r.height].map(Math.round)}).join("\n")})</script>

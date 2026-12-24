@@ -110,9 +110,7 @@ static bool lite_html_playlist_row(YoutubeLiteHtml *html,
     return youtube_lite_html_format(html, "<div class=result-row><a class=card href=\""
             "https://www.youtube.com/playlist?list=%s\"><span class=thumb-wrap>",
             record->playlist_id)
-        && (record->id[0] == '\0' || youtube_lite_html_format(html,
-            "<img class=thumb src=\"https://i.ytimg.com/vi/%s/mqdefault.jpg\" "
-            "width=160 height=90 loading=lazy alt=\"\">", record->id))
+        && (record->id[0] == '\0' || lite_html_thumbnail(html, record->id))
         && youtube_lite_html_ui_markup(html, "<span class=duration>{{Playlist}}</span></span>"
             "<span class=info><span class=title>")
         && youtube_lite_html_escape(html, record->title)

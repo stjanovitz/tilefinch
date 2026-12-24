@@ -171,6 +171,10 @@ JSValue js_dom_parse_color(JSContext *context,
    fragment builder; 64KB rejected the larger sections and
    left pages expanded.  Budget accounting still bounds the memory. */
 #define DOM_INNER_HTML_LIMIT (256u * 1024u)
+/* What innerHTML and outerHTML may read back. Application frameworks read a
+   whole server-rendered page once; the page Budget and the JS heap still
+   refuse what does not fit. */
+#define DOM_INNER_HTML_READ_LIMIT (2u * 1024u * 1024u)
 #define DOM_MUTATION_BATCH_LIMIT 128u
 #define DOM_SCROLL_INTENT_LIMIT 16u
 #define SCRIPT_DEFAULT_SLOW_DEPENDENCY_US UINT64_C(16000)
@@ -1025,6 +1029,11 @@ typedef struct DomBridge {
     uint16_t node_reclaim_gc_skip;
     uint16_t node_reclaim_gc_backoff;
     uint16_t node_wrapper_sweep_cursor;
+    /* js_dom_bridge_reclaim_detached: the document bytes and allocations at
+       which it next looks for dropped trees; 0 before its first call. */
+    size_t detached_reclaim_at;
+    size_t detached_reclaim_allocations;
+    bool detached_state_held;
     uint16_t shadow_reclaim_gc_skip;
     uint16_t shadow_reclaim_gc_backoff;
     size_t node_wrapper_sweep_remaining;
@@ -2769,6 +2778,15 @@ bool js_wasm_buffer_aliases_memory(JSContext *context, JSValueConst value);
    transferToFixedLength against WebAssembly.Memory buffers. Run once per
    realm, after its typed-array intrinsics exist and before author code. */
 bool js_wasm_guard_buffer_transfer(JSContext *realm);
+/* String collation (js_collation.c). Installs String.prototype.localeCompare
+   once per realm, after its string intrinsics exist and before author code.
+   The other two serve intl.js: settings(locales, options) is a Collator's
+   options as a number, compare(left, right, settings) the comparison. */
+bool js_collation_install(JSContext *realm);
+JSValue js_collation_settings(JSContext *context, JSValueConst this_value,
+                              int argc, JSValueConst *argv);
+JSValue js_collation_compare(JSContext *context, JSValueConst this_value,
+                             int argc, JSValueConst *argv);
 JSValue js_wasm_snapshot_source(JSContext *context, JSValueConst this_value,
                                 int argc, JSValueConst *argv);
 JSValue js_dom_set_fullscreen(JSContext *context,
@@ -3017,6 +3035,9 @@ size_t js_rt_bridge_computed_style_cache_bytes(const DomBridge *bridge);
 int js_rt_bridge_computed_style_consulted(const DomBridge *bridge,
                                           const lxb_dom_node_t *node,
                                           bool memo);
+/* Whether `node` or an ancestor in the flat tree is display:none, so that no
+   layout gives it a box. */
+bool js_rt_bridge_node_undisplayed(DomBridge *bridge, lxb_dom_node_t *node);
 /* Whether a retained computed style (ring or memo) names `node`. */
 bool js_rt_bridge_computed_style_cache_holds(const DomBridge *bridge,
                                              const lxb_dom_node_t *node);
@@ -3046,6 +3067,13 @@ void js_rt_note_delivery_refusal(ScriptRuntime *runtime);
    draws on another Budget. Returns the bytes freed. */
 size_t js_rt_reclaim_cached_responses_for_heap(ScriptRuntime *runtime,
                                                size_t wanted);
+/* The same for a compile about to be refused, which needs `heap_bytes` of
+   heap and `budget_bytes` of page Budget: first admission's releases
+   (script_runtime_reclaim_for_admission), then the cached responses. Each
+   only when it can cover what is short, and stored function text only when
+   the Budget itself is. */
+void js_rt_make_room_for_compile(ScriptRuntime *runtime, size_t heap_bytes,
+                                 size_t budget_bytes);
 JSValue js_dom_make_fast_getter(JSContext *context, JSValueConst this_value,
                                 int argc, JSValueConst *argv);
 JSValue js_dom_make_fast_method(JSContext *context, JSValueConst this_value,
@@ -3085,6 +3113,8 @@ JSValue js_dom_register_shadow_root(JSContext *context,
                                     int argc, JSValueConst *argv);
 JSValue js_dom_assign_slot(JSContext *context, JSValueConst this_value,
                            int argc, JSValueConst *argv);
+JSValue js_dom_sheet_disabled(JSContext *context, JSValueConst this_value,
+                               int argc, JSValueConst *argv);
 JSValue js_dom_constructed_sheet_text(JSContext *context,
                                       JSValueConst this_value,
                                       int argc, JSValueConst *argv);

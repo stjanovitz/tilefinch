@@ -5,6 +5,7 @@
    Part of the renderer (src/render/render_internal.h). */
 
 #include "render/render_internal.h"
+#include "tilefinch_compiler.h"
 
 enum { RENDER_GRADIENT_CACHE_ENTRIES = 2 };
 
@@ -21,6 +22,11 @@ typedef struct {
     int32_t step_x;
     int32_t step_y;
     int64_t origin;
+    /* A radial ramp's center, and what makes a pixel's distance from it a
+       table position: per axis, and what is taken off. */
+    float center_x, center_y;
+    float scale_x, scale_y;
+    float inner;
     uint32_t lut[256];
 } RenderGradientCacheEntry;
 
@@ -55,30 +61,61 @@ static const uint8_t font5x7[91][7] = {
     ['W']={17,17,17,21,21,21,10}, ['X']={17,17,10,4,10,17,17},
     ['Y']={17,17,10,4,4,4,4}, ['Z']={31,1,2,4,8,16,31}
 };
+/* The widest channel spread rgb565_surface() still treats as a tint. */
+#define RGB565_TINT_SPREAD 32u
+
+/* A pale or dark tint, packed so that the channels err together: a slightly
+   lighter or darker surface is hard to see, a blue-gray turned pink is not.
+   Of the codes on either side of each channel, the least error with the
+   differences between channels weighing seven times their common part. */
+static uint16_t rgb565_tint(unsigned red, unsigned green, unsigned blue)
+{
+    unsigned r = red * 31u / 255u, g = green * 63u / 255u;
+    unsigned b = blue * 31u / 255u;
+    uint16_t best = 0;
+    int least = INT_MAX;
+    for (unsigned i = 0; i < 8u; i++) {
+        unsigned rc = r + (i & 1u), gc = g + ((i >> 1) & 1u);
+        unsigned bc = b + (i >> 2);
+        if (rc > 31u || gc > 63u || bc > 31u) continue;
+        int dr = (int) ((rc << 3) | (rc >> 2)) - (int) red;
+        int dg = (int) ((gc << 2) | (gc >> 4)) - (int) green;
+        int db = (int) ((bc << 3) | (bc >> 2)) - (int) blue;
+        int sum = dr + dg + db;
+        int error = 7 * (dr * dr + dg * dg + db * db) - 2 * sum * sum;
+        if (error >= least) continue;
+        least = error;
+        best = tilefinch_rgb565_pack_codes(rc, gc, bc);
+    }
+    return best;
+}
+
 static uint16_t rgb565_surface(uint32_t color)
 {
     unsigned red = (color >> 16) & 0xffu;
     unsigned green = (color >> 8) & 0xffu;
     unsigned blue = color & 0xffu;
-    unsigned red_code = red >> 3;
-    unsigned green_code = green >> 2;
-    unsigned blue_code = blue >> 3;
-    uint16_t packed = tilefinch_rgb565_pack_codes(
-        red_code, green_code, blue_code);
+    uint16_t packed = tilefinch_rgb565_round_u8(red, green, blue);
+    unsigned red_code = tilefinch_rgb565_red_code(packed);
+    unsigned green_code = tilefinch_rgb565_green_code(packed);
+    unsigned blue_code = tilefinch_rgb565_blue_code(packed);
 
-    /* Independent 5/6/5 truncation can give a large, almost gray CSS surface
-       a visible magenta or green cast.  Apply coordination only to flat page
-       and rectangle fills: decoded images, glyph coverage, gradients, and
-       alpha blending keep the minimal per-pixel conversion above.  For an
-       authored near-neutral whose decoded channel spread would exceed two
-       levels, select the closest 5-bit neutral and coordinate green to the
-       same decoded intensity.  This is still a pure color mapping with no
-       extra storage or order dependence. */
+    /* Independent 5/6/5 rounding can still give a large, almost gray CSS
+       surface a visible magenta or green cast.  Apply coordination only to
+       flat page, rectangle and border fills: text and alpha blending only
+       round, and decoded images and opaque gradients keep the truncation
+       their rows, canvas copies and dither share.  For an authored
+       near-neutral whose decoded channel spread would exceed two levels,
+       select the closest 5-bit neutral and coordinate green to the same
+       decoded intensity.  This is still a pure color mapping with no extra
+       storage or order dependence. */
     unsigned source_min = red < green ? red : green;
     if (blue < source_min) source_min = blue;
     unsigned source_max = red > green ? red : green;
     if (blue > source_max) source_max = blue;
-    if (source_max - source_min > 2u) return packed;
+    if (source_max - source_min > 2u)
+        return source_max - source_min > RGB565_TINT_SPREAD ? packed
+            : rgb565_tint(red, green, blue);
 
     unsigned decoded_red = (red_code << 3) | (red_code >> 2);
     unsigned decoded_green = (green_code << 2) | (green_code >> 4);
@@ -471,11 +508,43 @@ static bool rounded_rect_clip_row_span(int rect_x, int rect_y,
     *x1 = span_right;
     return true;
 }
-static bool point_in_rounded_clips(const RoundedClip *clips, size_t count,
-                                   int x, int y)
+/* Cap multi-run polygon passes so nested concave clips never explode work
+   and clip_pass_run stays in lockstep with render_rasterize_command. */
+#define RENDER_POLYGON_RUN_LIMIT 64u
+
+/* The stretch of a row this pass over a command draws in `clip`: 0, its only
+   one (or its hull once the nested run budget is full). `run` holds one
+   choice for each clip that fits within `budget`. */
+static unsigned clip_pass_run(const RoundedClip *clip, unsigned *run,
+                              unsigned *budget)
 {
-    for (size_t i = 0; i < count; i++) {
-        const RoundedClip *clip = &clips[i];
+    unsigned runs = *run == 0 ? 1u
+        : clip_shape_polygon_runs(clip->polygon, clip->radius);
+    if (runs == 1u || *budget * runs > RENDER_POLYGON_RUN_LIMIT) return 0;
+    *budget *= runs;
+    unsigned shown = (*run - 1u) % runs + 1u;
+    *run = (*run - 1u) / runs + 1u;
+    return shown;
+}
+
+static bool point_in_rounded_clips(const RasterTarget *target, int x, int y)
+{
+    unsigned run = target->clip_run, budget = 1u;
+    for (size_t i = 0; i < target->rounded_clip_count; i++) {
+        const RoundedClip *clip = &target->rounded_clips[i];
+        if (clip->polygon != NULL) {
+            int x0 = x - clip->x, x1 = x0 + 1;
+            if (!clip_shape_polygon_span(clip->polygon, clip->radius,
+                    clip->width, clip->height, y - clip->y,
+                    clip_pass_run(clip, &run, &budget), &x0, &x1))
+                return false;
+            continue;
+        }
+        if (clip_shape_code_kind(clip->radius) != CLIP_SHAPE_CODE_NONE) {
+            if (!clip_shape_contains(clip->radius, clip->width, clip->height,
+                                     x - clip->x, y - clip->y)) return false;
+            continue;
+        }
         if (!point_inside_rounded_rect(
                 x, y, clip->x, clip->y, clip->width, clip->height,
                 clip->radius)) return false;
@@ -495,8 +564,7 @@ static bool raster_target_index(const RasterTarget *target, int x, int y,
         || x < target->left || y < target->top
         || x >= target->right || y >= target->bottom
         || (target->rounded_clip_count != 0
-            && !point_in_rounded_clips(target->rounded_clips,
-                                       target->rounded_clip_count, x, y))) {
+            && !point_in_rounded_clips(target, x, y))) {
         return false;
     }
     int local_x = x - target->origin_x;
@@ -571,70 +639,143 @@ static inline uint32_t forced_dark_color(
     return (red << 16) | (green << 8) | blue;
 }
 
+/* A filter list as color matrices, in the order they apply. Channels are
+   clamped between them, as CSS asks; steps no color can leave the range of
+   are folded into the next. */
+typedef struct RasterColorFilter {
+    unsigned count;
+    struct {
+        int32_t weight[3][3]; /* Q12 */
+        int32_t offset[3];    /* Q12, of 0..255 */
+    } step[STYLE_FILTER_OP_LIMIT];
+} RasterColorFilter;
+
+typedef struct {
+    float weight[3][3];
+    float offset[3];
+} RasterColorMatrix;
+
+static bool raster_color_matrix_stays_in_range(const RasterColorMatrix *matrix)
+{
+    for (unsigned row = 0; row < 3; row++) {
+        float low = matrix->offset[row], high = low;
+        for (unsigned column = 0; column < 3; column++) {
+            float reach = matrix->weight[row][column] * 255.0f;
+            if (reach < 0.0f) low += reach;
+            else high += reach;
+        }
+        if (low < -0.5f || high > 255.5f) return false;
+    }
+    return true;
+}
+
+/* The matrices of Filter Effects 1, section 12.1. */
+static void raster_color_matrix_for_op(uint16_t op, RasterColorMatrix *matrix)
+{
+    static const float luma[3] = {0.2126f, 0.7152f, 0.0722f};
+    static const float sepia[3][3] = {
+        {0.393f, 0.769f, 0.189f}, {0.349f, 0.686f, 0.168f},
+        {0.272f, 0.534f, 0.131f}
+    };
+    static const float hue[3][3] = {
+        {-0.213f, -0.715f, 0.928f}, {0.143f, 0.140f, -0.283f},
+        {-0.787f, 0.715f, 0.072f}
+    };
+    unsigned kind = style_filter_op_kind(op);
+    float amount = (float) style_filter_op_amount(op)
+        / (float) STYLE_FILTER_OP_ONE;
+    float own = amount, gray = 0.0f, warm = 0.0f, turn = 0.0f, offset = 0.0f;
+    if (kind == STYLE_FILTER_GRAYSCALE) {
+        own = 1.0f - amount;
+        gray = amount;
+    } else if (kind == STYLE_FILTER_SATURATE) {
+        gray = 1.0f - amount;
+    } else if (kind == STYLE_FILTER_SEPIA) {
+        own = 1.0f - amount;
+        warm = amount;
+    } else if (kind == STYLE_FILTER_INVERT) {
+        own = 1.0f - 2.0f * amount;
+        offset = 255.0f * amount;
+    } else if (kind == STYLE_FILTER_CONTRAST) {
+        offset = 127.5f * (1.0f - amount);
+    } else if (kind == STYLE_FILTER_HUE_ROTATE) {
+        float angle = (float) style_filter_op_amount(op) * 0.01745329252f;
+        own = cosf(angle);
+        gray = 1.0f - own;
+        turn = sinf(angle);
+    }
+    for (unsigned row = 0; row < 3; row++) {
+        for (unsigned column = 0; column < 3; column++)
+            matrix->weight[row][column] = (row == column ? own : 0.0f)
+                + gray * luma[column] + warm * sepia[row][column]
+                + turn * hue[row][column];
+        matrix->offset[row] = offset;
+    }
+}
+
+static void raster_color_filter_build(
+    RasterColorFilter *filter, const uint16_t ops[STYLE_FILTER_OP_LIMIT])
+{
+    RasterColorMatrix folded = {0};
+    filter->count = 0;
+    for (unsigned i = 0; i < STYLE_FILTER_OP_LIMIT && ops[i] != 0; i++) {
+        RasterColorMatrix next;
+        raster_color_matrix_for_op(ops[i], &next);
+        if (i != 0 && raster_color_matrix_stays_in_range(&folded)) {
+            RasterColorMatrix product;
+            for (unsigned row = 0; row < 3; row++) {
+                product.offset[row] = next.offset[row];
+                for (unsigned column = 0; column < 3; column++) {
+                    product.weight[row][column] = 0.0f;
+                    for (unsigned k = 0; k < 3; k++)
+                        product.weight[row][column] += next.weight[row][k]
+                            * folded.weight[k][column];
+                    product.offset[row] += next.weight[row][column]
+                        * folded.offset[column];
+                }
+            }
+            folded = product;
+            filter->count--;
+        } else {
+            folded = next;
+        }
+        for (unsigned row = 0; row < 3; row++) {
+            for (unsigned column = 0; column < 3; column++)
+                filter->step[filter->count].weight[row][column] =
+                    (int32_t) (folded.weight[row][column] * 4096.0f);
+            filter->step[filter->count].offset[row] =
+                (int32_t) (folded.offset[row] * 4096.0f) + 2048;
+        }
+        filter->count++;
+    }
+}
+
+static TILEFINCH_OUT_OF_LINE uint32_t raster_color_filter_apply(
+    const RasterColorFilter *filter, uint32_t color)
+{
+    int32_t channel[3] = {(int32_t) ((color >> 16) & 255u),
+                          (int32_t) ((color >> 8) & 255u),
+                          (int32_t) (color & 255u)};
+    for (unsigned i = 0; i < filter->count; i++) {
+        int32_t next[3];
+        for (unsigned row = 0; row < 3; row++) {
+            const int32_t *weight = filter->step[i].weight[row];
+            int32_t value = (weight[0] * channel[0] + weight[1] * channel[1]
+                + weight[2] * channel[2] + filter->step[i].offset[row]) >> 12;
+            next[row] = value < 0 ? 0 : value > 255 ? 255 : value;
+        }
+        memcpy(channel, next, sizeof(next));
+    }
+    return (uint32_t) channel[0] << 16 | (uint32_t) channel[1] << 8
+        | (uint32_t) channel[2];
+}
+
 static inline uint32_t raster_filter_color(
-    uint32_t color, unsigned filter, bool low_amount, bool forced_dark,
+    uint32_t color, const RasterColorFilter *filter, bool forced_dark,
     ForcedDarkRole forced_dark_role)
 {
-    /* Keep the overwhelmingly common unfiltered path ahead of channel
-       extraction and the authored-filter dispatch below. */
-    if (filter == STYLE_FILTER_NONE) {
-        return forced_dark
-            ? forced_dark_color(color, forced_dark_role) : color;
-    }
-    unsigned red = (color >> 16) & 255u;
-    unsigned green = (color >> 8) & 255u;
-    unsigned blue = color & 255u;
-    if (filter == STYLE_FILTER_GRAYSCALE) {
-        unsigned gray = (red * 77u + green * 150u + blue * 29u) >> 8;
-        red = green = blue = gray;
-    } else if (filter == STYLE_FILTER_INVERT) {
-        red = 255u - red;
-        green = 255u - green;
-        blue = 255u - blue;
-    } else if (filter == STYLE_FILTER_SEPIA) {
-        unsigned source_red = red, source_green = green, source_blue = blue;
-        red = (source_red * 101u + source_green * 197u
-               + source_blue * 48u) >> 8;
-        green = (source_red * 89u + source_green * 176u
-                 + source_blue * 43u) >> 8;
-        blue = (source_red * 70u + source_green * 137u
-                + source_blue * 34u) >> 8;
-        if (red > 255u) red = 255u;
-        if (green > 255u) green = 255u;
-        if (blue > 255u) blue = 255u;
-    } else if (filter == STYLE_FILTER_BRIGHTEN) {
-        red += red >> 2; green += green >> 2; blue += blue >> 2;
-        if (red > 255u) red = 255u;
-        if (green > 255u) green = 255u;
-        if (blue > 255u) blue = 255u;
-    } else if (filter == STYLE_FILTER_DARKEN) {
-        red -= red >> 2; green -= green >> 2; blue -= blue >> 2;
-    } else if (filter == STYLE_FILTER_CONTRAST) {
-        int numerator = low_amount ? 3 : 5;
-        int denominator = 4;
-        int channels[3] = {(int) red, (int) green, (int) blue};
-        for (unsigned i = 0; i < 3; i++) {
-            int adjusted = 128 + (channels[i] - 128) * numerator / denominator;
-            channels[i] = adjusted < 0 ? 0 : (adjusted > 255 ? 255 : adjusted);
-        }
-        red = (unsigned) channels[0];
-        green = (unsigned) channels[1];
-        blue = (unsigned) channels[2];
-    } else if (filter == STYLE_FILTER_SATURATE) {
-        int gray = (int) ((red * 77u + green * 150u + blue * 29u) >> 8);
-        int numerator = low_amount ? 3 : 5;
-        int channels[3] = {(int) red, (int) green, (int) blue};
-        for (unsigned i = 0; i < 3; i++) {
-            int adjusted = gray + (channels[i] - gray) * numerator / 4;
-            channels[i] = adjusted < 0 ? 0 : (adjusted > 255 ? 255 : adjusted);
-        }
-        red = (unsigned) channels[0];
-        green = (unsigned) channels[1];
-        blue = (unsigned) channels[2];
-    }
-    color = (red << 16) | (green << 8) | blue;
-    return forced_dark
-        ? forced_dark_color(color, forced_dark_role) : color;
+    if (filter != NULL) color = raster_color_filter_apply(filter, color);
+    return forced_dark ? forced_dark_color(color, forced_dark_role) : color;
 }
 
 static inline uint32_t raster_target_color(
@@ -645,8 +786,7 @@ static inline uint32_t raster_target_color(
         return target->resolved_color_value;
     }
     return raster_filter_color(
-        color, target->filter_code, target->filter_low_amount,
-        target->forced_dark,
+        color, target->color_filter, target->forced_dark,
         (ForcedDarkRole) target->forced_dark_role);
 }
 
@@ -796,24 +936,35 @@ static inline void blend_at_index(RasterTarget *target, size_t index,
 }
 
 /* Flat CSS surfaces use the coordinated neutral quantizer regardless of
-   whether clipping or rounded corners select the span or per-pixel path.
-   Partially transparent surfaces still use the ordinary blend conversion. */
+   whether clipping or rounded corners select the span or per-pixel path. So
+   do translucent ones over an opaque pixel: a 5% gray over a pale page is
+   as visible a tint. */
 static inline void blend_surface_at_index(
     RasterTarget *target, size_t index, uint32_t foreground, unsigned alpha)
 {
-    if (alpha != 255u || target->blend_mode != LAYOUT_MIX_BLEND_NORMAL) {
+    /* Over a transparent pixel of a retained layer the color is stored
+       whole, whatever its alpha. */
+    bool stored = alpha == 255u
+        || (target->alpha != NULL && target->alpha[index] == 0u);
+    if (!stored && target->blend_mode == LAYOUT_MIX_BLEND_NORMAL
+        && (target->alpha == NULL || target->alpha[index] == 255u)) {
+        target->pixels[index] = rgb565_surface(blend_rgb888(
+            target->pixels[index], raster_target_color(target, foreground),
+            alpha));
+        return;
+    }
+    if (!stored || target->blend_mode != LAYOUT_MIX_BLEND_NORMAL) {
         blend_at_index(target, index, foreground, alpha);
         return;
     }
     foreground = raster_target_color(target, foreground);
     target->pixels[index] = rgb565_surface(foreground);
-    if (target->alpha != NULL) target->alpha[index] = 255u;
+    if (target->alpha != NULL) target->alpha[index] = (uint8_t) alpha;
 }
 
 /* The fully covered interior of a fill on one row: count pixels from
    index, all at the same source alpha. An opaque surface is one colour,
-   converted once. A translucent fill into a retained layer with its own
-   alpha (the canvas overlay, the fixed layer) memoizes blend_at_index,
+   converted once. A translucent fill memoizes the blend,
    which for one command (one colour, filter and blend mode) is a pure
    function of the destination pixel, its alpha and the source alpha: a
    panel background over its own dithered glow meets a handful of
@@ -847,7 +998,7 @@ static void fill_interior_span(RasterTarget *target, size_t index, int count,
         if (coverage != NULL) memset(coverage, 255, (size_t) count);
         return;
     }
-    if (memo == NULL || coverage == NULL || alpha == 255u) {
+    if (memo == NULL || alpha == 255u) {
         for (int at = 0; at < count; at++)
             blend_surface_at_index(target, index + (size_t) at, color, alpha);
         return;
@@ -855,18 +1006,19 @@ static void fill_interior_span(RasterTarget *target, size_t index, int count,
     /* A source alpha below 255 keeps every key below the empty marker. */
     uint32_t source = (uint32_t) alpha << 24;
     for (int at = 0; at < count; at++) {
-        uint32_t key = pixels[at] | ((uint32_t) coverage[at] << 16) | source;
+        uint32_t key = pixels[at] | source | (coverage == NULL ? 0u
+            : (uint32_t) coverage[at] << 16);
         unsigned slot = (unsigned) (index + (size_t) at)
             & (BLEND_MEMO_SLOTS - 1u);
         if (memo->keys[slot] == key) {
             pixels[at] = memo->pixels[slot];
-            coverage[at] = memo->alphas[slot];
+            if (coverage != NULL) coverage[at] = memo->alphas[slot];
             continue;
         }
-        blend_at_index(target, index + (size_t) at, color, alpha);
+        blend_surface_at_index(target, index + (size_t) at, color, alpha);
         memo->keys[slot] = key;
         memo->pixels[slot] = pixels[at];
-        memo->alphas[slot] = coverage[at];
+        if (coverage != NULL) memo->alphas[slot] = coverage[at];
     }
 }
 
@@ -897,8 +1049,29 @@ bool render_raster_target_span(const RasterTarget *target, int y, int x0,
     if (x1 > target->origin_x + target->width) {
         x1 = target->origin_x + target->width;
     }
+    unsigned run = target->clip_run, budget = 1u;
     for (size_t i = 0; i < target->rounded_clip_count; i++) {
         const RoundedClip *clip = &target->rounded_clips[i];
+        if (clip->polygon != NULL) {
+            x0 -= clip->x;
+            x1 -= clip->x;
+            if (!clip_shape_polygon_span(clip->polygon, clip->radius,
+                    clip->width, clip->height, y - clip->y,
+                    clip_pass_run(clip, &run, &budget), &x0, &x1))
+                return false;
+            x0 += clip->x;
+            x1 += clip->x;
+            continue;
+        }
+        if (clip_shape_code_kind(clip->radius) != CLIP_SHAPE_CODE_NONE) {
+            x0 -= clip->x;
+            x1 -= clip->x;
+            if (!clip_shape_row_span(clip->radius, clip->width, clip->height,
+                                     y - clip->y, &x0, &x1)) return false;
+            x0 += clip->x;
+            x1 += clip->x;
+            continue;
+        }
         if (!rounded_rect_clip_row_span(
                 clip->x, clip->y, clip->width, clip->height, clip->radius,
                 y, &x0, &x1)) return false;
@@ -1015,6 +1188,237 @@ __attribute__((noinline)) void render_image_linear_pixel(
     }
 }
 
+/* Where a picture of pixel_width by pixel_height lies in its box, and the
+   part of it shown there. */
+typedef struct {
+    int x, y, width, height;
+    int source_x, source_y, source_width, source_height;
+} ImageFitBox;
+
+static void image_fit_box(const DrawCommand *command, int box_width,
+                          int box_height, int pixel_width, int pixel_height,
+                          ImageFitBox *fit)
+{
+    *fit = (ImageFitBox) {
+        .width = box_width, .height = box_height,
+        .source_width = pixel_width, .source_height = pixel_height
+    };
+    if (command->image_fit != LAYOUT_IMAGE_FIT_CONTAIN
+        && command->image_fit != LAYOUT_IMAGE_FIT_COVER
+        && command->image_fit != LAYOUT_IMAGE_FIT_NONE
+        && command->image_fit != LAYOUT_IMAGE_FIT_SCALE_DOWN) return;
+    uint16_t encoded_x = (uint16_t) draw_command_image_offset_x(command);
+    uint16_t encoded_y = (uint16_t) draw_command_image_offset_y(command);
+    int position_x = style_object_position_percent(encoded_x);
+    int position_y = style_object_position_percent(encoded_y);
+    int offset_x = style_object_position_offset(encoded_x);
+    int offset_y = style_object_position_offset(encoded_y);
+    bool wider = (int64_t) pixel_width * box_height
+        > (int64_t) pixel_height * box_width;
+    if (command->image_fit == LAYOUT_IMAGE_FIT_COVER) {
+        if (wider) {
+            fit->source_width = tilefinch_mul_div_int(
+                pixel_height, box_width, box_height);
+            if (fit->source_width < 1) fit->source_width = 1;
+            fit->source_x = render_saturating_subtract_int(
+                tilefinch_mul_div_int(
+                    pixel_width - fit->source_width, position_x, 100),
+                offset_x);
+        } else {
+            fit->source_height = tilefinch_mul_div_int(
+                pixel_width, box_height, box_width);
+            if (fit->source_height < 1) fit->source_height = 1;
+            fit->source_y = render_saturating_subtract_int(
+                tilefinch_mul_div_int(
+                    pixel_height - fit->source_height, position_y, 100),
+                offset_y);
+        }
+        return;
+    }
+    bool contain = command->image_fit == LAYOUT_IMAGE_FIT_CONTAIN
+        || (command->image_fit == LAYOUT_IMAGE_FIT_SCALE_DOWN
+            && (pixel_width > box_width || pixel_height > box_height));
+    if (!contain) {
+        fit->width = pixel_width;
+        fit->height = pixel_height;
+    } else if (wider) {
+        fit->height = tilefinch_mul_div_int(
+            box_width, pixel_height, pixel_width);
+        if (fit->height < 1) fit->height = 1;
+    } else {
+        fit->width = tilefinch_mul_div_int(
+            box_height, pixel_width, pixel_height);
+        if (fit->width < 1) fit->width = 1;
+    }
+    /* A contained picture fills one axis, where its position has no say. */
+    if (!contain || !wider)
+        fit->x = render_saturating_add_int(
+            tilefinch_mul_div_int(box_width - fit->width, position_x, 100),
+            offset_x);
+    if (!contain || wider)
+        fit->y = render_saturating_add_int(
+            tilefinch_mul_div_int(box_height - fit->height, position_y, 100),
+            offset_y);
+}
+
+/* The point of an unturned picture command, `width` by `height`, that a
+   turned one shows `x`, `y` from its corner. */
+static void image_unturned_point(const DrawCommand *command, int width,
+                                 int height, int x, int y, int *at_x,
+                                 int *at_y)
+{
+    unsigned rotation = draw_command_rotation_quadrants(command);
+    *at_x = x;
+    *at_y = y;
+    if (rotation == 1u) {
+        *at_x = y;
+        *at_y = height - 1 - x;
+    } else if (rotation == 2u) {
+        *at_x = width - 1 - x;
+        *at_y = height - 1 - y;
+    } else if (rotation == 3u) {
+        *at_x = width - 1 - y;
+        *at_y = x;
+    }
+    if (draw_command_image_mirrored(command)) *at_x = width - 1 - *at_x;
+}
+
+/* One axis of an unturned picture: from a box coordinate to its pixels. */
+typedef struct {
+    int origin, extent, source, source_extent, pixels;
+    bool sprite, tile;
+    int numerator, denominator;
+} TurnedImageAxis;
+
+static int turned_image_source(const TurnedImageAxis *axis, int at)
+{
+    if (axis->sprite) {
+        at = render_saturating_subtract_int(
+            tilefinch_mul_div_int(at, axis->denominator, axis->numerator),
+            axis->origin);
+        if (axis->tile && axis->extent > 0) {
+            at %= axis->extent;
+            if (at < 0) at += axis->extent;
+        }
+    } else {
+        at = render_saturating_subtract_int(at, axis->origin);
+    }
+    if (at < 0 || at >= axis->extent) return -1;
+    int source = render_saturating_add_int(axis->source,
+        tilefinch_mul_div_int(at, axis->source_extent, axis->extent));
+    if (source < 0) return 0;
+    return source >= axis->pixels ? axis->pixels - 1 : source;
+}
+
+/* Paints a picture turned by quarters or mirrored. Works in strips so that
+   each column's place in the picture is found once. */
+static __attribute__((noinline)) void rasterize_turned_image(
+    const TileCache *cache, RasterTarget *target, const DrawCommand *command,
+    const ImageMaskGradient *mask_gradient, const unsigned char *pixels,
+    int pixel_width, int pixel_height)
+{
+    enum { STRIP = 64 };
+    const ImageResource *image = command->image;
+    bool sideways = (draw_command_rotation_quadrants(command) & 1u) != 0;
+    int width = sideways ? command->height : command->width;
+    int height = sideways ? command->width : command->height;
+    TurnedImageAxis across = {.pixels = pixel_width};
+    TurnedImageAxis down = {.pixels = pixel_height};
+    if (command->image_fit >= LAYOUT_IMAGE_FIT_SPRITE
+        && command->image_fit <= LAYOUT_IMAGE_FIT_SPRITE_TILE_XY) {
+        const ViewportContext *viewport = &cache->source_layout->viewport;
+        across.sprite = down.sprite = true;
+        across.tile = command->image_fit == LAYOUT_IMAGE_FIT_SPRITE_TILE_X
+            || command->image_fit == LAYOUT_IMAGE_FIT_SPRITE_TILE_XY;
+        down.tile = command->image_fit == LAYOUT_IMAGE_FIT_SPRITE_TILE_Y
+            || command->image_fit == LAYOUT_IMAGE_FIT_SPRITE_TILE_XY;
+        across.origin = draw_command_image_offset_x(command);
+        down.origin = draw_command_image_offset_y(command);
+        across.extent = draw_command_image_sprite_width(command);
+        down.extent = draw_command_image_sprite_height(command);
+        if (across.extent <= 0)
+            across.extent = image->source_width > 0
+                ? image->source_width : pixel_width;
+        if (down.extent <= 0)
+            down.extent = image->source_height > 0
+                ? image->source_height : pixel_height;
+        across.source_extent = pixel_width;
+        down.source_extent = pixel_height;
+        across.numerator = down.numerator = viewport->scale_numerator > 0
+            ? viewport->scale_numerator : 1;
+        across.denominator = down.denominator =
+            viewport->scale_denominator > 0 ? viewport->scale_denominator : 1;
+    } else {
+        ImageFitBox fit;
+        image_fit_box(command, width, height, pixel_width, pixel_height, &fit);
+        across.origin = fit.x;
+        across.extent = fit.width;
+        across.source = fit.source_x;
+        across.source_extent = fit.source_width;
+        down.origin = fit.y;
+        down.extent = fit.height;
+        down.source = fit.source_y;
+        down.source_extent = fit.source_height;
+    }
+    int radii[4] = {0, 0, 0, 0};
+    int radius = draw_command_image_clip_radius(command);
+    bool rounded_corners = style_border_radius_maximum(radius) > 0;
+    if (rounded_corners)
+        style_border_radius_resolve_corners(radius, command->width,
+                                            command->height, radii);
+    int x0, y0, x1, y1;
+    raster_command_bounds(target, command, &x0, &y0, &x1, &y1);
+    for (int strip = x0; strip < x1;) {
+        int count = x1 - strip < STRIP ? x1 - strip : STRIP;
+        int column[STRIP];
+        for (int i = 0; i < count; i++) {
+            int at_x, at_y;
+            image_unturned_point(command, width, height,
+                                 strip + i - command->x, 0, &at_x, &at_y);
+            column[i] = sideways ? turned_image_source(&down, at_y)
+                                 : turned_image_source(&across, at_x);
+        }
+        for (int y = y0; y < y1; y++) {
+            int at_x, at_y, left = 0, right = 0;
+            size_t index = 0;
+            bool rounded = false;
+            image_unturned_point(command, width, height, 0, y - command->y,
+                                 &at_x, &at_y);
+            int row = sideways ? turned_image_source(&across, at_x)
+                               : turned_image_source(&down, at_y);
+            if (row < 0 || !render_raster_target_span(
+                    target, y, strip, strip + count, &left, &right, &index,
+                    &rounded)) continue;
+            for (int x = left; x < right; x++, index++) {
+                int other = column[x - strip];
+                if (other < 0) continue;
+                const unsigned char *pixel = pixels
+                    + ((size_t) (sideways ? other : row)
+                           * (size_t) pixel_width
+                       + (size_t) (sideways ? row : other)) * 4u;
+                uint32_t color = image->is_mask
+                    ? command->color : image_pixel_color(image, pixel);
+                unsigned alpha = (unsigned) pixel[3]
+                    * command->opacity_scale / 256u;
+                if (mask_gradient != NULL && mask_gradient->setup != NULL) {
+                    uint32_t argb = image_mask_gradient_argb(
+                        command, mask_gradient, x, y);
+                    color = argb & UINT32_C(0xffffff);
+                    alpha = alpha * (argb >> 24) / 255u;
+                }
+                if (rounded_corners) {
+                    unsigned coverage = rounded_rect_coverage_quarters(
+                        x, y, command->x, command->y,
+                        command->width, command->height, radii);
+                    alpha = (alpha * coverage + 2u) / 4u;
+                }
+                if (alpha != 0) blend_at_index(target, index, color, alpha);
+            }
+        }
+        strip += count;
+    }
+}
+
 static void rasterize_image_pixels(TileCache *cache, RasterTarget *target,
     const DrawCommand *command, const ImageMaskGradient *mask_gradient)
 {
@@ -1068,148 +1472,20 @@ static void rasterize_image_pixels(TileCache *cache, RasterTarget *target,
             image_clip_radius, command->width, command->height,
             image_clip_radii);
     }
-    unsigned rotation = draw_command_rotation_quadrants(command);
-    if (rotation != 0 && command->image_fit == LAYOUT_IMAGE_FIT_STRETCH) {
-        /* Rotated stretch is the one image span this function clamps for
-           itself; render_rasterize_command() has run intersects() before calling. */
-        int x0, y0, x1, y1;
-        raster_command_bounds(target, command, &x0, &y0, &x1, &y1);
-        int source_box_width = (rotation & 1u) != 0
-            ? command->height : command->width;
-        int source_box_height = (rotation & 1u) != 0
-            ? command->width : command->height;
-        for (int y = y0; y < y1; y++) {
-            int destination_y = y - command->y;
-            int span_x0 = 0, span_x1 = 0;
-            size_t index = 0;
-            bool rounded = false;
-            if (!render_raster_target_span(target, y, x0, x1, &span_x0,
-                                    &span_x1, &index, &rounded)) continue;
-            ScaleStepper horizontal = scale_stepper(
-                span_x0 - command->x,
-                rotation == 2u ? pixel_width : pixel_height,
-                command->width);
-            int fixed_source_x = rotation == 1u
-                ? tilefinch_mul_div_int(
-                      destination_y, pixel_width, source_box_width)
-                : (rotation == 3u
-                   ? pixel_width - 1 - tilefinch_mul_div_int(
-                         destination_y, pixel_width, source_box_width)
-                   : 0);
-            int fixed_source_y = rotation == 1u || rotation == 3u
-                ? 0
-                : pixel_height - 1 - tilefinch_mul_div_int(
-                         destination_y, pixel_height, source_box_height);
-            for (int x = span_x0; x < span_x1; x++, index++) {
-                int source_x = fixed_source_x;
-                int source_y = fixed_source_y;
-                if (rotation == 1u) {
-                    source_y = pixel_height - 1 - horizontal.value;
-                } else if (rotation == 2u) {
-                    source_x = pixel_width - 1 - horizontal.value;
-                } else {
-                    source_y = horizontal.value;
-                }
-                if (source_x < 0) source_x = 0;
-                if (source_y < 0) source_y = 0;
-                if (source_x >= pixel_width) source_x = pixel_width - 1;
-                if (source_y >= pixel_height) source_y = pixel_height - 1;
-                const unsigned char *pixel = pixels
-                    + ((size_t) source_y * (size_t) pixel_width
-                       + (size_t) source_x) * 4u;
-                uint32_t color = image->is_mask
-                    ? command->color
-                    : image_pixel_color(image, pixel);
-                unsigned alpha = (unsigned) pixel[3]
-                    * command->opacity_scale / 256u;
-                if (mask_gradient != NULL && mask_gradient->setup != NULL) {
-                    uint32_t argb = image_mask_gradient_argb(
-                        command, mask_gradient, x, y);
-                    color = argb & UINT32_C(0xffffff);
-                    alpha = alpha * (argb >> 24) / 255u;
-                }
-                if (image_has_clip_radius) {
-                    unsigned coverage = rounded_rect_coverage_quarters(
-                        x, y, command->x, command->y,
-                        command->width, command->height, image_clip_radii);
-                    alpha = (alpha * coverage + 2u) / 4u;
-                }
-                if (alpha != 0) blend_at_index(target, index, color, alpha);
-                scale_stepper_advance(&horizontal);
-            }
-        }
+    if (draw_command_image_turned(command)) {
+        rasterize_turned_image(cache, target, command, mask_gradient,
+                               pixels, pixel_width, pixel_height);
         image_command_done(cache, pixels, temporary_decoded);
         return;
     }
-    int draw_x = command->x, draw_y = command->y;
-    int draw_width = command->width, draw_height = command->height;
-    int source_x_offset = 0, source_y_offset = 0;
-    int source_width = pixel_width, source_height = pixel_height;
-    uint16_t encoded_x = (uint16_t) draw_command_image_offset_x(command);
-    uint16_t encoded_y = (uint16_t) draw_command_image_offset_y(command);
-    int position_x = style_object_position_percent(encoded_x);
-    int position_y = style_object_position_percent(encoded_y);
-    int position_offset_x = style_object_position_offset(encoded_x);
-    int position_offset_y = style_object_position_offset(encoded_y);
-    bool scale_down = command->image_fit == LAYOUT_IMAGE_FIT_SCALE_DOWN;
-    bool use_contain = command->image_fit == LAYOUT_IMAGE_FIT_CONTAIN
-        || (scale_down
-            && (pixel_width > command->width
-                || pixel_height > command->height));
-    if (use_contain) {
-        if ((int64_t) pixel_width * command->height
-            > (int64_t) pixel_height * command->width) {
-            draw_height = tilefinch_mul_div_int(
-                command->width, pixel_height, pixel_width);
-            if (draw_height < 1) draw_height = 1;
-            draw_y = render_saturating_add_int(
-                draw_y, render_saturating_add_int(
-                    tilefinch_mul_div_int(
-                        command->height - draw_height, position_y, 100),
-                    position_offset_y));
-        } else {
-            draw_width = tilefinch_mul_div_int(
-                command->height, pixel_width, pixel_height);
-            if (draw_width < 1) draw_width = 1;
-            draw_x = render_saturating_add_int(
-                draw_x, render_saturating_add_int(
-                    tilefinch_mul_div_int(
-                        command->width - draw_width, position_x, 100),
-                    position_offset_x));
-        }
-    } else if (command->image_fit == LAYOUT_IMAGE_FIT_COVER) {
-        if ((int64_t) pixel_width * command->height
-            > (int64_t) pixel_height * command->width) {
-            source_width = tilefinch_mul_div_int(
-                pixel_height, command->width, command->height);
-            if (source_width < 1) source_width = 1;
-            source_x_offset = render_saturating_subtract_int(
-                tilefinch_mul_div_int(
-                    pixel_width - source_width, position_x, 100),
-                position_offset_x);
-        } else {
-            source_height = tilefinch_mul_div_int(
-                pixel_width, command->height, command->width);
-            if (source_height < 1) source_height = 1;
-            source_y_offset = render_saturating_subtract_int(
-                tilefinch_mul_div_int(
-                    pixel_height - source_height, position_y, 100),
-                position_offset_y);
-        }
-    } else if (command->image_fit == LAYOUT_IMAGE_FIT_NONE || scale_down) {
-        draw_width = pixel_width;
-        draw_height = pixel_height;
-        draw_x = render_saturating_add_int(
-            draw_x, render_saturating_add_int(
-                tilefinch_mul_div_int(
-                    command->width - draw_width, position_x, 100),
-                position_offset_x));
-        draw_y = render_saturating_add_int(
-            draw_y, render_saturating_add_int(
-                tilefinch_mul_div_int(
-                    command->height - draw_height, position_y, 100),
-                position_offset_y));
-    }
+    ImageFitBox fit;
+    image_fit_box(command, command->width, command->height,
+                  pixel_width, pixel_height, &fit);
+    int draw_x = render_saturating_add_int(command->x, fit.x);
+    int draw_y = render_saturating_add_int(command->y, fit.y);
+    int draw_width = fit.width, draw_height = fit.height;
+    int source_x_offset = fit.source_x, source_y_offset = fit.source_y;
+    int source_width = fit.source_width, source_height = fit.source_height;
     int x0 = draw_x > target->left ? draw_x : target->left;
     int y0 = draw_y > target->top ? draw_y : target->top;
     int64_t draw_right = (int64_t) draw_x + draw_width;
@@ -1362,7 +1638,7 @@ static void rasterize_image_pixels(TileCache *cache, RasterTarget *target,
     bool row_spans = !linear && source_width == draw_width && !image->is_mask
         && !image->canvas_premultiplied
         && command->opacity_scale == 256u && mask_gradient == NULL
-        && target->filter_code == STYLE_FILTER_NONE && !target->forced_dark
+        && target->color_filter == NULL && !target->forced_dark
         && target->blend_mode == LAYOUT_MIX_BLEND_NORMAL;
 #ifdef TILEFINCH_TEST_FAULTS
     row_spans = row_spans && !tilefinch_test_faults()->raster_span_reference;
@@ -1501,16 +1777,39 @@ static __attribute__((noinline)) void rasterize_gradient_mask_image(
 
 /* Inverse-map only the visible tile, sampling the canvas directly. Local
    offsets are Q10 and the rotation basis Q14, so u/v are Q24. */
-static void rasterize_rotated_canvas(RasterTarget *target, const DrawCommand *cmd)
+static void rasterize_rotated_image(TileCache *cache, RasterTarget *target,
+                                    const DrawCommand *cmd)
 {
     const ImageResource *image = cmd->image;
     int w = draw_command_rotated_width(cmd), h = draw_command_rotated_height(cmd);
-    if (!image || !image->is_canvas || !image->pixels || image->width <= 0
+    if (!image_resource_available(image) || image->width <= 0
         || image->height <= 0 || !w || !h) return;
+    const unsigned char *pixels = image->pixels;
+    unsigned char *temporary = NULL;
+    int pixel_width = image->width, pixel_height = image->height;
+    if (!image->is_canvas) {
+        /* The upright picture, at the size it is painted before turning; a
+           half turn asks for plain RGBA rather than a compact form. */
+        DrawCommand upright = *cmd;
+        upright.width = w;
+        upright.height = h;
+        upright.image_fit = LAYOUT_IMAGE_FIT_STRETCH;
+        upright.radius = upright.scale = upright.font_size = 0;
+        upright.text_length = 0;
+        draw_command_set_rotation_quadrants(&upright, 2u);
+        bool grayscale = false, rgb565 = false;
+        pixels = render_image_pixels_for_command(cache, image, &upright,
+            &pixel_width, &pixel_height, &temporary, &grayscale, &rgb565);
+        if (grayscale || rgb565) pixels = NULL;
+    }
+    if (pixels == NULL || pixel_width <= 0 || pixel_height <= 0) {
+        image_command_done(cache, pixels, temporary);
+        return;
+    }
     int c = draw_command_rotated_cosine(cmd), s = draw_command_rotated_sine(cmd);
     unsigned q = draw_command_rotation_quadrants(cmd);
-    int64_t sx = ((int64_t) image->width << 16) / w;
-    int64_t sy = ((int64_t) image->height << 16) / h;
+    int64_t sx = ((int64_t) pixel_width << 16) / w;
+    int64_t sy = ((int64_t) pixel_height << 16) / h;
     int left, top, right, bottom;
     raster_command_bounds(target, cmd, &left, &top, &right, &bottom);
     for (int y = top; y < bottom; y++) {
@@ -1521,38 +1820,59 @@ static void rasterize_rotated_canvas(RasterTarget *target, const DrawCommand *cm
             if (q >= 2) rx = (int64_t) (q == 2 ? cmd->width : cmd->height) * 1024 - rx;
             if (q == 1 || q == 2)
                 ry = (int64_t) (q == 1 ? cmd->width : cmd->height) * 1024 - ry;
+            if (draw_command_image_mirrored(cmd))
+                rx = (int64_t) (q & 1u ? cmd->height : cmd->width) * 1024 - rx;
             rx -= cmd->radius;
             ry -= cmd->scale;
             int64_t u = rx * c + ry * s, v = ry * c - rx * s;
             if (u < 0 || v < 0 || u >> 24 >= w || v >> 24 >= h) continue;
             unsigned char pixel[4];
-            render_image_linear_pixel(image->pixels, image->width, image->height,
+            render_image_linear_pixel(pixels, pixel_width, pixel_height,
                 (int) (((u >> 8) * sx) >> 24) - 128,
                 (int) (((v >> 8) * sy) >> 24) - 128, pixel);
             size_t index;
             if (pixel[3] && raster_target_index(target, x, y, &index))
-                blend_at_index(target, index, image_pixel_color(image, pixel),
+                blend_at_index(target, index, image->is_mask ? cmd->color
+                                   : image_pixel_color(image, pixel),
                                pixel[3] * cmd->opacity_scale / 256u);
         }
     }
+    image_command_done(cache, pixels, temporary);
 }
 
 static void rasterize_image(TileCache *cache, RasterTarget *target,
                             const DrawCommand *command)
 {
     if (command->image_fit == LAYOUT_IMAGE_FIT_ROTATED)
-        rasterize_rotated_canvas(target, command);
+        rasterize_rotated_image(cache, target, command);
     else if (draw_command_mask_gradient(command, NULL))
         rasterize_gradient_mask_image(cache, target, command);
     else rasterize_image_pixels(cache, target, command, NULL);
 }
 
-/* Interpolate two 0xAARRGGBB stops in sRGB.  The rest of this rasterizer
-   blends in sRGB as well; introducing a second colour-space convention here
-   while gamma-correct text blending is still deferred would make the two
-   disagree. */
+/* Interpolate two 0xAARRGGBB stops in sRGB, with colour weighted by alpha
+   (CSS Images 3.4.2): a stop contributes no colour where it is transparent,
+   so a fade to `transparent` keeps its other stop's colour. The rest of this
+   rasterizer blends in sRGB as well; introducing a second colour-space
+   convention here while gamma-correct text blending is still deferred would
+   make the two disagree. */
 static uint32_t gradient_mix(uint32_t low, uint32_t high, unsigned fraction)
 {
+    unsigned low_alpha = low >> 24, high_alpha = high >> 24;
+    if (low_alpha != high_alpha) {
+        unsigned low_weight = low_alpha * (255u - fraction);
+        unsigned high_weight = high_alpha * fraction;
+        unsigned weight = low_weight + high_weight;
+        if (weight == 0) return fraction == 0 ? low : high;
+        uint32_t mixed = (uint32_t) ((weight + 127u) / 255u) << 24;
+        for (unsigned shift = 0; shift <= 16; shift += 8) {
+            unsigned value = (((low >> shift) & 0xffu) * low_weight
+                + ((high >> shift) & 0xffu) * high_weight + weight / 2u)
+                / weight;
+            mixed |= value << shift;
+        }
+        return mixed;
+    }
     uint32_t mixed = 0;
     for (unsigned shift = 0; shift <= 24; shift += 8) {
         unsigned a = (low >> shift) & 0xffu;
@@ -1573,7 +1893,7 @@ static void gradient_build_lut(const StyleGradient *ramp, uint32_t lut[256])
     if (count > STYLE_GRADIENT_STOP_LIMIT) count = STYLE_GRADIENT_STOP_LIMIT;
     for (unsigned i = 0; i < 256u; i++) {
         unsigned high = 0;
-        while (high < count && ramp->stop_position[high] < i) high++;
+        while (high < count && ramp->stop_position[high] < (int) i) high++;
         if (high == 0) {
             lut[i] = ramp->stop_argb[0];
         } else if (high >= count) {
@@ -1590,82 +1910,6 @@ static void gradient_build_lut(const StyleGradient *ramp, uint32_t lut[256])
     }
 }
 
-static void gradient_build_geometry(RenderGradientCacheEntry *entry,
-                                    const RenderGradientBox *command,
-                                    const StyleGradient *ramp)
-{
-    if ((ramp->angle & STYLE_GRADIENT_RADIAL) != 0) {
-        int width = command->width > 0 ? command->width : 1;
-        int height = command->height > 0 ? command->height : 1;
-        if ((ramp->angle & STYLE_GRADIENT_RADIAL_CIRCLE) != 0) {
-            int large = width > height ? width : height;
-            int small = width > height ? height : width;
-            int extent = large + (small * 3) / 8;
-            entry->step_x = entry->step_y =
-                (65536 + extent / 2) / (extent > 0 ? extent : 1);
-        } else {
-            entry->step_x = (65536 + width / 2) / width;
-            entry->step_y = (65536 + height / 2) / height;
-        }
-        entry->origin = 0;
-        return;
-    }
-    float radians = (float) (ramp->angle & STYLE_GRADIENT_ANGLE_MASK)
-                    * 0.017453292f;
-    float direction_x = sinf(radians);
-    float direction_y = -cosf(radians);
-    float line = fabsf((float) command->width * direction_x)
-                 + fabsf((float) command->height * direction_y);
-    if (line < 1.0f) line = 1.0f;
-    float center_x = (float) command->x + (float) command->width / 2.0f;
-    float center_y = (float) command->y + (float) command->height / 2.0f;
-    entry->step_x = (int32_t) (direction_x / line * 65536.0f);
-    entry->step_y = (int32_t) (direction_y / line * 65536.0f);
-    entry->origin = (int64_t) ((-center_x * direction_x
-                                - center_y * direction_y)
-                               / line * 65536.0f) + 32768;
-}
-
-static unsigned gradient_lut_index(const StyleGradient *ramp,
-                                   int64_t position)
-{
-    int index = position <= 0 ? 0 : (position >= 65535 ? 255
-                                  : (int) (position >> 8));
-    if ((ramp->angle & STYLE_GRADIENT_REPEATING) != 0
-        && ramp->stop_count >= 2) {
-        int first = ramp->stop_position[0];
-        int last = ramp->stop_position[ramp->stop_count - 1];
-        int period = last - first;
-        if (period > 0) {
-            int offset = (index - first) % period;
-            if (offset < 0) offset += period;
-            index = first + offset;
-        }
-    }
-    return (unsigned) index;
-}
-
-static int64_t gradient_radial_position(
-    const RenderGradientCacheEntry *setup, const DrawCommand *command,
-    const StyleGradient *ramp, int x, int y)
-{
-    int64_t center_x_twice = (int64_t) command->x * 2 + command->width;
-    int64_t center_y_twice = (int64_t) command->y * 2 + command->height;
-    int64_t dx = (int64_t) x * 2 + 1 - center_x_twice;
-    int64_t dy = (int64_t) y * 2 + 1 - center_y_twice;
-    if (dx < 0) dx = -dx;
-    if (dy < 0) dy = -dy;
-    dx *= setup->step_x;
-    dy *= setup->step_y;
-    int64_t large = dx > dy ? dx : dy;
-    int64_t small = dx > dy ? dy : dx;
-    int64_t approximate = large + (small * 3) / 8;
-    if ((ramp->angle & STYLE_GRADIENT_RADIAL_CIRCLE) == 0) {
-        approximate = approximate * 186 / 256;
-    }
-    return approximate;
-}
-
 static bool gradient_lut_has_long_runs(const uint32_t *lut)
 {
     unsigned equal = 0;
@@ -1673,24 +1917,186 @@ static bool gradient_lut_has_long_runs(const uint32_t *lut)
     return equal >= 192u;
 }
 
+static float gradient_used_length(StyleGradientLength length, float reference)
+{
+    return (float) length.percent_q6 * reference / 6400.0f
+        + (float) length.pixels_q2 / 4.0f;
+}
+
+/* The center and radii of a radial ramp over `box`. */
+static void gradient_radial_shape(const RenderGradientBox *box,
+                                  const StyleGradient *ramp,
+                                  float center[2], float radius[2])
+{
+    bool circle = (ramp->angle & STYLE_GRADIENT_RADIAL_CIRCLE) != 0;
+    const float size[2] = {(float) box->width, (float) box->height};
+    float near[2], far[2];
+    for (unsigned axis = 0; axis < 2u; axis++) {
+        center[axis] = gradient_used_length(ramp->center[axis], size[axis]);
+        float low = fabsf(center[axis]);
+        float high = fabsf(size[axis] - center[axis]);
+        near[axis] = low < high ? low : high;
+        far[axis] = low < high ? high : low;
+        radius[axis] = gradient_used_length(ramp->radius[axis], size[axis]);
+    }
+    if ((ramp->flags & STYLE_GRADIENT_RADII) == 0) {
+        unsigned extent = ramp->flags & STYLE_GRADIENT_EXTENT_MASK;
+        const float *side = extent == STYLE_GRADIENT_CLOSEST_SIDE
+            || extent == STYLE_GRADIENT_CLOSEST_CORNER ? near : far;
+        bool corner = extent == STYLE_GRADIENT_CLOSEST_CORNER
+            || extent == STYLE_GRADIENT_FARTHEST_CORNER;
+        if (circle && corner) {
+            radius[0] = sqrtf(side[0] * side[0] + side[1] * side[1]);
+        } else if (circle) {
+            bool first = (side[0] < side[1]) == (side == near);
+            radius[0] = side[first ? 0 : 1];
+        } else {
+            /* An ellipse through a corner keeps the ratio of its sides. */
+            float grow = corner ? 1.41421356f : 1.0f;
+            radius[0] = side[0] * grow;
+            radius[1] = side[1] * grow;
+        }
+        if (circle) radius[1] = radius[0];
+    }
+    for (unsigned axis = 0; axis < 2u; axis++)
+        if (!(radius[axis] >= 0.01f)) radius[axis] = 0.01f;
+}
+
+/* The table of a ramp that repeats or places stops by pixels. It covers only
+   the part of the line between the first and the last stop, so that a line
+   one pixel wide keeps its place in it. */
+static void gradient_build_scaled_lut(const StyleGradient *ramp, float line,
+                                      uint32_t lut[256], float *start,
+                                      float *span)
+{
+    float at[STYLE_GRADIENT_STOP_LIMIT] = {0.0f};
+    unsigned count = ramp->stop_count;
+    if (count > STYLE_GRADIENT_STOP_LIMIT) count = STYLE_GRADIENT_STOP_LIMIT;
+    float latest = 0.0f;
+    for (unsigned i = 0; i < count; i++) {
+        if ((ramp->stop_auto >> i & 1u) != 0) continue;
+        at[i] = (float) ramp->stop_position[i] / 255.0f
+            + (float) ramp->stop_pixels[i] / 4.0f / line;
+        if (i != 0 && at[i] < latest) at[i] = latest;
+        latest = at[i];
+    }
+    for (unsigned i = 1; i + 1u < count; i++) {
+        if ((ramp->stop_auto >> i & 1u) == 0) continue;
+        unsigned next = i + 1u;
+        while (next + 1u < count && (ramp->stop_auto >> next & 1u) != 0) next++;
+        at[i] = at[i - 1u]
+            + (at[next] - at[i - 1u]) / (float) (next - i + 1u);
+    }
+    bool repeating = (ramp->angle & STYLE_GRADIENT_REPEATING) != 0;
+    *start = at[0];
+    *span = at[count - 1u] - at[0];
+    uint32_t last = ramp->stop_argb[count - 1u];
+    if (repeating && *span * line < 0.01f) {
+        for (unsigned i = 0; i < 256u; i++) lut[i] = last;
+        *start = 0.0f;
+        *span = 1.0f;
+        return;
+    }
+    if (!repeating && *span * line < 1.0f) {
+        *start = at[count - 1u] - 1.0f / line;
+        *span = 1.0f / line;
+    }
+    unsigned high = 0;
+    for (unsigned i = 0; i < 256u; i++) {
+        float sample = *start + *span * ((float) i + 0.5f) / 256.0f;
+        while (high < count && at[high] <= sample) high++;
+        if (high == 0) lut[i] = ramp->stop_argb[0];
+        else if (high == count) lut[i] = last;
+        else lut[i] = gradient_mix(ramp->stop_argb[high - 1u],
+            ramp->stop_argb[high], (unsigned) ((sample - at[high - 1u])
+                / (at[high] - at[high - 1u]) * 255.0f));
+    }
+    if (!repeating) {
+        /* The ends of the table also color what lies beyond them. */
+        lut[0] = ramp->stop_argb[0];
+        lut[255] = last;
+    }
+}
+
+static void gradient_build_setup(RenderGradientCacheEntry *entry,
+                                 const RenderGradientBox *box,
+                                 const StyleGradient *ramp)
+{
+    bool radial = (ramp->angle & STYLE_GRADIENT_RADIAL) != 0;
+    float center[2] = {0.0f, 0.0f}, radius[2] = {1.0f, 1.0f};
+    float direction_x = 0.0f, direction_y = 0.0f, line;
+    if (radial) {
+        gradient_radial_shape(box, ramp, center, radius);
+        line = radius[0];
+    } else {
+        float radians = (float) (ramp->angle & STYLE_GRADIENT_ANGLE_MASK)
+                        * 0.017453292f;
+        direction_x = sinf(radians);
+        direction_y = -cosf(radians);
+        line = fabsf((float) box->width * direction_x)
+               + fabsf((float) box->height * direction_y);
+        if (line < 1.0f) line = 1.0f;
+    }
+    float start = 0.0f, span = 1.0f;
+    if ((ramp->flags & STYLE_GRADIENT_PIXEL_STOPS) != 0
+        || (ramp->angle & STYLE_GRADIENT_REPEATING) != 0)
+        gradient_build_scaled_lut(ramp, line, entry->lut, &start, &span);
+    else {
+        gradient_build_lut(ramp, entry->lut);
+        /* The table's end also colors what lies beyond the line. */
+        unsigned last = ramp->stop_count - 1u;
+        if (ramp->stop_position[last] <= 255)
+            entry->lut[255] = ramp->stop_argb[last];
+    }
+    entry->long_color_runs = gradient_lut_has_long_runs(entry->lut);
+    float scale = 65536.0f / span;
+    entry->center_x = (float) box->x + center[0];
+    entry->center_y = (float) box->y + center[1];
+    entry->scale_x = scale / radius[0];
+    entry->scale_y = scale / radius[1];
+    entry->inner = start * scale;
+    float center_x = (float) box->x + (float) box->width / 2.0f;
+    float center_y = (float) box->y + (float) box->height / 2.0f;
+    entry->step_x = (int32_t) (direction_x / line * scale);
+    entry->step_y = (int32_t) (direction_y / line * scale);
+    entry->origin = (int64_t) ((-center_x * direction_x
+                                - center_y * direction_y)
+                               / line * scale)
+        + (int64_t) ((0.5f - start) * scale);
+}
+
+static unsigned gradient_lut_index(const StyleGradient *ramp,
+                                   int64_t position)
+{
+    if ((ramp->angle & STYLE_GRADIENT_REPEATING) != 0)
+        return (unsigned) (position >> 8) & 255u;
+    return position <= 0 ? 0u : position >= 65535 ? 255u
+                              : (unsigned) (position >> 8);
+}
+
+static int64_t gradient_radial_position(
+    const RenderGradientCacheEntry *setup, int x, int y)
+{
+    float dx = ((float) x + 0.5f - setup->center_x) * setup->scale_x;
+    float dy = ((float) y + 0.5f - setup->center_y) * setup->scale_y;
+    float position = sqrtf(dx * dx + dy * dy) - setup->inner;
+    return position < 1e9f ? (int64_t) position : 1000000000;
+}
+
 static const RenderGradientCacheEntry *gradient_cached_setup(
-    TileCache *cache, const DrawCommand *command, size_t slot,
+    TileCache *cache, RenderGradientBox box, size_t slot,
     const StyleGradient *ramp, RenderGradientCacheEntry *fallback)
 {
     /* Scroll and positioned paint pass a translated stack copy of the
        command. Its address identifies neither the command nor its origin.
        Mask callers already pass their unrotated local box. */
-    RenderGradientBox box = {command->x, command->y,
-                             command->width, command->height};
     if (cache->gradient_cache == NULL) {
         cache->gradient_cache = budget_calloc(
             cache->budget, 1, sizeof(*cache->gradient_cache));
     }
     if (cache->gradient_cache == NULL) {
         memset(fallback, 0, sizeof(*fallback));
-        gradient_build_lut(ramp, fallback->lut);
-        fallback->long_color_runs = gradient_lut_has_long_runs(fallback->lut);
-        gradient_build_geometry(fallback, &box, ramp);
+        gradient_build_setup(fallback, &box, ramp);
         cache->gradient_lut_builds++;
         return fallback;
     }
@@ -1708,9 +2114,7 @@ static const RenderGradientCacheEntry *gradient_cached_setup(
             victim = entry;
         }
     }
-    gradient_build_lut(ramp, victim->lut);
-    victim->long_color_runs = gradient_lut_has_long_runs(victim->lut);
-    gradient_build_geometry(victim, &box, ramp);
+    gradient_build_setup(victim, &box, ramp);
     victim->slot = slot;
     victim->box = box;
     victim->valid = true;
@@ -1730,7 +2134,7 @@ static void rasterize_gradient_span(TileCache *cache, RasterTarget *target,
     size_t index, int64_t position)
 {
     (void) cache; /* Counters are omitted from ordinary PSP builds. */
-    bool raw_color = target->filter_code == STYLE_FILTER_NONE
+    bool raw_color = target->color_filter == NULL
         && !target->forced_dark;
     while (x < end) {
         uint32_t argb = setup->lut[gradient_lut_index(ramp, position)];
@@ -1789,7 +2193,21 @@ static void rasterize_gradient_span(TileCache *cache, RasterTarget *target,
     }
 }
 
-static void rasterize_gradient_fill(TileCache *cache,
+/* The table position of a point of the command in the box it falls into. */
+static int64_t gradient_tile_position(
+    const RenderGradientCacheEntry *setup, const LayoutGradientTile *tile,
+    bool radial, int x, int y)
+{
+    x = (x - tile->x) % tile->width;
+    y = (y - tile->y) % tile->height;
+    if (x < 0) x += tile->width;
+    if (y < 0) y += tile->height;
+    return radial ? gradient_radial_position(setup, x, y)
+        : setup->origin + (int64_t) setup->step_x * x
+          + (int64_t) setup->step_y * y;
+}
+
+static TILEFINCH_OUT_OF_LINE void rasterize_gradient_fill(TileCache *cache,
                                     RasterTarget *target,
                                     const DrawCommand *command,
                                     const StyleGradient *ramp,
@@ -1798,8 +2216,13 @@ static void rasterize_gradient_fill(TileCache *cache,
                                     int radius, unsigned alpha)
 {
     RenderGradientCacheEntry fallback;
-    const RenderGradientCacheEntry *setup = gradient_cached_setup(
-        cache, command, gradient_slot, ramp, &fallback);
+    LayoutGradientTile tile = cache->layout->gradient_tiles[gradient_slot];
+    bool tiled = tile.width > 0 && tile.height > 0;
+    const RenderGradientCacheEntry *setup = gradient_cached_setup(cache,
+        tiled ? (RenderGradientBox) {0, 0, tile.width, tile.height}
+              : (RenderGradientBox) {command->x, command->y,
+                                     command->width, command->height},
+        gradient_slot, ramp, &fallback);
     const uint32_t *lut = setup->lut;
     int corner_radii[4];
     style_border_radius_resolve_corners(
@@ -1815,7 +2238,7 @@ static void rasterize_gradient_fill(TileCache *cache,
     int32_t step_y = setup->step_y;
     int64_t origin = setup->origin;
     bool radial = (ramp->angle & STYLE_GRADIENT_RADIAL) != 0;
-    bool spans = !radial && setup->long_color_runs && alpha == 255u
+    bool spans = !radial && !tiled && setup->long_color_runs && alpha == 255u
         && target->blend_mode == LAYOUT_MIX_BLEND_NORMAL;
 #ifdef TILEFINCH_TEST_FAULTS
     spans = spans && !tilefinch_test_faults()->raster_span_reference;
@@ -1855,12 +2278,11 @@ static void rasterize_gradient_fill(TileCache *cache,
                     continue;
                 }
                 if (rounded
-                    && !point_in_rounded_clips(target->rounded_clips,
-                                               target->rounded_clip_count,
-                                               x, y)) continue;
-                int64_t sample = radial
-                    ? gradient_radial_position(setup, command, ramp, x, y)
-                    : position;
+                    && !point_in_rounded_clips(target, x, y)) continue;
+                int64_t sample = tiled
+                    ? gradient_tile_position(setup, &tile, radial,
+                                             x - command->x, y - command->y)
+                    : radial ? gradient_radial_position(setup, x, y) : position;
                 uint32_t argb = lut[gradient_lut_index(ramp, sample)];
                 unsigned stop_alpha = (argb >> 24) & 0xffu;
                 unsigned blended = alpha * stop_alpha / 255u;
@@ -1890,12 +2312,11 @@ static void rasterize_gradient_fill(TileCache *cache,
                 command->width, command->height, corner_radii);
             if (coverage == 0) continue;
             if (rounded
-                && !point_in_rounded_clips(target->rounded_clips,
-                                           target->rounded_clip_count,
-                                           x, y)) continue;
-            int64_t sample = radial
-                ? gradient_radial_position(setup, command, ramp, x, y)
-                : position;
+                && !point_in_rounded_clips(target, x, y)) continue;
+            int64_t sample = tiled
+                ? gradient_tile_position(setup, &tile, radial,
+                                         x - command->x, y - command->y)
+                : radial ? gradient_radial_position(setup, x, y) : position;
             uint32_t argb = lut[gradient_lut_index(ramp, sample)];
             unsigned stop_alpha = (argb >> 24) & 0xffu;
             unsigned blended = alpha * stop_alpha / 255u;
@@ -1925,7 +2346,9 @@ static void image_mask_gradient_prepare(TileCache *cache,
         paint->local.width = command->height;
         paint->local.height = command->width;
     }
-    paint->setup = gradient_cached_setup(cache, &paint->local, slot,
+    paint->setup = gradient_cached_setup(cache,
+        (RenderGradientBox) {0, 0, paint->local.width, paint->local.height},
+        slot,
                                          paint->ramp, fallback);
 }
 
@@ -1933,21 +2356,11 @@ static uint32_t image_mask_gradient_argb(const DrawCommand *command,
     const ImageMaskGradient *paint, int x, int y)
 {
     int local_x = x - command->x, local_y = y - command->y;
-    unsigned rotation = draw_command_rotation_quadrants(command);
-    int at_x = local_x, at_y = local_y;
-    if (rotation == 1u) {
-        at_x = local_y;
-        at_y = paint->local.height - 1 - local_x;
-    } else if (rotation == 2u) {
-        at_x = paint->local.width - 1 - local_x;
-        at_y = paint->local.height - 1 - local_y;
-    } else if (rotation == 3u) {
-        at_x = paint->local.width - 1 - local_y;
-        at_y = local_x;
-    }
+    int at_x, at_y;
+    image_unturned_point(command, paint->local.width, paint->local.height,
+                         local_x, local_y, &at_x, &at_y);
     int64_t position = (paint->ramp->angle & STYLE_GRADIENT_RADIAL) != 0
-        ? gradient_radial_position(paint->setup, &paint->local,
-                                    paint->ramp, at_x, at_y)
+        ? gradient_radial_position(paint->setup, at_x, at_y)
         : paint->setup->origin + (int64_t) paint->setup->step_x * at_x
           + (int64_t) paint->setup->step_y * at_y;
     return paint->setup->lut[gradient_lut_index(paint->ramp, position)];
@@ -2135,19 +2548,26 @@ static void rasterize_shadow(RasterTarget *target, const DrawCommand *command,
                <= SHADOW_EDGE_TABLE;
     bool direct = target->alpha != NULL
         && target->blend_mode == LAYOUT_MIX_BLEND_NORMAL;
-    /* Clipped to outside the border box (the shadow rect): a pixel keeps
+    /* Clipped to outside the border box (the shadow rect without its spread
+       and offset): a pixel keeps
        the share of its shadow the box does not cover, with the box's
        coverage computed exactly as its background fill computes it. Rows
-       skip the box's fully covered interior, which holds the whole core. */
+       skip the box's fully covered interior. */
     bool outside_box = command->image_fit == LAYOUT_SHADOW_OUTSIDE_BOX;
-    int box_x = shadow_x, box_y = shadow_y;
-    int box_width = shadow_width, box_height = shadow_height;
-    int box_radius = radius;
+    int box_x = 0, box_y = 0, box_width = 0, box_height = 0;
+    int box_radius = 0;
     if (outside_box) {
-        box_x = raster_extent_to_int((int64_t) shadow_x
+        int64_t spread = command->font_size;
+        box_x = raster_extent_to_int((int64_t) shadow_x + spread
             - (int16_t) command->text_length);
-        box_y = raster_extent_to_int((int64_t) shadow_y
+        box_y = raster_extent_to_int((int64_t) shadow_y + spread
             - (int16_t) (command->text_length >> 16));
+        box_width = raster_extent_to_int(shadow_width - 2 * spread);
+        box_height = raster_extent_to_int(shadow_height - 2 * spread);
+        if (box_width <= 0 || box_height <= 0) outside_box = false;
+        /* A square box casts a square shadow whatever its spread. */
+        if (radius > 0 && radius > spread)
+            box_radius = raster_extent_to_int(radius - spread);
     }
     bool skip_interior = outside_box;
 #ifdef TILEFINCH_TEST_FAULTS
@@ -2222,8 +2642,7 @@ static void rasterize_shadow(RasterTarget *target, const DrawCommand *command,
             run_x0 = core_x0 > span_x0 ? core_x0 : span_x0;
             run_x1 = core_x1 < span_x1 ? core_x1 : span_x1;
             if (run_x1 <= run_x0) run_x0 = run_x1 = span_x1;
-            /* The core columns of a row through the box lie inside it:
-               nothing paints there, so no run. */
+            /* A row through the box clips its core columns too. */
             if (box_row) run_x0 = run_x1 = span_x1;
         }
         for (int x = span_x0; x < span_x1; x++, index++) {
@@ -2250,9 +2669,7 @@ static void rasterize_shadow(RasterTarget *target, const DrawCommand *command,
                 continue;
             }
             if (rounded
-                && !point_in_rounded_clips(target->rounded_clips,
-                                           target->rounded_clip_count,
-                                           x, y)) continue;
+                && !point_in_rounded_clips(target, x, y)) continue;
             unsigned blended;
             bool core_column = core && x >= core_x0 && x < core_x1;
             if (core_row && core_column) blended = alpha;
@@ -2284,13 +2701,101 @@ static void rasterize_shadow(RasterTarget *target, const DrawCommand *command,
     }
 }
 
+/* One soft `inset` box-shadow layer: the shadow is everything in the padding
+   box (the command's bounds) outside a rect moved by the offsets and drawn
+   in by the spread, faded across its edge. */
+__attribute__((noinline))
+static void rasterize_inset_shadow(RasterTarget *target,
+                                   const DrawCommand *command,
+                                   int x0, int y0, int x1, int y1,
+                                   unsigned alpha)
+{
+    int64_t spread = command->font_size;
+    int blur = command->scale < 0 ? 0 : command->scale;
+    if (blur > RASTER_COMMAND_SCALE_LIMIT) blur = RASTER_COMMAND_SCALE_LIMIT;
+    int hole_x = raster_extent_to_int((int64_t) command->x + spread
+        + (int16_t) command->text_length);
+    int hole_y = raster_extent_to_int((int64_t) command->y + spread
+        + (int16_t) (command->text_length >> 16));
+    int hole_width = raster_extent_to_int((int64_t) command->width
+                                          - 2 * spread);
+    int hole_height = raster_extent_to_int((int64_t) command->height
+                                           - 2 * spread);
+    bool hole = hole_width > 0 && hole_height > 0;
+    int radii[4];
+    style_border_radius_resolve_corners(
+        command->radius, command->width, command->height, radii);
+    int radius = style_border_radius_maximum(command->radius);
+    bool corners = radius > 0;
+    radius = radius > spread ? raster_extent_to_int(radius - spread) : 0;
+    /* Rows and columns this far inside the hole get no shadow. */
+    int64_t reach = (int64_t) blur + radius;
+    int64_t clear_x0 = hole_x + reach, clear_x1 = (int64_t) hole_x
+        + hole_width - reach;
+    int64_t clear_y0 = hole_y + reach, clear_y1 = (int64_t) hole_y
+        + hole_height - reach;
+    for (int y = y0; y < y1; y++) {
+        int span_x0 = 0, span_x1 = 0;
+        size_t index = 0;
+        bool rounded = false;
+        if (!render_raster_target_span(target, y, x0, x1, &span_x0, &span_x1,
+                                       &index, &rounded)) continue;
+        bool clear = hole && y >= clear_y0 && y < clear_y1;
+        for (int x = span_x0; x < span_x1; x++, index++) {
+            if (clear && x >= clear_x0 && x < clear_x1) {
+                int next = clear_x1 < span_x1 ? (int) clear_x1 : span_x1;
+                index += (size_t) (next - x) - 1u;
+                x = next - 1;
+                continue;
+            }
+            if (rounded
+                && !point_in_rounded_clips(target, x, y)) continue;
+            unsigned value = alpha;
+            if (hole) value -= shadow_pixel_alpha(
+                x, y, hole_x, hole_y, hole_width, hole_height, radius, blur,
+                alpha);
+            if (corners && value != 0)
+                value = (value * rounded_rect_coverage_quarters(
+                    x, y, command->x, command->y, command->width,
+                    command->height, radii) + 2u) / 4u;
+            if (value == 0) continue;
+            blend_at_index(target, index, rgb565_dither_source(
+                command->color, x & 3, y), value);
+        }
+    }
+}
+
 /* Kept out of render_rasterize_command for the same reason rasterize_shadow is:
    the stroke arm derives an inner box, dash phases and the annulus
    coverage of two rounded rectangles, and inlining all of that charges
    every fill, image and glyph dispatch its instruction-cache footprint.
    The hot-symbol ratchet measures that dispatch. */
 __attribute__((noinline))
-static void rasterize_stroke_rect(TileCache *cache, RasterTarget *target,
+/* Whether a pixel of a border belongs to `side`: neighbors meet on the line
+   through the outer and inner corners, where a point is as far into one side
+   as into the other for their widths. */
+static bool stroke_side_holds(const DrawCommand *command, unsigned side,
+                              const int widths[4], int x, int y)
+{
+    /* Twice the distance of the pixel's center from each outer edge. */
+    int64_t depths[4] = {
+        2 * ((int64_t) y - command->y) + 1,
+        2 * ((int64_t) command->x + command->width - x) - 1,
+        2 * ((int64_t) command->y + command->height - y) - 1,
+        2 * ((int64_t) x - command->x) + 1
+    };
+    if (widths[side] <= 0) return false;
+    for (unsigned other = 0; other < 4u; other++) {
+        if (other == side || widths[other] <= 0) continue;
+        int64_t mine = depths[side] * widths[other];
+        int64_t theirs = depths[other] * widths[side];
+        if (mine > theirs || (mine == theirs && other < side)) return false;
+    }
+    return true;
+}
+
+static TILEFINCH_OUT_OF_LINE void rasterize_stroke_rect(
+                                  TileCache *cache, RasterTarget *target,
                                   const DrawCommand *command,
                                   int x0, int y0, int x1, int y1)
 {
@@ -2326,6 +2831,10 @@ static void rasterize_stroke_rect(TileCache *cache, RasterTarget *target,
         if (bottom > RASTER_COMMAND_SCALE_LIMIT) bottom = RASTER_COMMAND_SCALE_LIMIT;
         if (left > RASTER_COMMAND_SCALE_LIMIT) left = RASTER_COMMAND_SCALE_LIMIT;
     }
+    const int side_widths[4] = {top, right, bottom, left};
+    unsigned only_side = command->image_fit == LAYOUT_STROKE_SIDES
+            && command->letter_spacing >= 1 && command->letter_spacing <= 4
+        ? (unsigned) command->letter_spacing - 1u : 4u;
     int64_t inner_width64 = (int64_t) command->width - left - right;
     int64_t inner_height64 = (int64_t) command->height - top - bottom;
     bool has_inner = inner_width64 > 0 && inner_height64 > 0;
@@ -2347,6 +2856,21 @@ static void rasterize_stroke_rect(TileCache *cache, RasterTarget *target,
     int inner_corner_radii[4];
     style_border_radius_resolve_corners(
         inner_radius, inner_width, inner_height, inner_corner_radii);
+    if (command->image_fit == LAYOUT_STROKE_SIDES) {
+        /* Each corner is as round inside as its wider side leaves it. */
+        const int corner_sides[4] = {
+            left > top ? left : top, right > top ? right : top,
+            right > bottom ? right : bottom, left > bottom ? left : bottom};
+        int limit = (inner_width < inner_height
+                     ? inner_width : inner_height) / 2;
+        inner_radius = 0;
+        for (size_t corner = 0; corner < 4; corner++) {
+            int inner = corner_radii[corner] - corner_sides[corner];
+            if (inner > limit) inner = limit;
+            inner_corner_radii[corner] = inner > 0 ? inner : 0;
+            if (inner > inner_radius) inner_radius = inner;
+        }
+    }
     bool has_inner_radius =
         style_border_radius_maximum(inner_radius) > 0;
     RoundedStrokeGeometry stroke_geometry = {
@@ -2377,9 +2901,9 @@ static void rasterize_stroke_rect(TileCache *cache, RasterTarget *target,
         stroke_bottom = raster_extent_to_int(
             (int64_t) command->y + command->height - thickness);
         period = command->image_fit == LAYOUT_STROKE_DOTTED
-            ? thickness * 2 : thickness * 6;
+            ? thickness * 2 : thickness * (thickness >= 3 ? 3 : 5);
         painted = command->image_fit == LAYOUT_STROKE_DOTTED
-            ? thickness : thickness * 3;
+            ? thickness : thickness * (thickness >= 3 ? 2 : 3);
         /* x0 never precedes command->x and their true distance is
            below 2^32, so the wrapping unsigned subtraction is exact
            and a 32-bit remainder replaces the 64-bit one. */
@@ -2486,6 +3010,9 @@ static void rasterize_stroke_rect(TileCache *cache, RasterTarget *target,
                        && y >= inner_y && y < inner_bottom) {
                 continue;
             }
+            if (only_side < 4u
+                && !stroke_side_holds(command, only_side, side_widths, x, y))
+                continue;
             if (dashed) {
                 /* The phase only matters modulo the period, so
                    anchoring it at the clamp origin instead of the
@@ -2498,10 +3025,8 @@ static void rasterize_stroke_rect(TileCache *cache, RasterTarget *target,
                 if (phase % period >= painted) continue;
             }
             if (rounded
-                && !point_in_rounded_clips(target->rounded_clips,
-                                           target->rounded_clip_count,
-                                           x, y)) continue;
-            blend_at_index(
+                && !point_in_rounded_clips(target, x, y)) continue;
+            blend_surface_at_index(
                 target, index, command->color,
                 coverage == 4u ? alpha
                                : (alpha * coverage + 2u) / 4u);
@@ -2520,7 +3045,7 @@ static void rasterize_stroke_rect(TileCache *cache, RasterTarget *target,
    at most one 128-pixel strip at a time with seven RGB565 rows (1.75 KiB).
    Ordinary commands never enter it and pay only the radius test. */
 __attribute__((noinline))
-static void rasterize_small_backdrop_blur(
+static TILEFINCH_OUT_OF_LINE void rasterize_small_backdrop_blur(
     RasterTarget *target, const DrawCommand *command,
     int x0, int y0, int x1, int y1, unsigned radius)
 {
@@ -2545,23 +3070,26 @@ static void rasterize_small_backdrop_blur(
             while (prepared_through < need) {
                 prepared_through++;
                 uint16_t *output = rows[prepared_through % 7];
+                int sample_y = prepared_through - target->origin_y;
+                bool valid_y = sample_y >= 0 && sample_y < target->height;
                 for (int local_x = 0; local_x < chunk_width; local_x++) {
                     int world_x = chunk_x + local_x;
                     unsigned red = 0, green = 0, blue = 0, samples = 0;
-                    for (int dx = -(int) radius;
-                         dx <= (int) radius; dx++) {
-                        int sample_x = world_x + dx;
-                        if (sample_x < chunk_x) sample_x = chunk_x;
-                        if (sample_x >= chunk_right) sample_x = chunk_right - 1;
-                        size_t index = 0;
-                        if (!raster_target_index(
-                                target, sample_x, prepared_through,
-                                &index)) continue;
-                        uint16_t pixel = target->pixels[index];
-                        red += tilefinch_rgb565_red_code(pixel);
-                        green += tilefinch_rgb565_green_code(pixel);
-                        blue += tilefinch_rgb565_blue_code(pixel);
-                        samples++;
+                    if (valid_y) {
+                        size_t row_base = (size_t) sample_y * target->stride;
+                        for (int dx = -(int) radius;
+                             dx <= (int) radius; dx++) {
+                            int sample_x = world_x + dx;
+                            if (sample_x < chunk_x) sample_x = chunk_x;
+                            if (sample_x >= chunk_right) sample_x = chunk_right - 1;
+                            int tile_x = sample_x - target->origin_x;
+                            if (tile_x < 0 || tile_x >= target->width) continue;
+                            uint16_t pixel = target->pixels[row_base + (size_t) tile_x];
+                            red += tilefinch_rgb565_red_code(pixel);
+                            green += tilefinch_rgb565_green_code(pixel);
+                            blue += tilefinch_rgb565_blue_code(pixel);
+                            samples++;
+                        }
                     }
                     output[local_x] = samples == 0 ? 0
                         : tilefinch_rgb565_pack_codes(
@@ -2672,7 +3200,7 @@ static void rasterize_sheared_fill(RasterTarget *target,
 /* CSS triangles are four border wedges meeting at the zero-sized content
    box. Sample only the clipped tile; no temporary surface or row commands. */
 __attribute__((noinline))
-static void rasterize_border_triangle(RasterTarget *target,
+static TILEFINCH_OUT_OF_LINE void rasterize_border_triangle(RasterTarget *target,
                                       const DrawCommand *command)
 {
     unsigned rotation = draw_command_rotation_quadrants(command);
@@ -2714,13 +3242,79 @@ static void rasterize_border_triangle(RasterTarget *target,
     }
 }
 
+static void rasterize_command_run(TileCache *cache, RasterTarget *target,
+                                  const DrawCommand *command);
+
+static TILEFINCH_OUT_OF_LINE void rasterize_filtered_command(
+    TileCache *cache, RasterTarget *target, const DrawCommand *command,
+    const uint16_t ops[STYLE_FILTER_OP_LIMIT])
+{
+    RasterColorFilter filter;
+    raster_color_filter_build(&filter, ops);
+    target->color_filter = &filter;
+    render_rasterize_command(cache, target, command);
+    target->color_filter = NULL;
+}
+
+/* Paint writes one stretch per row, so a clip whose outline covers several
+   takes a pass over the command for each, and nested ones for each
+   combination. */
 void render_rasterize_command(TileCache *cache, RasterTarget *target,
                               const DrawCommand *command)
 {
-    target->filter_code = (uint8_t) draw_command_filter_code(command);
+    unsigned filter_code = draw_command_filter_code(command);
+    if (filter_code != 0 && target->color_filter == NULL
+        && cache->layout != NULL
+        && filter_code <= cache->layout->color_filter_count
+        && intersects(command, target->left, target->top, target->right,
+                      target->bottom)) {
+        rasterize_filtered_command(
+            cache, target, command,
+            cache->layout->color_filters[filter_code - 1u]);
+        return;
+    }
+    unsigned runs = 1u;
+    for (size_t i = 0; i < target->rounded_clip_count; i++) {
+        const RoundedClip *clip = &target->rounded_clips[i];
+        unsigned own = clip->polygon == NULL ? 1u
+            : clip_shape_polygon_runs(clip->polygon, clip->radius);
+        if (runs * own <= RENDER_POLYGON_RUN_LIMIT) runs *= own;
+    }
+    for (unsigned run = 1; run <= runs; run++) {
+        target->clip_run = (uint16_t) (runs == 1u ? 0 : run);
+        rasterize_command_run(cache, target, command);
+    }
+    target->clip_run = 0;
+}
+
+/* A gradient whose stops all share one color is a flat surface: drawn as a
+   plain fill it takes the coordinated conversion and skips the ramp. */
+static bool flat_gradient_fill(const TileCache *cache,
+                               const DrawCommand *command, DrawCommand *fill)
+{
+    size_t slot = 0;
+    if (!draw_command_fill_gradient(command, &slot) || cache->layout == NULL
+        || slot >= cache->layout->gradient_count
+        || (command->image_fit & LAYOUT_FILL_GRADIENT_AS_MASK) != 0)
+        return false;
+    const StyleGradient *ramp = &cache->layout->gradients[slot];
+    if (ramp->stop_count == 0) return false;
+    for (unsigned i = 1; i < ramp->stop_count; i++)
+        if (ramp->stop_argb[i] != ramp->stop_argb[0]) return false;
+    *fill = *command;
+    fill->font_size = 0;
+    fill->color = ramp->stop_argb[0] & 0x00ffffffu;
+    fill->opacity_scale = (uint16_t) ((fill->opacity_scale
+        * (ramp->stop_argb[0] >> 24) + 127u) / 255u);
+    return true;
+}
+
+static void rasterize_command_run(TileCache *cache, RasterTarget *target,
+                                  const DrawCommand *command)
+{
+    DrawCommand fill;
+    if (flat_gradient_fill(cache, command, &fill)) command = &fill;
     target->blend_mode = (uint8_t) draw_command_blend_mode(command);
-    target->filter_low_amount =
-        (command->font_italic & LAYOUT_COMMAND_FILTER_LOW_AMOUNT) != 0;
     target->forced_dark = cache->forced_dark;
     target->forced_dark_role = command->type == DRAW_IMAGE
         ? FORCED_DARK_NONE
@@ -2733,8 +3327,7 @@ void render_rasterize_command(TileCache *cache, RasterTarget *target,
                     ? FORCED_DARK_BORDER : FORCED_DARK_INK));
     target->resolved_color_source = command->color;
     target->resolved_color_value = raster_filter_color(
-        command->color, target->filter_code, target->filter_low_amount,
-        target->forced_dark,
+        command->color, target->color_filter, target->forced_dark,
         (ForcedDarkRole) target->forced_dark_role);
     target->resolved_color_valid = true;
     if (!intersects(command, target->left, target->top,
@@ -2767,7 +3360,9 @@ void render_rasterize_command(TileCache *cache, RasterTarget *target,
     if (command->type == DRAW_SHADOW_RECT) {
         unsigned alpha = 255u * command->opacity_scale / 256u;
         if (alpha == 0) return;
-        rasterize_shadow(target, command, x0, y0, x1, y1, alpha);
+        if (command->image_fit == LAYOUT_SHADOW_INSIDE_BOX)
+            rasterize_inset_shadow(target, command, x0, y0, x1, y1, alpha);
+        else rasterize_shadow(target, command, x0, y0, x1, y1, alpha);
         return;
     }
     if (command->type == DRAW_FILL_RECT) {
@@ -2860,9 +3455,7 @@ void render_rasterize_command(TileCache *cache, RasterTarget *target,
                     : 4u;
                 if (coverage == 0) continue;
                 if (rounded
-                    && !point_in_rounded_clips(target->rounded_clips,
-                                               target->rounded_clip_count,
-                                               x, y)) continue;
+                    && !point_in_rounded_clips(target, x, y)) continue;
                 blend_surface_at_index(
                     target, index, command->color,
                     (alpha * coverage + 2u) / 4u);

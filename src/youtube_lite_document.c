@@ -112,6 +112,16 @@ bool youtube_lite_html_escape(YoutubeLiteHtml *html, const char *text)
     return youtube_lite_html_escape_bytes(html, text, strlen(text));
 }
 
+/* A position or length in a video: M:SS, or H:MM:SS from an hour on. */
+static const char *lite_clock(char text[16], unsigned seconds)
+{
+    unsigned hours = seconds / 3600u;
+    int used = hours != 0 ? snprintf(text, 16, "%u:%02u:", hours, seconds / 60u % 60u)
+        : snprintf(text, 16, "%u:", seconds / 60u);
+    snprintf(text + used, 16u - (size_t) used, "%02u", seconds % 60u);
+    return text;
+}
+
 /* Only the surrounding markup is trusted. Keep the same escaping and
    allocation-failure handling for card, channel and detail metadata. */
 static bool lite_html_wrapped(YoutubeLiteHtml *html, const char *before,
@@ -420,6 +430,7 @@ bool youtube_lite_html_header(YoutubeLiteHtml *html, const char *query,
         "<input id=yt-search name=search_query type=search dir=auto"
         " aria-label=\"{{Search YouTube}}\""
         " placeholder=\"{{Search YouTube}}\" value=\"";
+    html->compact = compact_results;
     return lite_html_wrapped(html, prefix, page_title, style)
         && (!signed_in || youtube_lite_html_text(html, account_header_style))
         && youtube_lite_html_text(html, header_tail)
@@ -526,6 +537,17 @@ static bool lite_html_queue_label(YoutubeLiteHtml *html, const char *title)
         && (!cut || youtube_lite_html_text(html, "..."));
 }
 
+/* A card's picture. Compact shows it at 106x60, where YouTube's smallest,
+   120x90 with black bars above and below, looks the same as the 320x180 one
+   and has a fifth of its pixels; object-fit crops the bars away. */
+static bool lite_html_thumbnail(YoutubeLiteHtml *html, const char *video_id)
+{
+    return youtube_lite_html_format(
+        html, "<img class=thumb src=\"https://i.ytimg.com/vi/%s/%sdefault.jpg\" "
+              "width=160 height=90 loading=lazy alt=\"\">",
+        video_id, html->compact ? "" : "mq");
+}
+
 static bool lite_html_video(YoutubeLiteHtml *html,
                             const YoutubeLiteVideo *video,
                             bool autofocus, const char *search_query,
@@ -555,12 +577,8 @@ static bool lite_html_video(YoutubeLiteHtml *html,
         || (queue_index == SIZE_MAX && video->broadcast != YOUTUBE_LITE_BROADCAST_UPCOMING
             && !youtube_lite_html_ui_markup(html, " aria-label=\"{{Play}}\""))
         || (stable_search_focus && !youtube_lite_html_format(html, " id=yt-result-card-%s", video->id))
-        || !youtube_lite_html_text(html, ">")
-        || !youtube_lite_html_format(
-            html, "<span class=thumb-wrap><img class=thumb "
-                  "src=\"https://i.ytimg.com/vi/%s/mqdefault.jpg\" "
-                  "width=160 height=90 loading=lazy alt=\"\">",
-            video->id)
+        || !youtube_lite_html_text(html, "><span class=thumb-wrap>")
+        || !lite_html_thumbnail(html, video->id)
         || (video->has_progress && !lite_html_ui_format(html,
             "<span class=watch-progress aria-label=\"%u {{percent watched}}\"><span class=watch-progress-fill style=\"width:%u%%\"></span></span>",
             video->progress_percent, video->progress_percent))
@@ -728,11 +746,11 @@ static void lite_watch_details(
     if (youtube_lite_json_key_string(
             details, "lengthSeconds", seconds, sizeof(seconds))) {
         unsigned long total = strtoul(seconds, NULL, 10);
-        if (total <= 604800u) watch->duration_seconds = (unsigned) total;
         /* A live broadcast reports a length of 0: show none. */
-        if (total != 0u)
-            snprintf(watch->video.duration, sizeof(watch->video.duration),
-                     "%lu:%02lu", total / 60u, total % 60u);
+        if (total != 0u && total <= 604800u) {
+            watch->duration_seconds = (unsigned) total;
+            lite_clock(watch->video.duration, (unsigned) total);
+        }
     }
 }
 
@@ -869,8 +887,15 @@ static bool lite_html_comment(YoutubeLiteHtml *html,
         || !youtube_lite_html_text(html, "</div><p class=comment-text>")
         || !lite_html_multiline(html, comment->text)
         || !youtube_lite_html_text(html, "</p>")) return false;
-    if (comment->likes[0] != '\0'
-        && (!lite_html_wrapped(html, "<div class=comment-likes>", comment->likes, " likes</div>"))) return false;
+    /* The catalogs name the action, not the count: "Like: 12" reads as a
+       label in every language but English, which has its own phrase. */
+    if (comment->likes[0] != '\0') {
+        bool english = tilefinch_ui_translation_bound_language() == TILEFINCH_UI_LANGUAGE_ENGLISH;
+        if (!youtube_lite_html_ui_markup(html, english
+                ? "<div class=comment-likes>" : "<div class=comment-likes>{{Like}}: ")
+            || !youtube_lite_html_escape(html, comment->likes)
+            || !youtube_lite_html_text(html, english ? " likes</div>" : "</div>")) return false;
+    }
     return youtube_lite_html_text(html, "</article>");
 }
 
@@ -2257,8 +2282,8 @@ void youtube_lite_build_work_pump(YoutubeLiteBuildWork *work)
             const YoutubeLiteVideo *recent = &work->watch.video;
             ok = youtube_lite_html_ui_markup(&work->html, "<section id=yt-recent-video><h2>{{Recently watched}}</h2>");
             if (ok && recent->has_resume)
-                ok = lite_html_ui_format(&work->html, "<p class=hint>{{Continue from}} %u:%02u</p>",
-                    recent->resume_seconds / 60u, recent->resume_seconds % 60u);
+                ok = lite_html_ui_format(&work->html, "<p class=hint>{{Continue from}} %s</p>",
+                    lite_clock((char[16]) {0}, recent->resume_seconds));
             else if (ok && recent->has_progress)
                 ok = lite_html_ui_format(&work->html, "<p class=hint>%u%% {{watched}}</p>", recent->progress_percent);
             ok = ok && lite_html_video(&work->html, recent, false, NULL, SIZE_MAX, false)
@@ -2354,6 +2379,19 @@ void youtube_lite_build_work_pump(YoutubeLiteBuildWork *work)
         lite_build_work_fail(work);
 }
 
+/* One more entry of a player queue, its title cut on a character boundary.
+   The caller has checked that the page has room. */
+void youtube_lite_queue_video(YoutubePlaylistPage *page, const YoutubeLiteVideo *video)
+{
+    YoutubePlaylistEntry *entry = &page->entries[page->count++];
+    memcpy(entry->video_id, video->id, sizeof(entry->video_id));
+    size_t length = strlen(video->title);
+    if (length >= sizeof(entry->title))
+        length = tilefinch_utf8_complete_prefix(video->title, sizeof(entry->title) - 1u);
+    memcpy(entry->title, video->title, length);
+    entry->title[length] = '\0';
+}
+
 bool youtube_lite_build_work_take_document(
     YoutubeLiteBuildWork *work, YoutubeLiteDocument *document)
 {
@@ -2367,15 +2405,8 @@ bool youtube_lite_build_work_take_document(
         playlist->first = work->playlist_base + work->playlist_offset;
         playlist->count = 0;
         for (size_t at = 0; at < work->video_count; at++) {
-            if (work->videos[at].unplayable) continue;
-            size_t i = playlist->count++;
-            memcpy(playlist->entries[i].video_id, work->videos[at].id, sizeof(playlist->entries[i].video_id));
-            snprintf(playlist->entries[i].title, sizeof(playlist->entries[i].title), "%s", work->videos[at].title);
-            size_t length = strlen(playlist->entries[i].title);
-            if (length == sizeof(playlist->entries[i].title) - 1u) {
-                while (length && ((unsigned char) work->videos[at].title[length] & 0xc0u) == 0x80u) length--;
-                playlist->entries[i].title[length] = '\0';
-            }
+            if (!work->videos[at].unplayable)
+                youtube_lite_queue_video(playlist, &work->videos[at]);
         }
         if (!lite_playlist_next_url(work, playlist->next_url, sizeof(playlist->next_url))) {
             budget_free(work->budget, playlist); lite_build_work_fail(work); return false;

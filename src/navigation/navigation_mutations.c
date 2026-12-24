@@ -98,7 +98,9 @@ bool navigation_head_scripts_are_nonvisual(const NavigationPage *page,
 
 /* The stylesheet's recorded sources are compared by address during style
    append; one that is freed could be mistaken for a later element at its
-   address, so its sheet stops vouching for any source. Until the next
+   address. A plain <style> leaves a NULL in its place, by which the next
+   append takes its rules out (navigation_append_style_sources_in_place);
+   for any other the sheet stops vouching for every source. Until the next
    rebuild its adopted rules apply by document scope alone, and the next
    relayout rebuilds (navigation_relayout_body). */
 static void navigation_retire_style_sources(Stylesheet *sheet,
@@ -110,6 +112,11 @@ static void navigation_retire_style_sources(Stylesheet *sheet,
         for (const lxb_dom_node_t *at = sheet->style_source_nodes[i];
              at != NULL; at = at->parent) {
             if (at == root || ++depth > 4096) {
+                if (at == root && stylesheet_style_source_removable(
+                        sheet, sheet->style_source_nodes[i])) {
+                    sheet->style_source_nodes[i] = NULL;
+                    break;
+                }
                 sheet->style_sources_bounded_out = true;
                 return;
             }
@@ -301,6 +308,7 @@ static bool navigation_focus_parent_style(
            composites nothing and focus paint stays exact under it. */
         bool translation_only = parent->transform_scale_q14 == 16384
             && parent->individual_rotate_quadrants == 0
+            && !parent->transform_mirrored
             && !parent->has_perspective;
         if (parent->opacity != 255
             || (parent->has_transform && !translation_only)

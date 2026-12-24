@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include <lexbor/dom/interfaces/node.h>
+#include <lexbor/dom/interfaces/text.h>
 
 #include "tilefinch/platform.h"
 #include "tilefinch/runtime_clock.h"
@@ -4604,11 +4605,15 @@ static int test_computed_style_host_generation(void)
         "<host-style-animate>", &result));
     char before[32];
     snprintf(before, sizeof(before), "%s", result.summary);
-    CHECK(script_runtime_advance(runtime, 32, 8, &result));
-    CHECK(script_runtime_evaluate_diagnostic(runtime,
-        "globalThis.pocSummary=getComputedStyle("
-        "document.getElementById('fade')).opacity",
-        "<host-style-animate-step>", &result));
+    /* The first frame starts the animation's clock at its first value. */
+    for (unsigned step = 0; step < 8u; step++) {
+        CHECK(script_runtime_advance(runtime, 32, 8, &result));
+        CHECK(script_runtime_evaluate_diagnostic(runtime,
+            "globalThis.pocSummary=getComputedStyle("
+            "document.getElementById('fade')).opacity",
+            "<host-style-animate-step>", &result));
+        if (strcmp(result.summary, before) != 0) break;
+    }
     if (strcmp(result.summary, before) == 0)
         printf("animation step: opacity stayed %s\n", before);
     CHECK(strcmp(result.summary, before) != 0);
@@ -4860,7 +4865,7 @@ static int test_computed_style_keywords_without_layout(void)
         count_style_layout_flush, &flushes);
     runtime->bridge.mutations->overflowed = true;
     flushes = 0;
-    CHECK(var_cache_eval(runtime, "pocSummary=cs.transform", "translate(12px, 0px)"));
+    CHECK(var_cache_eval(runtime, "pocSummary=cs.transform", "matrix(1, 0, 0, 1, 12, 0)"));
     CHECK(flushes == 0);
     CHECK(var_cache_eval(runtime,
         "__tilefinchTransitionSnapshot(p.__handle,['display','opacity','transform']);"
@@ -7813,7 +7818,8 @@ static int test_attribute_cache_ownership(void)
         "pocSummary=attributeOwnerReference.deref()===undefined?'RELEASED':'RETAINED'",
         "RELEASED"));
     CHECK(var_cache_eval(runtime,
-        "(()=>{let reads=0;const map=__tilefinchNamedNodeMapFor({},()=>{reads++;return []});"
+        "(()=>{let reads=0;const map=__tilefinchNamedNodeMapFor("
+        "{get __detachedAttributeNodes(){reads++;return []}});"
         "void map.item;void map.getNamedItem;const iterate=map[Symbol.iterator];"
         "if(reads)throw Error('method lookup read attributes');"
         "const empty=map.length===0&&iterate().next().done;"
@@ -10114,9 +10120,11 @@ static int test_dom_handle_release_connected_slots(void)
 /* Tables start small and double: a top-level document at
    SCRIPT_DOM_HANDLE_SLOT_INITIAL_TOP_LEVEL slots, a child frame's realm at
    SCRIPT_DOM_HANDLE_SLOT_INITIAL_CHILD_FRAME. Below the strict ceiling a
-   full table grows before it reclaims, so a page that drops wrappers in a
-   loop gets a bigger table rather than a collection, and the grown table
-   keeps every handle it gave out. */
+   full table grows before it reclaims, so a page that drops a few wrappers in
+   a loop gets a bigger table rather than a collection, and the grown table
+   keeps every handle it gave out. Dropped nodes worth a collection for the
+   document memory they hold (js_dom_bridge_reclaim_detached) give their
+   slots back instead, and the table stops growing. */
 static int test_dom_handle_table_starts_small(void)
 {
     static const struct {
@@ -10174,23 +10182,28 @@ static int test_dom_handle_table_starts_small(void)
         /* Dropped wrappers made in one script: the table grows (it would
            have had room at the old fixed size) instead of reclaiming. */
         size_t reuses = result.dom_handle_slot_reuses;
-        snprintf(script, sizeof(script),
+        static const char drop[] =
             "(()=>{globalThis.__keep=null;let made=0;"
             "for(let i=0;i<%zu;i++){document.createElement('u');made++;}"
-            "globalThis.pocSummary='DROPPED:'+made;})()",
-            cases[c].initial * 3u);
+            "globalThis.pocSummary='DROPPED:'+made;})()";
+        size_t room = cases[c].initial * 4u - runtime->bridge.node_count;
+        snprintf(script, sizeof(script), drop, room + 1u);
         CHECK(script_runtime_evaluate_diagnostic(
             runtime, script, "<handle-dropped>", &result));
         CHECK(strncmp(result.summary, "DROPPED:", 8) == 0
               && result.dom_handle_exhaustions == 0);
-        if (result.dom_handle_slot_capacity != cases[c].initial * 8u
-            || result.dom_handle_slot_reuses != reuses)
-            fprintf(stderr, "handle small scope=%d: capacity=%zu "
-                    "reuses=%zu->%zu growths=%zu\n", (int) cases[c].scope,
-                    result.dom_handle_slot_capacity, reuses,
-                    result.dom_handle_slot_reuses, result.dom_handle_growths);
         CHECK(result.dom_handle_slot_capacity == cases[c].initial * 8u
               && result.dom_handle_slot_reuses == reuses);
+        /* Far more of them than the table has slots: their memory brings
+           the collections that keep it at this size. */
+        snprintf(script, sizeof(script), drop, (size_t) 40000);
+        CHECK(script_runtime_evaluate_diagnostic(
+            runtime, script, "<handle-dropped-many>", &result));
+        CHECK(strcmp(result.summary, "DROPPED:40000") == 0
+              && result.dom_handle_exhaustions == 0
+              && result.dom_handle_slot_reuses > reuses + 20000u);
+        CHECK(result.dom_handle_slot_capacity
+              <= SCRIPT_DOM_HANDLE_SLOT_INITIAL_TOP_LEVEL * 8u);
         CHECK(collect_and_drain_finalizers(runtime, &result));
         script_runtime_destroy(runtime);
         document_destroy(&document);
@@ -10754,6 +10767,116 @@ static int test_motion_rule_cache_and_yield(void)
     script_runtime_destroy(runtime); stylesheet_destroy(&sheet); document_destroy(&document);
     CHECK(budget.current == 0 && budget_active_allocations(&budget, NULL) == 0);
     CHECK(budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
+/* Keyframes may leave out either end, which is then the element's own
+   style, and name several offsets at once. */
+static int test_motion_partial_keyframes(void)
+{
+    puts("test: animations whose keyframes leave out an end");
+    Budget budget; budget_init(&budget, 16u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    PocDocument document = {0};
+    static const char html[] =
+        "<!doctype html><head></head><body><div id=to></div><div id=list></div>"
+        "<div id=from></div><div id=middle></div><div id=spin></div>";
+    CHECK(document_parse(&document, &budget, html, sizeof(html) - 1u, 17));
+    ScriptRuntimeOptions options = {.defer_document_scripts = true};
+    CHECK(viewport_context_init(&options.viewport, 480, 272, 480, 272));
+    ScriptResult result;
+    ScriptRuntime *runtime = script_runtime_create_configured(&document, &budget,
+        8u * MIB, 2000, "https://motion.test/", &options, &result);
+    CHECK(runtime);
+    static const char setup[] =
+        "globalThis.ended=[];addEventListener('animationend',"
+        "e=>ended.push(e.target.id),true);"
+        "const style=document.createElement('style');"
+        "style.textContent='@keyframes a{/*x*/to{opacity:.6}}'"
+        "+'@keyframes b{60%,100%{opacity:.7}}@keyframes c{from{opacity:.2}}'"
+        "+'@keyframes d{50%{opacity:.3}}@keyframes e{to{opacity:.4}}'"
+        "+'#to{animation:a .1s forwards}#list{animation:b .1s forwards}'"
+        "+'#from{animation:c .1s forwards}#middle{animation:d .1s forwards}'"
+        "+'#spin{animation:e 1s infinite}';"
+        "document.head.appendChild(style);__tilefinchMaybeStartMotion();";
+    CHECK(script_runtime_evaluate_diagnostic(runtime, setup,
+                                             "<partial-keyframes>", &result));
+    for (unsigned tick = 0; tick < 64; tick++)
+        CHECK(script_runtime_advance(runtime, 16, 16, &result));
+    CHECK(script_runtime_evaluate_diagnostic(runtime,
+        "pocSummary=['to','list','from','middle','spin'].map(id=>"
+        "Number(document.getElementById(id).style.opacity)).join()+' '+"
+        "ended.sort().join()", "<partial-keyframes-check>", &result));
+    if (strcmp(result.summary, "0.6,0.7,0,0,0 from,list,middle,to") != 0)
+        fprintf(stderr, "partial keyframes: %s\n", result.summary);
+    CHECK(!strcmp(result.summary, "0.6,0.7,0,0,0 from,list,middle,to"));
+    script_runtime_destroy(runtime); document_destroy(&document);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
+/* An element in a namespace the document interned is a plain element
+   whatever its name, and has to be freed as one. */
+static int test_custom_namespace_elements_free(void)
+{
+    puts("test: elements of a custom namespace named like HTML ones are freed");
+    Budget budget; budget_init(&budget, 16u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    PocDocument document = {0};
+    static const char html[] = "<!doctype html><body><div id=h></div>";
+    CHECK(document_parse(&document, &budget, html, sizeof(html) - 1u, 17));
+    ScriptRuntimeOptions options = {.defer_document_scripts = true};
+    CHECK(viewport_context_init(&options.viewport, 480, 272, 480, 272));
+    ScriptResult result;
+    ScriptRuntime *runtime = script_runtime_create_configured(&document, &budget,
+        8u * MIB, 2000, "https://namespace.test/", &options, &result);
+    CHECK(runtime);
+    static const char probe[] =
+        "(()=>{const h=document.getElementById('h'),N='urn:example';let n=0;"
+        "for(const name of ['div','style','title','input','option','select',"
+        "'textarea','a','img','unknown']){"
+        /* Never inserted: collecting the wrapper frees the element. */
+        "document.createElementNS(N,name).setAttribute('a','b');"
+        "const e=document.createElementNS(N,name);"
+        "e.appendChild(document.createElementNS(N,name));"
+        "h.appendChild(e);h.appendChild(document.importNode(e,true));"
+        "n+=h.getElementsByTagNameNS(N,name).length;h.textContent='';}"
+        "globalThis.pocSummary=String(n)})()";
+    CHECK(script_runtime_evaluate_diagnostic(runtime, probe, "<namespaces>",
+                                             &result)
+          && strcmp(result.summary, "40") == 0);
+    JS_RunGC(runtime->runtime);
+    CHECK(script_runtime_advance(runtime, 16, 16, &result));
+    script_runtime_destroy(runtime); document_destroy(&document);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
+/* Text that exactly fills its node's allocation needs one byte more for its
+   terminator, which must not land in the block that follows. */
+static int test_text_replacement_keeps_its_terminator(void)
+{
+    puts("test: replacing text never writes past its allocation");
+    Budget budget; budget_init(&budget, 4u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    PocDocument document = {0};
+    static const char html[] = "<!doctype html><body></body>";
+    CHECK(document_parse(&document, &budget, html, sizeof(html) - 1u, 17));
+    lxb_dom_document_t *dom = lxb_dom_interface_document(document.html);
+    static const lxb_char_t letters[] = "abcdefghijklmnopqrstuvwxyz";
+    lxb_dom_text_t *text = lxb_dom_document_create_text_node(dom, letters, 7);
+    lxb_dom_text_t *next = lxb_dom_document_create_text_node(dom, letters, 7);
+    CHECK(text != NULL && next != NULL);
+    size_t next_size = lexbor_mraw_data_size(next->char_data.data.data);
+    size_t size = lexbor_mraw_data_size(text->char_data.data.data);
+    CHECK(size < sizeof(letters) - 1u);
+    CHECK(lxb_dom_character_data_replace(&text->char_data, letters, size,
+                                         0, 7) == LXB_STATUS_OK);
+    CHECK(lexbor_mraw_data_size(next->char_data.data.data) == next_size);
+    CHECK(memcmp(text->char_data.data.data, letters, size) == 0
+          && text->char_data.data.data[size] == 0);
+    document_destroy(&document);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
     return 0;
 }
 
@@ -11477,7 +11600,10 @@ int main(int argc, char **argv)
     CHECK(test_buffered_xhr_event_stack() == 0);
     if (argc == 2 && strcmp(argv[1], "--motion-cache-only") == 0)
         return test_motion_rule_cache_and_yield();
+    CHECK(test_custom_namespace_elements_free() == 0);
+    CHECK(test_text_replacement_keeps_its_terminator() == 0);
     CHECK(test_motion_rule_cache_and_yield() == 0);
+    CHECK(test_motion_partial_keyframes() == 0);
     if (argc == 2 && strcmp(argv[1], "--html-tag-case-only") == 0)
         return test_html_tag_query_case();
     CHECK(test_html_tag_query_case() == 0);
@@ -12489,15 +12615,15 @@ int main(int argc, char **argv)
               "<checkpoint-continuation-recovery>", &result)
           && strcmp(result.summary, "CONTINUATION-RECOVERED") == 0);
 
-    puts("test: oversized data script fails visibly and remains counted");
+    puts("test: a refused data script fails visibly and remains counted");
     size_t oversized_data_failed_before = result.dynamic_scripts_failed;
-    /* The 16 KiB src exceeds the serialized URL limit, so the refusal does
-       not depend on heap headroom. The element counts its own events: a
-       prepared script fires exactly one of load and error. */
+    /* The URL has no comma, so nothing to run, whatever the heap holds. The
+       element counts its own events: a prepared script fires exactly one of
+       load and error. */
     static const char oversized_data_script_probe[] =
         "(()=>{const script=document.createElement('script'),"
         "events=globalThis.__oversizedDataEvents={script,load:0,error:0};"
-        "script.src='data:text/javascript,'+'x'.repeat(16384);"
+        "script.src='data:text/javascript;'+'x'.repeat(16384);"
         "script.addEventListener('load',()=>{events.load++;"
         "globalThis.pocSummary='OVERSIZED-DATA-LOADED'});"
         "script.addEventListener('error',()=>{events.error++;"
@@ -13756,6 +13882,33 @@ int main(int argc, char **argv)
               runtime, collator_probe, "<collator-probe>", &result)
           && strcmp(result.summary, "COLLATOR-OK") == 0);
 
+    /* localeCompare and Collator share one order: letters, then accents,
+       then case, with punctuation and digits first. */
+    static const char collation_probe[] =
+        "(()=>{const sort=(l,...r)=>l.sort((a,b)=>a.localeCompare(b,...r))"
+        ".join('|'),out=[];"
+        "out.push(sort(['Zebra','apple','Mango','\\u00e4pfel','apfel','Apple',"
+        "'_x','10','9','\\u00c9clair','eclair']));"
+        "out.push(sort(['a10','a9','A1'],undefined,{numeric:true}));"
+        "out.push(['a','B','A','b'].sort(new Intl.Collator('en',"
+        "{caseFirst:'upper'}).compare).join('|'));"
+        "out.push(['a'.localeCompare('A',undefined,{sensitivity:'base'}),"
+        "'\\u00e9'.localeCompare('e\\u0301'),'\\u2122'.localeCompare('TM'),"
+        "'\\u0439'.localeCompare('\\u0438\\u044f'),'b'.localeCompare('a'),"
+        "''.localeCompare('')].join());"
+        "try{'a'.localeCompare('b','x_y')}catch(e){out.push(e.name)}"
+        "try{new Intl.Collator('en',{sensitivity:'x'})}catch(e){out.push(e.name)}"
+        "out.push(typeof __tilefinchCollationCompare);"
+        "globalThis.pocSummary=out.join(' ');})()";
+    static const char collation_expected[] =
+        "_x|10|9|apfel|\xc3\xa4pfel|apple|Apple|eclair|\xc3\x89" "clair|Mango|"
+        "Zebra A1|a9|a10 A|a|B|b 0,0,1,1,1,0 RangeError RangeError undefined";
+    CHECK(script_runtime_evaluate_diagnostic(
+              runtime, collation_probe, "<collation-probe>", &result));
+    if (strcmp(result.summary, collation_expected) != 0)
+        fprintf(stderr, "collation: %s\n", result.summary);
+    CHECK(strcmp(result.summary, collation_expected) == 0);
+
     static const char additional_intl_probe[] =
         "(()=>{const relative=new Intl.RelativeTimeFormat('en-US',"
         "{numeric:'auto'}),list=new Intl.ListFormat('en-US',"
@@ -13931,6 +14084,12 @@ int main(int argc, char **argv)
         "&&plain instanceof Element&&!(plain instanceof HTMLElement)"
         "&&!(plain instanceof SVGElement)&&plain.namespaceURI===null"
         "&&detachedRoot instanceof SVGSVGElement"
+        "&&['animate','animateTransform','animateMotion','set'].every(name=>{"
+        "const node=document.createElementNS(svgNS,name);made.append(node);"
+        "node.beginElement();node.beginElementAt(1);node.endElement();"
+        "node.endElementAt(1);return node instanceof SVGAnimationElement"
+        "&&node instanceof SVGElement&&node.ownerSVGElement===made})"
+        "&&!(path instanceof SVGAnimationElement)&&!path.beginElement"
         "&&detachedRoot.namespaceURI===svgNS"
         "&&namespaceError&&characterError;"
         "globalThis.pocSummary=ok?'SVG-ELEMENT-OK':'SVG-ELEMENT-FAILED';})()";
@@ -16609,6 +16768,11 @@ int main(int argc, char **argv)
         "&&notPrint.matches&&!print.matches&&!monochrome.matches"
         "&&zeroMonochrome.matches&&reducedMotion.matches"
         "&&!ordinaryMotion.matches&&events===1&&eventShape"
+        "&&['screen and','min-width:1px','(min-width:1px)and'].every("
+        "text=>matchMedia(text).media==='not all'"
+        "&&!matchMedia(text).matches)"
+        "&&matchMedia('/*a*/screen').media==='screen'"
+        "&&matchMedia('(min-width:1px').media==='(min-width: 1px)'"
         "?'MATCH-MEDIA-OK':'MATCH-MEDIA-FAILED:'+JSON.stringify({"
         "range:range.matches,minimum:minimum.matches,"
         "orientation:orientation.matches,notPrint:notPrint.matches,"

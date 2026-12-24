@@ -121,6 +121,29 @@ static bool font_loader_source_required(const ExternalFontLoader *loader,
     return false; /* No fallback download after all desired faces loaded. */
 }
 
+/* Of the sources not yet tried for the face `at` belongs to, the one that
+   covers most of the text; the first declared of equals. A face's sources
+   are consecutive. */
+static size_t font_loader_best_source(const ExternalFontLoader *loader,
+                                      const Stylesheet *sheet, size_t at,
+                                      size_t count)
+{
+    StylesheetWebFontSource first, other;
+    if (!stylesheet_web_font_source(sheet, at, &first)) return at;
+    size_t best = at;
+    uint8_t priority = first.text_priority;
+    for (size_t i = at + 1u; i < count && i < STYLE_WEB_FONT_TOTAL_SOURCE_LIMIT
+             && stylesheet_web_font_source(sheet, i, &other)
+             && other.family_slot == first.family_slot
+             && other.face_slot == first.face_slot; i++) {
+        if ((loader->processed_sources & (UINT64_C(1) << i)) != 0
+            || other.text_priority <= priority) continue;
+        best = i;
+        priority = other.text_priority;
+    }
+    return best;
+}
+
 static bool font_loader_next(ExternalFontLoader *loader, const Stylesheet *sheet)
 {
     size_t count = stylesheet_web_font_source_count(sheet);
@@ -136,11 +159,13 @@ static bool font_loader_next(ExternalFontLoader *loader, const Stylesheet *sheet
                 if (fallback == SIZE_MAX) fallback = at;
                 continue;
             }
-            loader->next_source = at;
+            loader->next_source =
+                font_loader_best_source(loader, sheet, at, count);
             return true;
         }
     }
-    loader->next_source = fallback == SIZE_MAX ? count : fallback;
+    loader->next_source = fallback == SIZE_MAX ? count
+        : font_loader_best_source(loader, sheet, fallback, count);
     return fallback != SIZE_MAX;
 }
 

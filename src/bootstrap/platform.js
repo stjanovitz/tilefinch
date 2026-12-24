@@ -4641,16 +4641,14 @@
   {
     const htmlNamespace = "http://www.w3.org/1999/xhtml",
       detachedPrototypes = new Map(),
-      adoptAttributeObjects = __tilefinchRealmGlobal.__tilefinchAdoptAttributeObjects,
       setNodeOwner = __tilefinchRealmGlobal.__tilefinchSetNodeOwner,
       collectAdoption = (node, owner, records) => {
         if (!node || node.nodeType === Node.DOCUMENT_NODE) return;
         const previousOwner = node.ownerDocument || null;
         if ("__detachedOwner" in node) node.__detachedOwner = owner;
         else setNodeOwner(node, owner);
-        if (node.__handle !== undefined && adoptAttributeObjects)
-          adoptAttributeObjects(node, owner);
-        else
+        /* A native element's Attr objects answer with its document. */
+        if (node.__handle === undefined)
           for (let at = 0, list = node.attributes || []; at < list.length; at++)
             list[at].__tilefinchAttributeOwnerDocument = owner;
         if (previousOwner && previousOwner !== owner)
@@ -4894,10 +4892,7 @@
           },
           attributes: {
             get() {
-              return __tilefinchRealmGlobal.__tilefinchNamedNodeMapFor(
-                this,
-                () => this.__detachedAttributeNodes.slice(),
-              );
+              return __tilefinchRealmGlobal.__tilefinchNamedNodeMapFor(this);
             },
           },
           firstChild: {
@@ -5131,9 +5126,10 @@
               attribute.__tilefinchAttributeOwner = this;
               this.__detachedAttributeNodes.push(attribute);
             }
-            attribute.__tilefinchAttributeName = qualifiedName;
-            attribute.__tilefinchAttributeLocalName = localName;
-            attribute.__tilefinchAttributePrefix = prefix;
+            if (namespace !== null) {
+              attribute.__tilefinchAttributeName = qualifiedName;
+              attribute.__tilefinchAttributePrefix = prefix;
+            }
             attribute.__tilefinchAttributeValue = String(value);
             if (namespace === null && localName === "style")
               __tilefinchRealmGlobal.__tilefinchInvalidateDetachedStyle?.(this);
@@ -8804,12 +8800,14 @@
             (_, value) => "calc(" + String(Number(value)) + "dppx)",
           ),
       canonicalMediaQuery = (query) => {
-        const original = String(query);
+        let original = String(query).replace(/\/\*[^]*?\*\//g, " ");
         if (original.length > 4096) return "not all";
         if (original.trim() === "") return "";
         const clauses = [];
         let start = 0, depth = 0;
         for (let at = 0; at <= original.length; at++) {
+          /* The end of the text closes what is open. */
+          if (at === original.length) original += ")".repeat(depth);
           if (original[at] === "(") depth++;
           else if (original[at] === ")" && --depth < 0) return "not all";
           if (at === original.length || (original[at] === "," && depth === 0)) {
@@ -8818,7 +8816,6 @@
             if (clauses.length > 32) return "not all";
           }
         }
-        if (depth) return "not all";
         return clauses
           .slice(0, 32)
           .map((part) => {
@@ -8830,12 +8827,19 @@
             text = canonicalCalc(text);
             const simple = text.match(/^\(\s*([\w-]+)\s*\)$/);
             if (simple) return "(" + simple[1].toLowerCase() + ")";
-            return text
+            text = text
               .toLowerCase()
               .replace(/\s+/g, " ")
               .replace(/\(\s*/g, "(")
               .replace(/\s*\)/g, ")")
               .replace(/\s*:\s*/g, ": ");
+            /* A media type, a condition, or both joined by "and": anything
+               else is an invalid query (Media Queries 4, 3.2). */
+            return /^(?:(?:(?:not|only) )?(?!(?:\d|(?:and|or|not|only|layer)(?![\w-])))(?:[\w-]|[^\0-\x7f]|\\.)+(?: and (?:not )?[\w-]*\(.*\))?|(?:not )?[\w-]*\(.*\))$/.test(
+              text,
+            )
+              ? text
+              : "not all";
           })
           .join(", ");
       };

@@ -799,7 +799,9 @@ static lxb_dom_node_t *bridge_owned_lifetime_root(lxb_dom_node_t *node);
    the document. So for one collection those wrappers count as referenced.
    The hold ends with the collection and is decided afresh by the next, so a
    removed element's wrapper dies as any other, and no wrapper of a plain
-   node stays. Neither direction may allocate or call script. */
+   node stays. The collections js_dom_bridge_reclaim_detached adds hold a
+   detached tree's too (detached_state_held). Neither direction may allocate
+   or call script. */
 void js_rt_bridge_hold_stateful_wrappers(DomBridge *bridge, bool hold)
 {
     if (bridge == NULL || bridge->wrapper_refs == NULL
@@ -830,7 +832,8 @@ void js_rt_bridge_hold_stateful_wrappers(DomBridge *bridge, bool hold)
                                           bridge->wrapper_plain_key_count))
             continue;
         lxb_dom_node_t *root = bridge_owned_lifetime_root(bridge->nodes[slot]);
-        if (root == NULL || root->type != LXB_DOM_NODE_TYPE_DOCUMENT) continue;
+        if ((root == NULL || root->type != LXB_DOM_NODE_TYPE_DOCUMENT)
+            && !bridge->detached_state_held) continue;
         JS_DupValueRT(runtime, js_rt_bridge_wrapper_ref(bridge, slot));
         bridge->node_wrapper_held_bits[slot / 32u] |= 1u << (slot % 32u);
         bridge->node_wrappers_held++;
@@ -1585,6 +1588,118 @@ void js_dom_bridge_reclaim_node_slots(DomBridge *bridge,
         *backoff_state = 0;
     }
     bridge->node_reclaim_active = false;
+}
+
+/* A tree script dropped (a clone, a fragment, a parsed document) is freed
+   once a collection has cleared its wrappers, and the collector's threshold
+   counts only the JavaScript heap: a page that clones or parses in a loop
+   grew the document's memory until something else ran one. The natives that
+   create nodes therefore ask here first. A document that grew by a step since
+   the last look has its detached trees measured, and only trees worth half a
+   step are worth a collection: a page building what it then inserts pays for
+   the look alone. */
+#define BRIDGE_DETACHED_STEP_MAX (512u * 1024u)
+#define BRIDGE_DETACHED_STEP_MIN (96u * 1024u)
+
+static size_t bridge_node_bytes(const lxb_dom_node_t *node)
+{
+    if (node->type != LXB_DOM_NODE_TYPE_ELEMENT) {
+        return node->type == LXB_DOM_NODE_TYPE_TEXT
+                || node->type == LXB_DOM_NODE_TYPE_COMMENT
+            ? sizeof(lxb_dom_text_t)
+                + ((const lxb_dom_character_data_t *) node)->data.length
+            : sizeof(*node);
+    }
+    size_t bytes = sizeof(lxb_html_element_t);
+    for (const lxb_dom_attr_t *attr =
+             ((const lxb_dom_element_t *) node)->first_attr;
+         attr != NULL; attr = attr->next)
+        bytes += sizeof(*attr) + (attr->value == NULL ? 0
+                                  : attr->value->length);
+    return bytes;
+}
+
+/* The bytes of the trees outside the document that only wrappers keep.
+   Template contents and shadow trees are not walked. */
+static size_t bridge_detached_bytes(const DomBridge *bridge)
+{
+    size_t bytes = 0;
+    for (size_t slot = 0; slot < bridge->node_count; slot++) {
+        lxb_dom_node_t *root = bridge->nodes[slot];
+        if (root == NULL || root->parent != NULL
+            || root->type == LXB_DOM_NODE_TYPE_DOCUMENT
+            || (root->type == LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT
+                && lxb_dom_interface_document_fragment(root)->host != NULL)
+            || (bridge->node_retention_flags[slot]
+                & BRIDGE_NODE_NATIVE_PIN) != 0) continue;
+        DomDocumentOrderTraversal traversal = {.next = root, .boundary = root};
+        for (lxb_dom_node_t *at = dom_document_order_next(&traversal);
+             at != NULL; at = dom_document_order_next(&traversal))
+            bytes += bridge_node_bytes(at);
+    }
+    return bytes;
+}
+
+/* The document's live allocations: nodes, attributes and their strings. */
+static size_t bridge_document_allocations(const DomBridge *bridge)
+{
+    const lxb_dom_document_t *document =
+        bridge->document == NULL || bridge->document->html == NULL ? NULL
+        : &bridge->document->html->dom_document;
+    return document == NULL ? 0
+        : document->mraw->ref_count + document->text->ref_count;
+}
+
+/* `keep`'s tree is not discarded. The caller holds no other native node. */
+void js_dom_bridge_reclaim_detached(DomBridge *bridge,
+                                    const lxb_dom_node_t *keep)
+{
+    if (bridge == NULL || bridge->budget == NULL) return;
+    const size_t *current =
+        &bridge->budget->categories[BUDGET_CATEGORY_DOM].current;
+    size_t allocations = bridge_document_allocations(bridge);
+    if (*current < bridge->detached_reclaim_at
+        && allocations < bridge->detached_reclaim_allocations) return;
+    size_t step = budget_remaining(bridge->budget) / 8u;
+    if (step > BRIDGE_DETACHED_STEP_MAX) step = BRIDGE_DETACHED_STEP_MAX;
+    if (step < BRIDGE_DETACHED_STEP_MIN) step = BRIDGE_DETACHED_STEP_MIN;
+    size_t freed = 0;
+    if (bridge->detached_reclaim_at != 0 && !bridge->node_reclaim_active
+        && bridge->wrapper_refs != NULL && bridge->host != NULL
+        && bridge->host->runtime != NULL && bridge->host->context != NULL) {
+        bridge->node_reclaim_active = true;
+        (void) bridge_release_dead_wrappers(bridge, keep);
+        size_t held = bridge_detached_bytes(bridge);
+        if (held >= step / 2u) {
+            /* Script may still reach page state on one node of a tree through
+               another, which a collection cannot see. This one is only for
+               memory, so it leaves such trees to the ordinary ones. */
+            bridge->detached_state_held = true;
+            JS_RunGC(bridge->host->runtime);
+            bridge->detached_state_held = false;
+            (void) bridge_release_dead_wrappers(bridge, keep);
+            size_t survivors = bridge_detached_bytes(bridge);
+            freed = held > survivors ? held - survivors : 0;
+            /* As a collector's own threshold: what survived sets the next
+               growth, within half of what is left. */
+            size_t most = budget_remaining(bridge->budget) / 2u;
+            if (survivors > most) survivors = most;
+            if (survivors > step) step = survivors;
+        }
+        bridge->node_reclaim_active = false;
+    }
+    /* The document's memory never shrinks: freed nodes wait there for its
+       next ones. Live allocations therefore count the growth, at the mean
+       size so far, and new memory only what the freed did not cover (a few
+       long strings). */
+    allocations = bridge_document_allocations(bridge);
+    size_t mean = allocations == 0 ? 0 : *current / allocations;
+    if (mean < 48u) mean = 48u;
+    if (mean > 192u) mean = 192u;
+    bridge->detached_reclaim_allocations = allocations + step / mean;
+    bridge->detached_reclaim_at = *current
+        + (step > freed + BRIDGE_DETACHED_STEP_MIN
+               ? step - freed : BRIDGE_DETACHED_STEP_MIN);
 }
 
 typedef enum {

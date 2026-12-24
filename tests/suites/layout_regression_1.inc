@@ -129,7 +129,7 @@
     puts("test: percentage images do not inflate flex auto minimums");
     CHECK(test_flex_percentage_image_minimum(&budget) == 0);
     puts("test: definite replaced flex items keep their authored minimum");
-    CHECK(test_flex_definite_replaced_auto_minimum(&budget) == 0);
+    CHECK(test_flex_definite_svg_shrinks(&budget) == 0);
 
     puts("test: percentage widths remain indefinite in flex intrinsic sizing");
     CHECK(test_flex_percentage_width_intrinsic(&budget) == 0);
@@ -227,6 +227,8 @@
     CHECK(test_generated_counter_measurements_follow_class(&budget) == 0);
     CHECK(test_generated_counter_measurements_other_shapes(&budget) == 0);
     CHECK(test_reuse_image_load_in_place(&budget) == 0);
+    CHECK(test_reuse_slotted_image_load(&budget) == 0);
+    CHECK(test_undrawn_svg_size(&budget) == 0);
     CHECK(test_generated_counter_lookup_work(&budget) == 0);
     CHECK(test_retained_matches_reuse(&budget) == 0);
     CHECK(test_reclaim_ends_geometry_proof_coverage(&budget) == 0);
@@ -326,6 +328,16 @@
 
     puts("test: near-neutral RGB565 surfaces keep coordinated channels");
     CHECK(test_rgb565_neutral_coordination(&budget) == 0);
+    CHECK(test_rgb565_tint_hue(&budget) == 0);
+    CHECK(test_backdrop_filter_paints_no_color(&budget) == 0);
+    CHECK(test_filter_lists_apply_amounts(&budget) == 0);
+    CHECK(test_many_paint_records(&budget) == 0);
+    CHECK(test_gradient_geometry(&budget) == 0);
+    CHECK(test_turned_and_clipped_paint(&budget) == 0);
+    CHECK(test_rotated_boxes(&budget) == 0);
+    CHECK(test_rounded_border_sides(&budget) == 0);
+    CHECK(test_broken_border_sides(&budget) == 0);
+    CHECK(test_inherited_border_colors(&budget) == 0);
 
     puts("test: per-corner radii cascade and rasterize independently");
     CHECK(test_per_corner_border_radius(&budget) == 0);
@@ -1017,10 +1029,10 @@
           && command_color(&responsive_layout, "HSL") == 0x008000
           && command_color(&responsive_layout, "OKLCH") == 0xfb2c36
           && command_color(&responsive_layout, "HEXALPHA") == 0xaabbcc
-          && command_color(&responsive_layout,
-                           "Ask Anything \xe2\x9c\x93") == 0x214365
-          /* Text-only generated content participates in the inline flow,
-             so attr()-generated text is word-split like any other run. */
+          /* Generated content participates in the inline flow, so its text
+             is word-split like any other run. */
+          && command_color(&responsive_layout, "Ask") == 0x214365
+          && command_color(&responsive_layout, "Anything") == 0x214365
           && command_color(&responsive_layout, "Live") == 0x365214
           && command_color(&responsive_layout, "label") == 0x365214);
     CHECK(command_opacity(&responsive_layout, "PARTIAL") == 129

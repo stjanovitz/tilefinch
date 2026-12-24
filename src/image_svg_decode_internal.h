@@ -52,6 +52,9 @@ typedef struct ImageSvgParse ImageSvgParse;
 typedef enum {
     IMAGE_SVG_LIMIT_OTHER,
     IMAGE_SVG_LIMIT_TRANSIENT,
+    /* The document holds a raster picture and the image decoder is in use:
+       the same bytes can be drawn once image_decode_busy() ends. */
+    IMAGE_SVG_LIMIT_BUSY,
     IMAGE_SVG_LIMIT_BUDGET,
     IMAGE_SVG_LIMIT_SIZE
 } ImageSvgLimitReason;
@@ -71,6 +74,9 @@ unsigned char *image_svg_decode_deferrable(
 /* Whether `parse` was made from exactly these markup bytes. */
 bool image_svg_parse_matches(const ImageSvgParse *parse, const void *data,
                              size_t length);
+/* Whether its raster has to wait for the image decoder (see
+   IMAGE_SVG_LIMIT_BUSY). */
+bool image_svg_parse_waits(const ImageSvgParse *parse);
 /* Budget bytes a kept parse holds (its markup copy, document and clip
    state). */
 size_t image_svg_parse_bytes(const ImageSvgParse *parse);

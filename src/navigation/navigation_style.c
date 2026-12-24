@@ -83,6 +83,8 @@ static uint64_t navigation_stylesheet_link_hash(
         hash = navigation_stylesheet_fingerprint_field(
             hash, attributes[i], value, length, value != NULL);
     }
+    hash = navigation_stylesheet_fingerprint_field(
+        hash, "sheet-disabled", NULL, 0, document_cssom_sheet_disabled(node));
     size_t nonce_length = 0;
     const char *nonce = document_element_nonce(node, &nonce_length);
     return navigation_stylesheet_fingerprint_field(
@@ -160,10 +162,18 @@ NavigationStylesheetWalkStep navigation_stylesheet_walk_next(
     return NAVIGATION_STYLESHEET_WALK_END;
 }
 
-/* A <style>'s nonce and text (the CSSOM's text once script replaced it). */
+/* A <style>'s nonce, media, type and text (the CSSOM's text once script
+   replaced it). */
 uint64_t navigation_stylesheet_style_hash(
     uint64_t hash, lxb_dom_node_t *node)
 {
+    static const char *const attributes[] = {STYLESHEET_INPUT_MEDIA, "type"};
+    for (size_t i = 0; i < sizeof(attributes) / sizeof(attributes[0]); i++) {
+        size_t length = 0;
+        const char *value = document_attribute(node, attributes[i], &length);
+        hash = navigation_stylesheet_fingerprint_field(
+            hash, attributes[i], value, length, value != NULL);
+    }
     size_t nonce_length = 0;
     const char *nonce = document_element_nonce(node, &nonce_length);
     hash = navigation_stylesheet_fingerprint_field(
@@ -677,16 +687,10 @@ bool navigation_stream_stylesheet_head_key(
         size_t length = 0;
         const char *href = source.style ? NULL : document_attribute(
             source.node, STYLESHEET_INPUT_HREF, &length);
-        char resolved[NAVIGATION_URL_LIMIT * 2u];
-        if (href != NULL) {
-            char reference[NAVIGATION_URL_LIMIT];
-            if (length >= sizeof(reference)) return false;
-            memcpy(reference, href, length);
-            reference[length] = '\0';
-            if (!fetch_resolve_url(stream->resource_base_url, reference,
-                                   resolved, sizeof(resolved)))
-                return false;
-        }
+        char resolved[STYLESHEET_REFERENCE_SIZE];
+        if (href != NULL
+            && !stylesheet_resolve_reference(stream->resource_base_url, href,
+                                             length, resolved)) return false;
         inputs = navigation_stylesheet_source_hash(
             inputs, &source, href != NULL ? resolved : NULL);
     }

@@ -199,6 +199,7 @@ typedef struct {
     size_t capacity;
     bool failed;
     bool channel_switching;
+    bool compact;
 } YoutubeLiteHtml;
 
 typedef enum {
@@ -532,6 +533,7 @@ YoutubeLiteBuildWork *youtube_lite_build_work_create(
     size_t decoded_length, bool compact_results, bool parsed_watch,
     char *error, size_t error_size);
 void youtube_lite_build_work_pump(YoutubeLiteBuildWork *work);
+void youtube_lite_queue_video(YoutubePlaylistPage *page, const YoutubeLiteVideo *video);
 bool youtube_lite_build_work_take_document(
     YoutubeLiteBuildWork *work, YoutubeLiteDocument *document);
 void youtube_lite_build_work_destroy(YoutubeLiteBuildWork *work);

@@ -4,6 +4,7 @@
    Part of the js_runtime owner (src/js_runtime/js_runtime_private.h). */
 
 #include "js_runtime/js_runtime_private.h"
+#include "data_url.h"
 
 static bool fill_secure_random(uint8_t *data, size_t length)
 {
@@ -272,6 +273,54 @@ JSValue js_rt_blob_utf8_chunk(JSContext *context, JSValueConst this_value,
         }
     }
     JS_FreeCString(context, text);
+    return result;
+}
+
+/* __tilefinchReadDataURL(url): [Content-Type, ArrayBuffer] for a fetch or
+   XMLHttpRequest of a data: URL without its fragment; null when it is
+   malformed or connect-src refuses it. */
+JSValue js_rt_data_url_read(JSContext *context, JSValueConst this_value,
+                                int argc, JSValueConst *argv)
+{
+    (void) this_value;
+    DomBridge *bridge = JS_GetContextOpaque(context);
+    if (bridge == NULL || argc < 1) return JS_NULL;
+    /* The policy matches a data: URL by its scheme alone. */
+    if (bridge->document != NULL && !tilefinch_csp_allows_request_granted(
+            &bridge->document->content_security_policy,
+            TILEFINCH_DESTINATION_FETCH, "data:,", 0)) return JS_NULL;
+    size_t url_length = 0;
+    const char *url = JS_ToCStringLen(context, &url_length, argv[0]);
+    if (url == NULL) return JS_EXCEPTION;
+    unsigned char *data = NULL;
+    size_t length = 0;
+    char type[256];
+    DataUrlDecodeResult decoded = data_url_decode(
+        bridge->budget, url, url_length, url_length, &data, &length,
+        type, sizeof(type));
+    data_url_content_type(url, url_length, type, sizeof(type));
+    JS_FreeCString(context, url);
+    if (decoded == DATA_URL_NO_MEMORY) return JS_ThrowOutOfMemory(context);
+    if (decoded != DATA_URL_DECODED) return JS_NULL;
+    JSValue bytes = JS_NewArrayBufferCopy(context, data, length);
+    budget_free(bridge->budget, data);
+    if (JS_IsException(bytes)) return bytes;
+    JSValue result = JS_NewArray(context);
+    if (JS_IsException(result)) {
+        JS_FreeValue(context, bytes);
+        return result;
+    }
+    if (JS_DefinePropertyValueUint32(context, result, 0,
+            JS_NewString(context, type), JS_PROP_C_W_E) < 0) {
+        JS_FreeValue(context, bytes);
+        JS_FreeValue(context, result);
+        return JS_EXCEPTION;
+    }
+    if (JS_DefinePropertyValueUint32(context, result, 1, bytes,
+                                     JS_PROP_C_W_E) < 0) {
+        JS_FreeValue(context, result);
+        return JS_EXCEPTION;
+    }
     return result;
 }
 

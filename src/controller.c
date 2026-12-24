@@ -2994,8 +2994,8 @@ static bool controller_hit_test(const BrowserController *controller,
                                    0, scroll_y, controller->viewport_height, x, y,
                                    &dx, &dy))
             continue;
-        if (box->pointer_events_none) {
-            through_layer = true;
+        if (box->pointer_transparent) {
+            through_layer = through_layer || layout->needs_pointer_order;
             continue;
         }
         if (through_layer) {

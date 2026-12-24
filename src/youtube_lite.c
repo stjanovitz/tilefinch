@@ -1321,21 +1321,46 @@ void youtube_lite_forget_playlist_page(BrowserSession *session, const char *url)
     browser_session_site_adapter_document_cache_remove(session, YOUTUBE_LITE_PLAYLIST_CACHE_ADAPTER, url);
 }
 
-size_t youtube_lite_copy_chapters(BrowserSession *session, const char *url,
-                                 MediaChapter *chapters, size_t capacity)
+/* This video's cached watch page facts, owned by the cache, or NULL. */
+static const YoutubeLiteWatchFacts *lite_watch_facts_find(
+    BrowserSession *session, const char *url)
 {
     char fetch_url[YOUTUBE_LITE_FETCH_URL_CAPACITY];
-    if (session == NULL || chapters == NULL || capacity == 0
-        || !lite_fetch_url(url, YOUTUBE_LITE_ROUTE_WATCH, fetch_url)) return 0;
+    if (session == NULL
+        || !lite_fetch_url(url, YOUTUBE_LITE_ROUTE_WATCH, fetch_url)) return NULL;
     BrowserSiteAdapterDocumentCacheView cached = {0};
     TilefinchRequestContext authority = youtube_lite_primary_context(url, fetch_url);
     if (!browser_session_site_adapter_document_cache_get(session,
             YOUTUBE_LITE_WATCH_CACHE_ADAPTER, fetch_url, 0, &authority,
             tilefinch_platform_monotonic_time_ns(),
             YOUTUBE_LITE_DOCUMENT_CACHE_MAX_AGE_NS, &cached)
-        || cached.length != sizeof(YoutubeLiteWatchFacts)) return 0;
+        || cached.length != sizeof(YoutubeLiteWatchFacts)) return NULL;
     const YoutubeLiteWatchFacts *facts = (const void *) cached.data;
-    if (facts->language != youtube_lite_metadata_language(session)) return 0;
+    return facts->language == youtube_lite_metadata_language(session) ? facts : NULL;
+}
+
+bool youtube_lite_copy_suggestions(BrowserSession *session, const char *url,
+                                  YoutubePlaylistPage *page)
+{
+    const YoutubeLiteWatchFacts *facts = lite_watch_facts_find(session, url);
+    memset(page, 0, sizeof(*page));
+    if (facts == NULL) return false;
+    youtube_lite_queue_video(page, &facts->watch.video);
+    for (size_t i = 0; i < facts->video_count && i < YOUTUBE_LITE_MAXIMUM_RESULTS
+             && page->count < YOUTUBE_LITE_MAXIMUM_RESULTS; i++) {
+        const YoutubeLiteVideo *video = &facts->videos[i];
+        if (!video->playlist && !video->unplayable
+            && video->broadcast != YOUTUBE_LITE_BROADCAST_UPCOMING)
+            youtube_lite_queue_video(page, video);
+    }
+    return page->count > 1u;
+}
+
+size_t youtube_lite_copy_chapters(BrowserSession *session, const char *url,
+                                 MediaChapter *chapters, size_t capacity)
+{
+    const YoutubeLiteWatchFacts *facts = lite_watch_facts_find(session, url);
+    if (facts == NULL || chapters == NULL) return 0;
     size_t count = facts->watch.chapter_count;
     if (count > MEDIA_CHAPTER_LIMIT) return 0;
     if (count > capacity) count = capacity;

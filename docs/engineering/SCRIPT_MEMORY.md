@@ -56,9 +56,12 @@ rather than by its size (`internal/include/tilefinch/script_admission.h`).
   function text no uncompiled function needs. A heap-only shortfall never
   costs stored text, so `toString()` keeps the text. Nothing is released
   when even all of it (`script_runtime_admission_reclaimable`) could not
-  admit the unit, so a unit refused anyway leaves the caches alone. The body
-  of a running script is kept. The admission of an inline script taken as
-  data (the fast path that parses it without compiling) does not reclaim.
+  admit the unit, so a unit refused anyway leaves the caches alone. A lazy
+  bundle's factory then asks for the session's other cached responses on the
+  same terms (`js_rt_make_room_for_compile`): without it the page's
+  `require` throws. The body of a running script is kept. The admission of
+  an inline script taken as data (the fast path that parses it without
+  compiling) does not reclaim.
 - **Doomed inline scripts are dropped while they stream.** For an inline
   classic script the parser asks the same rule as the text arrives
   (`script_inline_source_admissible`, through

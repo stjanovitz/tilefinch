@@ -13,7 +13,7 @@
    not handled by a site adapter and cannot produce an engine document. */
 #define TILEFINCH_HOMEPAGE_URL "https://tilefinch.local/home"
 /* Fixed scratch for the common presentation and native Basic affordances. */
-#define SITE_ADAPTER_READER_CSS_LIMIT 8512u
+#define SITE_ADAPTER_READER_CSS_LIMIT 9216u
 
 typedef enum {
     SITE_ADAPTER_READER_FONT_SANS = 0,

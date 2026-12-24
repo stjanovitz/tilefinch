@@ -825,7 +825,8 @@ static void browser_engine_census_page_fonts(BrowserEngine *engine)
            its own face loads, so census the fallback. */
         if (font_family_is_web(family))
             family = font_family_web_fallback(family);
-        bool serif = family == FONT_SERIF;
+        bool serif = family == FONT_SERIF
+            || family == FONT_METRIC_SERIF;
         if (serif) requested |= FONT_SET_FACE_SERIF;
         if (draw_command_font_italic(command) && !serif)
             requested |= FONT_SET_FACE_SANS_ITALIC;

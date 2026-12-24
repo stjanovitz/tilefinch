@@ -1,0 +1,9 @@
+<!doctype html><meta name=viewport content="width=device-width"><meta charset=utf-8><style>body{margin:8px;font:14px Arial}.w{display:grid;--s:105px;grid-template-columns:repeat(auto-fill,var(--s));justify-content:space-between;grid-gap:10px;padding:1px}.w a{height:50px;background:#cde}t-x{width:var(--s)}</style>
+<div class=w><a>one</a><a>two</a><a>three</a><a>four</a></div>
+<t-x id=t><i slot=im id=im>im</i><b slot=tx id=tx>text</b><u id=d>def</u></t-x>
+<r-b id=b1>View More</r-b><r-b id=b2 pill><span>Two</span></r-b>
+<script>
+function C(n,h){customElements.define(n,class extends HTMLElement{constructor(){super();this.attachShadow({mode:'open'}).innerHTML=h}})}
+C('t-x','<style>:host{display:inline-block;height:90px;position:relative;border:1px solid red}slot[name="im"]::slotted(i){color:green}slot[name="lab"]::slotted(*){position:absolute;right:0;background:gray}slot[name="tx"]::slotted(*){background:yellow}.a slot::slotted(u){color:blue}.b slot::slotted(b){color:red}</style><div class=b><slot name=im></slot><slot name=lab></slot></div><div class=b><slot name=tx></slot></div><div class=a><slot></slot></div>');
+C('r-b','<style>:host{--h:40px;display:inline-block;height:var(--h)}:host([pill]){--h:32px;--r:20px}span{display:inline-block;height:inherit;position:relative;width:inherit}button{background:#ddd;border:1px solid transparent;border-radius:var(--r);height:var(--h);padding:0 16px;display:inline-block;vertical-align:middle;font-size:14px}a{position:absolute;inset:0}</style><span><button><slot></slot></button><a></a></span>');
+</script>

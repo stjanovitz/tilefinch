@@ -95,6 +95,44 @@ static bool retained_scroll_box_value(
     return written >= 0 && (size_t) written < capacity;
 }
 
+/* A resolved transform is a matrix, which is what page scripts parse. The
+   transition watcher compares these answers, before and after a change, so it
+   also gets a percentage as declared: a box may have no size yet. */
+static void computed_transform_matrix(const Stylesheet *sheet,
+                                      const ComputedStyle *style,
+                                      const LayoutNodeBox *box, bool watching,
+                                      char *value, size_t capacity)
+{
+    static const int8_t cosines[4] = {1, 0, -1, 0}, sines[4] = {0, 1, 0, -1};
+    const StylePaintStack *paint = stylesheet_paint_stack(
+        sheet, computed_style_paint_stack_id(style));
+    double scale = style->transform_scale_q14 / 16384.0;
+    double cosine = cosines[style->individual_rotate_quadrants & 3u];
+    double sine = sines[style->individual_rotate_quadrants & 3u];
+    double shear = 0.0;
+    if (paint != NULL && paint->rotation_q6 != 0) {
+        double angle = paint->rotation_q6 * 0.0002727076956;
+        cosine = cos(angle);
+        sine = sin(angle);
+    } else if (paint != NULL) shear = paint->skew_x_q10 / 1024.0;
+    double flip = style->transform_mirrored ? -1.0 : 1.0;
+    int x, y;
+    style_transform_resolve_translation(sheet, style, box->width, box->height,
+                                        &x, &y);
+    /* Adding zero drops the sign of a negative zero. */
+    int used = snprintf(value, capacity, "matrix(%g, %g, %g, %g, %d, %d)",
+                        round(flip * cosine * scale * 1e4) / 1e4 + 0.0,
+                        round(flip * sine * scale * 1e4) / 1e4 + 0.0,
+                        round((shear * cosine - sine) * scale * 1e4) / 1e4
+                            + 0.0,
+                        round(cosine * scale * 1e4) / 1e4 + 0.0, x, y);
+    if (watching && used > 0 && (size_t) used < capacity
+        && (style->transform_x_percent || style->transform_y_percent))
+        snprintf(value + used, capacity - (size_t) used, " %d%% %d%%",
+                 style->transform_x, style->transform_y);
+}
+
+
 static int serialize_computed_color(char *output, size_t capacity,
                                     uint32_t color, unsigned alpha)
 {
@@ -122,7 +160,8 @@ static int computed_style_positioning_width(
         return layout->width;
     const lxb_dom_node_t *ancestor = node;
     for (unsigned step = box->positioned_ancestor_distance;
-         step != 0 && ancestor != NULL; step--) ancestor = ancestor->parent;
+         step != 0 && ancestor != NULL; step--)
+        ancestor = document_flat_parent((lxb_dom_node_t *) ancestor);
     const LayoutNodeBox *parent = ancestor == NULL ? NULL
         : layout_box_for_node(layout, ancestor);
     return parent == NULL ? 0 : parent->client_width;
@@ -2329,6 +2368,23 @@ static bool bridge_transition_display_none(DomBridge *bridge, bool style_cache,
     return true;
 }
 
+/* The walk is bounded like the tree the layout takes. */
+bool js_rt_bridge_node_undisplayed(DomBridge *bridge, lxb_dom_node_t *node)
+{
+    if (bridge == NULL || bridge->stylesheet == NULL) return false;
+    const bool style_cache = bridge_computed_style_cache(bridge) != NULL;
+    for (unsigned depth = 0; node != NULL && depth < 256;
+         depth++, node = document_flat_parent(node)) {
+        if (node->type != LXB_DOM_NODE_TYPE_ELEMENT
+            || document_node_is_shadow_carrier(node)) continue;
+        bool hidden = false;
+        if (!bridge_transition_display_none(bridge, style_cache, node,
+                                            &hidden)) return false;
+        if (hidden) return true;
+    }
+    return false;
+}
+
 /* The cascade's transitions for the element, and whether one can run. */
 static bool bridge_transition_applies(DomBridge *bridge, lxb_dom_node_t *node,
                                       StyleTransitionComputed *transition)
@@ -2728,6 +2784,34 @@ static TILEFINCH_OUT_OF_LINE void computed_style_scroll_length(
 }
 
 /* Used pixels of one edge, sharing the width resolved by the cascade walk. */
+static bool computed_style_margin_id(ComputedStylePropertyId id)
+{
+    return id == CSP_MARGIN || id == CSP_MARGIN_TOP || id == CSP_MARGIN_RIGHT
+        || id == CSP_MARGIN_BOTTOM || id == CSP_MARGIN_LEFT;
+}
+
+static bool computed_style_margin_fixed(const ComputedStyle *style)
+{
+    return !style->margin_top_percent && !style->margin_right_percent
+        && !style->margin_bottom_percent && !style->margin_left_percent;
+}
+
+/* A percentage margin is read as its used pixels: of the block that holds
+   the element, or, for its generated boxes, of the element's own content.
+   Whether it was one. */
+static bool computed_style_use_margin(DomBridge *bridge, lxb_dom_node_t *node,
+                                      ComputedStyle *style, bool generated)
+{
+    ComputedStyle again;
+    int containing_width = 0, content_width = 0;
+    if (computed_style_margin_fixed(style)) return false;
+    if (bridge_computed_style(bridge, node, &again, &containing_width,
+                              &content_width, NULL))
+        resolve_margin(bridge->stylesheet, style,
+                       generated ? content_width : containing_width);
+    return true;
+}
+
 static int computed_style_used_padding(
     DomBridge *bridge, int containing_width,
     StyleLength edge)
@@ -2746,6 +2830,8 @@ static bool computed_style_replaced_inline(const lxb_dom_node_t *node)
     return node->local_name == LXB_TAG_IMG
         || node->local_name == LXB_TAG_CANVAS
         || node->local_name == LXB_TAG_VIDEO
+        || node->local_name == LXB_TAG_INPUT
+        || node->local_name == LXB_TAG_TEXTAREA
         || node->local_name == LXB_TAG_SVG;
 }
 
@@ -2864,7 +2950,10 @@ static TILEFINCH_OUT_OF_LINE bool computed_style_serialize_retained(
             "text-top", "text-bottom"
         };
         size_t at = style->vertical_align;
-        snprintf(value, value_size, "%s",
+        if (at == VERTICAL_LENGTH)
+            snprintf(value, value_size, "%.6gpx",
+                     style->vertical_raise / 64.0);
+        else snprintf(value, value_size, "%s",
                  at < sizeof(names) / sizeof(names[0])
                      ? names[at] : "baseline");
     } else if (id == CSP_DIRECTION) {
@@ -2892,11 +2981,12 @@ static TILEFINCH_OUT_OF_LINE bool computed_style_serialize_retained(
     } else if (id == CSP_WORD_SPACING) {
         snprintf(value, value_size, "%dpx", style->word_spacing);
     } else if (id == CSP_TEXT_DECORATION_LINE) {
-        /* Not inherited: only a line this element itself declares. The
-           engine paints underlines alone, so that is the only line kept. */
+        /* Not inherited: only the lines this element itself declares. */
+        bool underline = computed_style_has_text_underline(style);
+        bool struck = computed_style_declares_text_struck(style);
         snprintf(value, value_size, "%s",
-                 computed_style_has_text_underline(style)
-                     ? "underline" : "none");
+                 underline && struck ? "underline line-through"
+                 : underline ? "underline" : struck ? "line-through" : "none");
     } else if (id == CSP_FLEX_GROW) {
         computed_style_format_scaled(
             value, value_size,
@@ -2931,7 +3021,8 @@ static TILEFINCH_OUT_OF_LINE bool computed_style_serialize_retained(
         static const char *const names[] = {
             NULL, "none", "disc", "circle", "square", "decimal",
             "decimal-leading-zero", "lower-alpha", "upper-alpha",
-            "lower-roman", "upper-roman"
+            "lower-roman", "upper-roman", "disclosure-closed",
+            "disclosure-open"
         };
         size_t at = style->list_style_none ? 1u : style->list_style_type;
         const char *keyword =
@@ -2971,6 +3062,19 @@ static JSValue computed_style_string(JSContext *context, const char *text,
 {
     *empty = text[0] == '\0';
     return JS_NewString(context, text);
+}
+
+/* As computed_style_string, for a value whose long addresses the sheet keeps
+   apart (style_shorten_image_urls). */
+static JSValue computed_style_url_string(JSContext *context,
+                                         const Stylesheet *sheet,
+                                         const char *text, bool *empty)
+{
+    char *whole = style_expand_image_urls(sheet, text);
+    if (whole == NULL) return computed_style_string(context, text, empty);
+    JSValue value = computed_style_string(context, whole, empty);
+    budget_free(sheet->budget, whole);
+    return value;
 }
 
 static ComputedStylePropertyId computed_style_scroll_physical_id(
@@ -3446,7 +3550,8 @@ static bool computed_style_resolve(JSContext *context, DomBridge *bridge,
         (void) style_custom_property_value(
             bridge->stylesheet, node, custom_pseudo, name, name_length,
             custom_value, sizeof(custom_value));
-        JSValue value = computed_style_string(context, custom_value, empty);
+        JSValue value = computed_style_url_string(
+            context, bridge->stylesheet, custom_value, empty);
         if (read->trial && !JS_IsException(value)) {
             if (bridge->stylesheet->container_consults != consults) {
                 JS_FreeValue(context, value);
@@ -3563,6 +3668,9 @@ static bool computed_style_resolve(JSContext *context, DomBridge *bridge,
             style->display = cascaded.display;
         }
     }
+    bool margin_percent = computed_style_margin_id(id)
+        && !computed_style_trial_spent(bridge)
+        && computed_style_use_margin(bridge, node, style, false);
     if (read->trial) {
         bridge->computed_style_trial = false;
         if (bridge->stylesheet->container_consults != read->trial_consults) {
@@ -3591,6 +3699,9 @@ static bool computed_style_resolve(JSContext *context, DomBridge *bridge,
         }
         if (pseudo_length == 13 && memcmp(pseudo_name, "::placeholder", 13) == 0)
             pseudo = PSEUDO_PLACEHOLDER;
+        else if (pseudo_length == 10
+                 && memcmp(pseudo_name, "::backdrop", 10) == 0)
+            pseudo = PSEUDO_BACKDROP;
         if (pseudo != PSEUDO_NONE) {
             /* A pseudo-element's containing block is its originating
                element, whose style this is. */
@@ -3600,7 +3711,33 @@ static bool computed_style_resolve(JSContext *context, DomBridge *bridge,
         }
         JS_FreeCString(context, pseudo_name);
     }
-    if (pseudo != PSEUDO_NONE) containing_width = content_width;
+    if (pseudo != PSEUDO_NONE) {
+        containing_width = content_width;
+        margin_percent = computed_style_margin_id(id)
+            && computed_style_use_margin(bridge, node, style, true);
+    }
+    /* Only a percentage makes a transform or a margin depend on a box: lay
+       it out for that one, then answer afresh. */
+    if (!flush && bridge->transition_read == 0
+        && (id == CSP_TRANSFORM && pseudo == PSEUDO_NONE
+            ? style->transform_x_percent || style->transform_y_percent
+              || style->transform_x > STYLE_LENGTH_DIRECT_LIMIT
+              || style->transform_y > STYLE_LENGTH_DIRECT_LIMIT
+            : margin_percent)
+        && (bridge->layout == NULL
+            || (bridge->relayout_dirty != NULL && *bridge->relayout_dirty))
+        && js_rt_bridge_flush_synchronous_layout(bridge, node)) {
+        if (!js_rt_notify_style_flushed(context))
+            return computed_style_answer(answer, JS_EXCEPTION);
+        node = js_rt_bridge_node_arg(context, bridge, argv[0]);
+        if (node == NULL || bridge->stylesheet == NULL)
+            return computed_style_answer(
+                answer, computed_style_string(context, "", empty));
+        if (bridge->relayout_dirty == NULL || !*bridge->relayout_dirty)
+            return computed_style_resolve(context, bridge, node, name,
+                                          name_length, argc, argv, read,
+                                          answer, empty, false);
+    }
 resolved:;
     ComputedStylePropertyId physical_id =
         computed_style_scroll_physical_id(id, style);
@@ -3620,8 +3757,55 @@ resolved:;
     return true;
 }
 
+static void content_alignment_css(JustifyContent alignment,
+    JustifyContent fallback, char *value, size_t value_size)
+{
+    static const char *const names[JUSTIFY_KEYWORD_COUNT] = {
+        "flex-start", "center", "flex-end", "space-between",
+        "space-around", "space-evenly", "stretch", "start", "end",
+        "flex-start", "left", "right", "unsafe center"
+    };
+    unsigned keyword = alignment & (unsigned) ~JUSTIFY_SAFE;
+    snprintf(value, value_size, "%s%s",
+             alignment & JUSTIFY_SAFE ? "safe " : "",
+             names[keyword < JUSTIFY_KEYWORD_COUNT ? keyword : fallback]);
+}
+
 static bool computed_background_layers(const ComputedStyleRead *read,
                                        char *value, size_t size);
+
+/* Whether the box is laid out by a flex or grid container, or is the root:
+   its display computes to the block-level one. A display: contents parent
+   has no box, so its own container counts. */
+static bool computed_display_is_item(DomBridge *bridge, lxb_dom_node_t *node,
+                                     const ComputedStyle *style,
+                                     PseudoElement pseudo)
+{
+    lxb_dom_node_t *at = node;
+    DisplayMode display = style->display;
+    if (pseudo != PSEUDO_NONE) {
+        ComputedStyle own;
+        if (!bridge_computed_style(bridge, node, &own, NULL, NULL, NULL))
+            return false;
+        display = own.display;
+    } else {
+        display = DISPLAY_CONTENTS;
+    }
+    for (unsigned depth = 0; display == DISPLAY_CONTENTS && depth < 64;
+         depth++) {
+        at = document_flat_parent(at);
+        if (at == NULL) return false;
+        if (at->type == LXB_DOM_NODE_TYPE_DOCUMENT) return depth == 0;
+        if (at->type != LXB_DOM_NODE_TYPE_ELEMENT
+            || document_node_is_shadow_carrier(at)) continue;
+        ComputedStyle container;
+        if (!bridge_computed_style(bridge, at, &container, NULL, NULL, NULL))
+            return false;
+        display = container.display;
+    }
+    return display == DISPLAY_FLEX || display == DISPLAY_INLINE_FLEX
+        || display == DISPLAY_GRID || display == DISPLAY_INLINE_GRID;
+}
 
 /* Serializes a resolved read into `value`, which holds value_size bytes:
    at least 640, because the bounded grid-template-areas parser accepts up
@@ -3877,7 +4061,11 @@ static void computed_style_serialize(const ComputedStyleRead *read,
            to their blockified display; a list item serializes as such. */
         DisplayMode display = style->display;
         if (style->float_mode != FLOAT_NONE || style->out_of_flow
-            || style->fixed_position) {
+            || style->fixed_position
+            || ((display == DISPLAY_INLINE || display == DISPLAY_INLINE_BLOCK
+                 || display == DISPLAY_INLINE_FLEX
+                 || display == DISPLAY_INLINE_GRID)
+                && computed_display_is_item(bridge, node, style, pseudo))) {
             if (display == DISPLAY_INLINE
                 || display == DISPLAY_INLINE_BLOCK) display = DISPLAY_BLOCK;
             else if (display == DISPLAY_INLINE_FLEX) display = DISPLAY_FLEX;
@@ -4206,20 +4394,23 @@ static void computed_style_serialize(const ComputedStyleRead *read,
             "space-evenly", "stretch", "start", "end", "flex-start",
             "left", "right", "unsafe center"
         };
-        size_t align = style_align_content_in_axis(style->align_content, false);
-        size_t justify = style->justify_content;
-        if (align >= sizeof(content_names) / sizeof(content_names[0])) {
-            align = JUSTIFY_STRETCH;
+        const char *names[2];
+        const JustifyContent used[2] = {
+            style->align_content, style->justify_content
+        };
+        for (unsigned i = 0; i < 2; i++) {
+            unsigned keyword = used[i] & (unsigned) ~JUSTIFY_SAFE;
+            names[i] = content_names[keyword < JUSTIFY_KEYWORD_COUNT
+                ? keyword : i == 0 ? JUSTIFY_STRETCH : JUSTIFY_START];
         }
-        if (justify >= sizeof(content_names) / sizeof(content_names[0])) {
-            justify = JUSTIFY_START;
-        }
-        if (align == justify) {
-            snprintf(value, value_size, "%s", content_names[align]);
-        } else {
-            snprintf(value, value_size, "%s %s",
-                     content_names[align], content_names[justify]);
-        }
+        const char *safe = used[0] & JUSTIFY_SAFE ? "safe " : "";
+        const char *justify_safe = used[1] & JUSTIFY_SAFE ? "safe " : "";
+        if (((used[0] ^ used[1]) & JUSTIFY_SAFE) == 0
+            && strcmp(names[0], names[1]) == 0)
+            snprintf(value, value_size, "%s%s", safe, names[0]);
+        else
+            snprintf(value, value_size, "%s%s %s%s", safe, names[0],
+                     justify_safe, names[1]);
         break;
     }
     case CSP_FONT_SIZE: {
@@ -4237,7 +4428,8 @@ static void computed_style_serialize(const ComputedStyleRead *read,
             : style->font_family;
         snprintf(value, value_size, "%s",
                  family == FONT_MONOSPACE ? "monospace"
-                 : family == FONT_SERIF ? "serif" : "sans-serif");
+                 : family == FONT_SERIF || family == FONT_METRIC_SERIF
+                     ? "serif" : "sans-serif");
         break;
     }
     case CSP_TEXT_INDENT: {
@@ -4497,19 +4689,10 @@ static void computed_style_serialize(const ComputedStyleRead *read,
                  ? "wrap-reverse" : (style->flex_wrap ? "wrap" : "nowrap"));
         break;
     }
-    case CSP_JUSTIFY_CONTENT: {
-        static const char *justify_names[] = {
-            "flex-start", "center", "flex-end", "space-between",
-            "space-around", "space-evenly", "stretch", "start", "end",
-            "flex-start", "left", "right", "unsafe center"
-        };
-        size_t justify = style->justify_content;
-        if (justify >= sizeof(justify_names) / sizeof(justify_names[0])) {
-            justify = JUSTIFY_START;
-        }
-        snprintf(value, value_size, "%s", justify_names[justify]);
+    case CSP_JUSTIFY_CONTENT:
+        content_alignment_css(style->justify_content, JUSTIFY_START,
+                              value, value_size);
         break;
-    }
     case CSP_ALIGN_ITEMS: {
         static const char *align_names[] = {
             "flex-start", "center", "flex-end", "stretch", "baseline"
@@ -4530,16 +4713,10 @@ static void computed_style_serialize(const ComputedStyleRead *read,
                  align_self_names[style->align_self]);
         break;
     }
-    case CSP_ALIGN_CONTENT: {
-        static const char *align_content_names[] = {
-            "flex-start", "center", "flex-end", "space-between",
-            "space-around", "space-evenly", "stretch", "start", "end",
-            "flex-start", "left", "right", "unsafe center"
-        };
-        snprintf(value, value_size, "%s",
-                 align_content_names[style->align_content]);
+    case CSP_ALIGN_CONTENT:
+        content_alignment_css(style->align_content, JUSTIFY_STRETCH,
+                              value, value_size);
         break;
-    }
     case CSP_ORDER: {
         snprintf(value, value_size, "%d", style->order);
         break;
@@ -4778,24 +4955,18 @@ static void computed_style_serialize(const ComputedStyleRead *read,
         break;
     }
     case CSP_TRANSFORM: {
-        /* This serializer retains percentage translations rather than a
-           box-dependent matrix. It needs the cascade, not scratch layout. */
+        /* A percentage takes the box as last laid out: this answer needs the
+           cascade, not a scratch layout. */
         if (!style->has_transform) {
             snprintf(value, value_size, "none");
-        } else if (style->transform_x > STYLE_LENGTH_DIRECT_LIMIT
-                   || style->transform_y > STYLE_LENGTH_DIRECT_LIMIT) {
-            const LayoutNodeBox *box = layout_box_for_node(js_rt_bridge_layout(bridge), node);
-            int x, y;
-            style_transform_resolve_translation(bridge->stylesheet, style,
-                box == NULL ? 0 : box->width, box == NULL ? 0 : box->height,
-                &x, &y);
-            snprintf(value, value_size, "translate(%dpx, %dpx)", x, y);
         } else {
-            snprintf(value, value_size, "translate(%d%s, %d%s)",
-                     style->transform_x,
-                     style->transform_x_percent ? "%" : "px",
-                     style->transform_y,
-                     style->transform_y_percent ? "%" : "px");
+            const LayoutDocument *layout = js_rt_bridge_layout(bridge);
+            const LayoutNodeBox *box = layout_box_for_node(layout, node);
+            LayoutNodeBox plain = {0};
+            if (box != NULL) layout_box_untransformed(layout, box, &plain);
+            computed_transform_matrix(bridge->stylesheet, style, &plain,
+                                      bridge->transition_read != 0, value,
+                                      value_size);
         }
         break;
     }
@@ -4832,27 +5003,39 @@ static void computed_style_serialize(const ComputedStyleRead *read,
         break;
     }
     case CSP_FILTER: {
-        static const char *const filter_names[] = {
-            "none", "grayscale(1)", "invert(1)", "sepia(1)",
-            "brightness(1.25)", "brightness(0.75)",
-            "contrast(1.25)", "saturate(1.25)"
+        static const char *const names[] = {
+            "none", "grayscale", "invert", "sepia", "brightness",
+            "contrast", "saturate", "hue-rotate", "opacity"
         };
-        unsigned filter = computed_style_filter_code(style);
-        if (!style->has_filter
-            || filter >= sizeof(filter_names) / sizeof(filter_names[0])) {
-            filter = STYLE_FILTER_NONE;
-        }
         const StylePaintStack *paint = stylesheet_paint_stack(
             bridge->stylesheet, computed_style_paint_stack_id(style));
-        bool low = paint != NULL
-            && (paint->reserved & STYLE_PAINT_FILTER_LOW_AMOUNT) != 0;
-        if (low && filter == STYLE_FILTER_CONTRAST) {
-            snprintf(value, value_size, "contrast(0.75)");
-        } else if (low && filter == STYLE_FILTER_SATURATE) {
-            snprintf(value, value_size, "saturate(0.75)");
-        } else {
-            snprintf(value, value_size, "%s", filter_names[filter]);
+        size_t used = 0;
+        for (unsigned i = 0; style->has_filter && paint != NULL
+                 && i < STYLE_FILTER_OP_LIMIT; i++) {
+            unsigned kind = style_filter_op_kind(paint->filter_ops[i]);
+            unsigned amount = style_filter_op_amount(paint->filter_ops[i]);
+            if (kind == STYLE_FILTER_NONE
+                || kind >= sizeof(names) / sizeof(names[0])) break;
+            char number[16];
+            if (kind == STYLE_FILTER_HUE_ROTATE) {
+                snprintf(number, sizeof(number), "%udeg", amount);
+            } else {
+                unsigned hundredths = (amount * 100u
+                    + STYLE_FILTER_OP_ONE / 2u) / STYLE_FILTER_OP_ONE;
+                int written = snprintf(number, sizeof(number), "%u.%02u",
+                                       hundredths / 100u, hundredths % 100u);
+                while (written > 0 && number[written - 1] == '0')
+                    number[--written] = '\0';
+                if (written > 0 && number[written - 1] == '.')
+                    number[--written] = '\0';
+            }
+            int written = snprintf(value + used, value_size - used,
+                                   "%s%s(%s)", used == 0 ? "" : " ",
+                                   names[kind], number);
+            if (written < 0 || (size_t) written >= value_size - used) break;
+            used += (size_t) written;
         }
+        if (used == 0) snprintf(value, value_size, "none");
         break;
     }
     case CSP_CONTAIN: {
@@ -4972,6 +5155,46 @@ static bool computed_image_append(ComputedImageText *out, const char *format, ..
     return true;
 }
 
+/* " 10%", " 4px" or " calc(10% + 4px)" from hundredths of a percent and
+   quarter pixels. */
+static bool computed_gradient_length(ComputedImageText *out, int percent,
+                                     int pixels)
+{
+    double share = percent / 100.0, length = pixels / 4.0;
+    if (pixels == 0)
+        return percent % 100 != 0
+            ? computed_image_append(out, " %.2f%%", share)
+            : computed_image_append(out, " %d%%", percent / 100);
+    if (percent == 0) return computed_image_append(out, " %gpx", length);
+    return computed_image_append(out, " calc(%g%% %c %gpx)", share,
+                                 length < 0.0 ? '-' : '+', fabs(length));
+}
+
+static bool computed_gradient_shape(ComputedImageText *out,
+                                    const StyleGradient *gradient)
+{
+    static const char *const extents[] = {
+        "", " closest-side", " closest-corner", " farthest-side"
+    };
+    bool circle = (gradient->angle & STYLE_GRADIENT_RADIAL_CIRCLE) != 0;
+    bool radii = (gradient->flags & STYLE_GRADIENT_RADII) != 0;
+    if (!computed_image_append(out, "%s%s", circle ? "circle" : "ellipse",
+            radii ? "" : extents[gradient->flags & STYLE_GRADIENT_EXTENT_MASK]))
+        return false;
+    for (unsigned axis = 0; radii && axis < (circle ? 1u : 2u); axis++)
+        if (!computed_gradient_length(out,
+                gradient->radius[axis].percent_q6 * 100 / 64,
+                gradient->radius[axis].pixels_q2)) return false;
+    const StyleGradientLength *center = gradient->center;
+    if (center[0].percent_q6 == 50 * 64 && center[1].percent_q6 == 50 * 64
+        && center[0].pixels_q2 == 0 && center[1].pixels_q2 == 0) return true;
+    if (!computed_image_append(out, " at")) return false;
+    for (unsigned axis = 0; axis < 2u; axis++)
+        if (!computed_gradient_length(out, center[axis].percent_q6 * 100 / 64,
+                                      center[axis].pixels_q2)) return false;
+    return true;
+}
+
 static bool computed_background_layer(ComputedImageText *out,
     const StyleGradient *gradient, const char *url)
 {
@@ -4995,9 +5218,8 @@ static bool computed_background_layer(ComputedImageText *out,
     unsigned angle = gradient->angle;
     const char *repeat = (angle & STYLE_GRADIENT_REPEATING) ? "repeating-" : "";
     if (angle & STYLE_GRADIENT_RADIAL) {
-        if (!computed_image_append(out, "%sradial-gradient(%s", repeat,
-                (angle & STYLE_GRADIENT_RADIAL_CIRCLE) ? "circle" : "ellipse"))
-            return false;
+        if (!computed_image_append(out, "%sradial-gradient(", repeat)
+            || !computed_gradient_shape(out, gradient)) return false;
     } else if (!computed_image_append(out, "%slinear-gradient(%udeg", repeat,
                                        angle & STYLE_GRADIENT_ANGLE_MASK)) return false;
     for (size_t i = 0; i < gradient->stop_count && i < STYLE_GRADIENT_STOP_LIMIT; i++) {
@@ -5005,13 +5227,14 @@ static bool computed_background_layer(ComputedImageText *out,
         uint32_t argb = gradient->stop_argb[i];
         int n = serialize_computed_color(color, sizeof(color), argb, argb >> 24);
         if (n < 0 || (size_t) n >= sizeof(color)) return false;
-        /* The retained ramp is quantized to bytes; two decimal places
+        if (!computed_image_append(out, ", %s", color)) return false;
+        if ((gradient->stop_auto >> i & 1u) != 0) continue;
+        /* The retained ramp is quantized to 255ths; two decimal places
            preserve a stop through the parser instead of flooring it. */
-        unsigned pos = (gradient->stop_position[i] * 10000u + 127u) / 255u;
-        if (!(pos % 100u
-                ? computed_image_append(out, ", %s %u.%02u%%", color, pos / 100u, pos % 100u)
-                : computed_image_append(out, ", %s %u%%", color, pos / 100u)))
-            return false;
+        int hundredths = gradient->stop_position[i] * 10000;
+        hundredths = (hundredths + (hundredths < 0 ? -127 : 127)) / 255;
+        if (!computed_gradient_length(out, hundredths,
+                                      gradient->stop_pixels[i])) return false;
     }
     return computed_image_append(out, ")");
 }
@@ -5049,20 +5272,26 @@ static JSValue computed_read_result(JSContext *context, const ComputedStyleRead 
     char value[640] = "";
     computed_style_serialize(read, value, sizeof(value));
     if (read->id == CSP_BACKGROUND_IMAGE && value[0] == '\0') {
-        /* Only unusually large layered values need scratch beyond the
+        /* Large layered values and long addresses need scratch beyond the
            shared serializer buffer. Never return an invalid prefix. */
         Budget *budget = read->bridge->budget;
-        const size_t capacity = 4096u;
-        char *scratch = budget_malloc_category(budget, BUDGET_CATEGORY_STYLE, capacity);
-        if (scratch) {
-            bool ok = computed_background_layers(read, scratch, capacity);
-            JSValue result = computed_style_string(context, ok ? scratch : "", empty);
+        for (size_t capacity = 4096u; capacity <= 256u * 1024u;
+             capacity *= 4u) {
+            char *scratch = budget_malloc_category(
+                budget, BUDGET_CATEGORY_STYLE, capacity);
+            if (scratch == NULL) break;
+            if (computed_background_layers(read, scratch, capacity)) {
+                JSValue result = computed_style_string(context, scratch,
+                                                       empty);
+                budget_free(budget, scratch);
+                return result;
+            }
             budget_free(budget, scratch);
-            return result;
         }
         value[0] = '\0';
     }
-    return computed_style_string(context, value, empty);
+    return computed_style_url_string(context, read->bridge->stylesheet, value,
+                                     empty);
 }
 
 #ifndef TILEFINCH_NO_TRACE
@@ -5664,6 +5893,8 @@ JS_RT_GUARDED_NATIVE(, js_computed_style_values)(JSContext *context,
                             & CSP_USED_GEOMETRY) != 0)
                    && !(computed_style_padding_geometry_id(id)
                         && !computed_style_padding_fixed(&base.style))
+                   && !(computed_style_margin_id(id)
+                        && !computed_style_margin_fixed(&base.style))
                    && (!base.trial
                        || (bridge->synchronous_layout_calls == base_layouts
                            && bridge->stylesheet == base_sheet

@@ -239,6 +239,8 @@ static uint32_t ui_media_menu_signature(
     hash = ui_media_menu_hash_byte(hash, presentation->subtitle_track_count);
     hash = ui_media_menu_hash_byte(hash, presentation->chapter_count);
     hash = ui_media_menu_hash_byte(hash, presentation->queue_active);
+    hash = ui_media_menu_hash_byte(hash, presentation->video_choice_count);
+    hash = ui_media_menu_hash_byte(hash, presentation->selected_video);
     /* Counts/capabilities affect the tab bar, but only the active catalog's
        contents affect this opaque raster. Hidden feeds must not repaint it. */
     hash = ui_media_menu_hash_byte(hash, media->seek_enabled);

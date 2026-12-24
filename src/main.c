@@ -549,6 +549,7 @@ int main(int argc, char **argv)
                           serif_bold_font_path, metric_sans_font_path,
                           metric_sans_bold_font_path,
                           max_font_kb * KIB)) {
+            font_set_publish(&fonts);
             printf("fonts sans=%s serif=%s sans-italic=%s sans-bold=%s "
                    "serif-bold=%s metric-sans=%s metric-sans-bold=%s "
                    "bytes=%zu limit=%zu\n",

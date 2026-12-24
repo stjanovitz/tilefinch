@@ -1,0 +1,11 @@
+<!doctype html><meta name=viewport content="width=device-width"><style>body{margin:0;font:14px/20px Arial}.g{display:grid;grid-template-columns:repeat(4,100px)}p,i{margin:0;height:10px;font-style:normal}
+#a{border-style:solid}#b{border:5px solid red;border-width:unset}#c{border:5px solid red;border-color:initial;border-top-width:initial}
+#d{grid-column:3}#d.x{grid-column:unset}#e{grid-row:4}#e.x{grid-row:initial}#f{grid-area:2/2/4/4}#f.x{grid-area:auto;grid-area:unset}#h{grid-column-start:2;grid-column-start:revert}
+.o{grid-auto-flow:column;grid-auto-rows:40px}.o.x{grid-auto-flow:unset;grid-auto-rows:initial}
+.k{columns:2}.k.x{columns:unset}.s{width:100px;height:40px;background:linear-gradient(red,blue) 5px 5px/10px 10px no-repeat;background-size:unset;background-position:initial;background-repeat:unset}
+.z{position:relative;z-index:2;width:30px;height:30px;background:red}.z.x{z-index:unset}.w{max-width:30px;max-width:revert}</style>
+<div id=a>a</div><div id=b>b</div><div id=c>c</div>
+<div class=g><p id=d class=x></p><p id=e class=x></p><p id=f class=x></p><p id=h></p></div>
+<div class="g o x"><p id=i></p><p id=j></p><p id=k></p><p id=l></p><p id=m></p></div>
+<div class="k x"><p id=n></p><p id=o></p></div><div id=q class=s></div><div class="z x"><div style="position:relative;z-index:3;background:lime;height:30px;width:60px"></div></div><div class=z style="margin-top:-20px;z-index:1;width:45px"></div><div id=r class=w></div>
+<script>window.R=[].map.call(document.querySelectorAll('[id]'),function(k){var b=k.getBoundingClientRect();return k.id+' = '+[b.left,b.top,b.width,b.height].map(Math.round).join('/')}).join('\n')</script>

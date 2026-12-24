@@ -136,7 +136,25 @@ static char *dynamic_resolve_external_url(DomBridge *bridge,
                                           const char *reference,
                                           size_t reference_length)
 {
-    if (bridge == NULL || reference == NULL || reference_length == 0
+    if (bridge == NULL || reference == NULL) return NULL;
+    /* A data: URL is absolute and as long as its script: no URL buffer
+       bounds it (the attribute already holds it). */
+    while (reference_length != 0
+           && isspace((unsigned char) reference[0])) {
+        reference++;
+        reference_length--;
+    }
+    if (reference_length >= 5u && strncasecmp(reference, "data:", 5) == 0) {
+        const char *fragment = memchr(reference, '#', reference_length);
+        if (fragment != NULL)
+            reference_length = (size_t) (fragment - reference);
+        char *whole = budget_malloc(bridge->budget, reference_length + 1u);
+        if (whole == NULL) return NULL;
+        memcpy(whole, reference, reference_length);
+        whole[reference_length] = '\0';
+        return whole;
+    }
+    if (reference_length == 0
         || reference_length >= TILEFINCH_URL_SERIALIZED_LIMIT) return NULL;
     char reference_copy[TILEFINCH_URL_SERIALIZED_LIMIT];
     char resolved[TILEFINCH_URL_SERIALIZED_LIMIT];

@@ -8,6 +8,7 @@ static bool style_property_display(const StylePropertyParse *parse)
             char resolved[STYLE_KEYWORD_RESOLVED_CAPACITY];
         if (style_resolve_value(sheet, value, value_length, resolved, sizeof(resolved), 0)) {
             bool recognized = true;
+            bool inherit = strcmp(resolved, "inherit") == 0;
             if (strcmp(resolved, "none") == 0) style->display = DISPLAY_NONE;
             else if (strcmp(resolved, "table") == 0) {
                 style->display = DISPLAY_TABLE;
@@ -78,7 +79,8 @@ static bool style_property_display(const StylePropertyParse *parse)
             else if (strcmp(resolved, "grid") == 0) style->display = DISPLAY_GRID;
             else if (strcmp(resolved, "inline") == 0
                      || strcmp(resolved, "initial") == 0
-                     || strcmp(resolved, "unset") == 0) {
+                     || strcmp(resolved, "unset") == 0
+                     || inherit) {
                 style->display = DISPLAY_INLINE;
             } else {
                 recognized = false;
@@ -86,6 +88,8 @@ static bool style_property_display(const StylePropertyParse *parse)
             if (recognized) {
                 style->list_item = strcmp(resolved, "list-item") == 0;
                 *mask |= S_DISPLAY;
+                *parse->inherit_mask &= ~S_DISPLAY;
+                if (inherit) *parse->inherit_mask |= S_DISPLAY;
             }
         }
     
@@ -137,7 +141,10 @@ static bool style_property_color(const StylePropertyParse *parse)
         return true;
     }
     if (span_case_equal(parse->value, parse->value_length, "inherit")
-        || span_case_equal(parse->value, parse->value_length, "unset")) {
+        || span_case_equal(parse->value, parse->value_length, "unset")
+        /* On `color` itself this is the parent's color (CSS Color 4.4). */
+        || span_case_equal(parse->value, parse->value_length,
+                           "currentcolor")) {
         *parse->inherit_mask |= S_COLOR;
         *parse->mask |= S_COLOR;
         return true;
@@ -164,8 +171,11 @@ static bool style_property_webkit_text_fill_color(
        disappear. A transparent fill is normally paired with
        `background-clip:text`; until gradient glyph masks are available,
        preserve the previously cascaded text colour instead of hiding the
-       glyphs. This avoids another word in every PSP ComputedStyle. */
-    if (span_case_equal(parse->value, parse->value_length, "transparent")) {
+       glyphs. This avoids another word in every PSP ComputedStyle. The
+       initial currentcolor is that same colour, not the parent's. */
+    if (span_case_equal(parse->value, parse->value_length, "transparent")
+        || span_case_equal(parse->value, parse->value_length,
+                           "currentcolor")) {
         return true;
     }
     return style_property_color(parse);
@@ -346,6 +356,8 @@ static bool style_property_background(const StylePropertyParse *parse)
                and the sub-value attempts below run exactly as they did
                before this fallback existed. */
             if (!resolved_ok && block_has_background) return true;
+            if (resolved_ok && style_background_layers_invalid(
+                    sheet, resolved, strlen(resolved))) return true;
             if (resolved_ok) {
                 /* A single-layer gradient is checked first: its internal commas
                    live inside parentheses, so it can never be mistaken for a
@@ -813,7 +825,7 @@ static bool style_property_transform_origin(const StylePropertyParse *parse)
     stack.transform_origin_x = x;
     stack.transform_origin_y = y;
     stack.components |= STYLE_PAINT_COMPONENT_TRANSFORM_ORIGIN;
-    uint8_t id = 0;
+    uint16_t id = 0;
     StylePaintInternResult result =
         style_intern_paint_stack(parse->sheet, &stack, &id);
     if (result == STYLE_PAINT_INTERN_LIMIT) return true;

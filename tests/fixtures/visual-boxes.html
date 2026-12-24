@@ -1,0 +1,97 @@
+<!doctype html>
+<meta name="viewport" content="width=device-width">
+<title>Visual boxes</title>
+<style>
+body { margin: 0; font: 16px/24px sans-serif; background: #fff }
+.at { position: absolute }
+.k { width: 40px; height: 40px; background: #00f }
+.row { display: flex; width: 60px; height: 20px }
+.row i { flex: none; width: 50px; height: 20px }
+.label { border: 1px solid #c00; background: #ff0; padding: 0 4px; font-size: 10px }
+</style>
+<!-- Clip shapes, 40px boxes along the top. -->
+<div class="at k" style="left:0;top:0;clip-path:circle(50%)"></div>
+<div class="at k" style="left:50px;top:0;clip-path:polygon(50% 0,100% 100%,0 100%)"></div>
+<div class="at k" style="left:100px;top:0;clip-path:inset(0 50% 0 0)"></div>
+<div class="at k" style="left:150px;top:0;clip-path:ellipse(50% 25%)"></div>
+<div class="at k" style="left:200px;top:0;clip-path:circle(0)"></div>
+<div class="at k" style="left:250px;top:0;clip-path:polygon(0 0,0 0,0 0)"></div>
+<div class="at k" style="left:410px;top:0;clip-path:inset(10px)"></div>
+<!-- A fade to transparent keeps its colour. -->
+<div class="at" style="left:300px;top:0;width:100px;height:40px;background-color:#000080;background-image:linear-gradient(to right,transparent,#000080)"></div>
+<!-- A picture whose text is a wide bold run, with an embedded logo. -->
+<img class="at" id="badge" style="left:0;top:50px" width="200" height="40" alt="">
+<script>
+var logo = 'data:image/svg+xml;base64,' + btoa('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="M0 0h10v10H0z"/></svg>');
+document.getElementById('badge').src = 'data:image/svg+xml;base64,' + btoa(
+    '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="200" height="40">' +
+    '<g fill="#f00" text-anchor="middle" font-family="sans-serif" font-size="200">' +
+    '<image x="0" y="10" width="20" height="20" xlink:href="' + logo + '"/>' +
+    '<text x="1200" y="270" transform="scale(.1)" textLength="1400">IIIIIIII</text></g></svg>');
+</script>
+<!-- Overflowing rows: the start offset is negative unless `safe`. -->
+<div class="at row" id="end" style="left:240px;top:60px;justify-content:flex-end"><i></i><i></i></div>
+<div class="at row" id="mid" style="left:240px;top:60px;justify-content:center"><i></i><i></i></div>
+<div class="at row" id="safe" style="left:240px;top:60px;justify-content:safe center"><i></i><i></i></div>
+<div class="at row" id="cross" style="left:240px;top:60px;align-items:center"><i style="height:40px"></i></div>
+<div class="at row" id="col" style="left:240px;top:60px;flex-direction:column;justify-content:flex-end"><i></i><i></i></div>
+<!-- Text pulled out of its box leaves the box empty. -->
+<div class="at" style="left:0;top:100px;width:300px"><span id="pulled" style="display:inline-block;text-indent:-9999px">Open menu</span></div>
+<div class="at" style="left:0;top:100px;width:300px;display:flex"><span id="pulledflex" style="text-indent:-9999em">Open menu</span></div>
+<div class="at" style="left:0;top:100px;width:300px"><span id="partly" style="display:inline-block;text-indent:-20px">Open menu</span><br><span id="whole" style="display:inline-block">Open menu</span></div>
+<div class="at" style="left:0;top:100px"><small id="small">x</small><big id="big">x</big><sub id="sub">x</sub><sup id="sup">x</sup></div>
+<!-- Labels in a line of larger text. -->
+<div class="at" id="line1" style="left:0;top:160px">text <a class="label" id="l1">label</a> tail</div>
+<div class="at" id="line2" style="left:0;top:190px">text <a class="label" id="l2" style="vertical-align:middle;line-height:14px">label</a> tail</div>
+<!-- An empty positioned box is as wide as its (missing) content. -->
+<div class="at" style="left:240px;top:120px;width:100px;height:20px"><div id="empty" class="at" style="height:20px"></div></div>
+<!-- An image's percentage limits apply once, and cap its flex minimum. -->
+<div class="at" style="left:240px;top:200px;width:200px;height:20px;display:flex;justify-content:center"><img id="fit" style="max-width:100%" alt=""></div>
+<div class="at" style="left:240px;top:200px;width:200px;height:20px;display:flex;justify-content:center;align-items:center"><img id="half" style="max-width:50%" alt=""></div>
+<div class="at" style="left:240px;top:200px;width:200px"><img id="block" style="display:block;min-width:75%;max-width:90%" alt=""></div>
+<script>
+for (const id of ['fit', 'half', 'block'])
+    document.getElementById(id).src = 'data:image/svg+xml;base64,' + btoa(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="40"></svg>');
+</script>
+<!-- A box's maximum caps what a wider picture inside it asks for. -->
+<div class="at" style="left:300px;top:200px;width:100px;display:flex"><a><span id="capped" style="display:block;max-width:30px;height:4px"><i style="display:block;width:200px"></i></span></a><b id="aftercap">x</b></div>
+<!-- Generated blocks: auto margins share the space a definite width leaves,
+     and a percentage width resolves once. -->
+<style>
+.gen { left: 300px; width: 160px; height: 6px }
+.gen::before { content: ""; display: block; height: 6px; background: #00f }
+#genmid::before { width: calc(100% - 60px); max-width: 80px; margin: 0 auto }
+#genend::before { width: 40px; padding: 0 10px; margin-left: auto }
+#genper::before { width: 50%; margin: 0 25px }
+#genrtl::before { width: 40px }
+/* A full-bleed bar: half the viewport back from the middle of its parent. */
+#genbleed { left: 50px; width: 200px }
+#genbleed::before { position: relative; left: 50%; width: 100vw; margin: 0 -50vw }
+#gengrid { grid-template-columns: minmax(0, max-content) minmax(0, 1fr); column-gap: 4px }
+#gengrid span { grid-column: 1 / -1; width: 80px }
+#gengrid i { width: 40px }
+#stat, #stat div { display: flex }
+.alone { display: flex; width: 50px; height: 20px }
+.alone b { height: 4px }
+.alone i, #stat i { position: absolute; width: 8px; height: 6px }
+#bare::after { content: ''; display: block; width: 40px }
+::before, ::after { box-sizing: inherit; letter-spacing: 3px }
+</style>
+<div class="at gen" id="genbleed" style="top:262px"></div>
+<!-- Columns fit the items in one column before those that span two, and a
+     percentage minimum adds nothing to a width that depends on it. -->
+<div class="at" style="left:300px;top:180px;width:180px;display:flex"><div id="card" style="flex:none;width:max-content;min-width:20%;max-width:170px"><div id="gengrid" style="display:inline-grid"><span style="display:block">.</span><i style="display:block">.</i><i id="second" style="display:block">.</i></div></div></div>
+<div class="at gen" id="genmid" style="top:140px"></div>
+<div class="at gen" id="genend" style="top:150px"></div>
+<div class="at gen" id="genper" style="top:160px"></div>
+<div class="at gen" id="genrtl" style="top:170px;direction:rtl"></div>
+<div class="at" style="left:400px;top:230px;display:inline-block"><div id="inherits" style="display:inherit;width:20px;height:8px"></div><div id="beside" style="display:inherit;width:20px;height:8px"></div></div>
+<!-- A link's background stops at the blocks inside it. -->
+<div class="at" style="left:0;top:220px;width:200px;font:10px/12px sans-serif"><a style="background:#ff0">ab<b><span style="display:block">block</span></b>cd</a> <a style="background:#ff0">ef</a></div>
+<!-- Without offsets, a positioned flex child stays in its own container's
+     content box, whichever box contains it. -->
+<div class="at" style="left:380px;top:244px;width:80px;height:16px"><div id="stat" style="padding:2px;height:12px"><div style="width:40px;justify-content:center;align-items:center"><i id="statmid"></i></div><div style="width:20px;padding:3px"><i id="statstart"></i></div></div></div>
+<div class="at" style="left:240px;top:120px;width:60px;height:20px"><div class="alone" style="flex-direction:row-reverse"><i id="statreverse"></i></div><div class="alone" style="direction:rtl"><i id="statrtl"></i></div><div class="alone" style="flex-direction:column;justify-content:center;align-items:flex-end"><b></b><i id="statcolumn" style="margin-right:5px"></i></div></div>
+<!-- A pseudo-element selector with nothing before it matches any element. -->
+<div class="at" id="bare" style="left:470px;top:262px;box-sizing:border-box;width:8px;height:8px"></div>

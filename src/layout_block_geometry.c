@@ -94,6 +94,53 @@ void resolve_margin(const Stylesheet *sheet, ComputedStyle *style,
     style->margin_left_percent = false;
 }
 
+static int layout_length_fraction(const Stylesheet *sheet, int value,
+                                  bool percent, int reference)
+{
+    if (!percent) return 0;
+    if (value > -1000000 && value < 1000000) {
+        if (value <= 0 || reference <= 0) return 0;
+        return (int) ((int64_t) reference * value * 64 / 100)
+            - tilefinch_mul_div_int(reference, value, 100) * 64;
+    }
+    return style_length_fraction(sheet, value, reference);
+}
+
+int layout_margin_fraction(const Stylesheet *sheet,
+                           const ComputedStyle *style, int reference)
+{
+    return layout_length_fraction(sheet, style->margin.left,
+                                  style->margin_left_percent, reference)
+        + layout_length_fraction(sheet, style->margin.right,
+                                 style->margin_right_percent, reference);
+}
+
+int layout_width_fraction(const Stylesheet *sheet, const ComputedStyle *style,
+                          int value, bool percent, int reference, int outer)
+{
+    if (!percent) return 0;
+    int width = resolve_declared_length(sheet, value, true, reference)
+        + style->margin.left + style->margin.right;
+    if (!style->box_sizing_border_box)
+        width += style->padding.left + style->padding.right
+            + style->border.left + style->border.right;
+    return width != outer ? 0
+        : layout_length_fraction(sheet, value, true, reference);
+}
+
+int layout_carry_fraction(int *position, int fraction)
+{
+    while (fraction <= -32) {
+        --*position;
+        fraction += 64;
+    }
+    while (fraction > 32) {
+        ++*position;
+        fraction -= 64;
+    }
+    return fraction;
+}
+
 void layout_block_style_paint_box_insets(const ComputedStyle *style,
                                          StylePaintBox box,
                                          int *left, int *top,
@@ -426,19 +473,21 @@ bool layout_bind_fixed_mask_image(const Stylesheet *sheet,
     return true;
 }
 
+/* The height an automatic block size takes from the box's width. */
+static int style_ratio_height(const ComputedStyle *style, int width)
+{
+    if (style->aspect_width <= 0 || style->aspect_height <= 0 || width <= 0)
+        return 0;
+    int height = tilefinch_mul_div_int(
+        width, style->aspect_height, style->aspect_width);
+    return height > 1000000 ? 1000000 : height;
+}
+
 int style_pixel_height(const Stylesheet *sheet,
                               const ComputedStyle *style, int reference)
 {
     if (style == NULL) return 0;
-    if (!style->has_height) {
-        if (style->aspect_width > 0 && style->aspect_height > 0
-            && reference > 0) {
-            int height = tilefinch_mul_div_int(
-                reference, style->aspect_height, style->aspect_width);
-            return height > 1000000 ? 1000000 : height;
-        }
-        return 0;
-    }
+    if (!style->has_height) return style_ratio_height(style, reference);
     /* Percentage heights require a definite containing-block height. This
        layout pass tracks width but not that vertical constraint, so auto is
        the standards-compatible fallback here. */
@@ -455,7 +504,9 @@ int layout_block_style_resolved_height(const Stylesheet *sheet,
 {
     if (style == NULL) return 0;
     if (style->has_height && style->height_percent) {
-        if (containing_height <= 0) return 0;
+        /* A percentage of an unknown height is automatic. */
+        if (containing_height <= 0)
+            return style_ratio_height(style, width_reference);
         return resolve_declared_length(sheet, style->height, true,
                                        containing_height);
     }
@@ -640,7 +691,8 @@ int constrain_border_box_width(
                 : intrinsic_text_width(
                       context, node, parent, measure_limit);
             context->intrinsic_constraint_node = NULL;
-            maximum -= style->margin.left + style->margin.right;
+            maximum += layout_own_margin_extra(context, node, parent, style)
+                - style->margin.left - style->margin.right;
             if (maximum < 0) maximum = 0;
         } else {
             maximum = style->box_sizing_border_box
@@ -666,7 +718,8 @@ int constrain_border_box_width(
                 : intrinsic_text_width(
                       context, node, parent, measure_limit);
             context->intrinsic_constraint_node = NULL;
-            minimum -= style->margin.left + style->margin.right;
+            minimum += layout_own_margin_extra(context, node, parent, style)
+                - style->margin.left - style->margin.right;
             if (minimum < 0) minimum = 0;
         } else if (!intrinsic_minimum) {
             minimum = style_minimum_width(

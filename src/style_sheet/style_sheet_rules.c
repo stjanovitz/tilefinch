@@ -271,7 +271,8 @@ static uint16_t style_declaration_values_summary(const ComputedStyle *values)
     if ((values->background_image_kind == STYLE_BACKGROUND_IMAGE_URL
          && values->background_image != NULL
          && values->background_image[0] != '\0')
-        || (values->mask_image != NULL && values->mask_image[0] != '\0')) {
+        || (values->mask_image != NULL && values->mask_image[0] != '\0')
+        || values->generated_image) {
         flags |= STYLE_DECLARATION_VALUES_HAS_IMAGE_URL;
     }
     return flags;
@@ -818,7 +819,9 @@ static bool add_retained_rule(Stylesheet *sheet, const char *selector,
         || name_length >= STYLE_CUSTOM_NAME_CAPACITY
         || (custom_property
             ? !stylesheet_admit_custom_value(sheet, value_length)
-            : value_length >= STYLE_RETAINED_VALUE_CAPACITY)) {
+            : value_length >= style_retained_value_capacity(name, name_length)
+              || (value_length >= STYLE_RETAINED_VALUE_CAPACITY
+                  && !stylesheet_admit_custom_value(sheet, value_length)))) {
         STYLE_DIAGNOSTIC_COUNT(sheet, diagnostic_custom_property_drops);
         return true;
     }
@@ -930,6 +933,11 @@ static bool add_custom_rule(Stylesheet *sheet, const char *selector,
         STYLE_DIAGNOSTIC_COUNT(sheet, diagnostic_custom_property_drops);
         return true;
     }
+    char shortened[STYLE_CUSTOM_VALUE_CAPACITY];
+    if (value_length >= STYLE_IMAGE_SHORTEN_LENGTH && name_length > 2
+        && name[0] == '-' && name[1] == '-')
+        (void) style_shorten_image_urls(sheet, &value, &value_length,
+                                        shortened, sizeof(shortened));
     return add_retained_rule(sheet, selector, selector_length, name,
                              name_length, value, value_length, specificity,
                              order, important, pseudo);
@@ -1104,6 +1112,9 @@ static void style_sparse_property_mark(Stylesheet *sheet, int index)
     case STYLE_SPARSE_PRESENCE_ANCHOR:
         sheet->has_anchor_rules = true;
         break;
+    case STYLE_SPARSE_PRESENCE_INTRINSIC:
+        sheet->has_intrinsic_size_rules = true;
+        break;
     default:
         break;
     }
@@ -1129,6 +1140,7 @@ void style_sparse_note_inline(const Stylesheet *sheet, const char *text,
         || (sheet->has_multicolumn_rules && sheet->has_cursor_rules
             && sheet->has_scroll_interaction_rules
             && sheet->has_anchor_rules
+            && sheet->has_intrinsic_size_rules
             && sheet->modern_property_mask == style_sparse_modern_all
             && sheet->modern_typography_mask
                    == style_sparse_typography_all)) return;
@@ -1147,6 +1159,36 @@ void style_sparse_note_inline(const Stylesheet *sheet, const char *text,
         }
         at = end + (end < length);
     }
+}
+
+/* Properties layout itself reads off the sheet, so an equal ComputedStyle
+   does not say they are unchanged: the multicolumn properties, the anchor
+   positioning ones and contain-intrinsic-size (clip-path moves no box, and
+   scrolling reads its own when it scrolls). */
+bool style_layout_reads_property(const char *name, size_t length)
+{
+    int index = style_sparse_property_index(name, length);
+    if (index < 0) return false;
+    switch (style_sparse_properties[index].presence) {
+    case STYLE_SPARSE_PRESENCE_MULTICOLUMN:
+    case STYLE_SPARSE_PRESENCE_ANCHOR:
+    case STYLE_SPARSE_PRESENCE_INTRINSIC:
+        return true;
+    default:
+        return span_case_equal(name, length, "column-gap");
+    }
+}
+
+/* Whether any rule, any style attribute resolved so far, or the style
+   attribute text `inline_text` (or NULL) sets one of them. A column-gap
+   alone changes nothing layout does. */
+bool stylesheet_sets_layout_read_property(const Stylesheet *sheet,
+                                          const char *inline_text,
+                                          size_t length)
+{
+    style_sparse_note_inline(sheet, inline_text, length);
+    return sheet->has_multicolumn_rules || sheet->has_anchor_rules
+        || sheet->has_intrinsic_size_rules;
 }
 
 static int transition_declaration_kind(const char *name, size_t length);
@@ -1342,7 +1384,9 @@ static void declarations_analyze_deferred_resolution(
                         : span_case_equal(value, value_length, "unset")
                             ? STYLE_DECLARATION_ALL_UNSET
                         : span_case_equal(value, value_length, "initial")
-                            ? STYLE_DECLARATION_ALL_INITIAL : 0;
+                            ? STYLE_DECLARATION_ALL_INITIAL
+                        : span_case_equal(value, value_length, "revert")
+                            ? STYLE_DECLARATION_ALL_REVERT : 0;
                 }
                 if (span_case_equal(name, name_length, "font")
                     || span_case_equal(name, name_length, "font-family")) {
@@ -1371,6 +1415,14 @@ static void declarations_analyze_deferred_resolution(
                     analysis->font_relative[slot] = true;
                     analysis->dynamic[slot] = true;
                 }
+                if (style_property_of_line_height(name, name_length, value,
+                                                  value_length)) {
+                    prop_deferred = true;
+                    analysis->deferred[slot] = true;
+                    analysis->font_relative[slot] = true;
+                    analysis->non_font_relative[slot] = true;
+                    analysis->dynamic[slot] = true;
+                }
                 for (size_t i = colon + 1; i + 4 <= end; i++) {
                     if (text[i] == 'v'
                         && memcmp(text + i, "var(", 4) == 0) {
@@ -1389,9 +1441,10 @@ static void declarations_analyze_deferred_resolution(
                 for (size_t i = colon + 1; i + 2 <= end; i++) {
                     size_t unit_length = 0;
                     /* ASCII case folding: the unit letters have no other
-                       spelling, and most bytes are none of r, e, c. */
+                       spelling, and most bytes are none of r, e, c, l. */
                     unsigned char first = (unsigned char) text[i] | 0x20u;
-                    if (first != 'r' && first != 'e' && first != 'c')
+                    if (first != 'r' && first != 'e' && first != 'c'
+                        && first != 'l')
                         continue;
                     unsigned char second =
                         (unsigned char) text[i + 1] | 0x20u;
@@ -1403,6 +1456,8 @@ static void declarations_analyze_deferred_resolution(
                     } else if (first == 'c' && second == 'h') {
                         unit_length = 2;
                         analysis->ch_relative[slot] = true;
+                    } else if (first == 'l' && second == 'h') {
+                        unit_length = 2;
                     }
                     if (unit_length == 0 || i == colon + 1) continue;
                     unsigned char before = (unsigned char) text[i - 1];
@@ -2100,7 +2155,9 @@ static void style_prescan_declaration_block(
                             /* Eagerly resolve external url() against its owning
                                stylesheet base URL to prevent cross-sheet aliasing. */
                             parsed->force_eager = true;
-                            if (has_pseudo_image_prop) {
+                            if (has_pseudo_image_prop
+                                || (pflags & STYLE_PRESCAN_PROP_CONTENT)
+                                    != 0) {
                                 parsed->prescan_values_flags[slot] |=
                                     STYLE_DECLARATION_VALUES_MAY_PSEUDO_IMAGE;
                             }
@@ -2506,6 +2563,22 @@ static void style_selector_admission_bloom_set(
     bloom[second / 32u] |= UINT32_C(1) << (second & 31u);
 }
 
+/* `*`, `::before` and `::after` alone, a reset's own list: without its
+   `box-sizing: inherit` every box of the page is the wrong size. Universal
+   selectors with states or combinators are not that. */
+static bool style_selector_admission_is_reset(const char *selector,
+                                              size_t length)
+{
+    if (length != 0 && selector[0] == '*') { selector++; length--; }
+    static const char *const names[] = {
+        "", "::before", "::after", ":before", ":after"
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        if (length == strlen(names[i])
+            && memcmp(selector, names[i], length) == 0) return true;
+    return false;
+}
+
 static bool style_selector_admission_matches_document_tokens(
     const uint32_t *bloom, size_t bloom_words,
     uint32_t *dropped_bloom, size_t dropped_bloom_words,
@@ -2514,9 +2587,9 @@ static bool style_selector_admission_matches_document_tokens(
     if (selector == NULL || bloom == NULL || bloom_words == 0) return false;
     /* Root custom properties and document-wide defaults are dependencies of
        later retained rules, even though :root carries no class or ID token.
-       Keep that small foundational selector rather than admitting universal
-       reset lists wholesale. */
-    if (style_selector_admission_has_root_pseudo(selector, length)) {
+       Keep that small foundational selector. */
+    if (style_selector_admission_has_root_pseudo(selector, length)
+        || style_selector_admission_is_reset(selector, length)) {
         return true;
     }
     /* Functional selector lists cannot use the ordinary all-tokens test:
@@ -2617,6 +2690,51 @@ static bool style_selector_admission_matches_document_tokens(
                       : checked != 0 || has_attribute;
 }
 
+/* Splits a trailing pseudo-element off `*selector`. What is left names the
+   originating element; a selector that names none, whole or after its last
+   combinator (`::before`, `nav ::after`, `a > ::before`), means any element
+   there, so it is completed with `*` in `subject`. */
+__attribute__((noinline))
+static PseudoElement style_selector_split_pseudo(
+    const char **selector, size_t *length,
+    char subject[STYLE_SELECTOR_TEXT_CAPACITY])
+{
+    /* CSS 2 permits the legacy single-colon spelling for ::before and
+       ::after; current pages and the upstream CSS2 suite still rely on it.
+       The longer spelling of each comes first. */
+    static const struct {
+        const char *name;
+        uint8_t length;
+        uint8_t pseudo;
+    } endings[] = {
+        {"::placeholder", 13, PSEUDO_PLACEHOLDER},
+        {"::backdrop", 10, PSEUDO_BACKDROP}, {"::marker", 8, PSEUDO_MARKER},
+        {"::after", 7, PSEUDO_AFTER}, {"::before", 8, PSEUDO_BEFORE},
+        {":after", 6, PSEUDO_AFTER}, {":before", 7, PSEUDO_BEFORE}
+    };
+    const char *text = *selector;
+    for (size_t i = 0; i < sizeof(endings) / sizeof(endings[0]); i++) {
+        size_t ending = endings[i].length;
+        if (*length < ending
+            || memcmp(text + *length - ending, endings[i].name, ending) != 0)
+            continue;
+        size_t kept = *length - ending;
+        char last = kept == 0 ? ' ' : text[kept - 1];
+        bool escaped = kept > 1 && text[kept - 2] == '\\';
+        if (!escaped && (isspace((unsigned char) last) || last == '>'
+                         || last == '+' || last == '~')
+            && kept + 1 < STYLE_SELECTOR_TEXT_CAPACITY) {
+            memcpy(subject, text, kept);
+            subject[kept++] = '*';
+            *selector = subject;
+        }
+        *length = kept;
+        trim(selector, length);
+        return (PseudoElement) endings[i].pseudo;
+    }
+    return PSEUDO_NONE;
+}
+
 bool style_selector_to_rule(
     StyleCssParseContext *context, const char *selector, size_t length,
     const char *declarations, size_t declaration_length,
@@ -2675,36 +2793,11 @@ bool style_selector_to_rule(
             }
         }
     }
-    PseudoElement pseudo = PSEUDO_NONE;
-    if (length >= 13 && memcmp(selector + length - 13, "::placeholder", 13) == 0) {
-        pseudo = PSEUDO_PLACEHOLDER;
-        length -= 13;
-        trim(&selector, &length);
-    } else if (length >= 7 && memcmp(selector + length - 7, "::after", 7) == 0) {
-        pseudo = PSEUDO_AFTER;
-        length -= 7;
-        trim(&selector, &length);
-    } else if (length >= 8
-               && memcmp(selector + length - 8, "::before", 8) == 0) {
-        pseudo = PSEUDO_BEFORE;
-        length -= 8;
-        trim(&selector, &length);
-    } else if (length >= 6
-               && memcmp(selector + length - 6, ":after", 6) == 0) {
-        /* CSS 2 permits the legacy single-colon spelling for these two
-           pseudo-elements; current pages and the upstream CSS2 suite still
-           rely on it. */
-        pseudo = PSEUDO_AFTER;
-        length -= 6;
-        trim(&selector, &length);
-    } else if (length >= 7
-               && memcmp(selector + length - 7, ":before", 7) == 0) {
-        pseudo = PSEUDO_BEFORE;
-        length -= 7;
-        trim(&selector, &length);
-    }
+    char subject[STYLE_SELECTOR_TEXT_CAPACITY];
+    PseudoElement pseudo = style_selector_split_pseudo(
+        &selector, &length, subject);
     /* Only ::before and ::after generate boxes here. A selector that still
-       names another pseudo-element (::-moz-focus-inner, ::marker, ...) can
+       names another pseudo-element (::-moz-focus-inner, ::selection, ...) can
        never match, yet each candidate element would still evaluate its
        attribute and class tests before the matcher reached the "::". */
     char pseudo_quote = 0;
@@ -2736,7 +2829,10 @@ bool style_selector_to_rule(
             return true;
         }
     }
-    unsigned specificity = selector_specificity_depth(selector, length, 0);
+    /* A scoped rule wins over an unscoped one of the same weight (scoping
+       proximity). Scoped rules among themselves go by order alone. */
+    unsigned specificity = selector_specificity_depth(selector, length, 0) * 2u
+        + (context->scope_start != NULL ? 1u : 0u);
     StyleRule base;
     memset(&base, 0, sizeof(base));
     base.pseudo = (uint8_t) pseudo;
@@ -2751,7 +2847,9 @@ bool style_selector_to_rule(
     base.order = sheet->next_order++;
     style_prescan_declaration_block(
         sheet, declarations, declaration_length, parsed);
-    if (!style_emit_prescanned_custom_rules(
+    /* Frameworks set their defaults on ::backdrop as well; its background
+       reads the dialog's variables. */
+    if (pseudo != PSEUDO_BACKDROP && !style_emit_prescanned_custom_rules(
             sheet, selector, length, declarations, declaration_length,
             specificity, base.order, pseudo, parsed)) return false;
     if (span_equal(selector, length, ":root")) {

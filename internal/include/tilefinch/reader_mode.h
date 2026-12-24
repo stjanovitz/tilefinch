@@ -18,6 +18,8 @@
 #define READER_EXTRACTED_ANCHOR_PREFIX "tilefinch-extracted-"
 #define READER_BASIC_MAIN_FRAGMENT "tilefinch-basic-main"
 #define READER_BASIC_MAIN_MARKER "data-tilefinch-basic-main"
+/* A list item that holds a story or a picture, not a line of text. */
+#define READER_BASIC_CARD_MARKER "data-tilefinch-basic-card"
 #define READER_BASIC_SKIP_MARKER "data-tilefinch-basic-skip"
 /* The node bound a preparation started now would get from BUDGET's free
    room: from the floor up to its 8,192-node ceiling. */

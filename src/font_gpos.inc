@@ -2,14 +2,22 @@
    PairPos formats 1/2 and their extension wrappers are read from the immutable
    sfnt stream already owned by FreeType (including reconstructed WOFF/WOFF2).
    No table copy, pair expansion, or page-controlled allocation is necessary.
-   Placement, contextual, mark-filtered and variation positioning need a richer
-   shaping API; unsupported plans retain the legacy kern-table fallback.
+   A variable font's advances carry deltas in the GDEF variation store, read
+   at the coordinates of the weight in use. Placement and contextual
+   positioning need a richer shaping API; unsupported plans retain the legacy
+   kern-table fallback.
    FreeType's optional basic GPOS mode merges scripts and stops at the first
    matching pair across lookups; keep script selection, additive lookup order
    and first-applicable-subtable semantics here instead. */
 #define FONT_GPOS_LOOKUPS 8u
-#define FONT_GPOS_SUBTABLES 8u
+#define FONT_GPOS_SUBTABLES 32u
 #define FONT_GPOS_CACHE 32u
+#define FONT_GPOS_AXES 4u
+#define FONT_GPOS_REGIONS 64u
+/* A pair's value: the first glyph's advance, alone or with the offset of its
+   variation. */
+#define FONT_GPOS_ADVANCE 0x4u
+#define FONT_GPOS_VARIED_ADVANCE 0x44u
 
 typedef struct {
     const unsigned char *bytes;
@@ -24,14 +32,20 @@ typedef struct {
 typedef struct {
     FontGposView table;
     FontGposView glyph_classes;
+    /* The item variation store, and the normalized 2.14 coordinates of the
+       instance in use. */
+    FontGposView variations;
+    int16_t coordinates[FONT_GPOS_AXES];
+    uint8_t axes;
+    uint16_t weight;
     /* Default, Latin, Greek and Cyrillic default-language plans. */
     FontGposPlan plans[4];
     /* Single-lookup plans cache design units across all pixel sizes; richer
        plans cache scaled sums so rounding stays independent per lookup.
-       Entries carry their plan, so prose that alternates script plans at
-       punctuation keeps its pairs; only a scale change for scaled sums
-       empties the cache. */
-    struct { uint32_t pair; int adjustment; uint8_t plan; } cache[FONT_GPOS_CACHE];
+       Entries carry their plan and weight, so prose that alternates script
+       plans at punctuation or bold words keeps its pairs; only a scale
+       change for scaled sums, or another axis moving, empties the cache. */
+    struct { uint32_t pair; int adjustment; uint16_t weight; uint8_t plan; } cache[FONT_GPOS_CACHE];
     FT_Fixed cached_scale;
     uint8_t script_plan[4];
 } FontGpos;
@@ -107,14 +121,79 @@ static bool gpos_pair_table(FontGposView table, unsigned type,
     } else if (type != 2) return false;
     if (table.length < 8 || read_be16(table.bytes) < 1
         || read_be16(table.bytes) > 2
-        || read_be16(table.bytes + 4) != 4
+        || (read_be16(table.bytes + 4) != FONT_GPOS_ADVANCE
+            && read_be16(table.bytes + 4) != FONT_GPOS_VARIED_ADVANCE)
         || read_be16(table.bytes + 6) != 0) return false;
     *pair = table;
     return true;
 }
 
-static bool gpos_pair(FontGposView v, unsigned left, unsigned right, int *units)
+/* The change to an advance, in design units, that the variation index at
+   `offset` of `parent` names for the coordinates in use. */
+static int gpos_variation(const FontGpos *gpos, FontGposView parent,
+                          unsigned offset)
 {
+    FontGposView index, store = gpos->variations, data, regions;
+    if (gpos->axes == 0 || store.bytes == NULL
+        || !gpos_at(parent, offset, 6, &index)
+        || read_be16(index.bytes + 4) != 0x8000u) return 0;
+    unsigned outer = read_be16(index.bytes), inner = read_be16(index.bytes + 2);
+    unsigned count = read_be16(store.bytes + 6);
+    if (outer >= count || !gpos_array(store, 8, count, 4)
+        || !gpos_at(store, read_be32(store.bytes + 2), 4, &regions)
+        || !gpos_at(store, read_be32(store.bytes + 8 + 4 * outer), 6, &data))
+        return 0;
+    unsigned axes = read_be16(regions.bytes), all = read_be16(regions.bytes + 2);
+    unsigned used = read_be16(data.bytes + 4), words = read_be16(data.bytes + 2);
+    unsigned wide = (words & 0x8000u) != 0 ? 2u : 1u;
+    words &= 0x7fffu;
+    if (axes != gpos->axes || !gpos_array(regions, 4, all, axes * 6)
+        || used == 0 || used > FONT_GPOS_REGIONS || words > used
+        || inner >= read_be16(data.bytes)
+        || !gpos_array(data, 6, used, 2)
+        || !gpos_array(data, 6 + 2 * used, inner + 1u, (used + words) * wide))
+        return 0;
+    const unsigned char *delta = data.bytes + 6 + 2 * used
+                               + (size_t) inner * (used + words) * wide;
+    int64_t total = 0;
+    for (unsigned i = 0; i < used; i++) {
+        unsigned size = (i < words ? 2u : 1u) * wide;
+        int32_t value = size == 4 ? (int32_t) read_be32(delta)
+            : size == 2 ? (int16_t) read_be16(delta) : (int8_t) *delta;
+        delta += size;
+        unsigned region = read_be16(data.bytes + 6 + 2 * i);
+        if (region >= all) return 0;
+        const unsigned char *range = regions.bytes + 4 + (size_t) region * axes * 6;
+        int scalar = 1 << 14;
+        for (unsigned axis = 0; axis < axes && scalar != 0; axis++, range += 6) {
+            int start = (int16_t) read_be16(range);
+            int peak = (int16_t) read_be16(range + 2);
+            int end = (int16_t) read_be16(range + 4);
+            int at = gpos->coordinates[axis];
+            if (peak == 0 || at == peak || start > peak || peak > end
+                || (start < 0 && end > 0)) continue;
+            if (at <= start || at >= end) scalar = 0;
+            else scalar = at < peak ? scalar * (at - start) / (peak - start)
+                                    : scalar * (end - at) / (end - peak);
+        }
+        total += (int64_t) value * scalar;
+    }
+    total = (total + (1 << 13)) >> 14;
+    return total < -32768 || total > 32767 ? 0 : (int) total;
+}
+
+static int gpos_advance(const FontGpos *gpos, FontGposView parent,
+                        const unsigned char *value, unsigned size)
+{
+    int units = (int16_t) read_be16(value);
+    return size == 4 && read_be16(value + 2) != 0
+        ? units + gpos_variation(gpos, parent, read_be16(value + 2)) : units;
+}
+
+static bool gpos_pair(const FontGpos *gpos, FontGposView v, unsigned left,
+                      unsigned right, int *units)
+{
+    unsigned size = read_be16(v.bytes + 4) == FONT_GPOS_ADVANCE ? 2 : 4;
     FontGposView coverage;
     if (!gpos_at(v, read_be16(v.bytes + 2), 4, &coverage)) return false;
     int index = gpos_coverage(coverage, left);
@@ -127,15 +206,15 @@ static bool gpos_pair(FontGposView v, unsigned left, unsigned right, int *units)
             || !gpos_at(v, read_be16(v.bytes + 10 + 2 * index), 2, &set))
             return false;
         count = read_be16(set.bytes);
-        if (!gpos_array(set, 2, count, 4)) return false;
+        if (!gpos_array(set, 2, count, 2 + size)) return false;
         unsigned lo = 0, hi = count;
         while (lo < hi) {
             unsigned mid = lo + (hi - lo) / 2;
-            const unsigned char *p = set.bytes + 2 + mid * 4;
+            const unsigned char *p = set.bytes + 2 + mid * (2 + size);
             unsigned glyph = read_be16(p);
             if (right < glyph) hi = mid;
             else if (right > glyph) lo = mid + 1;
-            else { *units = (int16_t) read_be16(p + 2); return true; }
+            else { *units = gpos_advance(gpos, set, p + 2, size); return true; }
         }
         return false;
     }
@@ -144,11 +223,12 @@ static bool gpos_pair(FontGposView v, unsigned left, unsigned right, int *units)
         || !gpos_at(v, read_be16(v.bytes + 8), 4, &first)
         || !gpos_at(v, read_be16(v.bytes + 10), 4, &second)) return false;
     unsigned rows = read_be16(v.bytes + 12), columns = read_be16(v.bytes + 14);
-    if (columns == 0 || rows > (v.length - 16) / 2 / columns) return false;
+    if (columns == 0 || rows > (v.length - 16) / size / columns) return false;
     int a = gpos_class(first, left), b = gpos_class(second, right);
     if (a < 0 || b < 0 || (unsigned) a >= rows || (unsigned) b >= columns)
         return false;
-    *units = (int16_t) read_be16(v.bytes + 16 + 2 * ((unsigned) a * columns + (unsigned) b));
+    *units = gpos_advance(gpos, v,
+        v.bytes + 16 + size * ((unsigned) a * columns + (unsigned) b), size);
     return true;
 }
 
@@ -178,7 +258,7 @@ static bool gpos_plan(FontGposView table, FontGposView lang,
                           + read_be16(lookups.bytes + 2 + 2 * index);
             FontGposView lookup;
             if (!gpos_at(table, offset, 6, &lookup)
-                || (read_be16(lookup.bytes + 2) & ~8u) != 0) return false;
+                || (read_be16(lookup.bytes + 2) & ~(8u | 16u)) != 0) return false;
             unsigned sub_count = read_be16(lookup.bytes + 4);
             if (sub_count > FONT_GPOS_SUBTABLES
                 || !gpos_array(lookup, 6, sub_count, 2)) return false;
@@ -229,6 +309,10 @@ static void gpos_initialize(FontGpos *gpos, FT_Face face)
         unsigned offset = read_be16(gdef.bytes + 4);
         if (offset != 0
             && !gpos_at(gdef, offset, 4, &gpos->glyph_classes)) return;
+        if (read_be16(gdef.bytes + 2) >= 3 && gdef.length >= 18
+            && (!gpos_at(gdef, read_be32(gdef.bytes + 14), 8, &gpos->variations)
+                || read_be16(gpos->variations.bytes) != 1))
+            gpos->variations = (FontGposView) {0};
     }
     FontGposView scripts, features, lookups;
     if (table.length < 10 || read_be16(table.bytes) != 1
@@ -278,6 +362,24 @@ static void gpos_initialize(FontGpos *gpos, FT_Face face)
     gpos->table = table;
 }
 
+/* Follow `face` to the instance it was just switched to. */
+static void gpos_select_instance(FontGpos *gpos, FT_Face face, unsigned axes,
+                                 unsigned weight, bool weight_only)
+{
+    if (gpos->variations.bytes == NULL) return;
+    FT_Fixed at[FONT_GPOS_AXES] = {0};
+    gpos->axes = 0;
+    if (axes <= FONT_GPOS_AXES
+        && FT_Get_Var_Blend_Coordinates(face, axes, at) == 0) {
+        for (unsigned i = 0; i < axes; i++)
+            gpos->coordinates[i] = (int16_t) ((at[i] + 2) >> 2);
+        gpos->axes = (uint8_t) axes;
+    }
+    gpos->weight = (uint16_t) weight;
+    if (!weight_only || gpos->axes == 0)
+        memset(gpos->cache, 0, sizeof(gpos->cache));
+}
+
 static unsigned gpos_script(unsigned c)
 {
     if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
@@ -318,7 +420,8 @@ static bool gpos_kerning(FontGpos *gpos, unsigned left, unsigned right,
     }
     uint32_t key = (uint32_t) left << 16 | right;
     unsigned slot = (key ^ (key >> 11)) & (FONT_GPOS_CACHE - 1);
-    if (gpos->cache[slot].pair != key || gpos->cache[slot].plan != script) {
+    if (gpos->cache[slot].pair != key || gpos->cache[slot].plan != script
+        || gpos->cache[slot].weight != gpos->weight) {
         int total = 0;
         FontGposView lookups;
         if (!gpos_at(gpos->table, read_be16(gpos->table.bytes + 8), 2, &lookups))
@@ -330,9 +433,10 @@ static bool gpos_kerning(FontGpos *gpos, unsigned left, unsigned right,
                 continue;
             unsigned count = read_be16(lookup.bytes + 4);
             /* IgnoreMarks does not change an adjacent non-mark pair. Use
-               GDEF glyph classes, not Unicode guesses; mark filtering sets,
-               attachment classes and other flags remain unsupported. */
-            if ((read_be16(lookup.bytes + 2) & 8u) != 0
+               GDEF glyph classes, not Unicode guesses; a filtering set names
+               the marks to keep, and none are kerned here. Attachment
+               classes and other flags remain unsupported. */
+            if ((read_be16(lookup.bytes + 2) & (8u | 16u)) != 0
                 && gpos->glyph_classes.bytes != NULL) {
                 int a = gpos_class(gpos->glyph_classes, left);
                 int b = gpos_class(gpos->glyph_classes, right);
@@ -344,7 +448,7 @@ static bool gpos_kerning(FontGpos *gpos, unsigned left, unsigned right,
                 int units;
                 if (gpos_at(lookup, read_be16(lookup.bytes + 6 + 2 * j), 8, &sub)
                     && gpos_pair_table(sub, read_be16(lookup.bytes), &pair)
-                    && gpos_pair(pair, left, right, &units)) {
+                    && gpos_pair(gpos, pair, left, right, &units)) {
                     total += plan->count == 1 ? units : gpos_scale(units, scale);
                     break; /* First applicable subtable, including zero. */
                 }
@@ -353,6 +457,7 @@ static bool gpos_kerning(FontGpos *gpos, unsigned left, unsigned right,
         gpos->cache[slot].pair = key;
         gpos->cache[slot].adjustment = total;
         gpos->cache[slot].plan = (uint8_t) script;
+        gpos->cache[slot].weight = gpos->weight;
     }
     *adjustment = plan->count == 1
         ? gpos_scale(gpos->cache[slot].adjustment, scale)

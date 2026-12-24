@@ -34,6 +34,9 @@ static Budget budget;
 static NavigationSession navigation;
 static char html[1024 * 1024];
 
+/* The browser's own rules (ad hiding, font choice) on the next page. */
+static const char *page_user_css;
+
 static bool open_page(const char *head, const char *body, size_t filler,
                       const char *tail)
 {
@@ -45,6 +48,9 @@ static bool open_page(const char *head, const char *body, size_t filler,
     used += (size_t) snprintf(html + used, sizeof(html) - used, "%s", tail);
     if (used + 1u >= sizeof(html) || !navigation_init(&navigation, &budget, 2))
         return false;
+    if (page_user_css != NULL
+        && !navigation_set_user_css(&navigation, page_user_css,
+                                    strlen(page_user_css))) return false;
     /* These count relayouts; how long one took must not change their kind. */
     navigation.relayout_preview_threshold_us = UINT64_MAX;
     navigation_enable_scripts(&navigation, 3 * MIB, 1000);
@@ -456,20 +462,37 @@ static bool test_unaccounted_images_after_read_dropped_sheet(void)
     return unaccounted_images_case(true, true);
 }
 
-/* A read in the turn installs an inserted <style>. Then the turn removes a
-   subtree too large for the journal's resource walk, which holds a shadow
-   host adopting a held sheet and a <style> the sheet holds: no stylesheet
-   cause is journaled after the read. The relayout's own append takes the
-   host's adopted source out, then refuses (the held sources are out of
-   order): it failed part way, so the whole sheet is rebuilt, not kept as
+/* Fills the page with `count` <style> elements, for a sheet near the most
+   sources it records. */
+static const char *many_styles(size_t count)
+{
+    static char styles[4096];
+    size_t used = 0;
+    for (size_t i = 0; i < count && used + 32u < sizeof(styles); i++)
+        used += (size_t) snprintf(styles + used, sizeof(styles) - used,
+                                  "<style>.m%zu{top:0}</style>", i);
+    return styles;
+}
+
+/* What one script adds so that the append gives up part way: more <style>
+   elements than the sheet can record beside the sources that stay. */
+#define OVERFLOW_STYLES \
+    "globalThis.over=[];for(let i=0;i<6;i++){const s=document.createElement('style');" \
+    "s.textContent='.o'+i+'{top:0}';document.head.append(s);" \
+    "over.push(s)}"
+
+/* A read in the turn installs an inserted <style>. Then the turn drops an
+   adopted sheet and inserts more <style> elements than the sheet can
+   record. The relayout's own append takes the adopted source out, then
+   refuses: it failed part way, so the whole sheet is rebuilt, not kept as
    the read installed it. */
 static bool test_read_then_part_way_append_rebuilds(void)
 {
-    CHECK(open_page("",
-                    "<p id=pa>Alpha</p><p id=probe>Probe</p><div id=big>",
-                    300,
-                    "<div id=host></div>"
-                    "<style>#pa{color:#222222}</style></div>"));
+    static char body[8192];
+    snprintf(body, sizeof(body), "<p id=pa>Alpha</p><p id=probe>Probe</p>"
+             "<div id=host></div><style>#pa{color:#222222}</style>%s",
+             many_styles(STYLE_SOURCE_NODE_LIMIT - 6u));
+    CHECK(open_page("", body, 10, ""));
     CHECK(step("globalThis.a=new CSSStyleSheet();"
                "a.replaceSync('#probe{height:12px}');"
                "document.adoptedStyleSheets=[a];"
@@ -485,10 +508,11 @@ static bool test_read_then_part_way_append_rebuilds(void)
     size_t fallbacks = navigation.performance.mutation_style_append_fallbacks;
     CHECK(step("const s=document.createElement('style');"
                "s.textContent='#probe{color:#123456}';"
-               "document.body.insertBefore(s,document.getElementById('big'));"
+               "document.body.append(s);"
                "globalThis.pocSummary=getComputedStyle("
                "document.getElementById('probe')).color;"
-               "document.getElementById('big').remove()"));
+               "document.getElementById('host').remove();"
+               OVERFLOW_STYLES));
     if (navigation.performance.full_relayouts != full + 1
         || navigation.performance.mutation_style_read_appends
                != read_appends + 1
@@ -506,23 +530,24 @@ static bool test_read_then_part_way_append_rebuilds(void)
     CHECK(navigation.performance.full_relayouts == full + 1);
     CHECK(!navigation.style_rebuild_required);
     CHECK(text_color("Probe") == 0x123456);
-    CHECK(text_color("Alpha") != 0x222222);
+    CHECK(text_color("Alpha") == 0x222222);
     CHECK(text_color("Shadow") == UINT32_MAX);
     CHECK(matches_rebuild());
     return close_page();
 }
 
 /* A read installs a sheet change by the in-place append. When that append
-   takes an adopted source out and then gives up (here a held <style> left
-   the document in the same turn), the sources that remain have moved down a
+   takes an adopted source out and then gives up (here the same turn inserts
+   more <style> elements than the sheet can record), the sources that remain have moved down a
    place in the adopted tier. The read still answers in that turn: each
    root's rules must be the ones it adopts, not its neighbour's. */
 static bool test_read_after_part_way_append_keeps_scopes(void)
 {
-    CHECK(open_page("",
-                    "<div id=wrap><style>.x{color:#111111}</style></div>"
-                    "<div id=h0></div><div id=h1></div><p id=light>Light</p>",
-                    10, ""));
+    static char body[8192];
+    snprintf(body, sizeof(body), "<div id=h0></div><div id=h1></div>"
+             "<p id=light>Light</p>%s",
+             many_styles(STYLE_SOURCE_NODE_LIMIT - 6u));
+    CHECK(open_page("", body, 10, ""));
     CHECK(step("globalThis.s0=new CSSStyleSheet();"
                "s0.replaceSync('p{color:#aa0000}');"
                "globalThis.s1=new CSSStyleSheet();"
@@ -536,12 +561,14 @@ static bool test_read_after_part_way_append_keeps_scopes(void)
     CHECK(text_color("Zero") == 0xaa0000);
     CHECK(text_color("One") == 0x0000aa);
     size_t fallbacks = navigation.performance.mutation_style_append_fallbacks;
-    CHECK(step("document.getElementById('wrap').remove();"
+    CHECK(step(OVERFLOW_STYLES
                "r0.adoptedStyleSheets=[];"
                "const c=(n)=>getComputedStyle(n).color;"
                "globalThis.pocSummary=[c(r0.querySelector('p')),"
                "c(r1.querySelector('p')),"
-               "c(document.getElementById('light'))].join('|')"));
+               "c(document.getElementById('light'))].join('|');"
+               /* The rebuild has room for the sheet that stays adopted. */
+               "over.forEach(s=>s.remove())"));
     if (navigation.performance.mutation_style_append_fallbacks
             != fallbacks + 1
         || strcmp(navigation.page.script_result.summary,
@@ -561,6 +588,337 @@ static bool test_read_after_part_way_append_keeps_scopes(void)
     CHECK(text_color("Light") == 0x000000);
     CHECK(matches_rebuild());
     return close_page();
+}
+
+/* A <style> that leaves, is replaced, changes or is switched off takes its
+   rules out of the sheet in place: a read in that turn no longer sees them,
+   the relayout does not rebuild the sheet, and the page is drawn as a
+   rebuild draws it. */
+static bool test_style_leaves_in_place(void)
+{
+    static const struct { const char *name, *change, *color; } cases[] = {
+        {"removed", "t.remove()", "rgb(9, 9, 9)"},
+        {"container removed", "w.remove()", "rgb(9, 9, 9)"},
+        {"container emptied", "w.innerHTML=''", "rgb(9, 9, 9)"},
+        {"container text", "w.textContent='x'", "rgb(9, 9, 9)"},
+        {"replaced", "w.innerHTML='<style>#t{color:rgb(4,5,6)}</style>'",
+         "rgb(4, 5, 6)"},
+        {"text", "t.textContent='#t{color:rgb(4,5,6)}'", "rgb(4, 5, 6)"},
+        {"media", "t.media='print'", "rgb(9, 9, 9)"},
+        {"disabled", "t.sheet.disabled=true", "rgb(9, 9, 9)"},
+        {"rule", "t.sheet.deleteRule(0)", "rgb(1, 2, 3)"},
+        {"moved first", "document.head.prepend(t)", "rgb(9, 9, 9)"},
+        {"two", "t.remove();u.remove()", "rgb(0, 0, 0)"},
+        {"shadow", "r.querySelector('style').remove()", "rgb(1, 2, 3)"},
+        {"shadow replaced", "r.innerHTML='<b style=\"height:4px\"></b>'",
+         "rgb(1, 2, 3)"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        for (int read = 0; read < 2; read++) {
+            CHECK(open_page("",
+                "<style id=u>:root{--c:rgb(9,9,9)}#t{color:var(--c)}</style>"
+                "<div id=w><style id=s>:root{--c:rgb(1,2,3)}"
+                "#t{color:rgb(1,2,3)}#t{height:22px}</style></div>"
+                "<div id=t>Text</div><div id=h></div><p id=after>After</p>",
+                20, "<style>#after{color:rgb(7,7,7)}</style>"));
+            CHECK(step("globalThis.w=document.getElementById('w');"
+                       "globalThis.t=document.getElementById('s');"
+                       "globalThis.u=document.getElementById('u');"
+                       "globalThis.r=document.getElementById('h')"
+                       ".attachShadow({mode:'open'});"
+                       "r.innerHTML='<style>b{height:9px}</style><b></b>'"));
+            CHECK(text_color("After") == 0x070707);
+            size_t full = navigation.performance.full_relayouts;
+            char script[512];
+            snprintf(script, sizeof(script), "%s;%s", cases[i].change,
+                     read ? "globalThis.pocSummary=getComputedStyle("
+                            "document.getElementById('t')).color" : "");
+            CHECK(step(script));
+            bool seen = !read || strcmp(navigation.page.script_result.summary,
+                                        cases[i].color) == 0;
+            bool in_place = navigation.performance.full_relayouts == full;
+            if (!seen || !in_place)
+                fprintf(stderr, "style leaves (%s, read=%d): %s full=%zu->%zu\n",
+                        cases[i].name, read,
+                        navigation.page.script_result.summary, full,
+                        navigation.performance.full_relayouts);
+            CHECK(seen && in_place);
+            CHECK(text_color("After") == 0x070707);
+            CHECK(matches_rebuild());
+            CHECK(close_page());
+        }
+    }
+    return true;
+}
+
+/* Frameworks write a style element again with the text it had. The sheet, and
+   the images its rules found, are not taken apart for it. */
+static bool test_rewritten_style_kept(void)
+{
+    for (int read = 0; read < 2; read++) {
+        CHECK(open_page("",
+            "<style id=s>#t{height:20px;background-image:url(" GIF ")}</style>"
+            "<div id=t>Text</div><p id=after>After</p>", 20, ""));
+        size_t full = navigation.performance.full_relayouts;
+        size_t appends = navigation.performance.mutation_style_appends;
+        CHECK(step(read
+            ? "var s=document.getElementById('s');s.textContent=s.textContent;"
+              "getComputedStyle(document.getElementById('t')).height"
+            : "var s=document.getElementById('s');"
+              "s.textContent=s.textContent"));
+        CHECK(navigation.performance.full_relayouts == full);
+        CHECK(navigation.performance.mutation_style_appends == appends);
+        CHECK(matches_rebuild());
+        CHECK(close_page());
+    }
+    return true;
+}
+
+/* The user rules follow the styles the page was built with and precede one
+   added later. Whichever leaves, they stay. */
+static bool test_user_rules_outlive_styles(void)
+{
+    static const char *const changes[] = {
+        "s.remove()", "s.textContent='#t{color:rgb(4,5,6)}'", "l.remove()",
+        "s.remove();l.remove()", "f.remove();s.remove()"
+    };
+    page_user_css = "#ad{display:none!important}#after{color:rgb(8,8,8)!important}";
+    for (size_t i = 0; i < sizeof(changes) / sizeof(changes[0]); i++) {
+        CHECK(open_page("", "<style id=f>#t{height:20px}</style>"
+            "<style id=s>#t{color:rgb(1,2,3)}#ad{height:50px}</style>"
+            "<div id=t>Text</div><div id=ad>Advert</div>"
+            "<p id=after>After</p>", 20, ""));
+        CHECK(step("globalThis.f=document.getElementById('f');"
+                   "globalThis.s=document.getElementById('s');"
+                   "globalThis.l=document.createElement('style');"
+                   "l.textContent='#t{width:90px}';"
+                   "document.body.appendChild(l)"));
+        size_t full = navigation.performance.full_relayouts;
+        CHECK(step(changes[i]));
+        CHECK(navigation.performance.full_relayouts == full);
+        CHECK(text_color("After") == 0x080808);
+        CHECK(text_color("Advert") == UINT32_MAX);
+        CHECK(matches_rebuild());
+        CHECK(close_page());
+    }
+    page_user_css = NULL;
+    return true;
+}
+
+/* A <style> replaced by a new element with the same text, while the page
+   loads or later, alone or among more changes than the journal holds: the
+   sheet then follows the new one, so a later insertion keeps its rules. */
+static bool test_equal_style_replacement(void)
+{
+    static const char *const changes[] = {
+        "const n=document.createElement('style');n.id='s';"
+        "n.textContent=s.textContent;s.replaceWith(n)",
+        "w.innerHTML=w.innerHTML",
+    };
+    for (size_t i = 0; i < sizeof(changes) / sizeof(changes[0]); i++) {
+        for (int when = 0; when < 3; when++) {
+        char script[512], tail[640];
+        snprintf(script, sizeof(script), "{const w=document.head,"
+                 "s=document.getElementById('s');%s;%s}", changes[i],
+                 when != 2 ? "" : "for(let i=0;i<900;i++)document.body.append("
+                                  "document.createElement('b'))");
+        snprintf(tail, sizeof(tail), "<script>%s</script>",
+                 when == 0 ? script : "");
+        CHECK(open_page("</style><style id=s>#t{color:rgb(1,2,3)}",
+                        "<p id=t>Text</p><p id=u>Other</p>", 10, tail));
+        CHECK(when == 0 || step(script));
+        CHECK(text_color("Text") == 0x010203);
+        CHECK(step("{const s=document.createElement('style');"
+                   "s.textContent='#u{color:rgb(4,5,6)}';"
+                   "document.head.append(s)}"));
+        CHECK(text_color("Other") == 0x040506);
+        CHECK(text_color("Text") == 0x010203);
+        CHECK(matches_rebuild());
+        CHECK(close_page());
+        }
+    }
+    return true;
+}
+
+/* The keyframes and animation rules of a <style> that leaves no longer
+   animate anything. */
+static bool test_motion_leaves_with_style(void)
+{
+    CHECK(open_page("", "<style id=k>@keyframes g{from{opacity:.5}}</style>"
+                    "<style id=a>#t{animation:g 9s}</style>"
+                    "<style id=h>@keyframes h{from{opacity:.4}}</style>"
+                    "<p id=t>Text</p>", 10, ""));
+    const Stylesheet *sheet = &navigation.page.stylesheet;
+    CHECK(sheet->motion_css_keyframes == 2 && sheet->motion_css_rules == 1);
+    size_t full = navigation.performance.full_relayouts;
+    CHECK(step("document.getElementById('k').remove()"));
+    CHECK(sheet->motion_css_keyframes == 1);
+    /* A framework that rewrites a <style> does not add its text again. */
+    CHECK(step("document.getElementById('a').textContent="
+               "'#t{animation:h 8s}p{color:red}'"));
+    CHECK(sheet->motion_css_keyframes == 1 && sheet->motion_css_rules == 1);
+    CHECK(strcmp(sheet->motion_css, "@keyframes h{from{opacity:.4}}\n"
+                                    "#t{animation:h 8s;}\n") == 0);
+    CHECK(step("document.getElementById('a').remove()"));
+    CHECK(sheet->motion_css_keyframes == 1 && sheet->motion_css_rules == 0
+          && sheet->has_motion_keyframes);
+    CHECK(step("document.getElementById('h').remove()"));
+    CHECK(sheet->motion_css_length == 0 && !sheet->has_motion_keyframes);
+    /* Removing the last <style> with @keyframes also clears
+       has_motion_keyframes when a keyframes-free adopted sheet remains. */
+    CHECK(step("const s=new CSSStyleSheet();s.replaceSync('p{color:blue}');"
+               "document.adoptedStyleSheets=[s];"
+               "const st=document.createElement('style');st.id='k2';"
+               "st.textContent='@keyframes m{from{opacity:.2}}';"
+               "document.head.append(st)"));
+    CHECK(sheet->has_motion_keyframes);
+    CHECK(step("document.getElementById('k2').remove()"));
+    CHECK(!sheet->has_motion_keyframes);
+    CHECK(navigation.performance.full_relayouts == full);
+    CHECK(matches_rebuild());
+    return close_page();
+}
+
+/* What script reads, as Chromium answers it. */
+static bool test_script_reads(void)
+{
+    static const struct { const char *name, *body, *script, *want; } cases[] = {
+        {"undisplayed box in a scroller",
+         "<div id=a style='overflow:auto;height:60px'><div style='height:300px'>"
+         "<div id=b style='display:none'>x</div></div></div>",
+         "a.scrollTop=40;R=b.getBoundingClientRect().y", "0"},
+        {"lh of the parent",
+         "<div style='line-height:30px'><p id=a style='line-height:2lh'>a</p>"
+         "<p id=b style='font-size:.5lh'>b</p></div>",
+         "R=S(a).lineHeight+S(b).fontSize", "60px15px"},
+        {"percentage vertical-align in a rule",
+         "<style>i{vertical-align:50%;display:inline-block;width:9px;"
+         "height:9px}i+i{vertical-align:30px}</style>"
+         "<div style='line-height:60px'>x<i id=a></i><i id=b></i></div>",
+         "R=a.getBoundingClientRect().y-b.getBoundingClientRect().y", "0"},
+        {"important declarations around inline all",
+         "<style>#b{width:100px!important}</style>"
+         "<div id=a style='width:80px!important;all:unset;display:block'>a</div>"
+         "<div style='display:grid;width:70px'>"
+         "<div id=b style='all:unset!important'>b</div></div>",
+         "R=a.offsetWidth+'|'+b.offsetWidth", "80|70"},
+        {"all inside a value",
+         "<div id=a style=\"width:90px;--x:'; all: unset; '\">a</div>",
+         "R=S(a).width", "90px"},
+        {"all after a deferred declaration",
+         "<style>#a{margin-left:2em;all:initial}"
+         "#b{all:initial;margin-left:32px}</style><p id=a>a</p><p id=b>b</p>",
+         "R=S(a).marginLeft+S(b).marginLeft", "0px32px"},
+        {"inherit before an invalid value",
+         "<style>#w{margin-left:30px;border:4px solid red}"
+         "#a{margin-left:inherit;margin-left:bogus}"
+         "#b{border:4px solid;border-color:inherit;border-top-color:blue}"
+         "</style><div id=w><div id=a>a</div><div id=b>b</div></div>",
+         "R=S(a).marginLeft+S(b).borderTopColor+S(b).borderLeftColor",
+         "30pxrgb(0, 0, 255)rgb(255, 0, 0)"},
+        {"percentage margin of a generated box",
+         "<style>#a::before{content:'x';display:block;margin-left:10%;"
+         "margin-top:calc(10% + 5px)}</style>"
+         "<div id=a style='width:200px'>a</div>",
+         "const s=S(a,'::before');R=s.marginLeft+s.marginTop", "20px25px"},
+        {"nested rule past a scope limit",
+         "<style>@scope(#w)to(.stop){.box{p{color:rgb(1,2,3)}}}</style>"
+         "<div id=w><div class=box><p id=a>a</p><div class=stop><div class=box>"
+         "<p id=b>b</p></div></div></div></div>",
+         "R=S(a).color+S(b).color", "rgb(1, 2, 3)rgb(0, 0, 0)"},
+        {"implicit scope selects descendants, explicit scope selects the root",
+         "<style>@scope(.card){.card{color:rgb(1,2,3)}"
+         ":scope{padding-left:7px}}</style>"
+         "<div id=a class=card><div id=b class=card>in</div></div>"
+         "<p id=c>out</p>",
+         "R=S(a).color+S(b).color+S(a).paddingLeft+S(c).paddingLeft",
+         "rgb(0, 0, 0)rgb(1, 2, 3)7px0px"},
+        {"slotted rule of a host inside a shadow tree",
+         "<div id=a></div>",
+         "const s=new CSSStyleSheet();s.replaceSync('::slotted(p)"
+         "{color:rgb(1,2,3)}');document.adoptedStyleSheets=[s];"
+         "const r=a.attachShadow({mode:'open'});"
+         "r.innerHTML='<div><p>x</p></div>';"
+         "const q=r.firstChild.attachShadow({mode:'open'});"
+         "q.adoptedStyleSheets=[s];q.innerHTML='<slot></slot>';"
+         "R=S(r.querySelector('p')).color", "rgb(1, 2, 3)"},
+        {"dual-adopted host and slotted respect shadow boundaries",
+         "<div id=a><p id=unadopted>u</p></div><div id=b></div>",
+         "const s=new CSSStyleSheet();s.replaceSync(':host{color:rgb(1,2,3)}"
+         "::slotted(*){color:rgb(4,5,6)}');document.adoptedStyleSheets=[s];"
+         "a.attachShadow({mode:'open'}).innerHTML='<slot></slot>';"
+         "const r=b.attachShadow({mode:'open'});"
+         "r.innerHTML='<div><p>in</p><span>off</span></div>';"
+         "const q=r.firstChild.attachShadow({mode:'open'});"
+         "q.adoptedStyleSheets=[s];q.innerHTML='<slot name=none></slot>';"
+         "R=[S(a).color,S(unadopted).color,S(r.firstChild).color,"
+         "S(r.querySelector('span')).color].join('|')",
+         "rgb(0, 0, 0)|rgb(0, 0, 0)|rgb(1, 2, 3)|rgb(1, 2, 3)"},
+        {"slotted box in an aligned shadow tree",
+         "<div id=w style='display:flex;height:100px;align-items:center'>"
+         "<div id=a><b id=b style='width:50px;height:20px'></b></div></div>",
+         "a.attachShadow({mode:'open'}).innerHTML='<div style=\"padding:20px\">"
+         "<slot></slot></div>';R=b.getBoundingClientRect().y"
+         "-w.getBoundingClientRect().y", "40"},
+        {"hit test through a shadow clip",
+         "<div id=a><b id=b style='width:150px;height:100px'></b></div>",
+         "a.attachShadow({mode:'open'}).innerHTML='<div style=\""
+         "overflow:hidden;height:30px;width:120px\"><slot></slot></div>';"
+         "const h=(x,y)=>document.elementFromPoint(x,y).tagName;"
+         "R=h(20,20)+h(140,20)+h(20,250)", "BDIVHTML"},
+        {"link inside a turned box",
+         "<div style='margin:60px;width:100px;height:20px;"
+         "background:#ccc;transform:rotate(90.5deg)'><a id=a href='#x' style='display:block;"
+         "background:red;width:40px;height:20px'></a></div>",
+         "const q=a.getBoundingClientRect();"
+         "R=q.width<24&&q.height>38&&q.height<44&&q.y<22", "true"},
+        {"percentage edges of a slotted flex item",
+         "<div id=a><div id=b style='display:flex'><p id=c style='"
+         "position:absolute;margin:0 0 0 10%'>c</p></div></div>",
+         "a.attachShadow({mode:'open'}).innerHTML='<div style=\""
+         "position:relative;width:200px;height:50px\"><section><slot></slot>"
+         "</section></div>';R=c.getBoundingClientRect().x", "20"},
+        {"id that is no selector in a fragment", "",
+         "const d=document.implementation.createHTMLDocument(''),"
+         "f=d.createDocumentFragment(),e=d.createElement('b'),"
+         "z=d.createElement('i');e.id='1a.b';z.setAttribute('id','');"
+         "f.append(z,e);f.querySelector=()=>{throw new Error('patched')};"
+         "R=f.getElementById('1a.b')===e&&f.getElementById('')===null;"
+         "d.body.append(f);d.querySelector=()=>{throw new Error('patched')};"
+         "R=R&&d.getElementById('1a.b')===e&&d.getElementById('')===null",
+         "true"},
+        {"escaped combinators and numbers in names",
+         "<style>.a\\+b{width:50px}.\\31 2x>i{display:block;width:40px}"
+         ".c .d\\>e{width:30px}</style><div id=a></div>"
+         "<div class=12x><i id=b></i></div><div class=c><p id=c></p></div>",
+         "a.className='a+b';c.className='d>e';"
+         "R=[a,b,c].map(e=>e.offsetWidth)+'|'+(document.querySelector("
+         "'.'+CSS.escape('12x')+' > i')===b&&a.matches('.a\\\\+b'))",
+         "50,40,30|true"},
+        {"hole in a locale list", "",
+         "R=JSON.stringify(Intl.Collator.supportedLocalesOf([,'fr']))",
+         "[\"fr\"]"},
+    };
+    bool okay = true;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        CHECK(open_page("", cases[i].body, 4, ""));
+        char script[1024];
+        int length = snprintf(script, sizeof(script),
+            "{let R;const S=getComputedStyle,$=i=>document.getElementById(i),"
+            "a=$('a'),b=$('b'),c=$('c'),w=$('w');%s;"
+            "globalThis.pocSummary=String(R)}", cases[i].script);
+        CHECK(length > 0 && (size_t) length < sizeof(script));
+        bool ran = evaluate(script);
+        const ScriptResult *result = &navigation.page.script_result;
+        if (!ran || strcmp(result->summary, cases[i].want) != 0) {
+            fprintf(stderr, "script read (%s): %s, want %s %s\n",
+                    cases[i].name, result->summary, cases[i].want,
+                    ran ? "" : result->error);
+            okay = false;
+        }
+        CHECK(close_page());
+    }
+    return okay;
 }
 
 /* A layout script already forced is adopted when the refresh had nothing to
@@ -1026,6 +1384,33 @@ static bool test_viewport_admits_past_byte_quota(void)
     return close_page();
 }
 
+/* An icon whose attributes ask for more than the whole quota is drawn at the
+   size CSS gives it. */
+static bool test_oversized_inline_icon(void)
+{
+    enum { QUOTA = 100 * 1024 };
+    size_t length = (size_t) snprintf(html, sizeof(html),
+        "<!doctype html><style>body{margin:0}</style><body>"
+        "<svg id=icon width=1000 height=1000 viewBox='0 0 1000 1000' "
+        "style='display:block;width:20px;height:20px'>"
+        "<path d='M0 0h1000v1000H0z'/></svg>");
+    CHECK(navigation_init(&navigation, &budget, 2));
+    navigation_enable_scripts(&navigation, 3 * MIB, 1000);
+    navigation_enable_external_resources(
+        &navigation, 2, 32 * 1024, 32 * 1024, 64, 64 * 1024, 32 * 1024, QUOTA,
+        1000);
+    uint64_t generation = navigation_begin(&navigation);
+    CHECK(navigation_commit_html(
+        &navigation, generation, "https://img-relayout.test/", html, length,
+        480, NULL, NULL, true));
+    CHECK(navigation_complete_layout_sync(&navigation));
+    CHECK(settle_images());
+    const DrawCommand *command = image_command_for(by_id("icon"));
+    CHECK(command != NULL && command->width == 20 && command->height == 20);
+    CHECK(command->image != NULL && command->image->width == 20);
+    return close_page();
+}
+
 /* An <img> of 100 x 100 CSS pixels whose raster costs 40 KB of the quota. */
 #define BIG_IMG_SRC(fill) \
     "data:image/svg+xml,%%3Csvg xmlns='http://www.w3.org/2000/svg' width='100' " \
@@ -1069,6 +1454,121 @@ static bool open_evictable_image_page(void)
                length, 480, NULL, NULL, true)
         && navigation_complete_layout_sync(&navigation)
         && settle_images() && advance(16) && advance(16);
+}
+
+/* A picture halved because others held the quota is drawn at its own size
+   once they are gone. */
+static bool test_quota_shrunk_picture_grows(void)
+{
+    enum { QUOTA = 100 * 1024 };
+    size_t length = (size_t) snprintf(html, sizeof(html),
+        "<!doctype html><meta name=viewport content='width=device-width'>"
+        "<style>body{margin:0}img{display:block;width:100px;"
+        "height:100px}</style><body><img id=b0 src=\"" BIG_IMG_SRC("50") "\">"
+        "<img id=b1 src=\"" BIG_IMG_SRC("51") "\">"
+        "<img id=b2 src=\"" BIG_IMG_SRC("52") "\">");
+    CHECK(navigation_init(&navigation, &budget, 2));
+    navigation_enable_scripts(&navigation, 3 * MIB, 1000);
+    navigation_enable_external_resources(
+        &navigation, 2, 32 * 1024, 32 * 1024, 64, 64 * 1024, 32 * 1024, QUOTA,
+        1000);
+    uint64_t generation = navigation_begin(&navigation);
+    CHECK(navigation_commit_html(
+        &navigation, generation, "https://img-relayout.test/", html, length,
+        480, NULL, NULL, true));
+    CHECK(navigation_complete_layout_sync(&navigation));
+    CHECK(settle_images());
+    const ImageResource *small = images_find_node(
+        &navigation.page.images, by_id("b2"));
+    CHECK(small != NULL && small->width < 100);
+    CHECK(step("document.getElementById('b0').remove();"
+               "document.getElementById('b1').remove()"));
+    CHECK(settle_images() && advance(16) && advance(16));
+    for (unsigned at = 0; at < 64u
+             && navigation_image_retarget_pending(&navigation); at++) {
+        (void) navigation_run_image_retarget_work(&navigation);
+        CHECK(settle_images());
+    }
+    const ImageResource *grown = images_find_node(
+        &navigation.page.images, by_id("b2"));
+    CHECK(grown != NULL && grown->width == 100);
+    return close_page();
+}
+
+/* A sticky bar rides along with the reader: its icon stays when the quota
+   needs room, though its place in the document is far above, and one the page
+   adds to it meanwhile is drawn. A picture that scrolled away goes instead. */
+static bool test_viewport_keeps_sticky_icons(void)
+{
+    enum { QUOTA = 100 * 1024 };
+    static const char big[] =
+        "<svg id=%s width=100 height=100 style='display:block;width:100px;"
+        "height:100px'><path d='M0 0h%uv100H0z'/></svg>";
+    size_t length = (size_t) snprintf(html, sizeof(html),
+        "<!doctype html><style>body{margin:0}b{display:block;height:1px}"
+        "#bar{position:sticky;top:0}</style><body><div id=bar>"
+        "<svg id=icon width=16 height=16 style='display:block'>"
+        "<path d='M0 0h9v9H0z'/></svg></div>");
+    for (unsigned i = 0; i < 3u; i++) {
+        char id[8];
+        snprintf(id, sizeof(id), "b%u", i);
+        length += (size_t) snprintf(html + length, sizeof(html) - length,
+                                    big, id, 50u + i);
+    }
+    for (unsigned i = 0; i < TABLE_FILLER; i++)
+        length += (size_t) snprintf(html + length, sizeof(html) - length,
+                                    "<b></b> ");
+    length += (size_t) snprintf(html + length, sizeof(html) - length,
+                                big, "last", 90u);
+    CHECK(navigation_init(&navigation, &budget, 2));
+    navigation_enable_scripts(&navigation, 3 * MIB, 1000);
+    navigation_enable_external_resources(
+        &navigation, 2, 32 * 1024, 32 * 1024, 64, 64 * 1024, 32 * 1024, QUOTA,
+        1000);
+    uint64_t generation = navigation_begin(&navigation);
+    CHECK(navigation_commit_html(
+        &navigation, generation, "https://img-relayout.test/", html, length,
+        480, NULL, NULL, true));
+    CHECK(navigation_complete_layout_sync(&navigation));
+    CHECK(settle_images());
+    CHECK(image_command_for(by_id("icon")) != NULL);
+    CHECK(scroll_to_node(by_id("last")));
+    CHECK(navigation.performance.viewport_image_evictions != 0);
+    CHECK(images_find_node(&navigation.page.images, by_id("b0")) == NULL);
+    CHECK(image_command_for(by_id("icon")) != NULL);
+    CHECK(step("document.getElementById('bar').insertAdjacentHTML('beforeend',"
+               "'<svg id=late width=16 height=16 style=\"display:block\">"
+               "<path d=\"M0 0h7v7H0z\"/></svg>')"));
+    CHECK(settle_images());
+    CHECK(image_command_for(by_id("late")) != NULL);
+    CHECK(slots_match_table());
+    return close_page();
+}
+
+/* A fixed layer shows at its place on the screen, not where it was laid out:
+   a dialog that ends a long page draws the icon added to it at once. */
+static bool test_fixed_layer_icons(void)
+{
+    static const char page[] =
+        "<!doctype html><style>body{margin:0}#bar{position:fixed;top:20px}"
+        "</style><body><div style='height:9000px'></div><div id=bar>x</div>";
+    CHECK(navigation_init(&navigation, &budget, 2));
+    navigation_enable_scripts(&navigation, 3 * MIB, 1000);
+    navigation_enable_external_resources(
+        &navigation, 2, 32 * 1024, 32 * 1024, 64, 64 * 1024, 32 * 1024,
+        100 * 1024, 1000);
+    uint64_t generation = navigation_begin(&navigation);
+    CHECK(navigation_commit_html(
+        &navigation, generation, "https://img-relayout.test/", page,
+        sizeof(page) - 1u, 480, NULL, NULL, true));
+    CHECK(navigation_complete_layout_sync(&navigation));
+    CHECK(settle_images());
+    CHECK(step("document.getElementById('bar').insertAdjacentHTML('beforeend',"
+               "'<svg id=late width=16 height=16 style=\"display:block\">"
+               "<path d=\"M0 0h7v7H0z\"/></svg>')"));
+    CHECK(settle_images());
+    CHECK(image_command_for(by_id("late")) != NULL);
+    return close_page();
 }
 
 /* Pairs of <img> with one source share a surface, and fill the decoded quota
@@ -1479,6 +1979,38 @@ static bool test_resting_queue_look_settles(void)
     }
     CHECK(image_resource_available(
         images_find_node(&navigation.page.images, farthest)));
+    CHECK(slots_match_table());
+    return close_page();
+}
+
+/* An image with no box rests in the queue for as long as the page is open.
+   That once kept a reader who scrolled on a page with its bounds spent from
+   being looked for at all, so every later icon stayed blank. */
+static bool test_resting_queue_yields_to_reader(void)
+{
+    CHECK(open_table_full_page("",
+        "<img id=rest src=\"" GIF_AT(6) "\" style='display:none'>"));
+    CHECK(step("document.getElementById('low').innerHTML="
+               "\"" REVEAL_SVG("later", "y") "\""));
+    CHECK(settle_images());
+    /* The queue a page load leaves behind, at rest on an image without a
+       box. */
+    ImagePriorityTarget *queue = budget_calloc_category(
+        navigation.budget, BUDGET_CATEGORY_RESOURCE, 1, sizeof(*queue));
+    CHECK(queue != NULL && navigation.page.deferred_image_targets == NULL);
+    queue->node = by_id("rest");
+    queue->kind = IMAGE_PRIORITY_KIND_DOCUMENT;
+    navigation.page.deferred_image_targets = queue;
+    navigation.page.deferred_image_count = 1;
+    navigation.page.deferred_image_cursor = 0;
+    navigation.page.deferred_images_from_viewport = false;
+    navigation.page.image_continuation_pending = false;
+    CHECK(queue_holds(by_id("rest")));
+    CHECK(images_find_node(&navigation.page.images, by_id("later")) == NULL);
+    CHECK(scroll_to_node(by_id("low")));
+    CHECK(settle_images());
+    CHECK(image_resource_available(
+        images_find_node(&navigation.page.images, by_id("later"))));
     CHECK(slots_match_table());
     return close_page();
 }
@@ -2173,6 +2705,12 @@ int main(int argc, char **argv)
         {"read then part-way append", test_read_then_part_way_append_rebuilds},
         {"read after part-way append keeps scopes",
          test_read_after_part_way_append_keeps_scopes},
+        {"style leaves in place", test_style_leaves_in_place},
+        {"user rules outlive styles", test_user_rules_outlive_styles},
+        {"rewritten style kept", test_rewritten_style_kept},
+        {"equal style replacement", test_equal_style_replacement},
+        {"motion leaves with its style", test_motion_leaves_with_style},
+        {"script reads", test_script_reads},
         {"forced layout", test_forced_layout_adopted_when_table_unchanged},
         {"sibling list", test_long_sibling_list_keeps_styles},
         {"first free", test_first_free_leaves_layout_cache},
@@ -2182,13 +2720,18 @@ int main(int argc, char **argv)
         {"full table", test_viewport_admits_past_full_table},
         {"resting queue rank", test_resting_queue_stays_within_rank},
         {"resting queue look settles", test_resting_queue_look_settles},
+        {"resting queue yields to reader", test_resting_queue_yields_to_reader},
         {"painting page settles", test_painting_page_settles_without_idle_turns},
         {"painting page reveal", test_painting_page_loads_revealed_images},
         {"static count", test_scroll_admits_past_count_on_static_page},
         {"shared flow", test_viewport_batch_shares_one_flow},
         {"eviction geometry", test_eviction_keeps_page_geometry},
         {"byte quota", test_viewport_admits_past_byte_quota},
+        {"oversized inline icon", test_oversized_inline_icon},
+        {"quota-shrunk picture", test_quota_shrunk_picture_grows},
         {"shared surfaces under byte pressure", test_viewport_evicts_shared_surfaces},
+        {"sticky icons under byte pressure", test_viewport_keeps_sticky_icons},
+        {"fixed layer icons", test_fixed_layer_icons},
         {"inserted wrapper svg", test_inserted_wrapper_finds_inline_svg},
         {"evicted stays loaded", test_evicted_image_stays_loaded_to_script},
         {"evicted new source", test_evicted_image_new_source_loads_again},

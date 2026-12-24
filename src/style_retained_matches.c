@@ -132,7 +132,8 @@ static void style_retained_forget_node(StyleRetainedMatches *table,
                                        const lxb_dom_node_t *node)
 {
     static const PseudoElement pseudos[] = {
-        PSEUDO_NONE, PSEUDO_BEFORE, PSEUDO_AFTER, PSEUDO_PLACEHOLDER
+        PSEUDO_NONE, PSEUDO_BEFORE, PSEUDO_AFTER, PSEUDO_PLACEHOLDER,
+        PSEUDO_BACKDROP, PSEUDO_MARKER
     };
     for (size_t p = 0; p < sizeof(pseudos) / sizeof(pseudos[0]); p++) {
         size_t home = style_retained_home(node, pseudos[p]);

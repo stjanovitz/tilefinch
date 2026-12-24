@@ -3021,6 +3021,7 @@ static bool navigation_relayout_body(NavigationSession *session,
         memset(&session->page.read_sheet_settle, 0,
                sizeof(session->page.read_sheet_settle));
     }
+    session->page.read_sheet_settle.reparsed_bytes = 0;
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
     bool full_style_rebuild = session->style_rebuild_required;
 #endif

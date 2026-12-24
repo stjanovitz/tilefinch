@@ -702,12 +702,13 @@ static bool layout_reuse_measurement_touches_node(
 }
 
 static bool layout_reuse_image_has_stable_geometry(
-    const ImageResource *image)
+    const LayoutReuseCache *cache, const ImageResource *image)
 {
     if (image == NULL || image->node == NULL) return false;
     /* CSS backgrounds paint inside an already-sized box. They never change
        intrinsic/table geometry. */
-    if (image->is_background && !image->is_mask) return true;
+    if (image->is_background && !image->is_mask)
+        return !cache->pictures_as_content;
     size_t width_length = 0, height_length = 0;
     const char *width = document_attribute(
         image->node, "width", &width_length);
@@ -778,6 +779,20 @@ static bool layout_reuse_invalidate_image_node(LayoutReuseCache *cache,
     return invalidated;
 }
 
+/* A slotted image is measured by the boxes around its slot too, which its
+   light ancestors do not include. */
+static bool layout_reuse_invalidate_image_place(LayoutReuseCache *cache,
+                                                lxb_dom_node_t *node)
+{
+    bool invalidated = false;
+    for (unsigned depth = 0; node != NULL && depth < 16u;
+         node = document_flat_slot_above(node), depth++) {
+        if (layout_reuse_invalidate_image_node(cache, node))
+            invalidated = true;
+    }
+    return invalidated;
+}
+
 /* The same table changed in place: invalidate only around the entries whose
    geometry differs from what the cache last saw (a load, an arrival). An
    entry that left the table is not looked at, as when a new table is
@@ -808,8 +823,8 @@ static void layout_reuse_images_changed_in_place(LayoutReuseCache *cache,
            pump with no arriving images used to rewrite the whole table
            and repeat every intrinsic-size and availability check. */
         if (i < IMAGE_TRACKED_NODE_LIMIT) cache->images_seen[i] = now;
-        if (layout_reuse_image_has_stable_geometry(image)) continue;
-        if (layout_reuse_invalidate_image_node(cache, image->node)) {
+        if (layout_reuse_image_has_stable_geometry(cache, image)) continue;
+        if (layout_reuse_invalidate_image_place(cache, image->node)) {
             invalidated = true;
         }
     }
@@ -835,9 +850,9 @@ void layout_reuse_cache_update_images(LayoutReuseCache *cache,
     bool invalidated = false;
     for (size_t j = 0; j < images->count; j++) {
         if (layout_reuse_image_has_stable_geometry(
-                &images->items[j])) continue;
-        if (layout_reuse_invalidate_image_node(cache,
-                                               images->items[j].node)) {
+                cache, &images->items[j])) continue;
+        if (layout_reuse_invalidate_image_place(cache,
+                                                images->items[j].node)) {
             invalidated = true;
         }
     }
@@ -2203,6 +2218,36 @@ static bool layout_attribute_reaches_other_elements(const lxb_dom_node_t *node,
     return false;
 }
 
+/* An attribute selectors name, written on `node`: as for a class change,
+   drops the element and the subjects of the rules that read the attribute
+   off another element. False, with nothing dropped, when that reach cannot
+   be bounded. */
+static bool layout_reuse_invalidate_keyed_attribute(
+    LayoutReuseCache *cache, lxb_dom_node_t *node, const char *attribute,
+    size_t length)
+{
+    uint32_t token = stylesheet_identity_attribute_hash(attribute, length);
+    uint32_t keys[LAYOUT_IDENTITY_KEY_LIMIT];  /* 2 KiB of stack */
+    size_t key_count = 0;
+    bool sibling = false;
+    uint64_t names = 0;
+    if (cache->sheet == NULL
+        || !layout_identity_reach(cache, &token, 1, keys, &key_count, &sibling,
+                                  &names)
+        || cache->identity_attributes_opaque
+        || (sibling && (node->parent == NULL
+                        || node->parent->type != LXB_DOM_NODE_TYPE_ELEMENT)))
+        return false;
+    /* Retained match lists test attribute selectors by name. */
+    layout_reuse_drop_reached(cache, node, keys, key_count, sibling, names);
+    if (cache->matches != NULL)
+        style_retained_matches_invalidate_within(cache->matches,
+                                                 sibling ? node->parent
+                                                         : node);
+    cache->stats.own_attribute_keyed++;
+    return true;
+}
+
 void layout_reuse_cache_invalidate_own_attribute(
     LayoutReuseCache *cache, lxb_dom_node_t *node, const char *attribute)
 {
@@ -2230,28 +2275,19 @@ void layout_reuse_cache_invalidate_own_attribute(
         cache->stats.own_attribute_scoped++;
         return;
     }
-    /* Selectors name it: as for a class change, the element and the
-       subjects of the rules that read it off another element. */
-    uint32_t token = stylesheet_identity_attribute_hash(attribute, length);
-    uint32_t keys[LAYOUT_IDENTITY_KEY_LIMIT];  /* 2 KiB of stack */
-    size_t key_count = 0;
-    bool sibling = false;
-    uint64_t names = 0;
-    if (!layout_identity_reach(cache, &token, 1, keys, &key_count, &sibling,
-                               &names)
-        || cache->identity_attributes_opaque
-        || (sibling && (node->parent == NULL
-                        || node->parent->type != LXB_DOM_NODE_TYPE_ELEMENT))) {
+    if (!layout_reuse_invalidate_keyed_attribute(cache, node, attribute,
+                                                 length))
         layout_reuse_cache_invalidate_node_scoped(cache, node, false);
-        return;
-    }
-    /* Retained match lists test attribute selectors by name. */
-    layout_reuse_drop_reached(cache, node, keys, key_count, sibling, names);
-    if (cache->matches != NULL)
-        style_retained_matches_invalidate_within(cache->matches,
-                                                 sibling ? node->parent
-                                                         : node);
-    cache->stats.own_attribute_keyed++;
+}
+
+/* Whether an inline write of `property` changes the element's own cascade
+   and nothing descendants read by name: not a custom property, `all` (which
+   can end one), a vendor spelling, or a name the journal cut short. */
+static bool layout_inline_property_ordinary(const char *property)
+{
+    size_t length = property == NULL ? 0 : strlen(property);
+    return length != 0 && length < LAYOUT_REUSE_PROPERTY_NAME_LIMIT
+        && property[0] != '-' && strcmp(property, "all") != 0;
 }
 
 void layout_reuse_cache_invalidate_inline_style(
@@ -2262,10 +2298,19 @@ void layout_reuse_cache_invalidate_inline_style(
         layout_reuse_cache_reset(cache);
         return;
     }
+    /* An inline declaration is visible to selectors only as the style
+       attribute, and to :has() the same way. */
+    if (relational && !layout_reuse_has_note(cache, node, false, "style",
+                                             NULL, 0)) return;
+    if ((relational
+         || (cache->sheet != NULL
+             && stylesheet_selectors_reference_attribute_prefix(
+                    cache->sheet, "style", 5)))
+        && layout_inline_property_ordinary(property)
+        && layout_reuse_invalidate_keyed_attribute(cache, node, "style", 5))
+        return;
     if (relational) {
-        /* An inline declaration is visible to selectors only as the style
-           attribute. */
-        layout_reuse_cache_invalidate_relational(cache, node, "style", false);
+        layout_reuse_cache_invalidate_node_scoped(cache, node, false);
         return;
     }
     /* Unless a selector reads the style attribute, the write changes this
@@ -3533,6 +3578,10 @@ void layout_reuse_note_pseudo(LayoutReuseCache *cache,
         return;
     }
     entry->pseudo_resolved |= (uint8_t) (1u << pseudo);
+    /* A custom property only the pseudo-element reads is a read of the
+       element's entry too: writing it drops the entry, and the row then
+       asks for the pseudo-element. */
+    entry->variable_reads |= sheet->variable_read_names;
     if (!layout_reuse_pseudo_parent_free(pseudo)
         && memcmp(&layout_reuse_payload(cache, entry->payload)->style,
                   parent, sizeof(*parent)) != 0)

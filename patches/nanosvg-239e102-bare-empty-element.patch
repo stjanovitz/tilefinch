@@ -1,0 +1,13 @@
+diff --git a/src/nanosvg.h b/src/nanosvg.h
+--- a/src/nanosvg.h
++++ b/src/nanosvg.h
+@@ -285,7 +285,8 @@
+ 
+ 	// Get tag name
+ 	name = s;
+-	while (*s && !nsvg__isspace(*s)) s++;
++	while (*s && !nsvg__isspace(*s) && *s != '/') s++;
++	if (*s == '/') end = 1; // "<g/>"
+ 	if (*s) { *s++ = '\0'; }
+ 
+ 	// Get attribs

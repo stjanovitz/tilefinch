@@ -252,7 +252,7 @@ static bool cache_verify_strings_equal(const char *a, const char *b,
     F(font_scale) F(line_height_factor) F(font_size) F(font_size_fraction) \
     F(font_size_unit) F(root_font_size) F(root_font_size_fraction) \
     F(font_family) F(font_weight) F(font_bold) F(font_italic) \
-    F(vertical_align) F(word_spacing) F(line_height) F(text_indent) \
+    F(vertical_align) F(word_spacing) F(vertical_raise) F(line_height) F(text_indent) \
     F(text_align) F(float_mode) F(clear_mode) F(white_space_mode) \
     F(overflow_wrap) F(word_break_mode) F(letter_spacing_fixed) F(margin) \
     B(margin_top_auto) B(margin_left_auto) B(margin_right_auto) \
@@ -288,6 +288,7 @@ static bool cache_verify_strings_equal(const char *a, const char *b,
     B(has_layout_containment) B(will_change_transform) \
     B(pointer_events_none) B(pointer_events_inherit) B(table_border_collapse) B(list_item) \
     B(containing_block_reserved) B(individual_rotate_quadrants) \
+    B(transform_mirrored) B(transform_turned_over) \
     B(resize_mode) B(touch_action) B(content_visibility) \
     F(transform_scale_q14) F(transform_x_percent) F(transform_y_percent) \
     F(transform_x) F(transform_y) F(appearance) F(text_transform) \

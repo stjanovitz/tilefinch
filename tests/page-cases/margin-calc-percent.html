@@ -1,0 +1,5 @@
+<!doctype html><meta name=viewport content="width=device-width"><style>body{margin:0}section{width:400px}div{height:4px;background:#ccc;font-size:16px}
+#a{margin-left:calc(50% - 20px)}#b{margin:0 calc(50% - 50vw)}#c{margin:0 calc((100% - 300px)/2)}#d{padding:0 calc((100% - 300px)/2)}#e{padding-left:calc(10% + 5px)}
+#f{margin-left:max(10px,10%)}#g{padding-inline:max(16px,calc((100% - 300px)/2))}#h{margin:0 min(10%,20px)}#i{margin-left:calc(-1*(100vw - 100%)/2)}#j{margin-left:calc(2.5px*3)}#k{margin-left:clamp(5px,10%,30px)}
+#l{margin-left:calc(-50vw + 50%)}#m{border-left:calc(1px + 2px) solid}#n{margin-left:calc(100%/3)}#o{gap:calc((8px + 4px)/2);display:grid}
+</style><section><script>for(var i=0;i<15;i++)document.write('<div id='+'abcdefghijklmno'[i]+'></div>');R=[].map.call(document.querySelectorAll('div'),function(e){var c=getComputedStyle(e),r=e.getBoundingClientRect();return e.id+' = '+[Math.round(r.left),Math.round(r.width),c.marginLeft,c.marginRight,c.paddingLeft,c.paddingRight,c.borderLeftWidth,c.columnGap]}).join('\n')</script>

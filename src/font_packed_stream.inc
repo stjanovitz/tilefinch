@@ -320,7 +320,8 @@ static unsigned char *font_packed_cmap(FT_Memory memory, const unsigned char *da
     return output;
 }
 
-static FontPackedStream *font_packed_create(FT_Memory memory, FT_Stream source)
+static FontPackedStream *font_packed_create(FT_Memory memory, FT_Stream source,
+                                            bool keep_kerning)
 {
     if (source == NULL || source->read != NULL || source->base == NULL ||
         source->size < 12u || source->size > 2u * 1024u * 1024u ||
@@ -349,7 +350,8 @@ static FontPackedStream *font_packed_create(FT_Memory memory, FT_Stream source)
             goto fail;
         keep[i] = tag != UINT32_C(0x47535542) && tag != UINT32_C(0x6e616d65) &&
                   tag != UINT32_C(0x6670676d) && tag != UINT32_C(0x70726570) &&
-                  tag != UINT32_C(0x63767420) && tag != UINT32_C(0x44534947);
+                  tag != UINT32_C(0x63767420) && tag != UINT32_C(0x44534947) &&
+                  (keep_kerning || tag != UINT32_C(0x47504f53)); /* GPOS */
         if (tag == UINT32_C(0x676c7966)) {
             glyf_at = offsets[i];
             glyf_length = sizes[i];

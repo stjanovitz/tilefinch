@@ -220,6 +220,7 @@ static TILEFINCH_OUT_OF_LINE bool stylesheet_initialize_document(
             &document->content_security_policy);
     sheet->noscript_rendered = document->noscript_rendered;
     sheet->font_text_pages = document->font_text_pages;
+    sheet->font_primary_page = document->font_primary_page;
     sheet->api_registrations = document->registered_properties;
     sheet->noscript_images = document->noscript_images;
     sheet->document_rules_deferred = defer_document_rules;
@@ -284,6 +285,7 @@ bool stylesheet_reset_document_rules(Stylesheet *sheet)
         sheet->block_inline_style_attributes;
     bool noscript_rendered = sheet->noscript_rendered;
     uint64_t font_text_pages = sheet->font_text_pages;
+    uint8_t font_primary_page = sheet->font_primary_page;
     const DocumentRegisteredProperty *api_registrations = sheet->api_registrations;
     ImageNoscriptStore *noscript_images = sheet->noscript_images;
     stylesheet_destroy(sheet);
@@ -296,6 +298,7 @@ bool stylesheet_reset_document_rules(Stylesheet *sheet)
             block_inline_style_attributes;
         sheet->noscript_rendered = noscript_rendered;
         sheet->font_text_pages = font_text_pages;
+        sheet->font_primary_page = font_primary_page;
         sheet->api_registrations = api_registrations;
         sheet->noscript_images = noscript_images;
         for (const DocumentRegisteredProperty *property = api_registrations;
@@ -864,6 +867,49 @@ StyleParsedIrApplyResult stylesheet_add_parsed_ir_from_context(
     return STYLE_PARSED_IR_APPLIED;
 }
 
+/* Whether the text's only at-rules are conditions, scopes and keyframes. */
+static bool stylesheet_text_at_rules_plain(const char *css, size_t length,
+                                           bool document)
+{
+    if (css == NULL || length == 0) return true;
+    static const char *const allowed[] = {
+        "media", "supports", "keyframes", "-webkit-keyframes",
+        /* A <style>'s only: the queries these leave behind go unused, but
+           an adopted sheet's would move the parse context. */
+        "container", "scope"
+    };
+    size_t allowed_count = sizeof(allowed) / sizeof(allowed[0])
+        - (document ? 0 : 2u);
+    for (size_t i = 0; i < length; i++) {
+        const char *found = memchr(css + i, '@', length - i);
+        if (found == NULL) break;
+        i = (size_t) (found - css);
+        size_t end = i + 1;
+        while (end < length && (isalnum((unsigned char) css[end])
+                                || css[end] == '-' || css[end] == '_'))
+            end++;
+        size_t name_length = end - i - 1;
+        bool known = false;
+        for (size_t a = 0; !known && a < allowed_count; a++)
+            known = strlen(allowed[a]) == name_length
+                && strncasecmp(css + i + 1, allowed[a], name_length) == 0;
+        if (!known) return false;
+        i = end - 1;
+    }
+    return true;
+}
+
+bool stylesheet_style_source_removable(const Stylesheet *sheet,
+                                       const lxb_dom_node_t *element)
+{
+    size_t documents = sheet->style_source_count
+        - sheet->scopes.adopted_source_count;
+    for (size_t i = 0; i < documents; i++)
+        if (sheet->style_source_nodes[i] == element)
+            return sheet->style_source_plain[i] != 0;
+    return false;
+}
+
 static void stylesheet_head_mark_note(Stylesheet *sheet,
                                       const lxb_dom_node_t *element);
 
@@ -872,6 +918,7 @@ void stylesheet_note_style_source(Stylesheet *sheet,
 {
     if (sheet == NULL || element == NULL) return;
     stylesheet_head_mark_note(sheet, element);
+    sheet->motion_source_known = false;
     if (sheet->style_sources_bounded_out) return;
     for (size_t i = 0; i < sheet->style_source_count; i++) {
         if (sheet->style_source_nodes[i] == element) return;
@@ -885,6 +932,61 @@ void stylesheet_note_style_source(Stylesheet *sheet,
     sheet->style_source_revisions[sheet->style_source_count] = 0;
     sheet->style_source_plain[sheet->style_source_count] = false;
     sheet->style_source_nodes[sheet->style_source_count++] = element;
+}
+
+void stylesheet_note_style_element(Stylesheet *sheet,
+                                   const lxb_dom_node_t *element)
+{
+    stylesheet_note_style_source(sheet, element);
+    size_t at = sheet->style_source_count;
+    while (at != 0 && sheet->style_source_nodes[at - 1u] != element) at--;
+    if (at == 0) return;
+    size_t length = 0;
+    const char *css = document_cssom_sheet_text(element, &length);
+    bool plain = css == NULL
+        || stylesheet_text_at_rules_plain(css, length, true);
+    for (const lxb_dom_node_t *child = css == NULL ? element->first_child : NULL;
+         plain && child != NULL; child = child->next) {
+        const char *text = document_text_data(child, &length);
+        plain = text == NULL
+            || stylesheet_text_at_rules_plain(text, length, true);
+    }
+    sheet->style_source_plain[at - 1u] = plain;
+    sheet->motion_source_known = at == sheet->style_source_count;
+}
+
+/* Takes the animation text of the sources that leave out of motion_css. */
+static TILEFINCH_OUT_OF_LINE void stylesheet_drop_motion(
+    Stylesheet *sheet, const bool *gone, size_t sources)
+{
+    size_t chunks = (size_t) sheet->motion_css_rules
+        + sheet->motion_css_keyframes;
+    size_t at = 0, end = 0, kept = 0;
+    for (size_t i = 0; i < chunks; i++) {
+        size_t length = sheet->motion_css_lengths[i];
+        uint8_t source = sheet->motion_css_sources[i];
+        size_t k = 0;
+        while (k < sources && !(source > 1u && gone[k]
+                                && sheet->style_source_plain[k] == source)) k++;
+        if (k < sources) {
+            if (sheet->motion_css[at] == '@') sheet->motion_css_keyframes--;
+            else sheet->motion_css_rules--;
+        } else {
+            memmove(sheet->motion_css + end, sheet->motion_css + at, length);
+            sheet->motion_css_lengths[kept] = (uint16_t) length;
+            sheet->motion_css_sources[kept++] = source;
+            end += length;
+        }
+        at += length;
+    }
+    if (kept == chunks) return;
+    sheet->motion_css_length = end;
+    sheet->motion_css[end] = '\0';
+    if (sheet->motion_css_keyframes != 0 || sheet->motion_css_bounded_out
+        || sheet->motion_keyframes_untracked) return;
+    sheet->motion_keyframes_outside_adopted = false;
+    if (sheet->scopes.adopted_source_count == 0)
+        sheet->has_motion_keyframes = false;
 }
 
 static bool stylesheet_css_mentions(const char *css, size_t length,
@@ -901,25 +1003,8 @@ static bool stylesheet_css_mentions(const char *css, size_t length,
 bool stylesheet_constructed_text_plain(const char *css, size_t length)
 {
     if (css == NULL || length == 0) return true;
-    static const char *const allowed[] = {
-        "media", "supports", "keyframes", "-webkit-keyframes"
-    };
-    for (size_t i = 0; i < length; i++) {
-        if (css[i] != '@') continue;
-        size_t end = i + 1;
-        while (end < length && (isalnum((unsigned char) css[end])
-                                || css[end] == '-' || css[end] == '_'))
-            end++;
-        size_t name_length = end - i - 1;
-        bool known = false;
-        for (size_t a = 0; !known && a < sizeof(allowed) / sizeof(allowed[0]);
-             a++)
-            known = strlen(allowed[a]) == name_length
-                && strncasecmp(css + i + 1, allowed[a], name_length) == 0;
-        if (!known) return false;
-        i = end - 1;
-    }
-    return !stylesheet_css_mentions(css, length, ":root")
+    return stylesheet_text_at_rules_plain(css, length, false)
+        && !stylesheet_css_mentions(css, length, ":root")
         && !stylesheet_css_mentions(css, length, "rtl")
         && !stylesheet_css_mentions(css, length, "override");
 }
@@ -941,6 +1026,19 @@ bool stylesheet_constructed_sheet_plain(const lxb_dom_node_t *sheet)
 size_t stylesheet_style_source_count(const Stylesheet *sheet)
 {
     return sheet == NULL ? 0 : sheet->style_source_count;
+}
+
+bool stylesheet_style_source_within(const Stylesheet *sheet,
+                                    const lxb_dom_node_t *root)
+{
+    if (sheet == NULL || root == NULL) return false;
+    size_t documents = sheet->style_source_count
+        - sheet->scopes.adopted_source_count;
+    for (size_t i = 0; i < documents; i++)
+        for (const lxb_dom_node_t *at = sheet->style_source_nodes[i];
+             at != NULL; at = at->parent)
+            if (at == root) return true;
+    return false;
 }
 
 bool stylesheet_style_source_known(const Stylesheet *sheet,
@@ -1204,8 +1302,9 @@ bool stylesheet_append_sources_tracked(
        place in the list, not their first orders: an empty source in front
        of the insertion shares the boundary's order and stays in front,
        and one at the user rules (only an empty source starts there) moves
-       down to the boundary. */
-    if (boundary != tail_start) {
+       down to the boundary. In front of an empty last source no rule
+       moves, yet the list does. */
+    if (boundary != tail_start || after_source < old_sources) {
         for (size_t s = 0; s < sheet->style_source_count; s++) {
             unsigned order = sheet->style_source_first_order[s];
             if (s >= old_sources) {
@@ -1222,7 +1321,7 @@ bool stylesheet_append_sources_tracked(
             const lxb_dom_node_t *nodes[STYLE_SOURCE_NODE_LIMIT];
             unsigned firsts[STYLE_SOURCE_NODE_LIMIT];
             uint32_t revisions[STYLE_SOURCE_NODE_LIMIT];
-            bool plain[STYLE_SOURCE_NODE_LIMIT];
+            uint8_t plain[STYLE_SOURCE_NODE_LIMIT];
             memcpy(nodes, sheet->style_source_nodes, sizeof(nodes));
             memcpy(firsts, sheet->style_source_first_order, sizeof(firsts));
             memcpy(revisions, sheet->style_source_revisions, sizeof(revisions));
@@ -1329,12 +1428,13 @@ bool stylesheet_append_sources_tracked(
     return true;
 }
 
-/* The cascade-order spans of the adopted sources being removed, ascending
-   and disjoint, and what they take out of the order space below a point. */
+/* The cascade-order spans of the sources being removed, ascending and
+   disjoint, and what they take out of the order space below a point. */
 typedef struct {
-    unsigned begin[DOCUMENT_ADOPTED_TIER_LIMIT];
-    unsigned end[DOCUMENT_ADOPTED_TIER_LIMIT];
-    unsigned below[DOCUMENT_ADOPTED_TIER_LIMIT];
+    /* One more than the sources: the user rules may split a span. */
+    unsigned begin[STYLE_SOURCE_NODE_LIMIT + 1u];
+    unsigned end[STYLE_SOURCE_NODE_LIMIT + 1u];
+    unsigned below[STYLE_SOURCE_NODE_LIMIT + 1u];
     size_t count;
 } StyleRemovedOrders;
 
@@ -1366,7 +1466,97 @@ static unsigned style_removed_packed_map(const StyleRemovedOrders *removed,
         : (order << 8) | (packed & UINT8_MAX);
 }
 
-bool stylesheet_remove_adopted_sources_tracked(
+/* Gives each :root variable a removed rule declared the value of the last
+   :root declaration that stays, or drops it: the table a build without the
+   removed rules collects. Run before the custom rules are compacted. */
+static void style_restore_root_variables(Stylesheet *sheet,
+                                         const StyleRemovedOrders *removed)
+{
+    static const char root[] = ":root";
+    for (size_t i = 0; i < sheet->custom_rule_count; i++) {
+        const StyleCustomRule *gone = &sheet->custom_rules[i];
+        if (gone->selector_length != sizeof(root) - 1u
+            || memcmp(gone->selector, root, sizeof(root) - 1u) != 0
+            || style_removed_packed_map(removed, gone->order) != UINT_MAX)
+            continue;
+        size_t at = 0;
+        while (at < sheet->variable_count
+               && (sheet->variables[at].name_length != gone->name_length
+                   || memcmp(sheet->variables[at].name, gone->name,
+                             gone->name_length) != 0)) at++;
+        if (at == sheet->variable_count) continue;
+        const StyleCustomRule *last = NULL;
+        for (size_t j = 0; j < sheet->custom_rule_count; j++) {
+            const StyleCustomRule *rule = &sheet->custom_rules[j];
+            if (rule->selector_length == sizeof(root) - 1u
+                && rule->name_length == gone->name_length
+                && (last == NULL || rule->order > last->order)
+                && memcmp(rule->name, gone->name, gone->name_length) == 0
+                && memcmp(rule->selector, root, sizeof(root) - 1u) == 0
+                && style_removed_packed_map(removed, rule->order) != UINT_MAX)
+                last = rule;
+        }
+        if (last == NULL) {
+            sheet->variable_count--;
+            memmove(&sheet->variables[at], &sheet->variables[at + 1u],
+                    (sheet->variable_count - at) * sizeof(sheet->variables[0]));
+            continue;
+        }
+        sheet->variables[at] = (StyleVariable) {
+            .name = last->name,
+            .value = last->value,
+            .value_length = (uint16_t) strlen(last->value),
+            .name_length = last->name_length
+        };
+    }
+}
+
+/* The orders from the first user rule to past the last, both 0 without
+   one. False when an author rule lies between them. */
+static bool stylesheet_user_order_range(const Stylesheet *sheet,
+                                        unsigned *begin, unsigned *end)
+{
+    *begin = UINT_MAX;
+    *end = 0;
+    for (unsigned pass = 0; pass < 2u; pass++) {
+#define STYLE_NOTE_ORDER(origin_value, order_value) do { \
+            unsigned noted = (order_value); \
+            if (noted == UINT_MAX) break; \
+            if (pass != 0) { \
+                if ((origin_value) == 0 && noted > *begin && noted < *end) \
+                    return false; \
+            } else if ((origin_value) != 0) { \
+                if (noted < *begin) *begin = noted; \
+                if (noted >= *end) *end = noted + 1u; \
+            } \
+        } while (0)
+        for (size_t i = 0; i < sheet->count; i++)
+            STYLE_NOTE_ORDER(sheet->rules[i].origin, sheet->rules[i].order);
+        for (size_t i = 0; i < sheet->custom_rule_count; i++)
+            STYLE_NOTE_ORDER(sheet->custom_rules[i].origin,
+                             sheet->custom_rules[i].order >> 8);
+        for (size_t i = 0; i < sheet->transition_rule_count; i++)
+            STYLE_NOTE_ORDER(sheet->transition_rules[i].origin,
+                             sheet->transition_rules[i].order >> 8);
+#undef STYLE_NOTE_ORDER
+        if (*end == 0) *begin = 0;
+    }
+    return true;
+}
+
+static void style_removed_orders_add(StyleRemovedOrders *removed,
+                                     unsigned begin, unsigned end,
+                                     unsigned *total)
+{
+    if (begin >= end) return;
+    removed->begin[removed->count] = begin;
+    removed->end[removed->count] = end;
+    removed->below[removed->count] = *total;
+    removed->count++;
+    *total += end - begin;
+}
+
+bool stylesheet_remove_sources_tracked(
     Stylesheet *sheet, const lxb_dom_node_t *const *nodes, size_t count,
     StylesheetAppendResult *result, bool *affects_discovery)
 {
@@ -1377,45 +1567,61 @@ bool stylesheet_remove_adopted_sources_tracked(
         || sheet->style_sources_bounded_out || sheet->rule_batch_active)
         return false;
     size_t held = sheet->scopes.adopted_source_count;
-    if (count == 0 || held > DOCUMENT_ADOPTED_TIER_LIMIT
-        || held > sheet->style_source_count || count > held
-        || sheet->count > UINT16_MAX
+    size_t sources = sheet->style_source_count;
+    if (count == 0 || held > DOCUMENT_ADOPTED_TIER_LIMIT || held > sources
+        || count > sources || sheet->count > UINT16_MAX
         || sheet->next_order > (UINT_MAX >> 8)
         || sheet->scopes.adopted_rule_order_end > sheet->next_order)
         return false;
-    size_t base = sheet->style_source_count - held;
-    const unsigned *first = &sheet->style_source_first_order[base];
-    bool gone[DOCUMENT_ADOPTED_TIER_LIMIT] = {false};
+    size_t base = sources - held;
+    const unsigned *first = sheet->style_source_first_order;
+    bool gone[STYLE_SOURCE_NODE_LIMIT] = {false};
+    size_t gone_adopted = 0;
     for (size_t i = 0; i < count; i++) {
-        size_t k = 0;
-        while (k < held && sheet->style_source_nodes[base + k] != nodes[i]) k++;
-        if (k == held || gone[k]) return false;
-        gone[k] = true;
+        bool found = false;
+        for (size_t k = 0; k < sources; k++) {
+            if (sheet->style_source_nodes[k] != nodes[i] || gone[k]) continue;
+            gone[k] = found = true;
+            if (k >= base) gone_adopted++;
+            if (nodes[i] != NULL) break;
+        }
+        if (!found) return false;
     }
+    /* Rules a ceiling dropped would fit once others leave. */
+    bool document_gone = memchr(gone, true, base) != NULL;
+    if (document_gone && sheet->large_source_rules_dropped)
+        return false;
     /* Each source's rules are the span up to the next source's first
-       order; the last one's ends with the adopted tail. */
+       order, or the end of the adopted tail or of the sheet. The user
+       rules inside one stay: they follow the sources the sheet was built
+       with, and a source appended since follows them. */
     StyleRemovedOrders removed = {0};
-    unsigned total = 0;
-    for (size_t k = 0; k < held; k++) {
-        unsigned end = k + 1u < held ? first[k + 1u]
-            : sheet->scopes.adopted_rule_order_end;
+    unsigned total = 0, user_begin = 0, user_end = 0;
+    if (!stylesheet_user_order_range(sheet, &user_begin, &user_end))
+        return false;
+    for (size_t k = 0; k < sources; k++) {
+        if (!gone[k]) continue;
+        unsigned end = k + 1u < sources ? first[k + 1u]
+            : held != 0 ? sheet->scopes.adopted_rule_order_end
+            : sheet->next_order;
         if (first[k] > end) return false;
-        if (!gone[k] || first[k] == end) continue;
-        removed.begin[removed.count] = first[k];
-        removed.end[removed.count] = end;
-        removed.below[removed.count] = total;
-        removed.count++;
-        total += end - first[k];
+        if (user_begin >= first[k] && user_end <= end && user_end != 0) {
+            style_removed_orders_add(&removed, first[k], user_begin, &total);
+            style_removed_orders_add(&removed, user_end, end, &total);
+        } else if (user_end > first[k] && user_begin < end) {
+            return false;
+        } else {
+            style_removed_orders_add(&removed, first[k], end, &total);
+        }
     }
-    /* Shadow-tree <style> ranges belong to document sources, which come
-       before the adopted tail; one inside a removed span is not this
-       sheet's layout. */
+    /* A shadow tree's <style> range leaves with its rules; it never holds
+       part of another source's. */
     for (size_t j = 0; j < sheet->scopes.shadow_scope_count; j++) {
         const StyleShadowScope *scope = &sheet->scopes.shadow_scopes[j];
         if (scope->end > scope->begin
-            && (style_removed_order_map(&removed, scope->begin) == UINT_MAX
-                || style_removed_order_map(&removed, scope->end - 1u)
-                       == UINT_MAX)) return false;
+            && (style_removed_order_map(&removed, scope->begin) == UINT_MAX)
+                != (style_removed_order_map(&removed, scope->end - 1u)
+                        == UINT_MAX)) return false;
     }
     size_t old_count = sheet->count;
     uint16_t *remap = old_count == 0 ? NULL
@@ -1456,6 +1662,7 @@ bool stylesheet_remove_adopted_sources_tracked(
         sheet->rules[kept++] = rule;
     }
     sheet->count = kept;
+    style_restore_root_variables(sheet, &removed);
     size_t custom_kept = 0;
     for (size_t j = 0; j < sheet->custom_rule_count; j++) {
         unsigned packed = style_removed_packed_map(
@@ -1486,17 +1693,23 @@ bool stylesheet_remove_adopted_sources_tracked(
         sheet->revert_rule_masks[revert_kept++] = mask;
     }
     sheet->revert_rule_mask_count = revert_kept;
+    size_t scopes_kept = 0;
     for (size_t j = 0; j < sheet->scopes.shadow_scope_count; j++) {
-        StyleShadowScope *scope = &sheet->scopes.shadow_scopes[j];
-        if (scope->end <= scope->begin) continue;
-        unsigned last = style_removed_order_map(&removed, scope->end - 1u);
-        scope->begin = style_removed_order_map(&removed, scope->begin);
-        scope->end = last + 1u;
+        StyleShadowScope scope = sheet->scopes.shadow_scopes[j];
+        if (scope.end > scope.begin) {
+            unsigned last = style_removed_order_map(&removed, scope.end - 1u);
+            if (last == UINT_MAX) continue;
+            scope.begin = style_removed_order_map(&removed, scope.begin);
+            scope.end = last + 1u;
+        }
+        sheet->scopes.shadow_scopes[scopes_kept++] = scope;
     }
+    sheet->scopes.shadow_scope_count = (uint16_t) scopes_kept;
+    stylesheet_drop_motion(sheet, gone, sources);
     /* The source table loses the removed entries; the survivors' first
        orders close the gaps. */
-    size_t at = base;
-    for (size_t k = 0; k < held; k++) {
+    size_t at = 0;
+    for (size_t k = 0; k < sources; k++) {
         if (gone[k]) continue;
         /* An empty survivor may share its first order with the start of a
            removed span after it: only spans that end at or below it move
@@ -1505,16 +1718,18 @@ bool stylesheet_remove_adopted_sources_tracked(
         unsigned taken = 0;
         for (size_t r = 0; r < removed.count && removed.end[r] <= begin; r++)
             taken += removed.end[r] - removed.begin[r];
-        sheet->style_source_nodes[at] = sheet->style_source_nodes[base + k];
+        sheet->style_source_nodes[at] = sheet->style_source_nodes[k];
         sheet->style_source_first_order[at] = begin - taken;
-        sheet->style_source_revisions[at] =
-            sheet->style_source_revisions[base + k];
-        sheet->style_source_plain[at] = sheet->style_source_plain[base + k];
+        sheet->style_source_revisions[at] = sheet->style_source_revisions[k];
+        sheet->style_source_plain[at] = sheet->style_source_plain[k];
         at++;
     }
     sheet->style_source_count = at;
-    sheet->scopes.adopted_source_count = (uint8_t) (held - count);
-    sheet->scopes.adopted_rule_order_end -= total;
+    sheet->scopes.adopted_source_count = (uint8_t) (held - gone_adopted);
+    if (held != 0) sheet->scopes.adopted_rule_order_end -= total;
+    /* The orders before the adopted tail moved: a head mark no longer
+       describes a prefix of the sheet. */
+    if (document_gone) sheet->rewrite_epoch++;
     sheet->next_order -= total;
     /* Every rule-position and order keyed accelerator rebuilds lazily; the
        generation tells the order- and count-keyed caches the set moved. */
@@ -1840,6 +2055,13 @@ static uint64_t stylesheet_parse_context_with_text_count(
     hash = stylesheet_signature_bytes(
         hash, &family_count, sizeof(family_count));
     if (sheet->web_fonts != NULL) {
+        for (size_t i = 0; i < sheet->web_fonts->local_count; i++) {
+            const StyleLocalFont *local = &sheet->web_fonts->locals[i];
+            hash = stylesheet_signature_bytes(
+                hash, local->name, strlen(local->name) + 1u);
+            hash = stylesheet_signature_bytes(
+                hash, &local->family, sizeof(local->family));
+        }
         for (size_t i = 0; i < family_count; i++) {
             const StyleWebFontFamily *family =
                 &sheet->web_fonts->families[i];
@@ -1901,6 +2123,9 @@ static uint64_t stylesheet_head_fixed_signature(const Stylesheet *sheet)
     size_t families = sheet->web_fonts == NULL
         ? 0 : sheet->web_fonts->family_count;
     hash = stylesheet_signature_bytes(hash, &families, sizeof(families));
+    size_t locals = sheet->web_fonts == NULL
+        ? 0 : sheet->web_fonts->local_count;
+    hash = stylesheet_signature_bytes(hash, &locals, sizeof(locals));
     for (size_t i = 0; i < families; i++) {
         const StyleWebFontFamily *family = &sheet->web_fonts->families[i];
         for (size_t face = 0; face < TILEFINCH_WEB_FONT_WEIGHT_LIMIT;
@@ -1943,6 +2168,7 @@ static void stylesheet_head_mark_capture(Stylesheet *sheet)
         .has_scroll_interaction_rules = sheet->has_scroll_interaction_rules,
         .has_cursor_rules = sheet->has_cursor_rules,
         .has_anchor_rules = sheet->has_anchor_rules,
+        .has_intrinsic_size_rules = sheet->has_intrinsic_size_rules,
         .anchor_name_count = sheet->anchor_name_count,
         .position_try_count = sheet->position_try_count,
         .modern_property_mask = sheet->modern_property_mask,
@@ -1959,6 +2185,7 @@ static void stylesheet_head_mark_capture(Stylesheet *sheet)
         .generated_text_bytes = sheet->generated_text_bytes,
         .image_url_count = sheet->image_url_count,
         .image_url_bytes = sheet->image_url_bytes,
+        .image_url_long_bytes = sheet->image_url_long_bytes,
         .image_source_count = sheet->image_sources == NULL
             ? 0 : sheet->image_sources->count,
         .image_source_base_bytes = sheet->image_sources == NULL
@@ -2278,6 +2505,7 @@ bool stylesheet_truncate_to_head(Stylesheet *sheet, bool body_sources)
     }
     sheet->image_url_count = mark.image_url_count;
     sheet->image_url_bytes = mark.image_url_bytes;
+    sheet->image_url_long_bytes = mark.image_url_long_bytes;
     if (sheet->image_sources != NULL) {
         for (size_t i = mark.image_source_count;
              i < sheet->image_sources->count; i++) {
@@ -2325,6 +2553,7 @@ bool stylesheet_truncate_to_head(Stylesheet *sheet, bool body_sources)
     sheet->has_scroll_interaction_rules = mark.has_scroll_interaction_rules;
     sheet->has_cursor_rules = mark.has_cursor_rules;
     sheet->has_anchor_rules = mark.has_anchor_rules;
+    sheet->has_intrinsic_size_rules = mark.has_intrinsic_size_rules;
     sheet->anchor_name_count = mark.anchor_name_count;
     sheet->position_try_count = mark.position_try_count;
     /* The memo would skip noting a style attribute's sparse properties in
@@ -2354,6 +2583,7 @@ bool stylesheet_add_user_css(Stylesheet *sheet, const char *css, size_t length)
        sheet (stylesheet_truncate_to_head). */
     if (sheet->head_mark.state == STYLE_HEAD_MARK_NONE)
         stylesheet_head_mark_capture(sheet);
+    sheet->motion_source_known = false;
     sheet->build_generation = stylesheet_next_generation();
     StyleCssTextInput input = {css, length};
     uint64_t context_before = stylesheet_parse_context_signature(sheet);
@@ -2429,7 +2659,8 @@ bool stylesheet_web_font_source(const Stylesheet *sheet, size_t index,
                                 .weights[face] >= 600,
                     .face_slot = (uint8_t) face,
                     .weight = sheet->web_fonts->loaded.families[slot]
-                                  .weights[face]
+                                  .weights[face],
+                    .text_priority = selected->text_priority[candidate]
                 };
                 return true;
             }
@@ -2576,6 +2807,7 @@ void stylesheet_destroy(Stylesheet *sheet)
                     sheet->budget, sheet->paint_storage->blocks[block]);
             }
             budget_free(sheet->budget, sheet->paint_storage->blocks);
+            budget_free(sheet->budget, sheet->paint_storage->hashes);
             budget_free(sheet->budget, sheet->paint_storage);
         }
         if (sheet->grid_tracks != NULL) {
@@ -2646,7 +2878,7 @@ const StyleGradient *stylesheet_background_overlay_gradient(
     const Stylesheet *sheet, uint16_t one_based_id)
 {
     const StylePaintStack *stack = stylesheet_paint_stack(
-        sheet, (uint8_t) one_based_id);
+        sheet, one_based_id);
     if (stack == NULL || stack->background_count == 0
         || stack->backgrounds[0].kind != STYLE_PAINT_IMAGE_GRADIENT
         || stack->backgrounds[0].gradient.stop_count < 2) {
@@ -2696,7 +2928,7 @@ const StyleBoxShadow *stylesheet_box_shadow(
 }
 
 const StylePaintStack *stylesheet_paint_stack(
-    const Stylesheet *sheet, uint8_t one_based_id)
+    const Stylesheet *sheet, uint16_t one_based_id)
 {
     if (sheet == NULL || sheet->paint_storage == NULL
         || one_based_id == 0

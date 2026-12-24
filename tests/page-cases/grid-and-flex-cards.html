@@ -1,0 +1,9 @@
+<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><style>body{margin:4px;font:14px Arial}div{box-sizing:border-box}.row{display:flex;gap:6px;margin-bottom:4px}.gr{display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;margin-bottom:4px}
+.card{flex:1;display:flex;flex-direction:column;background:#def}.card::before{content:"";border-top:2px solid #d33;padding-bottom:5px}.card::after{content:"end";background:#8c8}
+.foot{margin-top:auto;background:#fc8}.grow{flex:1;background:#fc8}.sb{justify-content:space-between}.tall{height:80px;flex:0 0 40px;background:#ccc}
+.g{display:grid;background:#def}.g::before{content:"";height:3px;background:#d33}.g::after{content:"z"}
+.t{position:relative;text-align:center;background:#eee}.t::after{content:"";position:absolute;width:6px;height:6px;margin:4px;background:#d33}
+.s{display:flex;flex-direction:column;height:60px;background:#def}.s::before,.s::after{content:"";flex:1;background:#fcc}
+</style><div class=row><div class=tall></div><div class=card><div>a</div><div class=foot>foot</div></div><div class=card><div class=grow>grow</div></div><div class="card sb"><div>space</div></div></div>
+<div class=gr><div class=card><div>a</div><div class=foot>foot</div></div><div class=g><div>grid</div></div><div style="height:70px;background:#ccc"></div></div>
+<div class=t>centered</div><div class=s><div>middle</div></div>

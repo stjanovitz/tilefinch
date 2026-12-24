@@ -206,7 +206,7 @@ def candidate_evidence_line(
         "monotonic-observations": "0",
         "monotonic-samples": "0",
         **{f"clock-{name.replace('_', '-')}": "0" for name in zero_clock_sources()},
-        "performance-entries": "normalized-empty-v1",
+        "performance-entries": "normalized-navigation-v2",
         "intl": "bounded-en-us-utc-v1",
         "frames": str(len(item.checkpoints)),
         "scrolls": scrolls,
@@ -296,7 +296,7 @@ def make_modern_reference(state: dict[str, object], item: Scenario) -> None:
         "monotonic_observations": 0,
         "monotonic_samples": 0,
         "clock_sources": zero_clock_sources(),
-        "performance_entries": "normalized-empty-v1",
+        "performance_entries": "normalized-navigation-v2",
         "document_timeline": "dual-domain-ms-call-v2",
         "animation_frame": "dual-domain-ms-call-v2",
     }
@@ -510,7 +510,7 @@ def state_for(item: Scenario, side: str, root: Path) -> dict[str, object]:
             "monotonic_observations": 0,
             "monotonic_samples": 0,
             "clock_sources": zero_clock_sources(),
-            "performance_entries": "normalized-empty-v1",
+            "performance_entries": "normalized-navigation-v2",
             "document_timeline": "dual-domain-ms-call-v2",
             "animation_frame": "dual-domain-ms-call-v2",
             "requested_origin_ms": TRACE_ORIGIN_MS,
@@ -1761,7 +1761,7 @@ class VisualScenarioTest(unittest.TestCase):
                 "seed-source=trace-origin-ms-v1 rng=splitmix64-url-scope-v1 "
                 "clock=logical-ms-call-v1 host-elapsed-ms=999 "
                 "logical-elapsed-ms=999 observations=0 "
-                "performance-entries=normalized-empty-v1 intl=bounded-en-us-utc-v1",
+                "performance-entries=normalized-navigation-v2 intl=bounded-en-us-utc-v1",
                 "http-replay-ledger mode=response-keyed records=1 claimed=1 "
                 "requests=1 matched=1 served=1 rejected=0 unmatched=0 "
                 "conflicts=0 invalid=0 shape-mismatches=0 claimed-routes=0",

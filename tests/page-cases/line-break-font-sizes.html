@@ -1,0 +1,7 @@
+<html><meta name=viewport content="width=device-width"><style>body{margin:0;font:13px Verdana,sans-serif}.y{font-size:9px}.b{font-size:20px}</style>
+<div id=a><span class=y>one</span><br>x</div><div id=b><span class=y>one</span><br><br>x</div><div id=c><span class=y>one<br>two</span></div>
+<div id=d><span class=b>one</span><br>x</div><div id=e>one<br>two</div><div id=f><br></div><div id=g><br><br></div><div id=h><span class=y><br></span>x</div>
+<div id=i><span class=y>one</span></div><div id=j><span class=y>one</span> </div><div id=k><img width=5 height=5><br>x</div><div id=l><span class=y>one</span>two<br>x</div>
+<div id=m><img width=5 height=5></div><div id=n><span class=y>one</span><span class=y>two</span><br></div><div id=o><span class=y><img width=5 height=5></span><br>x</div>
+<div id=p><span style="display:inline-block;height:4px;width:4px"></span><br>x</div><div id=q><span class=y>one </span><br> x</div><div id=r><span class=y>one<br></span>x</div>
+<script>R=document.compatMode+'\n'+[...document.querySelectorAll('div')].map(e=>{let r=e.getBoundingClientRect();return e.id+' = '+r.height.toFixed(1)}).join('\n')</script>

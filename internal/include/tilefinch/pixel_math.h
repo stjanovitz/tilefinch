@@ -62,6 +62,19 @@ TILEFINCH_PIXEL_INLINE uint16_t tilefinch_rgb565_pack_u8(
     return tilefinch_rgb565_pack_codes(red >> 3, green >> 2, blue >> 3);
 }
 
+/* The code nearest after expansion, rather than the one below. Truncation
+   lands up to a step dark and shifts red and blue apart from green, which
+   tints light grays. The factors are 31/255 and 63/255 with the rounding
+   that is exact for every 8-bit value; a color expanded from RGB565 packs
+   back to itself. */
+TILEFINCH_PIXEL_INLINE uint16_t tilefinch_rgb565_round_u8(
+    unsigned red, unsigned green, unsigned blue)
+{
+    return tilefinch_rgb565_pack_codes(
+        (red * 249u + 1014u) >> 11, (green * 253u + 505u) >> 10,
+        (blue * 249u + 1014u) >> 11);
+}
+
 TILEFINCH_PIXEL_INLINE unsigned tilefinch_rgb565_red_code(uint16_t pixel)
 {
     return (pixel >> TILEFINCH_RGB565_RED_SHIFT) & 31u;

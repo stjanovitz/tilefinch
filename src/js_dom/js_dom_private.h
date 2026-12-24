@@ -95,6 +95,8 @@ unsigned char js_dom_bridge_node_owner_tag_inherited(
 void js_dom_bridge_reclaim_node_slots(DomBridge *bridge,
                                       const lxb_dom_node_t *keep,
                                       bool shadow_pressure);
+void js_dom_bridge_reclaim_detached(DomBridge *bridge,
+                                    const lxb_dom_node_t *keep);
 void js_dom_bridge_event_state_joining(DomBridge *bridge,
                                        lxb_dom_node_t *parent,
                                        lxb_dom_node_t *node);

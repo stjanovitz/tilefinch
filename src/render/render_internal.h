@@ -23,6 +23,7 @@
 #define TILEFINCH_RENDER_INTERNAL_H
 
 #include "tilefinch/render.h"
+#include "clip_shape.h"
 #include "sdk_turn.h"
 #include "tilefinch/integer_math.h"
 #include "tilefinch/pixel_math.h"
@@ -78,6 +79,8 @@ typedef struct {
     int width;
     int height;
     int radius;
+    /* The outline `radius` names, if it names one. */
+    const ClipShapePolygon *polygon;
 } RoundedClip;
 
 #define MAXIMUM_ROUNDED_CLIPS 16
@@ -96,9 +99,12 @@ typedef struct {
     int bottom;
     const RoundedClip *rounded_clips;
     size_t rounded_clip_count;
-    uint8_t filter_code;
+    /* Which stretch of a row the first clip with several shows, from 1; 0
+       shows their hull. */
+    uint16_t clip_run;
     uint8_t blend_mode;
-    bool filter_low_amount;
+    /* The command's `filter`, or NULL. */
+    const struct RasterColorFilter *color_filter;
     uint8_t forced_dark_role;
     bool forced_dark;
     bool resolved_color_valid;
@@ -419,7 +425,7 @@ static inline bool overflow_stream_static(const TileCache *cache)
         && cache->overflow_scroll_signature == RENDER_OVERFLOW_SIGNATURE_EMPTY;
 }
 
-static inline uint16_t blend_rgb565(uint16_t destination, uint32_t foreground,
+static inline uint32_t blend_rgb888(uint16_t destination, uint32_t foreground,
                              unsigned alpha)
 {
     unsigned dr = tilefinch_rgb5_to_u8(
@@ -432,11 +438,17 @@ static inline uint16_t blend_rgb565(uint16_t destination, uint32_t foreground,
     unsigned sg = (foreground >> 8) & 0xffu;
     unsigned sb = foreground & 0xffu;
     unsigned inverse = 255u - alpha;
-    uint32_t result =
-        (tilefinch_div255_u16(sr * alpha + dr * inverse + 127u) << 16)
+    return (tilefinch_div255_u16(sr * alpha + dr * inverse + 127u) << 16)
         | (tilefinch_div255_u16(sg * alpha + dg * inverse + 127u) << 8)
         | tilefinch_div255_u16(sb * alpha + db * inverse + 127u);
-    return rgb565(result);
+}
+
+static inline uint16_t blend_rgb565(uint16_t destination, uint32_t foreground,
+                             unsigned alpha)
+{
+    uint32_t result = blend_rgb888(destination, foreground, alpha);
+    return tilefinch_rgb565_round_u8(
+        result >> 16, (result >> 8) & 0xffu, result & 0xffu);
 }
 
 static inline ScaleStepper scale_stepper(int position, int numerator,

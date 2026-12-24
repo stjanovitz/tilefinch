@@ -32,10 +32,10 @@ static bool run_case(const char *kind, bool column, bool explicit_height,
     }
     ok &= text != NULL;
     if (text && control) {
-        /* Explicit height uses the authored border box (29px). The native
-           hit region may include the inherited line's descender pixel. */
+        /* The border box is 29px, authored or from the inherited line. The
+           native hit region may include that line's descender pixel. */
         int expected_y = textarea ? control->y
-            : control->y + ((explicit_height ? 29 : control->height) - text->height) / 2;
+            : control->y + (29 - text->height) / 2;
         ok &= text->y == expected_y;
         printf("input %s column=%d explicit=%d text-y=%d box-y=%d box-h=%d expected-y=%d %s\n",
             kind, column, explicit_height, text->y, control->y, control->height,

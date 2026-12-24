@@ -200,7 +200,7 @@ static bool retarget_scan(const ImageResources *images,
            reductions do not compound rounding of its aspect. */
         int pw = item->full_width > 0 ? item->full_width : item->width;
         int ph = item->full_height > 0 ? item->full_height : item->height;
-        if (pw <= 0 || ph <= 0 || draw_command_rotation_quadrants(command)) {
+        if (pw <= 0 || ph <= 0 || draw_command_image_turned(command)) {
             need->fixed = true;
             continue;
         }
@@ -366,7 +366,8 @@ static ImageRetargetOutcome retarget_restore_parsed(
     size_t *counter, ImageSvgParse *parse)
 {
     unsigned char *pixels = NULL;
-    if (parse != NULL && image_svg_decode_busy()) {
+    if (parse != NULL
+        && (image_svg_decode_busy() || image_svg_parse_waits(parse))) {
         /* Another raster is in progress: retry from the markup later. */
         image_svg_parse_release(parse);
         parse = NULL;
@@ -1044,6 +1045,15 @@ ImageRetargetOutcome images_retarget_display_step(
                 if (width > full_width) width = full_width;
                 if (height > full_height) height = full_height;
             }
+            /* A surface first decoded small for want of quota waits until
+               the quota can hold it. */
+            size_t held = (size_t) owner->width * (size_t) owner->height;
+            size_t grown = (size_t) width * (size_t) height;
+            if ((flags & IMAGE_RETARGET_SHRUNK) == 0
+                && images->decoded_limit != 0 && grown > held
+                && (images->stats.decoded_bytes > images->decoded_limit
+                    || (grown - held) * 4u > images->decoded_limit
+                           - images->stats.decoded_bytes)) continue;
             outcome = retarget_restore(
                 images, owner, identity, width, height,
                 IMAGE_RETARGET_GROWN, session, &images->retarget.grows);

@@ -53,7 +53,10 @@ as `div` are dropped but still end a line when text sits on either side, as
 unstyled HTML would show them, so a story card's label, headline and summary
 stay on separate lines instead of running into one paragraph; a paragraph
 inside a link is flattened the same way, so a menu item stays on its
-bullet's line. A select that is not kept is omitted rather than printing its
+bullet's line. Small parts the page showed side by side, such as a price and
+its currency or an icon and its label, stay on one line, and words the page
+set apart with spacing rather than a space character get a space. A list item
+that starts with a heading or a picture is a card: it has no bullet. A select that is not kept is omitted rather than printing its
 entire option list.
 
 Tables used to arrange navigation or page columns become ordinary stacked
@@ -75,10 +78,13 @@ available so an illustration awaiting download keeps a usable layout target.
 If an image is unavailable, its alternative text reserves space before the
 caption or following paragraph instead of painting over it. Small images
 keep their settled widths from the original layout when it still matches the
-document. Small header images keep alternative text on one clipped line
+document, and tall ones are scaled down so that the text around them stays on
+screen. When a story, product or link says in text what its picture is about,
+the picture's own description is left out; a picture that is a whole link
+without a description takes the link's label. Small header images keep alternative text on one clipped line
 rather than wrapping vertically; larger image descriptions may still wrap.
 CSS-hidden alternate images are omitted, except inside recoverable
-disclosures; hidden prose remains recoverable. Meaningful embedded images
+disclosures. Meaningful embedded images
 remain visible. Lazy images use the same source selection and resource
 permissions as the full page, including after a view switch; the browser
 never guesses an alternative image URL.
@@ -87,6 +93,33 @@ view by default), the content a page provides in `<noscript>` for browsers
 without JavaScript is shown by the page and kept by Basic view, often the
 only full-size pictures of a lazy-loading front page. On a page that ran
 scripts, `<noscript>` content stays hidden in both, as in any browser.
+
+### What it leaves out
+
+Hidden prose stays recoverable, because the script that would show it is
+gone. Using the page's complete original layout and styles, Basic view leaves
+out only what a reader of the page never saw or cannot use:
+
+- text the page shows only to screen readers, such as "opens in a new tab",
+  and icon names. It stays when it is the page's main heading or the only
+  name of a link or button, or when it speaks for a part the page hides from
+  screen readers;
+- a hidden copy of content the page also shows, such as a menu laid out for
+  another screen width. All of its links and longer texts have to be
+  visible elsewhere, so a hidden table of contents or the hidden rest of a
+  story stays;
+- short hidden notes without a link, control or code sample, such as error
+  messages that were never shown. A note after a heading, link, button or
+  label stays: it may be that item's collapsed content;
+- the short label of a button that cannot work here, such as **Follow** or
+  **Share**. Text in a heading or link, a label for the region after it, a
+  text with a number, longer text and anything with a link or picture stays;
+- a lone "Loading..." or "..." that a script would have replaced.
+
+If the original layout is missing or covers only the start of the page, the
+first three stay.
+
+### What it never does
 
 Basic view does not infer behavior from button text, classes, test IDs or
 click-handler-shaped markup. `POST` forms, buttons outside a form, disabled

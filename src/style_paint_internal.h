@@ -5,7 +5,8 @@
 
 /* Uncommon retained paint state shared by style resolution and layout. */
 #define STYLE_PAINT_LAYER_LIMIT 3u
-#define STYLE_PAINT_STACK_LIMIT 255u
+/* Ten bits of ComputedStyle name an entry. */
+#define STYLE_PAINT_STACK_LIMIT 1023u
 #define STYLE_PAINT_STACK_BLOCK_SIZE 4u
 #define STYLE_PAINT_STACK_BLOCK_COUNT \
     ((STYLE_PAINT_STACK_LIMIT + STYLE_PAINT_STACK_BLOCK_SIZE - 1u) \
@@ -73,6 +74,20 @@ struct StylePaintStack {
     StylePaintLayer masks[STYLE_PAINT_LAYER_LIMIT];
     StyleBoxShadow text_shadows[STYLE_BOX_SHADOW_LIMIT];
     StyleBoxShadow box_shadows[STYLE_BOX_SHADOW_LIMIT];
+    /* -webkit-text-stroke: the color, and the width in 1/64 px plus one so
+       that zero means undeclared. */
+    uint32_t text_stroke_argb;
+    uint16_t text_stroke_width;
+    uint8_t text_stroke_color;
+    uint8_t text_stroke_reserved;
+    /* `filter`, in order (style_filter_op_kind). */
+    uint16_t filter_ops[STYLE_FILTER_OP_LIMIT];
+};
+
+enum {
+    STYLE_TEXT_STROKE_COLOR_UNSET,
+    STYLE_TEXT_STROKE_COLOR_CURRENT,
+    STYLE_TEXT_STROKE_COLOR_ARGB
 };
 
 _Static_assert(offsetof(StylePaintStack, backgrounds) == 16,
@@ -85,7 +100,6 @@ _Static_assert(offsetof(StylePaintStack, backgrounds) == 16,
 #define STYLE_PAINT_MIX_BLEND_MASK UINT8_C(0x03)
 #define STYLE_PAINT_BACKDROP_BLUR_SHIFT 2
 #define STYLE_PAINT_BACKDROP_BLUR_MASK UINT8_C(0x0c)
-#define STYLE_PAINT_FILTER_LOW_AMOUNT UINT8_C(0x10)
 
 enum {
     STYLE_MIX_BLEND_NORMAL,
@@ -97,8 +111,11 @@ enum {
 struct StylePaintStorage {
     /* Layout can retain a resolved stack pointer while lazy pseudo-style
        resolution interns more paint. Small fixed blocks keep those addresses
-       stable without eagerly charging the PSP for all 255 entries. */
+       stable without eagerly charging the PSP for every entry. */
     StylePaintStack **blocks;
+    /* One hash per entry of the blocks `capacity` covers, so that a lookup
+       reads the entries themselves only where they can match. */
+    uint16_t *hashes;
     size_t count;
     size_t capacity;
 };
@@ -122,7 +139,10 @@ static inline const StylePaintStack *style_paint_storage_const_slot(
     return style_paint_storage_slot((StylePaintStorage *) storage, index);
 }
 
+/* A table's border-spacing: its own, else the HTML default of a <table>. */
+void style_table_spacing(const Stylesheet *sheet, lxb_dom_node_t *table,
+                         const ComputedStyle *style, int *x, int *y);
 const StylePaintStack *stylesheet_paint_stack(
-    const Stylesheet *sheet, uint8_t one_based_id);
+    const Stylesheet *sheet, uint16_t one_based_id);
 
 #endif

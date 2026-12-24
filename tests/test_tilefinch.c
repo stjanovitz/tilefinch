@@ -3077,10 +3077,12 @@ static bool test_streaming_navigation_lifecycle(Budget *budget)
    reads, after a checkpoint compiled the sheet: it disables a <link>, or
    switches the root's theme selection (the inert data-color-theme registry
    picks which of the theme hrefs applies). The later script and the
-   committed page must see the sheet the changed document compiles to. */
+   committed page must see the sheet the changed document compiles to. Or a
+   load listener replaces a <style> with a copy, and `change` then adds
+   another: the copy's rules stay. */
 static bool streaming_loader_input_change_rebuilds(
     Budget *budget, const char *url, const char *expected_summary,
-    const char *expected_final)
+    const char *change, const char *expected_final)
 {
     char error[256] = {0};
     if (!fetch_trace_replay_begin(
@@ -3114,6 +3116,12 @@ static bool streaming_loader_input_change_rebuilds(
     bool loaded = initialized && navigation_load_url(
         &navigation, generation, url, 4096, 1000, 480, NULL, NULL, true);
     ScriptResult probe = {0};
+    if (loaded && change != NULL)
+        loaded = script_runtime_evaluate_diagnostic(
+                navigation.page.runtime, change, "<loader-input-change>",
+                &probe)
+            && script_runtime_consume_relayout(navigation.page.runtime)
+            && navigation_relayout(&navigation);
     bool probed = loaded && navigation.page.loaded
         && script_runtime_evaluate_diagnostic(
             navigation.page.runtime,
@@ -3155,10 +3163,16 @@ static bool test_streaming_loader_input_changes_rebuild(Budget *budget)
 {
     bool disabled = streaming_loader_input_change_rebuilds(
         budget, "https://loader-inputs.test/disabled", "grid/block",
-        "block");
+        NULL, "block");
     bool theme = streaming_loader_input_change_rebuilds(
-        budget, "https://loader-inputs.test/theme", "grid/flex", "flex");
-    return disabled && theme;
+        budget, "https://loader-inputs.test/theme", "grid/flex", NULL,
+        "flex");
+    bool replaced = streaming_loader_input_change_rebuilds(
+        budget, "https://loader-inputs.test/replaced", "grid/grid",
+        "{const s=document.createElement('style');"
+        "s.textContent='#other{color:red}';document.head.append(s)}",
+        "grid");
+    return disabled && theme && replaced;
 }
 
 static bool test_streaming_stylesheet_checkpoint_reuse(Budget *budget)
@@ -6132,9 +6146,165 @@ static bool test_external_svg_symbol_use_resource(Budget *budget)
     return ok && budget->current == 0;
 }
 
+/* fill and stroke inherit into an icon from the elements around it, whether
+   its artwork is in the page or in a sprite file. */
+static bool test_svg_inherits_outer_presentation(Budget *budget)
+{
+    static const char html[] =
+        "<!doctype html><style>body{margin:0}.r{fill:#c80000}"
+        ".k{fill:currentColor;color:#0000c8}.k svg{color:#00c800}"
+        ".v{--q:#0a141e;fill:var(--q)}.in svg{fill:inherit}"
+        ".ini svg{fill:initial}</style><body>"
+        "<span class=r><b><svg id=a width=16 height=16><path d='M0 0h16v16H0z'/>"
+        "</svg></b></span>"
+        "<span class=k><svg id=b width=16 height=16><path d='M0 0h16v16H0z'/>"
+        "</svg></span>"
+        "<span class=v><svg id=c width=16 height=16><path d='M0 0h16v16H0z'/>"
+        "</svg></span>"
+        "<span class='r in'><svg id=d width=16 height=16>"
+        "<path d='M0 0h16v16H0z'/></svg></span>"
+        "<span class='r ini'><svg id=e width=16 height=16>"
+        "<path d='M0 0h16v16H0z'/></svg></span>"
+        "<span class=r><svg id=f fill='#010203' width=16 height=16>"
+        "<path d='M0 0h16v16H0z'/></svg></span>"
+        "<span><svg id=g width=16 height=16><path d='M0 0h16v16H0z'/></svg>"
+        "</span>"
+        "<span class=r><svg id=h width=16 height=16>"
+        "<use href='a.svg#a'/></svg></span>"
+        "<svg id=i style='fill:#0a141e' width=16 height=16>"
+        "<use href='a.svg#a'/></svg>"
+        "<svg id=j width=16 height=16><use fill='#00c800' href='a.svg#a'/>"
+        "</svg></body>";
+    static const struct { const char *id; unsigned char rgb[3]; } rows[] = {
+        {"a", {200, 0, 0}}, {"b", {0, 200, 0}}, {"c", {10, 20, 30}},
+        {"d", {200, 0, 0}}, {"e", {0, 0, 0}}, {"f", {1, 2, 3}},
+        {"g", {0, 0, 0}}, {"h", {200, 0, 0}}, {"i", {10, 20, 30}},
+        {"j", {0, 200, 0}}};
+    PocDocument document = {0};
+    Stylesheet stylesheet = {0};
+    ImageResources images = {0};
+    char error[256] = {0};
+    bool ok = document_parse(&document, budget, html, sizeof(html) - 1, 17)
+        && stylesheet_build(&stylesheet, budget, &document, 480)
+        && fetch_trace_replay_begin(
+            TILEFINCH_TEST_SOURCE_DIR "/fixtures/http-svg-fill-icon",
+            error, sizeof(error))
+        && images_load_external(
+            &document, &stylesheet, &images, budget,
+            "https://svg-fill.test/", "https://svg-fill.test/", NULL,
+            16, 64 * 1024, 32 * 1024, 128 * 1024, 1000, NULL, NULL);
+    for (size_t i = 0; ok && i < sizeof(rows) / sizeof(rows[0]); i++) {
+        const ImageResource *icon = images_find_node(&images,
+            find_id(lxb_dom_interface_node(document.html), rows[i].id));
+        ok = icon != NULL && image_resource_available(icon)
+            && icon->width == 16 && icon->height == 16;
+        const unsigned char *middle = !ok ? NULL
+            : icon->pixels + (8 * 16 + 8) * 4;
+        ok = ok && middle[3] == 255 && memcmp(middle, rows[i].rgb, 3) == 0;
+        if (!ok) fprintf(stderr, "SVG inherited presentation %s: %d,%d,%d %s\n",
+                         rows[i].id, middle == NULL ? -1 : middle[0],
+                         middle == NULL ? -1 : middle[1],
+                         middle == NULL ? -1 : middle[2], error);
+    }
+    fetch_trace_end();
+    images_destroy(&images);
+    stylesheet_destroy(&stylesheet);
+    document_destroy(&document);
+    return ok && budget->current == 0;
+}
+
 /* Icon-sprite pages reference many symbols of one response. The sprite is
    indexed once, so materializing every sibling icon visits the sprite bytes
    a bounded number of times instead of once per icon. */
+/* Sites that keep one icon to a file name its root, not a <symbol>, and
+   link a logo from an SVG that holds nothing else. */
+static bool test_external_svg_file_icons(Budget *budget)
+{
+    static const char html[] =
+        "<!doctype html><style>body{margin:0}svg{color:#12ab34}</style><body>"
+        "<svg id=a width=16 height=16><use href='a.svg#a'/></svg>"
+        "<svg id=b width=16 height=16><use href='b.svg#b'/></svg>"
+        "<svg id=c width=16 height=16><use href='c.svg#c'/></svg>"
+        "<svg id=d width=16 height=16><use href='d.svg#d'/></svg>"
+        "<svg id=e width=16 height=16><use href='e.svg#e'/></svg>"
+        "<svg id=logo viewBox='0 0 24 24' width=24 height=24>"
+        "<image href='logo.svg' width='100%' height='100%'/></svg></body>";
+    PocDocument document = {0};
+    Stylesheet stylesheet = {0};
+    ImageResources images = {0};
+    char error[256] = {0};
+    bool ok = document_parse(&document, budget, html, sizeof(html) - 1, 17)
+        && stylesheet_build(&stylesheet, budget, &document, 480)
+        && fetch_trace_replay_begin(
+            TILEFINCH_TEST_SOURCE_DIR "/fixtures/http-svg-file-icons",
+            error, sizeof(error))
+        && images_load_external(
+            &document, &stylesheet, &images, budget,
+            "https://svg-files.test/", "https://svg-files.test/", NULL,
+            16, 64 * 1024, 32 * 1024, 128 * 1024, 1000, NULL, NULL);
+    static const char *const ids[] = {"a", "b", "c", "d", "e", "logo"};
+    for (size_t i = 0; ok && i < sizeof(ids) / sizeof(ids[0]); i++) {
+        const ImageResource *icon = images_find_node(
+            &images, find_id(lxb_dom_interface_node(document.html), ids[i]));
+        bool logo = i == 5u;
+        ok = icon != NULL && image_resource_available(icon)
+            && icon->width == (logo ? 24 : 16) && icon->height == icon->width;
+        const unsigned char *last = !ok ? NULL
+            : icon->pixels + (icon->width * icon->height - 1) * 4;
+        ok = ok && last[0] == (logo ? 0xcd : 0x12)
+            && last[1] == (logo ? 0x34 : 0xab) && last[3] == 255;
+        if (!ok) fprintf(stderr, "external SVG file icon %s: %s\n",
+                         ids[i], error);
+    }
+    fetch_trace_end();
+    images_destroy(&images);
+    stylesheet_destroy(&stylesheet);
+    document_destroy(&document);
+    return ok && budget->current == 0;
+}
+
+/* What places an inline icon is layout's to apply. Read again from its style
+   attribute by the rasterizer, it moved the artwork out of its own picture
+   or hid it. */
+static bool test_inline_svg_placement_styles(Budget *budget)
+{
+    static const char *const styles[] = {
+        "top:50%;transform:translateY(-50%)", "transform:translateY(-12px)",
+        "opacity:calc(1 - 0)", "opacity:.4", "--f:0;opacity:calc(1 - var(--f))",
+        "transform:scale(calc(1 - 0))"
+    };
+    bool ok = true;
+    for (size_t i = 0; ok && i <= sizeof(styles) / sizeof(styles[0]); i++) {
+        bool inner = i == sizeof(styles) / sizeof(styles[0]);
+        char html[512];
+        int length = snprintf(html, sizeof(html),
+            "<!doctype html><body><svg id=icon viewBox='0 0 16 16' width=16 "
+            "height=16 style='%s'><path d='M0 0h16v16H0z' style='%s'/></svg>",
+            inner ? "" : styles[i],
+            inner ? "fill:var(--none,#0a0b0c);opacity:calc(1 - 0)" : "");
+        PocDocument document = {0};
+        Stylesheet stylesheet = {0};
+        ImageResources images = {0};
+        ok = document_parse(&document, budget, html, (size_t) length, 17)
+            && stylesheet_build(&stylesheet, budget, &document, 480)
+            && images_load_external(
+                &document, &stylesheet, &images, budget,
+                "https://icons.test/", "https://icons.test/", NULL,
+                4, 64 * 1024, 32 * 1024, 128 * 1024, 1000, NULL, NULL);
+        const ImageResource *icon = !ok ? NULL : images_find_node(
+            &images, find_id(lxb_dom_interface_node(document.html), "icon"));
+        ok = icon != NULL && image_resource_available(icon)
+            && icon->pixels[3] == 255
+            && icon->pixels[(icon->width * icon->height - 1) * 4 + 3] == 255
+            && icon->pixels[0] == (inner ? 0x0a : 0);
+        if (!ok) fprintf(stderr, "inline SVG placement style %zu\n", i);
+        images_destroy(&images);
+        stylesheet_destroy(&stylesheet);
+        document_destroy(&document);
+    }
+    return ok && budget->current == 0;
+}
+
 static bool test_external_svg_sprite_indexed_once(Budget *budget)
 {
     enum { ICONS = 40, SPRITE_BYTES = 27537 };
@@ -8110,6 +8280,40 @@ static bool test_shadow_cascade_dense_matches(Budget *budget)
     return ok && budget->current == baseline;
 }
 
+/* Slotted boxes move with the boxes of the shadow tree that holds them:
+   here two boxes settle once their containing block's height is known. */
+static bool test_slotted_boxes_follow_shadow_boxes(Budget *budget)
+{
+    size_t baseline = budget->current;
+    static NavigationSession navigation;
+    bool ok = constructed_sheet_open(&navigation, budget,
+        "<style>body{margin:0}x-t{display:block;width:100px}"
+        "p{margin:0;height:9px}i{display:block;height:100%}</style>"
+        "<x-t id=host><i id=image slot=a></i>"
+        "<div id=text slot=t><p></p><p></p></div></x-t>");
+    ok = ok && constructed_sheet_step(&navigation,
+        "(()=>{const host=document.getElementById('host');"
+        "host.attachShadow({mode:'open'}).innerHTML="
+        "'<style>.o{position:relative;padding-top:140%;overflow:hidden}"
+        ".w{position:absolute;top:0;left:0;right:0;bottom:0}"
+        ".g{position:absolute;bottom:0;width:100%;height:100%}"
+        "::slotted(div){position:absolute;bottom:0;width:100%}</style>"
+        "<div class=o><div class=w><slot name=a></slot><div class=g>"
+        "<slot name=t></slot></div></div></div>';"
+        "globalThis.pocSummary='SLOTTED-READY'})()", "SLOTTED-READY");
+    ok = ok && script_runtime_evaluate_diagnostic(navigation.page.runtime,
+        "globalThis.pocSummary=['image','text'].map(id=>{"
+        "const r=document.getElementById(id).getBoundingClientRect(),"
+        "h=document.getElementById('host').getBoundingClientRect();"
+        "return (r.top-h.top)+'+'+r.height}).join()",
+        "<slotted-boxes>", &navigation.page.script_result)
+        && strcmp(navigation.page.script_result.summary, "0+140,122+18") == 0;
+    if (!ok) fprintf(stderr, "slotted boxes: %s\n",
+                     navigation.page.script_result.summary);
+    constructed_sheet_close(&navigation);
+    return ok && budget->current == baseline;
+}
+
 /* For important declarations the inner context wins, and context comes before
    element-attached styles, so an element's own :host or its parent's
    ::slotted() beats its inline !important. A rule of the element's own tree
@@ -8860,12 +9064,15 @@ static bool test_constructed_sheet_scope_moves(Budget *budget)
                 (unsigned) b);
         ok = false;
     }
-    /* Adopted by the document too, it applies everywhere. */
+    /* Adopted by the document too, it still does not reach into a tree
+       that has not adopted it. */
     ok = ok && data_attribute_step_matches_full(&navigation,
         "document.adoptedStyleSheets=[scoped]", NULL);
     a = late_init_text_color(&navigation.page.layout, "PARTA");
-    if (ok && a != 0x0000ff) {
-        fprintf(stderr, "scope document: a=%06x\n", (unsigned) a);
+    b = late_init_text_color(&navigation.page.layout, "PARTB");
+    if (ok && (a != 0x000000 || b != 0x0000ff)) {
+        fprintf(stderr, "scope document: a=%06x b=%06x\n", (unsigned) a,
+                (unsigned) b);
         ok = false;
     }
     /* None of it reparsed the sheet. The data_attribute steps run a
@@ -8880,6 +9087,50 @@ static bool test_constructed_sheet_scope_moves(Budget *budget)
     return ok && budget->current == baseline;
 }
 
+/* The page's rules stop at a shadow tree, and slot[name]::slotted() reaches
+   the children of that slot only. */
+static bool test_shadow_tree_isolation(Budget *budget)
+{
+    size_t baseline = budget->current;
+    static NavigationSession navigation;
+    bool ok = constructed_sheet_open(&navigation, budget,
+        "<style>.part,i{color:#ff0000}*{--tone:#ff0000}</style>"
+        "<i>PAGE</i><x-host id=a><i slot=one>ONE</i><u slot=two>TWO</u>"
+        "<u>REST</u></x-host><x-host id=b></x-host>");
+    ok = ok && constructed_sheet_step(&navigation,
+        "(()=>{const r=document.getElementById('a')"
+        ".attachShadow({mode:'open'});r.innerHTML='<style>"
+        "slot[name=\"two\"]::slotted(*){color:#00ff00}"
+        "slot:not([name])::slotted(*){color:#0000ff}</style>"
+        "<slot name=one></slot><slot name=two></slot><slot></slot>"
+        "<p class=part>IN<i>NER</i></p>"
+        "<p style=\"color:var(--tone,#112233)\">TONE</p>"
+        "<x-in id=n></x-in>';"
+        /* An inner component's own sheet still reaches its host. */
+        "const s=new CSSStyleSheet();s.replaceSync(':host{color:#445566}');"
+        "const n=r.getElementById('n').attachShadow({mode:'open'});"
+        "n.innerHTML='<b>NEST</b>';n.adoptedStyleSheets=[s];"
+        "document.getElementById('b').attachShadow({mode:'open'}).innerHTML="
+        "'<i class=part>PLAIN</i>';globalThis.pocSummary='ISOLATED'})()",
+        "ISOLATED");
+    static const struct { const char *text; uint32_t color; } expected[] = {
+        {"PAGE", 0xff0000}, {"ONE", 0xff0000}, {"TWO", 0x00ff00},
+        {"REST", 0x0000ff}, {"IN", 0x000000}, {"NER", 0x000000},
+        {"TONE", 0xff0000}, {"NEST", 0x445566}, {"PLAIN", 0x000000}
+    };
+    for (size_t i = 0; ok && i < sizeof(expected) / sizeof(expected[0]); i++) {
+        uint32_t color = late_init_text_color(&navigation.page.layout,
+                                              expected[i].text);
+        if (color != expected[i].color) {
+            fprintf(stderr, "shadow isolation: %s=%06x\n", expected[i].text,
+                    (unsigned) color);
+            ok = false;
+        }
+    }
+    constructed_sheet_close(&navigation);
+    return ok && budget->current == baseline;
+}
+
 /* A full stylesheet rebuild replays an adopted sheet's cached parsed form
    instead of reparsing its text (container scopes included); the form is
    kept from the second parse on, a text change drops it, and teardown
@@ -8889,7 +9140,8 @@ static bool test_constructed_sheet_parse_cache(Budget *budget)
     size_t baseline = budget->current;
     static NavigationSession navigation;
     bool ok = constructed_sheet_open(&navigation, budget,
-        "<style id=own>.own{color:#ff0000}</style><p class=own>OWN</p>"
+        "<style id=own>@layer a{b{top:0}}.own{color:#ff0000}</style>"
+        "<p class=own>OWN</p>"
         "<p class=cached>CACHED</p><p class=after>AFTER</p>");
     ok = ok && constructed_sheet_step(&navigation,
         "(()=>{let css='.cached{color:#0000ff}';"
@@ -8905,15 +9157,15 @@ static bool test_constructed_sheet_parse_cache(Budget *budget)
     size_t full_before_noop = navigation.performance.full_relayouts;
     ok = ok && constructed_sheet_step(&navigation,
         "document.getElementById('own').textContent="
-        "'.own{color:#ff0000}';globalThis.pocSummary='NOOP'", "NOOP");
+        "'@layer a{b{top:0}}.own{color:#ff0000}';globalThis.pocSummary='NOOP'", "NOOP");
     ok = ok && navigation.performance.full_relayouts == full_before_noop;
-    /* Parsed once, nothing is cached; an actual document <style> change
+    /* Parsed once, nothing is cached; a layered document <style> change
        rebuilds the whole sheet, the second parse, which keeps the form. */
     bool uncached = document_constructed_sheet_cache_bytes(
         &navigation.page.document) == 0;
     ok = ok && constructed_sheet_step(&navigation,
         "document.getElementById('own').textContent="
-        "'.own{color:#fe0000}';globalThis.pocSummary='FIRST'", "FIRST");
+        "'@layer a{b{top:0}}.own{color:#fe0000}';globalThis.pocSummary='FIRST'", "FIRST");
     size_t cached_bytes = document_constructed_sheet_cache_bytes(
         &navigation.page.document);
     if (ok && (!uncached || cached_bytes == 0
@@ -8927,7 +9179,7 @@ static bool test_constructed_sheet_parse_cache(Budget *budget)
     uint64_t css_before = tilefinch_work_tally.css_bytes;
     ok = ok && constructed_sheet_step(&navigation,
         "document.getElementById('own').textContent="
-        "'.own{color:#ff00ff}';globalThis.pocSummary='REBUILD'", "REBUILD");
+        "'@layer a{b{top:0}}.own{color:#ff00ff}';globalThis.pocSummary='REBUILD'", "REBUILD");
     uint64_t rebuilt = tilefinch_work_tally.css_bytes - css_before;
     if (ok && (navigation.performance.full_relayouts == full
                || rebuilt >= 1000u
@@ -8948,7 +9200,7 @@ static bool test_constructed_sheet_parse_cache(Budget *budget)
     /* New text: the stale form is dropped and the sheet parsed again. */
     ok = ok && constructed_sheet_step(&navigation,
         "cachedSheet.replaceSync(cachedCss.replace('#0000ff','#00ffff'));"
-        "document.getElementById('own').textContent='.own{color:#ff0000}';"
+        "document.getElementById('own').textContent='@layer a{b{top:0}}.own{color:#ff0000}';"
         "globalThis.pocSummary='REPARSE'", "REPARSE");
     if (ok && late_init_text_color(&navigation.page.layout, "CACHED")
                   != 0x00ffff) {
@@ -9028,7 +9280,8 @@ static bool test_constructed_sheet_custom_index_scoping(Budget *budget)
         ".attachShadow({mode:'open'});"
         "root.innerHTML='<p class=lit>INNER</p>';"
         "let css='';for(let i=0;i<200;i++)css+='.lit{--tone:#00ff00}';"
-        "css+='.lit{--tone:#0000ff}';const s=new CSSStyleSheet();"
+        "css+='.lit{--tone:#0000ff;color:var(--tone)}';"
+        "const s=new CSSStyleSheet();"
         "s.replaceSync(css);root.adoptedStyleSheets=[s];"
         "globalThis.pocSummary='CUSTOM'})()", "CUSTOM");
     size_t before = navigation.page.stylesheet.variable_rule_candidates;
@@ -9668,8 +9921,10 @@ static int test_stroke_interior_work(void)
         }
     }
     /* Oracle captured from the original per-pixel implementation, covering
-       clipped boxes, per-corner radii, dashes, dots and a filled thick border. */
-    CHECK(fingerprint == UINT64_C(6155321901793420611));
+       clipped boxes, per-corner radii, dashes, dots and a filled thick border;
+       recaptured when solid colors began rounding to the nearest code and
+       when dashes took other browsers' lengths. */
+    CHECK(fingerprint == UINT64_C(4151369672144451651));
     DrawCommand command = {
         .x = -1, .y = -1, .width = 482, .height = 274,
         .color = 0xb32165u, .opacity_scale = 26,

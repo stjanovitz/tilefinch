@@ -305,6 +305,57 @@ static int test_import_map_resolution(void)
     return 0;
 }
 
+/* Import attributes: `type: "json"` reads a data: URL as JSON, and anything
+   else fails rather than run the file as a script. The JSON counts against
+   the page's script limit like any source. */
+static int test_import_attributes(void)
+{
+    static const struct { const char *url, *with, *want; } cases[] = {
+        {"data:application/json,{\"a\":5}", "type:'json'", "{\"a\":5}"},
+        {"data:application/json,\"'+'a'.repeat(900)+'\"", "type:'json'",
+         "RangeError"},
+        {"data:text/javascript,export default 7", "", "7"},
+        {"data:text/javascript,export default 7", "type:'json'", "TypeError"},
+        {"data:text/javascript,export default 7", "type:'css'", "TypeError"},
+        {"data:text/javascript,export default 7", "other:'json'", "TypeError"},
+        {"https://mod.test/a.js", "type:'json'", "TypeError"},
+        {"https://mod.test/a.js", "type:'css'", "TypeError"},
+        {"https://mod.test/a.js", "", "7"},
+    };
+    size_t failures = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        ModuleFixture fixture;
+        CHECK(script_page_fixture_open(&fixture, "<script></script>", 0));
+        fixture.options.maximum_scripts = 8;
+        fixture.options.maximum_script_bytes = 1536;
+        fixture.options.maximum_script_file_bytes = 1024;
+        ModuleMap map = {0};
+        CHECK(module_map_add(&map, "https://mod.test/a.js",
+                  "https://mod.test/a.js", copy_text("export default 7", 16)));
+        char root[512];
+        snprintf(root, sizeof(root), "import('data:application/json,\"'"
+                 "+'b'.repeat(700)+'\"',{with:{type:'json'}}).then(()=>"
+                 "import('%s',{with:{%s}})).then("
+                 "m=>{globalThis.pocSummary=JSON.stringify(m.default)},"
+                 "e=>{globalThis.pocSummary=e.name})", cases[i].url,
+                 cases[i].with);
+        ScriptResult result;
+        ScriptRuntime *runtime = NULL;
+        CHECK(run_root(&fixture, &map, root, &runtime, &result));
+        CHECK(runtime != NULL);
+        if (strcmp(result.summary, cases[i].want) != 0) {
+            fprintf(stderr, "import attributes %zu: %s, want %s\n", i,
+                    result.summary, cases[i].want);
+            failures++;
+        }
+        script_runtime_destroy(runtime);
+        module_map_free(&map);
+        CHECK(fixture_close(&fixture));
+    }
+    CHECK(failures == 0);
+    return 0;
+}
+
 /* An import map key may be an absolute URL of a scheme the fetcher does not
    know (chatgpt.com starts its client with import("web-mobile:entry")). It
    maps like any other key, from a static import and from import(); an
@@ -1739,6 +1790,7 @@ int main(void)
     char private_root[] = "module-bytecode-tests-XXXXXX";
     CHECK(mkdtemp(private_root) != NULL && chdir(private_root) == 0);
     CHECK(test_import_map_resolution() == 0);
+    CHECK(test_import_attributes() == 0);
     CHECK(test_import_map_custom_scheme_key() == 0);
     CHECK(test_import_map_parser_inserted_only() == 0);
     CHECK(test_module_allocation_refusal_recovery() == 0);

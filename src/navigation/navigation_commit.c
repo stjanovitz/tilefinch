@@ -1758,6 +1758,8 @@ static TILEFINCH_OUT_OF_LINE bool commit_style(NavigationSession *session,
                                 session->page.document.noscript_images;
                             sheet->font_text_pages =
                                 session->page.document.font_text_pages;
+                            sheet->font_primary_page =
+                                session->page.document.font_primary_page;
                             if (head_inputs != 0)
                                 memcpy(prefix, inputs,
                                        head_inputs * sizeof(*prefix));
@@ -2223,7 +2225,8 @@ static TILEFINCH_OUT_OF_LINE bool commit_post_script_style(NavigationSession *se
                     ? fingerprint_finished - fingerprint_started : 0;
             rebuild_stylesheet = !fingerprinted
                 || post_script_fingerprint
-                   != txn->adopted_stylesheet_fingerprint;
+                   != txn->adopted_stylesheet_fingerprint
+                || !navigation_style_sources_held(session);
             if (!rebuild_stylesheet) {
                 session->performance.blocking_stylesheet_final_reuses++;
             }
@@ -2272,8 +2275,25 @@ static TILEFINCH_OUT_OF_LINE bool commit_post_script_style(NavigationSession *se
             session->page.document.node_count);
 }
 
+/* What the stylesheet load and error handlers changed after the page's
+   styles settled (navigation_dispatch_stylesheet_events). The records stay
+   pending for the relayout that owes their resource work, but the commit's
+   image walk and first layout read the kept styles, and attaching that
+   layout retires the handlers' relayout request as covered. */
+static void commit_settle_handler_changes(NavigationSession *session)
+{
+    if (session->page.runtime == NULL) return;
+    ScriptMutationJournal *pending =
+        script_runtime_pending_journal(session->page.runtime);
+    if (pending == NULL
+        /* Refused, not empty: anything may have changed. */
+        ? script_runtime_has_pending_resource_mutations(session->page.runtime)
+        : pending->count != 0 || pending->overflowed)
+        navigation_prepare_layout_reuse(session, pending, false, NULL);
+}
+
 /* Final style: load late external sheets and their events, add user CSS,
-   apply the static-script fallback, and prepare Reader candidates when
+   settle the layout cache with what those handlers changed, apply the static-script fallback, and prepare Reader candidates when
    needed. */
 static TILEFINCH_OUT_OF_LINE bool commit_final_style(NavigationSession *session,
                                                      NavigationCommitTxn *txn)
@@ -2340,6 +2360,7 @@ static TILEFINCH_OUT_OF_LINE bool commit_final_style(NavigationSession *session,
                  "user stylesheet exceeded its budget");
         return false;
     }
+    commit_settle_handler_changes(session);
     session->performance.style_us += navigation_record_slice(
         session, NAVIGATION_SLICE_STYLE, phase_started,
         session->page.stylesheet.count);

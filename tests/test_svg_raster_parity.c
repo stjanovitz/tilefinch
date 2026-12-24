@@ -22,6 +22,7 @@
    --time FILE.svg... reports where decode time goes on this host. */
 #include "tilefinch_test_common.h"
 #include "../src/image_svg_decode_internal.h"
+#include "../src/tilefinch_test_faults.h"
 
 #include <errno.h>
 #include <sys/stat.h>
@@ -261,6 +262,262 @@ static int time_decodes(Budget *budget, char **files, int count)
     return 0;
 }
 
+static bool defer_always(void *opaque, int width, int height)
+{
+    (void) opaque; (void) width; (void) height;
+    return true;
+}
+
+/* An <image> holding a PNG: placed, fitted, clipped and layered as a shape,
+   whichever way the document is decoded. */
+static int check_svg_raster_image(Budget *budget)
+{
+    /* A 2x2 PNG: opaque red and green over blue and nothing. */
+    static const char png[] =
+        "data:image/png;base64,"
+        "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAE0lEQVR42mP4"
+        "z8DwHwyBNIhgAAA/0gX7f+ZqKwAAAABJRU5ErkJggg==";
+    static const uint32_t red = 0xffff0000u, green = 0xff00ff00u,
+        blue = 0xff0000ffu, black = 0xff000000u, none = 0;
+    /* Each picture is 40x40; %s is the PNG's address. */
+    static const struct {
+        const char *markup;
+        struct { int x, y; uint32_t colour; } points[4];
+    } cases[] = {
+        {"<image width='40' height='40' href='%s'/>",
+         {{2, 2, red}, {37, 2, green}, {2, 37, blue}, {37, 37, none}}},
+        /* None of the paint around it, and over what comes before. */
+        {"<g fill='#fff' stroke='#fff' stroke-width='9'><rect width='40' "
+         "height='40' fill='#000' stroke='none'/><image width='40' "
+         "height='40' xlink:href='%s'/></g>",
+         {{2, 2, red}, {37, 2, green}, {2, 37, blue}, {37, 37, black}}},
+        {"<image width='40' height='20' href='%s'/>",
+         {{2, 2, none}, {11, 1, red}, {28, 1, green}, {37, 2, none}}},
+        {"<image width='40' height='20' preserveAspectRatio='xMaxYMid' "
+         "href='%s'/>",
+         {{11, 1, none}, {21, 1, red}, {38, 1, green}, {21, 18, blue}}},
+        {"<image width='40' height='20' preserveAspectRatio='xMidYMin slice' "
+         "href='%s'/>",
+         {{2, 2, red}, {37, 2, green}, {2, 25, none}, {37, 25, none}}},
+        {"<image width='40' height='20' preserveAspectRatio='none' "
+         "href='%s'/>",
+         {{2, 1, red}, {37, 1, green}, {2, 18, blue}, {37, 18, none}}},
+        {"<image width='40' height='40' transform='rotate(90 20 20)' "
+         "href='%s'/>",
+         {{2, 2, blue}, {37, 2, red}, {2, 37, none}, {37, 37, green}}},
+        /* Its own size where it gives none. */
+        {"<g transform='scale(10)'><image href='%s'/></g>",
+         {{1, 1, red}, {18, 1, green}, {1, 18, blue}, {30, 1, none}}},
+        /* White and nearly nothing, averaged into one pixel: still white. */
+        {"<image width='1' height='1' href='data:image/png;base64,"
+         "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR42mP4"
+         "DwUMQMzIAAQAgJYK9xCiiU8AAAAASUVORK5CYII='/>",
+         {{0, 0, 0x7fffffffu}, {1, 0, none}, {0, 1, none}, {9, 9, none}}},
+        {"<clipPath id='c'><rect width='20' height='40'/></clipPath>"
+         "<image width='40' height='40' clip-path='url(#c)' href='%s'/>",
+         {{2, 2, red}, {37, 2, none}, {2, 37, blue}, {37, 37, none}}},
+        {"<svg x='20' y='20' width='10' height='10' viewBox='0 0 1 1'>"
+         "<image width='2' height='2' href='%s'/></svg>",
+         {{21, 21, red}, {35, 21, none}, {21, 35, none}, {2, 2, none}}},
+        /* Not artwork, or not shown. */
+        {"<defs><image width='40' height='40' href='%s'/></defs>",
+         {{2, 2, none}, {37, 2, none}, {2, 37, none}, {37, 37, none}}},
+        {"<pattern id='p'><rect width='9' height='9'/><image width='40' height='40' href='%s'/>"
+         "</pattern><rect x='30' width='10' height='10' fill='#00f'/>",
+         {{2, 2, none}, {37, 2, blue}, {2, 37, none}, {37, 37, none}}},
+        {"<g visibility='hidden'><image width='40' height='40' href='%s'/>"
+         "<rect style='visibility:visible' x='30' width='10' height='10' "
+         "fill='#00f'/><rect width='9' height='9'/></g>",
+         {{2, 2, none}, {37, 2, blue}, {2, 37, none}, {37, 37, none}}},
+        {"<image width='0' height='40' href='%s'/>"
+         "<image width='40' height='40' transform='scale(0)' href='%1$s'/>"
+         "<image width='40' height='40' href='data:image/png;base64,iVBO'/>",
+         {{2, 2, none}, {37, 2, none}, {2, 37, none}, {37, 37, none}}},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char svg[4096];
+        size_t used = (size_t) snprintf(svg, sizeof(svg),
+            "<svg xmlns='http://www.w3.org/2000/svg' "
+            "xmlns:xlink='http://www.w3.org/1999/xlink' width='40' "
+            "height='40'>");
+        for (const char *c = cases[i].markup; *c != '\0';) {
+            CHECK(used + sizeof(png) + 8u < sizeof(svg));
+            size_t skip = strncmp(c, "%s", 2) == 0 ? 2
+                : strncmp(c, "%1$s", 4) == 0 ? 4 : 0;
+            if (skip != 0) {
+                memcpy(svg + used, png, sizeof(png) - 1u);
+                used += sizeof(png) - 1u;
+                c += skip;
+            } else svg[used++] = *c++;
+        }
+        memcpy(svg + used, "</svg>", 7);
+        used += 6;
+        size_t before = budget->current;
+        /* The kept parse draws the same picture as the one-step decode. */
+        int w = 40, h = 40;
+        unsigned char *px = image_svg_decode(svg, used, budget, 4u * MIB,
+                                             &w, &h);
+        CHECK(px != NULL && w == 40 && h == 40);
+        for (unsigned n = 0; n < 4; n++) {
+            const unsigned char *at = px + (cases[i].points[n].y * 40
+                                            + cases[i].points[n].x) * 4;
+            uint32_t colour = cases[i].points[n].colour;
+            if (at[3] != colour >> 24
+                || (colour != 0
+                    && (at[0] != (colour >> 16 & 255u)
+                        || at[1] != (colour >> 8 & 255u)
+                        || at[2] != (colour & 255u)))) {
+                fprintf(stderr, "picture %zu at %d,%d: %u %u %u %u\n", i,
+                        cases[i].points[n].x, cases[i].points[n].y,
+                        at[0], at[1], at[2], at[3]);
+                return 1;
+            }
+        }
+        bool limited = false, deferred = false;
+        ImageSvgParse *parse = NULL;
+        ImageSvgLimit limit;
+        w = h = 0;
+        CHECK(image_svg_decode_deferrable(svg, used, budget, 4u * MIB, &w, &h,
+                  NULL, NULL, defer_always, NULL, NULL, NULL, &limited,
+                  &deferred, 4u * MIB, &parse, &limit) == NULL);
+        CHECK(deferred && parse != NULL);
+        tilefinch_test_faults()->image_decode_busy = true;
+        bool waits = image_svg_parse_waits(parse);
+        w = h = 40;
+        unsigned char *busy = image_svg_decode_deferrable(svg, used, budget,
+            4u * MIB, &w, &h, NULL, NULL, NULL, NULL, NULL, NULL, &limited,
+            NULL, 0, NULL, &limit);
+        if (busy == NULL)
+            CHECK(waits && limited && limit.reason == IMAGE_SVG_LIMIT_BUSY);
+        else CHECK(memcmp(px, busy, 40u * 40u * 4u) == 0);
+        budget_free(budget, busy);
+        CHECK(waits
+              == (strstr(cases[i].markup, "defs>") == NULL
+                  && strstr(cases[i].markup, "pattern") == NULL));
+        tilefinch_test_faults()->image_decode_busy = false;
+        w = h = 40;
+        unsigned char *again = image_svg_parse_rasterize(parse, 4u * MIB,
+                                                         &w, &h);
+        CHECK(again != NULL && memcmp(px, again, 40u * 40u * 4u) == 0);
+        budget_free(budget, again);
+        budget_free(budget, px);
+        CHECK(budget->current == before);
+    }
+    return 0;
+}
+
+/* What the patched NanoSVG gets right: an empty element, and an edge that
+   begins past the right border entering where it crosses it. The
+   square's corner at the bottom stays inside, its empty corner outside. */
+static int check_svg_edges_past_border(Budget *budget)
+{
+    /* An empty element without attributes closes itself. */
+    static const char empty[] =
+        "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'>"
+        "<defs/><g/><g fill='#f00'><g/><rect width='8' height='8'/></g></svg>";
+    int side = 8, other = 8;
+    unsigned char *square = image_svg_decode(empty, sizeof(empty) - 1u,
+                                             budget, MIB, &side, &other);
+    CHECK(square != NULL && square[0] == 255 && square[3] == 255);
+    budget_free(budget, square);
+    /* Without a viewBox, percentages refer to the picture's own size. */
+    static const char share[] =
+        "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'>"
+        "<rect x='50%' width='50%' height='100%'/></svg>";
+    side = other = 8;
+    square = image_svg_decode(share, sizeof(share) - 1u, budget, MIB, &side,
+                              &other);
+    CHECK(square != NULL && square[(7 * 8 + 3) * 4 + 3] == 0
+          && square[(7 * 8 + 4) * 4 + 3] == 255
+          && square[(7 * 8 + 7) * 4 + 3] == 255);
+    budget_free(budget, square);
+    static const char svg[] =
+        "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='80'>"
+        "<rect width='60' height='45' transform='translate(40 5) "
+        "rotate(35)'/></svg>";
+    int w = 80, h = 80;
+    unsigned char *px = image_svg_decode(svg, sizeof(svg) - 1u, budget,
+                                         4u * MIB, &w, &h);
+    CHECK(px != NULL);
+    CHECK(px[(60 * 80 + 66) * 4 + 3] == 255);
+    CHECK(px[(50 * 80 + 74) * 4 + 3] == 255);
+    CHECK(px[(70 * 80 + 74) * 4 + 3] == 0);
+    budget_free(budget, px);
+    return 0;
+}
+
+/* An <image> holding SVG markup is a document of its own: it takes none of
+   the paint around it, and nothing it leaves open or closes too often
+   changes what follows. */
+static int check_svg_embedded_image(Budget *budget)
+{
+    static const struct {
+        const char *markup;
+        /* Whether the image's own square is painted. */
+        bool drawn;
+    } cases[] = {
+        {"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'>"
+         "<path d='M0 0h10v10H0z'/></svg>", true},
+        /* No viewBox: scaled from its own size. */
+        {"<svg width='100' height='100'><rect width='100' height='100'/>"
+         "</svg>", true},
+        {"<svg viewBox='0 0 10 10'><g fill='#000'><g transform='scale(9)'>"
+         "<rect width='10' height='10'/><text x='1'>", true},
+        {"<svg viewBox='0 0 10 10'><rect width='10' height='10'/></g></g>"
+         "</svg></svg></svg></g>", true},
+        /* Not an SVG document. */
+        {"<rect width='10' height='10'/>", false},
+        {"<g><rect width='10' height='10'/></g>", false},
+        {"<g><rect width='10' height='10'/></g>"
+         "<svg viewBox='0 0 10 10'></svg>", false},
+        /* One root: what follows it is not part of the picture. */
+        {"<svg viewBox='0 0 10 10'></svg>"
+         "<svg viewBox='0 0 10 10'><rect width='10' height='10'/></svg>",
+         false},
+        {"", false},
+        {"<svg", false},
+        {"<svg viewBox='0 0 0 0'><rect width='10' height='10'/></svg>", false},
+        /* One level only. */
+        {"<svg viewBox='0 0 10 10'><image width='10' height='10' "
+         "href=\"data:image/svg+xml,%3Csvg viewBox='0 0 1 1'%3E%3Crect "
+         "width='1' height='1'/%3E%3C/svg%3E\"/></svg>", false},
+        /* An unfinished clip fails the picture rather than leaking. */
+        {"<svg viewBox='0 0 10 10'><clipPath id='c'><rect width='4'", false},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char encoded[2048] = "", svg[4096];
+        size_t used = 0;
+        for (const char *c = cases[i].markup; *c != '\0'; c++)
+            used += (size_t) snprintf(encoded + used, sizeof(encoded) - used,
+                                      "%%%02X", (unsigned char) *c);
+        int length = snprintf(svg, sizeof(svg),
+            "<svg xmlns='http://www.w3.org/2000/svg' width='60' height='20'>"
+            "<g fill='#f00'><image x='0' y='0' width='20' height='20' "
+            "href='data:image/svg+xml,%s'/>"
+            "<rect x='40' width='20' height='20'/></g></svg>", encoded);
+        CHECK(length > 0 && (size_t) length < sizeof(svg));
+        int w = 60, h = 20;
+        unsigned char *px = image_svg_decode(
+            svg, (size_t) length, budget, 4u * MIB, &w, &h);
+        if (px != NULL) {
+            const unsigned char *image = px + (10 * 60 + 10) * 4;
+            const unsigned char *after = px + (10 * 60 + 50) * 4;
+            CHECK(w == 60 && h == 20);
+            CHECK((image[3] == 255) == cases[i].drawn);
+            for (size_t at = 0; !cases[i].drawn && at < 400u; at++)
+                CHECK(px[(at / 20u * 60u + at % 20u) * 4u + 3u] == 0);
+            CHECK(image[0] == 0);
+            CHECK(after[0] == 255 && after[1] == 0 && after[3] == 255);
+            CHECK(px[(10 * 60 + 30) * 4 + 3] == 0);
+            budget_free(budget, px);
+        } else {
+            CHECK(!cases[i].drawn);
+        }
+        CHECK(budget->current == 0u);
+    }
+    return 0;
+}
+
 static int check_svg_text_tspan_and_order(Budget *budget)
 {
     /* 1. Nested <tspan> preserves its own fill color and advances horizontally
@@ -290,6 +547,20 @@ static int check_svg_text_tspan_and_order(Budget *budget)
     }
     budget_free(budget, px);
     CHECK(red_count > 10 && blue_count > 10 && red_max_x < blue_min_x);
+    CHECK(budget->current == 0u);
+
+    /* A textLength no picture could hold keeps the first letter. */
+    static const char spread_svg[] =
+        "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='32'>"
+        "<text x='4' y='24' font-size='18' textLength='1e30'>ABC</text></svg>";
+    w = 80; h = 32;
+    px = image_svg_decode(
+        spread_svg, sizeof(spread_svg) - 1u, budget, 4u * MIB, &w, &h);
+    CHECK(px != NULL && w == 80 && h == 32);
+    int inked = 0;
+    for (int i = 0; i < w * h; i++) inked += px[i * 4 + 3] > 200;
+    budget_free(budget, px);
+    CHECK(inked > 10);
     CHECK(budget->current == 0u);
 
     /* 2. Document painting order: an opaque rect AFTER <text> covers the text,
@@ -349,6 +620,9 @@ int main(int argc, char **argv)
         return time_decodes(&budget, argv + 2, argc - 2);
     CHECK(argc == 1);
     CHECK(check_repository_fixtures(&budget, false) == 0);
+    CHECK(check_svg_embedded_image(&budget) == 0);
+    CHECK(check_svg_raster_image(&budget) == 0);
+    CHECK(check_svg_edges_past_border(&budget) == 0);
     CHECK(check_svg_text_tspan_and_order(&budget) == 0);
     puts("SVG raster parity passed");
     return 0;
