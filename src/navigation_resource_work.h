@@ -3,6 +3,10 @@
 
 #include "tilefinch/navigation.h"
 
+/* No-fail shell adoption after damage publication, before script notification. */
+void navigation_commit_presentation(NavigationSession *, NavigationUserCssTransaction *,
+                                    void (*adopt_shell)(void *), void *opaque);
+
 #ifdef TILEFINCH_HOST_VIEWS
 NavigationUserCssTransaction *navigation_resize_begin(NavigationSession *, int width, int height);
 #endif

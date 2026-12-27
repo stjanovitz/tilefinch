@@ -3,7 +3,7 @@
    their clips and their text; the rasterizer's coverage of that rectangle is
    painted from the picture. The picture is decoded when its rectangle is
    reached and released after it, so only one is held at a time. */
-#define SVG_RASTER_LIMIT 64u
+#define SVG_RASTER_LIMIT 1024u
 #define SVG_RASTER_SOURCE_LIMIT (1024u * 1024u)
 #define SVG_RASTER_PIXEL_LIMIT (1024u * 1024u)
 /* Samples along one side of a device pixel of a reduced picture. */
@@ -309,6 +309,17 @@ static void svg_raster_add(uint32_t sum[4], int x, int y, uint32_t weight)
     sum[3] += alpha;
 }
 
+static inline int svg_fast_floor(float v)
+{
+    int i = (int) v;
+    return (float) i > v ? i - 1 : i;
+}
+
+static inline uint32_t svg_div255_round(uint32_t v)
+{
+    return ((v + 128u) * 257u) >> 16;
+}
+
 /* The picture under one device pixel, premultiplied and scaled by the
    returned total weight; the colours by a further 255. */
 static uint32_t svg_raster_sample(float x, float y, uint32_t sum[4])
@@ -322,7 +333,7 @@ static uint32_t svg_raster_sample(float x, float y, uint32_t sum[4])
         if (!svg_raster_inside(u, v)) return 1;
         u -= 0.5f;
         v -= 0.5f;
-        int left = (int) floorf(u), top = (int) floorf(v);
+        int left = svg_fast_floor(u), top = svg_fast_floor(v);
         uint32_t right = (uint32_t) ((u - (float) left) * 256.0f);
         uint32_t below = (uint32_t) ((v - (float) top) * 256.0f);
         svg_raster_add(sum, left, top, (256u - right) * (256u - below));
@@ -334,15 +345,24 @@ static uint32_t svg_raster_sample(float x, float y, uint32_t sum[4])
             svg_raster_add(sum, left + 1, top + 1, right * below);
         return 65536u;
     }
+    float inv_across = 1.0f / (float) across;
+    float inv_down = 1.0f / (float) down;
+    float start_x = x - 0.5f + 0.5f * inv_across;
+    float start_y = y - 0.5f + 0.5f * inv_down;
+    float row_u = paint->u[0] * start_x + paint->u[1] * start_y + paint->u[2];
+    float row_v = paint->v[0] * start_x + paint->v[1] * start_y + paint->v[2];
+    float du_i = paint->u[0] * inv_across, dv_i = paint->v[0] * inv_across;
+    float du_j = paint->u[1] * inv_down, dv_j = paint->v[1] * inv_down;
     for (int j = 0; j < down; j++) {
-        float at_y = y - 0.5f + ((float) j + 0.5f) / (float) down;
+        float u = row_u, v = row_v;
         for (int i = 0; i < across; i++) {
-            float at_x = x - 0.5f + ((float) i + 0.5f) / (float) across;
-            float u = paint->u[0] * at_x + paint->u[1] * at_y + paint->u[2];
-            float v = paint->v[0] * at_x + paint->v[1] * at_y + paint->v[2];
             if (svg_raster_inside(u, v))
-                svg_raster_add(sum, (int) floorf(u), (int) floorf(v), 1);
+                svg_raster_add(sum, svg_fast_floor(u), svg_fast_floor(v), 1);
+            u += du_i;
+            v += dv_i;
         }
+        row_u += du_j;
+        row_v += dv_j;
     }
     return (uint32_t) (across * down);
 }
@@ -354,23 +374,28 @@ static void svg_raster_row(NSVGrasterizer *r, const unsigned char *coverage,
     if (svg_raster_paint.pixels == NULL) return;
     unsigned char *target = r->bitmap + (size_t) row * (size_t) r->stride
         + (size_t) first * 4u;
+    float fy = (float) row + 0.5f;
     for (int x = first; x <= last; x++, target += 4) {
         uint32_t cover = (uint32_t) nsvg__div255(
             (int) (coverage[x] * svg_raster_paint.opacity));
         if (cover == 0) continue;
         uint32_t sum[4];
-        uint32_t weight = svg_raster_sample((float) x + 0.5f,
-                                            (float) row + 0.5f, sum);
-        uint32_t alpha = (sum[3] / weight * cover + 127u) / 255u;
+        uint32_t weight = svg_raster_sample((float) x + 0.5f, fy, sum);
+        if (sum[3] == 0) continue;
+        uint32_t s3 = weight == 65536u ? (sum[3] >> 16) : (sum[3] / weight);
+        uint32_t alpha = svg_div255_round(s3 * cover);
+        uint32_t inv_alpha = 255u - alpha;
         for (unsigned i = 0; i < 3; i++) {
-            uint32_t colour = (sum[i] / weight * cover + 32512u) / 65025u;
+            uint32_t si = weight == 65536u ? (sum[i] >> 16) : (sum[i] / weight);
+            uint32_t colour = (uint32_t) (((uint64_t) (si * cover + 32512u)
+                                           * UINT64_C(16909061)) >> 40);
             /* Rounding must not take a premultiplied colour past its alpha:
                undoing that would wrap. */
             if (colour > alpha) colour = alpha;
-            colour += (target[i] * (255u - alpha) + 127u) / 255u;
+            colour += svg_div255_round(target[i] * inv_alpha);
             target[i] = (unsigned char) (colour > 255u ? 255u : colour);
         }
         target[3] = (unsigned char) (alpha
-            + (target[3] * (255u - alpha) + 127u) / 255u);
+            + svg_div255_round(target[3] * inv_alpha));
     }
 }

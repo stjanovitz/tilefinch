@@ -5,6 +5,7 @@
    (src/style_sheet/style_sheet_private.h). */
 
 #include "style_sheet_private.h"
+#include "style_animations.h"
 #include "cache_verify.h"
 
 #define STYLE_VARIABLE_CACHE_DEFAULT_ENTRIES 512u
@@ -439,7 +440,8 @@ bool style_selector_cooperation_cancelled(const Stylesheet *sheet)
 char *stylesheet_reserve_text(Stylesheet *sheet, size_t length)
 {
     if (sheet == NULL || sheet->budget == NULL
-        || length >= STYLE_SELECTOR_CHUNK_MAX_BYTES) return NULL;
+        || length > STYLE_CUSTOM_NAME_CAPACITY + STYLE_CUSTOM_VALUE_CAPACITY)
+        return NULL;
     size_t required = length + 1u;
     StyleTextChunk *chunk = sheet->selector_chunks_tail;
     if (chunk == NULL || required > chunk->capacity - chunk->used) {
@@ -449,11 +451,11 @@ char *stylesheet_reserve_text(Stylesheet *sheet, size_t length)
         if (chunk != NULL && capacity < STYLE_SELECTOR_CHUNK_MAX_BYTES) {
             capacity *= 2u;
         }
-        while (capacity < required) {
-            if (capacity > SIZE_MAX / 2u) return NULL;
-            capacity *= 2u;
-        }
-        if (capacity > SIZE_MAX - sizeof(*chunk)) return NULL;
+        if (capacity > STYLE_SELECTOR_CHUNK_MAX_BYTES)
+            capacity = STYLE_SELECTOR_CHUNK_MAX_BYTES;
+        /* Room behind a long text for the short ones that follow it. */
+        if (capacity < required)
+            capacity = required + STYLE_SELECTOR_CHUNK_MIN_BYTES;
         size_t allocation = sizeof(*chunk) + capacity;
         chunk = budget_malloc(sheet->budget, allocation);
         if (chunk == NULL) return NULL;
@@ -501,7 +503,6 @@ const char *stylesheet_store_selector(Stylesheet *sheet,
                                              const char *text,
                                              size_t length)
 {
-    if (length >= STYLE_SELECTOR_TEXT_CAPACITY) return NULL;
     return stylesheet_store_text(sheet, text, length);
 }
 
@@ -513,9 +514,23 @@ int style_position_try_longhand(const char *name, size_t name_length)
         : 0;
 }
 
+/* The declarations that belong to the element alone, in cascade order: its
+   style attribute, then what its animations add. */
+static const char *element_declarations(const Stylesheet *sheet,
+                                        lxb_dom_node_t *node, unsigned pass,
+                                        size_t *length)
+{
+    *length = 0;
+    if (pass != 0)
+        return style_animation_text(sheet, node, PSEUDO_NONE, length);
+    return sheet != NULL && sheet->block_inline_style_attributes
+            && !document_style_attribute_cssom_authorized(node)
+        ? NULL : document_attribute(node, "style", length);
+}
+
 /* The winning declaration of `name` in the element's style attribute, as
    a span of the attribute text (stable while the DOM is). A value of
-   `limit` bytes or more is ignored, as an oversized rule value is. A
+   STYLE_CUSTOM_VALUE_CAPACITY bytes or more is ignored, as an oversized rule value is. A
    non-NULL alias is a vendor spelling of the same property: either
    spelling counts, and the usual order and importance pick the winner;
    a non-NULL alias_output says whether the alias spelling won.
@@ -523,18 +538,19 @@ int style_position_try_longhand(const char *name, size_t name_length)
 static bool inline_variable_value(const Stylesheet *sheet,
                                   lxb_dom_node_t *node, const char *name,
                                   size_t name_length, const char *alias,
-                                  size_t limit,
                                   const char **value_output,
                                   size_t *length_output,
                                   bool *important_output,
                                   bool *alias_output)
 {
+    int sparse_row = name_length > 1 && name[1] == '-'
+        ? -1 : style_sparse_property_index(name, name_length);
+    bool found = false;
+    bool found_important = false;
+    for (unsigned pass = 0; pass < 2; pass++) {
     size_t length = 0;
-    const char *text = sheet != NULL && sheet->block_inline_style_attributes
-            && !document_style_attribute_cssom_authorized(node)
-        ? NULL : document_attribute(node, "style", &length);
-    if (text == NULL) return false;
-    int anchor_row = style_sparse_anchor_row(name, name_length);
+    const char *text = element_declarations(sheet, node, pass, &length);
+    if (text == NULL) continue;
     if (name_length > 2 && name[0] == '-' && name[1] == '-') {
         bool may_have_custom = false;
         for (size_t i = 0; i < length; i++) {
@@ -544,10 +560,8 @@ static bool inline_variable_value(const Stylesheet *sheet,
                 break;
             }
         }
-        if (!may_have_custom) return false;
+        if (!may_have_custom) continue;
     }
-    bool found = false;
-    bool found_important = false;
     for (size_t at = 0; at < length;) {
         at = skip_css_space_and_comments(text, length, at);
         if (at >= length) break;
@@ -579,7 +593,7 @@ static bool inline_variable_value(const Stylesheet *sheet,
                     && strlen(decoded) == name_length
                     && memcmp(decoded, name, name_length) == 0;
             }
-            int row = anchor_row;
+            int row = sparse_row;
             bool by_alias = false;
             if (!matches && alias != NULL) {
                 matches = span_case_equal(candidate, candidate_length, alias);
@@ -590,18 +604,27 @@ static bool inline_variable_value(const Stylesheet *sheet,
                 if (alias_row >= 0) row = alias_row;
             }
             if (matches && row >= 0
-                && !style_sparse_declaration_valid(row, value, value_length))
+                && !style_sparse_declaration_valid(sheet, row, value,
+                                                   value_length))
                 matches = false;
-            if (matches && value_length < limit
+            /* Validate before a malformed !important can lock out a
+               later longhand, even if this is the first declaration. */
+            if (matches && (found || important) && alias != NULL && strcmp(alias, "font") == 0
+                && !stylesheet_supports_declaration((Stylesheet *) sheet,
+                       candidate, candidate_length, value, value_length))
+                matches = false;
+            if (matches && value_length < STYLE_CUSTOM_VALUE_CAPACITY
                 && (!found || important || !found_important)) {
                 *value_output = value;
                 *length_output = value_length;
-                found = true;
+                /* Leaves the property to the sheets. */
+                found = !span_case_equal(value, value_length, "revert-layer");
                 found_important = important;
                 if (alias_output != NULL) *alias_output = by_alias;
             }
         }
         at = end + (end < length);
+    }
     }
     if (found && important_output != NULL) {
         *important_output = found_important;
@@ -709,42 +732,13 @@ static const StyleRegisteredProperty *stylesheet_registered_property(
     return NULL;
 }
 
-/* A registered <length> initial value must be computationally independent.
-   The bounded math parser validates the expression; this token pass
-   excludes relative units even when cancellation would hide their
-   dependency. */
+/* A registered <length> initial value must be computationally independent:
+   no relative unit, even where cancellation would hide the dependency. */
 static bool registered_initial_length(const char *text, size_t length)
 {
-    for (size_t at = 0; at < length;) {
-        unsigned char c = (unsigned char) text[at];
-        if (isdigit(c) || c == '.') {
-            char *end;
-            (void) strtod(text + at, &end);
-            if (end == text + at) return false;
-            at = (size_t) (end - text);
-        } else if (isalpha(c)) {
-            size_t begin = at++;
-            while (at < length && isalpha((unsigned char) text[at])) at++;
-            size_t n = at - begin;
-            bool allowed = false;
-            static const char *const tokens[] = {
-                "px", "cm", "mm", "q", "in", "pt", "pc",
-                "calc", "min", "max", "clamp"
-            };
-            for (size_t i = 0; i < sizeof(tokens) / sizeof(tokens[0]); i++)
-                if (strlen(tokens[i]) == n
-                    && strncasecmp(text + begin, tokens[i], n) == 0)
-                    allowed = true;
-            if (!allowed) return false;
-        } else at++;
-    }
-    StyleMathParser parser;
-    StyleMathCandidate candidate;
-    int root = -1;
-    return style_math_candidate(NULL, text, length, &parser, &candidate,
-                               &root, 16, 16, 8)
-        && !candidate.has_percent && parser.nodes[root].folded
-        && parser.nodes[root].type == STYLE_MATH_TYPE_LENGTH;
+    double pixels = 0.0;
+    return style_value_relative_units(text, length) == 0
+        && style_math_length(NULL, text, length, NULL, &pixels, NULL);
 }
 
 static bool registered_ident_char(unsigned char c, bool first)
@@ -947,6 +941,12 @@ static bool stylesheet_store_registered_property(
         .length_syntax = length_syntax,
         .registered_by_api = from_api
     };
+    /* Taking a registration back out must leave the tables as they were:
+       not after it replaced another's, nor from under a user sheet's. */
+    if (sheet->current_origin != 0
+        || (existing != NULL && !existing->last_source))
+        stylesheet_close_source_tables(sheet);
+    else property.last_source = !from_api;
     if (existing != NULL) {
         *existing = property;
         return true;
@@ -1142,27 +1142,52 @@ static void registered_initial_keyword(
         (void) registered_initial_value(property, output, output_size);
 }
 
-static const char *const retained_presentation_names[
+/* Compare the stored length first. Most declarations are not SVG
+   presentation properties and would otherwise call strlen on every row. */
+#define PRESENTATION(text) { text, sizeof(text) - 1u }
+static const struct {
+    const char *name;
+    uint8_t length;
+} retained_presentation[
     STYLE_RETAINED_PRESENTATION_COUNT] = {
-    "fill", "fill-opacity", "fill-rule", "stroke",
-    "stroke-opacity", "stroke-width", "stroke-linecap",
-    "stroke-linejoin", "stroke-miterlimit", "stroke-dasharray",
-    "stroke-dashoffset", "opacity"
+    PRESENTATION("fill"),
+    PRESENTATION("fill-opacity"),
+    PRESENTATION("fill-rule"),
+    PRESENTATION("stroke"),
+    PRESENTATION("stroke-opacity"),
+    PRESENTATION("stroke-width"),
+    PRESENTATION("stroke-linecap"),
+    PRESENTATION("stroke-linejoin"),
+    PRESENTATION("stroke-miterlimit"),
+    PRESENTATION("stroke-dasharray"),
+    PRESENTATION("stroke-dashoffset"),
+    PRESENTATION("text-anchor"),
+    PRESENTATION("dominant-baseline"),
+    PRESENTATION("paint-order"),
+    PRESENTATION("opacity"),
+    PRESENTATION("stop-color"),
+    PRESENTATION("stop-opacity"),
+    PRESENTATION("vector-effect"),
+    PRESENTATION("transform-origin"), PRESENTATION("transform-box"),
+    /* Read from the line itself, so not handed down. */
+    PRESENTATION("marker-start"),
+    PRESENTATION("marker-mid"),
+    PRESENTATION("marker-end")
 };
+#undef PRESENTATION
 
 const char *style_retained_presentation_name(size_t index)
 {
     return index < STYLE_RETAINED_PRESENTATION_COUNT
-        ? retained_presentation_names[index] : NULL;
+        ? retained_presentation[index].name : NULL;
 }
 
 int style_retained_presentation_index(const char *name, size_t name_length)
 {
     for (size_t i = 0; i < STYLE_RETAINED_PRESENTATION_COUNT; i++) {
-        const char *wanted = retained_presentation_names[i];
-        size_t wanted_length = strlen(wanted);
-        if (name_length == wanted_length
-            && strncasecmp(name, wanted, wanted_length) == 0) {
+        if (name_length == retained_presentation[i].length
+            && strncasecmp(name, retained_presentation[i].name,
+                           name_length) == 0) {
             return (int) i;
         }
     }
@@ -1512,6 +1537,90 @@ static int variable_cache_lookup(Stylesheet *sheet, lxb_dom_node_t *node,
     return -1;
 }
 
+/* False, with the note that the value only lacked room. */
+static bool style_value_overflows(const Stylesheet *sheet)
+{
+    if (sheet != NULL && sheet->resolve_scratch != NULL)
+        sheet->resolve_scratch->value_overflow = true;
+    return false;
+}
+
+struct StyleLongValue {
+    struct StyleLongValue *outer;
+    char text[];
+};
+
+char *style_long_value(const Stylesheet *sheet, size_t size)
+{
+    struct StyleLongValue *value = sheet == NULL || sheet->budget == NULL
+        ? NULL : budget_malloc(sheet->budget, sizeof(*value) + size);
+    if (value == NULL) return NULL;
+    value->outer = sheet->long_values;
+    ((Stylesheet *) sheet)->long_values = value;
+    return value->text;
+}
+
+void style_long_values_end(const Stylesheet *sheet,
+                           struct StyleLongValue *mark)
+{
+    while (sheet != NULL && sheet->long_values != mark) {
+        struct StyleLongValue *value = sheet->long_values;
+        ((Stylesheet *) sheet)->long_values = value->outer;
+        budget_free(sheet->budget, value);
+    }
+}
+
+/* The next larger buffer for a value that did not fit *size bytes, or NULL
+   when that is not what was wrong with it. */
+static char *style_value_buffer_grow(const Stylesheet *sheet, size_t *size)
+{
+    if (sheet == NULL || sheet->resolve_scratch == NULL
+        || !sheet->resolve_scratch->value_overflow
+        || *size >= STYLE_CUSTOM_VALUE_CAPACITY) return NULL;
+    *size = *size < STYLE_CUSTOM_VALUE_CAPACITY / 8u
+        ? *size * 8u : STYLE_CUSTOM_VALUE_CAPACITY;
+    return style_long_value(sheet, *size);
+}
+
+char *style_resolve_text(const Stylesheet *sheet, const char *text,
+                         size_t length, char *small)
+{
+    size_t size = STYLE_CUSTOM_RESOLVED_CAPACITY;
+    while (small != NULL
+           && !style_resolve_value(sheet, text, length, small, size, 0))
+        small = style_value_buffer_grow(sheet, &size);
+    return small;
+}
+
+char *style_retained_property_text(const Stylesheet *sheet,
+                                   lxb_dom_node_t *node, const char *name,
+                                   size_t name_length, char *small)
+{
+    size_t size = STYLE_CUSTOM_RESOLVED_CAPACITY;
+    if (sheet != NULL && sheet->resolve_scratch != NULL)
+        sheet->resolve_scratch->value_overflow = false;
+    while (small != NULL
+           && !style_retained_property_value(sheet, node, name, name_length,
+                                             small, size))
+        small = style_value_buffer_grow(sheet, &size);
+    return small;
+}
+
+char *style_custom_property_text(const Stylesheet *sheet,
+                                 lxb_dom_node_t *node, PseudoElement pseudo,
+                                 const char *name, size_t name_length,
+                                 char *small)
+{
+    size_t size = STYLE_CUSTOM_RESOLVED_CAPACITY;
+    if (sheet != NULL && sheet->resolve_scratch != NULL)
+        sheet->resolve_scratch->value_overflow = false;
+    while (small != NULL
+           && !style_custom_property_value(sheet, node, pseudo, name,
+                                           name_length, small, size))
+        small = style_value_buffer_grow(sheet, &size);
+    return small;
+}
+
 /* Copies a long value into the cache's spill: its offset there, or
    UINT32_MAX when it is not cached (spill full or refused). */
 static uint32_t variable_cache_spill(Stylesheet *sheet,
@@ -1798,6 +1907,9 @@ static const StyleCustomRule *custom_rule_winner_filtered_mode(
     bool probe_only)
 {
     if (name_length >= STYLE_CUSTOM_NAME_CAPACITY) return NULL;
+    /* The winner so far says `revert-layer`: only lower layers count. */
+    const StyleCustomRule *below = NULL;
+retry:;
     const StyleCustomRule *winner = NULL;
     StyleShadowGroups groups = {.node = node};
     StyleCustomRuleSpans spans;
@@ -1816,6 +1928,11 @@ static const StyleCustomRule *custom_rule_winner_filtered_mode(
             || memcmp(rule->name, name, name_length) != 0) continue;
         if (winner != NULL && !custom_rule_later(sheet, node, rule, winner))
             continue;
+        if (below != NULL
+            && ((rule->layer == below->layer
+                 && rule->important == below->important
+                 && rule->origin == below->origin)
+                || custom_rule_later(sheet, node, rule, below))) continue;
         if (rule->selector_length == 5u
             && memcmp(rule->selector, ":root", 5u) == 0
             && (node->parent == NULL
@@ -1826,7 +1943,7 @@ static const StyleCustomRule *custom_rule_winner_filtered_mode(
                    sheet, rule->origin, rule->order >> 8, rule->selector,
                    rule->selector_length, node, subject)
             || !style_container_query_matches(
-                sheet, rule->container_query, node)) continue;
+                sheet, rule->container_query, node, rule->pseudo)) continue;
         StyleAncestorBloomCache *bloom_cache =
             sheet->resolve_scratch == NULL
                 ? NULL : sheet->resolve_scratch->ancestor_bloom_cache;
@@ -1869,6 +1986,10 @@ static const StyleCustomRule *custom_rule_winner_filtered_mode(
         }
         if (!matched) continue;
         winner = rule;
+    }
+    if (winner != NULL && strcasecmp(winner->value, "revert-layer") == 0) {
+        below = winner;
+        goto retry;
     }
     return winner;
 }
@@ -1917,7 +2038,7 @@ static bool local_variable_value(
     bool inline_wins = false;
     bool inline_found = wanted_pseudo == PSEUDO_NONE
         && inline_variable_value(
-            sheet, node, name, name_length, NULL, STYLE_CUSTOM_VALUE_CAPACITY,
+            sheet, node, name, name_length, NULL,
             value, value_length, &inline_important, NULL);
     if (inline_found) {
         inline_rule.important = inline_important;
@@ -1940,12 +2061,8 @@ bool style_resolve_value(const Stylesheet *sheet, const char *text,
 
 /* A custom property's var() references take their values on the element
    that declares it, and descendants inherit that result (CSS Variables
-   3.1). Resolving at the use site instead let a descendant's override
-   leak in: chatgpt.com's :root colours built from lightningcss's
-   --lightningcss-light/-dark toggles came out in the wrong scheme under
-   any element that re-declared a toggle. Bounded against reference
-   cycles; a value past those bounds is kept raw, and one that refers to
-   nothing is invalid.
+   3.1); resolving at the use site would let a descendant's override leak
+   in. A value that refers to nothing, or past the bounds, is invalid.
 
    The declarations being resolved are recorded so that a nested lookup of
    one of them is recognised as a reference cycle, which makes it invalid
@@ -1961,18 +2078,17 @@ static bool variable_closes_cycle(StyleResolveScratch *scratch,
                                   PseudoElement pseudo,
                                   const char *name, size_t name_length)
 {
-    for (unsigned i = 0; i < scratch->variable_resolving_count; i++) {
-        if (scratch->variable_resolving[i].node == node
-            && scratch->variable_resolving[i].pseudo == pseudo
-            && scratch->variable_resolving[i].name_length == name_length
-            && memcmp(scratch->variable_resolving[i].name, name,
-                      name_length) == 0) {
-            for (; i < scratch->variable_resolving_count; i++)
-                scratch->variable_resolving[i].cyclic = true;
-            return true;
-        }
-    }
-    return false;
+    StyleVariableFrame *frame = scratch->variable_resolving;
+    while (frame != NULL
+           && (frame->node != node || frame->pseudo != pseudo
+               || frame->name_length != name_length
+               || memcmp(frame->name, name, name_length) != 0))
+        frame = frame->outer;
+    if (frame == NULL) return false;
+    frame->cyclic = true;
+    for (StyleVariableFrame *inner = scratch->variable_resolving;
+         inner != frame; inner = inner->outer) inner->cyclic = true;
+    return true;
 }
 
 /* The held style of `node`, a strict ancestor of a declaring element.
@@ -2059,9 +2175,81 @@ static void variable_font_chain_verify(Stylesheet *sheet,
 }
 #endif
 
+/* A registered length's font-relative value in pixels, rewritten in place.
+   Apart from its caller, which recurses through chains of properties. */
+static TILEFINCH_OUT_OF_LINE bool variable_settle_length(
+    Stylesheet *sheet, lxb_dom_node_t *node, char *output, size_t output_size)
+{
+    StyleResolveScratch *scratch = sheet->resolve_scratch;
+    /* Registered lengths inherit computed pixels, not tokens that
+       re-evaluate against each descendant's font. Keep this lookup
+       marked resolving while obtaining the declaration's font, so
+       a font/custom-property dependency cycle cannot recurse. */
+    lxb_dom_node_t *ancestors[128];
+    size_t count = 0;
+    lxb_dom_node_t *ancestor = node;
+    for (; ancestor != NULL && count < 128; ancestor = ancestor->parent)
+        if (ancestor->type == LXB_DOM_NODE_TYPE_ELEMENT)
+            ancestors[count++] = ancestor;
+    if (ancestor == NULL) {
+        ComputedStyle font = {0};
+        bool have_font = false;
+        /* Sibling components share their ancestors: hold those
+           styles (never the declaring element's own, computed with
+           this lookup marked resolving) for the cache's lifetime.
+           A strict ancestor's cascade cannot reach the declaring
+           element, but its var() work is bounded per outermost
+           resolution and container state moves during layout, so
+           only the outermost resolution of a sheet without
+           container queries or units shares them. */
+        StyleVariableCache *chain =
+            scratch->variable_resolving->outer == NULL
+            && !sheet->has_container_relative_units
+            && !stylesheet_has_container_queries(sheet)
+            ? scratch->variable_cache : NULL;
+        const uint32_t consults = sheet->container_consults;
+        for (size_t i = 1; chain != NULL && i < count; i++) {
+            const ComputedStyle *held =
+                variable_font_chain_find(sheet, chain, ancestors[i]);
+            if (held == NULL) continue;
+#ifndef TILEFINCH_NO_TRACE
+            variable_font_chain_verify(sheet, ancestors, i, count,
+                                       held);
+#endif
+            font = *held;
+            have_font = true;
+            count = i;
+            break;
+        }
+        while (count != 0) {
+            font = style_for_node(sheet, ancestors[--count],
+                                  have_font ? &font : NULL);
+            have_font = true;
+            if (count != 0 && chain != NULL
+                && !sheet->variable_bound_cut)
+                variable_font_chain_store(
+                    sheet, chain, ancestors[count], &font,
+                    sheet->container_consults != consults);
+        }
+        scratch->value_overflow = false;
+        StyleMathBasis basis = style_math_basis(sheet);
+        basis.em = (computed_style_font_size_fixed(&font) + 32) / 64;
+        basis.rem = (computed_style_root_font_size_fixed(&font) + 32) / 64;
+        basis.ch = (basis.em + 1) / 2;
+        double pixels = 0.0;
+        if (style_math_length(sheet, output, strlen(output), &basis, &pixels,
+                              NULL)) {
+            int written = snprintf(output, output_size, "%.8gpx",
+                                   round(pixels * 256.0) / 256.0);
+            if (written < 0 || (size_t) written >= output_size) return false;
+        }
+    }
+    return true;
+}
+
 /* Resolves the declared value (`value`, `value_length`) of `name` on the
    element that declares it into `output`. False only when the result does
-   not fit `output_size`: a value is never truncated. */
+   not fit `output_size` (value_overflow): a value is never truncated. */
 static bool variable_resolve_at_declaration(
     Stylesheet *sheet, lxb_dom_node_t *node, PseudoElement pseudo,
     const char *name, size_t name_length, const char *value,
@@ -2072,9 +2260,8 @@ static bool variable_resolve_at_declaration(
         sheet, name, name_length, custom_rule_name_hash(name, name_length));
     bool typed_length = property != NULL && property->length_syntax;
     bool references = typed_length
-        || span_contains_text(value, value_length, "var(");
-    /* Past the nesting bound the raw value is returned, and whoever
-       substitutes it expands its references where it stands, not here. */
+        || style_find_var(value, value_length) != value + value_length
+        || span_contains_text(value, value_length, "/*");
     if (references
         && scratch->variable_resolving_count
                >= STYLE_VARIABLE_RESOLVING_LIMIT) {
@@ -2090,116 +2277,43 @@ static bool variable_resolve_at_declaration(
         PseudoElement saved_pseudo = scratch->resolution_pseudo;
         scratch->resolution_node = node;
         scratch->resolution_pseudo = pseudo;
-        unsigned slot = scratch->variable_resolving_count++;
-        scratch->variable_resolving[slot].node = node;
-        scratch->variable_resolving[slot].pseudo = pseudo;
-        scratch->variable_resolving[slot].name = name;
-        scratch->variable_resolving[slot].name_length = name_length;
-        scratch->variable_resolving[slot].cyclic = false;
+        StyleVariableFrame frame = {
+            .outer = scratch->variable_resolving, .node = node, .name = name,
+            .name_length = name_length, .pseudo = pseudo
+        };
+        scratch->variable_resolving = &frame;
+        scratch->variable_resolving_count++;
         bool outer_missing = scratch->variable_missing;
         scratch->variable_missing = false;
         bool resolved = style_resolve_value(sheet, value, value_length,
                                             output, output_size, 0);
-        bool cyclic = scratch->variable_resolving[slot].cyclic;
-        bool invalid = cyclic
-            || (!resolved && scratch->variable_missing
-                && !sheet->variable_bound_cut);
-        if (cyclic) resolved = false;
+        if (frame.cyclic) resolved = false;
         scratch->variable_missing = outer_missing;
         if (resolved && typed_length && node != NULL
-            && (strstr(output, "em") != NULL || strstr(output, "ch") != NULL)) {
-            /* Registered lengths inherit computed pixels, not tokens that
-               re-evaluate against each descendant's font. Keep this lookup
-               marked resolving while obtaining the declaration's font, so
-               a font/custom-property dependency cycle cannot recurse. */
-            lxb_dom_node_t *ancestors[128];
-            size_t count = 0;
-            lxb_dom_node_t *ancestor = node;
-            for (; ancestor != NULL && count < 128; ancestor = ancestor->parent)
-                if (ancestor->type == LXB_DOM_NODE_TYPE_ELEMENT)
-                    ancestors[count++] = ancestor;
-            if (ancestor == NULL) {
-                ComputedStyle font = {0};
-                bool have_font = false;
-                /* Sibling components share their ancestors: hold those
-                   styles (never the declaring element's own, computed with
-                   this lookup marked resolving) for the cache's lifetime.
-                   A strict ancestor's cascade cannot reach the declaring
-                   element, but its var() work is bounded per outermost
-                   resolution and container state moves during layout, so
-                   only the outermost resolution of a sheet without
-                   container queries or units shares them. */
-                StyleVariableCache *chain = slot == 0
-                    && !sheet->has_container_relative_units
-                    && !stylesheet_has_container_queries(sheet)
-                    ? scratch->variable_cache : NULL;
-                const uint32_t consults = sheet->container_consults;
-                for (size_t i = 1; chain != NULL && i < count; i++) {
-                    const ComputedStyle *held =
-                        variable_font_chain_find(sheet, chain, ancestors[i]);
-                    if (held == NULL) continue;
-#ifndef TILEFINCH_NO_TRACE
-                    variable_font_chain_verify(sheet, ancestors, i, count,
-                                               held);
-#endif
-                    font = *held;
-                    have_font = true;
-                    count = i;
-                    break;
-                }
-                while (count != 0) {
-                    font = style_for_node(sheet, ancestors[--count],
-                                          have_font ? &font : NULL);
-                    have_font = true;
-                    if (count != 0 && chain != NULL
-                        && !sheet->variable_bound_cut)
-                        variable_font_chain_store(
-                            sheet, chain, ancestors[count], &font,
-                            sheet->container_consults != consults);
-                }
-                StyleMathParser parser;
-                StyleMathCandidate candidate;
-                int root = -1;
-                int em = (computed_style_font_size_fixed(&font) + 32) / 64;
-                int rem = (computed_style_root_font_size_fixed(&font) + 32) / 64;
-                if (style_math_candidate(sheet, output, strlen(output),
-                        &parser, &candidate, &root, em, rem, (em + 1) / 2)
-                    && !candidate.has_percent && parser.nodes[root].folded
-                    && parser.nodes[root].a >= INT32_MIN
-                    && parser.nodes[root].a <= INT32_MAX) {
-                    int32_t fixed = parser.nodes[root].a;
-                    uint32_t magnitude = fixed < 0
-                        ? (uint32_t) (-(int64_t) fixed) : (uint32_t) fixed;
-                    int written = snprintf(output, output_size, "%s%u.%08upx",
-                        fixed < 0 ? "-" : "", (unsigned) (magnitude / 256u),
-                        (unsigned) ((magnitude % 256u) * 390625u));
-                    resolved = written >= 0 && (size_t) written < output_size;
-                    if (resolved) {
-                        size_t end = (size_t) written - 2u;
-                        while (end != 0 && output[end - 1u] == '0') end--;
-                        if (end != 0 && output[end - 1u] == '.') end--;
-                        memcpy(output + end, "px", 3);
-                    }
-                }
-            }
-        }
+            && (style_value_relative_units(output, strlen(output))
+                & (STYLE_UNITS_FONT | STYLE_UNITS_CH)) != 0)
+            resolved = variable_settle_length(sheet, node, output,
+                                              output_size);
+        scratch->variable_resolving = frame.outer;
         scratch->variable_resolving_count--;
         scratch->resolution_node = saved_node;
         scratch->resolution_pseudo = saved_pseudo;
         if (resolved) return true;
-        static const char guaranteed_invalid[] = "initial";
-        if (invalid && output_size >= sizeof(guaranteed_invalid)) {
-            /* A reference to nothing makes the property itself invalid (CSS
-               Variables 1, section 3.1), which `initial` spells: var() then
-               takes its own fallback. */
-            memcpy(output, guaranteed_invalid, sizeof(guaranteed_invalid));
-            return true;
-        }
+        if (frame.cyclic) scratch->value_overflow = false;
+        else if (scratch->value_overflow) return false;
+        value = NULL;
+    } else if (references) value = NULL;
+    if (value == NULL) {
+        /* A reference to nothing makes the property itself invalid (CSS
+           Variables 1, section 3.1), which `initial` spells: var() then
+           takes its own fallback. */
+        value = "initial";
+        value_length = 7;
     }
-    /* No reference, or a value past a bound: the raw value. */
     if (value_length >= output_size)
         return style_shorten_image_urls(sheet, &value, &value_length, output,
-                                        output_size);
+                                        output_size)
+            || style_value_overflows(sheet);
     memcpy(output, value, value_length);
     output[value_length] = '\0';
     return true;
@@ -2318,8 +2432,10 @@ static bool lookup_variable(const Stylesheet *sheet, const char *name,
 {
     if (sheet == NULL || output == NULL || output_size == 0) return false;
     StyleResolveScratch *scratch = sheet->resolve_scratch;
-    if (scratch->variable_work_nesting == 0)
+    if (scratch->variable_work_nesting == 0) {
         scratch->variable_substitutions = 0;
+        scratch->value_overflow = false;
+    }
     Stylesheet *mutable_sheet = (Stylesheet *) sheet;
     if (scratch->variable_substitutions >= STYLE_VARIABLE_SUBSTITUTION_LIMIT) {
         /* The enclosing lookup takes its fallback for this reference. */
@@ -2362,7 +2478,7 @@ static void variable_cache_verify(Stylesheet *sheet, lxb_dom_node_t *node,
         ? CACHE_VERIFY_VARIABLE_LEASE : CACHE_VERIFY_VARIABLES;
     uint64_t served_reads = variable_cache_served.reads;
     bool served_consulted = variable_cache_served.consulted;
-    char fresh[STYLE_CUSTOM_VALUE_CAPACITY + 1u];
+    char fresh[1024];
     CacheVerifyFrame frame;
     if (!cache_verify_enter(sheet, &frame)) return;
     if (output_size > sizeof(fresh)) {
@@ -2406,6 +2522,41 @@ static void variable_cache_verify(Stylesheet *sheet, lxb_dom_node_t *node,
                               (unsigned long long) frame.read_names);
 }
 #endif
+
+/* Whether a declared value stands for the parent's; the CSS-wide keywords
+   that stand for the initial value become `initial`. */
+/* Whether a declared value, resolved into `value`, is no length though the
+   property is registered as one: it then counts as `unset`. */
+static TILEFINCH_OUT_OF_LINE bool registered_length_refused(
+    const Stylesheet *sheet, const StyleRegisteredProperty *property,
+    const char *value)
+{
+    if (property == NULL || !property->length_syntax) return false;
+    const char *text = value;
+    size_t length = strlen(value);
+    trim(&text, &length);
+    bool percent;
+    return !style_reset_keyword(text, length)
+        && !span_case_equal(text, length, "inherit")
+        && style_parse_length(sheet, text, length, INT_MIN, &percent)
+               == INT_MIN;
+}
+
+static bool variable_inherits_keyword(const char **value, size_t *length,
+                                      bool inherits)
+{
+    const char *text = *value;
+    size_t span = *length;
+    trim(&text, &span);
+    if (span < 5 || span > 12) return false;
+    if (span_case_equal(text, span, "inherit")) return true;
+    if (!span_case_equal(text, span, "unset")
+        && !span_case_equal(text, span, "revert")
+        && !span_case_equal(text, span, "revert-layer")) return false;
+    *value = "initial";
+    *length = 7;
+    return inherits;
+}
 
 static bool lookup_variable_reading(const Stylesheet *sheet,
                                     const char *name, size_t name_length,
@@ -2468,16 +2619,21 @@ static bool lookup_variable_reading(const Stylesheet *sheet,
         && local_variable_value(
             mutable_sheet, resolution_node, resolution_pseudo,
             name, name_length, hash, has_custom_rules, false,
-            &declared, &declared_length)) {
+            &declared, &declared_length)
+        && !variable_inherits_keyword(&declared, &declared_length, true)) {
         if (!variable_resolve_at_declaration(
                 mutable_sheet, resolution_node, resolution_pseudo,
                 name, name_length, declared, declared_length,
                 output, output_size)) return false;
-        registered_initial_keyword(registered, output, output_size);
-        variable_cache_last_store(
-            mutable_sheet, resolution_node, name, name_length,
-            cache_hash, output, sheet->container_consults != consults);
-        return true;
+        bool refused = registered_length_refused(sheet, registered, output);
+        if (!refused || !inherits) {
+            if (refused) snprintf(output, output_size, "initial");
+            registered_initial_keyword(registered, output, output_size);
+            variable_cache_last_store(
+                mutable_sheet, resolution_node, name, name_length,
+                cache_hash, output, sheet->container_consults != consults);
+            return true;
+        }
     }
 
     enum { CACHED_DESCENDANT_LIMIT = 64 };
@@ -2485,9 +2641,10 @@ static bool lookup_variable_reading(const Stylesheet *sheet,
     size_t uncached_count = 0;
     /* A generated box of a non-inheriting property sees only its own
        declarations; an element, only its own. */
+    bool ascend = inherits;
     for (lxb_dom_node_t *node = inherits || resolution_pseudo == PSEUDO_NONE
              ? resolution_node : NULL;
-         node != NULL; node = inherits ? node->parent : NULL) {
+         node != NULL; node = ascend ? node->parent : NULL) {
         if (node->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
         /* The ordinary-element lookup at the function entrance already
            established this first miss. Do not probe and count it twice. */
@@ -2528,14 +2685,24 @@ static bool lookup_variable_reading(const Stylesheet *sheet,
             && uncached_count < CACHED_DESCENDANT_LIMIT) {
             uncached_nodes[uncached_count++] = node;
         }
-        if (local_variable_value(
-                mutable_sheet, node, PSEUDO_NONE, name, name_length,
-                hash, has_custom_rules, false,
-                &declared, &declared_length)) {
+        bool local = local_variable_value(
+            mutable_sheet, node, PSEUDO_NONE, name, name_length,
+            hash, has_custom_rules, false, &declared, &declared_length);
+        ascend = inherits;
+        if (local && variable_inherits_keyword(&declared, &declared_length,
+                                               inherits)) {
+            ascend = true;
+            local = false;
+        }
+        if (local) {
             if (!variable_resolve_at_declaration(
                     mutable_sheet, node, PSEUDO_NONE, name, name_length,
                     declared, declared_length, output, output_size))
                 return false;
+            if (registered_length_refused(sheet, registered, output)) {
+                if (inherits) continue;
+                snprintf(output, output_size, "initial");
+            }
             registered_initial_keyword(registered, output, output_size);
             bool consulted = sheet->container_consults != consults;
             variable_cache_store_nodes(
@@ -2556,7 +2723,8 @@ static bool lookup_variable_reading(const Stylesheet *sheet,
         const StyleVariable *variable = &sheet->variables[i - 1];
         if (variable->name_length == name_length
             && memcmp(variable->name, name, name_length) == 0) {
-            if (variable->value_length >= output_size) return false;
+            if (variable->value_length >= output_size)
+                return style_value_overflows(sheet);
             memcpy(output, variable->value, variable->value_length + 1u);
             registered_initial_keyword(registered, output, output_size);
             global_value = output;
@@ -2611,19 +2779,11 @@ static bool style_custom_property_value_scoped(
     PseudoElement saved_pseudo = scratch->resolution_pseudo;
     scratch->resolution_node = node;
     scratch->resolution_pseudo = pseudo;
-    char raw[STYLE_CUSTOM_RESOLVED_CAPACITY];
-    bool found = lookup_variable(
-        sheet, name, name_length, raw, sizeof(raw));
-    /* The guaranteed-invalid value, which reads as nothing. */
-    if (found && span_case_equal(raw, strlen(raw), "initial")) found = false;
-    if (found) {
-        /* CSSOM exposes a custom property's computed value, not the winning
-           token stream.  Resolving here also maps cycles and unresolved
-           references to the guaranteed-invalid empty serialization without
-           retaining every custom property in ComputedStyle. */
-        found = style_resolve_value(
-            sheet, raw, strlen(raw), output, output_size, 0);
-    }
+    /* The value its declaration resolves to; `initial` spells the
+       guaranteed-invalid value, which reads as nothing. */
+    bool found = lookup_variable(sheet, name, name_length, output,
+                                 output_size)
+        && !span_case_equal(output, strlen(output), "initial");
     if (!found) output[0] = '\0';
     scratch->resolution_node = saved_node;
     scratch->resolution_pseudo = saved_pseudo;
@@ -2656,19 +2816,83 @@ bool style_resolve_value_on_node(
     return found;
 }
 
+/* Whether two values hold the same text between the white space around. */
+static bool custom_values_equal(const char *left, const char *right)
+{
+    size_t length = strlen(left), other = strlen(right);
+    trim(&left, &length);
+    trim(&right, &other);
+    return length == other && memcmp(left, right, length) == 0;
+}
+
+/* Each style() condition may ask for a property that another one's rule
+   sets, one element further up. */
+#define STYLE_QUERY_NESTING_LIMIT 4u
+
+__attribute__((noinline)) bool style_custom_property_test(
+    const Stylesheet *sheet, lxb_dom_node_t *node, const char *name,
+    size_t name_length, const char *value, size_t value_length)
+{
+    char actual[STYLE_CUSTOM_RESOLVED_CAPACITY];
+    char wanted[STYLE_CUSTOM_RESOLVED_CAPACITY];
+    if (sheet == NULL || sheet->resolve_scratch == NULL) return false;
+    StyleResolveScratch *scratch = sheet->resolve_scratch;
+    if (scratch->style_query_nesting >= STYLE_QUERY_NESTING_LIMIT) {
+        ((Stylesheet *) sheet)->variable_bound_cut = true;
+#ifndef TILEFINCH_NO_TRACE
+        cache_verify_note_bound();
+#endif
+        return false;
+    }
+    scratch->style_query_nesting++;
+    bool set = style_custom_property_value(sheet, node, PSEUDO_NONE, name,
+                                           name_length, actual,
+                                           sizeof(actual));
+    const StyleRegisteredProperty *registered =
+        sheet->registered_property_count == 0 ? NULL
+        : stylesheet_registered_property(
+              sheet, name, name_length,
+              custom_rule_name_hash(name, name_length));
+    /* The guaranteed-invalid value is `initial` when unregistered. */
+    bool initial = value == NULL
+        || span_case_equal(value, value_length, "initial");
+    bool equal = false;
+    if (initial && (registered == NULL || registered->initial_value == NULL))
+        equal = !set;
+    else if (set)
+        equal = (initial ? registered_initial_value(registered, wanted,
+                                                    sizeof(wanted))
+                 : style_resolve_value_on_node(sheet, node, value,
+                                               value_length, wanted,
+                                               sizeof(wanted)))
+            && (custom_values_equal(actual, wanted)
+                || (registered != NULL
+                    && style_normalize_value(wanted, strlen(wanted), false,
+                                             actual + strlen(actual) + 1u,
+                                             sizeof(actual) - strlen(actual)
+                                                 - 1u) != 0
+                    && custom_values_equal(actual,
+                                           actual + strlen(actual) + 1u)));
+    scratch->style_query_nesting--;
+    return equal != (value == NULL);
+}
+
 static bool style_retained_property_value_scoped(
     const Stylesheet *sheet, lxb_dom_node_t *node,
     const char *name, size_t name_length, char *output, size_t output_size,
     bool *shorthand);
 
-static __attribute__((noinline)) void style_separate_joined_signs(
-    char *value, size_t capacity)
+static __attribute__((noinline)) void style_normalize_in_place(
+    const Stylesheet *sheet, char *value, bool keep_case, size_t capacity)
 {
-    char separated[STYLE_CUSTOM_RESOLVED_CAPACITY];
-    size_t length = style_separate_signed_numbers(
-        value, strlen(value), separated, sizeof(separated));
-    if (length != 0 && length < capacity)
-        memcpy(value, separated, length + 1u);
+    char small[STYLE_CUSTOM_RESOLVED_CAPACITY];
+    struct StyleLongValue *mark = sheet->long_values;
+    char *normal = capacity > sizeof(small)
+        ? style_long_value(sheet, capacity) : small;
+    size_t length = normal == NULL ? 0 : style_normalize_value(
+        value, strlen(value), keep_case, normal, capacity);
+    if (length != 0) memcpy(value, normal, length + 1u);
+    style_long_values_end(sheet, mark);
 }
 
 /* Resolved once per retained property of every element: each candidate
@@ -2712,11 +2936,20 @@ bool style_retained_property_value(
                    &shorthand);
         if (!found) break;
     }
+    /* `unset`, or a var() that leaves nothing, is as good as no
+       declaration for a property that is not custom. */
+    if (found && !(name_length > 2 && name[0] == '-' && name[1] == '-')) {
+        const char *value = output;
+        size_t value_length = strlen(output);
+        trim(&value, &value_length);
+        found = value_length != 0
+            && !span_case_equal(value, value_length, "unset");
+    }
     if (!found && anchor_row >= 0) output[0] = '\0';
     style_class_tokens_scope_end(sheet);
     if (found && !(name_length > 2 && name[0] == '-' && name[1] == '-')
-        && style_value_has_joined_sign(output, strlen(output)))
-        style_separate_joined_signs(output, output_size);
+        && style_value_is_odd(output, strlen(output), true))
+        style_normalize_in_place(sheet, output, true, output_size);
     return found;
 }
 
@@ -2782,8 +3015,6 @@ static bool style_retained_property_value_scoped(
             sheet, node, name, name_length,
             custom_property ? NULL
                             : style_sparse_property_alias(name, name_length),
-            custom_property ? STYLE_CUSTOM_VALUE_CAPACITY
-                            : style_retained_value_capacity(name, name_length),
             &inline_value, &inline_length, &inline_important,
             &inline_alias)) {
         StyleCustomRule inline_rule = {
@@ -2817,6 +3048,68 @@ static bool style_retained_property_value_scoped(
     scratch->resolution_pseudo = saved_pseudo;
     if (!found) output[0] = '\0';
     style_relative_selector_cache_end((Stylesheet *) sheet);
+    return found;
+}
+
+/* Only queried when the inline family won the cascade. The longhand and
+   shorthand compete in declaration order, including !important. */
+bool style_inline_font_family(const Stylesheet *sheet, lxb_dom_node_t *node,
+                              char *output, size_t capacity)
+{
+    const char *value = NULL;
+    size_t length = 0;
+    bool shorthand = false;
+    if (sheet == NULL || sheet->resolve_scratch == NULL
+        || !inline_variable_value(sheet, node, "font-family", 11, "font",
+                                  &value,
+                                  &length, NULL, &shorthand)) return false;
+    StyleResolveScratch *scratch = sheet->resolve_scratch;
+    lxb_dom_node_t *saved = scratch->resolution_node;
+    PseudoElement pseudo = scratch->resolution_pseudo;
+    scratch->resolution_node = node;
+    scratch->resolution_pseudo = PSEUDO_NONE;
+    bool ok = style_resolve_value(sheet, value, length, output, capacity, 0);
+    scratch->resolution_node = saved;
+    scratch->resolution_pseudo = pseudo;
+    if (!ok) return false;
+    if (shorthand) {
+        ComputedStyle font;
+        const char *family;
+        if (!style_parse_resolved_font(sheet, output, &font, &family))
+            return false;
+        size_t size = strlen(family);
+        if (size >= capacity) return false;
+        memmove(output, family, size + 1);
+    }
+    return strcasecmp(output, "initial") != 0;
+}
+
+/* The same for a generated box, which only sheet rules can style. */
+bool style_retained_pseudo_property_value(
+    const Stylesheet *sheet, lxb_dom_node_t *node, PseudoElement pseudo,
+    const char *name, size_t name_length, char *output, size_t output_size)
+{
+    if (sheet == NULL || sheet->resolve_scratch == NULL || node == NULL)
+        return false;
+    stylesheet_prepare_rule_index((Stylesheet *) sheet);
+    style_class_tokens_scope_begin(sheet);
+    style_relative_selector_cache_begin((Stylesheet *) sheet);
+    StyleMatchSubject subject = {0};
+    style_match_subject_prepare(node, &subject);
+    const StyleCustomRule *winner = custom_rule_winner_filtered(
+        sheet, node, pseudo, name, name_length,
+        custom_rule_name_hash(name, name_length), &subject, NULL, false);
+    StyleResolveScratch *scratch = sheet->resolve_scratch;
+    lxb_dom_node_t *saved_node = scratch->resolution_node;
+    PseudoElement saved_pseudo = scratch->resolution_pseudo;
+    scratch->resolution_node = node;
+    scratch->resolution_pseudo = pseudo;
+    bool found = winner != NULL && style_resolve_value(
+        sheet, winner->value, strlen(winner->value), output, output_size, 0);
+    scratch->resolution_node = saved_node;
+    scratch->resolution_pseudo = saved_pseudo;
+    style_relative_selector_cache_end((Stylesheet *) sheet);
+    style_class_tokens_scope_end(sheet);
     return found;
 }
 
@@ -2895,11 +3188,10 @@ static void retained_rule_winner(
     uint32_t hash = custom_rule_name_hash(name, name_length);
     output->rule = custom_rule_winner(
         sheet, node, PSEUDO_NONE, name, name_length, hash, &subject, NULL);
-    size_t length = 0;
-    const char *text = sheet->block_inline_style_attributes
-            && !document_style_attribute_cssom_authorized(node)
-        ? NULL : document_attribute(node, "style", &length);
     unsigned declaration_order = 0;
+    for (unsigned pass = 0; pass < 2; pass++) {
+    size_t length = 0;
+    const char *text = element_declarations(sheet, node, pass, &length);
     for (size_t at = 0; text != NULL && at < length; declaration_order++) {
         at = skip_css_space_and_comments(text, length, at);
         if (at >= length) break;
@@ -2938,6 +3230,7 @@ static void retained_rule_winner(
             }
         }
         at = end + (end < length);
+    }
     }
 }
 
@@ -3147,10 +3440,10 @@ bool style_retained_presentation_values(
 
     const StyleCustomRule *winners[STYLE_RETAINED_PRESENTATION_COUNT] = {0};
     bool inline_important[STYLE_RETAINED_PRESENTATION_COUNT] = {false};
+    for (unsigned pass = 0; pass < 2; pass++) {
     size_t inline_length = 0;
-    const char *inline_text = sheet->block_inline_style_attributes
-            && !document_style_attribute_cssom_authorized(node)
-        ? NULL : document_attribute(node, "style", &inline_length);
+    const char *inline_text = element_declarations(sheet, node, pass,
+                                                   &inline_length);
     for (size_t at = 0; inline_text != NULL && at < inline_length;) {
         at = skip_css_space_and_comments(inline_text, inline_length, at);
         if (at >= inline_length) break;
@@ -3171,8 +3464,8 @@ bool style_retained_presentation_values(
                 trim(&value, &value_length);
             }
             int property = style_retained_presentation_index(name, name_length);
-            uint16_t bit = property < 0 ? 0
-                : (uint16_t) (UINT16_C(1) << property);
+            uint32_t bit = property < 0 ? 0
+                : UINT32_C(1) << property;
             if (property >= 0
                 && value_length
                    < STYLE_RETAINED_PRESENTATION_VALUE_CAPACITY
@@ -3185,6 +3478,7 @@ bool style_retained_presentation_values(
             }
         }
         at = end + (end < inline_length);
+    }
     }
 
     enum { SELECTOR_CACHE_CAPACITY = 16 };
@@ -3200,7 +3494,7 @@ bool style_retained_presentation_values(
     size_t limit = custom_rule_span_limit(sheet);
     for (size_t property = 0;
          property < STYLE_RETAINED_PRESENTATION_COUNT; property++) {
-        const char *name = retained_presentation_names[property];
+        const char *name = retained_presentation[property].name;
         size_t name_length = strlen(name);
         uint32_t hash = custom_rule_name_hash(name, name_length);
         StyleCustomRuleSpans spans;
@@ -3212,7 +3506,7 @@ bool style_retained_presentation_values(
             const StyleCustomRule *rule = &sheet->custom_rules[rule_index];
             if (rule->pseudo != PSEUDO_NONE
                 || !style_container_query_matches(
-                    sheet, rule->container_query, node)
+                    sheet, rule->container_query, node, rule->pseudo)
                 || rule->name_length != name_length
                 || memcmp(rule->name, name, name_length) != 0
                 || !retained_rule_fast_matches(sheet, rule, &subject)
@@ -3258,7 +3552,7 @@ bool style_retained_presentation_values(
     scratch->resolution_pseudo = PSEUDO_NONE;
     for (size_t property = 0;
          property < STYLE_RETAINED_PRESENTATION_COUNT; property++) {
-        uint16_t bit = (uint16_t) (UINT16_C(1) << property);
+        uint32_t bit = UINT32_C(1) << property;
         const char *value = winners[property] == NULL
             ? NULL : winners[property]->value;
         if ((output->present_mask & bit) != 0) {
@@ -3274,14 +3568,14 @@ bool style_retained_presentation_values(
             }
         }
         if (value == NULL) {
-            output->present_mask &= (uint16_t) ~bit;
+            output->present_mask &= ~bit;
             continue;
         }
         char resolved[STYLE_RETAINED_PRESENTATION_VALUE_CAPACITY];
         bool found = style_resolve_value(
             sheet, value, strlen(value), resolved, sizeof(resolved), 0);
         if (!found) {
-            output->present_mask &= (uint16_t) ~bit;
+            output->present_mask &= ~bit;
             output->values[property][0] = '\0';
             continue;
         }
@@ -3299,10 +3593,20 @@ bool style_set_variable(Stylesheet *sheet, const char *name,
                          size_t name_length, const char *value,
                          size_t value_length)
 {
-    char shortened[STYLE_CUSTOM_VALUE_CAPACITY];
-    if (value_length >= STYLE_IMAGE_SHORTEN_LENGTH)
-        (void) style_shorten_image_urls(sheet, &value, &value_length,
-                                        shortened, sizeof(shortened));
+    if (value_length >= STYLE_IMAGE_SHORTEN_LENGTH
+        && value_length < STYLE_CUSTOM_VALUE_CAPACITY) {
+        struct StyleLongValue *mark = sheet->long_values;
+        char *shortened = style_long_value(sheet, value_length);
+        if (shortened != NULL
+            && style_shorten_image_urls(sheet, &value, &value_length,
+                                        shortened, value_length)) {
+            bool kept = style_set_variable(sheet, name, name_length, value,
+                                           value_length);
+            style_long_values_end(sheet, mark);
+            return kept;
+        }
+        style_long_values_end(sheet, mark);
+    }
     size_t index = sheet->variable_count;
     for (size_t i = 0; name_length < STYLE_CUSTOM_NAME_CAPACITY
                        && i < sheet->variable_count; i++) {
@@ -3349,7 +3653,7 @@ bool style_set_variable(Stylesheet *sheet, const char *name,
 static bool style_resolve_value_nested(const Stylesheet *sheet,
                                        const char *text, size_t length,
                                        char *output, size_t output_size,
-                                       unsigned depth);
+                                       unsigned depth, bool *changed);
 
 /* Scopes the var() expansion budget (see lookup_variable) to the
    outermost resolution. */
@@ -3361,36 +3665,95 @@ bool style_resolve_value(const Stylesheet *sheet, const char *text,
         sheet == NULL ? NULL : sheet->resolve_scratch;
     if (scratch == NULL) {
         return style_resolve_value_nested(sheet, text, length, output,
-                                          output_size, depth);
+                                          output_size, depth, NULL);
     }
-    if (scratch->variable_work_nesting++ == 0)
+    if (scratch->variable_work_nesting++ == 0) {
         scratch->variable_substitutions = 0;
+        scratch->value_overflow = false;
+    }
+    bool changed = false;
     bool resolved = style_resolve_value_nested(sheet, text, length, output,
-                                               output_size, depth);
-    if (--scratch->variable_work_nesting == 0 && resolved
+                                               output_size, depth, &changed);
+    if (--scratch->variable_work_nesting == 0 && resolved && changed
         && scratch->resolving_property_value
-        && style_value_has_joined_sign(output, strlen(output)))
-        style_separate_joined_signs(output, output_size);
+        && style_value_is_odd(output, strlen(output),
+                              scratch->resolving_keeps_case))
+        style_normalize_in_place(sheet, output, scratch->resolving_keeps_case,
+                                 output_size);
     return resolved;
 }
 
-/* 1 or 0 for the answer, -1 when the value holds no address to shorten.
-   Kept apart for its buffer. */
+/* 1 or 0 for the answer, -1 when the value holds no address to shorten. */
 static __attribute__((noinline)) int style_resolve_value_shortened(
     Stylesheet *sheet, const char *text, size_t length, char *output,
-    size_t output_size, unsigned depth)
+    size_t output_size, unsigned depth, bool *changed)
 {
-    char shortened[STYLE_CUSTOM_RESOLVED_CAPACITY];
-    if (!style_shorten_image_urls(sheet, &text, &length, shortened,
-                                  sizeof(shortened))) return -1;
-    return style_resolve_value_nested(sheet, text, length, output,
-                                      output_size, depth);
+    struct StyleLongValue *mark = sheet->long_values;
+    char *shortened = style_long_value(sheet, length);
+    int resolved = shortened == NULL
+            || !style_shorten_image_urls(sheet, &text, &length, shortened,
+                                         length) ? -1
+        : style_resolve_value_nested(sheet, text, length, output,
+                                     output_size, depth, changed);
+    style_long_values_end(sheet, mark);
+    return resolved;
+}
+
+/* style_resolve_value of a value with comments, which are removed before a
+   value is read. */
+static TILEFINCH_OUT_OF_LINE bool style_resolve_value_uncommented(
+    const Stylesheet *sheet, const char *text, size_t length,
+    char *output, size_t output_size, unsigned depth)
+{
+    char small[STYLE_CUSTOM_RESOLVED_CAPACITY];
+    struct StyleLongValue *mark = sheet == NULL ? NULL : sheet->long_values;
+    char *uncommented = length < sizeof(small)
+        ? small : style_long_value(sheet, length + 1u);
+    if (uncommented == NULL) return false;
+    size_t written = 0;
+    char quote = 0;
+    for (size_t at = 0; at < length;) {
+        if (quote != 0) {
+            uncommented[written++] = text[at];
+            if (text[at] == '\\' && at + 1 < length) {
+                at++;
+                uncommented[written++] = text[at];
+            } else if (text[at] == quote) {
+                quote = 0;
+            }
+            at++;
+            continue;
+        }
+        if (text[at] == '\'' || text[at] == '"') {
+            quote = text[at];
+            uncommented[written++] = text[at++];
+            continue;
+        }
+        if (at + 1 < length && text[at] == '/'
+            && text[at + 1] == '*') {
+            at += 2;
+            while (at + 1 < length
+                   && !(text[at] == '*' && text[at + 1] == '/')) at++;
+            if (at + 1 >= length) break;
+            at += 2;
+            if (written != 0 && uncommented[written - 1] != ' ') {
+                uncommented[written++] = ' ';
+            }
+            continue;
+        }
+        uncommented[written++] = text[at++];
+    }
+    uncommented[written] = '\0';
+    bool resolved = style_resolve_value(sheet, uncommented, written, output,
+                                        output_size, depth);
+    style_long_values_end(sheet, mark);
+    return resolved;
 }
 
 static bool style_resolve_value_nested(const Stylesheet *sheet,
                                        const char *text, size_t length,
                                        char *output, size_t output_size,
-                                       unsigned depth)
+                                       unsigned depth, bool *changed)
 {
     trim(&text, &length);
     bool has_comment = false;
@@ -3409,51 +3772,9 @@ static bool style_resolve_value_nested(const Stylesheet *sheet,
         }
     }
     if (has_comment) {
-        /* CSS comments are removed before property-value tokenization. Keep
-           the exceptional normalization path stack-bounded; ordinary values
-           remain allocation-free and retain their existing larger caps. */
-        char uncommented[STYLE_CUSTOM_RESOLVED_CAPACITY];
-        size_t written = 0;
-        quote = 0;
-        for (size_t at = 0; at < length;) {
-            if (quote != 0) {
-                if (written + 1 >= sizeof(uncommented)) return false;
-                uncommented[written++] = text[at];
-                if (text[at] == '\\' && at + 1 < length) {
-                    at++;
-                    if (written + 1 >= sizeof(uncommented)) return false;
-                    uncommented[written++] = text[at];
-                } else if (text[at] == quote) {
-                    quote = 0;
-                }
-                at++;
-                continue;
-            }
-            if (text[at] == '\'' || text[at] == '"') {
-                if (written + 1 >= sizeof(uncommented)) return false;
-                quote = text[at];
-                uncommented[written++] = text[at++];
-                continue;
-            }
-            if (at + 1 < length && text[at] == '/'
-                && text[at + 1] == '*') {
-                at += 2;
-                while (at + 1 < length
-                       && !(text[at] == '*' && text[at + 1] == '/')) at++;
-                if (at + 1 >= length) return false;
-                at += 2;
-                if (written != 0 && uncommented[written - 1] != ' ') {
-                    if (written + 1 >= sizeof(uncommented)) return false;
-                    uncommented[written++] = ' ';
-                }
-                continue;
-            }
-            if (written + 1 >= sizeof(uncommented)) return false;
-            uncommented[written++] = text[at++];
-        }
-        uncommented[written] = '\0';
-        return style_resolve_value(sheet, uncommented, written, output,
-                                   output_size, depth);
+        if (changed != NULL) *changed = true;
+        return style_resolve_value_uncommented(sheet, text, length, output,
+                                               output_size, depth);
     }
     size_t declaration_length = declaration_value_length(text, length);
     if (declaration_length != length) {
@@ -3464,40 +3785,39 @@ static bool style_resolve_value_nested(const Stylesheet *sheet,
        is not kept shortened. */
     if (length >= STYLE_IMAGE_SHORTEN_LENGTH && sheet != NULL) {
         int resolved = style_resolve_value_shortened(
-            (Stylesheet *) sheet, text, length, output, output_size, depth);
+            (Stylesheet *) sheet, text, length, output, output_size, depth,
+            changed);
         if (resolved >= 0) return resolved != 0;
     }
-    size_t first = length;
-    for (size_t i = 0; i + 4 <= length; i++) {
-        if (memcmp(text + i, "var(", 4) == 0) { first = i; break; }
-    }
+    size_t first = (size_t) (style_find_var(text, length) - text);
     if (first == length) {
-        if (length >= output_size) return false;
+        if (length >= output_size) return style_value_overflows(sheet);
         memcpy(output, text, length);
         output[length] = '\0';
         return true;
     }
-    if (depth >= 4) return false;
+    if (changed != NULL) *changed = true;
+    if (depth >= STYLE_VARIABLE_FALLBACK_DEPTH) return false;
     size_t written = 0;
     size_t at = 0;
     size_t next_var = first;
     while (at < length) {
         size_t start = next_var;
         if (start < at) {
-            start = at;
-            while (start + 4 <= length
-                   && memcmp(text + start, "var(", 4) != 0) start++;
+            start = (size_t) (style_find_var(text + at, length - at) - text);
         }
         next_var = 0;
         if (start + 4 > length) {
             size_t remainder = length - at;
-            if (written + remainder >= output_size) return false;
+            if (written + remainder >= output_size)
+                return style_value_overflows(sheet);
             memcpy(output + written, text + at, remainder);
             written += remainder;
             break;
         }
         size_t prefix = start - at;
-        if (written + prefix >= output_size) return false;
+        if (written + prefix >= output_size)
+            return style_value_overflows(sheet);
         memcpy(output + written, text + at, prefix);
         written += prefix;
         size_t close = start + 4;
@@ -3526,62 +3846,49 @@ static bool style_resolve_value_nested(const Stylesheet *sheet,
             name = decoded;
             name_length = strlen(decoded);
         }
-        /* The looked-up value, already resolved where it was declared:
-           at most STYLE_CUSTOM_RESOLVED_CAPACITY, never truncated (a longer
-           one is not found). */
-        char raw[STYLE_CUSTOM_RESOLVED_CAPACITY];
-        const char *replacement = NULL;
-        size_t replacement_length = 0;
-        /* A custom property set to "initial" holds the guaranteed-invalid
+        /* The looked-up value, already resolved where it was declared. A
+           custom property set to "initial" holds the guaranteed-invalid
            value: var() then takes its fallback, exactly as if it were
            undefined. lightningcss's light-dark() lowering depends on it
            ("--lightningcss-light: initial" selects every light fallback). */
-        bool defined = lookup_variable(sheet, name, name_length, raw,
-                                       sizeof(raw));
+        char *slot = output + written;
+        size_t room = output_size - written;
+        bool defined = lookup_variable(sheet, name, name_length, slot, room);
+        const char *kept = slot;
+        size_t kept_length = defined ? strlen(slot) : 0;
+        trim(&kept, &kept_length);
+        if (defined && span_case_equal(kept, kept_length, "initial"))
+            defined = false;
+        if (!defined && sheet != NULL && sheet->resolve_scratch != NULL
+            && sheet->resolve_scratch->value_overflow) return false;
         if (defined) {
-            const char *raw_value = raw;
-            size_t raw_length = strlen(raw);
-            trim(&raw_value, &raw_length);
-            defined = !span_case_equal(raw_value, raw_length, "initial");
-        }
-        if (defined) {
-            replacement = raw;
-            replacement_length = strlen(raw);
-        }
-        else if (comma < inside_length) {
-            replacement = inside + comma + 1;
-            replacement_length = inside_length - comma - 1;
-        }
-        else {
+            kept_length = declaration_value_length(kept, kept_length);
+            trim(&kept, &kept_length);
+            if (style_find_var(kept, kept_length) != kept + kept_length) {
+                /* A lookup with no element answers the declared text. */
+                struct StyleLongValue *mark = sheet->long_values;
+                char *copy = style_long_value(sheet, kept_length);
+                if (copy != NULL) memcpy(copy, kept, kept_length);
+                bool resolved = copy != NULL
+                    && style_resolve_value(sheet, copy, kept_length, slot,
+                                           room, depth + 1);
+                style_long_values_end(sheet, mark);
+                if (!resolved) return false;
+                kept = slot;
+                kept_length = strlen(slot);
+            }
+            memmove(slot, kept, kept_length);
+            written += kept_length;
+        } else if (comma < inside_length) {
+            if (!style_resolve_value(sheet, inside + comma + 1,
+                                     inside_length - comma - 1, slot, room,
+                                     depth + 1)) return false;
+            written += strlen(slot);
+        } else {
             if (sheet != NULL && sheet->resolve_scratch != NULL)
                 sheet->resolve_scratch->variable_missing = true;
             return false;
         }
-        char resolved[STYLE_CUSTOM_RESOLVED_CAPACITY];
-        const char *resolved_ptr = NULL;
-        size_t resolved_length = 0;
-        if (memchr(replacement, '(', replacement_length) == NULL
-            && memchr(replacement, '/', replacement_length) == NULL) {
-            resolved_ptr = replacement;
-            resolved_length = replacement_length;
-            trim(&resolved_ptr, &resolved_length);
-            size_t decl_len = declaration_value_length(resolved_ptr,
-                                                       resolved_length);
-            if (decl_len != resolved_length) {
-                resolved_length = decl_len;
-                trim(&resolved_ptr, &resolved_length);
-            }
-        } else {
-            if (!style_resolve_value(sheet, replacement, replacement_length,
-                                     resolved, sizeof(resolved), depth + 1)) {
-                return false;
-            }
-            resolved_ptr = resolved;
-            resolved_length = strlen(resolved);
-        }
-        if (written + resolved_length >= output_size) return false;
-        memcpy(output + written, resolved_ptr, resolved_length);
-        written += resolved_length;
         at = close + 1;
         /* var() substitutes tokens, not characters. Preserve a boundary
            when serializing a replacement beside a name/number: otherwise
@@ -3591,10 +3898,18 @@ static bool style_resolve_value_nested(const Stylesheet *sheet,
             && !isspace((unsigned char) output[written - 1])
             && (name_character(text[at]) || text[at] == '.'
                 || text[at] == '%' || text[at] == '\\')) {
-            if (written + 1 >= output_size) return false;
+            if (written + 1 >= output_size)
+                return style_value_overflows(sheet);
             output[written++] = ' ';
         }
     }
+    /* Substitutions that are empty leave their spaces. */
+    while (written != 0 && isspace((unsigned char) output[written - 1]))
+        written--;
+    size_t blank = 0;
+    while (blank < written && isspace((unsigned char) output[blank])) blank++;
+    written -= blank;
+    if (blank != 0) memmove(output, output + blank, written);
     output[written] = '\0';
     return true;
 }
@@ -3604,13 +3919,13 @@ const char *style_retained_presentation_property(
 {
     /* NanoSVG applies the winding rule stored as fill-rule when a path is
        used by a clipping path. Canonicalizing CSS clip-rule here preserves
-       the authored clipping result without adding a thirteenth retained
-       presentation field to every bounded batch. */
+       the authored clipping result without another retained presentation
+       field in every bounded batch. */
     if (span_case_equal(name, name_length, "clip-rule")) {
         return "fill-rule";
     }
     int index = style_retained_presentation_index(name, name_length);
-    return index < 0 ? NULL : retained_presentation_names[index];
+    return index < 0 ? NULL : retained_presentation[index].name;
 }
 
 uint64_t style_retained_gate_name_bit(const char *name, size_t length)
@@ -3631,16 +3946,6 @@ uint64_t style_retained_gate_absent_bits(const Stylesheet *sheet,
         || sheet->custom_rule_index_count != sheet->custom_rule_count
         || gate->generation != sheet->retained_gate_generation) return 0;
     return ~(gate->mask | sheet->retained_gate_keyless);
-}
-
-bool style_inline_style_readable(const Stylesheet *sheet,
-                                 lxb_dom_node_t *node)
-{
-    /* As inline_variable_value reads it. */
-    size_t length = 0;
-    return !(sheet != NULL && sheet->block_inline_style_attributes
-             && !document_style_attribute_cssom_authorized(node))
-        && document_attribute(node, "style", &length) != NULL;
 }
 
 void stylesheet_prepare_custom_rule_index(Stylesheet *sheet)
@@ -3668,7 +3973,9 @@ void stylesheet_prepare_custom_rule_index(Stylesheet *sheet)
     for (size_t i = 0; i < sheet->custom_rule_count; i++) {
         const StyleCustomRule *rule = &sheet->custom_rules[i];
         /* Retained rules pack declaration order in the low eight bits. */
-        bool scoped = shadow_only != 0
+        bool part = sheet->scopes.part_rules
+            && style_selector_is_part(rule->selector, rule->selector_length);
+        bool scoped = shadow_only != 0 && !part
             && (style_adopted_source_bit(sheet, rule->order >> 8)
                 & shadow_only) != 0;
         uint32_t hash = custom_rule_name_hash(rule->name,
@@ -3686,7 +3993,7 @@ void stylesheet_prepare_custom_rule_index(Stylesheet *sheet)
         }
         /* A rule of a sheet only shadow roots adopt is admitted by its
            adopting roots, not a <style>'s tree; it stays in group 0. */
-        uint32_t group = scoped ? 0 : style_shadow_carrier_group(
+        uint32_t group = scoped || part ? 0 : style_shadow_carrier_group(
             sheet, style_shadow_scope_carrier(sheet, rule->order >> 8));
         entries[i] = (StyleCustomRuleIndexEntry) {
             .key = (hash & ~STYLE_CUSTOM_KEY_GROUP_MASK) | group,

@@ -14,6 +14,7 @@ const cases=[
  ['Forms','__tilefinchCreateFormCollections',()=>document.createElement('select').options],
  ['Rule','__tilefinchCreateRuleModel',()=>{const s=new CSSStyleSheet();s.replaceSync('a{color:red}');return s.cssRules}],
  ['FrameClone','__tilefinchCreateFrameClone',()=>window.postMessage({a:1},'*')],
+ ['FrameContent','__tilefinchCreateFrameContent',()=>{const f=document.createElement('iframe');body().appendChild(f);return f.contentWindow}],
  ['Geometry','__tilefinchCreateLayoutlessGeometry',()=>{const d=document.createElement('div');body().appendChild(d);return d.getBoundingClientRect()}],
  ['Validation','__tilefinchCreateConstraintValidation',()=>document.createElement('input').validity.valid],
  ['DetachedDocuments','__tilefinchCreateDetachedDocument',()=>document.implementation.createDocument(null,'x')],

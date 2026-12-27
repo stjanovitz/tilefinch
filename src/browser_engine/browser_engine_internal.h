@@ -251,9 +251,6 @@ struct BrowserEngine {
     BrowserEngineState state;
     bool session_ready;
     bool navigation_ready;
-    /* A script navigation taken for the frontend keeps its referer and
-       user activation for the navigation job begun next. */
-    bool script_navigation_attributed;
     bool fonts_ready;
     uint64_t startup_deferral_started_us;
     /* Idle turns: the script-bytecode store or persistent-tier step
@@ -459,6 +456,7 @@ void browser_engine_replacement_outcome(void *opaque,
     const NavigationSession *session, bool success);
 bool browser_engine_report_retired_update(BrowserEngine *engine,
     const char *phase);
+void browser_engine_discard_activation(BrowserEngine *engine);
 void browser_engine_reset_provisional_viewport(BrowserEngine *engine);
 void browser_engine_reset_shell(BrowserEngine *engine);
 bool browser_engine_restore_candidate_controls(void *opaque,
@@ -474,8 +472,6 @@ bool browser_engine_commit_same_document_action(BrowserEngine *engine,
     const char *url);
 uint64_t browser_engine_focus_identity(const NavigationSession *navigation,
     int kind, size_t raw_index);
-const char *browser_engine_history_destination(const NavigationSession *nav,
-    int delta);
 bool browser_engine_history_focus_visible(const BrowserEngine *engine,
     int top);
 uint64_t browser_engine_history_hash_attribute(uint64_t identity,
@@ -489,5 +485,8 @@ bool browser_engine_retry_deferred_autofocus(BrowserEngine *engine,
 lxb_dom_node_t *browser_engine_semantic_focus(const BrowserEngine *engine,
     int kind, size_t ordinal, size_t *raw_index);
 void browser_engine_store_current_focus(BrowserEngine *engine);
+
+/* The render shell holds the current layout: nothing published is owed. */
+void browser_engine_note_layout_rendered(BrowserEngine *engine);
 
 #endif

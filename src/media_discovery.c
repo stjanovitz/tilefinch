@@ -3278,6 +3278,14 @@ const MediaDeclaredVideo *media_declared_video_cached(
         ? &mutable_document->declared_video_cache->selected : NULL;
 }
 
+bool media_video_is_decoration(lxb_dom_node_t *video)
+{
+    size_t length = 0;
+    return document_attribute(video, "loop", &length) != NULL
+        && document_attribute(video, "muted", &length) != NULL
+        && document_attribute(video, "controls", &length) == NULL;
+}
+
 const MediaDeclaredVideo *media_declared_video_or_embed_cached(
     const PocDocument *document)
 {

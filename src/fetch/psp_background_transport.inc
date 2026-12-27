@@ -17,159 +17,7 @@
 #include "tilefinch/user_agent.h"
 #define FETCH_BACKGROUND_USER_AGENT TILEFINCH_BROWSER_USER_AGENT
 
-typedef enum {
-    FETCH_BACKGROUND_SLOT_FREE = 0,
-    FETCH_BACKGROUND_SLOT_PREPARING,
-    FETCH_BACKGROUND_SLOT_QUEUED,
-    FETCH_BACKGROUND_SLOT_RUNNING,
-    FETCH_BACKGROUND_SLOT_COMPLETE,
-    FETCH_BACKGROUND_SLOT_TAKING
-} FetchBackgroundSlotState;
-
-typedef enum {
-    FETCH_BACKGROUND_CHUNK_EMPTY = 0,
-    FETCH_BACKGROUND_CHUNK_READY,
-    FETCH_BACKGROUND_CHUNK_TAKING
-} FetchBackgroundChunkState;
-
-typedef enum {
-    FETCH_BACKGROUND_HEADERS_EMPTY = 0,
-    FETCH_BACKGROUND_HEADERS_READY,
-    FETCH_BACKGROUND_HEADERS_TAKEN
-} FetchBackgroundHeadersState;
-
-typedef enum {
-    FETCH_BACKGROUND_PRECONNECT_FREE = 0,
-    FETCH_BACKGROUND_PRECONNECT_PREPARING,
-    FETCH_BACKGROUND_PRECONNECT_QUEUED,
-    FETCH_BACKGROUND_PRECONNECT_RUNNING,
-    FETCH_BACKGROUND_PRECONNECT_CONNECTED,
-    FETCH_BACKGROUND_PRECONNECT_FAILED
-} FetchBackgroundPreconnectState;
-
-typedef struct {
-    uint16_t value_offset;
-    uint16_t value_length;
-} FetchBackgroundCookie;
-
-typedef struct {
-    atomic_int state;
-    atomic_int cancel_requested;
-    atomic_int discard_requested;
-    atomic_uint received_body_bytes;
-    atomic_uint generation;
-    atomic_int chunk_state;
-    atomic_uint chunk_bytes;
-    atomic_int headers_state;
-    int buffer_index;
-    CURL *easy;
-    struct curl_slist *headers;
-    FetchRedirectUrlValidator validator;
-    size_t maximum_bytes;
-    size_t stream_chunk_target;
-    size_t length;
-    /* A streaming chunk's first byte in its buffer (background_chunk.h). */
-    size_t chunk_offset;
-    long timeout_ms;
-    long connect_timeout_ms;
-    uint64_t started_us;
-    uint64_t deadline_us;
-    uint64_t pause_started_us;
-    uint64_t last_progress_us;
-    unsigned redirects;
-    uint32_t redirect_transition_hashes[FETCH_REDIRECT_LIMIT];
-    uint8_t redirect_transition_count;
-    bool redirect_loop_detected;
-    bool streaming;
-    bool single_hop;
-    bool transfer_done;
-    bool curl_paused;
-    bool allow_http_errors;
-    bool redirect_same_origin_only;
-    bool body_enabled;
-    bool identity_encoding;
-    bool icy_status_line;
-    bool raw_gzip_encoding;
-    bool force_fresh_connection;
-    bool tls12_session_resumption;
-    /* FetchRequest.stall_abort_seconds and worker_timing
-       (fetch_background_expiry). */
-    long stall_abort_seconds;
-    FetchWorkerTiming timing;
-    FetchCacheMode cache_mode;
-    bool send_low_client_hints;
-    bool send_client_hints;
-    bool suppress_high_client_hints;
-    bool tls12_retry_attempted;
-    bool response_headers_complete;
-    /* The transport timing as the published headers arrived (name lookup,
-       connect, TLS and first byte are final by then). Written before the
-       headers-ready release and read only after taking them; the result's
-       own timing is resampled at completion. */
-    FetchTransportTiming header_timing;
-    size_t total_length;
-    size_t response_cookie_bytes;
-    size_t response_cookie_count;
-    /* Browser thread only, reset when the slot is claimed: the fields
-       already handed over (the header take hands them first) and whether
-       the chain's capacity cut them short. */
-    size_t cookies_handed;
-    bool cookies_truncated;
-    long header_status;
-    char initial_url[FETCH_BACKGROUND_URL_CAPACITY];
-    char url[FETCH_BACKGROUND_URL_CAPACITY];
-    char referer[FETCH_BACKGROUND_REFERER_CAPACITY];
-    char method[FETCH_BACKGROUND_METHOD_CAPACITY];
-    char body[FETCH_BACKGROUND_BODY_CAPACITY];
-    size_t body_length;
-    char content_type[FETCH_BACKGROUND_CONTENT_TYPE_CAPACITY];
-    char extra_headers[FETCH_BACKGROUND_EXTRA_HEADERS_CAPACITY];
-    /* Non-NULL when the request's body or extra headers did not fit the
-       inline field above (FETCH_BACKGROUND_LARGE_*_LIMIT). Budget is
-       single-owner, so only the browser thread allocates or frees these:
-       when it claims the slot, when it moves a finished or queued slot to
-       FREE, and at shutdown. A slot the worker frees after a discard keeps
-       its copy until the next claim. */
-    char *large_body;
-    char *large_extra_headers;
-    /* The same for a scheduler hop's address of FETCH_BACKGROUND_URL_CAPACITY
-       bytes or more (a redirect chain's long intermediate hop); `url` is
-       then empty and nothing follows a redirect from it here. Read through
-       fetch_background_slot_url(). */
-    char *large_url;
-    /* A navigation's scheduler hop keeps its response's Location here, room
-       for TILEFINCH_URL_LONG_LIMIT bytes, instead of in `location`: the
-       browser thread follows it and it may be several kilobytes. The
-       browser thread allocates and frees it as the two above; the worker
-       only writes into it while the transfer runs. */
-    char *large_location;
-    /* The current response has a Location field. Only its first is kept,
-       as the header snapshot and the browser-thread path keep it, and an
-       empty one still makes the response a redirect (the browser thread
-       resolves it against the hop's address). */
-    bool location_present;
-    char cookie[FETCH_BACKGROUND_COOKIE_CAPACITY];
-    char origin[FETCH_BACKGROUND_ORIGIN_CAPACITY];
-    char accept[FETCH_BACKGROUND_ACCEPT_CAPACITY];
-    char user_agent[FETCH_BACKGROUND_USER_AGENT_CAPACITY];
-    char if_none_match[192];
-    char if_modified_since[128];
-    char client_hint_tokens[1024];
-    char client_hint_origin[2048];
-    char sec_fetch_dest[FETCH_BACKGROUND_FETCH_TOKEN_CAPACITY];
-    char sec_fetch_mode[FETCH_BACKGROUND_FETCH_TOKEN_CAPACITY];
-    char sec_fetch_site[FETCH_BACKGROUND_FETCH_TOKEN_CAPACITY];
-    bool sec_fetch_user;
-    bool upgrade_insecure_requests;
-    FetchPrivateNetworkGuard private_network;
-    char location[FETCH_BACKGROUND_URL_CAPACITY];
-    char content_range[128];
-    char content_type_response[128];
-    char response_cookie_storage[FETCH_BACKGROUND_RESPONSE_COOKIE_BYTES];
-    FetchBackgroundCookie response_cookies[FETCH_RESPONSE_COOKIE_CAPACITY];
-    char curl_error[CURL_ERROR_SIZE];
-    FetchBackgroundResult result;
-} FetchBackgroundSlot;
+#include "background_request_slot.h"
 
 /* The current response's Location and the buffer it is kept in: a
    navigation's scheduler hop has room for a long one (large_location). */
@@ -187,13 +35,6 @@ static char *fetch_background_slot_location_buffer(
         ? TILEFINCH_URL_LONG_LIMIT : sizeof(slot->location);
     return slot->large_location != NULL ? slot->large_location
                                         : slot->location;
-}
-
-static void fetch_background_slot_clear_location(FetchBackgroundSlot *slot)
-{
-    slot->location_present = false;
-    slot->location[0] = '\0';
-    if (slot->large_location != NULL) slot->large_location[0] = '\0';
 }
 
 typedef struct {
@@ -384,6 +225,7 @@ static void fetch_background_reset_response_headers(
     slot->result.content_type[0] = '\0';
     slot->result.etag[0] = '\0';
     slot->result.last_modified[0] = '\0';
+    slot->result.status_text[0] = '\0';
     slot->result.cf_mitigated[0] = '\0';
     slot->result.accept_ch[0] = '\0';
     slot->result.critical_ch[0] = '\0';
@@ -568,6 +410,12 @@ static size_t fetch_background_receive_header(
             slot->result.negotiated_http_version = negotiated_http_version;
             slot->header_status = status;
             slot->result.status_code = status;
+            const char *space = memchr(data, ' ', length);
+            if (space != NULL)
+                fetch_copy_status_text(
+                    slot->result.status_text,
+                    sizeof(slot->result.status_text), space + 1,
+                    length - (size_t) (space + 1 - data));
         }
     } else if ((length == 2u && data[0] == '\r' && data[1] == '\n')
                || (length == 1u && data[0] == '\n')) {
@@ -729,22 +577,19 @@ static bool fetch_background_append_named_header(
         && fetch_background_append_header(slot, line);
 }
 
+/* `headers` is the slot's own copy: each line is ended in place while curl
+   copies it, since this thread has neither the budget nor the stack for one. */
 static bool fetch_background_append_extra_headers(
-    FetchBackgroundSlot *slot, const char *headers)
+    FetchBackgroundSlot *slot, char *headers)
 {
-    if (headers == NULL || headers[0] == '\0') return true;
-    const char *at = headers;
-    while (*at != '\0') {
-        const char *end = strchr(at, '\n');
-        if (end == NULL) end = at + strlen(at);
-        size_t length = (size_t) (end - at);
-        if (length == 0 || length >= FETCH_EXTRA_HEADER_LINE_MAX)
-            return false;
-        char line[FETCH_EXTRA_HEADER_LINE_MAX];
-        memcpy(line, at, length);
-        line[length] = '\0';
-        if (!fetch_background_append_header(slot, line)) return false;
-        at = *end == '\0' ? end : end + 1;
+    for (char *at = headers; at != NULL && *at != '\0';) {
+        char *end = strchr(at, '\n');
+        if (end == at) return false;
+        if (end != NULL) *end = '\0';
+        bool added = fetch_background_append_header(slot, at);
+        if (end != NULL) *end = '\n';
+        if (!added) return false;
+        at = end == NULL ? NULL : end + 1;
     }
     return true;
 }
@@ -755,8 +600,8 @@ static const char *fetch_background_slot_body(
     return slot->large_body != NULL ? slot->large_body : slot->body;
 }
 
-static const char *fetch_background_slot_extra_headers(
-    const FetchBackgroundSlot *slot)
+static char *fetch_background_slot_extra_headers(
+    FetchBackgroundSlot *slot)
 {
     return slot->large_extra_headers != NULL
         ? slot->large_extra_headers : slot->extra_headers;
@@ -774,10 +619,12 @@ static void fetch_background_slot_drop_large_fields(
 {
     budget_free(fetch_background.budget, slot->large_body);
     budget_free(fetch_background.budget, slot->large_extra_headers);
+    budget_free(fetch_background.budget, slot->large_cookie);
     budget_free(fetch_background.budget, slot->large_url);
     budget_free(fetch_background.budget, slot->large_location);
     slot->large_body = NULL;
     slot->large_extra_headers = NULL;
+    slot->large_cookie = NULL;
     slot->large_url = NULL;
     slot->large_location = NULL;
 }
@@ -839,6 +686,25 @@ static bool fetch_background_slot_store_request_payload(
         || request->body_length > FETCH_BACKGROUND_LARGE_BODY_LIMIT
         || (request->body_length != 0 && request->body == NULL))
         return false;
+    const char *cookie = request->cookie == NULL ? "" : request->cookie;
+    size_t cookie_length = strlen(cookie);
+    if (cookie_length > FETCH_BACKGROUND_LARGE_COOKIE_LIMIT) return false;
+    slot->cookie[0] = '\0';
+    if (cookie_length < sizeof(slot->cookie)) {
+        memcpy(slot->cookie, cookie, cookie_length + 1u);
+    } else {
+        static const char name[] = "Cookie: ";
+        slot->large_cookie = budget_malloc_category(
+            fetch_background.budget, BUDGET_CATEGORY_RESOURCE,
+            sizeof(name) + cookie_length);
+        if (slot->large_cookie == NULL) {
+            fetch_background_slot_drop_large_fields(slot);
+            return false;
+        }
+        memcpy(slot->large_cookie, name, sizeof(name) - 1u);
+        memcpy(slot->large_cookie + sizeof(name) - 1u, cookie,
+               cookie_length + 1u);
+    }
     bool stored = fetch_background_slot_store_payload(
             slot->extra_headers, sizeof(slot->extra_headers),
             &slot->large_extra_headers, headers, headers_length)
@@ -891,7 +757,7 @@ static bool fetch_background_configure_request_shape(
     }
     const char *cache_control = NULL;
     const char *pragma = NULL;
-    const char *extra_headers = fetch_background_slot_extra_headers(slot);
+    char *extra_headers = fetch_background_slot_extra_headers(slot);
     fetch_cache_mode_headers(
         slot->cache_mode, extra_headers, &cache_control, &pragma);
     return hints_ready && configure_easy_method(
@@ -902,6 +768,8 @@ static bool fetch_background_configure_request_shape(
                slot, "Origin", slot->origin)
         && fetch_background_append_named_header(
                slot, "Cookie", slot->cookie)
+        && (slot->large_cookie == NULL
+            || fetch_background_append_header(slot, slot->large_cookie))
         && fetch_background_append_named_header(
                slot, "Accept", slot->accept)
         && fetch_background_append_named_header(
@@ -2408,6 +2276,33 @@ static bool fetch_background_stream_request_supported(
         url, request, maximum_bytes, timeout_ms, single_hop);
 }
 
+static FetchBackgroundSlot *fetch_background_prepare_slot(
+    FetchBackgroundLane lane, bool streaming, FetchBackgroundEnqueueStatus *status)
+{
+    bool priority = atomic_load_explicit(
+        &fetch_background_media_priority_active, memory_order_acquire) != 0;
+    return fetch_background_claim_slot(fetch_background.slots, lane,
+                                       priority, streaming, status);
+}
+
+static uint64_t fetch_background_submit_slot(
+    FetchBackgroundSlot *slot, const FetchRequest *request, size_t maximum_bytes,
+    long timeout_ms, bool single_hop, size_t publication_bytes,
+    FetchBackgroundEnqueueStatus *status)
+{
+    uint32_t generation = fetch_background_publish_slot(
+        slot, request, maximum_bytes, timeout_ms, single_hop,
+        publication_bytes, fetch_background_now_us());
+    (void) sceKernelSetEventFlag(
+        fetch_background.event, FETCH_BACKGROUND_EVENT_WAKE);
+#if LIBCURL_VERSION_NUM >= 0x074400
+    (void) curl_multi_wakeup(fetch_background.multi);
+#endif
+    if (status != NULL) *status = FETCH_BACKGROUND_ENQUEUE_ADMITTED;
+    return fetch_background_make_id(
+        (unsigned) (slot - fetch_background.slots), generation);
+}
+
 static uint64_t fetch_background_transport_enqueue_stream_internal(
     const char *url, const FetchRequest *request,
     size_t maximum_bytes, long timeout_ms, bool single_hop,
@@ -2445,155 +2340,57 @@ static uint64_t fetch_background_transport_enqueue_stream_internal(
         if (status != NULL) *status = FETCH_BACKGROUND_ENQUEUE_UNSUPPORTED;
         return 0;
     }
-    unsigned slot_limit = fetch_background_admission_slot_limit(
-        lane,
-        atomic_load_explicit(
-            &fetch_background_media_priority_active,
-            memory_order_acquire) != 0);
-    for (unsigned i = 0; i < slot_limit; i++) {
-        FetchBackgroundSlot *slot = &fetch_background.slots[i];
-        int expected = FETCH_BACKGROUND_SLOT_FREE;
-        if (!atomic_compare_exchange_strong_explicit(
-                &slot->state, &expected, FETCH_BACKGROUND_SLOT_PREPARING,
-                memory_order_acq_rel, memory_order_acquire)) continue;
-        bool copied =
-            fetch_background_copy_field(
-                slot->method, sizeof(slot->method), method)
-            && fetch_background_copy_field(
-                slot->content_type, sizeof(slot->content_type),
-                request->content_type)
-            && fetch_background_copy_field(
-                slot->cookie, sizeof(slot->cookie), request->cookie)
-            && fetch_background_copy_field(
-                slot->referer, sizeof(slot->referer), request->referer)
-            && fetch_background_copy_field(
-                slot->origin, sizeof(slot->origin), request->origin)
-            && fetch_background_copy_field(
-                slot->accept, sizeof(slot->accept), request->accept)
-            && fetch_background_copy_field(
-                slot->user_agent, sizeof(slot->user_agent),
-                request->user_agent)
-            && fetch_background_copy_field(
-                slot->if_none_match, sizeof(slot->if_none_match),
-                request->if_none_match)
-            && fetch_background_copy_field(
-                slot->if_modified_since, sizeof(slot->if_modified_since),
-                request->if_modified_since)
-            && fetch_background_copy_field(
-                slot->client_hint_tokens,
-                sizeof(slot->client_hint_tokens),
-                request->client_hint_tokens)
-            && fetch_background_copy_field(
-                slot->client_hint_origin,
-                sizeof(slot->client_hint_origin),
-                request->client_hint_origin)
-            && fetch_background_copy_field(
-                slot->sec_fetch_dest, sizeof(slot->sec_fetch_dest),
-                request->sec_fetch_dest)
-            && fetch_background_copy_field(
-                slot->sec_fetch_mode, sizeof(slot->sec_fetch_mode),
-                request->sec_fetch_mode)
-            && fetch_background_copy_field(
-                slot->sec_fetch_site, sizeof(slot->sec_fetch_site),
-                request->sec_fetch_site);
-        bool payload_stored = copied
-            && fetch_background_slot_store_request_payload(
-                   slot, request, url, single_hop);
-        if (!payload_stored) {
-            fetch_background_slot_drop_large_fields(slot);
-            atomic_store_explicit(
-                &slot->state, FETCH_BACKGROUND_SLOT_FREE,
-                memory_order_release);
-            if (status != NULL)
-                *status = copied ? FETCH_BACKGROUND_ENQUEUE_MEMORY
-                                 : FETCH_BACKGROUND_ENQUEUE_UNSUPPORTED;
-            return 0;
-        }
-        uint32_t generation = fetch_background_generation_next(
-            atomic_load_explicit(
-                &slot->generation, memory_order_relaxed));
-        atomic_store_explicit(
-            &slot->generation, generation, memory_order_release);
-        slot->buffer_index = -1;
-        slot->streaming = true;
-        slot->single_hop = single_hop;
-        slot->cookies_handed = 0;
-        slot->cookies_truncated = false;
-        slot->transfer_done = false;
-        slot->curl_paused = false;
-        slot->pause_started_us = 0;
-        slot->allow_http_errors = request->allow_http_errors;
-        slot->redirect_same_origin_only = !single_hop;
-        slot->body_enabled = true;
-        slot->body_length = request->body_length;
-        slot->identity_encoding = request->identity_encoding;
-        slot->icy_status_line = request->icy_status_line;
-        slot->raw_gzip_encoding = request->raw_gzip_encoding;
-        slot->force_fresh_connection = request->force_fresh_connection;
-        slot->tls12_session_resumption = request->tls12_session_resumption;
-        slot->stall_abort_seconds = request->stall_abort_seconds;
-        slot->timing = request->worker_timing;
-        slot->cache_mode = request->cache_mode;
-        slot->send_low_client_hints = request->send_low_client_hints;
-        slot->send_client_hints = request->send_client_hints;
-        slot->suppress_high_client_hints = false;
-        slot->sec_fetch_user = request->sec_fetch_user;
-        slot->upgrade_insecure_requests = request->upgrade_insecure_requests;
-        slot->private_network.required = request->block_private_network;
-        slot->private_network.blocked = false;
-        slot->validator = request->redirect_url_validator;
-        slot->maximum_bytes = maximum_bytes;
-        slot->stream_chunk_target =
-            fetch_background_stream_publication_target(
-                publication_bytes, maximum_bytes);
-        slot->timeout_ms = timeout_ms;
-        slot->connect_timeout_ms = request->connect_timeout_ms;
-        slot->started_us = fetch_background_now_us();
-        slot->last_progress_us = slot->started_us;
-        uint64_t duration = (uint64_t) timeout_ms * UINT64_C(1000);
-        slot->deadline_us = duration > UINT64_MAX - slot->started_us
-            ? UINT64_MAX : slot->started_us + duration;
-        slot->redirects = 0;
-        slot->redirect_transition_count = 0u;
-        slot->redirect_loop_detected = false;
-        slot->tls12_retry_attempted = false;
-        slot->header_status = 0;
-        slot->response_headers_complete = false;
-        slot->length = 0;
-        slot->chunk_offset = 0;
-        slot->total_length = 0;
-        fetch_background_slot_clear_location(slot);
-        slot->content_range[0] = '\0';
-        slot->content_type_response[0] = '\0';
-        slot->curl_error[0] = '\0';
-        memset(&slot->result, 0, sizeof(slot->result));
-        atomic_store_explicit(
-            &slot->cancel_requested, 0, memory_order_release);
-        atomic_store_explicit(
-            &slot->discard_requested, 0, memory_order_release);
-        atomic_store_explicit(
-            &slot->received_body_bytes, 0u, memory_order_release);
-        atomic_store_explicit(
-            &slot->chunk_state, FETCH_BACKGROUND_CHUNK_EMPTY,
-            memory_order_release);
-        atomic_store_explicit(
-            &slot->chunk_bytes, 0u, memory_order_release);
-        atomic_store_explicit(
-            &slot->headers_state, FETCH_BACKGROUND_HEADERS_EMPTY,
-            memory_order_release);
-        atomic_store_explicit(
-            &slot->state, FETCH_BACKGROUND_SLOT_QUEUED,
-            memory_order_release);
-        (void) sceKernelSetEventFlag(
-            fetch_background.event, FETCH_BACKGROUND_EVENT_WAKE);
-#if LIBCURL_VERSION_NUM >= 0x074400
-        (void) curl_multi_wakeup(fetch_background.multi);
-#endif
-        if (status != NULL) *status = FETCH_BACKGROUND_ENQUEUE_ADMITTED;
-        return fetch_background_make_id(i, generation);
+    FetchBackgroundSlot *slot = fetch_background_prepare_slot(lane, true, status);
+    if (!slot) return 0;
+    bool copied =
+        fetch_background_copy_field(
+            slot->method, sizeof(slot->method), method)
+        && fetch_background_copy_field(
+            slot->content_type, sizeof(slot->content_type),
+            request->content_type)
+        && fetch_background_copy_field(
+            slot->referer, sizeof(slot->referer), request->referer)
+        && fetch_background_copy_field(
+            slot->origin, sizeof(slot->origin), request->origin)
+        && fetch_background_copy_field(
+            slot->accept, sizeof(slot->accept), request->accept)
+        && fetch_background_copy_field(
+            slot->user_agent, sizeof(slot->user_agent),
+            request->user_agent)
+        && fetch_background_copy_field(
+            slot->if_none_match, sizeof(slot->if_none_match),
+            request->if_none_match)
+        && fetch_background_copy_field(
+            slot->if_modified_since, sizeof(slot->if_modified_since),
+            request->if_modified_since)
+        && fetch_background_copy_field(
+            slot->client_hint_tokens,
+            sizeof(slot->client_hint_tokens),
+            request->client_hint_tokens)
+        && fetch_background_copy_field(
+            slot->client_hint_origin,
+            sizeof(slot->client_hint_origin),
+            request->client_hint_origin)
+        && fetch_background_copy_field(
+            slot->sec_fetch_dest, sizeof(slot->sec_fetch_dest),
+            request->sec_fetch_dest)
+        && fetch_background_copy_field(
+            slot->sec_fetch_mode, sizeof(slot->sec_fetch_mode),
+            request->sec_fetch_mode)
+        && fetch_background_copy_field(
+            slot->sec_fetch_site, sizeof(slot->sec_fetch_site),
+            request->sec_fetch_site);
+    bool payload_stored = copied
+        && fetch_background_slot_store_request_payload(
+               slot, request, url, single_hop);
+    if (!payload_stored) {
+        fetch_background_slot_drop_large_fields(slot);
+        return fetch_background_abort_claim(
+            slot, status, copied ? FETCH_BACKGROUND_ENQUEUE_MEMORY
+                                 : FETCH_BACKGROUND_ENQUEUE_UNSUPPORTED);
     }
-    if (status != NULL) *status = FETCH_BACKGROUND_ENQUEUE_SATURATED;
-    return 0;
+    return fetch_background_submit_slot(slot, request, maximum_bytes, timeout_ms,
+                                        single_hop, publication_bytes, status);
 }
 
 uint64_t fetch_background_transport_enqueue_stream(
@@ -2702,6 +2499,8 @@ static uint64_t fetch_background_transport_enqueue_fixed_internal(
             && strcasecmp(request->method, "GET") != 0)
         || request->body != NULL || request->body_length != 0
         || request->extra_headers != NULL || request->cookie != NULL
+        || (request->if_none_match && request->if_none_match[0])
+        || (request->if_modified_since && request->if_modified_since[0])
         || request->cookie_session != NULL
         || request->credentials != FETCH_CREDENTIALS_OMIT
         || request->redirect_url_validator == NULL
@@ -2717,124 +2516,30 @@ static uint64_t fetch_background_transport_enqueue_fixed_internal(
         if (status != NULL) *status = FETCH_BACKGROUND_ENQUEUE_UNSUPPORTED;
         return 0;
     }
-    unsigned slot_limit = fetch_background_admission_slot_limit(
-        lane,
-        atomic_load_explicit(
-            &fetch_background_media_priority_active,
-            memory_order_acquire) != 0);
-    for (unsigned i = 0; i < slot_limit; i++) {
-        FetchBackgroundSlot *slot = &fetch_background.slots[i];
-        int expected = FETCH_BACKGROUND_SLOT_FREE;
-        if (!atomic_compare_exchange_strong_explicit(
-                &slot->state, &expected, FETCH_BACKGROUND_SLOT_PREPARING,
-                memory_order_acq_rel, memory_order_acquire)) continue;
-        /* Classify the claimed descriptor before counting required slabs;
-           its prior occupant may have been a streaming request. */
-        slot->streaming = false;
-        FetchBackgroundEnqueueStatus capacity =
-            fetch_background_ensure_fixed_capacity();
-        if (capacity != FETCH_BACKGROUND_ENQUEUE_ADMITTED) {
-            atomic_store_explicit(
-                &slot->state, FETCH_BACKGROUND_SLOT_FREE,
-                memory_order_release);
-            if (status != NULL) *status = capacity;
-            return 0;
-        }
-        uint32_t generation = fetch_background_generation_next(
-            atomic_load_explicit(
-                &slot->generation, memory_order_relaxed));
-        atomic_store_explicit(
-            &slot->generation, generation, memory_order_release);
-        slot->buffer_index = -1;
-        slot->single_hop = false;
-        slot->cookies_handed = 0;
-        slot->cookies_truncated = false;
-        slot->transfer_done = false;
-        slot->curl_paused = false;
-        slot->pause_started_us = 0;
-        slot->allow_http_errors = false;
-        slot->redirect_same_origin_only = false;
-        slot->body_enabled = false;
-        slot->identity_encoding = false;
-        slot->icy_status_line = request->icy_status_line;
-        slot->raw_gzip_encoding = false;
-        /* Fixed-size media windows use this enqueue path. Preserve the
-           caller's retry policy just as the streaming path does; clearing it
-           here silently routed every trickle retry back onto the throttled
-           HTTP/2 connection it was meant to replace. */
-        slot->force_fresh_connection = request->force_fresh_connection;
-        slot->tls12_session_resumption = request->tls12_session_resumption;
-        slot->stall_abort_seconds = request->stall_abort_seconds;
-        slot->timing = FETCH_WORKER_TIMING_DEFAULT;
-        slot->send_low_client_hints = false;
-        slot->send_client_hints = false;
-        slot->suppress_high_client_hints = false;
-        slot->private_network.required = request->block_private_network;
-        slot->private_network.blocked = false;
-        slot->validator = request->redirect_url_validator;
-        slot->maximum_bytes = maximum_bytes;
-        slot->timeout_ms = timeout_ms;
-        slot->connect_timeout_ms = request->connect_timeout_ms;
-        slot->started_us = fetch_background_now_us();
-        slot->last_progress_us = slot->started_us;
-        uint64_t duration = (uint64_t) timeout_ms * UINT64_C(1000);
-        slot->deadline_us = duration > UINT64_MAX - slot->started_us
-            ? UINT64_MAX : slot->started_us + duration;
-        slot->redirects = 0;
-        slot->redirect_transition_count = 0u;
-        slot->redirect_loop_detected = false;
-        slot->tls12_retry_attempted = false;
-        slot->header_status = 0;
-        slot->length = 0;
-        slot->chunk_offset = 0;
-        slot->total_length = 0;
-        memcpy(slot->initial_url, url, url_length + 1u);
-        memcpy(slot->url, url, url_length + 1u);
-        memcpy(slot->referer, referer, referer_length + 1u);
-        slot->location[0] = '\0';
-        slot->content_range[0] = '\0';
-        slot->content_type_response[0] = '\0';
-        slot->method[0] = '\0';
-        fetch_background_slot_drop_large_fields(slot);
-        slot->body[0] = '\0';
-        slot->body_length = 0;
-        slot->content_type[0] = '\0';
-        slot->extra_headers[0] = '\0';
-        slot->cookie[0] = '\0';
-        slot->origin[0] = '\0';
-        slot->accept[0] = '\0';
-        slot->user_agent[0] = '\0';
-        slot->sec_fetch_dest[0] = '\0';
-        slot->sec_fetch_mode[0] = '\0';
-        slot->sec_fetch_site[0] = '\0';
-        slot->sec_fetch_user = false;
-        slot->upgrade_insecure_requests = false;
-        slot->curl_error[0] = '\0';
-        memset(&slot->result, 0, sizeof(slot->result));
-        atomic_store_explicit(
-            &slot->cancel_requested, 0, memory_order_release);
-        atomic_store_explicit(
-            &slot->discard_requested, 0, memory_order_release);
-        atomic_store_explicit(
-            &slot->received_body_bytes, 0u, memory_order_release);
-        atomic_store_explicit(
-            &slot->chunk_state, FETCH_BACKGROUND_CHUNK_EMPTY,
-            memory_order_release);
-        atomic_store_explicit(
-            &slot->chunk_bytes, 0u, memory_order_release);
-        atomic_store_explicit(
-            &slot->state, FETCH_BACKGROUND_SLOT_QUEUED,
-            memory_order_release);
-        (void) sceKernelSetEventFlag(
-            fetch_background.event, FETCH_BACKGROUND_EVENT_WAKE);
-#if LIBCURL_VERSION_NUM >= 0x074400
-        (void) curl_multi_wakeup(fetch_background.multi);
-#endif
-        if (status != NULL) *status = FETCH_BACKGROUND_ENQUEUE_ADMITTED;
-        return fetch_background_make_id(i, generation);
-    }
-    if (status != NULL) *status = FETCH_BACKGROUND_ENQUEUE_SATURATED;
-    return 0;
+    FetchBackgroundSlot *slot = fetch_background_prepare_slot(lane, false, status);
+    if (!slot) return 0;
+    FetchBackgroundEnqueueStatus capacity = fetch_background_ensure_fixed_capacity();
+    if (capacity != FETCH_BACKGROUND_ENQUEUE_ADMITTED)
+        return fetch_background_abort_claim(slot, status, capacity);
+    memcpy(slot->initial_url, url, url_length + 1u);
+    memcpy(slot->url, url, url_length + 1u);
+    memcpy(slot->referer, referer, referer_length + 1u);
+    slot->content_range[0] = '\0';
+    slot->content_type_response[0] = '\0';
+    slot->method[0] = '\0';
+    fetch_background_slot_drop_large_fields(slot);
+    slot->body[0] = '\0';
+    slot->content_type[0] = '\0';
+    slot->extra_headers[0] = '\0';
+    slot->cookie[0] = '\0';
+    slot->origin[0] = '\0';
+    slot->accept[0] = '\0';
+    slot->user_agent[0] = '\0';
+    slot->sec_fetch_dest[0] = '\0';
+    slot->sec_fetch_mode[0] = '\0';
+    slot->sec_fetch_site[0] = '\0';
+    return fetch_background_submit_slot(slot, request, maximum_bytes, timeout_ms,
+                                        false, 0, status);
 }
 
 uint64_t fetch_background_transport_enqueue(
@@ -3001,6 +2706,8 @@ static void fetch_background_copy_header_snapshot(
     snprintf(destination->last_modified,
              sizeof(destination->last_modified), "%s",
              source->last_modified);
+    snprintf(destination->status_text, sizeof(destination->status_text), "%s",
+             source->status_text);
     snprintf(destination->cf_mitigated,
              sizeof(destination->cf_mitigated), "%s",
              source->cf_mitigated);

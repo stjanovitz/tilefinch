@@ -64,6 +64,7 @@
     HOST_EARLIEST_KIND = 5,
     HOST_EARLIEST_TASK_DUE = 6,
     HOST_TIMER_EXCEPTIONS = 7;
+  /* 8 and 9 carry the document's focus: compat.js markFocus. */
   /* ScriptHostTimerKind: the native loop tells frame callbacks, which run
      at a rendering opportunity, from tasks, which run once due. */
   const TIMER_KIND_CODES = Object.freeze({
@@ -130,13 +131,16 @@
   hostState[HOST_NOW] = now;
   hostState[HOST_SAMPLED_CLOCK] = usesSampledClock ? 1 : 0;
   publishTimers();
-  const limit = 128,
+  /* A page can wait on a timer for each of its parts; a refused one is
+     silent, and whatever waits for it never ends. */
+  const limit = 256, pooled = 128,
     /* Browser-owned clocks that each keep at most one timer pending (the CSS
        transition event clock, the property-effect frame, the CSS animation
-       event clock, the motion scan's next chunk, the PBKDF2 slice task and
-       IndexedDB's task queue) draw on these slots above the author limit,
-       so a page that fills the table cannot strand one. */
-    reservedLimit = limit + 6;
+       event clock, the motion scan's next chunk, the wait for a first
+       stylesheet, the PBKDF2 slice task and IndexedDB's task queue) are not
+       refused, so a page that fills the table cannot strand one. */
+    full = (reserved) => timers.length >= limit && !reserved
+      && (timers.length >= 16384 || !__tilefinchMayGrow(timers.length));
   /* The frame loop registers an animation-frame timer every presented frame.
      Reusing retired records and one shared empty argument list keeps the
      steady game loop free of per-frame allocations, which would otherwise
@@ -188,8 +192,7 @@
   //#endif
   function schedule(callback, delay, repeat, args, kind = "timeout",
                     reserved = false, owner = 0) {
-    if (typeof callback !== "function" ||
-        timers.length >= (reserved ? reservedLimit : limit)) return 0;
+    if (typeof callback !== "function" || full(reserved)) return 0;
     const id = nextId++;
     const timerAlgorithm = kind === "timeout" || kind === "interval",
       parentNesting = timerAlgorithm && activeTimer?.nesting > 0
@@ -202,7 +205,7 @@
       registeredAt = currentSchedulerTime();
     /* Delay coercion can run author code that fills the table. Recheck after
        it returns rather than publishing a record beyond the bounded wheel. */
-    if (timers.length >= (reserved ? reservedLimit : limit)) return 0;
+    if (full(reserved)) return 0;
     const timer = timerPool.pop();
     if (timer) {
       timer.id = id;
@@ -228,7 +231,7 @@
     timer.callback = null;
     timer.args = EMPTY_TIMER_ARGS;
     timer.owner = 0;
-    if (timerPool.length < limit) timerPool.push(timer);
+    if (timerPool.length < pooled) timerPool.push(timer);
   }
   /* 0 is private teardown; 1/2/3 identify Window timers/frames/idle. A Worker's
      existing timer set is its opaque author-timer owner token. Nesting > 0
@@ -245,9 +248,12 @@
       }
       return true;
     }
-    const at = timers.findIndex((timer) => timer.id === numericId
-        && (!owner || timer.owner === owner));
-    if (at >= 0) {
+    /* From both ends: a page that clears many goes through them in order. */
+    let at = timers.length, low = -1;
+    while (at-- > 0 && timers[at].id !== numericId)
+      if (++low >= at) at = 0;
+      else if (timers[low].id === numericId) { at = low; break; }
+    if (at >= 0 && (!owner || timers[at].owner === owner)) {
       releaseTimer(timers.splice(at, 1)[0]);
       publishTimers();
       retryTimerCapacity();
@@ -404,15 +410,15 @@
         schedule(deferredScroll, 0, false, EMPTY_TIMER_ARGS, "platform-task"))
       deferredScroll = null;
     const queue = deferredTraversal;
-    while (queue?.count && timers.length < limit) {
+    while (queue?.count && !full()) {
       if (!schedule(queue[queue.head], 0, false, EMPTY_TIMER_ARGS, "platform-task")) return;
       delete queue[queue.head];
       queue.head = (queue.head + 1) % 64;
       if (!--queue.count) deferredTraversal = null;
     }
-    if (deferredEnds && timers.length < limit) {
+    if (deferredEnds && !full()) {
       for (const end of ends.values()) {
-        if (timers.length >= limit || !deferredEnds) break;
+        if (full() || !deferredEnds) break;
         if (end.id) continue;
         end.id = schedule(end.fire, end.due - currentSchedulerTime(), false,
                           EMPTY_TIMER_ARGS, "platform-task");
@@ -421,6 +427,7 @@
     }
   }
   domShared.cancelTimer = clear;
+  domShared.listen = trustedAddListener;
   domShared.scheduleReservedTask = (callback, delay) =>
     schedule(callback, delay, false, EMPTY_TIMER_ARGS, "platform-task", true);
   domShared.scheduleReservedFrame = (callback) =>
@@ -467,8 +474,8 @@
         if (!state) throw new TypeError("Illegal invocation");
         return state;
       },
-      channelLimit = 8,
-      messageQueueLimit = 32,
+      channelLimit = 64,
+      messageQueueLimit = 256,
       blockedDrains = new Set();
     let channelCount = 0;
     const scheduleEndpointDrain = (endpoint) => {
@@ -603,7 +610,8 @@
         const state = portGet(portStates, this);
         if (!state || state.closed) return;
         const endpoint = state.endpoint;
-        if (endpoint.queue.length >= messageQueueLimit) return;
+        if (endpoint.queue.length >= messageQueueLimit
+            && !__tilefinchMayGrow(endpoint.queue.length)) return;
         endpoint.queue.push({ data, ports });
         /* A refused scheduler slot leaves the bounded FIFO intact. The timer
            pump retries it once capacity becomes available. */
@@ -636,7 +644,8 @@
     }
     class MessageChannel {
       constructor() {
-        if (channelCount >= channelLimit)
+        if (channelCount >= channelLimit
+            && !__tilefinchMayGrow(channelCount))
           throw new RangeError("message channel quota exceeded");
         channelCount++;
         const owner = { closed: 0 };
@@ -740,7 +749,8 @@
             "Broadcast channel name exceeds bounded length",
             "QuotaExceededError",
           );
-        if (channelCount >= channelLimit)
+        if (channelCount >= channelLimit
+            && !__tilefinchMayGrow(channelCount))
           throw new DOMException(
             "Broadcast channel limit reached",
             "QuotaExceededError",
@@ -915,9 +925,11 @@
       pending = false,
       smoothGeneration = 0;
     const apply = (value, notify = true, smoothContinuation = false) => {
-      if (!smoothContinuation) smoothGeneration++;
       const next = Math.max(0, Math.min(2147483647, Number(value) || 0));
+      /* The host reflects each accepted step: only another place is another
+         scroll, which ends a smooth one. */
       if (next === pageTop) return false;
+      if (!smoothContinuation) smoothGeneration++;
       pageTop = next;
       viewport.pageTop = next;
       if (notify) {
@@ -926,35 +938,17 @@
       }
       return true;
     };
+    /* The setter ignores its value: strict code may assign, and the engine
+       reads these for geometry, so a page cannot replace them. */
+    const position = (get) => ({
+        configurable: true, enumerable: true, get, set() {},
+      }),
+      positionX = position(() => 0), positionY = position(() => pageTop);
     Object.defineProperties(__tilefinchRealmGlobal, {
-      scrollX: {
-        configurable: true,
-        enumerable: true,
-        get() {
-          return 0;
-        },
-      },
-      pageXOffset: {
-        configurable: true,
-        enumerable: true,
-        get() {
-          return 0;
-        },
-      },
-      scrollY: {
-        configurable: true,
-        enumerable: true,
-        get() {
-          return pageTop;
-        },
-      },
-      pageYOffset: {
-        configurable: true,
-        enumerable: true,
-        get() {
-          return pageTop;
-        },
-      },
+      scrollX: positionX,
+      pageXOffset: positionX,
+      scrollY: positionY,
+      pageYOffset: positionY,
     });
     domShared.applyHistoryScroll = apply;
     __tilefinchRealmGlobal.__tilefinchApplyPageScroll = apply;
@@ -1034,7 +1028,10 @@
           typeof xOrOptions === "object" && xOrOptions !== null
             ? Number(xOrOptions.top) || 0
             : Number(y) || 0;
-        __tilefinchRealmGlobal.scrollTo({ top: pageTop + delta });
+        __tilefinchRealmGlobal.scrollTo({
+          top: pageTop + delta,
+          behavior: xOrOptions?.behavior,
+        });
       };
     __tilefinchRealmGlobal.scrollTo = scrollTo;
     __tilefinchRealmGlobal.scroll = scroll;
@@ -1141,6 +1138,7 @@
       "beforeinput", "click", "input", "keydown", "keypress", "keyup",
       "pointerdown", "pointermove", "pointerup", "mousedown", "mousemove",
       "mouseup", "compositionstart", "compositionupdate", "compositionend",
+      "pointercancel", "pointerover", "pointerout", "mouseover", "mouseout",
     ]),
     cancelableEventTypes = new Set([
       "beforeinput", "click", "keydown", "keypress", "keyup",
@@ -1215,6 +1213,7 @@
     ],
     VIRTUAL_KEY = { key: "Unidentified", code: "", keyCode: 229 },
     BACKSPACE_KEY = { key: "Backspace", code: "Backspace", keyCode: 8 },
+    DELETE_KEY = { key: "Delete", code: "Delete", keyCode: 46 },
     { HTMLInputElement, HTMLTextAreaElement } = globalThis,
     selectionOf = document.getSelection,
     selectionChanged = __tilefinchRealmGlobal.__tilefinchSelectionChanged,
@@ -1248,6 +1247,17 @@
       return active?.isConnected && (active === target ||
         (isNode(active) && active.contains(target))) ? active : bodyTarget();
     };
+  /* Typing in a text field makes one change event, once Enter or leaving
+     the field commits it. domShared.editing is the field with the value it
+     had before; a script's own value replaces that (platform.js). */
+  const commitEdit = domShared.commitEdit = () => {
+    const pending = domShared.editing;
+    domShared.editing = null;
+    if (!pending?.target.isConnected || pending.target.value === pending.value)
+      return;
+    domShared.userTouched(pending.target);
+    browserDispatch(pending.target, tilefinchEvent("change"));
+  };
   /* One Enter press: keydown, then keypress unless keydown was cancelled.
      Cancelling either cancels what Enter does. keyup goes where focus is
      at the release, or back to the keydown target. */
@@ -1259,7 +1269,9 @@
       /* A keydown handler that removed the focused element leaves the
          body focused. */
       if (!enterTarget.isConnected) enterTarget = bodyTarget();
-      return fireKey(enterTarget, "keypress", ENTER_KEY);
+      if (!fireKey(enterTarget, "keypress", ENTER_KEY)) return false;
+      if (enterTarget instanceof HTMLInputElement) commitEdit();
+      return true;
     },
     enterUp = (target) => {
       const active = activeElement();
@@ -1284,6 +1296,14 @@
   };
   __tilefinchRealmGlobal.__tilefinchDispatchHandle = (handle, type) => {
     const name = String(type);
+    if (name === "focus" || name === "blur") {
+      if (domShared.editing && domShared.editing.target.__handle !== handle)
+        commitEdit();
+    } else if (name === "change") {
+      domShared.editing = null;
+      const changed = trustedWrap(Number(handle));
+      if (changed) domShared.userTouched(changed);
+    }
     if (
       name === "focus" &&
       !__tilefinchRealmGlobal.__tilefinchFocusEventsObserved?.() &&
@@ -1308,8 +1328,8 @@
           "input:not([type=hidden]),select,textarea,audio[controls]," +
           "video[controls],img[usemap]")) return false;
     const control = label.control;
-    if (!control || control.disabled) return false;
-    focusElement(control);
+    if (!control || domShared.isDisabled(control)) return false;
+    domShared.pressFocus(control, true);
     if (!native) {
       timerApply(clickSteps, control, []);
       return true;
@@ -1325,6 +1345,9 @@
   let pointerHoverTarget = null,
     pointerMoveProbeTarget = null,
     pointerCaptureTarget = null,
+    /* The element that had captured the pointer when it was released: the
+       click that follows is its. */
+    pointerReleasedCapture = null,
     pointerMarkupPossible =
       !!__tilefinchRealmGlobal.__tilefinchPointerMarkupInitiallyPresent;
   Element.prototype.setPointerCapture = function setPointerCapture(pointerId) {
@@ -1383,6 +1406,154 @@
     pointerHoverTarget = next;
     return accepted;
   };
+  /* Fragment navigation and scripted link clicks, over platform.js's
+     history. */
+  const {
+      writeHistory, notifyHash, dispatchWindowEvent, navigateLocation,
+      location, navAttribute, asciiLower, trustedFunctionApply, indexOf, slice,
+      resolveLink, data: historyData, hooks: navigationHooks,
+    } = domShared.navigationSupport,
+    findId = document.getElementById,
+    findName = document.getElementsByName,
+    scrollToElement = Element.prototype.scrollIntoView,
+    scrollPage = __tilefinchRealmGlobal.scrollTo,
+    decodeFragment = decodeURIComponent;
+  delete domShared.navigationSupport;
+  /* A host may open the URL independently. Never expose an opener or a
+     partial WindowProxy; still pass the URL through the popunder guard. */
+  const noteNewWindow = __tilefinchRealmGlobal.__tilefinchNoteNewWindow;
+  const { open: openWindow } = {
+    open: (url = undefined, target = undefined) => {
+      const href = url === undefined ? "" : String(url);
+      const name = String(target ?? "");
+      target = asciiLower(name);
+      const here = target === "_self" || target === "_top" || target === "_parent";
+      const frame = href && domShared.targetFrame(name);
+      if (frame) {
+        domShared.navigateTarget(name, resolveLink(href));
+        return frame.contentWindow;
+      }
+      if (noteNewWindow) noteNewWindow(href, !here);
+      if (!here || !href || (target !== "_self" &&
+          __tilefinchRealmGlobal.parent !== __tilefinchRealmGlobal)) return null;
+      navigateLocation(resolveLink(href), false);
+      return __tilefinchRealmGlobal;
+    },
+  };
+  Object.defineProperty(__tilefinchRealmGlobal, "open", {
+    configurable: true,
+    enumerable: true,
+    writable: true,
+    value: openWindow,
+  });
+  /* The element :target matches (navigation_mark_fragment_target does this
+     for the reader's own link presses). */
+  const TARGET = "data-tilefinch-target",
+    findMarked = document.querySelector,
+    markTarget = (target) => {
+      const old = trustedFunctionApply(findMarked, document, [`[${TARGET}]`]);
+      if (old === target) return;
+      if (old) __tilefinchRemoveAttribute(old.__handle, TARGET);
+      if (target) __tilefinchSetAttribute(target.__handle, TARGET, "");
+    };
+  const fragmentOf = (url) => {
+    const at = indexOf(url, "#");
+    return at < 0 ? "" : slice(url, at + 1);
+  };
+  /* Marks and returns the element the URL's fragment names. */
+  const markFragment = domShared.markFragment = (url) => {
+    let fragment = fragmentOf(url), target = null;
+    if (fragment &&
+        !(target = trustedFunctionApply(findId, document, [fragment]))) {
+      try { fragment = decodeFragment(fragment); } catch (_) {}
+      target = trustedFunctionApply(findId, document, [fragment]) ||
+        trustedFunctionApply(findName, document, [fragment])[0] || null;
+    }
+    markTarget(target);
+    return target;
+  };
+  const scrollToFragment = (url) => {
+    const target = markFragment(url), fragment = fragmentOf(url);
+    if (!fragment) return scrollPage(0, 0);
+    if (target) {
+      domShared.revealTarget(target);
+      trustedFunctionApply(scrollToElement, target, []);
+    }
+    else if (asciiLower(fragment) === "top") scrollPage(0, 0);
+  };
+  /* The rest of a fragment navigation, once its entry is current. */
+  domShared.settleFragment = (url, oldURL, manual = false) => {
+    dispatchWindowEvent(newEvent("popstate", { state: null }, "PopStateEvent"));
+    if (!manual) scrollToFragment(url);
+    if (url !== oldURL)
+      domShared.scheduleTraversal(() => notifyHash(oldURL, url));
+  };
+  domShared.navigateFragment = (url, replace) => {
+    const oldURL = location.href;
+    writeHistory(url === oldURL ? historyData() : null, url, !replace);
+    domShared.settleFragment(url, oldURL);
+  };
+  /* A pressed fragment link: native history has the entry already, and the
+     engine scrolls. Without an old URL the page was loaded at the fragment. */
+  __tilefinchRealmGlobal.__tilefinchCommitSameDocument = (url, oldURL) => {
+    const target = trustedFunctionApply(findMarked, document, [`[${TARGET}]`]);
+    if (target) domShared.revealTarget(target);
+    if (!oldURL) return;
+    if (url !== oldURL) writeHistory(null, url, true, true);
+    dispatchWindowEvent(newEvent("popstate", { state: null }, "PopStateEvent"));
+    notifyHash(oldURL, url);
+  };
+  /* A click's default on a link around `target`; false when it navigates
+     from here or the page's navigate handler refuses it. The engine follows
+     a user's click itself. */
+  domShared.navigateLink = (target, user,
+      path = domShared.shadowEventPath(target, true)) => {
+    const hooks = navigationHooks();
+    let link = null;
+    for (let i = 0; i < path.length && !link; i++) {
+      const name = path[i].localName;
+      if ((name === "a" || name === "area") &&
+          navAttribute(path[i], "href") !== null) link = path[i];
+    }
+    const own = link && navAttribute(link, "target"), name = own ??
+      (link && document.querySelector("base[target]")?.getAttribute("target"));
+    /* The browser follows the reader's own press, but not in a frame, nor
+       into one. */
+    if (user && !domShared.inFrame() && !domShared.targetFrame(name))
+      return hooks ? hooks.link(target, true) : true;
+    if (!link) return true;
+    if (navAttribute(link, "download") !== null)
+      return hooks ? hooks.link(link, false) : true;
+    let url;
+    try { url = resolveLink(navAttribute(link, "href")); } catch (_) { return true; }
+    if (indexOf(url, "http://") !== 0 && indexOf(url, "https://") !== 0)
+      return true;
+    if (domShared.navigateTarget(name, url)) return false;
+    /* A frame cannot send the page around it on, nor open a window: a link
+       of its own that only <base> sends there stays in it. */
+    const where = asciiLower((domShared.inFrame() ? own : name) || "_self");
+    if (where !== "_self") openWindow(url, where);
+    else if (hooks) return hooks.link(link, false);
+    else navigateLocation(url, false, true);
+    return false;
+  };
+  /* What a click on something inside it activates; the target itself when
+     nothing around it does. */
+  const clickOwner = domShared.clickOwner = (target) => {
+    const path = target ? domShared.shadowEventPath(target, true) : [];
+    for (let i = 0; i < path.length; i++) {
+      const at = path[i];
+      switch (at.localName) {
+        case "a": case "area":
+          if (at.hasAttribute("href")) return at;
+          break;
+        case "button": case "input": case "select": case "textarea":
+        case "summary":
+          return at;
+      }
+    }
+    return target;
+  };
   __tilefinchRealmGlobal.__tilefinchDispatchActivationHandle = (
     handle,
     phase = 0,
@@ -1411,7 +1582,11 @@
     if (tap) buttons = 0;
     if (pointerCaptureTarget && phase >= 1 && phase <= 4)
       target = pointerCaptureTarget;
-    if ((!target && phase !== 1) || (target?.disabled && phase !== 1))
+    if (phase === 5 && !tap && pointerReleasedCapture?.isConnected)
+      target = pointerReleasedCapture;
+    if (phase === 2 || phase === 5) pointerReleasedCapture = null;
+    const owner = phase >= 2 && phase <= 5 ? clickOwner(target) : target;
+    if (phase !== 1 && (!target || domShared.isDisabled(owner)))
       return false;
     if (phase === 1 && !(buttons && domShared.dragPointer)) {
       const sameTarget = target === pointerHoverTarget,
@@ -1459,7 +1634,7 @@
     if (tap) {
       point.pointerId = 2;
       point.pointerType = "touch";
-      if (fire("mousedown")) focusElement(target);
+      if (fire("mousedown")) domShared.pressFocus(target);
       fire("mouseup");
     }
     if (!tap && phase !== 2 && phase > 0 && phase <= 5 &&
@@ -1492,7 +1667,7 @@
       const pointerAccepted = fire("pointerdown"),
         mouseAccepted = fire("mousedown");
       const accepted = pointerAccepted && mouseAccepted;
-      if (accepted) focusElement(target);
+      if (accepted) domShared.pressFocus(target);
       // An application with pointer capture owns this gesture (e.g. map
       // panning). Also clear any previous drag on a cancelled press.
       domShared.dragPointer?.(phase, accepted && !pointerCaptureTarget ? target : null, point);
@@ -1501,8 +1676,9 @@
     if (phase === 3) {
       const pointerAccepted = fire("pointerup"),
         mouseAccepted = fire("mouseup");
+      domShared.lightDismiss(target, true);
       if (pointerCaptureTarget) {
-        const captured = pointerCaptureTarget;
+        const captured = pointerReleasedCapture = pointerCaptureTarget;
         pointerCaptureTarget = null;
         browserDispatch(captured,
           tilefinchEvent("lostpointercapture", { pointerId: 1 }));
@@ -1521,7 +1697,7 @@
     }
     const clickDefault = () => {
       const controlState =
-          __tilefinchRealmGlobal.__tilefinchBeginControlDefault?.(target, true) || null,
+          __tilefinchRealmGlobal.__tilefinchBeginControlDefault?.(owner, true) || null,
         clickEvent = tilefinchEvent("click", point);
       clickEvent.__tilefinchControlDefaultPrepared = true;
       let accepted = false,
@@ -1529,15 +1705,21 @@
       try {
         accepted = browserDispatch(target, clickEvent);
         completed = true;
-        if (accepted && target.localName === "a" && domShared.localAction?.(target))
+        if (accepted && owner.localName === "a" && domShared.localAction?.(owner))
           return false;
+        const form = accepted && domShared.inFrame() && owner.form;
+        if (form && domShared.submitButtonType(owner)) {
+          form.requestSubmit(owner);
+          return false;
+        }
         if (
           accepted &&
           !controlState &&
-          !__tilefinchRealmGlobal.__tilefinchDetailsDefault?.(target) &&
+          !__tilefinchRealmGlobal.__tilefinchDetailsDefault?.(
+            owner, point || { offsetY: 0 }) &&
           !__tilefinchRealmGlobal.__tilefinchLabelDefault(target, true) &&
           domShared.navigateLink
-        ) accepted = domShared.navigateLink(target, true);
+        ) accepted = domShared.navigateLink(owner, true);
         return accepted;
       } finally {
         /* A watchdog can interrupt an author handler after the bootstrap has
@@ -1575,7 +1757,7 @@
     if (phase === 8) return enterUp(target);
     const pointerAccepted = fire("pointerdown"),
       mouseAccepted = fire("mousedown");
-    if (pointerAccepted && mouseAccepted) focusElement(target);
+    if (pointerAccepted && mouseAccepted) domShared.pressFocus(target, true);
     fire("pointerup");
     fire("mouseup");
     return clickDefault();
@@ -1596,26 +1778,84 @@
       return !pending || fireKey(pending.target.isConnected
         ? pending.target : bodyTarget(), "keyup", pending.key);
     },
-    editSelectionChanged = (target, value) => {
-      /* The edit leaves the caret after the text, as typing does. */
-      if (target instanceof HTMLInputElement ||
-          target instanceof HTMLTextAreaElement) {
-        const end = value === null ? 0 : String(value).length;
-        if (target.__selectionStart === end && target.__selectionEnd === end)
-          return;
-        target.__selectionStart = target.__selectionEnd = end;
-        target.__selectionDirection = "none";
-        selectionChanged?.(target);
-      } else if (target.isConnected)
-        timerApply(selectionOf, document, [])
-          ?.collapse(target, target.childNodes.length);
-    };
+    /* One number carries a selection to and from the controller: where it
+       began plus SELECTION_SCALE times where the caret is, in UTF-16 units
+       of the field's text (SCRIPT_INPUT_SELECTION_SCALE). */
+    SELECTION_SCALE = 2097152,
+    isTextControl = (target) => target instanceof HTMLInputElement ||
+      target instanceof HTMLTextAreaElement,
+    /* `true`, the caret at the end, for a field whose selection nothing
+       has set. */
+    packedSelection = (target) => {
+      let from, to;
+      if (isTextControl(target)) {
+        from = target.__selectionStart;
+        to = target.__selectionEnd;
+        if (from === undefined) return true;
+        if (target.__selectionDirection === "backward") [from, to] = [to, from];
+      } else {
+        const at = timerApply(selectionOf, document, []), root = target;
+        if (domShared.restingCaret === root || !at?.rangeCount ||
+            !root.contains(at.anchorNode) || !root.contains(at.focusNode))
+          return true;
+        const range = document.createRange(), before = (node, offset) => {
+          range.setStart(root, 0);
+          range.setEnd(node, offset);
+          return range.toString().length;
+        };
+        from = before(at.anchorNode, at.anchorOffset);
+        to = before(at.focusNode, at.focusOffset);
+      }
+      return 1 + from + to * SELECTION_SCALE;
+    },
+    textPoint = (root, left) => {
+      let last = null, at = root.firstChild;
+      while (at) {
+        if (at.nodeType === 3) {
+          if (left <= at.length) return [at, left];
+          left -= at.length;
+          last = at;
+        }
+        let next = at.firstChild;
+        for (; !next && at !== root; at = at.parentNode) next = at.nextSibling;
+        at = next;
+      }
+      return last ? [last, last.length] : [root, 0];
+    },
+    /* Stores the controller's selection, without the event; whether it
+       moved. */
+    storeSelection = (target, packed) => {
+      const from = packed % SELECTION_SCALE,
+        to = (packed - from) / SELECTION_SCALE;
+      if (isTextControl(target)) {
+        const start = from < to ? from : to, end = from < to ? to : from;
+        if (target.__selectionStart === start && target.__selectionEnd === end)
+          return false;
+        target.__selectionStart = start;
+        target.__selectionEnd = end;
+        target.__selectionDirection = from === to ? "none"
+          : from < to ? "forward" : "backward";
+        return true;
+      }
+      if (!target.isConnected) return false;
+      const point = textPoint(target, to);
+      if (from !== to) {
+        const start = textPoint(target, from);
+        timerApply(selectionOf, document, []).setBaseAndExtent(start[0], start[1], point[0], point[1]);
+        return false;
+      }
+      domShared.placeCaret(point[0], point[1]);
+      return true;
+    },
+    selectionMoved = (target) =>
+      selectionChanged(isTextControl(target) ? target : undefined);
   __tilefinchRealmGlobal.__tilefinchDispatchInputHandle = (
     handle,
     type,
     data,
     inputType,
     currentValue,
+    selection,
   ) => {
     const name = String(type);
     if (name === "inputabort") {
@@ -1625,16 +1865,26 @@
     }
     const target = trustedWrap(Number(handle));
     if (!target) return false;
+    if (name === "selection") return packedSelection(target);
+    if (name === "select") {
+      if (storeSelection(target, selection)) selectionMoved(target);
+      return true;
+    }
     data = data === null ? null : String(data);
     inputType = String(inputType || "");
     const composing = inputType === "insertCompositionText";
     if (name === "beforeinput") {
       finishEdit();
+      if (isTextControl(target) && domShared.editing?.target !== target) {
+        commitEdit();
+        domShared.editing = { target, value: target.value };
+      }
       const key = inputType === "deleteContentBackward"
-        ? BACKSPACE_KEY : VIRTUAL_KEY;
+        ? BACKSPACE_KEY : inputType === "deleteContentForward"
+          ? DELETE_KEY : VIRTUAL_KEY;
       edit = { target, key, composing };
       /* A phone keyboard's keydown cannot stop its text. */
-      if (!fireKey(target, "keydown", key) && key === BACKSPACE_KEY) {
+      if (!fireKey(target, "keydown", key) && key !== VIRTUAL_KEY) {
         finishEdit();
         return false;
       }
@@ -1642,7 +1892,7 @@
         fireComposition(target, "compositionstart", "");
         fireInput(target, name, data, inputType, true);
         fireComposition(target, "compositionupdate", data ?? "");
-        return true;
+        return packedSelection(target);
       }
       /* Typed text first fires a cancelable textInput TextEvent, as in
          Chrome; cancelling it cancels the insertion like beforeinput. */
@@ -1654,16 +1904,19 @@
           return false;
         }
       }
-      if (fireInput(target, name, data, inputType, false)) return true;
+      if (fireInput(target, name, data, inputType, false))
+        return packedSelection(target);
       finishEdit();
       return false;
     }
     if (name !== "input") return fireInput(target, name, data, inputType, false);
     if (currentValue !== null)
       __tilefinchRealmGlobal.__tilefinchSyncNativeControlValue?.(target, currentValue);
+    /* Input handlers see the caret where the edit left it. */
+    const moved = selection >= 0 && storeSelection(target, selection);
     if (edit?.composing) fireComposition(target, "compositionend", data ?? "");
     const accepted = fireInput(target, name, data, inputType, false);
-    editSelectionChanged(target, currentValue);
+    if (moved) selectionMoved(target);
     finishEdit();
     return accepted;
   };
@@ -1671,7 +1924,8 @@
     const form = trustedWrap(Number(formHandle)),
       submitter = trustedWrap(Number(submitterHandle));
     if (!form) return false;
-    if (!form.noValidate && !submitter?.formNoValidate && !form.checkValidity())
+    if (!form.noValidate && !submitter?.formNoValidate &&
+        !domShared.submissionValid(form))
       return false;
     const proceed = browserDispatch(form,
       trusted(
@@ -1690,6 +1944,8 @@
         const body = __tilefinchRealmGlobal.__tilefinchSubmissionBody?.(
           form, submitter);
         if (body === null) return false; // Dialog default already ran.
+        if (__tilefinchRealmGlobal.__tilefinchQueueFormSubmission(
+            form, submitter, body, true)) return false;
         __tilefinchRealmGlobal.__tilefinchNativeSubmittedBody = body ?? false;
       } catch {
         __tilefinchRealmGlobal.__tilefinchNativeSubmittedBody = false;

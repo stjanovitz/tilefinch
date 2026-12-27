@@ -4,14 +4,40 @@
    (src/navigation/navigation_internal.h). */
 
 #include "navigation/navigation_internal.h"
+#include "tilefinch/controller.h"
 #include "navigation/navigation_probes.h"
 
 #include "navigation/parser_script_checkpoint.inc"
 
-static NavigationParserCheckpointOutcome navigation_stream_body(
-    void *opaque, const unsigned char *data, size_t length)
+/* A mobile header can begin with a checkbox-controlled navigation drawer.
+   While the parser is still inside it, the first layout often draws every
+   link outside the viewport. Recognise only a leading, unchecked toggle
+   inside a header, never an ordinary list of links. */
+static bool navigation_stream_in_drawer(PocDocument *document)
 {
-    NavigationDocumentStream *stream = opaque;
+    bool header = false;
+    lxb_dom_node_t *node = document_body_node(document);
+    for (unsigned depth = 0; node != NULL && depth < 32;
+         depth++, node = node->last_child) {
+        if (node_name_is(node, "header")) header = true;
+        if (!header || !node_name_is(node, "nav")) continue;
+        lxb_dom_node_t *first = node->first_child;
+        if (first != NULL && first->type == LXB_DOM_NODE_TYPE_TEXT)
+            first = first->next;
+        if (first == NULL || !node_name_is(first, "input")) return false;
+        size_t length = 0;
+        const char *type = document_attribute(first, "type", &length);
+        return type != NULL && length == 8
+            && strncasecmp(type, "checkbox", 8) == 0
+            && document_attribute(first, "checked", &length) == NULL;
+    }
+    return false;
+}
+
+static NavigationParserCheckpointOutcome navigation_stream_body(
+    NavigationLoad *load, const unsigned char *data, size_t length)
+{
+    NavigationDocumentStream *stream = load->document_stream;
     if (stream == NULL) return NAVIGATION_PARSER_CHECKPOINT_HARD_FAILURE;
     stream->parser_checkpoint_outcome = NAVIGATION_PARSER_CHECKPOINT_OK;
     if (stream != NULL && stream->session != NULL
@@ -107,7 +133,28 @@ static NavigationParserCheckpointOutcome navigation_stream_body(
         }
     }
     tilefinch_platform_trace_step("preview-attempt");
-    navigation_stream_try_pre_eof_preview(stream);
+    /* Start only with buffered input and a prepared sheet. Give the parser
+       up to 12 small feeds (24 KiB) to reach the article. No extra network
+       pump or timer: on the very first idle pump preview_resting retries
+       the current prefix directly, outside this feed path. Body close and
+       scripts retain their own immediate checkpoints. */
+    bool more_staged = load->staged_body_length > length;
+    if (length <= 2048u && !stream->body_closed
+        && (more_staged || !load->staged_stall)
+        && stream->drawer_preview_feeds < 12u
+        && stream->preview_policy.attempt_bytes == 0
+        && (stream->drawer_preview_feeds != 0
+            || (more_staged && stream->style_prepare.fresh
+                && !stream->session->document_scripts_enabled
+                && stream->closed_content_count < 64u
+                && navigation_stream_in_drawer(&stream->parser->document)))) {
+        stream->drawer_preview_feeds++;
+        stream->preview_resting = true;
+    } else {
+        if (stream->drawer_preview_feeds != 0)
+            stream->drawer_preview_feeds = UINT8_MAX;
+        navigation_stream_try_pre_eof_preview(stream);
+    }
     return stream->parser_checkpoint_outcome;
 }
 
@@ -480,8 +527,7 @@ static NavigationParserCheckpointOutcome navigation_load_process_staged_body(
     bool ok = true;
     if (length != 0) {
         outcome = navigation_stream_body(
-            load->document_stream,
-            load->staged_body + load->staged_body_offset, length);
+            load, load->staged_body + load->staged_body_offset, length);
         ok = outcome != NAVIGATION_PARSER_CHECKPOINT_HARD_FAILURE;
         if (ok) {
             load->staged_body_length -= length;
@@ -508,6 +554,9 @@ static NavigationParserCheckpointOutcome navigation_load_process_staged_body(
            pump feeds nothing): the sheet is not current until it is done,
            and an attempt then would rebuild it whole in this pump,
            cancelling the preparation. Feeds resume, and attempt, after. */
+        /* End the drawer grace period even if a later stylesheet gate
+           declines this attempt. More input must not restart it. */
+        load->document_stream->drawer_preview_feeds = UINT8_MAX;
         navigation_stream_try_pre_eof_preview(load->document_stream);
     }
     if (ok && load->staged_body_length == 0 && load->staged_stall) {
@@ -747,24 +796,7 @@ static void navigation_load_report_replacement_outcome(
         session->replacement_failure_message[0] = '\0';
     } else {
         session->performance.low_memory_replacements_failed++;
-        session->viewport = load->incumbent_viewport;
-        session->fonts = load->incumbent_fonts;
-        session->images = load->incumbent_images_page_owned
-            ? NULL : load->incumbent_images;
-        session->resource_fingerprint =
-            load->incumbent_resource_fingerprint;
-        session->style_rebuild_required =
-            load->incumbent_style_rebuild_required;
-        session->relayout_damage_valid =
-            load->incumbent_relayout_damage_valid;
-        session->relayout_damage_left =
-            load->incumbent_relayout_damage_left;
-        session->relayout_damage_top =
-            load->incumbent_relayout_damage_top;
-        session->relayout_damage_right =
-            load->incumbent_relayout_damage_right;
-        session->relayout_damage_bottom =
-            load->incumbent_relayout_damage_bottom;
+        navigation_display_restore(session, &load->incumbent);
         session->replacement_failure_overlay_active = true;
         snprintf(session->replacement_failure_message,
                  sizeof(session->replacement_failure_message), "%s",
@@ -797,9 +829,7 @@ static bool navigation_load_parse_after_incumbent_retirement(
         size_t remaining = load->staged_body_length - offset;
         size_t part = remaining < chunk_bytes ? remaining : chunk_bytes;
         NavigationParserCheckpointOutcome outcome = navigation_stream_body(
-            load->document_stream,
-            load->staged_body + load->staged_body_offset + offset,
-            part);
+            load, load->staged_body + load->staged_body_offset + offset, part);
         if (outcome == NAVIGATION_PARSER_CHECKPOINT_HARD_FAILURE) {
             return false;
         }
@@ -1027,25 +1057,9 @@ static NavigationLoad *navigation_load_begin_attempt(
         session->performance.low_memory_transactional_fallbacks++;
     }
     if (load->low_memory_replacement) {
-        load->incumbent_viewport = session->viewport;
-        load->incumbent_fonts = session->fonts;
-        load->incumbent_images = session->images;
-        load->incumbent_images_page_owned =
-            session->images == &session->page.images;
-        load->incumbent_resource_fingerprint =
-            session->resource_fingerprint;
-        load->incumbent_style_rebuild_required =
-            session->style_rebuild_required;
-        load->incumbent_relayout_damage_valid =
-            session->relayout_damage_valid;
-        load->incumbent_relayout_damage_left =
-            session->relayout_damage_left;
-        load->incumbent_relayout_damage_top =
-            session->relayout_damage_top;
-        load->incumbent_relayout_damage_right =
-            session->relayout_damage_right;
-        load->incumbent_relayout_damage_bottom =
-            session->relayout_damage_bottom;
+        navigation_display_checkpoint(session, &load->incumbent);
+        if (load->incumbent.images == &session->page.images)
+            load->incumbent.images = NULL;
     }
     load->response.budget = session->budget;
     const char *actual_method = method == NULL ? "GET" : method;
@@ -1109,11 +1123,11 @@ static NavigationLoad *navigation_load_begin_attempt(
         load->body_length = body_length;
     }
     bool contextual_navigation =
-        session->pending_navigation_referer[0] != '\0';
+        session->intent.initiator_url[0] != '\0';
     bool user_activated = contextual_navigation
-        ? session->pending_navigation_user_activated : true;
+        ? session->intent.user_activated : true;
     if (contextual_navigation
-        && !tilefinch_url_request_key(session->pending_navigation_referer,
+        && !tilefinch_url_request_key(session->intent.initiator_url,
                                    load->source_url,
                                    sizeof(load->source_url))) {
         navigation_load_set_error(load, NAVIGATION_LOAD_FAILED,
@@ -1250,15 +1264,14 @@ static NavigationLoad *navigation_load_begin_common(
             || failures == session->budget->failure_count) break;
         size_t before = budget_remaining(session->budget);
         session->reclaim_optional(session->reclaim_optional_opaque, true);
-        if (budget_remaining(session->budget) <= before) break;
+        if (!navigation_attempt_current(session, generation)
+            || budget_remaining(session->budget) <= before) break;
         session->history_replace_generation = replace;
         session->replacement_low_memory_next = low;
         session->parser_script_stage_extended_next = extended;
         session->last_error[0] = '\0';
     }
-    session->pending_navigation_referer[0] = '\0';
-    session->pending_navigation_same_origin = false;
-    session->pending_navigation_user_activated = false;
+    if (session->generation == generation) navigation_clear_intent(session);
     return load;
 }
 
@@ -1334,7 +1347,7 @@ NavigationLoadStatus navigation_load_pump(
         return load == NULL ? NAVIGATION_LOAD_FAILED : load->status;
     }
     NavigationSession *session = load->session;
-    if (session->cancelled || session->generation != load->generation) {
+    if (!navigation_attempt_current(session, load->generation)) {
         navigation_load_cancel(load, "navigation generation was cancelled");
         return load->status;
     }
@@ -1637,6 +1650,7 @@ static bool navigation_load_finalize_parse(NavigationLoad *load)
         return false;
     }
     load->parser_active = false;
+    controller_settle_parsed_radios(&load->finalized_document);
     load->finalized_document.feed_view = load->feed_view;
     uint64_t elapsed = navigation_record_slice(
         session, NAVIGATION_SLICE_PARSER, started,
@@ -1650,8 +1664,13 @@ static bool navigation_load_finalize_parse(NavigationLoad *load)
     /* A fully successful parser sheet is authoritative at EOF and may
        be adopted by the final page. Preserve the existing rebuild path
        after any parser-time CSS failure so the final bounded retry is
-       still attempted once transport pressure has cleared. */
-    if (stream->blocking_stylesheets.failed != 0) {
+       still attempted once transport pressure has cleared. A response that
+       is final (an error status, another type) has no retry to wait for. */
+    const ExternalStylesheetStats *sheets = &stream->blocking_stylesheets;
+    if (sheets->failed != 0
+        && (stream->stylesheet_resources.transient_failures != 0
+            || sheets->failed
+                   > stream->stylesheet_resources.terminal_failures)) {
         navigation_stream_release_blocking_stylesheet(stream);
     }
     load->finalize_phase = NAVIGATION_FINALIZE_BUILD;
@@ -1730,23 +1749,15 @@ static bool navigation_load_finalize_build(NavigationLoad *load)
                 "candidate session staging exceeded the page budget");
             return false;
         }
-        *candidate = *session;
+        /* Borrow the live configuration, but never copy a page or make a
+           second owner of the cache even transiently. */
+        candidate->live = session->live;
+        candidate->resolved = session->resolved;
+        memset(&candidate->owned, 0, sizeof(candidate->owned));
+        candidate->accounting = session->accounting;
         candidate->form_submission_body = NULL;
-        memset(&candidate->compiled_stylesheet_cache, 0,
-               sizeof(candidate->compiled_stylesheet_cache));
-        memset(&candidate->compiled_stylesheet_cache_external_stats, 0,
-               sizeof(candidate->compiled_stylesheet_cache_external_stats));
-        candidate->compiled_stylesheet_cache_fingerprint = 0;
-        candidate->compiled_stylesheet_cache_resource_signature = 0;
-        candidate->compiled_stylesheet_cache_retained_bytes = 0;
-        candidate->compiled_stylesheet_cache_ready = false;
+        candidate->candidate_hooks = (NavigationCandidateHooks) {0};
         navigation_compiled_stylesheet_cache_move(candidate, session);
-        memset(&candidate->page, 0, sizeof(candidate->page));
-        candidate->candidate_prepare = NULL;
-        candidate->candidate_graph_prepare = NULL;
-        candidate->candidate_abort = NULL;
-        candidate->candidate_commit = NULL;
-        candidate->candidate_commit_opaque = NULL;
         snprintf(candidate->pending_response_referrer_policy,
                  sizeof(candidate->pending_response_referrer_policy), "%s",
                  load->response_referrer_policy);
@@ -1771,34 +1782,23 @@ static bool navigation_load_finalize_build(NavigationLoad *load)
             return true;
         }
     } else if (load->layout_job != NULL) {
-        size_t failures_before = session->budget->failure_count;
-        size_t injected_before = session->budget->injected_failure_count;
+        NavigationLayoutAttempt attempt = navigation_layout_attempt(session->budget);
         LayoutBuildStatus layout_status =
             layout_build_job_pump(load->layout_job);
         if (layout_status == LAYOUT_BUILD_PENDING) return true;
         if (layout_status == LAYOUT_BUILD_FAILED
             && !load->layout_pressure_retried
-            && session->budget->failure_count > failures_before
-            && session->budget->injected_failure_count == injected_before) {
-            /* Startup admission only covers the job shell. Its later context
-               and flow allocations can also refuse beside the incumbent.
-               Release the failed job before replacing optional author CSS,
-               and resume once; never retry cancellation or injected faults. */
+            && !session->cancelled
+            && navigation_recover_initial_layout(candidate, attempt, &load->layout_job)) {
             load->layout_pressure_retried = true;
-            layout_build_job_destroy(load->layout_job);
-            load->layout_job = NULL;
-            layout_reuse_cache_destroy(candidate->page.layout_reuse);
-            candidate->page.layout_reuse = NULL;
-            if (navigation_install_minimal_stylesheet_fallback(candidate)) {
-                const ImageResources *candidate_images =
-                    candidate->external_resources_enabled
-                        ? &candidate->page.images : load->images;
-                load->layout_job = layout_build_job_begin(
-                    session->budget, &candidate->page.document,
-                    &candidate->page.stylesheet, load->fonts, candidate_images,
-                    &candidate->viewport, NULL);
-                if (load->layout_job != NULL) return true;
-            }
+            const ImageResources *candidate_images =
+                candidate->external_resources_enabled
+                    ? &candidate->page.images : load->images;
+            load->layout_job = layout_build_job_begin(
+                session->budget, &candidate->page.document,
+                &candidate->page.stylesheet, load->fonts, candidate_images,
+                &candidate->viewport, NULL);
+            if (load->layout_job != NULL) return true;
         }
         if (layout_status != LAYOUT_BUILD_COMPLETE
             || !layout_build_job_take(
@@ -1808,7 +1808,7 @@ static bool navigation_load_finalize_build(NavigationLoad *load)
                     ? LAYOUT_BUILD_FAILED_AT_STARTUP
                     : layout_build_job_failure_phase(load->layout_job),
                 layout_status == LAYOUT_BUILD_CANCELLED,
-                session->budget->failure_count - failures_before);
+                session->budget->failure_count - attempt.failures);
             built = false;
         } else {
             layout_build_job_destroy(load->layout_job);
@@ -1827,12 +1827,7 @@ static bool navigation_load_finalize_build(NavigationLoad *load)
                 load->document_stream,
                 NULL, load->layout_preview_candidate,
                 load->fonts, candidate_images);
-            if (built) {
-                candidate->replacement_failure_overlay_active = false;
-                candidate->replacement_failure_message[0] = '\0';
-                candidate->page.committed_us = navigation_now_us();
-                candidate->loads_committed++;
-            }
+            if (built) navigation_mark_committed(candidate);
         }
     }
     load->metrics.finalize_work_units = candidate->page.document.node_count;
@@ -1866,8 +1861,8 @@ static void navigation_page_relocate_runtime_storage(
 {
     if (session == NULL) return;
     if (session->page.runtime != NULL) {
-        script_runtime_set_canvas_author_font_policy(session->page.runtime,
-            navigation_canvas_author_fonts_allowed, session);
+        script_runtime_set_author_fonts(session->page.runtime,
+                                        navigation_author_fonts, session);
         script_runtime_relocate_document_storage(
             session->page.runtime, &session->page.document);
         /* set_layout snapshots the stylesheet generations. Rebind every
@@ -1891,15 +1886,15 @@ static void navigation_page_relocate_runtime_storage(
                                   &session->page.images);
         script_runtime_relocate_messaging_opaque(session->page.runtime,
                                                  session);
-        /* The retirement observer also retains the session address. */
-        script_runtime_relocate_node_retirement_opaque(session->page.runtime,
-                                                       session);
+        /* A revisit can still have the read-only history lookup installed
+           by navigation_seed_history until the caller binds the live cursor. */
+        script_runtime_relocate_history_opaque(session->page.runtime, session);
         navigation_bind_node_retirement(session);
     }
     for (size_t i = 0; i < session->page.frame_count; i++) {
-        NavigationFrame *frame = &session->page.frames[i];
-        script_runtime_set_canvas_author_font_policy(frame->runtime,
-            navigation_canvas_author_fonts_allowed, session);
+        NavigationFrame *frame = session->page.frames[i];
+        script_runtime_set_author_fonts(frame->runtime,
+                                        navigation_author_fonts, session);
         script_runtime_set_images(frame->runtime, &frame->images);
         script_runtime_relocate_document_storage(frame->runtime,
                                                  &frame->document);
@@ -1934,69 +1929,14 @@ static bool navigation_load_finalize_commit(NavigationLoad *load)
             "verification response did not produce a visible page");
         return false;
     }
-    NavigationCandidatePrepareCallback prepare = session->candidate_prepare;
-    NavigationCandidatePrepareCallback graph_prepare = session->candidate_graph_prepare;
-    NavigationCandidateFinalizeCallback abort = session->candidate_abort;
-    NavigationCandidateFinalizeCallback commit = session->candidate_commit;
-    void *hook_opaque = session->candidate_commit_opaque;
-    bool hook_prepared = false;
-    if (prepare != NULL && graph_prepare != NULL
-        && !graph_prepare(hook_opaque, candidate)) {
-        abort(hook_opaque);
-        navigation_load_set_error(load, NAVIGATION_LOAD_FAILED,
-                                  "candidate state restoration failed");
+    NavigationCandidateHooks hooks = session->candidate_hooks;
+    const char *error = navigation_prepare_publication(
+        session, candidate, &hooks, load->generation, load->commit_url,
+        load->record_history, load->replace_history);
+    if (error != NULL) {
+        navigation_load_set_error(load, NAVIGATION_LOAD_FAILED, error);
         return false;
     }
-    lxb_html_document_t *candidate_document = candidate->page.document.html;
-    ScriptRuntime *candidate_runtime = candidate->page.runtime;
-    DrawCommand *candidate_commands = candidate->page.layout.commands;
-    FetchScheduler *candidate_scheduler =
-        candidate->page.resource_scheduler;
-    FetchSchedulerDomain *candidate_domain = candidate->page.fetch_domain;
-    if (prepare != NULL) {
-        hook_prepared = true;
-        if (!prepare(hook_opaque, candidate)
-            || session->generation != load->generation
-            || session->cancelled
-            || candidate->page.document.html != candidate_document
-            || candidate->page.runtime != candidate_runtime
-            || candidate->page.layout.commands != candidate_commands
-            || candidate->page.resource_scheduler != candidate_scheduler
-            || candidate->page.fetch_domain != candidate_domain) {
-            abort(hook_opaque);
-            snprintf(session->last_error, sizeof(session->last_error), "%s",
-                     "candidate commit preparation failed or changed "
-                     "candidate");
-            navigation_load_set_error(
-                load, NAVIGATION_LOAD_FAILED,
-                "candidate commit preparation failed or changed candidate");
-            return false;
-        }
-    }
-    if ((load->record_history
-         && !navigation_history_push(session, load->commit_url,
-                          candidate->page.document.title,
-                          candidate->page.history_document_id))
-        || (load->replace_history
-            && !navigation_history_replace_current(session, load->commit_url,
-                                        candidate->page.document.title,
-                                        candidate->page.history_document_id))) {
-        if (hook_prepared) abort(hook_opaque);
-        navigation_load_set_error(load, NAVIGATION_LOAD_FAILED,
-                                  "history entry allocation failed");
-        return false;
-    }
-    NavigationEntry *history = session->history;
-    size_t history_capacity = session->history_capacity;
-    size_t history_count = session->history_count;
-    size_t history_index = session->history_index;
-    size_t history_pruned = session->history_pruned;
-    char *user_css = session->user_css;
-    size_t user_css_length = session->user_css_length;
-    char *form_submission_body = session->form_submission_body;
-    /* The live session's refresh run: user input during the load reset it
-       after the candidate copied the session. */
-    NavigationRefreshStats refresh_stats = session->refresh;
     bool candidate_uses_page_images =
         candidate->images == &candidate->page.images;
     /* Charge incumbent teardown to the candidate's accumulated performance
@@ -2014,44 +1954,31 @@ static bool navigation_load_finalize_commit(NavigationLoad *load)
             load->feed_xml = NULL;
         }
     }
-    navigation_compiled_stylesheet_cache_store(candidate, &session->page);
-    navigation_page_destroy_value(candidate, &session->page);
-    Budget *budget = session->budget;
-    memcpy(session, candidate, sizeof(*session));
+    navigation_retire_replaced_page(candidate, &session->page);
+    /* Move only the candidate-owned portion. In particular the live
+       history, preferences, refresh guard and hooks never move. */
+    session->resolved = candidate->resolved;
+    session->owned = candidate->owned;
+    session->accounting = candidate->accounting;
     /* The stylesheet allocation and generation survive this move. Preserve
        style reuse across the first resource/font relayout after adoption. */
     layout_reuse_cache_rebind_stylesheet(
         session->page.layout_reuse, &candidate->page.stylesheet,
         &session->page.stylesheet);
-    session->history = history;
-    session->history_capacity = history_capacity;
-    session->history_count = history_count;
-    session->history_index = history_index;
-    session->history_pruned = history_pruned;
-    session->user_css = user_css;
-    session->user_css_length = user_css_length;
-    session->form_submission_body = form_submission_body;
-    session->refresh = refresh_stats;
     if (candidate_uses_page_images) {
         /* images is a convenience pointer used by later relayouts. The
            candidate's inline NavigationPage changes address when its session
            is memcpy-promoted, even though the owned item allocations do not. */
         session->images = &session->page.images;
     }
-    session->candidate_prepare = prepare;
-    session->candidate_graph_prepare = graph_prepare;
-    session->candidate_abort = abort;
-    session->candidate_commit = commit;
-    session->candidate_commit_opaque = hook_opaque;
-    memset(&candidate->page, 0, sizeof(candidate->page));
-    budget_free(budget, candidate);
+    budget_free(session->budget, candidate);
     load->candidate_session = NULL;
     navigation_page_relocate_runtime_storage(session);
     if (load->record_history || load->replace_history) navigation_attach_history(session);
     /* The shell was staged against candidate's address. Publish the moved
        NavigationSession first, then let the no-fail commit callback repair
        its owner pointers before exposing the promoted shell. */
-    if (hook_prepared) commit(hook_opaque);
+    if (hooks.prepare) hooks.commit(hooks.opaque);
     session->performance.completion_us = navigation_now_us()
                                          - load->started_us;
     load->finalize_phase = NAVIGATION_FINALIZE_DONE;
@@ -2083,8 +2010,7 @@ bool navigation_load_finish(NavigationLoad *load,
     if (load->status == NAVIGATION_LOAD_SUCCEEDED) return true;
     if (load->status != NAVIGATION_LOAD_READY_TO_FINISH
         && load->status != NAVIGATION_LOAD_FINALIZING) return false;
-    if (load->session->cancelled
-        || load->session->generation != load->generation) {
+    if (!navigation_attempt_current(load->session, load->generation)) {
         navigation_load_cancel(load, "navigation generation was cancelled");
         return false;
     }

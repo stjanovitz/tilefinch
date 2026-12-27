@@ -135,31 +135,6 @@ static PspMultiplayerContext psp_multiplayer;
 static atomic_bool multiplayer_network_stop;
 static atomic_bool multiplayer_network_owned;
 
-static uint16_t multiplayer_read_u16(const unsigned char *bytes)
-{
-    return (uint16_t) (((uint16_t) bytes[0] << 8) | bytes[1]);
-}
-
-static uint32_t multiplayer_read_u32(const unsigned char *bytes)
-{
-    return ((uint32_t) bytes[0] << 24) | ((uint32_t) bytes[1] << 16)
-        | ((uint32_t) bytes[2] << 8) | bytes[3];
-}
-
-static void multiplayer_write_u16(unsigned char *bytes, uint16_t value)
-{
-    bytes[0] = (unsigned char) (value >> 8);
-    bytes[1] = (unsigned char) value;
-}
-
-static void multiplayer_write_u32(unsigned char *bytes, uint32_t value)
-{
-    bytes[0] = (unsigned char) (value >> 24);
-    bytes[1] = (unsigned char) (value >> 16);
-    bytes[2] = (unsigned char) (value >> 8);
-    bytes[3] = (unsigned char) value;
-}
-
 static uint32_t multiplayer_hash(const char *text)
 {
     uint32_t hash = UINT32_C(2166136261);

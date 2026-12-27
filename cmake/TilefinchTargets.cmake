@@ -764,18 +764,19 @@ if(PSP)
         # PSP .text ratchets; history is in git. Raising either limit
         # needs a re-measurement and a device-cost justification (AGENTS.md).
         if(TILEFINCH_PSP_VALIDATION_LOG)
-            # Validation-only: 6,320,000 bytes, user-approved 2026-12-23. The
-            # unprofiled image measured 6,304,248 bytes, about 432 KB of it
-            # validation logging. Previously 6,200,000 (2026-11-13).
-            set(TILEFINCH_PSP_TEXT_LIMIT 6320000)
+            # Validation-only: 6,606,000 bytes, user-approved 2026-12-24 with
+            # the shipping limit below. The unprofiled image measured
+            # 6,590,280 bytes, about 432 KB of it validation logging.
+            # Previously 6,320,000 (2026-12-23).
+            set(TILEFINCH_PSP_TEXT_LIMIT 6606000)
         else()
             # Allow a public rebuild without private profile data. The
-            # unprofiled image measured 5,878,052 bytes after the 12-23 Basic
-            # view rules and list marker fix; profile feedback takes about
-            # 45 KB off. User-approved 2026-12-23, 15 KiB above 5,872,736:
-            # the growth comes out of page memory. Validation, page-memory,
+            # unprofiled image measured 6,158,028 bytes after the 12-24 site
+            # and web standards work; profile feedback takes about 45 KB off.
+            # User-approved 2026-12-24, 13 KiB above it: the growth comes out
+            # of page memory. Previously 5,888,000 (2026-12-23). Page-memory,
             # cache and download limits unchanged.
-            set(TILEFINCH_PSP_TEXT_LIMIT 5888000)
+            set(TILEFINCH_PSP_TEXT_LIMIT 6172000)
         endif()
         # Recorded before any override below, for
         # scripts/check-quickjs-pgo-size.sh.

@@ -259,7 +259,7 @@ static int test_redacted_cookie_seed(Budget *budget)
     CHECK(transactional.cookie_bytes == 0
           && transactional.cookie_clock == 0
           && budget->current == initialized);
-    for (size_t i = 0; i < BROWSER_COOKIE_ENTRIES; i++) {
+    for (size_t i = 0; i < transactional.cookie_capacity; i++) {
         CHECK(transactional.cookies[i].value == NULL);
     }
     BrowserCookieSeedEntry malformed[2];
@@ -298,7 +298,7 @@ static int test_redacted_cookie_seed(Budget *budget)
                  &rollover, "https://target.test/", "new-b=2; Path=/")
           && rollover.cookie_clock == 4);
     bool sequences[5] = {false};
-    for (size_t i = 0; i < BROWSER_COOKIE_ENTRIES; i++) {
+    for (size_t i = 0; i < rollover.cookie_capacity; i++) {
         if (rollover.cookies[i].value == NULL) continue;
         size_t sequence = rollover.cookies[i].creation_sequence;
         CHECK(sequence >= 1 && sequence <= 4 && !sequences[sequence]);
@@ -827,8 +827,8 @@ static int test_cookie_eviction_guard(Budget *budget)
 {
     /* Script (from_http == false) must not retire an HttpOnly cookie. */
     BrowserSession http_only_session;
-    char header[512];
-    char script_view[512];
+    static char header[BROWSER_COOKIE_HEADER_CAPACITY];
+    static char script_view[BROWSER_COOKIE_HEADER_CAPACITY];
     char cookie[96];
     static const char *const http_only_url = "https://evict.test/";
     CHECK(browser_session_init(&http_only_session, budget, 32u * 1024u));
@@ -2246,6 +2246,42 @@ static int test_cookie_date_forms(Budget *budget)
    whose session cookie was refused because earlier browsing filled the jar
    only shows the sign-in page again. The eviction rules stay those of the slot
    table: script may not retire HttpOnly, nor an insecure origin Secure. */
+static int test_cookie_batch_eviction(Budget *budget)
+{
+    size_t baseline = budget->current;
+    BrowserSession session;
+    char header[256];
+    CHECK(browser_session_init(&session, budget, 32u * 1024u));
+    session.maximum_cookie_bytes = 10;
+    TilefinchRequestContext a = overlay_test_context("https://a.test/");
+    TilefinchRequestContext b = overlay_test_context("https://b.test/");
+    CHECK(browser_session_cookie_set_http_context(&session, &a, "empty="));
+    CHECK(browser_session_cookie_set_http_context(&session, &a, "first=1234"));
+    CHECK(browser_session_cookie_set_http_context(&session, &a, "keep=12"));
+    CHECK(browser_session_cookie_set_http_context(&session, &b, "second=123"));
+    CHECK(browser_session_cookie_set_http_context(&session, &b, "last=1"));
+    size_t before = budget->current;
+    budget_inject_failure_after(budget, 1);
+    CHECK(!browser_session_cookie_set_http_context(&session, &b, "new=1234567"));
+    budget_clear_failure_injection(budget);
+    CHECK(budget->current == before && session.cookie_bytes == 10);
+    CHECK(browser_session_cookie_header_context(&session, &a, header, sizeof(header))
+          && strcmp(header, "empty=; first=1234; keep=12") == 0);
+    CHECK(browser_session_cookie_header_context(&session, &b, header, sizeof(header))
+          && strcmp(header, "second=123; last=1") == 0);
+    /* After freeing four bytes, b outweighs a. Empty values reclaim
+       nothing and should survive even if they are the oldest. */
+    CHECK(browser_session_cookie_set_http_context(&session, &b, "new=1234567"));
+    CHECK(session.cookie_bytes == 10);
+    CHECK(browser_session_cookie_header_context(&session, &a, header, sizeof(header))
+          && strcmp(header, "empty=; keep=12") == 0);
+    CHECK(browser_session_cookie_header_context(&session, &b, header, sizeof(header))
+          && strcmp(header, "last=1; new=1234567") == 0);
+    browser_session_destroy(&session);
+    CHECK(budget->current == baseline);
+    return 0;
+}
+
 static int test_cookie_byte_quota_evicts_oldest(Budget *budget)
 {
     size_t baseline = budget->current;
@@ -2396,6 +2432,71 @@ static int test_cookie_service_handoff_retention(Budget *budget)
     return 0;
 }
 
+/* A site with more cookies than one fixed buffer holds keeps and sends them
+   all, up to the header bound; script reads them at any length. A site that
+   fills the jar makes room among its own cookies first. */
+static int test_cookie_jar_grows_with_the_site(Budget *budget)
+{
+    size_t baseline = budget->current;
+    BrowserSession session;
+    TilefinchRequestContext site = overlay_test_context("https://many.test/");
+    TilefinchRequestContext other = overlay_test_context("https://other.test/");
+    char cookie[640], name[32];
+    CHECK(browser_session_init(&session, budget, 32u * 1024u)
+          && session.cookies == NULL && session.cookie_capacity == 0);
+    CHECK(browser_session_cookie_set_http_context(
+        &session, &other, "keep=1; Path=/"));
+    for (unsigned i = 0; i < 150u; i++) {
+        snprintf(cookie, sizeof(cookie), "many%u=%080u; Path=/", i, i);
+        CHECK(browser_session_cookie_set_http_context(
+            &session, &site, cookie));
+    }
+    BrowserCookieOverlay *overlay =
+        browser_session_cookie_overlay_create(budget, &session);
+    char *header = NULL, *script = NULL;
+    CHECK(overlay != NULL && browser_cookie_overlay_header_copy(
+                                 overlay, &site, budget, &header)
+          && header != NULL && strlen(header) > 12000u
+          && browser_session_cookie_get_copy(&session, &site, &script)
+          && script != NULL && strcmp(script, header) == 0);
+    for (unsigned i = 0; i < 150u; i++) {
+        snprintf(name, sizeof(name), "many%u", i);
+        CHECK(contains_cookie(header, name));
+    }
+    budget_free(budget, header);
+    budget_free(budget, script);
+    /* Past the bound the oldest still go first and the header is whole. */
+    for (unsigned i = 0; i < 40u; i++) {
+        snprintf(cookie, sizeof(cookie), "wide%u=%0400u; Path=/", i, i);
+        CHECK(browser_cookie_overlay_set_http_context(
+            overlay, &site, cookie));
+    }
+    CHECK(browser_cookie_overlay_header_copy(
+              overlay, &site, budget, &header)
+          && header != NULL && strlen(header) < BROWSER_COOKIE_HEADER_LIMIT
+          && strlen(header) > BROWSER_COOKIE_HEADER_LIMIT - 600u);
+    budget_free(budget, header);
+    browser_cookie_overlay_destroy(overlay);
+    /* A full byte quota: the busy site's oldest go, not the other site's
+       older one. */
+    session.maximum_cookie_bytes = session.cookie_bytes;
+    CHECK(browser_session_cookie_set_http_context(
+              &session, &site, "last=one; Path=/")
+          && browser_session_cookie_get_copy(&session, &other, &script)
+          && script != NULL && strcmp(script, "keep=1") == 0);
+    budget_free(budget, script);
+    CHECK(browser_session_cookie_get_copy(&session, &site, &script)
+          && script != NULL && !contains_cookie(script, "many0")
+          && contains_cookie(script, "many1")
+          && contains_cookie(script, "last"));
+    budget_free(budget, script);
+    browser_session_cookie_clear(&session);
+    CHECK(session.cookies == NULL && session.cookie_bytes == 0);
+    browser_session_destroy(&session);
+    CHECK(budget->current == baseline);
+    return 0;
+}
+
 static int test_cookie_admission_diagnostics(Budget *budget)
 {
     size_t baseline = budget->current;
@@ -2451,12 +2552,14 @@ int main(void)
     budget_init(&budget, 1024u * 1024u);
     size_t empty_budget = budget.current;
     CHECK(test_cookie_admission_diagnostics(&budget) == 0);
+    CHECK(test_cookie_jar_grows_with_the_site(&budget) == 0);
     CHECK(test_cookie_header_bound(&budget) == 0);
     CHECK(test_cookie_header_bound_same_name(&budget) == 0);
     CHECK(test_cookie_overlay_growth_follows_checks(&budget) == 0);
     CHECK(test_cookie_date_forms(&budget) == 0);
     CHECK(test_signin_shaped_cookies(&budget) == 0);
     CHECK(test_cookie_byte_quota_evicts_oldest(&budget) == 0);
+    CHECK(test_cookie_batch_eviction(&budget) == 0);
     CHECK(test_cookie_service_handoff_retention(&budget) == 0);
     CHECK(test_cookie_overlay_footprint_and_equivalence(&budget) == 0);
     TilefinchRequestContext opaque_context = {
@@ -2493,12 +2596,11 @@ int main(void)
     CHECK(test_websocket_policy_and_close_payload(&budget) == 0);
     BrowserSession expiry_session;
     char expiry_cookie[160];
-    char expiry_header[1024];
+    static char expiry_header[BROWSER_COOKIE_HEADER_CAPACITY];
     CHECK(browser_session_init(
         &expiry_session, &budget, 32u * 1024u)
           && expiry_session.accounting_bytes
-                 == sizeof(expiry_session.cookies)
-                    + sizeof(expiry_session.cache)
+                 == sizeof(expiry_session.cache)
                     + sizeof(expiry_session.site_adapter_state)
                     + sizeof(expiry_session.site_adapter_document_cache)
                     + sizeof(expiry_session.client_hints)
@@ -2519,7 +2621,7 @@ int main(void)
             &expiry_session, expiry_url, expiry_cookie));
     }
     CHECK(expiry_session.cookie_bytes == BROWSER_COOKIE_ENTRIES * 3u);
-    for (size_t i = 0; i < BROWSER_COOKIE_ENTRIES; i++) {
+    for (size_t i = 0; i < expiry_session.cookie_capacity; i++) {
         CHECK(expiry_session.cookies[i].value != NULL);
         expiry_session.cookies[i].expires_at = 1;
     }
@@ -2527,7 +2629,7 @@ int main(void)
         &expiry_session, "https://expiry.test/",
         "fresh-name=fresh; Path=/; Secure; Max-Age=3600"));
     size_t occupied = 0;
-    for (size_t i = 0; i < BROWSER_COOKIE_ENTRIES; i++) {
+    for (size_t i = 0; i < expiry_session.cookie_capacity; i++) {
         if (expiry_session.cookies[i].value != NULL) occupied++;
     }
     CHECK(occupied == 1 && expiry_session.cookie_bytes == 5
@@ -2645,11 +2747,10 @@ int main(void)
 
     /* Redirect following needs a private cookie jar, but must not duplicate
        the storage and cache tables from BrowserSession. This budget is large
-       enough for the fixed cookie table and cloned values, yet too small for
-       the historical full-session overlay. */
+       enough for the cookies and their table, yet too small for the
+       historical full-session overlay. */
     Budget redirect_budget;
-    budget_init(&redirect_budget,
-        sizeof(BrowserCookieEntry) * BROWSER_COOKIE_ENTRIES + 8u * 1024u);
+    budget_init(&redirect_budget, 16u * 1024u);
     BrowserCookieOverlay *redirect_overlay =
         browser_session_cookie_overlay_create(
             &redirect_budget, &overlay_session);

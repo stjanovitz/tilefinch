@@ -1,4 +1,5 @@
 #include "tilefinch/resources.h"
+#include "resources_internal.h"
 
 #include <ctype.h>
 #include <limits.h>
@@ -88,23 +89,29 @@ static void image_trace(const char *reason, const char *source,
 /* Chrome icons and wordmarks; a larger SVG raster would evict encoded
    responses from the session cache for a one-off illustration. */
 #define IMAGE_SVG_DECODED_CACHE_BYTES (128u * 1024u)
-#define INLINE_SVG_SOURCE_LIMIT (64u * 1024u)
-#define INLINE_SVG_USE_LIMIT 32u
-#define INLINE_SVG_USE_DEPTH_LIMIT 8u
-#define INLINE_SVG_EXPANSION_NODE_LIMIT 512u
-#define INLINE_SVG_STYLE_DEPTH_LIMIT 48u
+/* What an inline <svg> may come to: the memory it takes is the page's, and
+   these stop markup that grows without end. */
+#define INLINE_SVG_SOURCE_LIMIT (2u * 1024u * 1024u)
+/* Elements that <use> and definitions from elsewhere in the page add. */
+#define INLINE_SVG_EXPANSION_NODE_LIMIT 16384u
+/* Elements that the page's rules are applied to. */
+#define INLINE_SVG_STYLE_NODE_LIMIT 16384u
 /* A power of two: a slot per ancestor, by address. */
 #define INLINE_SVG_PLAIN_ANCESTORS 32u
 #define INLINE_SVG_OUTER_ANCESTORS 64u
-#define INLINE_SVG_STYLE_NODE_LIMIT 2048u
 #define EXTERNAL_SVG_SYMBOL_LIMIT (64u * 1024u)
+/* A symbol this small is kept with its raster whatever that saves: a change
+   of color draws it again instead of fetching the sprite again. */
+#define EXTERNAL_SVG_KEPT_BYTES 4096u
 #define EXTERNAL_SVG_SYMBOL_ID_LIMIT 96u
 #define EXTERNAL_SVG_SYMBOL_TAG_LIMIT 4096u
 #define EXTERNAL_SVG_SPRITE_FETCH_LIMIT (768u * 1024u)
 /* Distinct sprite files one image pass fetches. Some sites keep one icon to
    a file. */
 #define EXTERNAL_SVG_SPRITE_SOURCE_LIMIT 16u
-#define IMAGE_DATA_URL_SOURCE_LIMIT (256u * 1024u)
+/* A data: address up to this length is always read; a longer one while its
+   picture leaves half of the free memory. */
+#define IMAGE_DATA_URL_SMALL (256u * 1024u)
 #define IMAGE_TRAVERSAL_PENDING_LIMIT 2048u
 #define IMAGE_TRAVERSAL_NODE_LIMIT 65536u
 #define IMAGE_EXISTING_ALIAS_VISIT_LIMIT 4096u
@@ -225,6 +232,9 @@ typedef struct {
     uint8_t current_background_size_flags;
     uint8_t current_background_fit;
     bool preserve_staged_document_images;
+    /* A walk of the document leaves an <img> whose source failed alone;
+       only a load that names the element asks again. */
+    bool skip_failed_sources;
     bool defer_document_images;
     lxb_dom_node_t *const *deferred_nodes;
     size_t deferred_node_count;
@@ -249,6 +259,12 @@ typedef struct {
     const lxb_dom_node_t *svg_plain_ancestors[INLINE_SVG_PLAIN_ANCESTORS];
     uint64_t svg_plain_document_generation;
     uint64_t svg_plain_stylesheet_generation;
+    /* The inline SVG serialized last names something the page lacks. */
+    bool svg_lacks_definition;
+    /* The ImageSvgBox of the inline SVG being loaded, and whether it shows
+       what overflows it. */
+    ImageSvgBox svg_box;
+    bool svg_open, svg_redrawn;
     PendingImageFetch pending[IMAGE_FETCH_CONCURRENCY];
     ImageOriginHealth unhealthy_origins[
         IMAGE_FETCH_UNHEALTHY_ORIGIN_LIMIT];
@@ -274,6 +290,8 @@ typedef struct {
     /* Give every inline-SVG raster a shared pixel body, so a later table can
        take a reference to it (images_rasterize_inline_svgs). */
     bool share_svg_rasters;
+    /* The markup is for images_svg_node_at, not for a raster. */
+    bool number_svg_shapes;
 } ImageLoadContext;
 
 static bool image_resources_bind_request_authority(
@@ -290,10 +308,7 @@ static bool image_resources_bind_request_authority(
 
 static bool image_count_exhausted(const ImageLoadContext *context)
 {
-    const ExternalImageStats *stats = &context->images->stats;
-    size_t exempt = stats->count_exempt <= stats->attempted
-        ? stats->count_exempt : stats->attempted;
-    return stats->attempted - exempt >= context->maximum_count;
+    return image_attempts_spent(&context->images->stats) >= context->maximum_count;
 }
 
 static bool image_response_cross_origin(
@@ -365,11 +380,6 @@ static void image_accept_response_cookies(
     }
 }
 
-static double image_now_ms(void)
-{
-    return (double) tilefinch_platform_monotonic_time_us() * 0.001;
-}
-
 static double image_no_progress_limit_ms(const ImageLoadContext *context)
 {
     double timeout = context == NULL ? 0.0 : (double) context->timeout_ms;
@@ -425,7 +435,7 @@ static void image_note_origin_no_progress(ImageLoadContext *context,
 
 static bool image_note_pending_progress(ImageLoadContext *context)
 {
-    double now = image_now_ms();
+    double now = resource_now_ms();
     bool advanced = false;
     for (size_t i = 0; i < IMAGE_FETCH_CONCURRENCY; i++) {
         PendingImageFetch *pending = &context->pending[i];
@@ -483,7 +493,7 @@ static void image_cancel_no_progress_pending(ImageLoadContext *context)
 {
     double limit = image_no_progress_limit_ms(context);
     if (limit <= 0.0) return;
-    double now = image_now_ms();
+    double now = resource_now_ms();
     for (size_t i = 0; i < IMAGE_FETCH_CONCURRENCY; i++) {
         PendingImageFetch *pending = &context->pending[i];
         if (pending->request_id == 0 || pending->retained_result != NULL
@@ -526,7 +536,7 @@ static void image_note_request_finished(ImageLoadContext *context,
         stats->progress_events++;
         pending->last_received_bytes = received;
     }
-    double elapsed = image_now_ms() - pending->started_ms;
+    double elapsed = resource_now_ms() - pending->started_ms;
     if (elapsed > 0.0 && (uint64_t) elapsed > stats->maximum_request_ms) {
         stats->maximum_request_ms = (uint64_t) elapsed;
     }
@@ -558,9 +568,9 @@ static void image_note_request_finished(ImageLoadContext *context,
                 received, (unsigned long long) (elapsed > 0.0
                     ? (uint64_t) elapsed : 0),
                 (unsigned long long)
-                    (image_now_ms() > pending->last_progress_ms
+                    (resource_now_ms() > pending->last_progress_ms
                        ? (uint64_t)
-                           (image_now_ms() - pending->last_progress_ms) : 0),
+                           (resource_now_ms() - pending->last_progress_ms) : 0),
                 fetched->error,
                 pending->url == NULL ? "" : pending->url);
     }
@@ -656,7 +666,7 @@ static bool image_selector_cooperate(void *opaque, lxb_dom_node_t *node,
 
 static bool image_stage_expired(const ImageLoadContext *context)
 {
-    return image_now_ms() >= context->deadline_ms;
+    return resource_now_ms() >= context->deadline_ms;
 }
 
 static void cancel_expired_pending(ImageLoadContext *context)
@@ -1098,14 +1108,31 @@ static void image_resource_release_owned_pixels(
     resource->owns_pixels = false;
 }
 
+static void image_resource_release_owned(Budget *budget, ImageResource *item)
+{
+    image_resource_release_owned_pixels(budget, item);
+    if (!item->owns_encoded) return;
+    if (item->encoded_body != NULL)
+        browser_shared_body_release(item->encoded_body);
+    else
+        budget_free(budget, item->encoded);
+    item->encoded = NULL;
+    item->encoded_body = NULL;
+    item->owns_encoded = false;
+}
+
 static bool image_node_already_tracked(const ImageResources *images,
                                        const lxb_dom_node_t *node,
                                        uint64_t source_hash,
                                        bool is_mask, bool is_background,
                                        PseudoElement pseudo);
 
-#define IMAGE_CANVAS_SURFACE_LIMIT 4u
-#define IMAGE_CANVAS_LARGE_SURFACE_LIMIT 16u
+/* Memory decides how many canvases a page shows; the count only stops a
+   runaway page. */
+#define IMAGE_CANVAS_SURFACE_LIMIT 256u
+/* What the page keeps free when its canvases outgrow the default
+   publication allowance. */
+#define IMAGE_CANVAS_PAGE_RESERVE (3u * 1024u * 1024u)
 
 /* Display lists borrow pointers into this array, including across GC of
    detached canvases. Keep interior slots stable until a full image rebuild.
@@ -1244,17 +1271,17 @@ ImageCanvasCommitResult images_prepare_canvas_surface_bounded(
         old_bytes = (size_t) existing->width
                     * (size_t) existing->height * 4u;
     }
-    /* Several small charts or backing layers can share a large publication
-       allowance. Count and byte limits both apply, including detached layers. */
-    size_t surface_limit = maximum_publication_bytes >= 8u * 1024u * 1024u
-        ? IMAGE_CANVAS_LARGE_SURFACE_LIMIT : IMAGE_CANVAS_SURFACE_LIMIT;
-    if (existing == NULL && surface_count >= surface_limit) {
+    if (existing == NULL && surface_count >= IMAGE_CANVAS_SURFACE_LIMIT) {
         return IMAGE_CANVAS_COMMIT_REFUSED;
     }
     if (old_bytes > retained_bytes) return IMAGE_CANVAS_COMMIT_REFUSED;
     retained_bytes -= old_bytes;
-    if (retained_bytes > maximum_publication_bytes
-        || surface_bytes > maximum_publication_bytes - retained_bytes) {
+    /* A larger allowance is an embedder's own ceiling and is kept as set. */
+    if ((retained_bytes > maximum_publication_bytes
+         || surface_bytes > maximum_publication_bytes - retained_bytes)
+        && (maximum_publication_bytes > CANVAS_2D_DEFAULT_PUBLICATION_BYTES
+            || budget_remaining(budget)
+                   < surface_bytes + IMAGE_CANVAS_PAGE_RESERVE)) {
         return IMAGE_CANVAS_COMMIT_REFUSED;
     }
     /* image_add() grows the resource table through its owning Budget. A
@@ -1745,6 +1772,25 @@ bool images_canvas_frame_publish(ImageResources *images,
     return was_open;
 }
 
+/* Moves ownership of a shared surface (pixels and markup) between two
+   entries that show it. Two entries can each hold a lease on one surface (the
+   decoded cache hands one to each acquisition), so a receiver that already
+   owns takes nothing: `from` keeps what stays and its owner releases it. */
+static void image_move_surface(ImageResource *from, ImageResource *to)
+{
+    if (from->owns_pixels && !to->owns_pixels && from->pixels == to->pixels) {
+        to->pixel_body = from->pixel_body;
+        from->owns_pixels = false;
+        to->owns_pixels = true;
+    }
+    if (from->owns_encoded && !to->owns_encoded
+        && from->encoded == to->encoded
+        && from->encoded_body == to->encoded_body) {
+        from->owns_encoded = false;
+        to->owns_encoded = true;
+    }
+}
+
 bool images_adopt_decoded_surface(ImageResources *images, Budget *budget,
                                   lxb_dom_node_t *node,
                                   unsigned char *rgba_pixels,
@@ -1819,28 +1865,13 @@ bool images_replace_with_decoded_surface(ImageResources *images,
     }
 
     ImageResource *retired = &images->items[index];
-    bool pixels_retained = false;
-    bool encoded_retained = false;
     for (size_t i = 0; i < images->count; i++) {
         ImageResource *alias = &images->items[i];
         if (i == index) continue;
-        if (retired->owns_pixels && !alias->owns_pixels
-            && alias->pixels == retired->pixels) {
-            alias->pixel_body = retired->pixel_body;
-            alias->owns_pixels = true;
-            retired->owns_pixels = false;
-            pixels_retained = true;
-        }
-        if (retired->owns_encoded && !alias->owns_encoded
-            && alias->encoded == retired->encoded
-            && alias->encoded_body == retired->encoded_body) {
-            alias->owns_encoded = true;
-            retired->owns_encoded = false;
-            encoded_retained = true;
-        }
+        image_move_surface(retired, alias);
         if (!retired->owns_pixels && !retired->owns_encoded) break;
     }
-    if (retired->owns_pixels && !pixels_retained) {
+    if (retired->owns_pixels) {
         size_t retired_bytes = 0;
         if (retired->width > 0 && retired->height > 0
             && (size_t) retired->width <= SIZE_MAX / (size_t) retired->height
@@ -1854,7 +1885,7 @@ bool images_replace_with_decoded_surface(ImageResources *images,
             retired_bytes <= images->stats.decoded_bytes
             ? images->stats.decoded_bytes - retired_bytes : 0;
     }
-    if (retired->owns_encoded && !encoded_retained) {
+    if (retired->owns_encoded) {
         if (retired->encoded_body != NULL) {
             browser_shared_body_release(retired->encoded_body);
         } else {
@@ -1885,6 +1916,7 @@ static const ImageResource *image_find_hash(const ImageResources *images,
 {
     for (size_t i = 0; i < images->count; i++) {
         if (images->items[i].url_hash == hash
+            && !images->items[i].drawn_for_box
             && image_resource_available(&images->items[i])) {
             return &images->items[i];
         }
@@ -1937,28 +1969,23 @@ static bool image_refresh_svg_lendable(const ImageResource *item)
         && item->height == item->source_height;
 }
 
+/* A picture a rebuild of the whole table can take over as well: an element
+   that stays keeps what it loaded, whatever else left the page. */
+static bool image_rebuild_raster_lendable(const ImageResource *item)
+{
+    return item->node != NULL && item->source_hash != 0 && item->url_hash != 0
+        && !item->is_canvas && item->canvas_native.pixels == NULL
+        && !item->adopted_surface && !item->request_replaced
+        && !document_node_is_tag(item->node, LXB_TAG_VIDEO)
+        && item->width > 0 && item->height > 0
+        && (item->pixels != NULL || item->encoded != NULL);
+}
+
 /* Whether the entry owns the surface it shows: its pixels, or the markup of
    a vector raster released while unpainted. */
 static bool image_owns_surface(const ImageResource *item)
 {
     return item->pixels != NULL ? item->owns_pixels : item->owns_encoded;
-}
-
-/* Moves ownership of a shared surface (pixels and markup) between two
-   entries that show it. Two entries can each hold a lease on one surface (the
-   decoded cache hands one to each acquisition), so a receiver that already
-   owns takes nothing: `from` keeps what stays and its owner releases it. */
-static void image_move_surface(ImageResource *from, ImageResource *to)
-{
-    if (from->owns_pixels && !to->owns_pixels) {
-        from->owns_pixels = false;
-        to->owns_pixels = true;
-    }
-    if (from->owns_encoded && !to->owns_encoded
-        && from->encoded == to->encoded) {
-        from->owns_encoded = false;
-        to->owns_encoded = true;
-    }
 }
 
 /* The bytes of an inline-SVG raster as first rasterized, which decided
@@ -1987,7 +2014,8 @@ static bool image_svg_keeps_source(size_t decoded, size_t length)
    already assumes. Prefer a lender the refresh keeps; its surface outlives
    the commit, so the new entry stays a plain alias. */
 static const ImageResource *image_refresh_previous_svg(
-    const ImageLoadContext *context, uint64_t hash, bool *retained)
+    const ImageLoadContext *context, const lxb_dom_node_t *node,
+    uint64_t hash, bool *retained)
 {
     *retained = false;
     const ImageResources *previous = context->refresh_previous;
@@ -1995,15 +2023,18 @@ static const ImageResource *image_refresh_previous_svg(
     if (context->refresh_retires_all) {
         for (size_t i = 0; i < previous->count; i++) {
             const ImageResource *item = &previous->items[i];
-            if (item->url_hash == hash && image_refresh_svg_lendable(item))
-                return item;
+            if (item->url_hash == hash
+                && (!item->drawn_for_box || item->node == node)
+                && (image_refresh_svg_lendable(item)
+                    || image_rebuild_raster_lendable(item))) return item;
         }
         return NULL;
     }
     const ImageResource *match = NULL;
     for (size_t i = 0; i < previous->count; i++) {
         const ImageResource *item = &previous->items[i];
-        if (item->url_hash != hash || !image_refresh_svg_lendable(item)) {
+        if (item->url_hash != hash || !image_refresh_svg_lendable(item)
+            || (item->drawn_for_box && item->node != node)) {
             continue;
         }
         if (match == NULL) match = item;
@@ -2029,19 +2060,32 @@ static const ImageResource *image_refresh_previous_svg(
     return match;
 }
 
-/* A refresh rebuilding the table takes over an outgoing SVG raster of the
-   same markup or request, with the paint role of `role`, instead of
-   rasterizing it again. Returns 0 when there is none to take over, 1 when
-   it was taken over and -1 when the table
-   could not grow. */
+/* A refresh rebuilding the table takes over an outgoing SVG raster (or, in
+   a rebuild of all of it, any picture) of the same markup or request, with
+   the paint role of `role`, instead of making or loading it again. Returns 0
+   when there is none to take over, 1 when it was taken over and -1 when the
+   table could not grow. */
 static int image_refresh_borrow(ImageLoadContext *context,
                                 const ImageResource *role, uint64_t hash)
 {
     ImageResources *images = context->images;
     bool lender_retained = false;
     const ImageResource *lender =
-        image_refresh_previous_svg(context, hash, &lender_retained);
+        image_refresh_previous_svg(context, role->node, hash,
+                                   &lender_retained);
     if (lender == NULL) return 0;
+    /* An icon drawn for its box is no alias others find by its hash. The
+       surface another one of them took over is charged already. */
+    bool charged_exempt = false;
+    for (size_t i = 0; lender->drawn_for_box && !lender_retained
+             && i < images->count; i++) {
+        const ImageResource *item = &images->items[i];
+        if (!item->borrows_previous || item->url_hash != hash
+            || image_resource_backing_identity(item)
+                   != image_resource_backing_identity(lender)) continue;
+        lender_retained = true;
+        charged_exempt = item->count_exempt_surface;
+    }
     size_t lent_bytes = lender->pixels == NULL ? 0
         : (size_t) lender->width * (size_t) lender->height * 4u;
     /* A retiring lender's bytes were already deducted from this table's
@@ -2070,19 +2114,22 @@ static int image_refresh_borrow(ImageLoadContext *context,
     borrowed.owns_pixels = false;
     borrowed.owns_encoded = false;
     borrowed.borrows_previous = true;
-    if (!lender_retained) borrowed.count_exempt_surface = true;
+    /* Reusing an admitted SVG surface starts no network request or decode.
+       A picture keeps the slot of the image count its loading took. */
+    bool svg = image_refresh_svg_lendable(lender);
+    if (charged_exempt || (!lender_retained && svg))
+        borrowed.count_exempt_surface = true;
     if (!image_add(images, borrowed)) return -1;
     image_trace(lender_retained ? "svg-refresh-alias" : "svg-refresh-adopt",
                 "", 0);
-    images->stats.inline_svg_refresh_reused++;
+    if (lender_retained || svg) images->stats.inline_svg_refresh_reused++;
     if (lender_retained) {
         images->stats.duplicate++;
         return 1;
     }
     images->stats.attempted++;
-    /* Reusing an admitted surface starts no network request or decode.
-       Its bytes and metadata still pay their independent existing quotas. */
-    images->stats.count_exempt++;
+    /* Its bytes and metadata still pay their independent existing quotas. */
+    if (borrowed.count_exempt_surface) images->stats.count_exempt++;
     images->stats.loaded++;
     if (role->is_mask) images->stats.masks_loaded++;
     if (role->is_background) images->stats.backgrounds_loaded++;
@@ -2111,6 +2158,7 @@ static const ImageResource *image_preview_svg_lender(
     for (size_t i = 0; i < preview->count; i++) {
         const ImageResource *item = &preview->items[i];
         if (item->url_hash != hash || !item->shared_svg_raster
+            || item->drawn_for_box
             || item->pixels == NULL || item->pixel_body == NULL
             || item->pixel_body->data != item->pixels
             || item->is_mask || item->is_background
@@ -2172,14 +2220,113 @@ static bool inline_svg_oversize_target(void *opaque, int source_width,
     return true;
 }
 
+static lxb_dom_node_t *images_svg_node_at(
+    PocDocument *document, Stylesheet *sheet, lxb_dom_node_t *svg,
+    int width, int height, int x, int y)
+{
+    typedef struct {
+        ImageLoadContext context;
+        ImageResources images;
+    } Work;
+    Budget *budget = document->budget;
+    ComputedStyle style;
+    Work *work = !image_style_chain_for_node(sheet, svg, &style) ? NULL
+        : budget_calloc(budget, 1, sizeof(*work));
+    if (work == NULL) return NULL;
+    work->context = (ImageLoadContext) {
+        .document = document, .stylesheet = sheet, .budget = budget,
+        .images = &work->images, .number_svg_shapes = true
+    };
+    InlineSvgBuffer source = {.budget = budget};
+    BudgetAllocationOwner previous = document_allocation_owner_enter(document);
+    bool serialized = inline_svg_serialize_expanded(
+        &work->context, svg, &style, &source, NULL, NULL);
+    document_allocation_owner_leave(document, previous);
+    budget_free(budget, work);
+    unsigned ids[8];
+    size_t count = 0;
+    if (serialized) {
+        /* A second id wins in the decoder; the first names definitions. */
+        for (char *at = source.data;
+             (at = strstr(at, " " INLINE_SVG_NUMBER "=\"")) != NULL; at++)
+            memcpy(at + 1, "id", 2);
+        count = image_svg_shapes_at(
+            source.data, source.length, budget, width, height,
+            (float) x, (float) y, ids,
+            sizeof(ids) / sizeof(ids[0]));
+    }
+    budget_free(budget, source.data);
+    for (size_t i = 0; i < count; i++) {
+        lxb_dom_node_t *at = svg;
+        for (unsigned number = 0; at != NULL;
+             at = inline_svg_next_node(svg, at, false))
+            if (at->type == LXB_DOM_NODE_TYPE_ELEMENT
+                && ++number == ids[i] / 2u) break;
+        if (at != NULL && image_style_chain_for_node(sheet, at, &style)
+            && !style.pointer_events_none && !computed_style_inert(&style))
+            return at;
+    }
+    return NULL;
+}
+
+lxb_dom_node_t *images_shape_at(PocDocument *document,
+                                Stylesheet *sheet,
+                                const LayoutDocument *layout,
+                                lxb_dom_node_t *node, int x, int y)
+{
+    const LayoutNodeBox *box = layout_box_for_node(layout, node);
+    if (box == NULL) return NULL;
+    if (document_node_is_tag(node, LXB_TAG_IMG))
+        return layout_map_area_at(layout, node, box->x + x, box->y + y);
+    return images_svg_node_at(document, sheet, node, box->width, box->height,
+                              x, y);
+}
+
+/* Draws an inline SVG that shows what overflows it (`drawn`, see
+   ImageSvgLimit) again with all of it, when that needs more room than its
+   box and fits the limit. */
+static bool inline_svg_draw_overflow(ImageLoadContext *context,
+                                     InlineSvgBuffer *source,
+                                     const int drawn[4], size_t raster_limit,
+                                     unsigned char **pixels, int *width,
+                                     int *height)
+{
+    int64_t across = (int64_t) drawn[2] - drawn[0];
+    int64_t down = (int64_t) drawn[3] - drawn[1];
+    if ((across <= *width && down <= *height)
+        || (uint64_t) across * (uint64_t) down > raster_limit / 4u
+        /* A percentage is of the box. */
+        || memchr(source->data, '%', source->length) != NULL) return false;
+    const int box[4] = {drawn[0], drawn[1], (int) across, (int) down};
+    size_t length = 0;
+    char *markup = image_svg_markup_for_box(
+        context->budget, source->data, source->length, box, true, &length);
+    if (markup == NULL) return false;
+    int raster_width = box[2], raster_height = box[3];
+    unsigned char *all = image_svg_decode_bounded(
+        markup, length, context->budget, raster_limit, &raster_width,
+        &raster_height, NULL, NULL, NULL, NULL, NULL);
+    if (all == NULL) {
+        budget_free(context->budget, markup);
+        return false;
+    }
+    budget_free(context->budget, source->data);
+    source->data = markup;
+    source->length = length;
+    budget_free(context->budget, *pixels);
+    *pixels = all;
+    *width = raster_width;
+    *height = raster_height;
+    return true;
+}
+
 static bool load_inline_svg_source(
     ImageLoadContext *context, lxb_dom_node_t *node,
-    const ComputedStyle *style, const FetchResult *sprite,
-    const TilefinchResourceGrant *sprite_grant)
+    const ComputedStyle *style, const ExternalSvgArt *art)
 {
     ImageResources *images = context->images;
     size_t href_length = 0;
-    const char *href = sprite == NULL ? NULL
+    const char *href = art == NULL ? NULL
         : inline_svg_external_use_href(node, &href_length);
     uint64_t source_hash = href == NULL ? 0 : image_hash_bytes(href, href_length);
     if (image_node_already_tracked(
@@ -2203,11 +2350,11 @@ static bool load_inline_svg_source(
     BudgetAllocationOwner previous = document_allocation_owner_enter(
         context->document);
     int resolved_width = 0, resolved_height = 0;
-    bool serialized = sprite == NULL
+    bool serialized = art == NULL
         ? inline_svg_serialize_expanded(
               context, node, style, &source,
               &resolved_width, &resolved_height)
-        : external_svg_materialize_symbol(context, node, sprite, &source);
+        : external_svg_materialize_symbol(context, node, art, &source);
     document_allocation_owner_leave(context->document, previous);
     if (!serialized) {
         budget_free(context->budget, source.data);
@@ -2216,10 +2363,15 @@ static bool load_inline_svg_source(
         image_trace("inline-svg-serialize-unsupported", "", 0);
         return true;
     }
-    inline_svg_resolve_current_color(&source,
-                                     style == NULL ? 0 : style->color);
+    if (art == NULL)
+        inline_svg_resolve_current_color(&source,
+                                         style == NULL ? UINT32_C(255)
+                                             : inline_svg_style_rgba(style));
     image_trace("inline-svg", source.data, source.length);
     uint64_t hash = image_hash_bytes(source.data, source.length);
+    /* Drawn for its own box, it shares no raster. */
+    bool followed = context->svg_box == IMAGE_SVG_BOX_FOLLOWED;
+    if (followed) hash ^= (uint64_t) (uintptr_t) node * UINT64_C(0x9e3779b97f4a7c15);
     if (serialize_started != 0) {
         images->stats.inline_svg_serialize_us +=
             image_profile_now_us() - serialize_started;
@@ -2229,8 +2381,7 @@ static bool load_inline_svg_source(
         ImageResource alias = *duplicate;
         alias.node = node;
         alias.source_hash = source_hash;
-        alias.cross_origin |= sprite != NULL && image_response_cross_origin(
-            sprite_grant, sprite->effective_url);
+        alias.cross_origin |= art != NULL && art->cross_origin;
         alias.is_mask = false;
         alias.is_background = false;
         alias.pseudo = PSEUDO_NONE;
@@ -2241,8 +2392,7 @@ static bool load_inline_svg_source(
         return image_add(images, alias);
     }
     ImageResource role = {.node = node, .source_hash = source_hash,
-        .cross_origin = sprite != NULL && image_response_cross_origin(
-            sprite_grant, sprite->effective_url)};
+        .cross_origin = art != NULL && art->cross_origin};
     int borrowed = image_refresh_borrow(context, &role, hash);
     if (borrowed != 0) {
         budget_free(context->budget, source.data);
@@ -2262,11 +2412,12 @@ static bool load_inline_svg_source(
     }
     images->stats.attempted++;
     /* A preview drew this markup already: share its pixels. */
-    const ImageResource *lender = sprite == NULL
+    const ImageResource *lender = art == NULL
         ? image_preview_svg_lender(images, hash, raster_limit) : NULL;
     BrowserSharedBody *lent_body = lender == NULL ? NULL
         : browser_shared_body_retain(lender->pixel_body);
-    bool defer_inline_svg = sprite == NULL && lent_body == NULL
+    bool defer_inline_svg = art == NULL && lent_body == NULL
+        && !context->svg_open
         && context->layout_boxes != NULL
         && context->layout_boxes->decode_after_layout
         && resolved_width > 0 && resolved_height > 0
@@ -2321,6 +2472,8 @@ static bool load_inline_svg_source(
         .style = style, .raster_limit = raster_limit,
         .viewport_width = context->viewport_width
     };
+    bool overflows = false;
+    int drawn[2] = {0, 0};
     uint64_t rasterize_started = 0;
     ImageSvgDecodeProfile decode_before;
     if (lent_body != NULL) {
@@ -2337,11 +2490,17 @@ static bool load_inline_svg_source(
         rasterize_started = image_profile_enabled()
             ? image_profile_now_us() : 0;
         image_svg_decode_profile(&decode_before);
-        pixels = image_svg_decode_bounded(
+        ImageSvgLimit limit;
+        pixels = image_svg_decode_deferrable(
             source.data, source.length, context->budget, raster_limit,
-            &width, &height, sprite == NULL && !count_exhausted
-                ? inline_svg_oversize_target : NULL, &oversize,
-            &source_width, &source_height, &limited);
+            &width, &height, art == NULL && !count_exhausted
+                ? inline_svg_oversize_target : NULL, &oversize, NULL, NULL,
+            &source_width, &source_height, &limited, NULL, 0, NULL, &limit);
+        if (pixels != NULL && context->svg_open && art == NULL)
+            overflows = inline_svg_draw_overflow(
+                context, &source, limit.drawn, raster_limit, &pixels, &width,
+                &height);
+        if (overflows) memcpy(drawn, limit.drawn, sizeof(drawn));
     }
     if (rasterize_started != 0) {
         images->stats.inline_svg_rasterize_us +=
@@ -2382,19 +2541,22 @@ static bool load_inline_svg_source(
     ImageResource resource = {
         .node = node, .url_hash = hash, .source_hash = source_hash, .pixels = pixels,
         .pixel_body = lent_body,
-        .cross_origin = sprite != NULL && image_response_cross_origin(
-            sprite_grant, sprite->effective_url),
+        .cross_origin = art != NULL && art->cross_origin,
         .source_width = source_width, .source_height = source_height,
         .width = width, .height = height, .owns_pixels = true,
-        .full_width = oversize.full_width,
-        .full_height = oversize.full_height,
+        .full_width = overflows ? width : oversize.full_width,
+        .full_height = overflows ? height : oversize.full_height,
+        .svg_overflows = overflows,
+        .svg_left = (int16_t) -drawn[0], .svg_above = (int16_t) -drawn[1],
         .shared_svg_raster = lent_body != NULL
     };
     /* The serialized markup is the rasterizer's whole input, so display
        retargeting can rasterize it again at the painted size. */
     if ((width != source_width || height != source_height
-         || image_svg_keeps_source(decoded, source.length))
-        && (sprite == NULL || (images->stats.encoded_bytes <= context->maximum_total_encoded_bytes
+         || (art == NULL && context->svg_redrawn)
+         || image_svg_keeps_source(decoded, source.length)
+         || (art != NULL && source.length <= EXTERNAL_SVG_KEPT_BYTES))
+        && (art == NULL || (images->stats.encoded_bytes <= context->maximum_total_encoded_bytes
             && source.length <= context->maximum_total_encoded_bytes - images->stats.encoded_bytes))) {
         char *kept = budget_realloc(context->budget, source.data,
                                     source.length + 1u);
@@ -2436,7 +2598,19 @@ static bool load_inline_svg_source(
 static bool load_inline_svg(ImageLoadContext *context, lxb_dom_node_t *node,
                             const ComputedStyle *style)
 {
-    return load_inline_svg_source(context, node, style, NULL, NULL);
+    ImageResources *images = context->images;
+    size_t before = images->count;
+    context->svg_lacks_definition = false;
+    context->svg_box = IMAGE_SVG_BOX_STRETCHED;
+    context->svg_open = context->svg_redrawn = false;
+    bool loaded = load_inline_svg_source(context, node, style, NULL);
+    if (images->count != before) {
+        images->items[before].lacks_definition = context->svg_lacks_definition;
+        images->items[before].svg_box = (unsigned char) context->svg_box;
+    }
+    context->svg_box = IMAGE_SVG_BOX_STRETCHED;
+    if (!loaded) return false;
+    return true;
 }
 
 /* One already-authorized response supplies every matching symbol, rather than
@@ -2444,8 +2618,7 @@ static bool load_inline_svg(ImageLoadContext *context, lxb_dom_node_t *node,
    first. Only small extracted symbols survive; the full sprite is not cached.
    Per-image/raster/page ceilings and teardown ownership remain authoritative. */
 static bool load_external_svg_siblings(ImageLoadContext *context,
-    lxb_dom_node_t *primary, const FetchResult *sprite,
-    const TilefinchResourceGrant *sprite_grant)
+    lxb_dom_node_t *primary, const ExternalSvgArt *sprite)
 {
     size_t primary_length = 0;
     const char *primary_href = inline_svg_external_use_href(primary, &primary_length);
@@ -2472,6 +2645,12 @@ static bool load_external_svg_siblings(ImageLoadContext *context,
         const char *href = inline_svg_external_use_href(node, &length);
         if (href == NULL || length <= prefix || memcmp(href, primary_href, prefix) != 0)
             continue;
+        /* A refresh of other elements leaves this one its entry. */
+        if (context->refresh_previous != NULL && !context->refresh_retires_all
+            && !image_node_in_refresh_set(node, context->refresh_retired_nodes,
+                                          context->refresh_retired_count)
+            && images_find_node(context->refresh_previous, node) != NULL)
+            continue;
         if (!indexed && sprite->data != NULL) {
             external_svg_symbol_index_build(context->budget, sprite->data,
                                             sprite->length, &index);
@@ -2479,7 +2658,7 @@ static bool load_external_svg_siblings(ImageLoadContext *context,
         }
         context->external_svg_symbols = &index;
         okay = load_inline_svg_source(
-            context, node, NULL, sprite, sprite_grant);
+            context, node, NULL, sprite);
         context->external_svg_symbols = NULL;
         if (!okay) break;
     }
@@ -2850,6 +3029,51 @@ const char *image_noscript_placeholder_source(const Stylesheet *stylesheet,
     return image_noscript_source(stylesheet, node, length);
 }
 
+/* The <source> an <img> in a <picture> takes, with its picture. */
+static lxb_dom_node_t *image_picture_source(
+    const Stylesheet *stylesheet, lxb_dom_node_t *node, int layout_width,
+    const char **selected, size_t *length)
+{
+    if (node->parent == NULL
+        || !document_node_is_tag(node->parent, LXB_TAG_PICTURE)) return NULL;
+    for (lxb_dom_node_t *child = node->parent->first_child;
+         child != NULL && child != node; child = child->next) {
+        if (!document_node_is_tag(child, LXB_TAG_SOURCE)
+            || !supported_picture_type(child)) continue;
+        size_t media_length = 0;
+        const char *media = document_attribute(child, "media", &media_length);
+        if (media != NULL && media_length != 0
+            && (stylesheet == NULL
+                || !stylesheet_media_matches(stylesheet, media,
+                                             media_length))) continue;
+        size_t srcset_length = 0;
+        const char *srcset = document_attribute(child, "srcset",
+                                                &srcset_length);
+        if (srcset == NULL || srcset_length == 0)
+            srcset = document_attribute(child, "data-srcset", &srcset_length);
+        *selected = select_srcset(
+            srcset, srcset == NULL ? 0 : srcset_length,
+            image_source_size(stylesheet, child, node, layout_width),
+            NULL, 0, length);
+        if (*selected != NULL) return child;
+    }
+    return NULL;
+}
+
+lxb_dom_node_t *image_dimension_element(const Stylesheet *stylesheet,
+                                        lxb_dom_node_t *node)
+{
+    const char *selected = NULL;
+    size_t length = 0;
+    lxb_dom_node_t *source = node->parent == NULL
+        || node->local_name != LXB_TAG_IMG ? NULL
+        : image_picture_source(stylesheet, node, 0, &selected, &length);
+    return source != NULL
+        && (document_attribute(source, "width", &length) != NULL
+            || document_attribute(source, "height", &length) != NULL)
+        ? source : node;
+}
+
 static const char *image_select_source_impl(
     const Stylesheet *stylesheet, lxb_dom_node_t *node, int layout_width,
     bool noscript, size_t *length)
@@ -2857,32 +3081,9 @@ static const char *image_select_source_impl(
     if (length == NULL) return NULL;
     *length = 0;
     if (node == NULL) return NULL;
-    if (node->parent != NULL && document_node_is_tag(node->parent, LXB_TAG_PICTURE)) {
-        for (lxb_dom_node_t *child = node->parent->first_child;
-             child != NULL && child != node; child = child->next) {
-            if (!document_node_is_tag(child, LXB_TAG_SOURCE)
-                || !supported_picture_type(child)) continue;
-            size_t media_length = 0;
-            const char *media = document_attribute(child, "media",
-                                                    &media_length);
-            if (media != NULL && media_length != 0
-                && (stylesheet == NULL
-                    || !stylesheet_media_matches(stylesheet, media,
-                                                  media_length))) continue;
-            size_t srcset_length = 0;
-            const char *srcset = document_attribute(child, "srcset",
-                                                     &srcset_length);
-            if (srcset == NULL || srcset_length == 0) {
-                srcset = document_attribute(child, "data-srcset",
-                                            &srcset_length);
-            }
-            const char *selected = select_srcset(
-                srcset, srcset == NULL ? 0 : srcset_length,
-                image_source_size(stylesheet, child, node, layout_width),
-                NULL, 0, length);
-            if (selected != NULL) return selected;
-        }
-    }
+    const char *picture = NULL;
+    if (image_picture_source(stylesheet, node, layout_width, &picture,
+                             length) != NULL) return picture;
     size_t srcset_length = 0;
     const char *srcset = document_attribute(node, "srcset", &srcset_length);
     if (srcset == NULL || srcset_length == 0) {
@@ -3057,9 +3258,11 @@ static bool pending_add_target(ImageLoadContext *context,
     return true;
 }
 
+/* The size that resolves every laid-out use of a picture. False when a use
+   is not known, or when one needs all of the source (*whole, if given). */
 static bool image_layout_decode_target(
     const PendingImageFetch *pending, int source_width, int source_height,
-    int *target_width, int *target_height)
+    int *target_width, int *target_height, bool *whole)
 {
     if (pending == NULL || pending->target_count == 0
         || source_width <= 0 || source_height <= 0
@@ -3067,8 +3270,10 @@ static bool image_layout_decode_target(
     int width = 0, height = 0;
     for (size_t i = 0; i < pending->target_count; i++) {
         const PendingImageTarget *target = &pending->targets[i];
+        /* A side the layout does not know yet follows from the other: 0
+           leaves the known one to rule below. */
         if (target->is_mask || target->is_background
-            || target->display_width == 0 || target->display_height == 0) {
+            || (target->display_width == 0 && target->display_height == 0)) {
             return false;
         }
         int requested_width = target->display_width;
@@ -3076,7 +3281,10 @@ static bool image_layout_decode_target(
         if (requested_width > source_width
             || requested_height > source_height
             || (requested_width == source_width
-                && requested_height == source_height)) return false;
+                && requested_height == source_height)) {
+            if (whole != NULL) *whole = pending->target_count == 1u;
+            return false;
+        }
         int scaled_width = requested_width;
         int scaled_height = requested_height;
         /* Preserve the source aspect and cover the proven box. Products are
@@ -3100,6 +3308,8 @@ static bool image_layout_decode_target(
         if (scaled_width > width) width = scaled_width;
         if (scaled_height > height) height = scaled_height;
     }
+    if (width == source_width && height == source_height && whole != NULL)
+        *whole = true;
     if (width <= 0 || height <= 0
         || width > source_width || height > source_height
         || (width == source_width && height == source_height)) return false;
@@ -3126,7 +3336,7 @@ static bool image_pending_backgrounds_only(const PendingImageFetch *pending)
 static bool image_background_decode_target(
     const ImageLoadContext *context, const PendingImageFetch *pending,
     int source_width, int source_height, int *target_width,
-    int *target_height)
+    int *target_height, bool *whole)
 {
     const ImageLayoutBoxes *boxes = context->layout_boxes;
     if (boxes == NULL || pending == NULL || pending->target_count == 0
@@ -3151,9 +3361,12 @@ static bool image_background_decode_target(
         if (tile_width > width) width = tile_width;
         if (tile_height > height) height = tile_height;
     }
-    if (width <= 0 || height <= 0 || width > source_width
-        || height > source_height
-        || (width == source_width && height == source_height)) return false;
+    if (width <= 0 || height <= 0) return false;
+    if (width > source_width || height > source_height
+        || (width == source_width && height == source_height)) {
+        *whole = true;
+        return false;
+    }
     *target_width = width;
     *target_height = height;
     return true;
@@ -3247,7 +3460,7 @@ static bool image_svg_oversize_target(void *opaque, int source_width,
         }
     }
     if (!image_layout_decode_target(context->pending, source_width,
-                                   source_height, width, height)) {
+                                   source_height, width, height, NULL)) {
         if (context->viewport_width <= 0) return false;
         *width = source_width < context->viewport_width
             ? source_width : context->viewport_width;
@@ -3361,7 +3574,7 @@ static ImageDecodedCacheResult image_adopt_decoded_cache(
     } else if (!image_layout_decode_target(
             pending, cached->decoded_image_source_width,
             cached->decoded_image_source_height,
-            &target_width, &target_height)
+            &target_width, &target_height, NULL)
         || target_width != cached->decoded_image_width
         || target_height != cached->decoded_image_height) {
         return IMAGE_DECODED_CACHE_MISS;
@@ -3398,6 +3611,7 @@ static ImageDecodedCacheResult image_adopt_decoded_cache(
         .width = decoded.width,
         .height = decoded.height,
         .no_natural_size = decoded.no_natural_size,
+        .keeps_ratio = decoded.keeps_ratio,
         .cross_origin = image_response_cross_origin(
             cached->resource_grant_valid ? &cached->resource_grant : NULL,
             browser_cache_entry_response_url(cached)),
@@ -3430,7 +3644,8 @@ static ImageDecodedCacheResult image_adopt_decoded_cache(
     context->images->stats.loaded++;
     context->images->stats.cache_hits++;
     context->images->stats.decoded_cache_hits++;
-    context->images->stats.encoded_bytes += cached->length;
+    if (resource.owns_encoded)
+        context->images->stats.encoded_bytes += resource.encoded_length;
     context->images->stats.decoded_bytes += decoded.pixels->length;
     if (primary.is_mask) context->images->stats.masks_loaded++;
     if (primary.is_background) context->images->stats.backgrounds_loaded++;
@@ -3564,7 +3779,7 @@ static bool image_pending_raster_publish(
                 context->session, pending->url, &request_context,
                 resource->encoded, resource->encoded_length, pixel_body,
                 resource->source_width, resource->source_height,
-                resource->width, resource->height, false);
+                resource->width, resource->height, false, false);
         }
     }
     /* The encoded bytes stay with the resource (usually a lease on the HTTP
@@ -3639,7 +3854,6 @@ static ImagePriorityLoadStatus image_pending_raster_pump(
         int height = pending->resource.height;
         size_t needed = 0;
         if (submit == IMAGE_DECODE_SUBMIT_REJECTED && refused_charge != 0
-            && pending->resource.full_width == 0
             && image_decode_reduced_fallback(&pending->resource,
                    context->budget, true, SIZE_MAX, &width, &height,
                    &needed)) {
@@ -3647,8 +3861,10 @@ static ImagePriorityLoadStatus image_pending_raster_pump(
                quarter of the source instead and is painted larger; its
                decoded bytes are what it holds. Display retargeting grows it
                to the size asked for once that fits. */
-            pending->resource.full_width = pending->resource.width;
-            pending->resource.full_height = pending->resource.height;
+            if (pending->resource.full_width == 0) {
+                pending->resource.full_width = pending->resource.width;
+                pending->resource.full_height = pending->resource.height;
+            }
             pending->resource.width = width;
             pending->resource.height = height;
             pending->decoded_bytes = (size_t) width * (size_t) height * 4u;
@@ -3660,7 +3876,7 @@ static ImagePriorityLoadStatus image_pending_raster_pump(
             return IMAGE_PRIORITY_LOAD_PENDING;
         }
         if (submit == IMAGE_DECODE_SUBMIT_BUSY
-            && image_now_ms() - pending->prepared_ms
+            && resource_now_ms() - pending->prepared_ms
                 < (double) context->timeout_ms) {
             return IMAGE_PRIORITY_LOAD_PENDING;
         }
@@ -3786,9 +4002,14 @@ static bool finish_image_fetch(ImageLoadContext *context,
     size_t decode_length = fetched->length;
     bool external_use = is_svg
         && inline_svg_external_use_href(primary.node, NULL) != NULL;
+    const ExternalSvgArt sprite = {
+        .data = fetched->data, .length = fetched->length,
+        .cross_origin = image_response_cross_origin(
+            &resource_grant, fetched->effective_url)
+    };
     if (external_use) {
         if (external_svg_materialize_symbol(
-                context, primary.node, fetched, &external_symbol)) {
+                context, primary.node, &sprite, &external_symbol)) {
             decode_data = external_symbol.data;
             decode_length = external_symbol.length;
             image_trace("external-svg-use", pending->url,
@@ -3881,7 +4102,12 @@ static bool finish_image_fetch(ImageLoadContext *context,
     bool keep_svg = (pixels != NULL || svg_deferred)
         && ((width != svg_source_width || height != svg_source_height)
             || image_svg_keeps_source(
-                (size_t) width * (size_t) height * 4u, decode_length));
+                (size_t) width * (size_t) height * 4u, decode_length)
+            || (external_use && decode_length <= EXTERNAL_SVG_KEPT_BYTES));
+    /* A symbol is colored for its use, so its markup names the picture. */
+    uint64_t surface_hash = external_use && external_symbol.data != NULL
+        ? image_hash_bytes(external_symbol.data, external_symbol.length)
+        : pending->url_hash;
     if (!keep_svg || !external_use)
         budget_free(context->budget, external_symbol.data);
     if (!keep_svg) {
@@ -3964,10 +4190,11 @@ static bool finish_image_fetch(ImageLoadContext *context,
            lets large responsive hero JPEGs decode within the PSP budget: the
            full source exists only while producing a viewport-sized target. */
         int layout_width = 0, layout_height = 0;
+        bool whole = false;
         bool layout_sized = (context->eager_decode_rasters || is_webp)
             && image_layout_decode_target(
                 pending, source_width, source_height,
-                &layout_width, &layout_height);
+                &layout_width, &layout_height, &whole);
         /* A CSS background decoded now (every WebP, and any raster an eager
            walk decodes) takes the tile its element's last layout paints,
            from its box and background-size, instead of the viewport width:
@@ -3977,7 +4204,7 @@ static bool finish_image_fetch(ImageLoadContext *context,
         if (!layout_sized && (context->eager_decode_rasters || is_webp)
             && image_background_decode_target(
                    context, pending, source_width, source_height,
-                   &layout_width, &layout_height)) {
+                   &layout_width, &layout_height, &whole)) {
             layout_sized = true;
             background_sized = true;
         }
@@ -4001,17 +4228,22 @@ static bool finish_image_fetch(ImageLoadContext *context,
         } else if (!detached && !await_layout
             && (context->eager_decode_rasters || is_webp)
             && context->viewport_width > 0
-            && width > context->viewport_width) {
-            height = tilefinch_mul_div_int(
-                height, context->viewport_width, width);
-            if (height < 1) height = 1;
+            && width > context->viewport_width
+            /* A short, wide picture covering a taller box, say. */
+            && !(whole && decoded <= decoded_limit)) {
+            /* Rounded up, as display retargeting judges what a paint
+               needs. */
+            height = (int) (((int64_t) height * context->viewport_width
+                             + width - 1) / width);
             width = context->viewport_width;
             decoded = (size_t) width * (size_t) height * 4u;
         }
         /* Detached images may become canvas sources. Don't report an image
-           with unaddressable source pixels just to fit the last few bytes. */
-        full_width = width;
-        full_height = height;
+           with unaddressable source pixels just to fit the last few bytes.
+           For any other, display retargeting may need more of the source
+           than was taken here without knowing the box. */
+        full_width = layout_sized || detached ? width : source_width;
+        full_height = layout_sized || detached ? height : source_height;
         while (!detached && decoded > decoded_limit && (width > 1 || height > 1)) {
             width = width > 1 ? (width + 1) / 2 : 1;
             height = height > 1 ? (height + 1) / 2 : 1;
@@ -4029,20 +4261,19 @@ static bool finish_image_fetch(ImageLoadContext *context,
     }
     size_t encoded_length = fetched->length;
     ImageResource resource = {.node = primary.node,
-                              .url_hash = pending->url_hash,
+                              .url_hash = surface_hash,
                               .source_hash = primary.source_hash,
                               .pixels = pixels,
                               .source_width = source_width,
                               .source_height = source_height,
                               .width = width,
                               .height = height,
-                              .cross_origin = image_response_cross_origin(
-                                  &resource_grant,
-                                  fetched->effective_url),
+                              .cross_origin = sprite.cross_origin,
                               .is_mask = primary.is_mask,
                               .is_background = primary.is_background,
                               .no_natural_size = is_svg
                                   && svg_no_natural_size,
+                              .keeps_ratio = is_svg && svg_limit.keeps_ratio,
                               .pseudo = primary.pseudo,
                               .count_exempt_surface = pending->count_exempt,
                               .owns_pixels = is_svg};
@@ -4054,9 +4285,10 @@ static bool finish_image_fetch(ImageLoadContext *context,
         resource.full_height = source_height;
         resource.retarget_flags |= IMAGE_RETARGET_SHRUNK;
     }
-    if (resource.full_width == 0
+    if (resource.full_width == 0 && !await_layout
         && (full_width > width || full_height > height)) {
-        /* Display retargeting grows it back once the quota has room. */
+        /* Display retargeting grows it back once the quota has room, if a
+           paint needs it. */
         resource.full_width = full_width;
         resource.full_height = full_height;
     }
@@ -4083,7 +4315,7 @@ static bool finish_image_fetch(ImageLoadContext *context,
                     context->session, pending->url, &request_context,
                     (const unsigned char *) fetched->data, fetched->length,
                     pixel_body, source_width, source_height, width, height,
-                    resource.no_natural_size);
+                    resource.no_natural_size, resource.keeps_ratio);
             }
         }
     }
@@ -4135,7 +4367,7 @@ static bool finish_image_fetch(ImageLoadContext *context,
                 .encoded_length = encoded_length,
                 .source_decoded_bytes = source_decoded,
                 .decoded_bytes = decoded,
-                .prepared_ms = image_now_ms(),
+                .prepared_ms = resource_now_ms(),
                 .active = true
             };
             pending->targets = NULL;
@@ -4157,15 +4389,18 @@ static bool finish_image_fetch(ImageLoadContext *context,
                instead, painted larger, rather than running into the limit. */
             int fit_width = width, fit_height = height;
             size_t needed = 0, full_decoded = decoded;
-            bool reduced = resource.full_width == 0
-                && image_decode_reduced_fallback(&resource, context->budget,
+            int asked_width = width, asked_height = height;
+            bool sized = resource.full_width != 0;
+            bool reduced = image_decode_reduced_fallback(&resource, context->budget,
                        false, SIZE_MAX, &fit_width, &fit_height, &needed)
                 && budget_pressure_required(context->budget, needed, 0);
             if (reduced) {
                 /* Display retargeting grows it to this size once that
                    fits. */
-                resource.full_width = width;
-                resource.full_height = height;
+                if (!sized) {
+                    resource.full_width = width;
+                    resource.full_height = height;
+                }
                 resource.width = width = fit_width;
                 resource.height = height = fit_height;
                 decoded = (size_t) width * (size_t) height * 4u;
@@ -4191,7 +4426,7 @@ static bool finish_image_fetch(ImageLoadContext *context,
                             &request_context, resource.encoded,
                             resource.encoded_length, pixel_body,
                             source_width, source_height, width, height,
-                            false);
+                            false, false);
                     }
                 }
                 /* Keep the encoded bytes (usually a lease on the HTTP
@@ -4199,9 +4434,9 @@ static bool finish_image_fetch(ImageLoadContext *context,
             } else if (reduced) {
                 /* Held encoded at the size asked for, as any refused
                    decode is. */
-                resource.width = width = resource.full_width;
-                resource.height = height = resource.full_height;
-                resource.full_width = resource.full_height = 0;
+                resource.width = width = asked_width;
+                resource.height = height = asked_height;
+                if (!sized) resource.full_width = resource.full_height = 0;
                 decoded = full_decoded;
             } else if (is_webp) {
                 /* WebP is always attempted in the cooperative resource
@@ -4237,7 +4472,11 @@ static bool finish_image_fetch(ImageLoadContext *context,
     images->stats.loaded++;
     if (primary.is_mask) images->stats.masks_loaded++;
     if (primary.is_background) images->stats.backgrounds_loaded++;
-    images->stats.encoded_bytes += encoded_length;
+    /* A page's downloads are limited in total. A sprite's symbols, redrawn
+       from the markup they keep, pay for that alone, and give it back. */
+    if (!external_use) images->stats.encoded_bytes += encoded_length;
+    else if (resource.owns_encoded)
+        images->stats.encoded_bytes += resource.encoded_length;
     if (is_svg && resource.pixels != NULL)
         images->stats.decoded_bytes += decoded;
     if (!is_svg && resource.pixels != NULL) {
@@ -4254,6 +4493,12 @@ static bool finish_image_fetch(ImageLoadContext *context,
     }
     for (size_t i = 1; i < pending->target_count; i++) {
         PendingImageTarget target = pending->targets[i];
+        if (external_use) {
+            if (load_inline_svg_source(context, target.node, NULL, &sprite))
+                continue;
+            fetch_result_destroy(fetched);
+            return false;
+        }
         ImageResource alias = resource;
         alias.node = target.node;
         alias.source_hash = target.source_hash;
@@ -4269,7 +4514,7 @@ static bool finish_image_fetch(ImageLoadContext *context,
         }
     }
     if (external_use && !load_external_svg_siblings(
-            context, primary.node, fetched, &resource_grant)) {
+            context, primary.node, &sprite)) {
         fetch_result_destroy(fetched);
         return false;
     }
@@ -4554,9 +4799,7 @@ ImageAliasResult images_alias_existing_document_subtree(
         bool data_source = source != NULL && source_length > 5u
             && strncasecmp(source, "data:", 5u) == 0;
         if (source == NULL || source_length == 0
-            || (!data_source && source_length >= 2048u)
-            || (data_source
-                && source_length > IMAGE_DATA_URL_SOURCE_LIMIT)) {
+            || (!data_source && source_length >= 2048u)) {
             continue;
         }
         uint64_t source_hash = image_hash_bytes(source, source_length);
@@ -4630,6 +4873,8 @@ static bool load_image_node_with_provenance_impl(
     images->stats.discovered++;
     bool data_source = source != NULL && source_length > 5
         && strncasecmp(source, "data:", 5) == 0;
+    bool blob_source = source != NULL && source_length > 5
+        && strncasecmp(source, "blob:", 5) == 0;
     if (source == NULL || source_length == 0
         || source_base_url == NULL || referrer_source == NULL) {
         images->stats.failed++;
@@ -4639,29 +4884,36 @@ static bool load_image_node_with_provenance_impl(
         image_trace("invalid-source", source, source_length);
         return true;
     }
+    if (context->skip_failed_sources && !is_mask && !is_background
+        && pseudo == PSEUDO_NONE
+        && images_node_source_failed(images, node, source, source_length)) {
+        images->stats.failed++;
+        return true;
+    }
     /* Network references are copied into a fixed-size resolver buffer below.
        Data URLs are decoded directly from the DOM string and have their own
-       encoded-byte admission gate.  Keep a separate source-text ceiling so
-       ordinary percent-encoded SVG icons larger than 2 KiB do not get
-       rejected while hostile attributes remain bounded. Both ceilings are
-       this engine's limits, not the source's fault: a limit skip with no
-       failure record, like a data: body too large to decode. */
+       encoded-byte admission gate, and for a long one there must be memory.
+       Both are this engine's limits, not the source's fault: a limit skip
+       with no failure record, like a data: body too large to decode. */
     if ((!data_source && source_length >= 2048)
-        || (data_source && source_length > IMAGE_DATA_URL_SOURCE_LIMIT)) {
+        || (data_source && source_length > IMAGE_DATA_URL_SMALL
+            && source_length > budget_remaining(context->budget) / 2u)) {
         images->stats.skipped_limit++;
         image_trace("source-limit", source, source_length);
         return true;
     }
-    if (data_source) {
+    if (data_source || blob_source) {
         if (!tilefinch_csp_allows_request(
                 &context->document->content_security_policy,
-                TILEFINCH_DESTINATION_IMAGE, "data:")) {
+                TILEFINCH_DESTINATION_IMAGE,
+                blob_source ? "blob:" : "data:")) {
             images->stats.failed++;
             image_note_failure(images, context->budget, node, source_hash,
                                is_mask, is_background, pseudo, false);
             return true;
         }
-        bool count_exempt = source_length <= IMAGE_COUNT_EXEMPT_DATA_URL_BYTES;
+        bool count_exempt = data_source
+            && source_length <= IMAGE_COUNT_EXEMPT_DATA_URL_BYTES;
         if (!count_exempt && image_count_exhausted(context)) {
             images->stats.skipped_limit++;
             return true;
@@ -4686,6 +4938,7 @@ static bool load_image_node_with_provenance_impl(
                 .full_width = duplicate->full_width,
                 .full_height = duplicate->full_height,
                 .no_natural_size = duplicate->no_natural_size,
+                .keeps_ratio = duplicate->keeps_ratio,
                 .is_mask = is_mask,
                 .is_background = is_background,
                 .pseudo = pseudo,
@@ -4715,9 +4968,16 @@ static bool load_image_node_with_provenance_impl(
         unsigned char *body = NULL;
         size_t body_length = 0;
         char media_type[128] = {0};
-        DataUrlDecodeResult decoded = data_url_decode(
-            context->budget, source, source_length, maximum, &body,
-            &body_length, media_type, sizeof(media_type));
+        const PocDocument *document = context->document;
+        DataUrlDecodeResult decoded = data_source
+            ? data_url_decode(
+                  context->budget, source, source_length, maximum, &body,
+                  &body_length, media_type, sizeof(media_type))
+            : document->picture_blob == NULL ? DATA_URL_INVALID
+            : (DataUrlDecodeResult) document->picture_blob(
+                  document->picture_blob_opaque, context->budget, hash,
+                  source, source_length, maximum, &body, &body_length,
+                  media_type, sizeof(media_type));
         images->stats.attempted++;
         if (count_exempt) images->stats.count_exempt++;
         else images->stats.work++;
@@ -4831,6 +5091,7 @@ static bool load_image_node_with_provenance_impl(
                                .full_width = duplicate->full_width,
                                .full_height = duplicate->full_height,
                                .no_natural_size = duplicate->no_natural_size,
+                               .keeps_ratio = duplicate->keeps_ratio,
                                .is_mask = is_mask,
                                .is_background = is_background,
                                .pseudo = pseudo,
@@ -4908,7 +5169,9 @@ static bool load_image_node_with_provenance_impl(
                     - images->stats.encoded_bytes;
     }
     if (context->pending_reserved_bytes > remaining) return false;
-    remaining -= context->pending_reserved_bytes;
+    remaining = resource_room(context->maximum_total_encoded_bytes,
+                              images->stats.encoded_bytes,
+                              context->pending_reserved_bytes);
     size_t maximum = context->maximum_single_encoded_bytes < remaining
                      ? context->maximum_single_encoded_bytes : remaining;
     /* A single shared sprite commonly carries mobile navigation chrome and
@@ -5060,14 +5323,17 @@ static bool load_image_node_with_provenance_impl(
             context->session, &context->document->content_security_policy,
             NULL, &transport, &context->request_scratch->prepared, NULL)) {
         images->stats.failed++;
-        budget_free(context->budget, pending->targets);
-        budget_free(context->budget, pending->url);
-        memset(pending, 0, sizeof(*pending));
-        return true;
+        goto discard_pending;
     }
     const FetchRequest *request = fetch_prepared_page_request(
         &context->request_scratch->prepared);
-    if (request == NULL) return true;
+    long timeout = resource_timeout_ms(context->deadline_ms, resource_now_ms(),
+                                       context->timeout_ms);
+    if (request == NULL || !timeout) {
+        if (!timeout) images->stats.skipped_limit++;
+        else images->stats.failed++;
+        goto discard_pending;
+    }
     if (context_started != 0) {
         images->stats.admission_context_us +=
             image_profile_now_us() - context_started;
@@ -5083,8 +5349,7 @@ static bool load_image_node_with_provenance_impl(
     } else {
         image_trace("enqueue", resolved, strlen(resolved));
         pending->request_id = fetch_scheduler_enqueue(
-            context->scheduler, resolved, request, maximum,
-            context->timeout_ms);
+            context->scheduler, resolved, request, maximum, timeout);
     }
     if (enqueue_started != 0) {
         images->stats.admission_enqueue_us +=
@@ -5097,12 +5362,13 @@ static bool load_image_node_with_provenance_impl(
             fprintf(stderr, "tilefinch: image enqueue error=%s\n",
                     fetch_scheduler_last_error(context->scheduler));
         }
+discard_pending:
         budget_free(context->budget, pending->targets);
         budget_free(context->budget, pending->url);
         memset(pending, 0, sizeof(*pending));
         return true;
     }
-    pending->started_ms = image_now_ms();
+    pending->started_ms = resource_now_ms();
     pending->last_progress_ms = pending->started_ms;
     context->pending_count++;
     context->pending_reserved_bytes += maximum;
@@ -5158,6 +5424,20 @@ static int image_refresh_borrow_video(ImageLoadContext *context,
     context->images->stats.loaded++;
     context->images->stats.decoded_bytes += bytes;
     return 1;
+}
+
+/* A <video>'s poster, else the picture of the video the page declares. */
+static TILEFINCH_OUT_OF_LINE const char *image_video_poster(
+    const ImageLoadContext *context, lxb_dom_node_t *video, size_t *length)
+{
+    const char *poster = document_attribute(video, "poster", length);
+    if ((poster != NULL && *length != 0) || media_video_is_decoration(video))
+        return poster;
+    const MediaDeclaredVideo *declared =
+        media_declared_video_cached(context->document);
+    poster = declared == NULL ? NULL : declared->thumbnail_url;
+    *length = poster == NULL ? 0 : strlen(poster);
+    return poster;
 }
 
 static bool load_document_image_node(
@@ -5236,8 +5516,7 @@ static bool image_traversal_push(
    backgrounds paint the whole canvas, not their box, and are left alone. */
 static void image_note_background_area(ImageLoadContext *context,
                                        const lxb_dom_node_t *node,
-                                       const ComputedStyle *style,
-                                       const StylePaintStack *paint)
+                                       const ComputedStyle *style)
 {
     context->current_background_area_width = 0;
     context->current_background_area_height = 0;
@@ -5246,9 +5525,6 @@ static void image_note_background_area(ImageLoadContext *context,
         || !layout_image_box_size(context->layout_boxes, node,
                                   &width, &height)) return;
     uint8_t fit = style->background_fit;
-    if (paint != NULL && paint->background_count != 0
-        && paint->backgrounds[0].fit != 0)
-        fit = paint->backgrounds[0].fit;
     context->current_background_area_width =
         width > UINT16_MAX ? UINT16_MAX : (uint16_t) width;
     context->current_background_area_height =
@@ -5272,7 +5548,7 @@ static void image_note_mask_area(ImageLoadContext *context,
 {
     context->current_background_area_width = 0;
     context->current_background_area_height = 0;
-    if (paint == NULL || paint->mask_count != 1) return;
+    if (paint == NULL || paint->masks.count != 1) return;
     int width = 0, height = 0;
     if (pseudo != PSEUDO_NONE
         || !layout_image_box_size(context->layout_boxes, node,
@@ -5281,7 +5557,7 @@ static void image_note_mask_area(ImageLoadContext *context,
                                       context->viewport_width,
                                       &width, &height)) return;
     }
-    const StylePaintLayer *layer = &paint->masks[0];
+    const StylePaintLayer *layer = style_paint_layer(&paint->masks, 0);
     context->current_background_area_width =
         width > UINT16_MAX ? UINT16_MAX : (uint16_t) width;
     context->current_background_area_height =
@@ -5352,14 +5628,8 @@ static bool image_process_node(
     if (*traverse && !replacement && !retained_video
         && document_node_is_tag(node, LXB_TAG_VIDEO)) {
         size_t poster_length = 0;
-        const char *poster = document_attribute(
-            node, "poster", &poster_length);
-        if ((poster == NULL || poster_length == 0u)) {
-            const MediaDeclaredVideo *declared =
-                media_declared_video_cached(context->document);
-            poster = declared == NULL ? NULL : declared->thumbnail_url;
-            poster_length = poster == NULL ? 0u : strlen(poster);
-        }
+        const char *poster = image_video_poster(context, node,
+                                                &poster_length);
         if (poster != NULL && poster_length != 0
             && !load_document_image_node(
                 context, node, poster, poster_length,
@@ -5373,10 +5643,17 @@ static bool image_process_node(
             size_t prefix = external_length;
             while (prefix != 0 && external[prefix - 1u] != '#') prefix--;
             uint64_t source = image_hash_bytes(external, prefix);
+            ExternalSvgArt art;
+            bool kept = external_svg_kept_art(
+                context, image_hash_bytes(external, external_length), &art);
+            if (kept && !load_inline_svg_source(context, node, NULL, &art))
+                return false;
             bool attempted = false;
             for (size_t i = 0; i < context->external_svg_sprite_attempts; i++)
                 if (context->external_svg_sprite_sources[i] == source) attempted = true;
-            if (attempted || context->external_svg_sprite_attempts
+            if (kept) {
+                /* Drawn from that markup. */
+            } else if (attempted || context->external_svg_sprite_attempts
                                  == EXTERNAL_SVG_SPRITE_SOURCE_LIMIT) {
                 context->images->stats.skipped_limit++;
             } else {
@@ -5403,8 +5680,9 @@ static bool image_process_node(
     bool layered_mask = paint != NULL
         && (paint->components & STYLE_PAINT_COMPONENT_MASK_IMAGE) != 0;
     if (*traverse && layered_background) {
-        for (size_t i = 0; i < paint->background_count; i++) {
-            const StylePaintLayer *layer = &paint->backgrounds[i];
+        for (size_t i = 0; i < paint->backgrounds.count; i++) {
+            const StylePaintLayer *layer =
+                style_paint_layer(&paint->backgrounds, i);
             if (layer->kind == STYLE_PAINT_IMAGE_URL
                 && layer->image != NULL && layer->image[0] != '\0'
                 && !load_stylesheet_image_node(
@@ -5416,7 +5694,7 @@ static bool image_process_node(
                   == STYLE_BACKGROUND_IMAGE_URL
                && style->background_image != NULL
                && style->background_image[0] != '\0') {
-        image_note_background_area(context, node, style, paint);
+        image_note_background_area(context, node, style);
         bool loaded = load_stylesheet_image_node(
             context, node, style->background_image,
             strlen(style->background_image), false, true, PSEUDO_NONE);
@@ -5426,8 +5704,9 @@ static bool image_process_node(
     }
     if (*traverse && layered_mask) {
         image_note_mask_area(context, node, PSEUDO_NONE, style, paint);
-        for (size_t i = 0; i < paint->mask_count; i++) {
-            const StylePaintLayer *layer = &paint->masks[i];
+        for (size_t i = 0; i < paint->masks.count; i++) {
+            const StylePaintLayer *layer =
+                style_paint_layer(&paint->masks, i);
             if (layer->kind == STYLE_PAINT_IMAGE_URL
                 && layer->image != NULL && layer->image[0] != '\0'
                 && !load_stylesheet_image_node(
@@ -5442,9 +5721,24 @@ static bool image_process_node(
                       context, node, style->mask_image,
                       strlen(style->mask_image), true, false,
                       PSEUDO_NONE)) return false;
+    if (*traverse && paint != NULL && paint->border_picture != NULL) {
+        /* As a marker's, it is not taken for the box's background. */
+        const char *picture = paint->border_picture->image;
+        if (!load_stylesheet_image_node(
+                context, node, picture, strlen(picture), false, true,
+                PSEUDO_MARKER)) return false;
+    }
+    if (*traverse && style->list_item && style->marks_id != 0) {
+        const char *marker = style_mark(context->stylesheet, style->marks_id,
+                                        STYLE_MARK_LIST_IMAGE);
+        if (marker != NULL && !load_stylesheet_image_node(
+                context, node, marker, strlen(marker), false, true,
+                PSEUDO_MARKER)) return false;
+    }
     /* A replacement suppresses markup descendants and generated pseudos,
        but its own background and mask still belong to the element's box. */
-    if (replacement) *traverse = false;
+    if (replacement || computed_style_skips_content(style))
+        *traverse = false;
     if (!*traverse) return true;
     /* Inline SVG is decoded as one atomic replaced image. Its serializer
        already resolved the descendant presentation cascade. Set this before
@@ -5493,9 +5787,9 @@ static bool image_process_node(
             && (generated_paint->components
                 & STYLE_PAINT_COMPONENT_MASK_IMAGE) != 0;
         if (generated.generated_content && generated_layered_background) {
-            for (size_t i = 0; i < generated_paint->background_count; i++) {
+            for (size_t i = 0; i < generated_paint->backgrounds.count; i++) {
                 const StylePaintLayer *layer =
-                    &generated_paint->backgrounds[i];
+                    style_paint_layer(&generated_paint->backgrounds, i);
                 if (layer->kind == STYLE_PAINT_IMAGE_URL
                     && layer->image != NULL && layer->image[0] != '\0'
                     && !load_stylesheet_image_node(
@@ -5516,8 +5810,9 @@ static bool image_process_node(
         if (generated.generated_content && generated_layered_mask) {
             image_note_mask_area(context, node, pseudo, &generated,
                                  generated_paint);
-            for (size_t i = 0; i < generated_paint->mask_count; i++) {
-                const StylePaintLayer *layer = &generated_paint->masks[i];
+            for (size_t i = 0; i < generated_paint->masks.count; i++) {
+                const StylePaintLayer *layer =
+                    style_paint_layer(&generated_paint->masks, i);
                 if (layer->kind == STYLE_PAINT_IMAGE_URL
                     && layer->image != NULL && layer->image[0] != '\0'
                     && !load_stylesheet_image_node(
@@ -5574,15 +5869,8 @@ static bool image_process_priority_node(
     }
     size_t source_length = 0;
     const char *source = document_node_is_tag(node, LXB_TAG_VIDEO)
-        ? document_attribute(node, "poster", &source_length)
+        ? image_video_poster(context, node, &source_length)
         : image_select_source(context->stylesheet, node, &source_length);
-    if (document_node_is_tag(node, LXB_TAG_VIDEO)
-        && (source == NULL || source_length == 0u)) {
-        const MediaDeclaredVideo *declared =
-            media_declared_video_cached(context->document);
-        source = declared == NULL ? NULL : declared->thumbnail_url;
-        source_length = source == NULL ? 0u : strlen(source);
-    }
     return load_document_image_node(
         context, node, source, source_length, false, false, PSEUDO_NONE);
 }
@@ -5656,7 +5944,8 @@ static bool image_resolve_inherited_style(
         has_parent = true;
         /* A complete traversal would never reach a descendant of a hidden
            element. Refreshing one exact resource must retain that rule. */
-        if (parent.display == DISPLAY_NONE || parent.hidden) return true;
+        if (parent.display == DISPLAY_NONE || parent.hidden
+            || computed_style_skips_content(&parent)) return true;
     }
     *inherited = parent;
     *has_inherited = has_parent;
@@ -5757,7 +6046,7 @@ static bool image_process_priority_target(
         target->kind == IMAGE_PRIORITY_KIND_BACKGROUND;
     if ((!is_mask && !is_background) || target->source == NULL
         || target->source[0] == '\0'
-        || target->pseudo > (uint8_t) PSEUDO_AFTER) return false;
+        || target->pseudo >= (uint8_t) PSEUDO_COUNT) return false;
     /* The recording layout's area and background-size for an element
        background, so an eager decode takes the tile it paints (a cover
        background in a short, wide box needs more than the viewport width)
@@ -5850,14 +6139,7 @@ static void images_rollback_optional_suffix(
             continue;
         }
         image_canvas_native_forget(item);
-        image_resource_release_owned_pixels(images->budget, item);
-        if (item->owns_encoded) {
-            if (item->encoded_body != NULL) {
-                browser_shared_body_release(item->encoded_body);
-            } else {
-                budget_free(images->budget, item->encoded);
-            }
-        }
+        image_resource_release_owned(images->budget, item);
     }
     images->count = write;
     images->stats = *retained_stats;
@@ -5907,8 +6189,7 @@ static bool images_load_external_impl(
        navigation: the per-image budgets already skip past their ceilings, so
        clamp network attempts rather than returning false. The independently
        bounded node table also admits aliases that share decoded pixels. */
-    size_t attempts = image_attempt_limit(budget);
-    if (maximum_count > attempts) maximum_count = attempts;
+    maximum_count = image_attempt_window(budget, maximum_count, 0);
     /* Selected refresh prepared this cache against the stable outgoing table
        before creating its transactional replacement. Never retain a pointer
        to that stack-local temporary in the page's cache. */
@@ -5960,7 +6241,7 @@ static bool images_load_external_impl(
         images->stats.max_slice_work_units = 0;
         images->stats.cooperative_yields = 0;
     }
-    double started_ms = image_now_ms();
+    double started_ms = resource_now_ms();
     images->decoded_limit = maximum_decoded_bytes;
     ImageLoadContext context = {
         .document = document,
@@ -5987,6 +6268,7 @@ static bool images_load_external_impl(
         .priority_target_count = priority_target_count,
         .preserve_staged_document_images =
             full_traversal && images->priority_staged,
+        .skip_failed_sources = full_traversal || walk_subtrees,
         .defer_document_images = defer_document_images,
         .deferred_nodes = deferred_nodes,
         .deferred_node_count = deferred_node_count,
@@ -5995,7 +6277,7 @@ static bool images_load_external_impl(
         .refresh_retires_all = full_traversal && refresh_previous != NULL,
         .refresh_retired_nodes = priority_nodes,
         .refresh_retired_count = priority_node_count,
-        .deadline_ms = image_now_ms() + (double) timeout_ms,
+        .deadline_ms = resource_now_ms() + (double) timeout_ms,
         .slice_started_us = tilefinch_platform_monotonic_time_us(),
         .eager_decode_rasters = !full_traversal && !walk_subtrees
             && (priority_node_count != 0 || priority_target_count != 0)
@@ -6136,8 +6418,8 @@ static bool images_load_external_impl(
     }
     image_finish_slice(&context);
     images->stats.deadline_cancelled = context.deadline_cancelled ? 1u : 0u;
-    images->stats.deadline_exceeded = image_now_ms() >= context.deadline_ms;
-    double elapsed = image_now_ms() - started_ms;
+    images->stats.deadline_exceeded = resource_now_ms() >= context.deadline_ms;
+    double elapsed = resource_now_ms() - started_ms;
     if (elapsed < 0.0) elapsed = 0.0;
     images->stats.elapsed_ms += (uint64_t) elapsed;
     budget_free(budget, context.request_scratch);
@@ -6270,13 +6552,11 @@ static bool image_refresh_lenders_present(
     const ImageResources *images, const ImageResources *replacement);
 
 /* Before the rebuild loads its replacement, the outgoing table keeps only
-   plain inline-SVG rasters it can lend and published canvas surfaces it
-   must carry. Other entries (external images, backgrounds, masks) are rebuilt
-   again by the load, exactly as after the destroy-first rebuild, so its
-   resources are released now rather than held beside their replacements;
-   the rebuild's peak then exceeds the destroy-first one by at most the
-   rasters that were not taken over. A released entry's surface that a kept
-   raster shares passes to the kept entry first. */
+   the rasters it can lend and published canvas surfaces it must carry. The
+   resources of its other entries are released now rather than held beside
+   their replacements; the rebuild's peak then exceeds the destroy-first one
+   by at most the rasters that were not taken over. A released entry's surface
+   that a kept raster shares passes to the kept entry first. */
 static bool image_rebuild_lendable(const ImageResource *item, bool video_only)
 {
     /* Kept, not lent: no load finds a canvas, which script publishes only
@@ -6284,8 +6564,10 @@ static bool image_rebuild_lendable(const ImageResource *item, bool video_only)
     if (item->is_canvas)
         return item->node != NULL && item->pixels != NULL
             && item->pixel_body == NULL && !item->owns_encoded;
+    if (video_only) return image_refresh_svg_lendable(item)
+        && document_node_is_tag(item->node, LXB_TAG_VIDEO);
     return image_refresh_svg_lendable(item)
-        && (!video_only || document_node_is_tag(item->node, LXB_TAG_VIDEO));
+        || image_rebuild_raster_lendable(item);
 }
 
 static void image_rebuild_release_unlendable(ImageResources *images,
@@ -6313,13 +6595,7 @@ static void image_rebuild_release_unlendable(ImageResources *images,
             continue;
         }
         image_canvas_native_forget(&item);
-        image_resource_release_owned_pixels(images->budget, &item);
-        if (item.owns_encoded) {
-            if (item.encoded_body != NULL)
-                browser_shared_body_release(item.encoded_body);
-            else
-                budget_free(images->budget, item.encoded);
-        }
+        image_resource_release_owned(images->budget, &item);
     }
     images->count = write;
     /* Keep the drawing state of a surviving WebGL canvas. A held frame
@@ -6346,8 +6622,22 @@ void images_prepare_external_rebuild(ImageResources *images)
     bool video = false;
     for (size_t i = 0; i < images->count && !video; i++)
         video = image_rebuild_lendable(&images->items[i], true);
-    if (video) image_rebuild_release_unlendable(images, true);
-    else images_destroy(images);
+    if (video) {
+        image_rebuild_release_unlendable(images, true);
+        return;
+    }
+    /* The rebuild takes the failure records over. */
+    Budget *budget = images->budget;
+    struct ImageFailure *failures = images->failures;
+    size_t count = images->failure_count, capacity = images->failure_capacity;
+    uint32_t serial = images->failure_serial;
+    images->failures = NULL;
+    images_destroy(images);
+    images->budget = budget;
+    images->failures = failures;
+    images->failure_count = count;
+    images->failure_capacity = capacity;
+    images->failure_serial = serial;
 }
 
 void images_retire_subtree(ImageResources *images,
@@ -6423,8 +6713,18 @@ bool images_rebuild_external_reusing_rasters(
         .layout_boxes = images->layout_boxes,
         .top_level_url = images->top_level_url,
         .initiator_opaque = images->initiator_opaque,
-        .request_authority_bound = images->request_authority_bound
+        .request_authority_bound = images->request_authority_bound,
+        /* A source that failed is not requested again by a rebuild. */
+        .failures = images->failures,
+        .failure_count = images->failure_count,
+        .failure_capacity = images->failure_capacity,
+        .failure_serial = images->failure_serial
     };
+    images->failures = NULL;
+    images->failure_count = images->failure_capacity = 0;
+    /* The replacement counts its attempts from zero. */
+    for (size_t i = 0; i < replacement.failure_count; i++)
+        replacement.failures[i].charged = false;
     const ImageResources *lenders = images->count == 0 ? NULL : images;
     if (lenders == NULL) images_destroy(images);
     else image_rebuild_release_unlendable(images, false);
@@ -6601,6 +6901,13 @@ static bool image_svg_from_source(const ImageResource *item)
         && !document_node_is_tag(item->node, LXB_TAG_SVG);
 }
 
+static void image_refund_attempts(ExternalImageStats *stats,
+                                  size_t attempts, size_t exempt)
+{
+    stats->attempted -= attempts > stats->attempted ? stats->attempted : attempts;
+    stats->count_exempt -= exempt > stats->count_exempt ? stats->count_exempt : exempt;
+}
+
 /* Whether showing this entry's surface spends the image count: the same test
    its admission made, from what the entry retains. Only an inline SVG's
    raster is exempt by its size. */
@@ -6615,8 +6922,7 @@ static bool image_surface_count_exempt(const ImageResource *item)
 static bool image_can_return_counted_slots(const ImageResources *images,
                                            size_t maximum_count)
 {
-    size_t attempts = image_attempt_limit(images->budget);
-    if (maximum_count > attempts) maximum_count = attempts;
+    maximum_count = image_attempt_window(images->budget, maximum_count, 0);
     return images->stats.work < maximum_count * IMAGE_SWAP_WORK_FACTOR;
 }
 
@@ -6672,10 +6978,7 @@ static void image_return_retired_slots(
                                          node_count)) counted++;
     if (image_can_return_counted_slots(images, maximum_count))
         attempts += counted;
-    stats->attempted = attempts <= stats->attempted
-        ? stats->attempted - attempts : 0;
-    stats->count_exempt = exempt <= stats->count_exempt
-        ? stats->count_exempt - exempt : 0;
+    image_refund_attempts(stats, attempts, exempt);
 }
 
 static void image_refresh_transfer_old_ownership(
@@ -6688,17 +6991,7 @@ static void image_refresh_transfer_old_ownership(
         if (i == owner_index
             || image_node_in_refresh_set(
                    candidate->node, nodes, node_count)) continue;
-        if (owner->owns_pixels && !candidate->owns_pixels
-            && candidate->pixels == owner->pixels) {
-            candidate->owns_pixels = true;
-            owner->owns_pixels = false;
-        }
-        if (owner->owns_encoded && !candidate->owns_encoded
-            && candidate->encoded == owner->encoded
-            && candidate->encoded_body == owner->encoded_body) {
-            candidate->owns_encoded = true;
-            owner->owns_encoded = false;
-        }
+        image_move_surface(owner, candidate);
         if (!owner->owns_pixels && !owner->owns_encoded) break;
     }
 }
@@ -6722,7 +7015,8 @@ static bool image_refresh_lenders_present(
                 && lender->url_hash == borrowed->url_hash
                 && lender->width == borrowed->width
                 && lender->height == borrowed->height
-                && image_refresh_svg_lendable(lender);
+                && (image_refresh_svg_lendable(lender)
+                    || image_rebuild_raster_lendable(lender));
         }
         if (!present) return false;
     }
@@ -6813,13 +7107,7 @@ void images_discard_nodes(
             continue;
         }
         image_canvas_native_forget(&item);
-        image_resource_release_owned_pixels(images->budget, &item);
-        if (item.owns_encoded) {
-            if (item.encoded_body != NULL)
-                browser_shared_body_release(item.encoded_body);
-            else
-                budget_free(images->budget, item.encoded);
-        }
+        image_resource_release_owned(images->budget, &item);
     }
     images->count = write;
     image_failures_forget_nodes(images, nodes, node_count);
@@ -6837,11 +7125,9 @@ bool images_admission_scarce(
 {
     if (images == NULL) return false;
     const ExternalImageStats *stats = &images->stats;
-    size_t exempt = stats->count_exempt <= stats->attempted
-        ? stats->count_exempt : stats->attempted;
     return stats->skipped_limit != 0
         || images->count >= MAX_TRACKED_IMAGE_NODES
-        || stats->attempted - exempt >= maximum_count
+        || image_attempts_spent(stats) >= image_attempt_window(images->budget, maximum_count, 0)
         || stats->encoded_bytes >= maximum_total_encoded_bytes
         || stats->decoded_bytes >= maximum_decoded_bytes;
 }
@@ -6966,41 +7252,20 @@ static void images_remove_marked(ImageResources *images, const bool *marked,
         for (size_t at = 0; at < images->count; at++) {
             ImageResource *other = &images->items[at];
             if (at == i || marked[at]) continue;
-            if (item->owns_pixels && !other->owns_pixels
-                && other->pixels == item->pixels) {
-                other->pixel_body = item->pixel_body;
-                other->owns_pixels = true;
-                item->owns_pixels = false;
-            }
-            if (item->owns_encoded && !other->owns_encoded
-                && other->encoded == item->encoded
-                && other->encoded_body == item->encoded_body) {
-                other->owns_encoded = true;
-                item->owns_encoded = false;
-            }
+            image_move_surface(item, other);
+            if (!item->owns_pixels && !item->owns_encoded) break;
         }
         if (!item->owns_pixels && !item->owns_encoded) continue;
         size_t pixels = item->owns_pixels && item->pixels != NULL
             ? (size_t) item->width * (size_t) item->height * 4u : 0;
         size_t markup = item->owns_encoded ? item->encoded_length : 0;
-        if (stats->attempted != 0) {
-            stats->attempted--;
-            if (image_surface_count_exempt(item) && stats->count_exempt != 0)
-                stats->count_exempt--;
-        }
+        image_refund_attempts(stats, 1, image_surface_count_exempt(item));
         stats->decoded_bytes = pixels <= stats->decoded_bytes
             ? stats->decoded_bytes - pixels : 0;
         stats->encoded_bytes = markup <= stats->encoded_bytes
             ? stats->encoded_bytes - markup : 0;
         if (released != NULL && (pixels != 0 || markup != 0)) *released = true;
-        image_resource_release_owned_pixels(images->budget, item);
-        if (item->owns_encoded) {
-            if (item->encoded_body != NULL)
-                browser_shared_body_release(item->encoded_body);
-            else
-                budget_free(images->budget, item->encoded);
-            item->owns_encoded = false;
-        }
+        image_resource_release_owned(images->budget, item);
     }
     size_t write = 0;
     for (size_t i = 0; i < images->count; i++) {
@@ -7170,14 +7435,7 @@ bool images_refresh_external_nodes_reusing_layout_styles(
         ImageResource item = images->items[i];
         if (image_node_in_refresh_set(item.node, nodes, node_count)) {
             image_canvas_native_forget(&item);
-            image_resource_release_owned_pixels(budget, &item);
-            if (item.owns_encoded) {
-                if (item.encoded_body != NULL) {
-                    browser_shared_body_release(item.encoded_body);
-                } else {
-                    budget_free(budget, item.encoded);
-                }
-            }
+            image_resource_release_owned(budget, &item);
             continue;
         }
         images->items[write++] = item;
@@ -7275,7 +7533,7 @@ bool images_rasterize_inline_svgs(
         .timeout_ms = 1,
         .viewport_width = stylesheet->viewport_width,
         .layout_boxes = images->layout_boxes,
-        .deadline_ms = image_now_ms() + 1000.0,
+        .deadline_ms = resource_now_ms() + 1000.0,
         .slice_started_us = tilefinch_platform_monotonic_time_us(),
         .externally_pumped = true,
         .share_svg_rasters = true
@@ -7358,10 +7616,7 @@ static ImagePriorityLoadStatus image_priority_load_fail(
             job->retained_failure_serial);
         if (image_can_return_counted_slots(job->context.images,
                                            job->context.maximum_count)) {
-            stats->attempted -= refund <= stats->attempted
-                ? refund : stats->attempted;
-            stats->count_exempt -= refund_exempt <= stats->count_exempt
-                ? refund_exempt : stats->count_exempt;
+            image_refund_attempts(stats, refund, refund_exempt);
         }
         job->rolled_back = true;
     }
@@ -7447,7 +7702,7 @@ ImagePriorityLoadJob *images_priority_load_begin_batch(
     job->retained_stats = images->stats;
     job->retained_failure_serial = images->failure_serial;
     job->retained_priority_staged = images->priority_staged;
-    job->started_ms = image_now_ms();
+    job->started_ms = resource_now_ms();
     job->context = (ImageLoadContext) {
         .document = document,
         .images = images,
@@ -7523,7 +7778,7 @@ ImagePriorityLoadStatus images_priority_load_pump(
         if (fetch_scheduler_enqueue_would_block(
                 context->scheduler,
                 context->maximum_single_encoded_bytes)) {
-            if (image_now_ms() - job->started_ms
+            if (resource_now_ms() - job->started_ms
                 >= (double) context->timeout_ms) {
                 return image_priority_load_fail(job, false);
             }
@@ -7531,7 +7786,7 @@ ImagePriorityLoadStatus images_priority_load_pump(
             return IMAGE_PRIORITY_LOAD_PENDING;
         }
         job->admitted = true;
-        job->started_ms = image_now_ms();
+        job->started_ms = resource_now_ms();
         context->deadline_ms =
             job->started_ms + (double) context->timeout_ms;
         for (size_t at = 0; at < job->target_count; at++) {
@@ -7627,8 +7882,8 @@ image_priority_load_complete:
     context->images->stats.deadline_cancelled =
         context->deadline_cancelled ? 1u : 0u;
     context->images->stats.deadline_exceeded =
-        image_now_ms() >= context->deadline_ms;
-    double elapsed = image_now_ms() - job->started_ms;
+        resource_now_ms() >= context->deadline_ms;
+    double elapsed = resource_now_ms() - job->started_ms;
     if (elapsed > 0.0) {
         context->images->stats.elapsed_ms += (uint64_t) elapsed;
     }
@@ -7884,16 +8139,7 @@ void images_destroy(ImageResources *images)
         images_retarget_release_svg_parses(images);
         for (size_t i = 0; i < images->count; i++) {
             image_canvas_native_forget(&images->items[i]);
-            image_resource_release_owned_pixels(
-                images->budget, &images->items[i]);
-            if (images->items[i].owns_encoded) {
-                if (images->items[i].encoded_body != NULL) {
-                    browser_shared_body_release(
-                        images->items[i].encoded_body);
-                } else {
-                    budget_free(images->budget, images->items[i].encoded);
-                }
-            }
+            image_resource_release_owned(images->budget, &images->items[i]);
         }
         for (size_t i = 0; i < 2u; i++) {
             budget_free(images->budget, images->canvas_depth[i].values);

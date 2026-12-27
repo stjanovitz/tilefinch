@@ -7,12 +7,21 @@
 
 #include "tilefinch/budget.h"
 
+/* A font-family the engine resolved: this and the FontFamily's number. */
+#define SVG_FONT_FAMILY_MARK "tf-"
+
 /* Rasterizes SVG markup. On entry *width and *height are the raster size
    wanted (zero for the document's own size, rounded up); the picture is
    scaled uniformly to fit it. On success they hold the raster's size.
    Returns NULL on failure, including while another rasterization is in
    progress (image_svg_decode_busy). */
 bool image_svg_decode_busy(void);
+/* Gives `point` the outlines of the shapes of terminated markup, which it
+   cuts up, curves as short lines; `starts` begins a new one. False while
+   another decode runs, without memory, or for markup it cannot read. */
+bool image_svg_outline(Budget *budget, char *markup,
+                       void (*point)(void *opaque, float x, float y,
+                                     bool starts), void *opaque);
 typedef bool (*ImageSvgOversizeTarget)(void *opaque, int source_width,
                                       int source_height, bool painted,
                                       int *width, int *height);
@@ -63,6 +72,12 @@ typedef struct {
     /* Bytes short at the allocation that refused, or zero if the
        allocation failed even though its charge fit the page Budget. */
     size_t budget_shortfall;
+    /* Not a limit: the root has a viewBox and does not ask to be stretched
+       (ImageResource.keeps_ratio). Set for a parsed document. */
+    bool keeps_ratio;
+    /* Nor this: for a root without a viewBox that shows what overflows it,
+       the left, top, right and bottom of the root and all it draws. */
+    int drawn[4];
 } ImageSvgLimit;
 unsigned char *image_svg_decode_deferrable(
     const void *data, size_t length, Budget *budget,
@@ -71,6 +86,13 @@ unsigned char *image_svg_decode_deferrable(
     ImageSvgDefer defer, void *defer_opaque,
     int *source_width, int *source_height, bool *limited, bool *deferred,
     size_t keep_limit, ImageSvgParse **kept, ImageSvgLimit *limit);
+/* A copy of serialized markup whose root has a width and a height with
+   those of `box` (x, y, width, height) in their place and, if `placed`, the
+   box as its viewBox. NULL without memory, or with *copied zero when the
+   root has no such pair. */
+char *image_svg_markup_for_box(Budget *budget, const char *data,
+                               size_t length, const int box[4], bool placed,
+                               size_t *copied);
 /* Whether `parse` was made from exactly these markup bytes. */
 bool image_svg_parse_matches(const ImageSvgParse *parse, const void *data,
                              size_t length);
@@ -88,6 +110,12 @@ unsigned char *image_svg_parse_rasterize(ImageSvgParse *parse,
                                          size_t maximum_decoded_bytes,
                                          int *width, int *height);
 void image_svg_parse_release(ImageSvgParse *parse);
+/* The shapes of the markup at a point of the picture drawn at width x
+   height, front to back: the numbers their ids hold, twice over, plus one
+   for a shape whose inside counts without a fill. Returns how many. */
+size_t image_svg_shapes_at(const char *data, size_t length, Budget *budget,
+                           int width, int height, float x, float y,
+                           unsigned *ids, size_t capacity);
 /* Documents parsed by this decoder since start (a work counter). */
 size_t image_svg_parse_count(void);
 /* Time this decoder spent since start, when image profiling is on (host

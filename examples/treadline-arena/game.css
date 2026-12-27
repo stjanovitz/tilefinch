@@ -501,6 +501,7 @@ h1 {
   color: #02110f;
 }
 #menu button[disabled] { opacity: .45; }
+#replay-actions button[disabled] { opacity: .5; }
 #menu button.on { border-color: #ffd76f; color: #ffe9a8; }
 /* Focus changes only the outline, which Tilefinch composites over the
    cached menu at no raster cost. A focus border or background change

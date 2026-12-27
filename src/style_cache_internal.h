@@ -2,15 +2,25 @@
 #define TILEFINCH_STYLE_CACHE_INTERNAL_H
 
 #include "tilefinch/style.h"
+#include "tilefinch/platform.h"
 
 #include <string.h>
+
+/* These passes can run between two VM polls. As for selector reinterning,
+   service native input without publishing or abandoning a half-built
+   index. The navigation owner observes cancellation at its next gate. */
+static inline void rule_index_checkpoint(size_t i)
+{
+    if (i && (i & 255u) == 0)
+        (void) tilefinch_platform_cooperate("stylesheet-index", i);
+}
 
 /* A short stack snapshot for a non-live layout pass. Not a retained cache:
    when the table exceeds this proof's work bound, layout rebuilds as before. */
 #define STYLE_CONTAINER_GEOMETRY_LIMIT 32u
 typedef struct {
     lxb_dom_node_t *node;
-    uint32_t names;
+    uint32_t name_list;
     int width, height;
     uint8_t type;
 } StyleContainerGeometry;
@@ -119,11 +129,12 @@ typedef struct {
     uint32_t rule_index;
     uint16_t instruction;
     uint8_t depth;
-    bool matched;
+    /* A StyleSelectorOutcome for a program step, else a truth value. */
+    uint8_t matched;
 } StyleSelectorResultCacheEntry;
 /* A general-sibling (`~`) step of one selector program over one parent's
-   children: whether any element child up to and including `frontier`
-   matches the rest of the program. Style resolves siblings in order, so the
+   children: what searching the element children up to and including
+   `frontier` for the rest of the program gave. Style resolves siblings in order, so the
    next sibling's question costs one step instead of a walk back to the
    first child. */
 #define STYLE_SIBLING_RUN_CACHE_CAPACITY 16u
@@ -133,7 +144,7 @@ typedef struct {
     uint32_t rule_index;
     uint16_t instruction;
     uint8_t depth;
-    bool matched;
+    uint8_t outcome;
 } StyleSiblingRunCacheEntry;
 #define STYLE_ANCESTOR_BLOOM_BITS 512u
 #define STYLE_ANCESTOR_BLOOM_WORDS 8u
@@ -170,7 +181,7 @@ typedef struct StyleAncestorBloomCache {
    entry), so about three keys per element. */
 #define STYLE_RETAINED_MATCH_CAPACITY 32768u
 #define STYLE_RETAINED_MATCH_PROBE_LIMIT 8u
-#define STYLE_RETAINED_AFFECTED_RULE_LIMIT 64u
+#define STYLE_RETAINED_AFFECTED_RULE_LIMIT 512u
 _Static_assert(STYLE_RETAINED_MATCH_CAPACITY <= UINT16_MAX,
                "Retained match slots must fit index + 1 in uint16_t");
 typedef struct {
@@ -450,7 +461,45 @@ typedef struct {
     bool reaches;
     /* A test no key bounds: every child list reaches descendants. */
     bool any;
+    /* Set by the caller: the keys are of every element a sibling's
+       attributes can restyle (after `+` or `~`, or counted by `of S`),
+       whether or not that reaches descendants. */
+    bool attributes;
 } StyleStructureKeys;
+/* Conservative selector dependencies shared by layout reuse and JS
+   style reads. The caches choose their own scope: e.g. layout tracks
+   value state, while JS needs to know about other controls' validity. */
+enum {
+    STYLE_DEP_HAS = 1u << 0,          /* ":has(" */
+    STYLE_DEP_FOCUS_WITHIN = 1u << 1, /* ":focus-within" */
+    STYLE_DEP_PLUS = 1u << 2,         /* '+' */
+    STYLE_DEP_TILDE = 1u << 3,        /* '~' */
+    STYLE_DEP_DASH_CHILD = 1u << 4,   /* "-child" */
+    STYLE_DEP_OF_TYPE = 1u << 5,      /* "-of-type" */
+    STYLE_DEP_EMPTY = 1u << 6,        /* ":empty" */
+    STYLE_DEP_BLANK = 1u << 7,        /* ":blank" */
+    STYLE_DEP_CHECKED = 1u << 8,      /* "checked" */
+    STYLE_DEP_DEFAULT = 1u << 9,      /* ":default" */
+    STYLE_DEP_INDETERMINATE = 1u << 10, /* ":indeterminate" */
+    STYLE_DEP_VALID = 1u << 11,       /* "valid", "-range" */
+    STYLE_DEP_FOCUS = 1u << 12,       /* ":focus" */
+    STYLE_DEP_NTH = 1u << 13,         /* ":nth-" */
+    STYLE_DEP_FIRST = 1u << 14,       /* ":first-" */
+    STYLE_DEP_LAST = 1u << 15,        /* ":last-" */
+    STYLE_DEP_ONLY = 1u << 16,        /* ":only-" */
+    STYLE_DEP_PLACEHOLDER = 1u << 17, /* ":placeholder-shown" */
+    STYLE_DEP_ESCAPE = 1u << 18,
+    STYLE_DEP_OF_LIST = 1u << 19,    /* " of " */
+    STYLE_DEP_VALID_PSEUDO = 1u << 20, /* ":valid", ":invalid" */
+    STYLE_DEP_POSITIONAL = STYLE_DEP_FIRST | STYLE_DEP_LAST | STYLE_DEP_NTH | STYLE_DEP_ONLY,
+    STYLE_DEP_ADJACENT_OR_LATER = STYLE_DEP_PLUS | STYLE_DEP_TILDE,
+    STYLE_DEP_SIBLING = STYLE_DEP_ADJACENT_OR_LATER | STYLE_DEP_OF_LIST,
+    STYLE_DEP_EMPTINESS = STYLE_DEP_EMPTY | STYLE_DEP_BLANK,
+    STYLE_DEP_STRUCTURE = STYLE_DEP_POSITIONAL | STYLE_DEP_SIBLING | STYLE_DEP_EMPTINESS,
+    STYLE_DEP_CONTROLS = STYLE_DEP_VALID_PSEUDO | STYLE_DEP_DEFAULT | STYLE_DEP_INDETERMINATE
+};
+unsigned style_selector_dependency_flags(const char *selector);
+
 void style_selector_structure_keys(const char *selector, size_t length,
                                    StyleStructureKeys *keys);
 /* Where a test counting an element's position from the end of its
@@ -627,6 +676,17 @@ bool style_pseudo_known_absent(const Stylesheet *sheet,
    that can generate a box, so no element has that pseudo-element: layout
    need not look it up. Placeholder and other pseudos always answer true. */
 bool style_pseudo_may_generate(const Stylesheet *sheet, PseudoElement pseudo);
+/* Whether a ::before or ::after may touch a counter. */
+bool style_pseudo_counts(const Stylesheet *sheet);
+/* An option or optgroup of a list box. */
+bool style_list_box_row(const lxb_dom_node_t *node);
+/* Whether the default styles alone generate the box: the marks of <q>. */
+static inline bool style_pseudo_quotes(const lxb_dom_node_t *node,
+                                       PseudoElement pseudo)
+{
+    return node != NULL && node->local_name == LXB_TAG_Q
+        && (pseudo == PSEUDO_BEFORE || pseudo == PSEUDO_AFTER);
+}
 /* Returns a zeroed, non-generated sentinel when absence is proven. Callers
    must test generated_content before using the other fields. */
 ComputedStyle style_for_layout_pseudo(const Stylesheet *sheet,

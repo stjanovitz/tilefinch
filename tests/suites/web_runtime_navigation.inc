@@ -34,6 +34,16 @@
           && navigation.page_destroys == 99
           && budget.current <= stable_navigation_bytes + 1024);
     const NavigationEntry *history_entry = NULL;
+    bool local = true;
+    const NavigationEntry *origin = navigation_current(&navigation);
+    CHECK(navigation_history_destination(&navigation, -5, &local)
+          && !local && navigation_current(&navigation) == origin);
+    CHECK(!navigation_move_history(&navigation, -8)
+          && !navigation_move_history(&navigation, INT_MIN)
+          && !navigation_move_history(&navigation, 0)
+          && navigation_current(&navigation) == origin);
+    CHECK(navigation_move_history(&navigation, -5) == &navigation.history[2]
+          && navigation_move_history(&navigation, 5) == origin);
     CHECK(navigation_back(&navigation, &history_entry)
           && history_entry != NULL);
     navigation_set_scroll(&navigation, 123);
@@ -379,7 +389,7 @@
                                  runtime_page, strlen(runtime_page), 480,
                                  NULL, NULL, true));
     if (interactive.page.script_result.pending_tasks != 1
-        || interactive.page.layout.control_count != 6) {
+        || interactive.page.layout.control_count != 7) {
         lxb_dom_node_t *debug_prompt = find_id(
             lxb_dom_interface_node(interactive.page.document.html), "prompt");
         size_t debug_editable_length = 0;
@@ -400,9 +410,10 @@
                     (void *) interactive.page.layout.controls[debug_i].node);
         }
     }
+    /* tabindex=0 makes #draw a stop beside the six controls. */
     CHECK(interactive.page.script_result.pending_tasks == 1
           && command_x(&interactive.page.layout, "WAITING") >= 0
-          && interactive.page.layout.control_count == 6
+          && interactive.page.layout.control_count == 7
           && interactive.performance.resource_fingerprint_scans == 1);
     const char *stored_theme = NULL;
     size_t stored_theme_length = 0;
@@ -776,6 +787,17 @@
           && controller_activate(&controller, &pointer_action)
           && pointer_action.type == CONTROLLER_ACTION_CONTROL
           && attribute_equals(runtime_status, "data-pointer", "yes"));
+    /* A detached pointer target can still have a live JS handle and a
+       box in the previous layout. It must not supply a focus rectangle. */
+    CHECK(controller_focused_rect(&controller, NULL, NULL, NULL, NULL));
+    lxb_dom_node_t *status_parent = runtime_status->parent;
+    lxb_dom_node_t *status_next = runtime_status->next;
+    lxb_dom_node_remove(runtime_status);
+    CHECK(!controller_focused_rect(&controller, NULL, NULL, NULL, NULL)
+          && controller_focused_node(&controller) == NULL);
+    if (status_next) lxb_dom_node_insert_before(status_next, runtime_status);
+    else lxb_dom_node_insert_child(status_parent, runtime_status);
+    CHECK(controller_focused_rect(&controller, NULL, NULL, NULL, NULL));
 
     lxb_dom_node_t *draw_node = find_id(
         lxb_dom_interface_node(interactive.page.document.html), "draw");
@@ -854,7 +876,7 @@
               remove_x, remove_y, &pointer_activate)
           && !pointer_activate);
 
-    const ControlRegion *edit_region = &interactive.page.layout.controls[0];
+    const ControlRegion *edit_region = &interactive.page.layout.controls[1];
     int edit_x = edit_region->x + 1, edit_y = edit_region->y + 1;
     CHECK(controller_pointer_event(
               &controller, CONTROLLER_POINTER_DOWN,
@@ -897,27 +919,11 @@
     CHECK(controller_focus_direction(&controller, CONTROLLER_FOCUS_DOWN)
           && controller.focus_kind == CONTROLLER_FOCUS_CONTROL);
 
-    edit_region = &interactive.page.layout.controls[0];
+    edit_region = &interactive.page.layout.controls[1];
     CHECK(controller_focus_at(&controller, edit_region->x, edit_region->y));
     lxb_dom_node_t *edit_node = find_id(
         lxb_dom_interface_node(interactive.page.document.html), "edit");
-    /* Authored values can exceed the live edit limit. The live setter
-       itself refuses such writes, so exercise the actual markup source. */
-    char oversized[700], small[4] = "old";
-    memset(oversized, 'x', sizeof(oversized));
     CHECK(edit_node && lxb_dom_element_set_attribute(lxb_dom_interface_element(edit_node),
-        (const lxb_char_t *)"value", 5, (const lxb_char_t *)oversized, sizeof(oversized)));
-    CHECK(!controller_backspace(&controller)
-          && !controller_insert_text(&controller, "y", 1)
-          && !controller_replace_text(&controller, "z", 1)
-          && !controller_text_value(&controller, small, sizeof(small), NULL)
-          && !strcmp(small, "old"));
-    size_t untouched_length = 0;
-    const char *untouched = document_attribute(edit_node, "value", &untouched_length);
-    CHECK(untouched && untouched_length == sizeof(oversized)
-          && !memcmp(untouched, oversized, sizeof(oversized))
-          && !document_control_value(edit_node, NULL));
-    CHECK(lxb_dom_element_set_attribute(lxb_dom_interface_element(edit_node),
         (const lxb_char_t *)"value", 5, (const lxb_char_t *)"A", 1));
     CHECK(controller_insert_text(&controller, "BC", 2));
     size_t edit_value_length = 0;
@@ -964,13 +970,31 @@
           && attribute_equals(runtime_status, "data-before",
                               "InputEvent:insertText:X:AB:true"));
 
+    /* A long value edits like a short one, at the caret after "AB", and a
+       caller's short buffer is refused, not given a part of it. */
+    char oversized[700], small[4] = "old";
+    memset(oversized, 'x', sizeof(oversized));
     CHECK(document_control_value_set(&interactive.page.document, edit_node,
-                                     oversized, 511)
-          && !controller_insert_text(&controller, "\xc3\xa9", 2)
-          && !controller_replace_text(&controller, oversized, sizeof(oversized)));
+                                     oversized, sizeof(oversized))
+          && !controller_text_value(&controller, small, sizeof(small), NULL)
+          && !strcmp(small, "old")
+          && controller_insert_text(&controller, "\xc3\xa9", 2));
     edit_value = document_control_value(edit_node, &edit_value_length);
-    CHECK(edit_value && edit_value_length == 511 && !memcmp(edit_value, oversized, 511)
-          && document_control_value_set(&interactive.page.document, edit_node, "AB", 2));
+    CHECK(edit_value && edit_value_length == sizeof(oversized) + 2u
+          && !memcmp(edit_value, "xx\xc3\xa9x", 5)
+          && controller_backspace(&controller));
+    edit_value = document_control_value(edit_node, &edit_value_length);
+    CHECK(edit_value && edit_value_length == sizeof(oversized));
+    /* A script's value that native memory could not take is never edited or
+       replaced by what is there instead. */
+    document_control_value_refuse(&interactive.page.document, edit_node);
+    CHECK(!controller_backspace(&controller)
+          && !controller_insert_text(&controller, "y", 1)
+          && !controller_text_value(&controller, small, sizeof(small), NULL));
+    edit_value = document_control_value(edit_node, &edit_value_length);
+    CHECK(edit_value && edit_value_length == sizeof(oversized)
+          && document_control_value_set(&interactive.page.document, edit_node, "A", 1)
+          && controller_replace_text(&controller, "AB", 2));
     char controller_value[8] = {0};
     size_t controller_value_length = 0;
     CHECK(controller_text_value(
@@ -985,7 +1009,7 @@
           && text_input_info.voice_allowed
           && !text_input_info.keyboard_url_mode
           && !text_input_info.multiline);
-    const ControlRegion *button_region = &interactive.page.layout.controls[1];
+    const ControlRegion *button_region = &interactive.page.layout.controls[2];
     ControllerAction controller_action;
     CHECK(controller_focus_at(&controller, button_region->x,
                               button_region->y));
@@ -1032,7 +1056,7 @@
           && controller_action.type == CONTROLLER_ACTION_NAVIGATE
           && strcmp(controller_action.url,
                     "https://example.test/next") == 0);
-    const ControlRegion *editable_region = &interactive.page.layout.controls[2];
+    const ControlRegion *editable_region = &interactive.page.layout.controls[3];
     CHECK(editable_region->type == CONTROL_EDITABLE
           && controller_focus_at(&controller, editable_region->x,
                                  editable_region->y)
@@ -1050,7 +1074,7 @@
           && prompt_state != NULL && prompt_state_length == 3
           && memcmp(prompt_state, "yes", 3) == 0);
     lxb_dom_document_destroy_text(prompt_node->owner_document, prompt_text);
-    const ControlRegion *search_region = &interactive.page.layout.controls[3];
+    const ControlRegion *search_region = &interactive.page.layout.controls[4];
     CHECK(search_region->type == CONTROL_INPUT);
     CHECK(controller_focus_at(&controller, search_region->x,
                               search_region->y));
@@ -1063,13 +1087,13 @@
     CHECK(attribute_equals(runtime_status, "data-search-submit",
                            "SubmitEvent:true:true"));
     const ControlRegion *password_region =
-        &interactive.page.layout.controls[4];
+        &interactive.page.layout.controls[5];
     CHECK(controller_focus_at(&controller, password_region->x,
                               password_region->y)
           && controller_text_input_info(&controller, &text_input_info)
           && text_input_info.editable
           && !text_input_info.voice_allowed);
-    const ControlRegion *otp_region = &interactive.page.layout.controls[5];
+    const ControlRegion *otp_region = &interactive.page.layout.controls[6];
     CHECK(controller_focus_at(&controller, otp_region->x, otp_region->y)
           && controller_text_input_info(&controller, &text_input_info)
           && text_input_info.editable
@@ -1692,11 +1716,54 @@
         CHECK(budget.current == 0);
     }
 
+    puts("test: shadow roots declared in the markup");
+    for (int scripts = 0; scripts < 2; scripts++) {
+        static const char html[] =
+            "<!doctype html><style>p{color:#334455}</style><body>"
+            "<div id=h><template shadowrootmode=open><style>p{color:#ff0000}"
+            "</style><svg><template></template></svg><p>shadow-probe</p>"
+            "<slot></slot></template>"
+            "<p>light-probe</p></div>"
+            "<ul><template shadowrootmode=open><p>refused-probe</p>"
+            "</template></ul>"
+            "<script>var o=[h.shadowRoot.mode,h.children.length,h.innerHTML,"
+            "h.shadowRoot.querySelector('slot').assignedNodes().length];"
+            "h.attachShadow({mode:'open'});o.push(h.shadowRoot.innerHTML);"
+            "h.shadowRoot.innerHTML='<p>script-probe</p>';"
+            "try{h.attachShadow({mode:'open'})}catch(e){o.push(e.name)}"
+            "globalThis.pocSummary=o.join()</script>";
+        CHECK(navigation_init(&interactive, &budget, 4));
+        if (scripts != 0) {
+            navigation_enable_scripts(&interactive, 4 * MIB, 1000);
+            navigation_enable_document_scripts(&interactive, 4, 32 * 1024,
+                                               16 * 1024, 1000);
+        }
+        CHECK(navigation_commit_html(&interactive,
+            navigation_begin(&interactive), "https://example.test/declared",
+            html, sizeof(html) - 1, 480, NULL, NULL, true));
+        if (scripts == 0) {
+            CHECK(late_init_text_color(&interactive.page.layout,
+                "shadow-probe") == 0xff0000);
+            CHECK(late_init_text_color(&interactive.page.layout,
+                "light-probe") == 0x334455);
+        } else {
+            CHECK(late_init_text_color(&interactive.page.layout,
+                "script-probe") == 0x000000);
+            CHECK(script_runtime_evaluate_diagnostic(interactive.page.runtime,
+                "globalThis.pocSummary=o.join()", "<declared-roots>",
+                &interactive.page.script_result));
+            CHECK(strcmp(interactive.page.script_result.summary,
+                "open,1,<p>light-probe</p>,1,,NotSupportedError") == 0);
+        }
+        navigation_destroy(&interactive);
+        CHECK(budget.current == 0);
+    }
+
     puts("test: destructive style mutation cannot use append-only rebuild");
     {
         static const char html[] =
             "<!doctype html><style>p{color:#334455}</style><body>"
-            "<div id=holder><style>@layer base{p{padding:1px}}"
+            "<div id=holder><style>@font-face{font-family:x;src:url(x)}"
             "p{color:#ff0000}</style></div>"
             "<p>removed-style-probe</p>";
         CHECK(navigation_init(&interactive, &budget, 4));
@@ -1707,7 +1774,7 @@
             480, NULL, NULL, true));
         CHECK(late_init_text_color(&interactive.page.layout,
             "removed-style-probe") == 0xff0000);
-        /* A layered sheet cannot be taken out in place. Allocate before
+        /* A sheet with a font cannot be taken out in place. Allocate before
            removal: reusing the retired style's address can
            accidentally trigger the known-source fallback and mask the bug. */
         CHECK(script_runtime_evaluate_diagnostic(interactive.page.runtime,
@@ -2082,6 +2149,8 @@
     puts("test: constructed stylesheets have no rule cap");
     CHECK(test_cssom_rule_edits_preserve_dom(&budget));
     CHECK(test_cssom_author_bounds(&budget));
+    CHECK(test_cssom_text_insertion(&budget));
+    CHECK(test_inserted_rules_keep_their_places(&budget));
     CHECK(test_cssom_override_refusal(&budget));
     CHECK(test_constructed_sheet_without_rule_cap(&budget));
     puts("test: a user-CSS transaction frees the parked sheet's inline memo");
@@ -2366,7 +2435,7 @@
         "&&!field.hasAttribute('role')&&duplicate&&ordinary&&invalid&&cleared"
         "&&field.disabledHistory.join(',')==='true,false'&&field.resetSeen"
         "&&form.checkValidity()&&data.get('answer')==='42'"
-        "&&form.elements.includes(field);document.getElementById('result')."
+        "&&[...form.elements].includes(field);document.getElementById('result')."
         "textContent=ok?'MODERN-API':'FAILED';globalThis.pocSummary="
         "ok?'modern-api:ok':'modern-api:failed';source.close();target.close();};"
         "source.postMessage(payload);payload.value=0;</script>";
@@ -2440,7 +2509,7 @@
         "standaloneOrder.join(',')==='probe';"
         "const focusOrder=[],field=document.getElementById('field');target."
         "addEventListener('focus',event=>focusOrder.push('target-focus:'+"
-        "(event.relatedTarget===document.body)+':'+event.isTrusted));target.addEventListener("
+        "(event.relatedTarget===null)+':'+event.isTrusted));target.addEventListener("
         "'blur',event=>focusOrder.push('target-blur:'+(event.relatedTarget==="
         "outer)));outer.addEventListener('focusin',event=>focusOrder.push("
         "'in:'+event.target.id));outer.addEventListener('focusout',event=>"
@@ -2762,6 +2831,23 @@
             "host.appendChild(dialog);dialog.inert=true;", "<inert-modal-self>",
             &session.page.script_result) && navigation_relayout(&session));
         CHECK(document_node_is_inert(find_id(shadow_host, "modalButton")));
+        /* Script focus and controller geometry must agree on inert boundaries,
+           including the modal escape and a slot inside the shadow tree. */
+        CHECK(script_runtime_evaluate_diagnostic(session.page.runtime,
+            "dialog.close();"
+            "const shell=document.createElement('div');shell.inert=true;"
+            "document.body.appendChild(shell);shell.appendChild(dialog);"
+            "dialog.inert=false;dialog.showModal();"
+            "const button=dialog.querySelector('button');button.focus();"
+            "if(document.activeElement!==button)throw Error('modal trapped');"
+            "dialog.close();shell.inert=false;"
+            "const slotted=document.createElement('button');shell.appendChild(slotted);"
+            "const slots=shell.attachShadow({mode:'open'});"
+            "slots.innerHTML='<section inert><slot></slot></section>';"
+            "slotted.focus();if(document.activeElement===slotted)throw Error('inert slot');"
+            "slots.querySelector('section').inert=false;slotted.focus();"
+            "if(document.activeElement!==slotted)throw Error('active slot');",
+            "<modal-and-slot-focus>", &session.page.script_result));
         navigation_destroy(&session);
         CHECK(budget.current == 0);
     }
@@ -2933,6 +3019,24 @@
             "document.getElementById('line-breaks').innerText)",
             "<rendered-breaks>", &session.page.script_result));
         CHECK(strcmp(session.page.script_result.summary, "\"ABC\\nD\"") == 0);
+        /* Floats, out-of-flow boxes and flex and grid items are block-level
+           whatever their own display. */
+        CHECK(script_runtime_evaluate_diagnostic(
+            session.page.runtime,
+            "{const d=document.createElement('div'),o=[];document.body.append(d);"
+            "const t=(s,h)=>{d.style.cssText=s;d.innerHTML=h;o.push(d.innerText)};"
+            "const i='<i>p</i><i>q</i>';t('display:flex',i);t('display:grid',i);"
+            "t('display:flex','a<i>p</i>b');"
+            "t('','x<i style=\"position:absolute\">p</i>y');"
+            "t('','x<i style=\"float:left\">p</i>y');"
+            "t('','x<b style=\"display:inline-block\">p</b>y');"
+            "t('','x<b style=\"display:inline-flex\">'+i+'</b>y');"
+            "t('display:flex','<b style=\"display:contents\">'+i+'</b>');"
+            "o.push(d.firstChild.innerText);d.remove();globalThis.pocSummary=JSON.stringify(o)}",
+            "<rendered-items>", &session.page.script_result));
+        CHECK(strcmp(session.page.script_result.summary,
+            "[\"p\\nq\",\"p\\nq\",\"a\\np\\nb\",\"x\\np\\ny\","
+            "\"x\\np\\ny\",\"xpy\",\"x\\np\\nq\\ny\",\"p\\nq\",\"p\\nq\"]") == 0);
         static const char probe[] =
             "const story=document.getElementById('story');"
             "const fresh=document.createElement('div');"
@@ -3540,6 +3644,8 @@
         puts("test: boolean focus-within carriers do not invalidate unrelated controls");
         static const char *const selectors[] = {
             ".carrier:where([data-state]:focus-within) .target",
+            ".group\\/panel:focus-within .target",
+            ".group\\(panel\\):focus-within .target",
             ".carrier:not([loaded],:focus-within) .target",
             ".carrier:is(:where([data-state]:focus-within),.alternate) .target",
             ".outer:has(.carrier:focus-within) .target",
@@ -3550,7 +3656,7 @@
             int length = snprintf(page, sizeof(page),
                 "<!doctype html><style>%s{color:red}</style><body class=outer>"
                 "<button id=outside>Outside</button>"
-                "<section class=carrier data-state><button id=inside>Inside</button>"
+                "<section class='carrier group/panel group(panel)' data-state><button id=inside>Inside</button>"
                 "<span class=target>Target</span></section>", selectors[i]);
             CHECK(length > 0 && (size_t) length < sizeof(page));
             static NavigationSession session;
@@ -3997,14 +4103,17 @@
         CHECK(failures == 0 && budget.current == 0);
     }
 
-    {
+    for (int scaled = 0; scaled <= 1; scaled++) {
         puts("test: colour and background focus paint matches full layout");
-        static const char page[] = "<!doctype html><style>body{margin:0}"
+        static const char mobile[] = "<meta name=viewport content='width=device-width'>";
+        static const char body[] = "<style>body{margin:0}"
             "a{color:#123456;outline:none}a:focus{color:#cc0000}"
             ".own{color:#0a7a0a}"
             "button{background:#eeeeee;border:1px solid #888888;outline:none}"
             "button:focus{background:#ccddff}"
             ".deco{text-decoration:none}.deco:focus{text-decoration:underline}"
+            "#label{display:block;color:black;text-decoration:none}"
+            "#label:focus{text-decoration:underline;box-shadow:0 0 0 2px blue}"
             "</style><body><p><a id=one href=/one>One link</a> and "
             "<a id=two href=/two>Two <b>bold</b> <span class=own>own</span></a>"
             "</p><p><button id=three>Three</button> "
@@ -4012,12 +4121,21 @@
             "<p><a id=five href=/five>Five <img alt=ALT width=40 height=12></a>"
             " <a id=six href=/six>Six <img class=own alt=OWN width=40 height=12>"
             "</a></p><a id=photo href=/photo> \n<img alt='' width=40 height=12> </a>"
+            "<a id=label href=/label>More options</a>"
             "<div id=other style='height:300px'></div>";
+        char page[sizeof(mobile) + sizeof(body) + 16];
+        snprintf(page, sizeof(page), "<!doctype html>%s%s", scaled ? "" : mobile, body);
+        FontSet label_fonts;
+        CHECK(font_set_load(&label_fonts, &budget, TILEFINCH_TEST_SANS_FONT,
+            TILEFINCH_TEST_SERIF_FONT, TILEFINCH_TEST_SANS_ITALIC_FONT,
+            TILEFINCH_TEST_SANS_BOLD_FONT, TILEFINCH_TEST_SERIF_BOLD_FONT,
+            TILEFINCH_TEST_METRIC_SANS_FONT, TILEFINCH_TEST_METRIC_SANS_BOLD_FONT,
+            2 * MIB));
         static NavigationSession session;
         CHECK(navigation_init(&session, &budget, 2));
         navigation_enable_scripts(&session, 4 * MIB, 1000);
         CHECK(navigation_commit_html(&session, navigation_begin(&session),
-            "https://focus.test/color", page, strlen(page), 480, NULL, NULL, true));
+            "https://focus.test/color", page, strlen(page), 480, &label_fonts, NULL, true));
         BrowserController controller;
         CHECK(controller_init(&controller, &session));
         lxb_dom_node_t *root = lxb_dom_interface_node(session.page.document.html);
@@ -4027,13 +4145,15 @@
         CHECK(fast != NULL && full != NULL);
         static const char *const order[] = {"photo", "one", "two", "three", "one",
                                             "four", "two", "five", "six",
-                                            "five", "one", "photo", "two"};
-        /* The underline toggles a relayout (its runs widen across word
-           spaces); the others recolour retained paint. An undecoded image's
+                                            "five", "one", "photo", "two",
+                                            "label", "one", "label", "two"};
+        /* The mixed colour and underline change on four needs layout.
+           The plain label and ring only need it when scaled. An undecoded image's
            boxed alt text follows the link colour (five) or keeps its own
            (six) without borrowing a text node; it is recoloured or kept by
            its img. The first image-only move has no ink to repaint. */
-        static const int skips[] = {1, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1};
+        const int skips[] = {1, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1,
+                             !scaled, !scaled, !scaled, !scaled};
         for (unsigned move = 0; move < sizeof(order) / sizeof(order[0]); move++) {
             TileCache fast_cache = {0}, full_cache = {0};
             CHECK(tile_cache_init(&fast_cache, &budget, &session.page.layout, 8)
@@ -4044,6 +4164,23 @@
             size_t generation = session.focus_paint_generation;
             tilefinch_test_faults()->focus_color_command_visits = 0;
             CHECK(controller_focus_node(&controller, find_id(root, order[move])));
+            if (!scaled && strcmp(order[move], "label") == 0) {
+                const LayoutDocument *layout = &session.page.layout;
+                bool saw_gap = false;
+                for (size_t j = 0; j < layout->count; j++) {
+                    const DrawCommand *word = &layout->commands[j];
+                    if (word->type == DRAW_TEXT && word->text_length == 4
+                        && !memcmp(word->text, "More", 4)) {
+                        /* The underline covers the following space, a Range
+                           ending immediately before the space does not. */
+                        int end = layout_text_prefix_width(layout, word, 4, true, NULL);
+                        CHECK(draw_command_text_has_underline(word)
+                              && end > 0 && end < word->width);
+                        saw_gap = true;
+                    }
+                }
+                CHECK(saw_gap);
+            }
             bool skipped = session.incremental_relayouts == relayouts;
             if (skips[move] != 2 && (int) skipped != skips[move]) {
                 fprintf(stderr, "colour focus move %u (%s): skipped=%d\n",
@@ -4110,6 +4247,7 @@
         budget_free(&budget, full);
         budget_free(&budget, fast);
         navigation_destroy(&session);
+        font_set_destroy(&label_fonts);
         CHECK(budget.current == 0);
     }
 
@@ -4605,6 +4743,7 @@
     navigation_destroy(&bounded_focus_navigation);
     CHECK(budget.current == 0);
 
+    /* toggle comes in a task of its own, after the script. */
     puts("test: bounded dialog and popover state");
     static const char modal_page[] =
         "<!doctype html><style>body{margin:0;padding:0}dialog:modal{width:180px;"
@@ -4625,10 +4764,10 @@
         "event.preventDefault();}});pop.addEventListener('toggle',event=>events.push('toggle:'"
         "+event.oldState+'>'+event.newState+':'+event.isTrusted));pop.showPopover();"
         "const popBlocked=!pop.matches(':popover-open');pop.showPopover();pop.hidePopover();"
-        "pop.togglePopover(true);const popOpen=pop.matches(':popover-open')&&pop.matches(':open');"
+        "pop.togglePopover(true);const popOpen=pop.matches(':popover-open')&&!pop.matches(':open');"
         "globalThis.pocSummary=opened&&stayed&&closed&&modal.matches(':modal')&&"
         "popBlocked&&popOpen&&events.filter(value=>value==='cancel:true').length===2&&"
-        "events.includes('close:true')&&events.includes('toggle:closed>open:true')"
+        "!events.includes('close:true')&&!events.join().includes('toggle')"
         "?'modal-popover:ok':'modal-popover:'+events.join('|');document.getElementById('result')."
         "textContent=pocSummary;</script></body>";
     static NavigationSession modal_navigation;

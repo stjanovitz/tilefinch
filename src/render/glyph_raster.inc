@@ -19,10 +19,9 @@ void render_glyph_cache_clear(TileCache *cache, bool count_evictions)
     if (!count_evictions) cache->glyph_cache_evictions = evictions;
 }
 
-static size_t glyph_cache_set(const TileCache *cache, const FontFace *face,
+static size_t glyph_cache_set(const TileCache *cache,
                               unsigned codepoint, int pixel_height, bool bold)
 {
-    (void) face;
     /*
      * Keep set placement independent of allocator addresses.  The full face
      * pointer remains part of the equality key, while address-independent set
@@ -161,7 +160,7 @@ static __attribute__((noinline)) const FontGlyph *glyph_cache_acquire(
     humanist_profile = glyph_cache_ink_profile(humanist_profile, codepoint);
     /* The phase only affects coverage, not identity or advance. Give each
        phase its own hash input without changing existing phase-zero sets. */
-    size_t set = glyph_cache_set(cache, face, codepoint | (x_phase << 21),
+    size_t set = glyph_cache_set(cache, codepoint | (x_phase << 21),
                                  pixel_height, bold);
     /* A translated line can collide with a neighboring control's glyphs
        despite an almost-empty cache. Four-way eviction then repeatedly
@@ -837,7 +836,8 @@ static void rasterize_truetype_text(TileCache *cache, RasterTarget *target,
 }
 
 static void rasterize_text_line(TileCache *cache, RasterTarget *target,
-                                const DrawCommand *command, bool struck)
+                                const DrawCommand *command, bool struck,
+                                const LayoutTextLine *look)
 {
     if (command->width <= 0 || command->height <= 0) return;
     const FontFace *face = draw_command_face(cache->layout, command);
@@ -854,6 +854,12 @@ static void rasterize_text_line(TileCache *cache, RasterTarget *target,
     int baseline = font_line_baseline_at_size(
         face, pixel_height_fixed, source_height);
     int thickness = pixel_height_fixed >= 32 * 64 ? 2 : 1;
+    if (look != NULL && look->width != 0) thickness = look->width;
+    /* Pixels of ink and of the gap after it, in a broken line. */
+    int dash = look == NULL ? 0
+        : look->style == STYLE_TEXT_LINE_DOTTED ? thickness
+        : look->style == STYLE_TEXT_LINE_DASHED ? thickness * 3 : 0;
+    int period = dash == 0 ? 1 : dash + thickness * (dash > thickness ? 2 : 1);
     int explicit_offset = 0;
     bool has_explicit_offset = draw_command_text_underline_offset(
         command, &explicit_offset);
@@ -930,6 +936,8 @@ static void rasterize_text_line(TileCache *cache, RasterTarget *target,
         for (int x = span_x0; x < span_x1; x++, index++) {
             if (rounded
                 && !point_in_rounded_clips(target, x, y)) continue;
+            if (dash != 0 && ((int64_t) x - command->x) % period >= dash)
+                continue;
             blend_at_index(target, index, command->color, alpha);
         }
     }
@@ -939,9 +947,9 @@ static void rasterize_text_underline(TileCache *cache, RasterTarget *target,
                                      const DrawCommand *command)
 {
     if (draw_command_text_has_underline(command))
-        rasterize_text_line(cache, target, command, false);
+        rasterize_text_line(cache, target, command, false, NULL);
     if (draw_command_text_is_struck(command))
-        rasterize_text_line(cache, target, command, true);
+        rasterize_text_line(cache, target, command, true, NULL);
 }
 
 static void rasterize_blurred_text_shadow(

@@ -224,7 +224,7 @@ static int test_youtube_interrupted_playlist(void)
             browser_engine_shutdown(engine) && !m.budget->current && !m.budget->external_reserved);
         browser_engine_destroy(engine);
         fetch_trace_end();
-        remove_youtube_records_replay(directory, count);
+        remove_records_replay(directory, count);
     }
     return 0;
 }
@@ -313,6 +313,6 @@ static int test_youtube_suggestion_queue(void)
     CHECK(browser_engine_shutdown(engine) && !m.budget->current);
     browser_engine_destroy(engine);
     fetch_trace_end();
-    remove_youtube_records_replay(directory, 2u);
+    remove_records_replay(directory, 2u);
     return 0;
 }

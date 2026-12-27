@@ -110,20 +110,23 @@ static int test_spots(void)
     return 0;
 }
 
-/* A press on one element and a release on another gives no click, for
-   empty area as for elements. */
+/* Down and up target their respective elements. The click belongs to
+   their nearest common ancestor, at the release coordinates. */
 static int test_split(void)
 {
     static const struct { const char *what; int x0, y0, x1, y1; const char *want; } presses[] = {
         {"card to body", 60, 60, 300, 150,
          "b:pd@P h:pd@P d:pd@P w:pd@P b:md@P h:md@P d:md@P w:md@P "
-         "b:pu@BODY h:pu@BODY d:pu@BODY w:pu@BODY b:mu@BODY h:mu@BODY d:mu@BODY w:mu@BODY"},
+         "b:pu@BODY h:pu@BODY d:pu@BODY w:pu@BODY b:mu@BODY h:mu@BODY d:mu@BODY w:mu@BODY "
+         "b:c@BODY h:c@BODY d:c@BODY w:c@BODY(300,150)"},
         {"empty to card", 300, 400, 60, 60,
          "h:pd@HTML d:pd@HTML w:pd@HTML h:md@HTML d:md@HTML w:md@HTML "
-         "b:pu@P h:pu@P d:pu@P w:pu@P b:mu@P h:mu@P d:mu@P w:mu@P"},
+         "b:pu@P h:pu@P d:pu@P w:pu@P b:mu@P h:mu@P d:mu@P w:mu@P "
+         "h:c@HTML d:c@HTML w:c@HTML(60,60)"},
         {"card to empty", 60, 60, 300, 400,
          "b:pd@P h:pd@P d:pd@P w:pd@P b:md@P h:md@P d:md@P w:md@P "
-         "h:pu@HTML d:pu@HTML w:pu@HTML h:mu@HTML d:mu@HTML w:mu@HTML"},
+         "h:pu@HTML d:pu@HTML w:pu@HTML h:mu@HTML d:mu@HTML w:mu@HTML "
+         "h:c@HTML d:c@HTML w:c@HTML(300,400)"},
     };
     for (size_t i = 0; i < sizeof presses / sizeof *presses; ++i) {
         TilefinchView *v = open_page(spots_page, false);
@@ -174,9 +177,8 @@ static int test_menu(void)
     return 0;
 }
 
-/* A modal dialog does not own the pointer in this engine: a press on the
-   page behind it reaches the element there, and a press on empty area
-   behind it reaches the html element in the same way. A host request that
+/* The modal backdrop targets the dialog, never the page behind it,
+   even where no element has a box. A host request that
    owns input (here a file input waiting for its answer) refuses every
    press, on empty area too. */
 static const char modal_page[] = HEAD
@@ -193,13 +195,13 @@ static int test_modal(void)
     CHECK(v);
     steps(v, 120, -1, -1);
     press(v, 60, 60, 60, 60);
-    CHECK(!expect_title("behind a dialog", v, SEQ_B("P", "(60,60)")));
+    CHECK(!expect_title("behind a dialog", v, SEQ_B("DIALOG", "(60,60)")));
     CHECK(tilefinch_view_destroy(v));
     v = open_page(modal_page, false);
     CHECK(v);
     steps(v, 120, -1, -1);
     press(v, 300, 420, 300, 420);
-    CHECK(!expect_title("empty area behind a dialog", v, SEQ_H("HTML", "(300,420)")));
+    CHECK(!expect_title("empty area behind a dialog", v, SEQ_B("DIALOG", "(300,420)")));
     CHECK(tilefinch_view_destroy(v));
 
     v = open_page(file_page, true);

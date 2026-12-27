@@ -1,4 +1,3 @@
-/* swdec_csc.c - see swdec_csc.h. */
 #include "swdec_csc.h"
 
 #include <string.h>

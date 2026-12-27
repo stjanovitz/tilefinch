@@ -502,7 +502,7 @@ static int test_youtube_login_failure_diagnostics(void)
             && !diagnostics.tls_verification_failed && !diagnostics.transport_timed_out);
         CHECK(lane != 5 || replaced);
         youtube_lite_feed_destroy(job); browser_session_destroy(&session); fetch_trace_end();
-        remove_google_identity_replay(fixture, 2);
+        remove_records_replay(fixture, 2);
         CHECK(budget.current == 0 && budget.external_reserved == 0);
     }
     return 0;
@@ -624,7 +624,7 @@ static int test_youtube_login_rejection_preserves_failures(void)
         root = lxb_dom_interface_node(nav->page.document.html);
         CHECK((test_reader_find_id(root, "yt-signout-open") != NULL) == (lane >= 2));
         CHECK(browser_engine_shutdown(engine)); browser_engine_destroy(engine); fetch_trace_end();
-        remove_google_identity_replay(fixture, record_count);
+        remove_records_replay(fixture, record_count);
     }
     return 0;
 }
@@ -666,7 +666,7 @@ static int test_youtube_login_restored_rejection(void)
             == (attempt == 0 ? BROWSER_YOUTUBE_LOGIN_SIGNED_OUT
                 | BROWSER_YOUTUBE_LOGIN_REJECTED : 0u));
         fetch_trace_end();
-        remove_google_identity_replay(fixture, 2);
+        remove_records_replay(fixture, 2);
     }
     CHECK(browser_engine_shutdown(engine)); browser_engine_destroy(engine);
     return 0;
@@ -763,7 +763,7 @@ static int test_youtube_login_journey(void)
         CHECK(browser_engine_advance_runtime(framed, 16u, 8u, NULL));
     CHECK(framed_nav->page.loaded && framed_nav->page.frame_count == 1u);
     CHECK(framed_nav->frames_failed == 1u && framed_nav->frames_loaded == 0u);
-    CHECK(framed_nav->page.frames[0].runtime == NULL && !framed_nav->page.frames[0].loaded);
+    CHECK(framed_nav->page.frames[0]->runtime == NULL && !framed_nav->page.frames[0]->loaded);
     CHECK(browser_engine_shutdown(framed)); browser_engine_destroy(framed); fetch_trace_end();
     BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error)); CHECK(engine);
     BrowserSession *session = browser_engine_session(engine);

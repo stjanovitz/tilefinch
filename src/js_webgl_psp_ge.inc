@@ -7,10 +7,6 @@
 #define WEBGL_GE_DEPTH_OFFSET ((size_t) 0x154000)
 #define WEBGL_GE_TEXTURE_OFFSET ((size_t) 0x198000)
 #define WEBGL_GE_UNCACHED UINT32_C(0x40000000)
-/* Edge coverage is cosmetic and must not scale with a full 4,096-vertex
-   primary mesh. Large filled meshes retain their ordinary draw; 512 indices
-   leave room for compact moving geometry without a command-time spike. */
-#define WEBGL_GE_AA_INDEX_LIMIT 256u
 /* The PSP has no multisample target, so triangle smoothing is a second GE
    submission of the visible edges. Keep that cosmetic pass bounded per frame:
    primary geometry always renders, and ordinary scenes remain below the cap,

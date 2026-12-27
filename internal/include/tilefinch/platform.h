@@ -9,6 +9,7 @@
 #include "tilefinch/budget.h"
 #include "tilefinch/media_capture.h"
 #include "tilefinch/page_dialog.h"
+#include "tilefinch/validation_controls.h"
 
 typedef struct {
     uint32_t buttons;
@@ -65,7 +66,10 @@ typedef enum {
        must not mutate or reenter it. */
     TILEFINCH_COOPERATE_RENDER_SHELL_BORROWED = 1u << 10,
     /* Before claiming a resumable page resource slice. */
-    TILEFINCH_COOPERATE_RESOURCE = 1u << 11
+    TILEFINCH_COOPERATE_RESOURCE = 1u << 11,
+    /* Between jobs in a resumable checkpoint. Only presentation or native
+       scroll may go first, never a later author task. */
+    TILEFINCH_COOPERATE_PAGE_JOB = 1u << 12
 } TilefinchCooperateBoundary;
 
 typedef struct {

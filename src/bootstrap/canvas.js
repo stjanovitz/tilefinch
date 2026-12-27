@@ -24,16 +24,16 @@
     bitmapSurface = globalThis.__tilefinchCanvasBitmapSurface,
     bitmapImage = globalThis.__tilefinchCanvasBitmapImage,
     rasterBitmap = globalThis.__tilefinchCanvasRasterBitmap,
-    rasterPattern = globalThis.__tilefinchCanvasRasterPattern,
     originCleanNative = globalThis.__tilefinchCanvasOriginClean,
+    parseFont = globalThis.__tilefinchCanvasFont,
     pngChecksum = globalThis.__tilefinchCanvasPngChecksum;
   delete globalThis.__tilefinchCanvasConfiguredLimit;
   delete globalThis.__tilefinchCanvasNativeSurface;
   delete globalThis.__tilefinchCanvasBitmapSurface;
   delete globalThis.__tilefinchCanvasBitmapImage;
   delete globalThis.__tilefinchCanvasRasterBitmap;
-  delete globalThis.__tilefinchCanvasRasterPattern;
   delete globalThis.__tilefinchCanvasOriginClean;
+  delete globalThis.__tilefinchCanvasFont;
   delete globalThis.__tilefinchCanvasPngChecksum;
   /* Loaded after the page may have replaced the global: add members to,
      and recognise canvases by, the interface hardening.js captured. */
@@ -79,8 +79,8 @@
      profile before ordinary script state gets a chance to run. */
   const pixelByteLimit = canvasLimit?.(2) ?? 512 * 1024,
     pixelLimit = pixelByteLimit / 4,
-    // Allow longer immediate paths only on expanded canvas profiles.
-    currentPathLimit = pixelByteLimit > 512 * 1024 ? 512 : 256,
+    // A chart has a point for each of its samples.
+    currentPathLimit = 8192,
     maximumDrawingWidth = canvasLimit?.(0) ?? 480,
     maximumDrawingHeight = canvasLimit?.(1) ?? 272,
     maximumPositiveDrawingWidth = Math.min(maximumDrawingWidth, pixelLimit),
@@ -92,14 +92,28 @@
       "source-out", "source-atop", "destination-in", "destination-out",
       "destination-atop", "xor", "lighter",
     ],
-    replacesClip = (state) => {
-      const mode = state.globalCompositeOperation;
-      return mode === "copy" || mode === "source-in" || mode === "source-out" ||
-        mode === "destination-in" || mode === "destination-atop";
-    },
+    /* Drawn as source-over with a mixed color; the native's order. */
+    blendModes = [
+      "", "multiply", "screen", "darken", "lighten", "overlay", "hard-light",
+      "soft-light", "color-dodge", "color-burn", "difference", "exclusion",
+      "hue", "saturation", "color", "luminosity",
+    ],
+    rasterOps = (() => {
+      const map = Object.create(null);
+      for (let i = 1; i < compositeOperations.length; i++) {
+        const mode = compositeOperations[i];
+        const clears = mode === "copy" || mode === "source-in" ||
+          mode === "source-out" || mode === "destination-in" ||
+          mode === "destination-atop";
+        map[mode] = i | (clears ? 32 : 0);
+      }
+      for (let i = 1; i < blendModes.length; i++)
+        map[blendModes[i]] = (i << 6) | 1;
+      return map;
+    })(),
+    replacesClip = (state) => !!(rasterOps[state.globalCompositeOperation] & 32),
     rasterOperation = (state) =>
-      compositeOperations.indexOf(state.globalCompositeOperation) |
-      (state.opaque ? 16 : 0) | (replacesClip(state) ? 32 : 0),
+      (rasterOps[state.globalCompositeOperation] ?? 1) | (state.opaque ? 16 : 0),
     paintDamage = (state, bounds) => replacesClip(state)
       ? { left: state.clipRect[0], top: state.clipRect[1],
           right: state.clipRect[2], bottom: state.clipRect[3] } : bounds,
@@ -356,6 +370,7 @@
         right: state.width,
         bottom: state.height,
       }),
+    defaultFont = { size: 10, family: 0, bold: false, italic: false },
     dimension = (canvas, name, fallback) => {
       const text = canvas.getAttribute(name);
       if (text === null || !/^(?:0|[1-9][0-9]*)$/.test(text))
@@ -365,12 +380,14 @@
         ? value
         : fallback;
     },
+    /* `width` x `height` is what the page sees; a canvas over the surface
+       limits is stored smaller and drawn through a base scale. */
     dimensions = (canvas) => {
       const width = dimension(canvas, "width", 300),
         height = dimension(canvas, "height", 150);
-      if (!width || !height) return {
-        width: Math.min(width, maximumDrawingWidth),
-        height: Math.min(height, maximumDrawingHeight),
+      if (!width || !height) return { width, height,
+        storedWidth: Math.min(width, maximumDrawingWidth),
+        storedHeight: Math.min(height, maximumDrawingHeight),
       };
       const scale = Math.min(
         1,
@@ -378,15 +395,27 @@
         maximumPositiveDrawingHeight / height,
         Math.sqrt(pixelLimit / (width * height)),
       );
-      return {
-        width: Math.max(1, Math.floor(width * scale)),
-        height: Math.max(1, Math.floor(height * scale)),
+      return { width, height,
+        storedWidth: Math.max(1, Math.floor(width * scale)),
+        storedHeight: Math.max(1, Math.floor(height * scale)),
       };
+    },
+    /* A page's matrix as one that draws into the stored surface. */
+    storedMatrix = (state, [a, b, c, d, e, f]) => {
+      const { scaleX, scaleY } = state;
+      return [a * scaleX, b * scaleY, c * scaleX, d * scaleY,
+        e * scaleX, f * scaleY];
     },
     resetState = (state) => {
       const size = dimensions(state.canvas);
-      state.width = size.width;
-      state.height = size.height;
+      state.logicalWidth = size.width;
+      state.logicalHeight = size.height;
+      state.width = size.storedWidth;
+      state.height = size.storedHeight;
+      state.scaleX = size.width ? size.storedWidth / size.width : 1;
+      state.scaleY = size.height ? size.storedHeight / size.height : 1;
+      state.scaled = size.width !== size.storedWidth ||
+        size.height !== size.storedHeight;
       state.pixels = null;
       if (state.originClean === false && state.nativeStore) {
         nativeSurface(state.canvas.__handle, 0, 0, null);
@@ -399,9 +428,9 @@
       state.paintCommands.length = 0;
       state.paintCommandValues = 0;
       state.surfaceUnavailable =
-        size.width !== 0 &&
-        size.height !== 0 &&
-        size.width > Math.floor(pixelLimit / size.height);
+        state.width !== 0 &&
+        state.height !== 0 &&
+        state.width > Math.floor(pixelLimit / state.height);
       /* originClean is deliberately kept: resetting the bitmap does not make
          a canvas origin-clean again (HTML), and the native taint stays. */
       state.ignoredSaveDepth = 0;
@@ -410,6 +439,7 @@
       state.fillPaint = null;
       state.stroke = [0, 0, 0, 255];
       state.strokeStyle = "#000000";
+      state.strokePaint = null;
       state.shadow = [0, 0, 0, 0];
       state.shadowColor = "rgba(0, 0, 0, 0)";
       state.shadowBlur = 0;
@@ -422,13 +452,17 @@
       state.lineJoin = "miter";
       state.miterLimit = 10;
       state.font = "10px sans-serif";
+      state.fontSpec = defaultFont;
+      state.letterSpacing = state.wordSpacing = [0, "px"];
+      state.fontKerning = state.textRendering = "auto";
+      state.fontStretch = state.fontVariantCaps = "normal";
       state.textAlign = "start";
       state.textBaseline = "alphabetic";
       state.direction = "inherit";
       state.imageSmoothingEnabled = true;
       state.imageSmoothingQuality = "low";
-      state.transform = [1, 0, 0, 1, 0, 0];
-      state.clipRect = [0, 0, size.width, size.height];
+      state.transform = [state.scaleX, 0, 0, state.scaleY, 0, 0];
+      state.clipRect = [0, 0, state.width, state.height];
       state.clipPaths = [];
       state.path = [];
       state.subpath = null;
@@ -439,53 +473,17 @@
     stateFor = (canvas) => {
       let state = states.get(canvas);
       if (!state) {
+        /* resetState() fills in the rest. */
         state = {
           canvas,
-          width: 0,
-          height: 0,
-          pixels: null,
           nativeStore: false,
-          surfaceUnavailable: false,
           originClean: true,
           opaque: false,
-          ignoredSaveDepth: 0,
-          fill: [0, 0, 0, 255],
-          fillStyle: "#000000",
-          fillPaint: null,
-          stroke: [0, 0, 0, 255],
-          strokeStyle: "#000000",
-          shadow: [0, 0, 0, 0],
-          shadowColor: "rgba(0, 0, 0, 0)",
-          shadowBlur: 0,
-          shadowOffsetX: 0,
-          shadowOffsetY: 0,
-          globalAlpha: 1,
-          globalCompositeOperation: "source-over",
-          lineWidth: 1,
-          lineCap: "butt",
-          lineJoin: "miter",
-          miterLimit: 10,
-          font: "10px sans-serif",
-          textAlign: "start",
-          textBaseline: "alphabetic",
-          direction: "inherit",
-          imageSmoothingEnabled: true,
-          imageSmoothingQuality: "low",
-          transform: [1, 0, 0, 1, 0, 0],
-          clipRect: [0, 0, 0, 0],
-          clipPaths: [],
-          path: [],
-          subpath: null,
-          lineDash: [],
-          lineDashOffset: 0,
           stack: [],
-          dirty: null,
           commitQueued: false,
           rectCommands: [],
           imageCommands: [],
-          imageCommandBytes: 0,
           paintCommands: [],
-          paintCommandValues: 0,
           sizeCheckedAt: globalThis.__tilefinchNow,
         };
         states.set(canvas, state);
@@ -500,8 +498,8 @@
         if (tick === undefined || state.sizeCheckedAt !== tick) {
           state.sizeCheckedAt = tick;
           const size = dimensions(state.canvas);
-          if (size.width !== state.width || size.height !== state.height)
-            resetState(state);
+          if (size.width !== state.logicalWidth ||
+              size.height !== state.logicalHeight) resetState(state);
         }
       }
       return state;
@@ -516,10 +514,8 @@
         );
       if (width < 0) width = -width;
       if (height < 0) height = -height;
-      if (
-        width > pixelLimit ||
-        height > Math.floor(pixelLimit / width)
-      )
+      if (width * height * 4 > pixelByteLimit &&
+          !(width * height * 4 <= canvasLimit?.(5)))
         throw new DOMException(
           "The requested pixel buffer exceeds the canvas limit",
           "QuotaExceededError",
@@ -539,15 +535,19 @@
     byte = (value) =>
       Math.max(0, Math.min(255, Math.round(Number(value) || 0))),
     hexByte = (value) => value.toString(16).padStart(2, "0"),
+    colorSpecs = new Map(),
     parseColor = (value) => {
-      const packed = __tilefinchParseColor(String(value));
+      const key = String(value);
+      const cached = colorSpecs.get(key);
+      if (cached !== undefined) return cached;
+      const packed = __tilefinchParseColor(key);
       if (packed === null) return null;
       const bits = Number(packed) >>> 0,
         red = (bits >>> 16) & 255,
         green = (bits >>> 8) & 255,
         blue = bits & 255,
         alpha = bits >>> 24;
-      return {
+      const parsed = {
         components: [red, green, blue, alpha],
         serialized:
           alpha === 255
@@ -556,6 +556,9 @@
                 (alpha / 255).toFixed(3),
               )})`,
       };
+      if (colorSpecs.size >= 64) colorSpecs.clear();
+      colorSpecs.set(key, parsed);
+      return parsed;
     },
     ensureSurface = (state) => {
       if (state.surfaceUnavailable || state.width === 0 || state.height === 0)
@@ -597,6 +600,18 @@
       return right <= left || bottom <= top
         ? null
         : { left, top, right, bottom };
+    },
+    /* A rectangle on a canvas stored smaller than its size, in whole stored
+       pixels: neighbours meet without a seam and a thin line stays visible.
+       Null when the plain path has to draw it. */
+    storedRect = (state, x, y, width, height) => {
+      const m = state.transform;
+      if (!state.scaled || m[1] || m[2] || !(m[0] > 0 && m[3] > 0) ||
+          !(width > 0 && height > 0)) return null;
+      const left = Math.round(m[0] * x + m[4]), top = Math.round(m[3] * y + m[5]);
+      return [left, top,
+        Math.max(1, Math.round(m[0] * (x + width) + m[4]) - left),
+        Math.max(1, Math.round(m[3] * (y + height) + m[5]) - top)];
     },
     transformPoint = (state, x, y) => {
       const [a, b, c, d, e, f] = state.transform;
@@ -882,21 +897,133 @@
       if (inverse) output.set(inverse, at);
       return output;
     },
-    canvasFontSpec = (font, canvas) => {
-      const text = String(font),
-        sizeMatch = /(?:^|\s)([1-9][0-9]*(?:\.[0-9]+)?)px(?:\s|\/|$)/.exec(text),
-        lower = text.toLowerCase(),
-        author = globalThis.__tilefinchCanvasAuthorFontMatch?.(canvas?.ownerDocument, text);
-      return {
-        size: Math.max(1, Math.min(256, Math.round(sizeMatch ? Number(sizeMatch[1]) : 10))),
-        family: author?.face ?? (/\bmonospace\b/.test(lower)
-          ? 2
-          : /\bsans-serif\b/.test(lower)
-            ? 0
-            : /\bserif\b/.test(lower) ? 1 : 0),
-        bold: author?.weight ?? /\b(?:bold|[6-9]00)\b/.test(lower),
-        italic: /\b(?:italic|oblique)\b/.test(lower),
-      };
+    /* The used font of a CSS font value, or null for an invalid one. */
+    canvasFontSpec = (value, canvas) => {
+      const parsed = parseFont?.(value, true),
+        families = /(?:\d(?:[a-z]+|%)|\)|(?:^|[\s-])(?:smaller|larger|medium|small|large))(?:\s*\/\s*\S+)?\s+([^\d\s/].*)$/is
+          .exec(value);
+      if (!parsed || !families) return null;
+      let [italic, weight, size, family] = parsed;
+      if (size < 0) {
+        const root = size <= -4096, element = root ? document.documentElement : canvas;
+        size = -(size + (root ? 4096 : 0)) * (element.isConnected
+          ? parseFloat(getComputedStyle(element).fontSize) : 10);
+      }
+      return { size, family, bold: weight >= 600, italic: !!italic,
+        text: (italic ? "italic " : "") +
+          (/\bsmall-caps\s/i.test(value) ? "small-caps " : "") +
+          (weight === 400 ? "" : weight === 700 ? "bold " : weight + " ") +
+          +size.toFixed(4) + "px " +
+          families[1].match(/(?:"[^"]*"|'[^']*'|[^,])+/g).map((name) => {
+            name = name.trim();
+            return /^["']/.test(name) ? `"${name.slice(1, -1)}"`
+              : /^(?:sans-serif|serif|monospace|cursive|fantasy|system-ui)$/i.test(name)
+                ? name.toLowerCase() : name.replace(/\s+/g, " ");
+          }).join(", ") };
+    },
+    /* The face to draw `state.font` with; a face script adds can load later. */
+    usedFont = (state) => {
+      const font = state.fontSpec, author = globalThis
+        .__tilefinchCanvasAuthorFontMatch?.(state.canvas.ownerDocument, state.font);
+      return author ? { ...font, family: author.face, bold: author.weight } : font;
+    },
+    spacingUnits = { px: 1, pt: 4 / 3, pc: 16, in: 96, cm: 96 / 2.54,
+      mm: 96 / 25.4, q: 96 / 101.6, rem: 16 },
+    /* A letterSpacing or wordSpacing value as [number, unit], or null. */
+    parseSpacing = (value) => {
+      const match = /^\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)([a-z]*)\s*$/i.exec(value);
+      if (!match) return null;
+      const number = Number(match[1]), unit = match[2].toLowerCase() || (number ? "" : "px");
+      return unit === "em" || spacingUnits[unit] ? [number, unit] : null;
+    },
+    spacingPixels = (state, name) => {
+      const [number, unit] = state[name];
+      return number * (unit === "em" ? state.fontSpec.size : spacingUnits[unit]);
+    },
+    /* Width and font box of `text` at `size` pixels, `scale` times the size
+       the page asked for. */
+    textExtent = (state, text, font, size, scale) => {
+      const native = __tilefinchCanvasMeasureText(
+          text, size, font.family, font.bold, font.italic),
+        letter = spacingPixels(state, "letterSpacing") * scale,
+        word = spacingPixels(state, "wordSpacing") * scale;
+      const natural = native?.width ?? text.length * size * 0.6;
+      let width = natural;
+      if (letter) width += letter * [...text].length;
+      if (word) width += word * (text.match(/[ \xa0]/g)?.length ?? 0);
+      return { width, natural, letter, word, ascent: native?.ascent ?? size * 0.8,
+        descent: native?.descent ?? size * 0.2 };
+    },
+    rasterFontSize = (size) => Math.max(1, Math.min(256, Math.round(size))),
+    /* Offset of the anchor from the text's left edge, and of the baseline
+       from the anchor. */
+    textAnchor = (state, extent, width) => {
+      const { textAlign: align, textBaseline: line, direction } = state,
+        right = align === "right" || align === (direction === "rtl" ? "start" : "end");
+      return [align === "center" ? width / 2 : right ? width : 0,
+        line === "top" ? extent.ascent : line === "hanging" ? extent.ascent * 0.8
+          : line === "middle" ? (extent.ascent - extent.descent) / 2
+            : line === "alphabetic" ? 0 : -extent.descent];
+    },
+    drawText = (state, text, x, y, maximumWidth, stroke) => {
+      x = Number(x);
+      y = Number(y);
+      let limit = maximumWidth === undefined ? Infinity : Number(maximumWidth);
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !(limit > 0) ||
+          !ensureSurface(state)) return;
+      if ((state.rectCommands.length || state.imageCommands.length) &&
+          !flushRectCommands(state)) return;
+      const paint = stroke ? state.strokePaint : state.fillPaint,
+        pattern = patternStates.get(paint);
+      if (paint && !paintAllowed(state, paint)) return;
+      text = String(text).slice(0, 256).replace(/[\t\n\f\r]/g, " ");
+      /* Glyphs are rasterized at the size the transform draws them at. */
+      const font = usedFont(state);
+      let scale = transformedLineScale(state), matrix = state.transform;
+      if (Math.abs(scale - 1) < 1e-6) scale = 1;
+      else scale = Math.min(scale, 256 / font.size);
+      const size = rasterFontSize(font.size * scale);
+      limit *= scale;
+      if (scale !== 1) {
+        const [a, b, c, d, e, f] = matrix;
+        if (!b && !c && a > 0 && Math.abs(a - d) < a / 50
+            && Math.abs(a - scale) < a / 50) {
+          x = a * x + e;
+          y = d * y + f;
+          matrix = identityTransform;
+        } else {
+          x *= scale;
+          y *= scale;
+          matrix = [a / scale, b / scale, c / scale, d / scale, e, f];
+        }
+      }
+      const extent = textExtent(state, text, font, size, scale),
+        width = Math.min(extent.width, limit),
+        [left, down] = textAnchor(state, extent, width);
+      x -= left;
+      y += down;
+      const top = y - extent.ascent, bottom = y + extent.descent,
+        lineWidth = stroke ? Math.min(16, state.lineWidth * scale) : 0,
+        dirty = canvasDirtyBounds(state, [[
+          matrixPoint(matrix, x, top), matrixPoint(matrix, x + width, top),
+          matrixPoint(matrix, x + width, bottom), matrixPoint(matrix, x, bottom),
+        ]], lineWidth / 2 + 1 + shadowPadding(state)),
+        args = [
+          text, x, y, size, font.family, font.bold, font.italic,
+          ...(stroke ? state.stroke : state.fill), state.globalAlpha,
+          rasterOperation(state),
+          stroke, lineWidth, new Float64Array([...matrix, extent.letter,
+            extent.word, state.fontKerning === "none" ? 1 : 0]),
+          new Float64Array(state.clipRect),
+          width < extent.width ? width / extent.width : 1, serializedClips(state),
+        ];
+      if (!queueTextShadows(state, args)) return;
+      if (pattern) args.push(...patternArguments(state, pattern));
+      else if (paint)
+        args.push(serializedPaint(paint, affineInverse(state.transform)), null);
+      if (queuePaintCommand(state, { kind: paint ? 2 : 1, args }) &&
+          (!pattern || flushPaintCommands(state)))
+        scheduleCanvasCommit(state, paintDamage(state, dirty));
     },
     transformedLineScale = (state) => {
       const [a, b, c, d] = state.transform,
@@ -961,7 +1088,7 @@
               blendPixel(
                 local, x, y,
                 fallback.paint
-                  ? paintColorAt(fallback.paint, x + 0.5, y + 0.5, fallback.paintInverse)
+                  ? gradientColorAt(fallback.paint, x + 0.5, y + 0.5, fallback.paintInverse)
                   : fallback.color,
               );
             else if (replacesClip(local)) blendPixel(local, x, y, [0, 0, 0, 0]);
@@ -979,13 +1106,14 @@
        state.shadowOffsetY !== 0),
     shadowSamples = (state, workUnits = 0) => {
       if (!shadowActive(state)) return [];
-      const x = state.shadowOffsetX, y = state.shadowOffsetY;
+      const x = state.shadowOffsetX * state.scaleX,
+        y = state.shadowOffsetY * state.scaleY;
       /* Nine samples are enough to soften small controls without introducing
          a general blur pass. Complex paths and long labels deliberately fall
          back to one offset sample so hostile geometry cannot multiply native
          raster work by nine. */
       if (state.shadowBlur <= 0 || workUnits > 512) return [[x, y, 1]];
-      const radius = Math.max(1, Math.ceil(state.shadowBlur / 2));
+      const radius = Math.max(1, Math.ceil(state.shadowBlur * state.scaleX / 2));
       return [
         [x, y, 0.24],
         [x - radius, y, 0.095], [x + radius, y, 0.095],
@@ -1097,7 +1225,7 @@
       if (!Number.isFinite(offset) || offset < 0 || offset > 1)
         throw new DOMException("Invalid gradient offset", "IndexSizeError");
       if (!parsed) throw new DOMException("Invalid gradient color", "SyntaxError");
-      if (this._stops.length >= 16)
+      if (this._stops.length >= 64)
         throw new DOMException(
           "Gradient stop quota exceeded",
           "QuotaExceededError",
@@ -1195,42 +1323,27 @@
       if (pattern.sourceCanvas) return surfaceTarget(pattern.state);
       return pattern.native ?? pattern.state.pixels ?? null;
     },
-    patternParameters = (pattern, ...extra) => {
-      const repeat = pattern.repetition;
+    patternParameters = (state, pattern, ...extra) => {
+      const repeat = pattern.repetition, { a, b, c, d, e, f } = pattern.transform,
+        m = affineInverse(domMatrixMultiply(state.transform, [a, b, c, d, e, f]));
+      if (!m) return null;
       return new Float64Array([
-        pattern.transform.e, pattern.transform.f,
+        ...(pattern.sourceCanvas ? storedMatrix(pattern.state, m) : m),
         repeat === "repeat" || repeat === "repeat-x" ? 1 : 0,
         repeat === "repeat" || repeat === "repeat-y" ? 1 : 0,
         pattern.state.width, pattern.state.height, ...extra,
       ]);
     },
-    paintColorAt = (paint, x, y, inverse) => {
-      const pattern = patternStates.get(paint);
-      if (!pattern) {
-        if (!inverse) return paint._colorAt(x, y);
-        const pt = matrixPoint(inverse, x, y);
-        return paint._colorAt(pt.x, pt.y);
-      }
-      const state = pattern.state;
-      if (!state.pixels || state.width === 0 || state.height === 0)
-        return [0, 0, 0, 0];
-      x = Math.floor(x - pattern.transform.e);
-      y = Math.floor(y - pattern.transform.f);
-      const repeatX = pattern.repetition === "repeat" ||
-          pattern.repetition === "repeat-x",
-        repeatY = pattern.repetition === "repeat" ||
-          pattern.repetition === "repeat-y";
-      if (!repeatX && (x < 0 || x >= state.width)) return [0, 0, 0, 0];
-      if (!repeatY && (y < 0 || y >= state.height)) return [0, 0, 0, 0];
-      x = ((x % state.width) + state.width) % state.width;
-      y = ((y % state.height) + state.height) % state.height;
-      const at = (y * state.width + x) * 4;
-      return [
-        state.pixels[at],
-        state.pixels[at + 1],
-        state.pixels[at + 2],
-        state.pixels[at + 3],
-      ];
+    /* The two more values of a paint command drawn with a pattern. */
+    patternArguments = (state, pattern, ...extra) => {
+      const parameters = patternParameters(state, pattern, ...extra);
+      return [parameters && pattern.state.width && pattern.state.height
+        ? patternSource(pattern) : null,
+        parameters ?? new Float64Array(10 + extra.length)];
+    },
+    gradientColorAt = (paint, x, y, inverse) => {
+      if (inverse) ({ x, y } = matrixPoint(inverse, x, y));
+      return paint._colorAt(x, y);
     };
 
   const domMatrixNumber = (text, unit = "") => {
@@ -1592,7 +1705,7 @@
           M: 2, L: 2, H: 1, V: 1, C: 6, S: 4, Q: 4, T: 2, A: 7, Z: 0,
         })[letter.toUpperCase()],
         emit = (value) => {
-          if (commands >= 256) return false;
+          if (commands >= currentPathLimit) return false;
           push(value); commands++;
           return true;
         };
@@ -1666,7 +1779,7 @@
           } else if (upper === "A") {
             const to = point(values[5], values[6]), before = commands;
             appendSvgArc(
-              (value) => { if (commands < 256) { push(value); commands++; } },
+              (value) => { if (commands < currentPathLimit) { push(value); commands++; } },
               current, values[0], values[1], values[2],
               !!values[3], !!values[4], to.x, to.y,
             );
@@ -1792,7 +1905,7 @@
         parseSvgPath(path, (command) => this._push(command));
     }
     _push(command) {
-      if (this._commands.length < 256) this._commands.push(command);
+      if (this._commands.length < currentPathLimit) this._commands.push(command);
     }
     moveTo(x, y) {
       this._push(["M", Number(x), Number(y)]);
@@ -1888,7 +2001,7 @@
           [matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f],
         );
       for (const points of subpaths) {
-        if (!points.length || this._commands.length >= 256) break;
+        if (!points.length || this._commands.length >= currentPathLimit) break;
         this._push(["M", points[0].x, points[0].y]);
         for (let index = 1; index < points.length; index++)
           this._push(["L", points[index].x, points[index].y]);
@@ -2004,7 +2117,7 @@
         if (!flushRectCommands(state)) return null;
         const pixels = surfaceTarget(state);
         return pixels ? { width: state.width, height: state.height, pixels,
-          originClean: canvasOriginClean(state) } : null;
+          canvas: state, originClean: canvasOriginClean(state) } : null;
       }
       if (typeof HTMLImageElement === "function" &&
           source instanceof HTMLImageElement) {
@@ -2020,7 +2133,9 @@
       const input = bitmapSource(source);
       if (!input) throw new DOMException(
         "The image is not decoded", "InvalidStateError");
-      let sx = 0, sy = 0, sw = input.width, sh = input.height, options = {};
+      const { canvas } = input;
+      let sx = 0, sy = 0, sw = canvas?.logicalWidth ?? input.width,
+        sh = canvas?.logicalHeight ?? input.height, options = {};
       if (args.length === 1) options = args[0] || {};
       else if (args.length === 4) {
         [sx, sy, sw, sh] = args;
@@ -2051,6 +2166,10 @@
           width <= 0 || height <= 0)
         throw new DOMException("Invalid bitmap size", "InvalidStateError");
       width = Math.trunc(width); height = Math.trunc(height);
+      if (canvas) {
+        sx *= canvas.scaleX; sw *= canvas.scaleX;
+        sy *= canvas.scaleY; sh *= canvas.scaleY;
+      }
       const bytes = width * height * 4;
       if (!Number.isSafeInteger(bytes) || width < 1 || height < 1 ||
           bytes > imageBitmapMaxBytes)
@@ -2107,9 +2226,99 @@
       return new ImageBitmap(imageBitmapConstructorKey, width, height,
         pixels, clean, surface, null, premultiplyUpload);
     };
+  /* Copies the stored rectangle (sx, sy, sw, sh) of a clean canvas into
+     `pixels`, width x height. False when the native refuses the size. */
+  const resample = (pixels, width, height, state, sx, sy, sw, sh) =>
+    state.pixels && width * height * 4 <= imageBitmapMaxBytes &&
+    rasterBitmap?.(pixels, width, height, state.pixels, state.width,
+      state.height, sx, sy, sw, sh, 0, 0, width, height, false, 1, 0,
+      new Float64Array(identityTransform),
+      new Float64Array([0, 0, width, height]), new Float64Array(0)) === 1;
   const createImageBitmap = (image, ...args) =>
     Promise.resolve().then(() => createBitmap(image, args));
   globalThis.createImageBitmap = createImageBitmap;
+
+  class TextMetrics {
+    #ink; #box; #extent; #left; #down;
+    constructor(state, text) {
+      const font = usedFont(state), size = rasterFontSize(font.size),
+        extent = this.#extent = textExtent(state, text, font, size, 1);
+      [this.#left, this.#down] = textAnchor(state, extent, extent.width);
+      /* Few pages read the ink box, and it draws every glyph. */
+      this.#ink = () => this.#box ??= __tilefinchCanvasMeasureText(
+        text, size, font.family, font.bold, font.italic, true) ?? [0, 0, 0, 0];
+    }
+    get width() { return this.#extent.width; }
+    get actualBoundingBoxLeft() { return this.#left - this.#ink()[0]; }
+    get actualBoundingBoxRight() {
+      return this.#ink()[2] - this.#left + this.#extent.width -
+        this.#extent.natural;
+    }
+    get actualBoundingBoxAscent() { return -this.#down - this.#ink()[1]; }
+    get actualBoundingBoxDescent() { return this.#down + this.#ink()[3]; }
+    get fontBoundingBoxAscent() { return this.#extent.ascent - this.#down; }
+    get fontBoundingBoxDescent() { return this.#extent.descent + this.#down; }
+    get emHeightAscent() { return this.fontBoundingBoxAscent; }
+    get emHeightDescent() { return this.fontBoundingBoxDescent; }
+    get alphabeticBaseline() { return -this.#down; }
+    get hangingBaseline() { return this.#extent.ascent * 0.8 - this.#down; }
+    get ideographicBaseline() { return -this.#extent.descent - this.#down; }
+  }
+  globalThis.TextMetrics = TextMetrics;
+
+  /* Pages set the same few fonts for every label they draw. */
+  const fontSpecs = new Map(),
+    setFont = (state, value) => {
+      let spec = fontSpecs.get(value);
+      if (!spec) {
+        spec = canvasFontSpec(value, state.canvas);
+        if (!spec) return;
+        if (fontSpecs.size >= 32) fontSpecs.clear();
+        /* A relative size belongs to this canvas alone. */
+        if (/px/i.test(value)) fontSpecs.set(value, spec);
+      }
+      state.font = spec.text;
+      state.fontSpec = spec;
+    };
+  /* `name` is "fill" or "stroke". */
+  const setPaint = (state, name, value) => {
+      if (typeof value === "string" && state[name + "Paint"] === null &&
+          value === state[name + "Style"]) return;
+      const parsed = value instanceof CanvasGradient || value instanceof CanvasPattern
+        ? null : parseColor(value);
+      if (parsed) {
+        state[name] = parsed.components;
+        value = parsed.serialized;
+      } else if (typeof value !== "object" || !value || !paintAllowed(state, value))
+        return;
+      state[name + "Style"] = value;
+      state[name + "Paint"] = parsed ? null : value;
+    },
+    /* Queue a path with its shadows. args[16] is the place of a gradient. */
+    queuePath = (state, args, paint, subpaths, fallback) => {
+      if (!queuePathShadows(state, args)) return false;
+      const pattern = patternStates.get(paint),
+        inverse = pattern || !paint ? null : affineInverse(state.transform);
+      if (paint && !paintAllowed(state, paint)) return false;
+      if (pattern) args.push(...patternArguments(state, pattern));
+      else if (paint) args[16] = serializedPaint(paint, inverse);
+      /* A live source canvas can change before a later flush. */
+      return queuePaintCommand(state, {
+        kind: pattern ? 3 : 0,
+        args,
+        fallback: {
+          ...fallback,
+          subpaths,
+          color: args.slice(3, 7),
+          paint: pattern ? null : paint,
+          paintInverse: inverse,
+          globalAlpha: state.globalAlpha,
+          operation: state.globalCompositeOperation,
+          clipRect: [...state.clipRect],
+          clipPaths: [...state.clipPaths],
+        },
+      }) && (!pattern || flushPaintCommands(state));
+    };
 
   class CanvasRenderingContext2D {
     constructor(canvas) {
@@ -2124,29 +2333,13 @@
       return stateFor(this.canvas).fillStyle;
     }
     set fillStyle(value) {
-      if (value instanceof CanvasGradient || value instanceof CanvasPattern) {
-        const state = stateFor(this.canvas);
-        if (!paintAllowed(state, value)) return;
-        state.fillPaint = value;
-        state.fillStyle = value;
-        return;
-      }
-      const parsed = parseColor(value);
-      if (!parsed) return;
-      const state = stateFor(this.canvas);
-      state.fill = parsed.components;
-      state.fillStyle = parsed.serialized;
-      state.fillPaint = null;
+      setPaint(stateFor(this.canvas), "fill", value);
     }
     get strokeStyle() {
       return stateFor(this.canvas).strokeStyle;
     }
     set strokeStyle(value) {
-      const parsed = parseColor(value);
-      if (!parsed) return;
-      const state = stateFor(this.canvas);
-      state.stroke = parsed.components;
-      state.strokeStyle = parsed.serialized;
+      setPaint(stateFor(this.canvas), "stroke", value);
     }
     get shadowColor() {
       return stateFor(this.canvas).shadowColor;
@@ -2195,11 +2388,8 @@
     }
     set globalCompositeOperation(value) {
       value = String(value);
-      if ([
-        "source-over", "source-in", "source-out", "source-atop",
-        "destination-over", "destination-in", "destination-out",
-        "destination-atop", "copy", "xor", "lighter",
-      ].includes(value)) stateFor(this.canvas).globalCompositeOperation = value;
+      if (value in rasterOps)
+        stateFor(this.canvas).globalCompositeOperation = value;
     }
     get lineWidth() {
       return stateFor(this.canvas).lineWidth;
@@ -2207,23 +2397,7 @@
     set lineWidth(value) {
       value = Number(value);
       if (Number.isFinite(value) && value > 0)
-        stateFor(this.canvas).lineWidth = Math.min(16, value);
-    }
-    get lineCap() {
-      return stateFor(this.canvas).lineCap;
-    }
-    set lineCap(value) {
-      value = String(value);
-      if (["butt", "round", "square"].includes(value))
-        stateFor(this.canvas).lineCap = value;
-    }
-    get lineJoin() {
-      return stateFor(this.canvas).lineJoin;
-    }
-    set lineJoin(value) {
-      value = String(value);
-      if (["round", "bevel", "miter"].includes(value))
-        stateFor(this.canvas).lineJoin = value;
+        stateFor(this.canvas).lineWidth = value;
     }
     get miterLimit() {
       return stateFor(this.canvas).miterLimit;
@@ -2237,54 +2411,14 @@
       return stateFor(this.canvas).font;
     }
     set font(value) {
-      value = String(value);
-      if (
-        value.length <= 128 &&
-        /(?:^|\s)(?:[1-9][0-9]*(?:\.[0-9]+)?)px(?:\s|\/|$)/.test(value)
-      )
-        stateFor(this.canvas).font = value;
-    }
-    get textAlign() {
-      return stateFor(this.canvas).textAlign;
-    }
-    set textAlign(value) {
-      value = String(value);
-      if (["start", "end", "left", "right", "center"].includes(value))
-        stateFor(this.canvas).textAlign = value;
-    }
-    get textBaseline() {
-      return stateFor(this.canvas).textBaseline;
-    }
-    set textBaseline(value) {
-      value = String(value);
-      if (
-        ["top", "hanging", "middle", "alphabetic", "ideographic", "bottom"].includes(
-          value,
-        )
-      )
-        stateFor(this.canvas).textBaseline = value;
-    }
-    get direction() {
-      return stateFor(this.canvas).direction;
-    }
-    set direction(value) {
-      value = String(value);
-      if (["ltr", "rtl", "inherit"].includes(value))
-        stateFor(this.canvas).direction = value;
+      const state = stateFor(this.canvas);
+      setFont(state, String(value));
     }
     get imageSmoothingEnabled() {
       return stateFor(this.canvas).imageSmoothingEnabled;
     }
     set imageSmoothingEnabled(value) {
       stateFor(this.canvas).imageSmoothingEnabled = !!value;
-    }
-    get imageSmoothingQuality() {
-      return stateFor(this.canvas).imageSmoothingQuality;
-    }
-    set imageSmoothingQuality(value) {
-      value = String(value);
-      if (["low", "medium", "high"].includes(value))
-        stateFor(this.canvas).imageSmoothingQuality = value;
     }
     save() {
       const state = stateFor(this.canvas);
@@ -2294,6 +2428,7 @@
         fillPaint: state.fillPaint,
         stroke: [...state.stroke],
         strokeStyle: state.strokeStyle,
+        strokePaint: state.strokePaint,
         shadow: [...state.shadow],
         shadowColor: state.shadowColor,
         shadowBlur: state.shadowBlur,
@@ -2306,6 +2441,13 @@
         lineJoin: state.lineJoin,
         miterLimit: state.miterLimit,
         font: state.font,
+        fontSpec: state.fontSpec,
+        letterSpacing: state.letterSpacing,
+        wordSpacing: state.wordSpacing,
+        fontKerning: state.fontKerning,
+        fontStretch: state.fontStretch,
+        fontVariantCaps: state.fontVariantCaps,
+        textRendering: state.textRendering,
         textAlign: state.textAlign,
         textBaseline: state.textBaseline,
         direction: state.direction,
@@ -2341,6 +2483,7 @@
       state.fillPaint = saved.fillPaint;
       state.stroke = saved.stroke;
       state.strokeStyle = saved.strokeStyle;
+      state.strokePaint = saved.strokePaint;
       state.shadow = saved.shadow;
       state.shadowColor = saved.shadowColor;
       state.shadowBlur = saved.shadowBlur;
@@ -2353,6 +2496,13 @@
       state.lineJoin = saved.lineJoin;
       state.miterLimit = saved.miterLimit;
       state.font = saved.font;
+      state.fontSpec = saved.fontSpec;
+      state.letterSpacing = saved.letterSpacing;
+      state.wordSpacing = saved.wordSpacing;
+      state.fontKerning = saved.fontKerning;
+      state.fontStretch = saved.fontStretch;
+      state.fontVariantCaps = saved.fontVariantCaps;
+      state.textRendering = saved.textRendering;
       state.textAlign = saved.textAlign;
       state.textBaseline = saved.textBaseline;
       state.direction = saved.direction;
@@ -2368,10 +2518,11 @@
       const state = stateFor(this.canvas);
       if (!surfaceTarget(state)) return;
       if (!flushRectCommands(state)) return;
-      const target = surfaceTarget(state);
-      if (state.clipPaths.length || state.transform.some(
+      const target = surfaceTarget(state),
+        stored = storedRect(state, +x, +y, +width, +height);
+      if (state.clipPaths.length || (!stored && state.transform.some(
         (value, index) => value !== identityTransform[index],
-      )) {
+      ))) {
         const path = new Path2D();
         path.rect(x, y, width, height);
         const subpaths = this._subpaths(path),
@@ -2385,7 +2536,7 @@
         )) scheduleCanvasCommit(state, dirty);
         return;
       }
-      const rect = normalizedRect(state, x, y, width, height);
+      const rect = normalizedRect(state, ...(stored ?? [x, y, width, height]));
       if (!rect) return;
       if (!__tilefinchCanvasRasterRect(
         target, state.width, state.height, rect.left, rect.top,
@@ -2407,10 +2558,11 @@
         this.fill(path);
         return;
       }
+      const stored = storedRect(state, +x, +y, +width, +height);
       if (
-        replace || state.transform.some(
+        replace || (!stored && state.transform.some(
           (value, index) => value !== identityTransform[index],
-        )
+        ))
       ) {
         const path = new Path2D();
         path.rect(x, y, width, height);
@@ -2418,7 +2570,7 @@
         return;
       }
       const
-        rect = normalizedRect(state, x, y, width, height),
+        rect = normalizedRect(state, ...(stored ?? [x, y, width, height])),
         pixels = rect && ensureSurface(state);
       if (!rect || !pixels) return;
       const red = state.fill[0],
@@ -2605,79 +2757,15 @@
       const flattened = flattenedPath(subpaths),
         dirty = paintDamage(state,
           canvasDirtyBounds(state, subpaths, 1 + shadowPadding(state))),
-        evenOdd = fillRule === "evenodd",
-        paintInverse = state.fillPaint instanceof CanvasGradient &&
-          state.transform.some((number, at) => number !== identityTransform[at])
-          ? affineInverse(state.transform) : null;
-      if (state.fillPaint instanceof CanvasPattern) {
-        if (!paintAllowed(state, state.fillPaint)) return;
-        if (!flushPaintCommands(state)) return;
-        if (state.originClean === false || replacesClip(state)) {
-          /* A tainted canvas's pattern fill runs natively, pixel for pixel
-             as the loop below; the pattern's pixels never reach script. */
-          const target = ensureSurface(state),
-            pattern = patternStates.get(state.fillPaint);
-          if (!target || !pattern) return;
-          const source = pattern.state.width && pattern.state.height
-            ? patternSource(pattern) : null;
-          if (!rasterPattern(
-            target, state.width, state.height, flattened, evenOdd,
-            state.globalAlpha,
-            rasterOperation(state),
-            new Float64Array(state.clipRect), serializedClips(state),
-            source, patternParameters(pattern),
-          )) return;
-          scheduleCanvasCommit(state, dirty);
-          return;
-        }
-        let left = state.width, top = state.height, right = 0, bottom = 0;
-        for (const points of subpaths)
-          for (const point of points) {
-            left = Math.min(left, Math.floor(point.x));
-            top = Math.min(top, Math.floor(point.y));
-            right = Math.max(right, Math.ceil(point.x));
-            bottom = Math.max(bottom, Math.ceil(point.y));
-          }
-        left = Math.max(left, state.clipRect[0]);
-        top = Math.max(top, state.clipRect[1]);
-        right = Math.min(right, state.clipRect[2]);
-        bottom = Math.min(bottom, state.clipRect[3]);
-        for (let y = top; y < bottom; y++)
-          for (let x = left; x < right; x++)
-            if (pointInSubpaths(subpaths, x + 0.5, y + 0.5, fillRule === "evenodd"))
-              blendPixel(
-                state, x, y,
-                state.fillPaint
-                  ? paintColorAt(state.fillPaint, x + 0.5, y + 0.5)
-                  : state.fill,
-              );
-      } else {
-        const args = [
-          flattened, true, evenOdd, ...state.fill, state.globalAlpha,
-          rasterOperation(state),
-          1, 0, 0, 10, new Float64Array(), 0,
-          new Float64Array(state.clipRect), serializedPaint(state.fillPaint, paintInverse),
-          serializedClips(state),
-        ];
-        if (!queuePathShadows(state, args)) return;
-        if (!queuePaintCommand(state, {
-          kind: 0,
-          args,
-          fallback: {
-            fill: true,
-            evenOdd,
-            subpaths,
-            color: [...state.fill],
-            paint: state.fillPaint,
-            paintInverse,
-            globalAlpha: state.globalAlpha,
-            operation: state.globalCompositeOperation,
-            clipRect: [...state.clipRect],
-            clipPaths: [...state.clipPaths],
-          },
-        })) return;
-      }
-      scheduleCanvasCommit(state, dirty);
+        evenOdd = fillRule === "evenodd";
+      if (queuePath(state, [
+        flattened, true, evenOdd, ...state.fill, state.globalAlpha,
+        rasterOperation(state),
+        1, 0, 0, 10, new Float64Array(), 0,
+        new Float64Array(state.clipRect), new Float64Array(),
+        serializedClips(state),
+      ], state.fillPaint, subpaths, { fill: true, evenOdd }))
+        scheduleCanvasCommit(state, dirty);
     }
     stroke(path) {
       const state = stateFor(this.canvas),
@@ -2701,22 +2789,8 @@
         new Float64Array(state.clipRect), new Float64Array(),
         serializedClips(state),
       ];
-      if (!queuePathShadows(state, args)) return;
-      if (!queuePaintCommand(state, {
-        kind: 0,
-        args,
-        fallback: {
-          fill: false,
-          subpaths,
-          color: [...state.stroke],
-          paint: null,
-          globalAlpha: state.globalAlpha,
-          operation: state.globalCompositeOperation,
-          lineWidth,
-          clipRect: [...state.clipRect],
-          clipPaths: [...state.clipPaths],
-        },
-      })) return;
+      if (!queuePath(state, args, state.strokePaint, subpaths,
+        { fill: false, lineWidth })) return;
       const strokePadding = lineWidth / 2 *
         (state.lineJoin === "miter" ? state.miterLimit : 1) + 1 +
         shadowPadding(state);
@@ -2797,15 +2871,17 @@
         x = Number(path ? xOrY : pathOrX),
         y = Number(path ? yOrRule : xOrY),
         fillRule = String(path ? maybeRule || "nonzero" : yOrRule || "nonzero");
-      return pointInSubpaths(this._subpaths(path), x, y, fillRule === "evenodd", true);
+      const { scaleX, scaleY } = stateFor(this.canvas);
+      return pointInSubpaths(this._subpaths(path), x * scaleX, y * scaleY,
+        fillRule === "evenodd", true);
     }
     isPointInStroke(pathOrX, xOrY, maybeY) {
       const path = pathOrX instanceof Path2D ? pathOrX : null,
-        point = {
-          x: Number(path ? xOrY : pathOrX),
-          y: Number(path ? maybeY : xOrY),
-        },
         state = stateFor(this.canvas),
+        point = {
+          x: Number(path ? xOrY : pathOrX) * state.scaleX,
+          y: Number(path ? maybeY : xOrY) * state.scaleY,
+        },
         scale = transformedLineScale(state),
         radius = state.lineWidth * scale / 2,
         dash = state.lineDash.map((value) => value * scale),
@@ -2866,12 +2942,15 @@
       if (Number.isFinite(value)) stateFor(this.canvas).lineDashOffset = value;
     }
     getTransform() {
-      return new DOMMatrix(stateFor(this.canvas).transform);
+      const state = stateFor(this.canvas), { scaleX, scaleY } = state;
+      return new DOMMatrix(state.scaled
+        ? storedMatrix({ scaleX: 1 / scaleX, scaleY: 1 / scaleY }, state.transform)
+        : state.transform);
     }
     setTransform(a, b, c, d, e, f) {
       const state = stateFor(this.canvas);
       if (arguments.length === 0 || (arguments.length === 1 && (a === undefined || a === null))) {
-        state.transform = [1, 0, 0, 1, 0, 0];
+        state.transform = storedMatrix(state, identityTransform);
         return;
       }
       if (typeof a === "object") {
@@ -2895,165 +2974,75 @@
           matrix.e,
           matrix.f,
         ];
-        if (values.every(Number.isFinite)) state.transform = values;
+        if (values.every(Number.isFinite))
+          state.transform = storedMatrix(state, values);
         return;
       }
       const values = [a, b, c, d, e, f].map(Number);
-      if (values.every(Number.isFinite)) state.transform = values;
+      if (values.every(Number.isFinite))
+        state.transform = storedMatrix(state, values);
     }
     resetTransform() {
-      stateFor(this.canvas).transform = [1, 0, 0, 1, 0, 0];
+      const state = stateFor(this.canvas);
+      state.transform = storedMatrix(state, identityTransform);
     }
     transform(a, b, c, d, e, f) {
-      const values = [Number(a), Number(b), Number(c), Number(d), Number(e), Number(f)];
-      if (!values.every(Number.isFinite)) return;
-      const state = stateFor(this.canvas),
-        result = new DOMMatrix(state.transform).multiply(values);
+      a = Number(a); b = Number(b); c = Number(c);
+      d = Number(d); e = Number(e); f = Number(f);
+      if (!Number.isFinite(a) || !Number.isFinite(b) || !Number.isFinite(c) ||
+          !Number.isFinite(d) || !Number.isFinite(e) || !Number.isFinite(f)) return;
+      const state = stateFor(this.canvas), m = state.transform;
       state.transform = [
-        result.a,
-        result.b,
-        result.c,
-        result.d,
-        result.e,
-        result.f,
+        m[0] * a + m[2] * b,
+        m[1] * a + m[3] * b,
+        m[0] * c + m[2] * d,
+        m[1] * c + m[3] * d,
+        m[0] * e + m[2] * f + m[4],
+        m[1] * e + m[3] * f + m[5],
       ];
     }
     translate(x, y) {
-      this.transform(1, 0, 0, 1, Number(x), Number(y));
+      x = Number(x); y = Number(y);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+      const state = stateFor(this.canvas), m = state.transform;
+      state.transform = [
+        m[0], m[1], m[2], m[3],
+        m[0] * x + m[2] * y + m[4],
+        m[1] * x + m[3] * y + m[5],
+      ];
     }
     scale(x, y) {
-      this.transform(Number(x), 0, 0, Number(y), 0, 0);
+      x = Number(x); y = Number(y);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+      const state = stateFor(this.canvas), m = state.transform;
+      state.transform = [
+        m[0] * x, m[1] * x,
+        m[2] * y, m[3] * y,
+        m[4], m[5],
+      ];
     }
     rotate(angle) {
-      const cosine = Math.cos(Number(angle)),
-        sine = Math.sin(Number(angle));
-      this.transform(cosine, sine, -sine, cosine, 0, 0);
+      angle = Number(angle);
+      if (!Number.isFinite(angle)) return;
+      const cosine = Math.cos(angle), sine = Math.sin(angle);
+      const state = stateFor(this.canvas), m = state.transform;
+      state.transform = [
+        m[0] * cosine + m[2] * sine,
+        m[1] * cosine + m[3] * sine,
+        m[2] * cosine - m[0] * sine,
+        m[3] * cosine - m[1] * sine,
+        m[4], m[5],
+      ];
     }
     measureText(text) {
-      text = String(text);
-      const state = stateFor(this.canvas),
-        spec = canvasFontSpec(state.font, this.canvas),
-        native = __tilefinchCanvasMeasureText(
-          text.slice(0, 1024), spec.size, spec.family, spec.bold, spec.italic,
-        ),
-        width = Number(native?.width ?? text.length * spec.size * 0.6),
-        ascent = Number(native?.ascent ?? spec.size * 0.8),
-        descent = Number(native?.descent ?? spec.size * 0.2);
-      return {
-        width,
-        actualBoundingBoxLeft: 0,
-        actualBoundingBoxRight: width,
-        actualBoundingBoxAscent: ascent,
-        actualBoundingBoxDescent: descent,
-        fontBoundingBoxAscent: ascent,
-        fontBoundingBoxDescent: descent,
-      };
+      return new TextMetrics(stateFor(this.canvas), String(text)
+        .slice(0, 1024).replace(/[\t\n\f\r]/g, " "));
     }
     fillText(text, x, y, maximumWidth = undefined) {
-      text = String(text).slice(0, 256);
-      const state = stateFor(this.canvas),
-        metrics = this.measureText(text),
-        spec = canvasFontSpec(state.font, this.canvas),
-        limit =
-          maximumWidth === undefined
-            ? metrics.width
-            : Math.max(0, Number(maximumWidth)),
-        scale = metrics.width > limit && metrics.width > 0
-          ? limit / metrics.width : 1,
-        pixels = ensureSurface(state);
-      if (!pixels || !Number.isFinite(limit) || limit <= 0) return;
-      if ((state.rectCommands.length || state.imageCommands.length) &&
-          !flushRectCommands(state)) return;
-      x = Number(x);
-      y = Number(y);
-      const alignRight = state.textAlign === "right" ||
-        (state.textAlign === "end" && state.direction !== "rtl") ||
-        (state.textAlign === "start" && state.direction === "rtl");
-      if (state.textAlign === "center") x -= Math.min(metrics.width, limit) / 2;
-      else if (alignRight)
-        x -= Math.min(metrics.width, limit);
-      if (state.textBaseline === "top") y += metrics.actualBoundingBoxAscent;
-      else if (state.textBaseline === "hanging")
-        y += metrics.actualBoundingBoxAscent * 0.8;
-      else if (state.textBaseline === "middle")
-        y += (metrics.actualBoundingBoxAscent - metrics.actualBoundingBoxDescent) / 2;
-      else if (["bottom", "ideographic"].includes(state.textBaseline))
-        y -= metrics.actualBoundingBoxDescent;
-      if (state.fillPaint && !paintAllowed(state, state.fillPaint)) return;
-      /* On a tainted canvas a pattern's colour is sampled natively. */
-      const pattern = state.originClean === false &&
-          state.fillPaint instanceof CanvasPattern
-          ? patternStates.get(state.fillPaint) : null,
-        color = pattern ? [0, 0, 0, 0] : state.fillPaint
-          ? paintColorAt(state.fillPaint, x, y) : state.fill,
-        textWidth = Math.min(metrics.width, limit),
-        dirty = canvasDirtyBounds(state, [[
-          transformPoint(state, x, y - metrics.actualBoundingBoxAscent),
-          transformPoint(state, x + textWidth, y - metrics.actualBoundingBoxAscent),
-          transformPoint(state, x + textWidth, y + metrics.actualBoundingBoxDescent),
-          transformPoint(state, x, y + metrics.actualBoundingBoxDescent),
-        ]], 1 + shadowPadding(state)),
-        args = [
-          text, x, y, spec.size, spec.family, spec.bold, spec.italic,
-          ...color, state.globalAlpha,
-          rasterOperation(state),
-          false, 0, new Float64Array(state.transform),
-          new Float64Array(state.clipRect), scale, serializedClips(state),
-        ];
-      if (queueTextShadows(state, args) &&
-          queuePaintCommand(state, pattern ? {
-            kind: 2,
-            args: [...args,
-              pattern.state.width && pattern.state.height
-                ? patternSource(pattern) : null,
-              patternParameters(pattern, x, y)],
-          } : { kind: 1, args }))
-        scheduleCanvasCommit(state, paintDamage(state, dirty));
+      drawText(stateFor(this.canvas), text, x, y, maximumWidth, false);
     }
     strokeText(text, x, y, maximumWidth = undefined) {
-      text = String(text).slice(0, 256);
-      const state = stateFor(this.canvas),
-        metrics = this.measureText(text),
-        spec = canvasFontSpec(state.font, this.canvas),
-        limit = maximumWidth === undefined
-          ? metrics.width : Math.max(0, Number(maximumWidth)),
-        scale = metrics.width > limit && metrics.width > 0
-          ? limit / metrics.width : 1,
-        pixels = ensureSurface(state);
-      if (!pixels || !Number.isFinite(limit) || limit <= 0) return;
-      if ((state.rectCommands.length || state.imageCommands.length) &&
-          !flushRectCommands(state)) return;
-      x = Number(x); y = Number(y);
-      const alignRight = state.textAlign === "right" ||
-        (state.textAlign === "end" && state.direction !== "rtl") ||
-        (state.textAlign === "start" && state.direction === "rtl");
-      if (state.textAlign === "center") x -= Math.min(metrics.width, limit) / 2;
-      else if (alignRight)
-        x -= Math.min(metrics.width, limit);
-      if (state.textBaseline === "top") y += metrics.actualBoundingBoxAscent;
-      else if (state.textBaseline === "hanging")
-        y += metrics.actualBoundingBoxAscent * 0.8;
-      else if (state.textBaseline === "middle")
-        y += (metrics.actualBoundingBoxAscent - metrics.actualBoundingBoxDescent) / 2;
-      else if (["bottom", "ideographic"].includes(state.textBaseline))
-        y -= metrics.actualBoundingBoxDescent;
-      const textWidth = Math.min(metrics.width, limit),
-        dirty = canvasDirtyBounds(state, [[
-          transformPoint(state, x, y - metrics.actualBoundingBoxAscent),
-          transformPoint(state, x + textWidth, y - metrics.actualBoundingBoxAscent),
-          transformPoint(state, x + textWidth, y + metrics.actualBoundingBoxDescent),
-          transformPoint(state, x, y + metrics.actualBoundingBoxDescent),
-        ]], Math.min(16, state.lineWidth) / 2 + 1 + shadowPadding(state));
-      const args = [
-        text, x, y, spec.size, spec.family, spec.bold, spec.italic,
-        ...state.stroke, state.globalAlpha,
-        rasterOperation(state),
-        true, state.lineWidth, new Float64Array(state.transform),
-        new Float64Array(state.clipRect), scale, serializedClips(state),
-      ];
-      if (queueTextShadows(state, args) &&
-          queuePaintCommand(state, { kind: 1, args }))
-        scheduleCanvasCommit(state, paintDamage(state, dirty));
+      drawText(stateFor(this.canvas), text, x, y, maximumWidth, true);
     }
     /* Web IDL length 3: the shortest overload (image, dx, dy). */
     drawImage(source, first, second) {
@@ -3176,10 +3165,12 @@
         imageArgsControl.source += imageConvertStart - imageSourceStart;
       }
       //#endif
+      const sourceScaleX = sourceCanvas?.scaleX ?? 1,
+        sourceScaleY = sourceCanvas?.scaleY ?? 1;
       let sx = 0,
         sy = 0,
-        sw = sourceWidth,
-        sh = sourceHeight,
+        sw = sourceCanvas ? sourceCanvas.logicalWidth : sourceWidth,
+        sh = sourceCanvas ? sourceCanvas.logicalHeight : sourceHeight,
         dx,
         dy,
         dw,
@@ -3247,7 +3238,14 @@
           : sourceCanvas === target
             ? currentSourcePixels.slice() : currentSourcePixels,
         targetPixels = ensureSurface(target),
-        dirty = imageDamage(target, dx, dy, dw, dh);
+        dirty = imageDamage(target, dx, dy, dw, dh),
+        stored = storedRect(target, dx, dy, dw, dh),
+        transform = stored ? identityTransform : target.transform;
+      if (stored) [dx, dy, dw, dh] = stored;
+      sx *= sourceScaleX;
+      sy *= sourceScaleY;
+      sw *= sourceScaleX;
+      sh *= sourceScaleY;
       if (!targetPixels || !retainedSourcePixels || !sw || !sh || !dw || !dh)
         return;
       const operation = rasterOperation(target),
@@ -3255,8 +3253,10 @@
           ? 0 : retainedSourcePixels.byteLength;
       /* An opted-in image source can be larger than the destination and
          the batch retention cap. Draw it immediately after older commands,
-         just like a draw with a path clip. */
-      if (!target.clipPaths.length && retainedBytes <= pixelByteLimit) {
+         just like a draw with a path clip. So is an unclean bitmap, whose
+         store close() gives back before a queued draw would read it. */
+      if (!target.clipPaths.length && retainedBytes <= pixelByteLimit &&
+          (sourceClean || !(source instanceof ImageBitmap))) {
         if (target.imageCommands.length >= imageBatchLimit &&
             !flushImageCommands(target))
           return;
@@ -3275,7 +3275,7 @@
           smooth: target.imageSmoothingEnabled,
           globalAlpha: target.globalAlpha,
           operation,
-          transform: [...target.transform],
+          transform,
           clip: [...target.clipRect],
         });
         target.imageCommandBytes += sourceBytes;
@@ -3291,7 +3291,7 @@
         retainedSourcePixels, sourceWidth, sourceHeight,
         sx, sy, sw, sh, dx, dy, dw, dh,
         target.imageSmoothingEnabled, target.globalAlpha, operation,
-        new Float64Array(target.transform), new Float64Array(target.clipRect),
+        new Float64Array(transform), new Float64Array(target.clipRect),
         serializedClips(target),
       )) {
         //#if TEST_PROBES
@@ -3383,18 +3383,19 @@
         source = state.pixels;
       if (!source) return output;
       if (!flushRectCommands(state)) return output;
+      const { scaleX, scaleY } = state;
+      if (resample(output.data, size.width, size.height, state,
+        x * scaleX, y * scaleY, size.width * scaleX, size.height * scaleY))
+        return output;
       for (let row = 0; row < size.height; row++) {
-        const sourceY = y + row;
+        const sourceY = Math.floor((y + row + 0.5) * scaleY);
         if (sourceY < 0 || sourceY >= state.height) continue;
         for (let column = 0; column < size.width; column++) {
-          const sourceX = x + column;
+          const sourceX = Math.floor((x + column + 0.5) * scaleX);
           if (sourceX < 0 || sourceX >= state.width) continue;
           const from = (sourceY * state.width + sourceX) * 4,
             to = (row * size.width + column) * 4;
-          output.data[to] = source[from];
-          output.data[to + 1] = source[from + 1];
-          output.data[to + 2] = source[from + 2];
-          output.data[to + 3] = source[from + 3];
+          for (let c = 0; c < 4; c++) output.data[to + c] = source[from + c];
         }
       }
       return output;
@@ -3438,28 +3439,30 @@
         sourceRight = Math.min(
           imageData.width,
           dirtyX + dirtyWidth,
-          state.width - x,
+          state.logicalWidth - x,
         ),
         sourceBottom = Math.min(
           imageData.height,
           dirtyY + dirtyHeight,
-          state.height - y,
+          state.logicalHeight - y,
         ),
         copyWidth = sourceRight - sourceLeft,
         copyHeight = sourceBottom - sourceTop;
       if (copyWidth <= 0 || copyHeight <= 0) return;
-      if (typeof target === "number") {
-        /* Into a tainted canvas's store: a raw copy (operation 0). */
+      if (typeof target === "number" || state.scaled) {
+        /* Into a tainted canvas's store, or one stored smaller: a raw copy
+           (operation 0). */
+        const { scaleX, scaleY } = state;
         if (!__tilefinchCanvasRasterImage(
           target, state.width, state.height, imageData.data,
           imageData.width, imageData.height, sourceLeft, sourceTop,
-          copyWidth, copyHeight, x + sourceLeft, y + sourceTop, copyWidth,
-          copyHeight, false, 1, state.opaque ? 16 : 0, new Float64Array(identityTransform),
+          copyWidth, copyHeight, (x + sourceLeft) * scaleX,
+          (y + sourceTop) * scaleY, copyWidth * scaleX, copyHeight * scaleY,
+          state.scaled, 1, state.opaque ? 16 : 0, new Float64Array(identityTransform),
           new Float64Array([0, 0, state.width, state.height]),
           new Float64Array(0),
         )) return;
-        scheduleCanvasCommit(state, normalizedRect(
-          state, x + sourceLeft, y + sourceTop, copyWidth, copyHeight));
+        markCanvasFull(state);
         return;
       }
       const rowBytes = copyWidth * 4;
@@ -3489,10 +3492,47 @@
         markCanvasFull(state);
       }
     }
+    isContextLost() {
+      return false;
+    }
     getContextAttributes() {
       return { alpha: !stateFor(this.canvas).opaque, colorSpace: "srgb", willReadFrequently: false };
     }
   }
+
+  const contextAttribute = (name, get, set) =>
+    defineProperty(CanvasRenderingContext2D.prototype, name, {
+      __proto__: null, configurable: true, enumerable: true, get, set,
+    });
+  for (const [name, values] of [
+    ["lineCap", "butt round square"],
+    ["lineJoin", "round bevel miter"],
+    ["textAlign", "start end left right center"],
+    ["textBaseline", "top hanging middle alphabetic ideographic bottom"],
+    ["direction", "ltr rtl inherit"],
+    ["imageSmoothingQuality", "low medium high"],
+    ["fontKerning", "auto normal none"],
+    ["fontStretch", "ultra-condensed extra-condensed condensed semi-condensed " +
+      "normal semi-expanded expanded extra-expanded ultra-expanded"],
+    ["fontVariantCaps", "normal small-caps all-small-caps petite-caps " +
+      "all-petite-caps unicase titling-caps"],
+    ["textRendering", "auto optimizeSpeed optimizeLegibility geometricPrecision"],
+  ]) {
+    const allowed = values.split(" ");
+    contextAttribute(name, function() {
+      return stateFor(this.canvas)[name];
+    }, function(value) {
+      value = String(value);
+      if (allowed.includes(value)) stateFor(this.canvas)[name] = value;
+    });
+  }
+  for (const name of ["letterSpacing", "wordSpacing"])
+    contextAttribute(name, function() {
+      return stateFor(this.canvas)[name].join("");
+    }, function(value) {
+      const spacing = parseSpacing(String(value));
+      if (spacing) stateFor(this.canvas)[name] = spacing;
+    });
 
   const uint32Bytes = (value) =>
       new Uint8Array([
@@ -3523,23 +3563,30 @@
       flushRectCommands(state);
       return state;
     },
+    /* A canvas's pixels at the size the page gave it, or as stored while
+       memory has no room for the copies an encoding makes. */
+    readbackPixels = (state) => {
+      const { logicalWidth: width, logicalHeight: height } = state,
+        bytes = width * height * 4;
+      if (state.scaled && bytes <= imageBitmapMaxBytes && bytes * 4 <= canvasLimit(5)) {
+        const pixels = new Uint8ClampedArray(bytes);
+        if (!state.pixels || resample(pixels, width, height, state,
+          0, 0, state.width, state.height)) return { width, height, pixels };
+      }
+      return state;
+    },
     encodeCanvasPNG = (canvas) => {
       if (typeof pngChecksum !== "function") return new Uint8Array();
       const state = canvasReadbackState(canvas);
       if (!state || state.originClean === false ||
           !canvasElementOriginClean(canvas)) return new Uint8Array();
       if (state.width === 0 || state.height === 0) return new Uint8Array();
-      const pixels =
-          state.pixels ||
-          new Uint8ClampedArray(state.width * state.height * 4),
-        raw = new Uint8Array(state.height * (state.width * 4 + 1));
-      for (let row = 0; row < state.height; row++)
+      const { width, height, pixels } = readbackPixels(state),
+        raw = new Uint8Array(height * (width * 4 + 1));
+      if (pixels) for (let row = 0; row < height; row++)
         raw.set(
-          pixels.subarray(
-            row * state.width * 4,
-            (row + 1) * state.width * 4,
-          ),
-          row * (state.width * 4 + 1) + 1,
+          pixels.subarray(row * width * 4, (row + 1) * width * 4),
+          row * (width * 4 + 1) + 1,
         );
       const deflateParts = [new Uint8Array([0x78, 0x01])];
       for (let offset = 0; offset < raw.length; offset += 65535) {
@@ -3566,8 +3613,8 @@
         offset += part.length;
       }
       const header = new Uint8Array(13);
-      header.set(uint32Bytes(state.width), 0);
-      header.set(uint32Bytes(state.height), 4);
+      header.set(uint32Bytes(width), 0);
+      header.set(uint32Bytes(height), 4);
       header.set([8, 6, 0, 0, 0], 8);
       const parts = [
           new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
@@ -3675,21 +3722,14 @@
         return;
       }
       const encoded = encodeCanvasPNG(this);
-      callback(
-        encoded.byteLength > 256 * 1024
-          ? null
-          : new Blob([encoded], { type: "image/png" }),
-      );
+      callback(encoded.byteLength ? new Blob([encoded], { type: "image/png" }) : null);
     }, 0);
   };
   // Reuse a detached canvas's single backing store, including native taint
-  // tracking. Never admit an oversized bitmap and silently rescale it.
+  // tracking.
   const offscreenSize = (width, height) => {
     if (!Number.isFinite(width) || !Number.isFinite(height) || width < 0 || height < 0)
       throw new TypeError("Invalid canvas dimensions");
-    if (width > maximumDrawingWidth || height > maximumDrawingHeight ||
-        width * height > pixelLimit)
-      throw new DOMException("Canvas limit reached", "QuotaExceededError");
   };
   let offscreenConstructor;
   defineProperty(globalThis, "OffscreenCanvas", {
@@ -3767,7 +3807,7 @@
             if (!state.width || !state.height)
               throw new DOMException("Empty canvas", "IndexSizeError");
             const bytes = encodeCanvasPNG(backing);
-            if (!bytes.length || bytes.length > 256 * 1024)
+            if (!bytes.length)
               throw new DOMException("PNG limit reached", "EncodingError");
             resolve(new Blob([bytes], {type:"image/png"}));
           });
@@ -3793,8 +3833,7 @@
     }
   });
   publish("__tilefinchCanvasDimension", (node, name) => {
-    const size = dimensions(node);
-    return name === "width" ? size.width : size.height;
+    return dimensions(node)[name];
   });
   publish("__tilefinchSetCanvasDimension", (node, name, value) =>
     node.setAttribute(name, String(Number(value) >>> 0)));
@@ -3844,10 +3883,8 @@
     const candidates = [];
     if (root instanceof HTMLCanvasElement) candidates.push(root);
     if (typeof root?.querySelectorAll === "function") {
-      for (const canvas of root.querySelectorAll("canvas")) {
-        if (candidates.length >= 8) break;
+      for (const canvas of root.querySelectorAll("canvas"))
         candidates.push(canvas);
-      }
     }
     for (const canvas of candidates) {
       if (contextKinds.get(canvas) === "webgl") {

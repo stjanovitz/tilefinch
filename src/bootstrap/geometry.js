@@ -278,8 +278,8 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
         needsFlowFallback &&
         (element === document.documentElement || element === document.body)
       ) {
-        x = 0;
-        y = 0;
+        x = -(globalThis.scrollX || 0);
+        y = -(globalThis.scrollY || 0);
         if (width <= 0) width = innerWidth;
         if (height <= 0)
           height =

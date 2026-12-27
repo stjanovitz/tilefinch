@@ -559,6 +559,51 @@ const cases = {
       return after && next === 3;
     });
   },
+  async exactStoreReadsSkipEnumeration() {
+    return await withDatabase(async db => {
+      const tx = db.transaction('out', 'readwrite'), done = finishedTransaction(tx),
+        store = tx.objectStore('out'), range = IDBKeyRange.only(0);
+      for (let i = 0; i < 37; i++) store.put({i}, i);
+      // Count visits to the full store without relying on a timing threshold.
+      const values = Map.prototype.values;
+      let scans = 0;
+      __tilefinchTestBrowserPatch(Map.prototype, 'values', function () {
+        if (this.size === 37) scans++;
+        return values.call(this);
+      });
+      try {
+        const [hit, keys, missing, one, count] = await Promise.all([
+          request(store.getAll(0, 0)), request(store.getAllKeys(range, 1)),
+          request(store.getAll(37)), request(store.get(IDBKeyRange.bound(2, 2))),
+          request(store.count(range)), done
+        ]);
+        return !scans && hit.length === 1 && hit[0].i === 0 &&
+          keys.length === 1 && keys[0] === 0 && !missing.length &&
+          one.i === 2 && count === 1;
+      } finally { __tilefinchTestBrowserPatch(Map.prototype, 'values', values); }
+    });
+  },
+  async exactStoreReadsPreserveKeysAndRanges() {
+    return await withDatabase(async db => {
+      const tx = db.transaction(['out', 'inline'], 'readwrite'),
+        done = finishedTransaction(tx), out = tx.objectStore('out'),
+        key = ['x', new Date(9)], range = IDBKeyRange.only(key);
+      out.put({x: 1}, key);
+      const first = request(out.getAllKeys(key));
+      key[1].setTime(8);
+      range.lower[1].setTime(7);
+      const [keys, rows, both, indexKeys, all] = await Promise.all([
+        first, request(out.getAll(range)), request(out.getAllKeys(IDBKeyRange.bound(1, 3))),
+        request(tx.objectStore('inline').index('color').getAllKeys(IDBKeyRange.only('a'))),
+        request(out.getAll(null)), done
+      ]);
+      keys[0][1].setTime(6);
+      rows[0].x = 2;
+      const check = db.transaction('out').objectStore('out');
+      return both.join() === '1,3' && indexKeys.join() === '1,2' &&
+        all.length === 3 && (await request(check.get(['x', new Date(9)]))).x === 1;
+    });
+  },
   async rejectsNegativeCountsBeforeQueuing() {
     return await withDatabase(db => {
       const s = db.transaction('inline').objectStore('inline');
@@ -688,13 +733,14 @@ const cases = {
     }
   },
   /* Requests queue on IndexedDB's own task queue, not one page timer slot
-     each: a bulk write well past the timer table's 128 entries commits,
-     even while the page's own timers fill that table. */
+     each: a bulk write commits even while the page's own timers have
+     taken every slot the page's memory allows. */
   async manyRequestsInOneTaskSucceed() {
     return await withDatabase(async db => {
       const ids = [];
       let id;
-      while ((id = setTimeout(() => {}, 1e9))) ids.push(id);
+      const idle = () => {};
+      while ((id = setTimeout(idle, 1e9))) ids.push(id);
       try {
         const tx = db.transaction('out', 'readwrite'), done = finishedTransaction(tx),
           store = tx.objectStore('out');

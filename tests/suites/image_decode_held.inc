@@ -103,6 +103,86 @@ static int test_large_picture_decoded_once_per_pass(Budget *budget)
     return 0;
 }
 
+static bool interrupt_photo_prefetch(void *context, const char *phase,
+                                     size_t units, unsigned boundary)
+{
+    if ((boundary & TILEFINCH_COOPERATE_RENDER_INPUT)
+        && !strcmp(phase, "render-idle-input") && units == 1) {
+        *(bool *) context = true;
+        return false;
+    }
+    return true;
+}
+
+/* A preview and its replacement fit separately, not together. Alternating
+   their draw commands across tiles must not decode both for every tile. */
+static int test_layered_photo_decode(Budget *budget)
+{
+    static HeldPaint paint;
+    CHECK(held_paint_init(&paint, budget, 480, 270, 480, 270, 24));
+    CHECK(held_paint_render(&paint));
+    static uint16_t expected[HELD_FRAME_WIDTH * HELD_FRAME_HEIGHT];
+    memcpy(expected, paint.frame, sizeof(expected));
+    tile_cache_destroy(&paint.cache);
+    Bytes small = jpeg_synthetic(160, 90, 3, 85);
+    ImageResource preview = {
+        .encoded = small.data, .encoded_length = small.length,
+        .width = 160, .height = 90, .source_width = 160, .source_height = 90
+    };
+    DrawCommand layers[] = {paint.command, paint.command};
+    layers[0].image = &preview;
+    layers[0].image_fit = LAYOUT_IMAGE_FIT_COVER;
+    paint.layout.commands = layers;
+    paint.layout.count = 2;
+    CHECK(tile_cache_init(&paint.cache, budget, &paint.layout, 24));
+    tile_cache_hold_decodes(&paint.cache, true);
+    CHECK(tile_cache_set_frame(&paint.cache, paint.frame, HELD_FRAME_WIDTH * HELD_FRAME_HEIGHT));
+    CHECK(held_paint_render(&paint) && !memcmp(expected, paint.frame, sizeof(expected)));
+    CHECK(paint.cache.decoded_image_builds == 2 && !paint.cache.held_image.valid);
+    CHECK(paint.cache.decoded_images[0].valid
+          && paint.cache.decoded_images[0].width == preview.width
+          && paint.cache.decoded_image_cache_bytes == paint.cache.decoded_images[0].bytes);
+    CHECK(held_paint_render(&paint) && paint.cache.decoded_image_builds == 3);
+    /* Interrupt the next row after a single tile, finish and reverse.
+       Neither cancellation nor resumption may keep
+       the borrowed decode, move the screen early or change the result. */
+    tile_cache_destroy(&paint.cache);
+    layers[0].y = layers[1].y = 384;
+    paint.layout.height = 384 + HELD_FRAME_HEIGHT;
+    /* Reference the same scroll position, including its scroll thumb,
+       with no held decode or paint-ahead. */
+    CHECK(tile_cache_init(&paint.cache, budget, &paint.layout, 24));
+    CHECK(tile_cache_set_frame(&paint.cache, paint.frame, HELD_FRAME_WIDTH * HELD_FRAME_HEIGHT));
+    CHECK(tile_cache_render_frame(&paint.cache, 384, HELD_FRAME_WIDTH, HELD_FRAME_HEIGHT, NULL));
+    memcpy(expected, paint.frame, sizeof(expected));
+    tile_cache_destroy(&paint.cache);
+    CHECK(tile_cache_init(&paint.cache, budget, &paint.layout, 24));
+    tile_cache_hold_decodes(&paint.cache, true);
+    CHECK(tile_cache_set_frame(&paint.cache, paint.frame, HELD_FRAME_WIDTH * HELD_FRAME_HEIGHT));
+    CHECK(held_paint_render(&paint));
+    static uint16_t top[HELD_FRAME_WIDTH * HELD_FRAME_HEIGHT];
+    memcpy(top, paint.frame, sizeof(top));
+    tile_cache_schedule_prefetch_row(&paint.cache, 384, HELD_FRAME_WIDTH);
+    bool interrupted = false;
+    TilefinchPlatformServices services = {
+        .context = &interrupted, .cooperate_at = interrupt_photo_prefetch
+    };
+    tilefinch_platform_set_services(&services);
+    bool pending = tile_cache_run_idle_work(&paint.cache, 1000000, 8);
+    tilefinch_platform_set_services(NULL);
+    CHECK(pending && interrupted && !paint.cache.held_image.valid
+          && !memcmp(top, paint.frame, sizeof(top)));
+    tile_cache_cancel_idle_work(&paint.cache);
+    CHECK(tile_cache_render_frame(&paint.cache, 384, HELD_FRAME_WIDTH, HELD_FRAME_HEIGHT, NULL)
+          && !paint.cache.held_image.valid && !memcmp(expected, paint.frame, sizeof(expected)));
+    CHECK(tile_cache_render_frame(&paint.cache, 0, HELD_FRAME_WIDTH, HELD_FRAME_HEIGHT, NULL)
+          && !memcmp(top, paint.frame, sizeof(top)));
+    held_paint_destroy(&paint);
+    free(small.data);
+    CHECK(budget->current == 0);
+    return 0;
+}
+
 static size_t held_reclaim_hook(void *opaque, size_t needed)
 {
     (void) needed;

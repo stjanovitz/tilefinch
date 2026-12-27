@@ -41,7 +41,7 @@ if(PSP_BROWSER_VENDOR_DIR AND EXISTS "${PSP_BROWSER_VENDOR_DIR}/freetype/CMakeLi
     add_subdirectory("${PSP_BROWSER_VENDOR_DIR}/freetype"
                      "${CMAKE_BINARY_DIR}/_deps/freetype-build" EXCLUDE_FROM_ALL)
 else()
-    FetchContent_Declare(
+    tilefinch_fetch_archive(
         freetype
         URL
             https://download.savannah.gnu.org/releases/freetype/freetype-2.14.3.tar.xz
@@ -49,7 +49,6 @@ else()
         URL_HASH SHA256=36bc4f1cc413335368ee656c42afca65c5a3987e8768cc28cf11ba775e785a5f
         DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     )
-    FetchContent_MakeAvailable(freetype)
 endif()
 
 # Run on existing mirrors/build trees too; a changed patch must not depend

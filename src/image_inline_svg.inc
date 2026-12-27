@@ -10,34 +10,42 @@ typedef struct {
     size_t capacity;
 } InlineSvgBuffer;
 
-/* One resolved `href="#id"`. Validation resolves every reference the
-   expansion will follow, so expansion reads these instead of searching a
-   tree that its own copies keep changing. `instance` is the target's copy
-   in the clone being expanded when the target lies inside the <svg>, else
-   the page's own element. */
+/* One `href="#id"` or `url(#id)`. Every reference the expansion will follow
+   is looked up before it, so expansion reads these instead of searching a
+   tree that its own copies keep changing. `target` is NULL for a name no
+   element has. `instance` is what a <use> copies: the target's copy in the
+   clone being expanded when the target lies inside the <svg>, else a styled
+   copy of the page's element, which the table owns. */
 typedef struct {
-    const lxb_char_t *id;
+    const char *id;
     size_t length;
     lxb_dom_node_t *target;
     lxb_dom_node_t *instance;
+    bool owned;
 } InlineSvgReference;
 
 typedef struct {
+    Budget *budget;
     const PocDocument *document;
     /* The page's <svg> being expanded: its own elements win a reference,
        then the first element of the rest of the page. */
     lxb_dom_node_t *svg;
-    lxb_dom_node_t *symbols[INLINE_SVG_USE_DEPTH_LIMIT];
-    /* At most one per admitted <use>. */
-    InlineSvgReference references[INLINE_SVG_USE_LIMIT];
-    size_t reference_count;
+    InlineSvgReference *references;
+    size_t reference_count, reference_capacity;
     size_t use_count;
     size_t expanded_nodes;
-    /* Expanding: references resolve to instances and must be ones
-       validation resolved. */
-    bool expanding;
+    /* The copies have reached their limit: later ones are left out. */
+    bool full;
+    /* Text is drawn, so the fonts around it matter. */
+    bool has_text;
+    /* A name no element of the page has. */
+    bool lacks_definition;
+    /* A <use> was left out. */
+    bool left_out;
+    /* Memory ran out. */
+    bool failed;
     size_t *id_visits;
-} InlineSvgUseValidation;
+} InlineSvgReferences;
 
 static lxb_status_t inline_svg_receive(const lxb_char_t *data, size_t length,
                                        void *opaque)
@@ -50,13 +58,7 @@ static lxb_status_t inline_svg_receive(const lxb_char_t *data, size_t length,
     size_t wanted = buffer->length + length + 1;
     if (wanted > buffer->capacity) {
         size_t capacity = buffer->capacity == 0 ? 512 : buffer->capacity;
-        while (capacity < wanted && capacity < INLINE_SVG_SOURCE_LIMIT + 1u) {
-            size_t grown = capacity <= (INLINE_SVG_SOURCE_LIMIT + 1u) / 2u
-                           ? capacity * 2u : INLINE_SVG_SOURCE_LIMIT + 1u;
-            if (grown <= capacity) break;
-            capacity = grown;
-        }
-        if (capacity < wanted) return LXB_STATUS_ERROR;
+        while (capacity < wanted) capacity *= 2u;
         char *expanded = budget_realloc(buffer->budget, buffer->data,
                                         capacity);
         if (expanded == NULL) return LXB_STATUS_ERROR;
@@ -414,36 +416,80 @@ static const lxb_char_t *inline_svg_node_id(lxb_dom_node_t *node,
     return attr == NULL ? NULL : lxb_dom_attr_value(attr, length);
 }
 
-/* The first element under `root` (inclusive) whose id is `identifier`,
-   leaving out the subtree at `skip`. Lexbor keeps each element's id
-   attribute, so a visit is a pointer read rather than an attribute
-   lookup by name. */
-static lxb_dom_node_t *inline_svg_find_id(lxb_dom_node_t *root,
-                                          lxb_dom_node_t *skip,
-                                          const char *identifier,
-                                          size_t identifier_length,
-                                          size_t *visits)
+/* Finds the elements named by the references from `first` on that have none
+   yet: the first one with the id under `root` (inclusive), leaving out the
+   subtree at `skip`. One walk answers all of them. */
+static void inline_svg_find_references(InlineSvgReferences *table,
+                                       size_t first, lxb_dom_node_t *root,
+                                       lxb_dom_node_t *skip)
 {
-    if (root == NULL || identifier == NULL
-        || identifier_length == 0) return NULL;
-    for (lxb_dom_node_t *node = root; node != NULL;
+    size_t wanted = 0;
+    for (size_t i = first; i < table->reference_count; i++)
+        wanted += table->references[i].target == NULL;
+    for (lxb_dom_node_t *node = root; node != NULL && wanted != 0;
          node = inline_svg_next_node(root, node, node == skip)) {
         if (node == skip) continue;
-        if (visits != NULL) (*visits)++;
-        size_t id_length = 0;
-        const lxb_char_t *id = inline_svg_node_id(node, &id_length);
-        if (id != NULL && id_length == identifier_length
-            && memcmp(id, identifier, identifier_length) == 0) {
-            return node;
+        if (table->id_visits != NULL) (*table->id_visits)++;
+        size_t length = 0;
+        const lxb_char_t *id = inline_svg_node_id(node, &length);
+        if (id == NULL || length == 0) continue;
+        for (size_t i = first; i < table->reference_count; i++) {
+            InlineSvgReference *at = &table->references[i];
+            if (at->target != NULL || at->length != length
+                || memcmp(at->id, id, length) != 0) continue;
+            at->target = node;
+            wanted--;
+            break;
         }
     }
-    return NULL;
+}
+
+static lxb_dom_node_t *inline_svg_page_root(const InlineSvgReferences *table)
+{
+    return table->document == NULL || table->document->html == NULL ? NULL
+        : lxb_dom_interface_node(table->document->html);
+}
+
+/* The table's entry for an id, added when new; SIZE_MAX without memory. */
+static size_t inline_svg_reference(InlineSvgReferences *table,
+                                   const char *id, size_t length, bool add)
+{
+    for (size_t i = 0; i < table->reference_count; i++)
+        if (table->references[i].length == length
+            && memcmp(table->references[i].id, id, length) == 0) return i;
+    if (!add) return SIZE_MAX;
+    if (table->reference_count == table->reference_capacity) {
+        size_t capacity = table->reference_capacity == 0 ? 8u
+            : table->reference_capacity * 2u;
+        InlineSvgReference *grown = budget_realloc(
+            table->budget, table->references, capacity * sizeof(*grown));
+        if (grown == NULL) {
+            table->failed = true;
+            return SIZE_MAX;
+        }
+        table->references = grown;
+        table->reference_capacity = capacity;
+    }
+    table->references[table->reference_count] =
+        (InlineSvgReference) {.id = id, .length = length};
+    return table->reference_count++;
+}
+
+static size_t inline_svg_use_reference(InlineSvgReferences *table,
+                                       lxb_dom_node_t *use, bool add)
+{
+    size_t length = 0;
+    const char *href = inline_svg_use_href(use, &length);
+    while (length != 0 && isspace((unsigned char) *href)) { href++; length--; }
+    while (length != 0 && isspace((unsigned char) href[length - 1u])) length--;
+    return length < 2u || href[0] != '#' ? SIZE_MAX
+        : inline_svg_reference(table, href + 1, length - 1u, add);
 }
 
 static bool inline_svg_reference_target(lxb_dom_node_t *target)
 {
     if (target == NULL || target->type != LXB_DOM_NODE_TYPE_ELEMENT
-        || document_element_name_is(target, "use") || document_element_name_is(target, "defs")) {
+        || document_element_name_is(target, "defs")) {
         return false;
     }
     for (lxb_dom_node_t *at = target; at != NULL; at = at->parent) {
@@ -452,162 +498,92 @@ static bool inline_svg_reference_target(lxb_dom_node_t *target)
     return false;
 }
 
-static lxb_dom_node_t *inline_svg_resolve_target(
-    InlineSvgUseValidation *validation, lxb_dom_node_t *use)
+/* Notes what the drawn content of `root` refers to. */
+static void inline_svg_collect_uses(InlineSvgReferences *table,
+                                    lxb_dom_node_t *root)
 {
-    size_t href_length = 0;
-    const char *href = inline_svg_use_href(use, &href_length);
-    if (href == NULL || href_length < 2 || href_length > 129
-        || href[0] != '#') return NULL;
-    for (size_t i = 1; i < href_length; i++) {
-        if (href[i] == '#' || isspace((unsigned char) href[i])) return NULL;
+    for (lxb_dom_node_t *node = root; node != NULL;
+         node = inline_svg_next_node(
+             root, node, node != root && inline_svg_definition_container(node))) {
+        if (document_element_name_is(node, "text")) table->has_text = true;
+        if (!document_element_name_is(node, "use")) continue;
+        table->use_count++;
+        (void) inline_svg_use_reference(table, node, true);
     }
-    const char *identifier = href + 1;
-    size_t identifier_length = href_length - 1;
-    const InlineSvgReference *reference = NULL;
-    for (size_t i = 0; i < validation->reference_count; i++) {
-        const InlineSvgReference *at = &validation->references[i];
-        if (at->length == identifier_length
-            && memcmp(at->id, identifier, identifier_length) == 0) {
-            reference = at;
-            break;
-        }
-    }
-    if (reference == NULL && !validation->expanding
-        && validation->reference_count < INLINE_SVG_USE_LIMIT) {
-        lxb_dom_node_t *target = inline_svg_find_id(
-            validation->svg, NULL, identifier, identifier_length,
-            validation->id_visits);
-        if (target == NULL && validation->document != NULL
-            && validation->document->html != NULL) {
-            target = inline_svg_find_id(
-                lxb_dom_interface_node(validation->document->html),
-                validation->svg, identifier, identifier_length,
-                validation->id_visits);
-        }
-        size_t id_length = 0;
-        const lxb_char_t *id = !inline_svg_reference_target(target) ? NULL
-            : inline_svg_node_id(target, &id_length);
-        if (id == NULL || id_length != identifier_length) return NULL;
-        InlineSvgReference *added =
-            &validation->references[validation->reference_count++];
-        *added = (InlineSvgReference) {
-            .id = id, .length = id_length, .target = target,
-            .instance = target
-        };
-        reference = added;
-    }
-    if (reference == NULL) return NULL;
-    lxb_dom_node_t *target = validation->expanding
-        ? reference->instance : reference->target;
-    if (target == NULL) return NULL;
-    /* A <use> inside its own target would copy itself on every round. */
-    for (lxb_dom_node_t *at = use->parent; at != NULL; at = at->parent) {
-        if (at == target) return NULL;
-    }
-    return target;
 }
 
-/* The clone's copy of `target`, a node of the original <svg>. The clone is
-   unexpanded and inline_svg_apply_presentation has checked that both trees
-   match child for child, no deeper than INLINE_SVG_STYLE_DEPTH_LIMIT. */
+/* Every reference a <use> of the <svg> follows, directly or through what it
+   draws. */
+static bool inline_svg_collect_references(InlineSvgReferences *table)
+{
+    inline_svg_collect_uses(table, table->svg);
+    for (size_t read = 0; read < table->reference_count;) {
+        size_t first = read, last = table->reference_count;
+        inline_svg_find_references(table, first, table->svg, NULL);
+        inline_svg_find_references(table, first, inline_svg_page_root(table),
+                                   table->svg);
+        for (; read < last; read++) {
+            lxb_dom_node_t *target = table->references[read].target;
+            if (!inline_svg_reference_target(target)) target = NULL;
+            table->lacks_definition |= target == NULL;
+            table->references[read].target = target;
+            if (target != NULL) inline_svg_collect_uses(table, target);
+        }
+    }
+    return !table->failed;
+}
+
+/* The clone's copy of `target`, a node of the original <svg>, found from
+   its place among its siblings: both trees still match child for child. */
 static lxb_dom_node_t *inline_svg_clone_counterpart(
     lxb_dom_node_t *original_root, lxb_dom_node_t *clone_root,
     lxb_dom_node_t *target)
 {
-    lxb_dom_node_t *chain[INLINE_SVG_STYLE_DEPTH_LIMIT + 1u];
-    size_t depth = 0;
-    for (lxb_dom_node_t *at = target; at != original_root; at = at->parent) {
-        if (at == NULL || depth == INLINE_SVG_STYLE_DEPTH_LIMIT + 1u) {
-            return NULL;
-        }
-        chain[depth++] = at;
-    }
-    lxb_dom_node_t *copy = clone_root;
-    while (depth != 0) {
-        lxb_dom_node_t *wanted = chain[--depth];
-        lxb_dom_node_t *original = wanted->parent->first_child;
-        lxb_dom_node_t *child = copy->first_child;
-        while (original != NULL && child != NULL && original != wanted) {
+    lxb_dom_node_t *original = original_root, *copy = clone_root;
+    while (original != target) {
+        original = original->first_child;
+        copy = copy->first_child;
+        while (original != NULL && copy != NULL
+               && !document_node_within(target, original)) {
             original = original->next;
-            child = child->next;
+            copy = copy->next;
         }
-        if (original != wanted || child == NULL) return NULL;
-        copy = child;
+        if (original == NULL || copy == NULL) return NULL;
     }
     return copy;
 }
 
 #define inline_svg_node_within document_node_within
 
-/* Point every reference into the svg at its copy in the clone, so
-   expansion draws the styled copy validation counted. */
-static bool inline_svg_bind_instances(InlineSvgUseValidation *validation,
-                                      lxb_dom_node_t *clone)
-{
-    for (size_t i = 0; i < validation->reference_count; i++) {
-        InlineSvgReference *reference = &validation->references[i];
-        if (!inline_svg_node_within(reference->target, validation->svg)) {
-            continue;
-        }
-        reference->instance = inline_svg_clone_counterpart(
-            validation->svg, clone, reference->target);
-        if (reference->instance == NULL) return false;
-    }
-    validation->expanding = true;
-    validation->expanded_nodes = 0;
-    return true;
-}
-
 static size_t inline_svg_subtree_nodes(lxb_dom_node_t *root, size_t limit)
 {
     size_t count = 0;
-    for (lxb_dom_node_t *node = root->first_child; node != NULL;
-         node = inline_svg_next_node(root, node, false)) {
-        if (++count > limit) return count;
-    }
+    for (lxb_dom_node_t *node = root; node != NULL && count <= limit;
+         node = inline_svg_next_node(root, node, false)) count++;
     return count;
 }
 
-static bool inline_svg_validate_tree(InlineSvgUseValidation *validation,
-                                     lxb_dom_node_t *container,
-                                     size_t depth);
-
-static bool inline_svg_validate_use(InlineSvgUseValidation *validation,
-                                    lxb_dom_node_t *use, size_t depth)
+/* Counts a copy of `target` against the limit on copied nodes. */
+static bool inline_svg_admit_copy(InlineSvgReferences *table,
+                                  lxb_dom_node_t *target)
 {
-    if (validation->use_count >= INLINE_SVG_USE_LIMIT
-        || depth >= INLINE_SVG_USE_DEPTH_LIMIT) return false;
-    lxb_dom_node_t *symbol = inline_svg_resolve_target(validation, use);
-    if (symbol == NULL) return false;
-    for (size_t i = 0; i < depth; i++) {
-        if (validation->symbols[i] == symbol) return false;
-    }
-    size_t remaining = INLINE_SVG_EXPANSION_NODE_LIMIT
-                       - validation->expanded_nodes;
-    size_t nodes = inline_svg_subtree_nodes(symbol, remaining);
-    if (nodes > remaining) return false;
-    validation->expanded_nodes += nodes;
-    validation->use_count++;
-    validation->symbols[depth] = symbol;
-    bool valid = inline_svg_validate_tree(validation, symbol, depth + 1);
-    validation->symbols[depth] = NULL;
-    return valid;
+    size_t left = table->expanded_nodes >= INLINE_SVG_EXPANSION_NODE_LIMIT ? 0
+        : INLINE_SVG_EXPANSION_NODE_LIMIT - table->expanded_nodes;
+    size_t nodes = table->full ? left + 1u
+        : inline_svg_subtree_nodes(target, left);
+    table->full = nodes > left;
+    if (!table->full) table->expanded_nodes += nodes;
+    return !table->full;
 }
 
-static bool inline_svg_validate_tree(InlineSvgUseValidation *validation,
-                                     lxb_dom_node_t *container,
-                                     size_t depth)
+static void inline_svg_references_free(InlineSvgReferences *table)
 {
-    for (lxb_dom_node_t *node = container->first_child; node != NULL;
-         node = inline_svg_next_node(
-             container, node, inline_svg_definition_container(node))) {
-        if (document_element_name_is(node, "use")
-            && !inline_svg_validate_use(validation, node, depth)) {
-            return false;
-        }
-    }
-    return true;
+    for (size_t i = 0; i < table->reference_count; i++)
+        if (table->references[i].owned)
+            lxb_dom_node_destroy_deep(table->references[i].instance);
+    budget_free(table->budget, table->references);
+    table->references = NULL;
+    table->reference_count = table->reference_capacity = 0;
 }
 
 static bool inline_svg_skip_instance_attribute(const char *name,
@@ -649,103 +625,211 @@ static bool inline_svg_copy_instance_attributes(lxb_dom_element_t *target,
     return true;
 }
 
-static bool inline_svg_apply_use_translation(lxb_dom_element_t *group,
-                                             lxb_dom_node_t *symbol,
-                                             lxb_dom_node_t *use)
+/* Adds a new `name` element to *content, which then names it. */
+static lxb_dom_element_t *inline_svg_append(lxb_dom_node_t **content,
+                                            const char *name)
 {
-    size_t x_length = 0, y_length = 0, transform_length = 0;
-    const char *x = document_attribute(use, "x", &x_length);
-    const char *y = document_attribute(use, "y", &y_length);
-    const char *transform = document_attribute(use, "transform",
-                                                &transform_length);
-    if (transform == NULL) {
-        transform = document_attribute(symbol, "transform",
-                                       &transform_length);
+    static const char svg_namespace[] = "http://www.w3.org/2000/svg";
+    lxb_dom_element_t *element = lxb_dom_element_create(
+        (*content)->owner_document, (const lxb_char_t *) name, strlen(name),
+        (const lxb_char_t *) svg_namespace, sizeof(svg_namespace) - 1u,
+        NULL, 0, NULL, 0, true);
+    if (element == NULL) return NULL;
+    lxb_dom_node_t *node = lxb_dom_interface_node(element);
+    if (lxb_dom_node_append_child(*content, node) != LXB_DOM_EXCEPTION_OK) {
+        lxb_dom_node_destroy_deep(node);
+        return NULL;
     }
-    if ((x == NULL || x_length == 0) && (y == NULL || y_length == 0)) {
-        return true;
-    }
-    if (x_length > 96 || y_length > 96 || transform_length > 256) {
-        return false;
-    }
-    if (x == NULL || x_length == 0) {
-        x = "0";
-        x_length = 1;
-    }
-    if (y == NULL || y_length == 0) {
-        y = "0";
-        y_length = 1;
-    }
-    char combined[512];
-    int written = snprintf(
-        combined, sizeof(combined), "translate(%.*s %.*s)%s%.*s",
-        (int) x_length, x, (int) y_length, y,
-        transform_length == 0 ? "" : " ", (int) transform_length,
-        transform == NULL ? "" : transform);
-    return written > 0 && (size_t) written < sizeof(combined)
-        && lxb_dom_element_set_attribute(
-               group, (const lxb_char_t *) "transform", 9,
-               (const lxb_char_t *) combined, (size_t) written) != NULL;
+    *content = node;
+    return element;
 }
 
-static bool inline_svg_expand_one_use(InlineSvgUseValidation *validation,
-                                      lxb_dom_node_t *use)
+/* The place of a <use>, inside what its own transform does. */
+static bool inline_svg_apply_use_translation(lxb_dom_node_t **content,
+                                             lxb_dom_node_t *use)
 {
-    lxb_dom_node_t *target = inline_svg_resolve_target(validation, use);
-    if (target == NULL || use->parent == NULL) return false;
-    /* Validation's allowance again, now over what is really copied: an
-       instance already holds its own expanded uses, each a group plus,
-       for an element target, the element itself where validation counted
-       only its children. */
-    size_t remaining = INLINE_SVG_EXPANSION_NODE_LIMIT + INLINE_SVG_USE_LIMIT
-                       - validation->expanded_nodes;
-    size_t nodes = inline_svg_subtree_nodes(target, remaining);
-    if (nodes > remaining) return false;
-    validation->expanded_nodes += nodes;
-    static const lxb_char_t group_name[] = "g";
-    lxb_dom_element_t *group = lxb_dom_document_create_element(
-        use->owner_document, group_name, 1, NULL);
-    if (group == NULL
-        || !inline_svg_copy_instance_attributes(group, target)
-        || !inline_svg_copy_instance_attributes(group, use)
-        || !inline_svg_apply_use_translation(group, target, use)) {
-        if (group != NULL) {
-            lxb_dom_node_destroy_deep(lxb_dom_interface_node(group));
-        }
-        return false;
+    size_t x_length = 0, y_length = 0;
+    const char *x = document_attribute(use, "x", &x_length);
+    const char *y = document_attribute(use, "y", &y_length);
+    if (x_length > 96 || y_length > 96) return true;
+    if (x_length == 0) x = "0";
+    if (y_length == 0) y = "0";
+    if (strncmp(x, "0", x_length + 1u) == 0
+        && strncmp(y, "0", y_length + 1u) == 0) return true;
+    char moved[224];
+    int written = snprintf(
+        moved, sizeof(moved), "translate(%.*s %.*s)",
+        x_length == 0 ? 1 : (int) x_length, x,
+        y_length == 0 ? 1 : (int) y_length, y);
+    lxb_dom_element_t *group = inline_svg_append(content, "g");
+    return group != NULL
+        && lxb_dom_element_set_attribute(
+               group, (const lxb_char_t *) "transform", 9,
+               (const lxb_char_t *) moved, (size_t) written) != NULL;
+}
+
+/* Whether a viewport of this viewBox, written the same way, already gives
+   the size of a <use>; a missing size fills the viewport. */
+static bool inline_svg_viewbox_fits(const char *viewbox, size_t length,
+                                    const char *const size[2],
+                                    const size_t size_length[2])
+{
+    size_t at = 0;
+    for (unsigned part = 0; part < 4u; part++) {
+        while (at < length && (viewbox[at] == ','
+                               || isspace((unsigned char) viewbox[at]))) at++;
+        size_t start = at;
+        while (at < length && viewbox[at] != ','
+               && !isspace((unsigned char) viewbox[at])) at++;
+        if (part >= 2u && size[part - 2u] != NULL
+            && (at - start != size_length[part - 2u]
+                || memcmp(viewbox + start, size[part - 2u], at - start) != 0))
+            return false;
     }
-    lxb_dom_node_t *group_node = lxb_dom_interface_node(group);
-    bool container = document_element_name_is(target, "symbol")
-        || document_element_name_is(target, "g") || document_node_is_tag(target, LXB_TAG_SVG);
-    lxb_dom_node_t *child = container ? target->first_child : target;
-    while (child != NULL) {
-        lxb_dom_node_t *next = container ? child->next : NULL;
+    return true;
+}
+
+/* A <symbol> or <svg> with a viewBox scales its artwork to the size of the
+   <use>: the artwork then goes into a nested <svg>, put into *content, unless
+   the viewport around the <use> is the same one. */
+static TILEFINCH_OUT_OF_LINE bool inline_svg_add_use_viewport(
+    lxb_dom_node_t *target, lxb_dom_node_t *use, lxb_dom_node_t **content)
+{
+    static const char *const names[] = {
+        "width", "height", "viewBox", "preserveAspectRatio", "overflow"
+    };
+    enum { NAMES = sizeof(names) / sizeof(names[0]) };
+    const char *values[NAMES];
+    size_t lengths[NAMES];
+    for (size_t i = 0; i < NAMES; i++) {
+        values[i] = i < 2u ? document_attribute(use, names[i], &lengths[i])
+                           : NULL;
+        if (values[i] == NULL
+            && (i >= 2u || document_node_is_tag(target, LXB_TAG_SVG)
+                || document_element_name_is(target, "symbol")))
+            values[i] = document_attribute(target, names[i], &lengths[i]);
+        /* "auto" and a negative size fill the viewport. */
+        if (i < 2u && values[i] != NULL
+            && (lengths[i] == 0
+                || (lengths[i] == 4u && memcmp(values[i], "100%", 4) == 0)
+                || (values[i][0] != '.'
+                    && !isdigit((unsigned char) values[i][0]))))
+            values[i] = NULL;
+    }
+    if (values[2] == NULL) return true;
+    lxb_dom_node_t *outer = use->parent;
+    while (outer != NULL && !document_node_is_tag(outer, LXB_TAG_SVG))
+        outer = outer->parent;
+    size_t outer_length = 0;
+    const char *outer_viewbox = outer == NULL ? NULL
+        : document_attribute(outer, "viewBox", &outer_length);
+    if (outer_viewbox != NULL && outer_length == lengths[2]
+        && memcmp(outer_viewbox, values[2], outer_length) == 0
+        && inline_svg_viewbox_fits(values[2], outer_length, values, lengths))
+        return true;
+    lxb_dom_element_t *viewport = inline_svg_append(content, "svg");
+    bool okay = viewport != NULL;
+    for (size_t i = 0; okay && i < NAMES; i++)
+        okay = values[i] == NULL
+            || lxb_dom_element_set_attribute(
+                   viewport, (const lxb_char_t *) names[i], strlen(names[i]),
+                   (const lxb_char_t *) values[i], lengths[i]) != NULL;
+    return okay;
+}
+
+/* On the group that stands for a <use>: the reference it drew. A <use>
+   inside a group of its own reference goes round in a circle. */
+static const char inline_svg_use_mark[] = "data-tilefinch-use";
+
+static bool inline_svg_use_circles(lxb_dom_node_t *use, size_t reference,
+                                   const lxb_dom_node_t *target)
+{
+    for (lxb_dom_node_t *at = use->parent;
+         at != NULL && at->type == LXB_DOM_NODE_TYPE_ELEMENT;
+         at = at->parent) {
+        if (at == target) return true;
+        const char *mark = document_attribute(at, inline_svg_use_mark, NULL);
+        if (mark != NULL && strtoul(mark, NULL, 10) == reference) return true;
+    }
+    return false;
+}
+
+/* Fills `group` with what `use` draws. False without memory. */
+static bool inline_svg_fill_use(InlineSvgReferences *table,
+                                lxb_dom_node_t *use, size_t reference,
+                                lxb_dom_node_t *target, lxb_dom_node_t *group)
+{
+    char mark[24];
+    int length = snprintf(mark, sizeof(mark), "%zu", reference);
+    lxb_dom_node_t *content = group;
+    if (!inline_svg_copy_instance_attributes(
+            lxb_dom_interface_element(group), use)
+        || lxb_dom_element_set_attribute(
+               lxb_dom_interface_element(group),
+               (const lxb_char_t *) inline_svg_use_mark,
+               sizeof(inline_svg_use_mark) - 1u,
+               (const lxb_char_t *) mark, (size_t) length) == NULL
+        || !inline_svg_apply_use_translation(&content, use)) return false;
+    bool viewport = document_element_name_is(target, "symbol")
+        || document_node_is_tag(target, LXB_TAG_SVG);
+    if (viewport) {
+        /* Its paint is under that of the <use>, not the same. */
+        lxb_dom_element_t *inner = inline_svg_append(&content, "g");
+        if (inner == NULL
+            || !inline_svg_copy_instance_attributes(inner, target)
+            || !inline_svg_add_use_viewport(target, use, &content))
+            return false;
+        table->expanded_nodes += 2u;
+    }
+    for (lxb_dom_node_t *child = viewport ? target->first_child : target;
+         child != NULL; child = viewport ? child->next : NULL) {
         lxb_dom_node_t *copy = lxb_dom_node_clone(child, true);
-        if (copy == NULL
-            || lxb_dom_node_append_child(group_node, copy)
-                   != LXB_DOM_EXCEPTION_OK) {
-            if (copy != NULL && copy->parent == NULL) {
-                lxb_dom_node_destroy_deep(copy);
-            }
-            lxb_dom_node_destroy_deep(group_node);
+        if (copy == NULL) return false;
+        if (lxb_dom_node_append_child(content, copy)
+                != LXB_DOM_EXCEPTION_OK) {
+            lxb_dom_node_destroy_deep(copy);
             return false;
         }
-        child = next;
     }
-    lxb_dom_node_t *parent = use->parent;
-    if (lxb_dom_node_replace_child(parent, group_node, use)
-            != LXB_DOM_EXCEPTION_OK) {
-        lxb_dom_node_destroy_deep(group_node);
-        return false;
-    }
-    for (size_t i = 0; i < validation->reference_count; i++) {
-        lxb_dom_node_t *instance = validation->references[i].instance;
-        if (instance != NULL && inline_svg_node_within(instance, use)) {
-            validation->references[i].instance = NULL;
-        }
-    }
-    lxb_dom_node_destroy_deep(use);
     return true;
+}
+
+/* Replaces `use` with a group of what it draws, or with nothing when that
+   is missing, a circle or past the limit. Returns the element to go on
+   with. */
+static lxb_dom_node_t *inline_svg_expand_one_use(InlineSvgReferences *table,
+                                                 lxb_dom_node_t *root,
+                                                 lxb_dom_node_t *use)
+{
+    size_t reference = inline_svg_use_reference(table, use, false);
+    lxb_dom_node_t *target = reference == SIZE_MAX ? NULL
+        : table->references[reference].instance;
+    lxb_dom_node_t *group = NULL;
+    if (target != NULL && !inline_svg_use_circles(use, reference, target)
+        && inline_svg_admit_copy(table, target)) {
+        lxb_dom_element_t *element = lxb_dom_document_create_element(
+            use->owner_document, (const lxb_char_t *) "g", 1, NULL);
+        group = element == NULL ? NULL : lxb_dom_interface_node(element);
+        if (group == NULL
+            || !inline_svg_fill_use(table, use, reference, target, group)) {
+            if (group != NULL) lxb_dom_node_destroy_deep(group);
+            table->failed = true;
+            return NULL;
+        }
+        lxb_dom_node_insert_before(use, group);
+    }
+    lxb_dom_node_t *next = group != NULL ? group
+        : inline_svg_next_node(root, use, true);
+    table->left_out |= group == NULL;
+    for (size_t i = 0; i < table->reference_count; i++) {
+        lxb_dom_node_t **instance = &table->references[i].instance;
+        if (*instance != NULL && !table->references[i].owned
+            && inline_svg_node_within(*instance, use))
+            *instance = *instance == use ? group : NULL;
+    }
+    lxb_dom_node_remove(use);
+    lxb_dom_node_destroy_deep(use);
+    return next;
 }
 
 static lxb_dom_node_t *inline_svg_first_rendered_use(lxb_dom_node_t *root)
@@ -772,15 +856,28 @@ static void inline_svg_remove_symbols(lxb_dom_node_t *root)
 }
 
 static bool inline_svg_apply_single_symbol_viewbox(
-    InlineSvgUseValidation *validation, lxb_dom_node_t *root,
+    InlineSvgReferences *table, lxb_dom_node_t *root,
     lxb_dom_node_t *original_root)
 {
     size_t existing_length = 0;
     if (document_attribute(original_root, "viewBox", &existing_length) != NULL
-        || validation->use_count != 1) return true;
+        || table->use_count != 1) return true;
     lxb_dom_node_t *use = inline_svg_first_rendered_use(original_root);
-    lxb_dom_node_t *symbol = use == NULL ? NULL
-        : inline_svg_resolve_target(validation, use);
+    size_t reference = use == NULL ? SIZE_MAX
+        : inline_svg_use_reference(table, use, false);
+    lxb_dom_node_t *symbol = reference == SIZE_MAX ? NULL
+        : table->references[reference].target;
+    /* A <use> with a place of its own is a smaller viewport, and so is a
+       symbol with a size. */
+    static const char *const places[] = {"x", "y", "width", "height"};
+    for (size_t i = 0; symbol != NULL && i < 6u; i++) {
+        size_t length = 0;
+        const char *value = document_attribute(
+            i < 4u ? use : symbol, places[i < 4u ? i : i - 2u], &length);
+        if (value != NULL && length != 0
+            && !(length == 1u && *value == '0' && i < 2u)
+            && !(length == 4u && memcmp(value, "100%", 4) == 0)) return true;
+    }
     size_t viewbox_length = 0;
     const char *viewbox = symbol == NULL ? NULL
         : document_attribute(symbol, "viewBox", &viewbox_length);
@@ -788,6 +885,25 @@ static bool inline_svg_apply_single_symbol_viewbox(
     return lxb_dom_element_set_attribute(
         lxb_dom_interface_element(root), (const lxb_char_t *) "viewBox", 7,
         (const lxb_char_t *) viewbox, viewbox_length) != NULL;
+}
+
+/* The part of a declared width or height that holds the drawing: border-box
+   sizes count the element's padding and border. */
+static int inline_svg_content_size(const ComputedStyle *style, int size,
+                                   bool across)
+{
+    if (!style->box_sizing_border_box) return size;
+    const int edges[] = {
+        across ? style->padding.left : style->padding.top,
+        across ? style->padding.right : style->padding.bottom,
+        across ? style->border.left : style->border.top,
+        across ? style->border.right : style->border.bottom
+    };
+    for (size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) {
+        /* A percentage or calc() length has no size before layout. */
+        if (edges[i] > 0 && edges[i] <= 32767) size -= edges[i];
+    }
+    return size > 0 ? size : 1;
 }
 
 static bool inline_svg_apply_default_viewport(
@@ -803,6 +919,8 @@ static bool inline_svg_apply_default_viewport(
         root, "height", &height_length);
     bool width_missing = width_attribute == NULL;
     bool height_missing = height_attribute == NULL;
+    size_t box_length = 0;
+    bool has_box = document_attribute(root, "viewBox", &box_length) != NULL;
     char width[16] = "300";
     char height[16] = "150";
     float numeric_width = 0.0f;
@@ -837,21 +955,25 @@ static bool inline_svg_apply_default_viewport(
     if (style != NULL && style->has_width && !style->width_percent
         && style->width_offset == 0 && style->width > 0
         && style->width <= 32767) {
-        snprintf(width, sizeof(width), "%d", style->width);
-        numeric_width = (float) style->width;
+        int across = inline_svg_content_size(style, style->width, true);
+        snprintf(width, sizeof(width), "%d", across);
+        numeric_width = (float) across;
     }
     if (style != NULL && style->has_height && !style->height_percent
         && style->height > 0 && style->height <= 32767) {
-        snprintf(height, sizeof(height), "%d", style->height);
-        numeric_height = (float) style->height;
+        int down = inline_svg_content_size(style, style->height, false);
+        snprintf(height, sizeof(height), "%d", down);
+        numeric_height = (float) down;
     }
     /* An attribute the rasterizer cannot resolve ("1em", "100%") gives way
-       to its computed length. Left in place, NanoSVG read it as 0 and fell
-       back to the viewBox: a 1em icon with a 0 0 256 256 viewBox became a
-       256 KiB raster for a 16 px box. */
-    if (!width_missing && authored_width <= 0.0f && numeric_width > 0.0f)
+       to its computed length, or to the ratio below when only the other
+       side has one. Left in place, NanoSVG reads it as 0 and falls back to
+       the viewBox, whatever size that is. */
+    if (authored_width <= 0.0f
+        && (!has_box || numeric_width > 0.0f || numeric_height > 0.0f))
         width_missing = true;
-    if (!height_missing && authored_height <= 0.0f && numeric_height > 0.0f)
+    if (authored_height <= 0.0f
+        && (!has_box || numeric_width > 0.0f || numeric_height > 0.0f))
         height_missing = true;
     /* Uniform resizing may retain the authored raster for display
        retargeting. A changed viewport ratio must instead be applied before
@@ -955,60 +1077,144 @@ static const char *inline_svg_initial_presentation(const char *name)
     if (strcmp(name, "stroke-linejoin") == 0) return "miter";
     if (strcmp(name, "stroke-dasharray") == 0) return "none";
     if (strcmp(name, "stroke-dashoffset") == 0) return "0";
+    if (strcmp(name, "text-anchor") == 0) return "start";
+    if (strcmp(name, "dominant-baseline") == 0) return "auto";
+    if (strcmp(name, "paint-order") == 0) return "normal";
+    if (strcmp(name, "stop-color") == 0) return "#000000";
+    if (strcmp(name, "stop-opacity") == 0) return "1";
+    if (strcmp(name, "vector-effect") == 0) return "none";
     return NULL;
 }
 
-static bool inline_svg_inherited_presentation(const char *name)
+static bool inline_svg_is_shape(const lxb_dom_node_t *node)
 {
-    return strcmp(name, "opacity") != 0;
+    static const char *const names[] = {"path", "rect", "circle", "ellipse",
+                                        "line", "polyline", "polygon"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        if (document_element_name_is((lxb_dom_node_t *) node, names[i]))
+            return true;
+    return false;
 }
 
+/* The styles from the <svg> down to the element being read. Too large for
+   the stack: the caller allocates it. */
 typedef struct {
-    const Stylesheet *sheet;
-    const ComputedStyle *root_style;
-    lxb_dom_node_t *nodes[INLINE_SVG_STYLE_DEPTH_LIMIT + 1u];
-    uint32_t colors[INLINE_SVG_STYLE_DEPTH_LIMIT + 1u];
+    ImageLoadContext *context;
+    struct {
+        lxb_dom_node_t *node;
+        ComputedStyle *style;
+        /* Bit 0 for a fill, bit 1 for a stroke, that is currentColor there:
+           the keyword inherits, and each element reads its own color. */
+        uint8_t current;
+    } *levels;
+    size_t capacity;
+    /* The styles of levels up to this one belong to their nodes. */
     size_t resolved_depth;
-    /* Bit 0 for a fill, bit 1 for a stroke, that is currentColor there: the
-       keyword inherits, and each element reads its own color. */
-    uint8_t current[INLINE_SVG_STYLE_DEPTH_LIMIT + 1u];
+    bool has_text;
+    StyleRetainedPresentationValues own, outer;
 } InlineSvgStyleChain;
 
-static uint32_t inline_svg_chain_color(InlineSvgStyleChain *chain, size_t depth)
+static uint32_t inline_svg_style_rgba(const ComputedStyle *style)
 {
-    if (chain == NULL || chain->root_style == NULL) return 0;
-    if (depth == 0) return chain->root_style->color;
-    if (depth <= chain->resolved_depth) return chain->colors[depth];
-    ComputedStyle current = *chain->root_style;
-    for (size_t at = 1u; at <= depth; at++) {
-        if (chain->nodes[at] != NULL
-            && chain->nodes[at]->type == LXB_DOM_NODE_TYPE_ELEMENT) {
-            current = style_for_node(chain->sheet, chain->nodes[at], &current);
-        }
-        chain->colors[at] = current.color;
-    }
-    chain->resolved_depth = depth;
-    return current.color;
+    return (style->color << 8) | style->color_alpha;
 }
 
-/* The rasterizer reads hex and rgb() colors only: settle CSS color functions
-   it does not know (light-dark(), color-mix(), hsl(), ...) to the hex the
-   cascade would compute, and a computed opacity to its number. MDN's logo is
-   filled with light-dark(). */
+static InlineSvgStyleChain *inline_svg_style_chain_new(
+    ImageLoadContext *context, lxb_dom_node_t *root,
+    const ComputedStyle *root_style, bool has_text)
+{
+    Budget *budget = context->budget;
+    InlineSvgStyleChain *chain = budget_calloc(budget, 1, sizeof(*chain));
+    if (chain == NULL) return NULL;
+    chain->context = context;
+    chain->has_text = has_text;
+    chain->levels = budget_calloc(budget, 8, sizeof(*chain->levels));
+    chain->capacity = chain->levels == NULL ? 0 : 8u;
+    ComputedStyle *style = budget_malloc(budget, sizeof(*style));
+    if (chain->levels == NULL || style == NULL) {
+        budget_free(budget, style);
+        budget_free(budget, chain->levels);
+        budget_free(budget, chain);
+        return NULL;
+    }
+    *style = *root_style;
+    chain->levels[0].node = root;
+    chain->levels[0].style = style;
+    return chain;
+}
+
+static void inline_svg_style_chain_free(InlineSvgStyleChain *chain)
+{
+    if (chain == NULL) return;
+    Budget *budget = chain->context->budget;
+    for (size_t i = 0; i < chain->capacity; i++)
+        budget_free(budget, chain->levels[i].style);
+    budget_free(budget, chain->levels);
+    budget_free(budget, chain);
+}
+
+/* Makes `node` the element at `depth`, below those already there. */
+static bool inline_svg_chain_enter(InlineSvgStyleChain *chain, size_t depth,
+                                   lxb_dom_node_t *node)
+{
+    if (depth == chain->capacity) {
+        size_t capacity = chain->capacity * 2u;
+        void *grown = budget_realloc(chain->context->budget, chain->levels,
+                                     capacity * sizeof(*chain->levels));
+        if (grown == NULL) return false;
+        chain->levels = grown;
+        memset(chain->levels + chain->capacity, 0,
+               (capacity - chain->capacity) * sizeof(*chain->levels));
+        chain->capacity = capacity;
+    }
+    if (depth != 0 && chain->resolved_depth >= depth)
+        chain->resolved_depth = depth - 1u;
+    chain->levels[depth].node = node;
+    chain->levels[depth].current = 0;
+    return true;
+}
+
+/* The computed style of the element at `depth`, or NULL without memory. */
+static const ComputedStyle *inline_svg_chain_style(InlineSvgStyleChain *chain,
+                                                   size_t depth)
+{
+    while (chain->resolved_depth < depth) {
+        size_t at = chain->resolved_depth + 1u;
+        if (chain->levels[at].style == NULL) {
+            chain->levels[at].style = budget_malloc(
+                chain->context->budget, sizeof(ComputedStyle));
+            if (chain->levels[at].style == NULL) return NULL;
+        }
+        *chain->levels[at].style = style_for_node(
+            chain->context->stylesheet, chain->levels[at].node,
+            chain->levels[at - 1u].style);
+        chain->resolved_depth = at;
+    }
+    return chain->levels[depth].style;
+}
+
+/* An 0xRRGGBBAA colour as #rrggbb, or #rrggbbaa when it is translucent. */
+static void inline_svg_color_text(char *text, size_t capacity, uint32_t rgba)
+{
+    bool opaque = (rgba & 255u) == 255u;
+    snprintf(text, capacity, opaque ? "#%06x" : "#%08x",
+             (unsigned) (opaque ? rgba >> 8 : rgba));
+}
+
+/* Settle CSS color functions (light-dark(), color-mix(), hsl(), ...) to the
+   hex the cascade would compute, so the markup names what is drawn, and a
+   computed opacity to its number. */
 static void inline_svg_settle_value(const char *name, char *value,
                                     size_t capacity)
 {
     if (strchr(value, '(') != NULL && strncasecmp(value, "url(", 4) != 0
-        && strncasecmp(value, "rgb", 3) != 0
         && (strcmp(name, "fill") == 0 || strcmp(name, "stroke") == 0
             || strcmp(name, "stop-color") == 0)) {
         uint32_t color = 0;
         uint8_t alpha = 255;
-        if (style_color_parse(value, strlen(value), &color, &alpha)) {
-            if (alpha == 0) snprintf(value, capacity, "none");
-            else snprintf(value, capacity, "#%06x",
-                          (unsigned) (color & UINT32_C(0xffffff)));
-        }
+        if (style_color_parse(value, strlen(value), &color, &alpha))
+            inline_svg_color_text(value, capacity,
+                                  (color << 8) | alpha);
     }
     double number = 0.0;
     if (strstr(name, "opacity") != NULL
@@ -1016,89 +1222,155 @@ static void inline_svg_settle_value(const char *name, char *value,
         snprintf(value, capacity, "%.3f", number);
 }
 
+static bool inline_svg_set_attribute(lxb_dom_node_t *node, const char *name,
+                                     const char *value)
+{
+    return lxb_dom_element_set_attribute(
+        lxb_dom_interface_element(node), (const lxb_char_t *) name,
+        strlen(name), (const lxb_char_t *) value, strlen(value)) != NULL;
+}
+
 static bool inline_svg_apply_presentation_value(
-    const Stylesheet *sheet, lxb_dom_node_t *original,
-    lxb_dom_node_t *clone, InlineSvgStyleChain *chain, size_t depth,
-    const char *name, const char *css_value)
+    InlineSvgStyleChain *chain, size_t depth, lxb_dom_node_t *clone,
+    const char *name, bool inherited, const char *css_value)
 {
     /* Room for an attribute's var() references once substituted. */
     char value[STYLE_CUSTOM_RESOLVED_CAPACITY];
-    size_t name_length = strlen(name);
-    bool from_css = css_value != NULL;
-    bool invalid = false;
-    if (from_css) snprintf(value, sizeof(value), "%s", css_value);
-    if (!from_css) {
-        size_t attribute_length = 0;
-        const char *attribute = document_attribute(
-            original, name, &attribute_length);
-        if (attribute != NULL
-            && attribute_length < STYLE_RETAINED_VALUE_CAPACITY) {
-            memcpy(value, attribute, attribute_length);
-            value[attribute_length] = '\0';
-            /* Presentation attributes are CSS values: `fill="var(--x)"`
-               resolves on the element exactly like the same declaration
-               (the masthead logo of a large news page is filled with a
-               custom property; utility-CSS tokens are oklch()). One
-               that cannot resolve is invalid at computed-value time, so
-               the property is unset. */
-            if (strstr(value, "var(") != NULL
-                && !style_resolve_value_on_node(
-                       sheet, original, attribute, attribute_length,
-                       value, sizeof(value))) {
-                value[0] = '\0';
-                invalid = true;
-            }
-        } else {
-            value[0] = '\0';
-        }
-    }
-    bool inherited = inline_svg_inherited_presentation(name);
+    lxb_dom_node_t *original = chain->levels[depth].node;
+    size_t attribute_length = 0;
+    const char *attribute = document_attribute(original, name,
+                                               &attribute_length);
     uint8_t paint = strcmp(name, "fill") == 0 ? 1u
         : strcmp(name, "stroke") == 0 ? 2u : 0u;
-    chain->current[depth] &= (uint8_t) ~paint;
-    if (inline_svg_value_is(value, "inherit")
-        || (inherited && inline_svg_value_is(value, "unset"))) {
+    if (css_value == NULL && attribute == NULL
+        && (depth == 0 || (chain->levels[depth - 1u].current & paint) == 0))
+        return true;
+    if (attribute != NULL && attribute_length >= STYLE_RETAINED_VALUE_CAPACITY)
+        attribute_length = 0;
+    snprintf(value, sizeof(value), "%.*s",
+             css_value != NULL ? (int) strlen(css_value)
+                               : (int) attribute_length,
+             css_value != NULL ? css_value : attribute == NULL ? "" : attribute);
+    /* Presentation attributes are CSS values: `fill="var(--x)"` resolves on
+       the element exactly like the same declaration. One that cannot
+       resolve is invalid at computed-value time, so the property is unset. */
+    if (css_value == NULL && strstr(value, "var(") != NULL
+        && !style_resolve_value_on_node(
+               chain->context->stylesheet, original, attribute,
+               attribute_length, value, sizeof(value))) value[0] = '\0';
+    bool unset = inline_svg_value_is(value, "unset");
+    if (inline_svg_value_is(value, "inherit") || (inherited && unset)) {
         value[0] = '\0';
-    } else if (inline_svg_value_is(value, "initial")
-               || (!inherited && inline_svg_value_is(value, "unset"))) {
+    } else if (inline_svg_value_is(value, "initial") || unset) {
         const char *initial = inline_svg_initial_presentation(name);
-        if (initial == NULL) return true;
-        snprintf(value, sizeof(value), "%s", initial);
-    }
-    if (value[0] == '\0' && inherited && clone->parent != NULL
-        && clone->parent->type == LXB_DOM_NODE_TYPE_ELEMENT) {
-        size_t parent_length = 0;
-        const char *parent = document_attribute(
-            clone->parent, name, &parent_length);
-        if (parent != NULL
-            && parent_length < STYLE_RETAINED_VALUE_CAPACITY) {
-            memcpy(value, parent, parent_length);
-            value[parent_length] = '\0';
-        }
-        if (depth != 0 && (chain->current[depth - 1u] & paint) != 0)
-            snprintf(value, sizeof(value), "currentcolor");
+        snprintf(value, sizeof(value), "%s", initial == NULL ? "" : initial);
     }
     if (value[0] == '\0') {
-        /* The clone still carries the unresolved var() text, which the
-           rasterizer would read as an unknown colour. */
-        if (invalid) {
+        /* The rasterizer inherits by itself, except the element's own color
+           for a paint that is currentColor further up. */
+        if (depth != 0 && (chain->levels[depth - 1u].current & paint) != 0) {
+            chain->levels[depth].current |= paint;
+            const ComputedStyle *style = inline_svg_chain_style(chain, depth);
+            if (style == NULL) return false;
+            uint32_t rgba = inline_svg_style_rgba(style);
+            if (rgba != inline_svg_style_rgba(chain->levels[depth - 1u].style)) {
+                inline_svg_color_text(value, sizeof(value), rgba);
+                return inline_svg_set_attribute(clone, name, value);
+            }
+        }
+        /* The clone's own attribute gives way to what is inherited. */
+        if (attribute != NULL && attribute_length != 0)
             (void) lxb_dom_element_remove_attribute(
                 lxb_dom_interface_element(clone),
-                (const lxb_char_t *) name, name_length);
-        }
+                (const lxb_char_t *) name, strlen(name));
         return true;
     }
     inline_svg_settle_value(name, value, sizeof(value));
     if (inline_svg_value_is(value, "currentcolor")) {
-        chain->current[depth] |= paint;
-        uint32_t color = inline_svg_chain_color(chain, depth);
-        snprintf(value, sizeof(value), "#%06x",
-                 (unsigned) (color & UINT32_C(0xffffff)));
+        chain->levels[depth].current |= paint;
+        const ComputedStyle *style = inline_svg_chain_style(chain, depth);
+        if (style == NULL) return false;
+        inline_svg_color_text(value, sizeof(value),
+                              inline_svg_style_rgba(style));
     }
-    return lxb_dom_element_set_attribute(
-        lxb_dom_interface_element(clone),
-        (const lxb_char_t *) name, name_length,
-        (const lxb_char_t *) value, strlen(value)) != NULL;
+    return inline_svg_set_attribute(clone, name, value);
+}
+
+/* What a rule gives an element in properties that ComputedStyle holds. One
+   that differs from the parent's in an inherited property was declared, and
+   overrides the attribute; the rasterizer inherits the others. */
+static TILEFINCH_OUT_OF_LINE bool inline_svg_apply_computed(
+    InlineSvgStyleChain *chain, size_t depth, lxb_dom_node_t *clone)
+{
+    static const char *const drawn[] = {
+        "g", "svg", "use", "a", "switch", "text", "tspan", "textPath",
+        "image"
+    };
+    lxb_dom_node_t *original = chain->levels[depth].node;
+    bool shape = !image_name_is_any(original, drawn,
+                                    sizeof(drawn) / sizeof(drawn[0]));
+    if (shape && !inline_svg_is_shape(original)) return true;
+    const ComputedStyle *style = inline_svg_chain_style(chain, depth);
+    if (style == NULL) return false;
+    const ComputedStyle *parent = depth == 0 ? NULL
+        : chain->levels[depth - 1u].style;
+    const Stylesheet *sheet = chain->context->stylesheet;
+    bool okay = true;
+    char value[STYLE_RETAINED_VALUE_CAPACITY];
+    if (parent != NULL) {
+        if (style->display == DISPLAY_NONE)
+            return inline_svg_set_attribute(clone, "display", "none");
+        if (style->visibility_hidden != parent->visibility_hidden)
+            okay = inline_svg_set_attribute(
+                clone, "visibility",
+                style->visibility_hidden ? "hidden" : "visible");
+        /* A declaration on the element is still there to be read. */
+        const char *own = document_attribute(original, "style", NULL);
+        const char *moves = own == NULL ? NULL : strstr(own, "transform");
+        const float *turn = style_transform_turn(sheet, style);
+        if ((style->has_transform || turn != NULL)
+            && (moves == NULL || strchr(moves, 'v') != NULL)) {
+            style_transform_matrix_text(sheet, style, 0, 0, value,
+                                        sizeof(value));
+            okay &= inline_svg_set_attribute(clone, "transform", value);
+        }
+        if (style_retained_property_value(sheet, original, "clip-path", 9,
+                                          value, sizeof(value))
+            && strncasecmp(value, "url(", 4) == 0)
+            okay &= inline_svg_set_attribute(clone, "clip-path", value);
+    }
+    if (shape || !chain->has_text) return okay;
+    int size = style->font_size * 64 + style->font_size_fraction;
+    if (parent != NULL ? size != parent->font_size * 64
+                                     + parent->font_size_fraction
+                       : size != 16 * 64
+                         && document_attribute(original, "font-size", NULL)
+                                == NULL) {
+        snprintf(value, sizeof(value), "%g", size / 64.0);
+        okay &= inline_svg_set_attribute(clone, "font-size", value);
+    }
+    if (parent != NULL ? style->font_weight != parent->font_weight
+                       : style->font_bold) {
+        snprintf(value, sizeof(value), "%u", (unsigned) style->font_weight);
+        okay &= inline_svg_set_attribute(clone, "font-weight", value);
+    }
+    if (style->font_italic != (parent != NULL && parent->font_italic))
+        okay &= inline_svg_set_attribute(
+            clone, "font-style", style->font_italic ? "italic" : "normal");
+    FontFamily family = style->font_family;
+    if (parent != NULL ? family != parent->font_family
+                       : family != FONT_SANS
+                         && document_attribute(original, "font-family", NULL)
+                                == NULL) {
+        /* The page's own faces are not at hand there. */
+        if (family >= TILEFINCH_WEB_FONT_BASE)
+            family = (FontFamily) ((family - TILEFINCH_WEB_FONT_BASE)
+                                   % TILEFINCH_WEB_FONT_FAMILY_STRIDE);
+        snprintf(value, sizeof(value), SVG_FONT_FAMILY_MARK "%u",
+                 (unsigned) family);
+        okay &= inline_svg_set_attribute(clone, "font-family", value);
+    }
+    return okay;
 }
 
 static size_t inline_svg_plain_slot(const lxb_dom_node_t *node)
@@ -1111,20 +1383,20 @@ static size_t inline_svg_plain_slot(const lxb_dom_node_t *node)
 /* Fill in the inherited values the root of an inline SVG does not set itself
    from the elements around it: `button { fill: red }` colors its icon.
    Ancestors known to pass nothing on end the walk, so icons that share them
-   look each one up once. */
+   look each one up once. `outer` is room for one ancestor's values. */
 static TILEFINCH_OUT_OF_LINE bool inline_svg_inherit_presentation(
     ImageLoadContext *context, lxb_dom_node_t *root,
-    StyleRetainedPresentationValues *own)
+    StyleRetainedPresentationValues *own,
+    StyleRetainedPresentationValues *outer)
 {
-    uint16_t wanted = 0;
-    for (size_t i = 0; i < STYLE_RETAINED_PRESENTATION_COUNT; i++) {
-        const char *name = style_retained_presentation_name(i);
-        uint16_t bit = (uint16_t) (UINT16_C(1) << i);
+    uint32_t wanted = 0;
+    for (size_t i = 0; i < STYLE_RETAINED_PRESENTATION_INHERITED; i++) {
+        uint32_t bit = UINT32_C(1) << i;
         size_t length = 0;
-        if (name == NULL || !inline_svg_inherited_presentation(name)) continue;
         bool set = (own->present_mask & bit) != 0;
         const char *value = set ? own->values[i]
-            : document_attribute(root, name, &length);
+            : document_attribute(root, style_retained_presentation_name(i),
+                                 &length);
         if (value == NULL || (set && (inline_svg_value_is(value, "inherit")
                                       || inline_svg_value_is(value, "unset"))))
             wanted |= bit;
@@ -1141,7 +1413,6 @@ static TILEFINCH_OUT_OF_LINE bool inline_svg_inherit_presentation(
         context->svg_plain_stylesheet_generation =
             context->stylesheet->build_generation;
     }
-    StyleRetainedPresentationValues outer;
     lxb_dom_node_t *first = document_flat_parent(root);
     bool plain = true;
     size_t walked = 0;
@@ -1152,19 +1423,17 @@ static TILEFINCH_OUT_OF_LINE bool inline_svg_inherit_presentation(
         if (context->svg_plain_ancestors[inline_svg_plain_slot(at)] == at)
             break;
         if (!style_retained_presentation_values(
-                context->stylesheet, at, &outer)) return false;
-        for (size_t i = 0; i < STYLE_RETAINED_PRESENTATION_COUNT; i++) {
-            uint16_t bit = (uint16_t) (UINT16_C(1) << i);
-            if ((outer.present_mask & bit) == 0
-                || !inline_svg_inherited_presentation(
-                       style_retained_presentation_name(i))
-                || inline_svg_value_is(outer.values[i], "inherit")
-                || inline_svg_value_is(outer.values[i], "unset")) continue;
+                context->stylesheet, at, outer)) return false;
+        for (size_t i = 0; i < STYLE_RETAINED_PRESENTATION_INHERITED; i++) {
+            uint32_t bit = UINT32_C(1) << i;
+            if ((outer->present_mask & bit) == 0
+                || inline_svg_value_is(outer->values[i], "inherit")
+                || inline_svg_value_is(outer->values[i], "unset")) continue;
             plain = false;
             if ((wanted & bit) == 0) continue;
-            memcpy(own->values[i], outer.values[i], sizeof(own->values[i]));
+            memcpy(own->values[i], outer->values[i], sizeof(own->values[i]));
             own->present_mask |= bit;
-            wanted &= (uint16_t) ~bit;
+            wanted &= ~bit;
         }
     }
     if (!plain || walked == INLINE_SVG_OUTER_ANCESTORS) return true;
@@ -1174,57 +1443,101 @@ static TILEFINCH_OUT_OF_LINE bool inline_svg_inherit_presentation(
     return true;
 }
 
-static bool inline_svg_apply_node_presentation(
-    ImageLoadContext *context, lxb_dom_node_t *original,
-    lxb_dom_node_t *clone, InlineSvgStyleChain *chain, size_t depth)
+static bool inline_svg_apply_node_presentation(InlineSvgStyleChain *chain,
+                                               size_t depth,
+                                               lxb_dom_node_t *clone)
 {
-    StyleRetainedPresentationValues retained;
-    if (!style_retained_presentation_values(
-            context->stylesheet, original, &retained)
+    ImageLoadContext *context = chain->context;
+    lxb_dom_node_t *original = chain->levels[depth].node;
+    StyleRetainedPresentationValues *own = &chain->own;
+    if (!style_retained_presentation_values(context->stylesheet, original, own)
         || (depth == 0 && !inline_svg_inherit_presentation(
-                              context, original, &retained))) return false;
+                              context, original, own, &chain->outer)))
+        return false;
     for (size_t i = 0; i < STYLE_RETAINED_PRESENTATION_COUNT; i++) {
         const char *name = style_retained_presentation_name(i);
-        uint16_t bit = (uint16_t) (UINT16_C(1) << i);
-        const char *css_value = (retained.present_mask & bit) != 0
-            ? retained.values[i] : NULL;
-        /* Layout fades the root's box by its CSS opacity. */
-        if (depth == 0 && css_value != NULL && name != NULL
-            && strcmp(name, "opacity") == 0) css_value = "1";
-        if (name == NULL
-            || !inline_svg_apply_presentation_value(
-                context->stylesheet, original, clone, chain, depth, name,
-                css_value)) return false;
+        const char *css_value = (own->present_mask & (UINT32_C(1) << i)) != 0
+            ? own->values[i] : NULL;
+        bool inherited = i < STYLE_RETAINED_PRESENTATION_INHERITED;
+        if (depth == 0 && !inherited) {
+            /* Layout fades and turns the root's box. */
+            if (strcmp(name, "opacity") != 0) continue;
+            if (css_value != NULL) css_value = "1";
+        }
+        if (!inline_svg_apply_presentation_value(chain, depth, clone, name,
+                                                 inherited, css_value))
+            return false;
+    }
+    return inline_svg_apply_computed(chain, depth, clone);
+}
+
+/* Writes the styles of `original` and what it holds, the element at `depth`
+   of the chain, into its copy `clone` as attributes. */
+static bool inline_svg_apply_presentation(InlineSvgStyleChain *chain,
+                                          lxb_dom_node_t *original,
+                                          lxb_dom_node_t *clone, size_t depth)
+{
+    lxb_dom_node_t *at = original, *copy = clone;
+    for (size_t styled = 0; styled < INLINE_SVG_STYLE_NODE_LIMIT;) {
+        if (at->type == LXB_DOM_NODE_TYPE_ELEMENT) {
+            styled++;
+            if (!inline_svg_chain_enter(chain, depth, at)
+                || !inline_svg_apply_node_presentation(chain, depth, copy))
+                return false;
+        }
+        if (at->first_child != NULL && copy->first_child != NULL) {
+            at = at->first_child;
+            copy = copy->first_child;
+            depth++;
+            continue;
+        }
+        while (at != original && (at->next == NULL || copy->next == NULL)) {
+            at = at->parent;
+            copy = copy->parent;
+            depth--;
+        }
+        if (at == original) break;
+        at = at->next;
+        copy = copy->next;
     }
     return true;
 }
 
-static bool inline_svg_apply_presentation(
-    ImageLoadContext *context, lxb_dom_node_t *original,
-    lxb_dom_node_t *clone, InlineSvgStyleChain *chain,
-    size_t depth, size_t *node_count)
+/* A copy of an element of the page outside the <svg>, with its styles. What
+   its rules leave open comes from where it is put. */
+static lxb_dom_node_t *inline_svg_styled_copy(InlineSvgStyleChain *chain,
+                                              lxb_dom_node_t *target)
 {
-    if (original == NULL || clone == NULL || chain == NULL
-        || node_count == NULL || depth > INLINE_SVG_STYLE_DEPTH_LIMIT
-        || ++*node_count > INLINE_SVG_STYLE_NODE_LIMIT) return false;
-    chain->nodes[depth] = original;
-    if (depth > 0 && chain->resolved_depth >= depth) {
-        chain->resolved_depth = depth - 1u;
+    lxb_dom_node_t *copy = lxb_dom_node_clone(target, true);
+    if (copy != NULL
+        && !inline_svg_apply_presentation(chain, target, copy, 1u)) {
+        lxb_dom_node_destroy_deep(copy);
+        copy = NULL;
     }
-    if (original->type == LXB_DOM_NODE_TYPE_ELEMENT) {
-        if (!inline_svg_apply_node_presentation(
-                context, original, clone, chain, depth)) return false;
+    return copy;
+}
+
+/* Gives every reference what its <use> copies. */
+static bool inline_svg_bind_instances(InlineSvgReferences *table,
+                                      InlineSvgStyleChain *chain,
+                                      lxb_dom_node_t *clone)
+{
+    for (size_t i = 0; i < table->reference_count; i++) {
+        InlineSvgReference *reference = &table->references[i];
+        if (reference->target == NULL) continue;
+        if (inline_svg_node_within(reference->target, table->svg)) {
+            reference->instance = inline_svg_clone_counterpart(
+                table->svg, clone, reference->target);
+            continue;
+        }
+        size_t limit = INLINE_SVG_EXPANSION_NODE_LIMIT;
+        if (inline_svg_subtree_nodes(reference->target, limit) > limit)
+            continue;
+        reference->instance = inline_svg_styled_copy(chain, reference->target);
+        reference->owned = reference->instance != NULL;
+        if (!reference->owned) return false;
     }
-    lxb_dom_node_t *original_child = original->first_child;
-    lxb_dom_node_t *clone_child = clone->first_child;
-    while (original_child != NULL && clone_child != NULL) {
-        if (!inline_svg_apply_presentation(
-                context, original_child, clone_child, chain,
-                depth + 1, node_count)) return false;
-        original_child = original_child->next;
-        clone_child = clone_child->next;
-    }
-    return original_child == NULL && clone_child == NULL;
+    return true;
 }
 
 static bool inline_svg_non_rendering_element(lxb_dom_node_t *node)
@@ -1234,7 +1547,10 @@ static bool inline_svg_non_rendering_element(lxb_dom_node_t *node)
     const lxb_char_t *name = lxb_dom_element_local_name(
         lxb_dom_interface_element(node), &len);
     if (name == NULL) return false;
-    return (len == 5u && strncasecmp((const char *) name, "title", 5u) == 0)
+    return (len == 5u && (strncasecmp((const char *) name, "title", 5u) == 0
+                          /* Applied by now, with the page's other rules. */
+                          || strncasecmp((const char *) name, "style", 5u)
+                                 == 0))
         || (len == 4u && strncasecmp((const char *) name, "desc", 4u) == 0)
         || (len == 8u && strncasecmp((const char *) name, "metadata", 8u) == 0);
 }
@@ -1282,9 +1598,10 @@ static void inline_svg_settle_style_attribute(lxb_dom_element_t *element,
         while (name_length != 0
                && isspace((unsigned char) text[start + name_length - 1u]))
             name_length--;
-        bool carried = memchr(text + colon, '%', end - colon) != NULL
-            && name_length == 9
-            && strncasecmp(text + start, "transform", 9) == 0;
+        bool carried = name_length == 9
+            && strncasecmp(text + start, "transform", 9) == 0
+            && (memchr(text + colon, '%', end - colon) != NULL
+                || memchr(text + colon, 'v', end - colon) != NULL);
         for (size_t i = 0; !carried && i < STYLE_RETAINED_PRESENTATION_COUNT;
              i++) {
             const char *name = style_retained_presentation_name(i);
@@ -1307,37 +1624,50 @@ static void inline_svg_settle_style_attribute(lxb_dom_element_t *element,
         (const lxb_char_t *) kept, used);
 }
 
+/* A started animation's kept value, "name=value" in an engine marker, is
+   what the clone draws for the attribute it names. */
+static void inline_svg_apply_animated_value(lxb_dom_element_t *element,
+                                            lxb_dom_attr_t *marker)
+{
+    size_t length = 0;
+    const lxb_char_t *text = lxb_dom_attr_value(marker, &length);
+    const lxb_char_t *split = text == NULL ? NULL : memchr(text, '=', length);
+    if (split == NULL || split == text) return;
+    (void) lxb_dom_element_set_attribute(
+        element, text, (size_t) (split - text), split + 1,
+        length - (size_t) (split - text) - 1u);
+}
+
 /* Strip non-rendering DOM metadata after <use> expansion and style inlining
    so visually identical inline icons share one canonical hash and parse. */
-static void inline_svg_strip_non_rendering_attrs(lxb_dom_node_t *node,
-                                                 bool is_root)
+static void inline_svg_strip_non_rendering_attrs(lxb_dom_node_t *root)
 {
-    if (node == NULL) return;
-    if (node->type == LXB_DOM_NODE_TYPE_ELEMENT) {
+    for (lxb_dom_node_t *node = root, *next; node != NULL; node = next) {
+        bool dropped = node != root && inline_svg_non_rendering_element(node);
+        next = inline_svg_next_node(root, node, dropped);
+        if (dropped) {
+            lxb_dom_node_remove(node);
+            lxb_dom_node_destroy_deep(node);
+            continue;
+        }
+        if (node->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
         lxb_dom_element_t *element = lxb_dom_interface_element(node);
         lxb_dom_attr_t *attr = lxb_dom_element_first_attribute(element);
         while (attr != NULL) {
-            lxb_dom_attr_t *next = lxb_dom_element_next_attribute(attr);
+            lxb_dom_attr_t *after = lxb_dom_element_next_attribute(attr);
             size_t len = 0;
             const lxb_char_t *name = lxb_dom_attr_local_name(attr, &len);
+            static const char animated[] = "data-tilefinch-animated-";
+            if (name != NULL && len > sizeof(animated) - 1u
+                && memcmp(name, animated, sizeof(animated) - 1u) == 0)
+                inline_svg_apply_animated_value(element, attr);
             if (name != NULL
-                && inline_svg_non_rendering_attr(name, len, is_root)) {
+                && inline_svg_non_rendering_attr(name, len, node == root)) {
                 (void) lxb_dom_element_remove_attribute(element, name, len);
             }
-            attr = next;
+            attr = after;
         }
-        inline_svg_settle_style_attribute(element, is_root);
-    }
-    lxb_dom_node_t *child = node->first_child;
-    while (child != NULL) {
-        lxb_dom_node_t *next = child->next;
-        if (inline_svg_non_rendering_element(child)) {
-            lxb_dom_node_remove(child);
-            lxb_dom_node_destroy_deep(child);
-        } else {
-            inline_svg_strip_non_rendering_attrs(child, false);
-        }
-        child = next;
+        inline_svg_settle_style_attribute(element, node == root);
     }
 }
 
@@ -1361,18 +1691,189 @@ static int inline_svg_parse_px_attr(lxb_dom_node_t *root, const char *name)
 }
 
 /* The serializer writes local names, which the parser keeps in lower case;
-   the rasterizer knows gradients by their exact names. */
-static void inline_svg_restore_gradient_names(InlineSvgBuffer *source)
+   the rasterizer knows elements by their exact names. */
+static void inline_svg_restore_names(InlineSvgBuffer *source)
 {
-    static const char tail[] = "gradient";
+    static const char names[][15] = {
+        "linearGradient", "radialGradient", "clipPath", "textPath",
+        "foreignObject"
+    };
     char *at = source->data, *end = at + source->length;
-    while ((size_t) (end - at) > 16u
-           && (at = memchr(at, '<', (size_t) (end - at) - 16u)) != NULL) {
-        at++;
-        char *name = *at == '/' ? at + 1 : at;
-        if ((memcmp(name, "linear", 6) == 0 || memcmp(name, "radial", 6) == 0)
-            && memcmp(name + 6, tail, sizeof(tail) - 1u) == 0) name[6] = 'G';
+    while ((at = memchr(at, '<', (size_t) (end - at))) != NULL) {
+        char *name = ++at;
+        if (name != end && *name == '/') name++;
+        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+            size_t length = strlen(names[i]);
+            if ((size_t) (end - name) > length
+                && strncasecmp(name, names[i], length) == 0)
+                memcpy(name, names[i], length);
+        }
     }
+}
+
+/* Notes the definitions that attributes of `root` and what it holds name. */
+static void inline_svg_collect_definitions(InlineSvgReferences *table,
+                                           lxb_dom_node_t *root)
+{
+    static const char *const linked[] = {
+        "linearGradient", "radialGradient", "pattern"
+    };
+    for (lxb_dom_node_t *node = root; node != NULL;
+         node = inline_svg_next_node(root, node, false)) {
+        if (node->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
+        bool gradient = image_name_is_any(node, linked, 3);
+        for (lxb_dom_attr_t *attribute =
+                 lxb_dom_interface_element(node)->first_attr;
+             attribute != NULL; attribute = attribute->next) {
+            size_t name_length = 0, length = 0;
+            const lxb_char_t *name = lxb_dom_attr_qualified_name(
+                attribute, &name_length);
+            const char *value = (const char *) lxb_dom_attr_value(
+                attribute, &length);
+            /* Outlines are long and name nothing. */
+            if (name == NULL || value == NULL || *name == 'd' || *name == 'p')
+                continue;
+            size_t at = 0;
+            if (!gradient || name_length < 4u
+                || memcmp(name + name_length - 4u, "href", 4) != 0) {
+                while (at + 5u < length && memcmp(value + at, "url(", 4) != 0)
+                    at++;
+                if (at + 5u >= length) continue;
+                at += 4u;
+                if (value[at] == '\'' || value[at] == '"') at++;
+            }
+            if (at >= length || value[at] != '#') continue;
+            size_t start = ++at;
+            while (at < length && strchr("'\") \t", value[at]) == NULL) at++;
+            if (at != start)
+                (void) inline_svg_reference(table, value + start, at - start,
+                                            true);
+        }
+    }
+}
+
+/* Gradients, clips, masks and filters may be defined in another <svg> of the
+   page. Each one the artwork names and does not hold is copied to its end,
+   and what a copy names in turn is looked up in the next round. */
+static TILEFINCH_OUT_OF_LINE bool inline_svg_copy_definitions(
+    InlineSvgReferences *table, InlineSvgStyleChain *chain,
+    lxb_dom_node_t *clone)
+{
+    static const char *const kinds[] = {
+        "linearGradient", "radialGradient", "clipPath", "mask", "filter",
+        "pattern", "marker"
+    };
+    inline_svg_references_free(table);
+    inline_svg_collect_definitions(table, clone);
+    for (size_t read = 0; read < table->reference_count && !table->failed;) {
+        size_t first = read, last = table->reference_count;
+        inline_svg_find_references(table, first, clone, NULL);
+        for (size_t i = first; i < last; i++)
+            table->references[i].instance = table->references[i].target;
+        inline_svg_find_references(table, first, inline_svg_page_root(table),
+                                   table->svg);
+        for (; read < last && !table->failed; read++) {
+            lxb_dom_node_t *target = table->references[read].target;
+            table->lacks_definition |= target == NULL;
+            if (target == NULL || table->references[read].instance != NULL
+                || !image_name_is_any(target, kinds,
+                                      sizeof(kinds) / sizeof(kinds[0]))
+                || !inline_svg_admit_copy(table, target)) continue;
+            lxb_dom_node_t *copy = inline_svg_styled_copy(chain, target);
+            if (copy == NULL) return false;
+            if (lxb_dom_node_append_child(clone, copy)
+                    != LXB_DOM_EXCEPTION_OK) {
+                lxb_dom_node_destroy_deep(copy);
+                return false;
+            }
+            inline_svg_collect_definitions(table, copy);
+        }
+    }
+    return !table->failed;
+}
+
+/* pointer-events:all and its like: a press inside a shape without a fill
+   counts. The nearest attribute or inline declaration answers. */
+static bool inline_svg_takes_inside(lxb_dom_node_t *node)
+{
+    for (; node != NULL && node->ns == LXB_NS_SVG; node = node->parent) {
+        const char *value = document_attribute(node, "style", NULL);
+        value = value == NULL ? NULL : strstr(value, "pointer-events:");
+        value = value != NULL ? value + 15
+            : document_attribute(node, "pointer-events", NULL);
+        if (value == NULL) continue;
+        while (*value == ' ') value++;
+        return *value == 'a' || *value == 'f' || *value == 'b';
+    }
+    return false;
+}
+
+#define INLINE_SVG_NUMBER "tf"
+/* Numbers the shapes of CLONE after the elements of NODE they came from,
+   for images_svg_node_at. */
+static void inline_svg_number_shapes(lxb_dom_node_t *node,
+                                     lxb_dom_node_t *clone)
+{
+    lxb_dom_node_t *at = node, *copy = clone;
+    for (unsigned number = 0; at != NULL && copy != NULL;
+         at = inline_svg_next_node(node, at, false),
+         copy = inline_svg_next_node(clone, copy, false)) {
+        if (at->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
+        number++;
+        if (!inline_svg_is_shape(at) && !document_element_name_is(at, "use"))
+            continue;
+        char text[16];
+        int length = snprintf(text, sizeof(text), "%u",
+                              number * 2u + inline_svg_takes_inside(at));
+        (void) lxb_dom_element_set_attribute(
+            lxb_dom_interface_element(copy),
+            (const lxb_char_t *) INLINE_SVG_NUMBER, 2,
+            (const lxb_char_t *) text, (size_t) length);
+    }
+}
+
+/* What a <use> draws is the <use>. */
+static void inline_svg_number_instances(lxb_dom_node_t *clone)
+{
+    for (lxb_dom_node_t *at = clone; at != NULL;
+         at = inline_svg_next_node(clone, at, false)) {
+        size_t length = 0;
+        const char *number = inline_svg_is_shape(at) ? NULL
+            : document_attribute(at, INLINE_SVG_NUMBER, &length);
+        if (number == NULL) continue;
+        for (lxb_dom_node_t *in = at; in != NULL;
+             in = inline_svg_next_node(at, in, false))
+            if (in != at && (inline_svg_is_shape(in)
+                             || document_attribute(in, INLINE_SVG_NUMBER, NULL)))
+                (void) lxb_dom_element_set_attribute(
+                    lxb_dom_interface_element(in),
+                    (const lxb_char_t *) INLINE_SVG_NUMBER, 2,
+                    (const lxb_char_t *) number, length);
+    }
+}
+
+/* How the drawing of `clone` meets the box layout gives its element, and
+   whether scaling it there would not do. */
+static ImageSvgBox inline_svg_box(lxb_dom_node_t *clone,
+                                  const ComputedStyle *style, bool *redrawn)
+{
+    size_t length = 0;
+    if (document_attribute(clone, "viewBox", &length) != NULL) {
+        const char *aspect = document_attribute(
+            clone, "preserveAspectRatio", &length);
+        *redrawn = aspect != NULL;
+        return aspect != NULL && length == 4
+            && memcmp(aspect, "none", 4) == 0 ? IMAGE_SVG_BOX_STRETCHED
+                                              : IMAGE_SVG_BOX_RATIO;
+    }
+    bool across = style->has_width
+        && (style->width_percent || style->width_offset != 0
+            || style->width <= 0 || style->width > 32767);
+    bool down = style->has_height
+        && (style->height_percent || style->height <= 0
+            || style->height > 32767);
+    *redrawn = across || down;
+    return across || down ? IMAGE_SVG_BOX_FOLLOWED : IMAGE_SVG_BOX_CUT;
 }
 
 static bool inline_svg_serialize_expanded(ImageLoadContext *context,
@@ -1383,43 +1884,64 @@ static bool inline_svg_serialize_expanded(ImageLoadContext *context,
 {
     if (out_width != NULL) *out_width = 0;
     if (out_height != NULL) *out_height = 0;
-    InlineSvgUseValidation validation = {
+    if (root_style == NULL) return false;
+    InlineSvgReferences table = {
+        .budget = context->budget,
         .document = context->document,
         .svg = node,
         .id_visits = &context->images->stats.inline_svg_id_visits
     };
-    if (!inline_svg_validate_tree(&validation, node, 0)) return false;
-    lxb_dom_node_t *clone = lxb_dom_node_clone(node, true);
-    size_t styled_nodes = 0;
-    InlineSvgStyleChain chain = {
-        .sheet = context->stylesheet,
-        .root_style = root_style,
-        .resolved_depth = 0
-    };
-    if (clone == NULL || root_style == NULL
-        || !inline_svg_apply_presentation(
-            context, node, clone, &chain, 0, &styled_nodes)) {
+    lxb_dom_node_t *clone = !inline_svg_collect_references(&table) ? NULL
+        : lxb_dom_node_clone(node, true);
+    InlineSvgStyleChain *chain = clone == NULL ? NULL
+        : inline_svg_style_chain_new(context, node, root_style,
+                                     table.has_text);
+    bool okay = chain != NULL
+        && inline_svg_apply_presentation(chain, node, clone, 0);
+    if (okay && context->number_svg_shapes)
+        inline_svg_number_shapes(node, clone);
+    okay = okay && inline_svg_bind_instances(&table, chain, clone)
+        && inline_svg_apply_default_viewport(clone, root_style)
+        && inline_svg_apply_single_symbol_viewbox(&table, clone, node);
+    for (lxb_dom_node_t *at = clone; okay && at != NULL;) {
+        if (document_element_name_is(at, "use"))
+            at = inline_svg_expand_one_use(&table, clone, at);
+        else
+            at = inline_svg_next_node(clone, at,
+                                      inline_svg_definition_container(at));
+    }
+    okay = okay && !table.failed;
+    if (okay) {
+        inline_svg_remove_symbols(clone);
+        bool too_many = false;
+        okay = !table.left_out
+            /* Nothing is left to draw. */
+            || image_inline_svg_draws_content(
+                   clone, INLINE_SVG_STYLE_NODE_LIMIT, &too_many) || too_many;
+        okay = okay && inline_svg_copy_definitions(&table, chain, clone);
+    }
+    inline_svg_style_chain_free(chain);
+    inline_svg_references_free(&table);
+    context->svg_lacks_definition = table.lacks_definition;
+    if (!okay) {
         if (clone != NULL) lxb_dom_node_destroy_deep(clone);
         return false;
     }
-    if (!inline_svg_bind_instances(&validation, clone)
-        || !inline_svg_apply_default_viewport(clone, root_style)
-        || !inline_svg_apply_single_symbol_viewbox(
-               &validation, clone, node)) {
-        lxb_dom_node_destroy_deep(clone);
-        return false;
-    }
-    size_t expanded = 0;
-    lxb_dom_node_t *use = NULL;
-    while ((use = inline_svg_first_rendered_use(clone)) != NULL) {
-        if (expanded++ >= validation.use_count
-            || !inline_svg_expand_one_use(&validation, use)) {
-            lxb_dom_node_destroy_deep(clone);
-            return false;
-        }
-    }
-    inline_svg_remove_symbols(clone);
-    inline_svg_strip_non_rendering_attrs(clone, true);
+    if (context->number_svg_shapes) inline_svg_number_instances(clone);
+    context->svg_box = inline_svg_box(clone, root_style,
+                                      &context->svg_redrawn);
+    size_t overflow_length = 0;
+    const char *overflow = document_attribute(clone, "overflow",
+                                              &overflow_length);
+    context->svg_open = context->svg_box == IMAGE_SVG_BOX_CUT
+        && !root_style->overflow_x_scroll && !root_style->overflow_y_scroll
+        && (!root_style->overflow_y_hidden
+            || (overflow != NULL && overflow_length == 7
+                && memcmp(overflow, "visible", 7) == 0));
+    if (context->svg_open
+        && !inline_svg_set_attribute(clone, "overflow", "visible"))
+        context->svg_open = false;
+    inline_svg_strip_non_rendering_attrs(clone);
     if (out_width != NULL && out_height != NULL) {
         int resolved_w = inline_svg_parse_px_attr(clone, "width");
         int resolved_h = inline_svg_parse_px_attr(clone, "height");
@@ -1431,7 +1953,7 @@ static bool inline_svg_serialize_expanded(ImageLoadContext *context,
     bool serialized = lxb_html_serialize_tree_cb(
         clone, inline_svg_receive, source) == LXB_STATUS_OK
         && source->data != NULL && source->length != 0;
-    if (serialized) inline_svg_restore_gradient_names(source);
+    if (serialized) inline_svg_restore_names(source);
     lxb_dom_node_destroy_deep(clone);
     return serialized;
 }
@@ -1441,20 +1963,20 @@ static bool inline_svg_serialize_expanded(ImageLoadContext *context,
    before rasterization; this preserves the common inherited icon case while
    keeping the retained raster independent of the stylesheet lifetime. */
 static void inline_svg_resolve_current_color(InlineSvgBuffer *buffer,
-                                             uint32_t color)
+                                             uint32_t rgba)
 {
     if (buffer == NULL || buffer->data == NULL) return;
-    char replacement[8];
-    snprintf(replacement, sizeof(replacement), "#%06x",
-             (unsigned) (color & UINT32_C(0xffffff)));
     static const char keyword[] = "currentColor";
+    char replacement[sizeof(keyword)];
+    inline_svg_color_text(replacement, sizeof(replacement), rgba);
+    size_t length = strlen(replacement);
     size_t read = 0, write = 0;
     while (read < buffer->length) {
         if (buffer->length - read >= sizeof(keyword) - 1u
             && strncasecmp(buffer->data + read, keyword,
                            sizeof(keyword) - 1u) == 0) {
-            memcpy(buffer->data + write, replacement, 7);
-            write += 7;
+            memcpy(buffer->data + write, replacement, length);
+            write += length;
             read += sizeof(keyword) - 1u;
         } else {
             buffer->data[write++] = buffer->data[read++];
@@ -1471,28 +1993,32 @@ static TILEFINCH_OUT_OF_LINE size_t external_svg_inherited_attributes(
     ImageLoadContext *context, lxb_dom_node_t *root, char *output,
     size_t capacity)
 {
-    StyleRetainedPresentationValues levels[2];
     lxb_dom_node_t *nodes[2] = {root->first_child, root};
     while (nodes[0] != NULL && nodes[0]->type != LXB_DOM_NODE_TYPE_ELEMENT)
         nodes[0] = nodes[0]->next;
     output[0] = '\0';
-    if (nodes[0] == NULL
+    /* Those of the two elements, and room for one around them. */
+    StyleRetainedPresentationValues *levels = nodes[0] == NULL ? NULL
+        : budget_malloc(context->budget, 3u * sizeof(*levels));
+    if (levels == NULL
         || !style_retained_presentation_values(
                context->stylesheet, nodes[0], &levels[0])
         || !style_retained_presentation_values(
                context->stylesheet, root, &levels[1])
-        || !inline_svg_inherit_presentation(context, root, &levels[1]))
+        || !inline_svg_inherit_presentation(context, root, &levels[1],
+                                            &levels[2])) {
+        budget_free(context->budget, levels);
         return 0;
+    }
     size_t used = 0;
-    for (size_t i = 0; i < STYLE_RETAINED_PRESENTATION_COUNT; i++) {
+    for (size_t i = 0; i < STYLE_RETAINED_PRESENTATION_INHERITED; i++) {
         const char *name = style_retained_presentation_name(i);
-        if (name == NULL || !inline_svg_inherited_presentation(name)) continue;
         char value[STYLE_CUSTOM_RESOLVED_CAPACITY];
         value[0] = '\0';
         for (size_t level = 0; level < 2u && value[0] == '\0'; level++) {
             size_t length = 0;
             const char *text = levels[level].values[i];
-            if ((levels[level].present_mask & (UINT16_C(1) << i)) == 0) {
+            if ((levels[level].present_mask & (UINT32_C(1) << i)) == 0) {
                 text = document_attribute(nodes[level], name, &length);
                 if (text == NULL || length >= STYLE_RETAINED_VALUE_CAPACITY)
                     continue;
@@ -1517,26 +2043,73 @@ static TILEFINCH_OUT_OF_LINE size_t external_svg_inherited_attributes(
         }
         used += (size_t) added;
     }
+    budget_free(context->budget, levels);
     return used;
+}
+
+/* Where a <use> of another file takes its artwork from: that file, or the
+   markup an earlier use of the same symbol kept, which can be colored again
+   for this one without another request. */
+typedef struct {
+    const char *data;
+    size_t length;
+    bool symbol;
+    bool cross_origin;
+} ExternalSvgArt;
+
+/* In such markup these stand before and after the symbol's own attributes. */
+static const char external_svg_own_start[] = " data-own=\"\"";
+static const char external_svg_own_end[] = " data-end=\"\"";
+
+static size_t external_svg_find(const ExternalSvgArt *art, size_t at,
+                                const char *wanted)
+{
+    size_t length = strlen(wanted);
+    for (; at + length <= art->length; at++)
+        if (memcmp(art->data + at, wanted, length) == 0) return at;
+    return SIZE_MAX;
+}
+
+static bool external_svg_kept_bounds(const ExternalSvgArt *art,
+                                     size_t *attributes_start,
+                                     size_t *attributes_end,
+                                     size_t *open_end, size_t *close_start)
+{
+    size_t own = external_svg_find(art, 0, external_svg_own_start);
+    if (own == SIZE_MAX) return false;
+    *attributes_start = own + sizeof(external_svg_own_start) - 1u;
+    *attributes_end = external_svg_find(art, *attributes_start,
+                                        external_svg_own_end);
+    if (*attributes_end == SIZE_MAX) return false;
+    *open_end = external_svg_find(art, *attributes_end, ">");
+    if (*open_end == SIZE_MAX || art->length < *open_end + 7u) return false;
+    *close_start = art->length - 6u;
+    return true;
 }
 
 static bool external_svg_materialize_symbol(
     ImageLoadContext *context, lxb_dom_node_t *node,
-    const FetchResult *fetched, InlineSvgBuffer *output)
+    const ExternalSvgArt *art, InlineSvgBuffer *output)
 {
     size_t href_length = 0;
     const char *href = inline_svg_external_use_href(node, &href_length);
-    if (href == NULL || fetched == NULL || fetched->data == NULL
-        || output == NULL) return false;
+    if (href == NULL || art->data == NULL) return false;
     size_t fragment = href_length;
     while (fragment != 0 && href[fragment - 1] != '#') fragment--;
     if (fragment == 0 || fragment == href_length) return false;
-    size_t attributes_start = 0, open_end = 0, close_start = 0;
-    if (!external_svg_symbol_bounds(
-            fetched->data, fetched->length, context->external_svg_symbols,
-            href + fragment,
-            href_length - fragment, &attributes_start, &open_end,
-            &close_start)) return false;
+    size_t attributes_start = 0, attributes_end = 0, open_end = 0;
+    size_t close_start = 0;
+    if (art->symbol) {
+        if (!external_svg_kept_bounds(art, &attributes_start, &attributes_end,
+                                      &open_end, &close_start)) return false;
+    } else {
+        if (!external_svg_symbol_bounds(
+                art->data, art->length, context->external_svg_symbols,
+                href + fragment,
+                href_length - fragment, &attributes_start, &open_end,
+                &close_start)) return false;
+        attributes_end = open_end;
+    }
 
     ComputedStyle style = {0};
     if (!image_style_chain_for_node(context->stylesheet, node, &style)) {
@@ -1548,7 +2121,7 @@ static bool external_svg_materialize_symbol(
     int height = style.has_height && !style.height_percent
                  && style.height > 0 && style.height <= 1024
                  ? style.height : width;
-    size_t attributes_length = open_end - attributes_start;
+    size_t attributes_length = attributes_end - attributes_start;
     size_t content_start = open_end + 1u;
     size_t content_length = close_start - content_start;
     if (attributes_length > EXTERNAL_SVG_SYMBOL_TAG_LIMIT
@@ -1565,29 +2138,58 @@ static bool external_svg_materialize_symbol(
     /* With a viewBox the artwork scales to the box, whatever size the
        sprite gives itself; the rasterizer takes the last of two sizes. */
     char size[48] = "";
-    for (size_t i = attributes_start; i + 8u < open_end; i++) {
-        if (strncasecmp(fetched->data + i, "viewBox=", 8) != 0) continue;
+    for (size_t i = attributes_start; i + 8u < attributes_end; i++) {
+        if (strncasecmp(art->data + i, "viewBox=", 8) != 0) continue;
         snprintf(size, sizeof(size), " width=\"%d\" height=\"%d\"",
                  width, height);
         break;
     }
+    char color[10];
+    inline_svg_color_text(color, sizeof(color), inline_svg_style_rgba(&style));
     int prefix = snprintf(
         output->data, capacity,
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%d\" "
-        "height=\"%d\"%s%.*s%s>",
-        width, height, inherited, (int) attributes_length,
-        fetched->data + attributes_start, size);
+        "height=\"%d\" color=\"%s\"%s%s%.*s%s%s>",
+        width, height, color, inherited, external_svg_own_start,
+        (int) attributes_length, art->data + attributes_start,
+        external_svg_own_end, size);
     if (prefix < 0 || (size_t) prefix >= capacity
         || content_length > capacity - (size_t) prefix - 7u) {
         budget_free(context->budget, output->data);
         memset(output, 0, sizeof(*output));
         return false;
     }
-    memcpy(output->data + prefix, fetched->data + content_start,
+    memcpy(output->data + prefix, art->data + content_start,
            content_length);
     output->length = (size_t) prefix + content_length;
     memcpy(output->data + output->length, "</svg>", 7u);
     output->length += 6u;
-    inline_svg_resolve_current_color(output, style.color);
     return true;
+}
+
+/* The markup kept for a use of the same symbol, in this table or in the one
+   a refresh replaces. */
+static bool external_svg_kept_art(const ImageLoadContext *context,
+                                  uint64_t source_hash, ExternalSvgArt *art)
+{
+    const ImageResources *tables[] = {context->images,
+                                      context->refresh_previous};
+    for (size_t t = 0; t < 2u; t++) {
+        for (size_t i = 0; tables[t] != NULL && i < tables[t]->count; i++) {
+            const ImageResource *item = &tables[t]->items[i];
+            if (item->source_hash != source_hash || item->encoded == NULL
+                || (item->retarget_flags & IMAGE_RETARGET_VECTOR) == 0
+                || item->is_mask || item->is_background || item->node == NULL
+                || !document_node_is_tag(item->node, LXB_TAG_SVG)) continue;
+            *art = (ExternalSvgArt) {
+                .data = (const char *) item->encoded,
+                .length = item->encoded_length,
+                .symbol = true, .cross_origin = item->cross_origin
+            };
+            size_t start, end, open_end, close_start;
+            if (external_svg_kept_bounds(art, &start, &end, &open_end,
+                                         &close_start)) return true;
+        }
+    }
+    return false;
 }

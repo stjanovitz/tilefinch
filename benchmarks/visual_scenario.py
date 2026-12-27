@@ -2314,19 +2314,6 @@ def qualify(
     )
 
 
-def runtime_body(log: str) -> str:
-    start = log.find("javascript-state ")
-    if start < 0:
-        return ""
-    end = log.find("\njavascript-section-retention ", start)
-    return log[start : len(log) if end < 0 else end]
-
-
-def log_number(pattern: str, log: str, default: int = 0) -> int:
-    match = re.search(pattern, log, re.MULTILINE)
-    return int(match.group(1)) if match else default
-
-
 def _claimed_routes(value: str, records: int) -> list[int] | None:
     if value == "none":
         return []

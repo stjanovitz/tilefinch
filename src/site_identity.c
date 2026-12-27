@@ -193,9 +193,9 @@ bool site_identity_accounts_host(const char *url)
 
 /* TEMPORARY: the only sites whose realms get the ARIA reflections. Google's
    sign-in check compares an element's properties with a Chromium
-   browser's, so its pages need them; no other page we know of reads them,
-   and every realm would pay about 30 KiB of resident bootstrap (of the
-   2 MiB bootstrap budget) for them. Drop this list, and install them
+   browser's, so its pages need them; other pages use little beyond the
+   common ones every realm has (reflected_attributes.inc), and every realm
+   would pay resident bootstrap memory for them. Drop this list, and install them
    everywhere, once the bootstrap has the room. Each entry matches itself
    and its subdomains. */
 static const char *const site_identity_aria_domains[] = { "google.com" };

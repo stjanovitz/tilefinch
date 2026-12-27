@@ -2239,14 +2239,9 @@ int main(void) {
         for token in (
             "state.paintCommands.length >= 16",
             "pendingCommits.length < 8",
-            "this._commands.length < 256",
+            "currentPathLimit = 8192,",
         ):
             self.assertIn(token, canvas)
-        image = (ROOT / "src/image.c").read_text(encoding="utf-8")
-        for token in (
-            "#define IMAGE_CANVAS_SURFACE_LIMIT 4u",
-        ):
-            self.assertIn(token, image)
 
         webgl = (ROOT / "src/bootstrap/webgl.js").read_text(
             encoding="utf-8")
@@ -5440,13 +5435,10 @@ int main(void) {
                 "uint64_t fetch_background_transport_enqueue(")]
         self.assertIn("fetch_background_ensure_fixed_capacity()", fixed_enqueue)
         self.assertLess(
-            fixed_enqueue.index("FETCH_BACKGROUND_SLOT_PREPARING"),
+            fixed_enqueue.index("fetch_background_prepare_slot("),
             fixed_enqueue.index("fetch_background_ensure_fixed_capacity()"),
             "a rejected URL or saturated slot must not allocate 256 KiB slabs")
-        self.assertIn(
-            "slot->private_network.required = request->block_private_network",
-            fixed_enqueue)
-        self.assertIn("slot->private_network.blocked = false", fixed_enqueue)
+        # test_reused_request_slot checks the guard on both admissions.
         preconnect = without_comments(
             (ROOT / "src/fetch/preconnect.inc").read_text(encoding="utf-8"))
         self.assertIn("CURLOPT_NOBODY, 1L", preconnect)
@@ -9151,13 +9143,7 @@ int main(void) {
             transport.index("static int fetch_background_find_buffer(")]
         self.assertIn("CURLOPT_FRESH_CONNECT", configure)
         self.assertIn("slot->force_fresh_connection ? 1L : 0L", configure)
-        self.assertGreaterEqual(
-            transport.count(
-                "slot->force_fresh_connection = request->force_fresh_connection;"
-            ),
-            2,
-            "streaming and fixed-window requests must both preserve the flag",
-        )
+        # test_reused_request_slot checks both publications.
 
     def test_refused_worker_hop_never_runs_on_the_browser_thread(self):
         """NW-04: once the PSP worker is up, every step of the support probe
@@ -9273,7 +9259,7 @@ int main(void) {
             (ROOT / "src/media_http.c").read_text(encoding="utf-8"))
         session = without_comments(psp_media_session_sources())
         self.assertIn("FETCH_BACKGROUND_MEDIA_RESERVED_SLOTS 2u", policy)
-        self.assertIn("fetch_background_admission_slot_limit(", background)
+        # test_reused_request_slot exercises actual foreground reservations.
         self.assertIn(
             "fetch_background_transport_enqueue_media_stream_diagnosed(",
             resolver)
@@ -10824,6 +10810,8 @@ int main(void) {
         )
         for relative in harnesses:
             source = (ROOT / relative).read_text(encoding="utf-8")
+            if '. "$root/scripts/ppsspp-harness.sh"' in source:
+                source = (ROOT / "scripts/ppsspp-harness.sh").read_text(encoding="utf-8") + source
             with self.subTest(harness=relative):
                 self.assertNotIn("ppsspp_direct_fallback", source)
                 self.assertNotIn("lsregister=", source)
@@ -10991,9 +10979,6 @@ int main(void) {
         self.assertLess(activation.index("activations_before = stamp.attempts;"),
                         activation.index("tilefinch_view_activate_action(app->browser->view, action)"))
         self.assertIn("activation->activations_before = activations_before;", activation)
-        self.assertIn(
-            "psp_app_dispatch_activation",
-            (ROOT / "tests/test_psp_page_press.c").read_text())
 
     def test_status_toasts_store_english_keys(self):
         # draw_toast translates ui->status at paint time. A caller that

@@ -36,6 +36,17 @@ bool style_span_case_equal(const char *text, size_t length,
     return wanted[i] == '\0';
 }
 
+const char *style_find_ignoring_case(const char *text, const char *wanted)
+{
+    for (; text != NULL && *text != '\0'; text++) {
+        size_t at = 0;
+        while (wanted[at] != '\0' && tolower((unsigned char) text[at])
+                                         == (unsigned char) wanted[at]) at++;
+        if (wanted[at] == '\0') return text;
+    }
+    return NULL;
+}
+
 bool style_span_contains_text(const char *text, size_t length,
                               const char *wanted)
 {

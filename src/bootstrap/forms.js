@@ -1,6 +1,6 @@
 /* DOM0 form collections: select.options as an editable live
-   HTMLOptionsCollection, form.elements and the form's named and indexed
-   properties, RadioNodeList. Built on the first such read, so a realm whose
+   HTMLOptionsCollection, form.elements (HTMLFormControlsCollection) and the
+   form's named and indexed properties, RadioNodeList, fieldset.elements. Built on the first such read, so a realm whose
    script never asks pays nothing for them. platform.js captures every realm
    value this module reads before page script runs and passes them in. */
 globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
@@ -15,7 +15,8 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
     formControls,
     controlType,
     createPrivateSlot,
-    collectionPrototype,
+    collectionPrototypes: [controlsPrototype, radioPrototype, optionsPrototype],
+    liveCollection,
     doc,
     Node,
     HTMLInputElement,
@@ -62,7 +63,8 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
         return group.live ??= liveList(form, name);
       },
       liveList = (form, name) => {
-        const all = name === undefined, target = [],
+        const all = name === undefined,
+          target = objectCreate(all ? controlsPrototype : radioPrototype),
           values = all ? () => controls(form) : () => groups(form).get(name) ?? [],
           namedKey = key => all && typeof key === "string" &&
             key !== "length" && key !== "item" && key !== "namedItem" &&
@@ -73,8 +75,9 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
         defineProperty(target, "item", {
           value: index => values()[Number(index) >>> 0] ?? null,
         });
-        if (all) defineProperty(target, "namedItem", {
-          value: key => named(form, String(key)) ?? null,
+        if (all) defineProperties(target, {
+          namedItem: { value: key => named(form, String(key)) ?? null },
+          [Symbol.iterator]: { value: () => values()[Symbol.iterator]() },
         });
         else defineProperty(target, "value", {
           get() { return radio(control => control.checked)?.value ?? ""; },
@@ -95,7 +98,7 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
           },
           has(object, key) {
             if (isIndex(key)) return Number(key) < values().length;
-            return key in object || (namedKey(key) && groups(form).has(key));
+            return key === "length" || key in object || (namedKey(key) && groups(form).has(key));
           },
           set(object, key, value) {
             if (all || key !== "value") return false;
@@ -114,10 +117,7 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
           },
           getOwnPropertyDescriptor(object, key) {
             const own = descriptor(object, key);
-            if (own) {
-              if (key === "length") own.value = values().length;
-              return own;
-            }
+            if (own) return own;
             const index = isIndex(key),
               value = index ? values()[key] : namedKey(key) ? named(form, key) : undefined;
             if (value !== undefined) return {value, configurable:true, enumerable:index};
@@ -126,7 +126,8 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
       },
       publishedFormControls = form => {
         let list = lists.get(form);
-        if (!list) lists.set(form, list = liveList(form));
+        if (!list) lists.set(form, list = form.localName === "fieldset"
+          ? liveCollection(() => controls(form)) : liveList(form));
         return list;
       },
       formNamedProperty = (form, key) =>
@@ -188,12 +189,6 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
         } else if (options[index] !== value)
           options[index].parentNode.replaceChild(value, options[index]);
       },
-      optionsCollectionPrototype = objectCreate(collectionPrototype, {
-        [Symbol.toStringTag]: {
-          configurable: true,
-          value: "HTMLOptionsCollection",
-        },
-      }),
       /* select.options: one live HTMLOptionsCollection per select, kept on
          the select like selectedOptions. Reads use the select's memoized
          option list, so walking options[i] is linear; writes (length, an
@@ -203,7 +198,7 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
         let collection = optionsCollections.get(select);
         if (collection) return collection;
         const values = () => selectionOf(select).options,
-          target = objectCreate(optionsCollectionPrototype);
+          target = objectCreate(optionsPrototype);
         defineProperties(target, {
           item: { value: (index) => values()[Number(index) >>> 0] ?? null },
           namedItem: {
@@ -301,7 +296,7 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
           chosen = start + (week - 1) * 604800000;
         return week >= 1 && chosen < next ? chosen : NaN;
       }
-      const at = type === "time" ? -1 : value.indexOf("T"),
+      const at = type === "time" ? -1 : value.search(/[T ]/),
         [h, m, s = 0] = value.slice(at + 1).split(":").map(Number);
       if (h >= 24 || m >= 60 || s >= 60) return NaN;
       return (at < 0 ? 0 : dayNumber(value.slice(0, at))) +
@@ -334,7 +329,7 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
     const dateInputString = (type, number) => {
       if (type === "month") {
         const month = Math.trunc(number), year = Math.floor(month / 12) + 1970;
-        return year >= 1 ? String(year).padStart(4, "0") + "-" +
+        return year >= 1 && year <= 275760 ? String(year).padStart(4, "0") + "-" +
           String(month - (year - 1970) * 12 + 1).padStart(2, "0") : "";
       }
       const date = new DateType(number), year = date.getUTCFullYear();
@@ -371,42 +366,68 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
         point = mantissa.indexOf("."), fraction = point < 0 ? 0 : mantissa.length - point - 1;
       return Math.min(9, Math.max(0, fraction - (Number(exp) || 0)));
     };
-    const stepInput = (input, type, count, inputNumber) => {
-      if (type !== "number" && type !== "range")
+    /* Milliseconds a step of one stands for; months count as such. */
+    const stepUnits = { __proto__: null, number: 1, range: 1, month: 1,
+      date: 86400000, week: 604800000, time: 1000, "datetime-local": 1000 };
+    const stepInput = (input, type, count, constraintNumber) => {
+      const unit = stepUnits[type], dated = unit > 1 || type === "month",
+        attribute = (name) => constraintNumber(type, input.getAttribute(name));
+      if (!unit)
         throw domException("Stepping does not apply to this input type", "InvalidStateError");
       const rawStep = input.getAttribute("step");
       if (rawStep?.toLowerCase() === "any")
         throw domException("Stepping is unavailable when step is any", "InvalidStateError");
-      const parsed = inputNumber(rawStep), step = parsed > 0 ? parsed : 1,
-        min = inputNumber(input.getAttribute("min")), max = inputNumber(input.getAttribute("max")),
-        authored = inputNumber(input.getAttribute("value")),
-        hasMin = Number.isFinite(min), hasMax = Number.isFinite(max),
-        base = hasMin ? min : Number.isFinite(authored) ? authored : 0,
-        current = inputNumber(input.value);
+      const parsed = constraintNumber("number", rawStep),
+        step = (parsed > 0 ? parsed : unit === 1000 ? 60 : 1) * unit,
+        authored = attribute("value"), current = constraintNumber(type, input.value);
+      let min = attribute("min"), max = attribute("max");
+      const base = Number.isFinite(min) ? min : Number.isFinite(authored) ? authored
+        : type === "week" ? -259200000 : 0;
+      if (type === "time") {
+        if (!Number.isFinite(min)) min = 0;
+        if (!Number.isFinite(max)) max = 86399999;
+      }
+      const hasMin = Number.isFinite(min), hasMax = Number.isFinite(max);
       const value = Number.isFinite(current) ? current : 0;
       count = Math.trunc(Number(count) || 0);
       const scale = 10 ** Math.max(decimalPlaces(step), decimalPlaces(base),
         decimalPlaces(value), hasMin ? decimalPlaces(min) : 0,
         hasMax ? decimalPlaces(max) : 0),
-        stepUnits = Math.max(1, Math.round(step * scale)), baseUnits = Math.round(base * scale);
-      let units = Math.round(value * scale), remainder = (units - baseUnits) % stepUnits;
-      if (remainder < 0) remainder += stepUnits;
-      if (remainder && count > 0) { units += stepUnits - remainder; count--; }
+        stepSize = Math.max(1, Math.round(step * scale)), baseUnits = Math.round(base * scale);
+      let units = Math.round(value * scale), remainder = (units - baseUnits) % stepSize;
+      if (remainder < 0) remainder += stepSize;
+      if (remainder && count > 0) { units += stepSize - remainder; count--; }
       else if (remainder && count < 0) { units -= remainder; count++; }
-      units += count * stepUnits;
+      units += count * stepSize;
       const low = hasMin ? baseUnits +
-          Math.ceil((Math.round(min * scale) - baseUnits) / stepUnits) * stepUnits : -Infinity,
+          Math.ceil((Math.round(min * scale) - baseUnits) / stepSize) * stepSize : -Infinity,
         high = hasMax ? baseUnits +
-          Math.floor((Math.round(max * scale) - baseUnits) / stepUnits) * stepUnits : Infinity;
-      if (low <= high) input.value = String(Math.max(low, Math.min(high, units)) / scale);
+          Math.floor((Math.round(max * scale) - baseUnits) / stepSize) * stepSize : Infinity;
+      if (low > high) return;
+      const result = Math.max(low, Math.min(high, units)) / scale;
+      input.value = dated ? dateInputString(type, result) : String(result);
     };
     /* Snapshot after formdata listeners edit the entry list. Call the
        bounded Fetch multipart encoder only for a multipart POST. */
     const submissionLineBreaks = (value) =>
       value.replace(/\r\n|\r|\n/g, "\r\n");
+    let submitted = null; // For the navigate event of the submission.
+    /* wrap=hard: a textarea's lines hold at most `cols` characters. */
+    const hardWrap = (text, cols) => text.split("\n").map((line) => {
+      let wrapped = "";
+      while (line.length > cols) {
+        let at = line.lastIndexOf(" ", cols) + 1;
+        if (at) while (line[at] === " ") at++;
+        else at = cols - (/[\udc00-\udfff]/.test(line[cols]) && cols > 1);
+        if (at >= line.length) break;
+        wrapped += line.slice(0, at) + "\n";
+        line = line.slice(at);
+      }
+      return wrapped + line;
+    }).join("\n");
     const submissionBody = (form, submitter, FormData, URLSearchParams,
                             fileStates, weakMapGet, String, multipart, submitDialog) => {
-      const data = new FormData(form, submitter);
+      const data = submitted = new FormData(form, submitter);
       const method = String(
         submitter?.getAttribute?.("formmethod") ??
           form.getAttribute("method") ?? "",
@@ -523,57 +544,46 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
       return bytes;
     };
     const queueFormSubmission = (form, submitter, serialized, String, document,
-                                 location, HTMLFormElement, HTMLIFrameElement,
-                                 TilefinchURL) => {
-      if (!(form instanceof HTMLFormElement)) return false;
-      if (typeof serialized !== "string") return false;
-      const target = String(
-        submitter?.getAttribute?.("formtarget") ??
-          form.getAttribute("target") ??
-          "",
-      );
-      if (!target || /^_(?:self|parent|top|blank)$/i.test(target))
-        return false;
-      let frame = null;
-      for (const candidate of document.querySelectorAll("iframe"))
-        if (candidate.getAttribute("name") === target) {
-          frame = candidate;
-          break;
-        }
-      if (!(frame instanceof HTMLIFrameElement)) return false;
-      const method = String(
-        submitter?.getAttribute?.("formmethod") ??
-          form.getAttribute("method") ??
-          "get",
-      ).toLowerCase();
-      /* Remote child-frame POST needs a body-bearing frame scheduler request.
-         GET can use the existing dynamic iframe lifecycle without turning a
-         named target into a top-level navigation. */
-      if (method !== "get") return false;
-      const action = String(
-        submitter?.getAttribute?.("formaction") ??
-          form.getAttribute("action") ??
-          location.href,
-      );
+                                 location, HTMLFormElement, navigateTarget,
+                                 TilefinchURL, Uint8Array, hooks, user) => {
+      const data = submitted;
+      submitted = null;
+      if (!(form instanceof HTMLFormElement) || serialized === false ||
+          serialized == null) return false;
+      const given = (name, fallback) => String(
+          submitter?.getAttribute?.("form" + name) ??
+            form.getAttribute(name) ?? fallback),
+        post = given("method", "get").toLowerCase() === "post";
+      if (!post && typeof serialized !== "string") return false;
       let url;
       try {
-        url = new TilefinchURL(action || location.href, location.href);
+        url = new TilefinchURL(given("action", "") || location.href,
+          document.baseURI);
       } catch (_) {
         return false;
       }
-      const base = url._origin === "null"
-        ? String(url._href || url.href).split(/[?#]/, 1)[0]
-        : url._origin + url._pathname;
-      frame.src =
-        base +
-        "?" + serialized +
-        url._hash;
-      return true;
+      let type = given("enctype", "").toLowerCase();
+      if (type === "multipart/form-data")
+        /* The encoder's boundary, from the opening delimiter. */
+        type += "; boundary=" + (typeof serialized === "string" ? ""
+          : String.fromCharCode(...new Uint8Array(serialized, 2, 32)));
+      else if (type !== "text/plain")
+        type = "application/x-www-form-urlencoded";
+      /* A sent form's data takes the place of the action's own query. */
+      const href = url._href, parts = url._parts,
+        address = post ? href
+          : href.slice(0, parts[6]) + "?" + serialized + href.slice(parts[7]),
+        target = given("target", "");
+      /* A frame's POST (5) or other submission (4); see frames.js. */
+      return navigateTarget(target, address, post ? 5 : 4,
+        post ? serialized : undefined, post ? type : "") ||
+        (!!hooks && (!target || target.toLowerCase() === "_self") &&
+         !hooks.submission(address, submitter ?? form, post ? data : null, user));
     };
     return {
       queueFormSubmission,
       encodeMultipart,
-      submissionBody,
+      submissionBody, hardWrap,
       calendarNumber,
       calendarDate,
       rangeValue,

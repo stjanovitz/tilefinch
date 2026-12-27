@@ -96,6 +96,7 @@ static unsigned conventional_boundary(const char *phase, bool *known)
         unsigned boundary;
     } names[] = {
         {"page-task-boundary", TILEFINCH_COOPERATE_PAGE_TASK},
+        {"page-job-boundary", TILEFINCH_COOPERATE_PAGE_JOB},
         {"render-input-boundary", TILEFINCH_COOPERATE_RENDER_INPUT
             | TILEFINCH_COOPERATE_RENDER_SHELL_BORROWED},
         {"background-resource", TILEFINCH_COOPERATE_RESOURCE},
@@ -128,7 +129,8 @@ static unsigned conventional_boundary(const char *phase, bool *known)
 
 /* Every boundary flag, each of which the journey below must reach. */
 #define COOPERATE_ALL_BOUNDARIES \
-    (TILEFINCH_COOPERATE_PAGE_TASK | TILEFINCH_COOPERATE_RENDER_INPUT \
+    (TILEFINCH_COOPERATE_PAGE_TASK | TILEFINCH_COOPERATE_PAGE_JOB \
+     | TILEFINCH_COOPERATE_RENDER_INPUT \
      | TILEFINCH_COOPERATE_RESOURCE | TILEFINCH_COOPERATE_IMAGE_ADMISSION \
      | TILEFINCH_COOPERATE_FOCUS_FEEDBACK \
      | TILEFINCH_COOPERATE_SCROLL_SERVABLE \
@@ -323,6 +325,45 @@ static int boundary_journey_provisional(BoundaryJourneyProbe *probe)
     return 0;
 }
 
+/* An observer recheck that lands inside a focus event should sample the
+   ensuing layout, not force a second build to anticipate it. */
+static int boundary_focus_observer(void)
+{
+    BrowserDeviceProfile profile;
+    browser_device_profile_psp3000(&profile);
+    BrowserConfig config;
+    browser_config_init(&config, &profile);
+    config.javascript.enabled = config.javascript.document_scripts_enabled = true;
+    static const char page[] = "<!doctype html><style>a{display:block}"
+        "a:focus{height:93px}</style><a href=/a>link</a><script>"
+        "const link=document.querySelector('a');globalThis.seen=0;"
+        "link.addEventListener('focus',()=>{"
+        "new IntersectionObserver(([e])=>seen=e.boundingClientRect.height).observe(link);"
+        "Promise.resolve().then(()=>globalThis.ran=1)});</script>";
+    char error[256] = {0};
+    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    CHECK(engine && browser_engine_commit_html(
+        engine, "https://observer.test/", page, sizeof(page) - 1u, true));
+    NavigationSession *nav = browser_engine_navigation(engine);
+    CHECK(nav && nav->page.runtime);
+    size_t before = nav->page.script_result.geometry_synchronous_layouts;
+    CHECK(browser_engine_focus_move(engine, true));
+    CHECK(nav->page.script_result.geometry_synchronous_layouts == before);
+    ScriptResult result = {0};
+    CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
+        "if(ran!==1||seen!==0)throw Error('event order')", "<focus>", &result));
+    for (int i = 0; i < 5; ++i)
+        (void) browser_engine_advance_runtime(engine, 16, 4, NULL);
+    CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
+        "if(seen!==93)throw Error('observer height '+seen);"
+        "link.style.height='137px';"
+        "if(link.getBoundingClientRect().height!==137)throw Error('stale read')",
+        "<observer>", &result));
+    CHECK(browser_engine_shutdown(engine));
+    browser_engine_destroy(engine);
+    return 0;
+}
+
 /* Page tasks run between task boundaries. */
 static int boundary_journey_page_tasks(BoundaryJourneyProbe *probe)
 {
@@ -333,7 +374,7 @@ static int boundary_journey_page_tasks(BoundaryJourneyProbe *probe)
     config.javascript.enabled = true;
     config.javascript.document_scripts_enabled = true;
     static const char page[] = "<!doctype html><p id=t>wait</p><script>"
-        "setTimeout(function () { t.textContent = 'one'; }, 0);"
+        "setTimeout(function () { Promise.resolve().then(()=>t.textContent='one'); }, 0);"
         "setTimeout(function () { t.textContent = 'two'; }, 0);</script>";
     char error[256] = {0};
     BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
@@ -416,6 +457,7 @@ int test_cooperate_boundaries_reach_frontend(void)
     unsigned scriptless = probe.seen & ~images;
     CHECK(boundary_journey_provisional(&probe) == 0);
     CHECK(boundary_journey_page_tasks(&probe) == 0);
+    CHECK(boundary_focus_observer() == 0);
     CHECK(boundary_journey_fonts(&probe) == 0);
     fprintf(stderr, "cooperate boundaries: checkpoints=%u seen=0x%x "
             "(images 0x%x, scriptless adds 0x%x) missing=0x%x "

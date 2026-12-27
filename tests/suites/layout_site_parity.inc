@@ -652,17 +652,17 @@ static int test_parity_flexible_grid_minimum(void)
     CHECK(stylesheet_serialize_grid_template_tracks(
         &page.sheet, &shrink_style, false, tracks, sizeof(tracks)));
     CHECK(strcmp(tracks,
-        "minmax(0px,1fr) minmax(0px,1fr) minmax(0px,1fr) minmax(0px,1fr)") == 0);
+        "minmax(0px, 1fr) minmax(0px, 1fr) minmax(0px, 1fr) minmax(0px, 1fr)") == 0);
     /* Percentage floors serialize as percentages do: no trailing zeros. */
     ComputedStyle floor_style = style_for_node(
         &page.sheet, find_id(lxb_dom_interface_node(page.document.html),
                              "floor"), NULL);
     CHECK(stylesheet_serialize_grid_template_tracks(
         &page.sheet, &floor_style, false, tracks, sizeof(tracks)));
-    if (strcmp(tracks, "minmax(10%,1fr) minmax(12.5%,2fr) minmax(0.25%,1fr)"))
+    if (strcmp(tracks, "minmax(10%, 1fr) minmax(12.5%, 2fr) minmax(0.25%, 1fr)"))
         fprintf(stderr, "percent floors: %s\n", tracks);
     CHECK(strcmp(tracks,
-        "minmax(10%,1fr) minmax(12.5%,2fr) minmax(0.25%,1fr)") == 0);
+        "minmax(10%, 1fr) minmax(12.5%, 2fr) minmax(0.25%, 1fr)") == 0);
     CHECK(parity_page_destroy(&page));
     return 0;
 }
@@ -793,6 +793,17 @@ static int test_parity_transformed_intrinsic_widths(void)
     CHECK(upper->width == literal->width && upper->height == literal->height);
     CHECK(lower->width == lower_literal->width);
     CHECK(capital->width == capital_literal->width);
+    /* Wrapping one word over several lines must not turn immmmm into
+       IMMMMM. Measurement and the emitted pieces use the same transform. */
+    unsigned continuations = 0;
+    for (size_t i = 0; i < page.layout.count; i++) {
+        const DrawCommand *cmd = &page.layout.commands[i];
+        if (cmd->type != DRAW_TEXT || !cmd->text_length || cmd->text[0] != 'm')
+            continue;
+        CHECK(draw_command_text_transform(cmd) == TEXT_TRANSFORM_NONE);
+        continuations++;
+    }
+    CHECK(continuations >= 2);
     font_set_destroy(&fonts);
     CHECK(parity_page_destroy(&page));
     return 0;
@@ -976,22 +987,22 @@ static int test_compact_background_geometry(void)
         CHECK(style.background_image_kind == STYLE_BACKGROUND_IMAGE_GRADIENT);
         const StylePaintStack *paint = stylesheet_paint_stack(
             &page.sheet, computed_style_paint_stack_id(&style));
-        CHECK(paint && paint->background_count > 0);
+        CHECK(paint && paint->backgrounds.count > 0);
         if (i < 2) {
-            CHECK(paint->backgrounds[0].position_x == (i == 0 ? 7 : 11));
-            CHECK(paint->backgrounds[0].position_y == (i == 0 ? 9 : 13));
+            CHECK(style_paint_layer(&paint->backgrounds, 0)->position_x == (i == 0 ? 7 : 11));
+            CHECK(style_paint_layer(&paint->backgrounds, 0)->position_y == (i == 0 ? 9 : 13));
         } else if (i == 2) {
-            CHECK(paint->backgrounds[0].position_x == 3
-                && paint->backgrounds[0].position_y == 4
-                && (paint->backgrounds[0].position_edges & 3u) == 3u);
+            CHECK(style_paint_layer(&paint->backgrounds, 0)->position_x == 3
+                && style_paint_layer(&paint->backgrounds, 0)->position_y == 4
+                && (style_paint_layer(&paint->backgrounds, 0)->position_edges & 3u) == 3u);
         } else if (i == 3) {
-            CHECK(paint->background_count == 2
-                && paint->backgrounds[1].position_x == 4
-                && paint->backgrounds[1].position_y == 5);
+            CHECK(paint->backgrounds.count == 2
+                && style_paint_layer(&paint->backgrounds, 1)->position_x == 4
+                && style_paint_layer(&paint->backgrounds, 1)->position_y == 5);
         } else if (i >= 5) {
-            CHECK(paint->backgrounds[0].position_x == (i == 5 ? 20 : 0)
-                && paint->backgrounds[0].position_y == (i == 5 ? 30 : 0)
-                && paint->backgrounds[0].position_edges == 0);
+            CHECK(style_paint_layer(&paint->backgrounds, 0)->position_x == (i == 5 ? 20 : 0)
+                && style_paint_layer(&paint->backgrounds, 0)->position_y == (i == 5 ? 30 : 0)
+                && style_paint_layer(&paint->backgrounds, 0)->position_edges == 0);
         }
     }
     CHECK(page.sheet.paint_storage->count < 32);
@@ -1092,11 +1103,11 @@ static int test_variable_gradient_token_boundaries(void)
         "transparent 87.29%)}"
         "</style><div id=fade></div>"));
     CHECK(page.layout.gradient_count == 1);
-    const StyleGradient *gradient = &page.layout.gradients[0];
+    const StyleGradient *gradient = &page.layout.gradients[0]->ramp;
     CHECK(gradient->stop_count == 3 && gradient->angle == 270
-        && gradient->stop_argb[0] == 0xffffffffu
-        && gradient->stop_argb[1] == 0xb3ffffffu
-        && gradient->stop_position[0] == 134);
+        && gradient->stops[0].argb == 0xffffffffu
+        && gradient->stops[1].argb == 0xb3ffffffu
+        && gradient->stops[0].position == 134);
     CHECK(parity_page_destroy(&page));
     return 0;
 }
@@ -1211,7 +1222,7 @@ static int test_button_content_centering(void)
         && nested->y - parity_box(&page, "nested")->y == 5
         && start->y - parity_box(&page, "flex")->y == 1);
     CHECK(parity_box(&page, "fixed")->y - parity_box(&page, "positioned")->y == 3);
-    CHECK(text_command(&page.layout, "Auto")->y - parity_box(&page, "auto")->y == 1);
+    CHECK(text_command(&page.layout, "Auto")->y - parity_box(&page, "auto")->y == 5);
     CHECK(parity_page_destroy(&page));
     CHECK(parity_page_load(&page,
         "<!doctype html><style>body{margin:0}button{display:block;"
@@ -1279,6 +1290,475 @@ static int test_nested_button_duration(void)
     CHECK(text_command(&page.layout, "4:22") != NULL
           && text_command(&page.layout, "4:22")->x >= 0
           && parity_box(&page, "duration")->width > 0);
+    CHECK(parity_page_destroy(&page));
+    return 0;
+}
+
+typedef struct {
+    const char *id;
+    int x, y, width, height;
+} ParityExpectedBox;
+
+static int parity_expect_boxes(const char *html,
+                               const ParityExpectedBox *boxes, size_t count)
+{
+    ParityPage page;
+    int wrong = 0;
+    CHECK(parity_page_load(&page, html));
+    for (size_t i = 0; i < count; i++) {
+        const LayoutNodeBox *box = parity_box(&page, boxes[i].id);
+        if (box != NULL && box->x == boxes[i].x && box->y == boxes[i].y
+            && box->width == boxes[i].width && box->height == boxes[i].height)
+            continue;
+        fprintf(stderr, "#%s is %d,%d %dx%d\n", boxes[i].id,
+                box == NULL ? -1 : box->x, box == NULL ? -1 : box->y,
+                box == NULL ? -1 : box->width, box == NULL ? -1 : box->height);
+        wrong++;
+    }
+    CHECK(parity_page_destroy(&page));
+    return wrong;
+}
+
+#define PARITY_EXPECT_BOXES(html, boxes) \
+    CHECK(parity_expect_boxes(html, boxes, \
+                              sizeof(boxes) / sizeof((boxes)[0])) == 0)
+
+static int test_grid_track_lists(void)
+{
+    /* Automatic repetition beside other tracks and for rows, areas past a
+       dozen, and an implicit list used backwards before the first line. */
+    static const ParityExpectedBox lists[] = {
+        {"a1", 0, 0, 20, 10}, {"a2", 20, 0, 40, 10}, {"a6", 180, 0, 20, 10},
+        {"b1", 0, 10, 100, 30}, {"b4", 100, 10, 100, 30},
+        {"c14", 60, 120, 60, 10},
+        {"d1", 0, 130, 30, 10}, {"d2", 70, 130, 20, 10},
+        {"e1", 0, 140, 20, 10}, {"e4", 60, 140, 10, 10}};
+    PARITY_EXPECT_BOXES(
+        "<!doctype html><style>body{margin:0;width:200px}"
+        "div{display:grid}b{height:10px}#b b{height:auto}</style>"
+        "<div style='grid-template-columns:20px repeat(auto-fill,40px) 20px'>"
+        "<b id=a1></b><b id=a2></b><b></b><b></b><b></b><b id=a6></b></div>"
+        "<div id=b style='height:100px;grid-auto-flow:column;"
+        "grid-template-rows:repeat(auto-fill,30px)'>"
+        "<b id=b1></b><b></b><b></b><b id=b4></b></div>"
+        "<div style='grid-template-columns:60px 60px;margin-top:-50px;"
+        "grid-template-areas:\"a b\" \"c d\" \"e f\" \"g h\" \"i j\" \"k l\" "
+        "\"m n\"'><b style='grid-area:a'></b><b style='grid-area:c'></b>"
+        "<b style='grid-area:e'></b><b style='grid-area:g'></b>"
+        "<b style='grid-area:i'></b><b style='grid-area:k'></b>"
+        "<b id=c14 style='grid-area:n'></b></div>"
+        "<div style='grid-template-columns:20px;"
+        "grid-auto-columns:30px 40px'><b id=d1 style='grid-column:-4'></b>"
+        "<b id=d2 style='grid-column:1'></b></div>"
+        "<div style='grid-auto-flow:column;justify-content:start;"
+        "grid-auto-columns:20px 15px 25px 10px'>"
+        "<b id=e1></b><b></b><b></b><b id=e4></b></div>", lists);
+    return 0;
+}
+
+static int test_grid_rows_after_content(void)
+{
+    static const ParityExpectedBox boxes[] = {
+        /* fr rows of an automatic height are alike. */
+        {"f1", 0, 0, 200, 30}, {"f2", 0, 30, 200, 30},
+        /* A spanning item grows the rows it covers, not only its last. */
+        {"s1", 50, 60, 150, 30}, {"s2", 50, 90, 150, 30},
+        {"s3", 50, 120, 150, 30},
+        /* An item is centred in the final row, not in the first guess. */
+        {"c1", 100, 175, 100, 10},
+        /* Percentages, floors and fr share a definite height. */
+        {"p1", 0, 210, 200, 25}, {"p2", 0, 235, 200, 10},
+        {"p3", 0, 245, 200, 65},
+        /* Two subgrids share the rows of their parent. */
+        {"u2", 0, 330, 100, 10}, {"u4", 100, 330, 100, 30},
+        /* One fr is as wide as the widest content per fr. */
+        {"i0", 0, 360, 60, 10}, {"i2", 30, 360, 30, 10}};
+    PARITY_EXPECT_BOXES(
+        "<!doctype html><style>body{margin:0;width:200px}"
+        "div{display:grid}.two{grid-template-columns:1fr 1fr}</style>"
+        "<div style='grid-auto-rows:1fr'><b id=f1></b>"
+        "<b id=f2 style='min-height:30px'></b></div>"
+        "<div style='grid-template-columns:50px 1fr'>"
+        "<b style='grid-row:1/4;height:90px'></b>"
+        "<b id=s1></b><b id=s2></b><b id=s3></b></div>"
+        "<div class=two><b style='height:60px'></b>"
+        "<b id=c1 style='align-self:center;height:10px'></b></div>"
+        "<div style='height:100px;grid-template-rows:25% minmax(10%,auto) "
+        "1fr'><b id=p1></b><b id=p2></b><b id=p3></b></div>"
+        "<div class=two>"
+        "<div style='grid-row:span 2;grid-template-rows:subgrid'>"
+        "<b style='height:20px'></b><b id=u2 style='height:10px'></b></div>"
+        "<div style='grid-row:span 2;grid-template-rows:subgrid'>"
+        "<b style='height:10px'></b><b id=u4 style='height:30px'></b></div>"
+        "</div>"
+        "<div id=i0 class=two style='width:max-content'>"
+        "<b style='height:10px'><i style='display:block;width:30px'></i></b>"
+        "<b id=i2></b></div>", boxes);
+    return 0;
+}
+
+static int test_ratio_and_empty_boxes(void)
+{
+    /* A ratio gives way to content only where it may, video attributes are
+       one, and a positioned box without content has no width. */
+    static const ParityExpectedBox boxes[] = {
+        {"a1", 0, 0, 40, 20}, {"a2", 0, 20, 40, 20}, {"a3", 0, 40, 40, 50},
+        {"a4", 0, 90, 40, 30}, {"a5", 0, 120, 44, 24}, {"b1", 0, 145, 120, 60},
+        {"b2", 170, 149, 30, 50}, {"b3", 0, 149, 25, 50},
+        {"d1", 0, 207, 200, 100}, {"d2", 0, 307, 80, 40},
+        {"d3", 0, 347, 50, 50}, {"d4", 0, 397, 100, 150},
+        {"d5", 0, 547, 160, 80}, {"d6", 0, 627, 80, 40},
+        {"e1", 0, 668, 200, 100}, {"a", 0, 769, 0, 0}, {"b", 0, 769, 0, 0},
+        {"c", 0, 769, 0, 0}, {"d", 0, 769, 0, 0}, {"e", 0, 772, 0, 0},
+        {"f", 0, 769, 0, 0}, {"h", 0, 769, 40, 0}, {"i", 0, 769, 0, 0},
+        {"j", 0, 769, 0, 0}};
+    PARITY_EXPECT_BOXES(
+        "<!DOCTYPE html><style>body{margin:0;font:10px/10px "
+        "monospace}.W{width:200px;border-bottom:1px solid;"
+        "overflow:hidden}.b{width:30px;"
+        "height:50px}img,video,canvas{display:block}</style><div "
+        "class=W><div id=a1 style='aspect-ratio:2/1;width:40px;"
+        "min-height:0'><div class=b></div></div><div id=a2 "
+        "style='aspect-ratio:2/1;width:40px;overflow:hidden'><div "
+        "class=b></div></div><div id=a3 style='aspect-ratio:2/1;"
+        "width:40px;overflow:clip'><div class=b></div></div><div id=a4 "
+        "style='aspect-ratio:2/1;width:40px;min-height:30px'><div "
+        "class=b></div></div><div id=a5 style='aspect-ratio:auto 2/1;"
+        "width:40px;padding:2px;overflow:auto'><div class=b></div>"
+        "</div></div><div class=W style='position:relative;"
+        "height:60px'><div id=b1 style='position:absolute;"
+        "aspect-ratio:2/1;top:0;bottom:0'></div><div id=b2 "
+        "style='position:absolute;aspect-ratio:1/2;top:4px;bottom:6px;"
+        "right:0;padding:5px'></div><div id=b3 "
+        "style='position:absolute;aspect-ratio:1/2;top:4px;bottom:6px;"
+        "left:0;padding:5px;box-sizing:border-box'></div></div><div "
+        "class=W></div><div class=W><video id=d1 width=160 height=80 "
+        "style='width:100%;height:auto'></video><video id=d2 width=160 "
+        "height=80 style='height:40px;width:auto'></video><video id=d3 "
+        "width=160 height=80 style='width:50px;height:auto;"
+        "aspect-ratio:1'></video><video id=d4 width=160 "
+        "style='width:100px'></video><video id=d5 width=160 height=80>"
+        "</video><video id=d6 width=160 height=80 "
+        "style='max-width:80px;height:auto'></video></div><div class=W "
+        "style='display:flex;align-items:flex-start'><video id=e1 "
+        "width=320 height=160 style='max-width:100%;height:auto'>"
+        "</video></div><map id=a name=m style='position:absolute'>"
+        "</map><div id=b style='position:absolute'></div><span id=c "
+        "style='position:absolute'></span><map id=d "
+        "style='position:fixed'><area></map><div "
+        "style='position:relative;width:300px'><map id=e "
+        "style='position:absolute;top:3px'><area shape=rect "
+        "coords='0,0,1,1' href=x></map><p id=f "
+        "style='position:absolute;margin:0'></p><ul id=h "
+        "style='position:absolute;margin:0'></ul><map id=i "
+        "style='float:left'></map><map id=j style='display:block;"
+        "position:absolute'>  <area> </map><map id=k "
+        "style='display:inline-block'></map></div>", boxes);
+    return 0;
+}
+
+static int test_scrolled_end_margins(void)
+{
+    /* What a scroll container scrolls to counts the end margins of its
+       content and its end padding, not its border, nor boxes placed outside
+       it or wholly before its start. */
+    static const struct { const char *id; int width, height; } sizes[] = {
+        {"a1", 174, 144}, {"a4", 169, 141}, {"a5", 168, 138},
+        {"a6", 100, 65}, {"b1", 100, 50}, {"b2", 100, 92},
+        {"b3", 159, 129}, {"b5", 100, 50}};
+    ParityPage page;
+    CHECK(parity_page_load(&page,
+        "<!DOCTYPE html><style>body{margin:0}.o{overflow:auto;width:100px;"
+        "height:50px}.c{width:150px;height:120px}.s{width:40px;height:20px}"
+        "</style><div id=a1 class=o style='padding:5px;border:3px solid'>"
+        "<div class=c style='margin:7px'></div></div><div id=a4 class=o "
+        "style='display:flex;gap:5px;padding:5px'><div class=c "
+        "style='flex:none;margin:0 9px 11px 0'></div></div><div id=a5 "
+        "class=o style='display:grid;padding:5px'><div class=c "
+        "style='margin:4px'></div></div><div id=a6 class=o "
+        "style='display:flex;flex-direction:column'><div class=s "
+        "style='flex:none;height:60px;margin-bottom:5%'></div></div>"
+        "<div id=b1 class=o><div style='position:absolute;left:-300px;"
+        "height:90px;width:30px'></div></div><div id=b2 class=o><div "
+        "style='height:80px;margin-bottom:12px'></div></div><div id=b3 "
+        "style='width:100px;height:50px;border:2px solid;padding:3px'>"
+        "<div class=c style='margin:6px'></div></div><div "
+        "style='position:relative'><div id=b5 class=o><div "
+        "style='position:absolute;width:300px;height:300px'><div class=c>"
+        "</div></div></div></div>"));
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        const LayoutNodeBox *box = parity_box(&page, sizes[i].id);
+        if (box->content_width != sizes[i].width
+            || box->content_height != sizes[i].height)
+            fprintf(stderr, "#%s scrolls %dx%d\n", sizes[i].id,
+                    box->content_width, box->content_height);
+        CHECK(box->content_width == sizes[i].width
+              && box->content_height == sizes[i].height);
+    }
+    CHECK(parity_page_destroy(&page));
+    return 0;
+}
+
+static int test_size_containment(void)
+{
+    /* A box that contains its size is as large as if it were empty. */
+    static const ParityExpectedBox boxes[] = {
+        {"a1", 0, 0, 200, 8}, {"a2", 0, 8, 200, 12}, {"a3", 0, 20, 200, 40},
+        {"a4", 0, 60, 200, 0}, {"b1", 0, 61, 25, 35}, {"b2", 25, 61, 0, 35},
+        {"b3", 25, 61, 175, 35}, {"c1", 0, 97, 200, 40},
+        {"c2", 0, 137, 200, 0}, {"c3", 0, 137, 200, 20},
+        {"d1", 0, 158, 40, 20}, {"d2", 40, 158, 160, 20},
+        {"e1", 0, 179, 200, 30}, {"e2", 0, 179, 200, 30},
+        {"e3", 0, 209, 200, 0}, {"e4", 0, 209, 200, 0}, {"f1", 0, 210, 10, 8},
+        {"f2", 0, 210, 15, 15}, {"g1", 0, 226, 200, 40},
+        {"g2", 0, 276, 200, 20}, {"g3", 0, 276, 30, 20},
+        {"g4", 0, 306, 200, 20}, {"h1", 0, 337, 0, 0}, {"h2", 0, 337, 40, 20},
+        {"i1", 0, 358, 200, 20}};
+    PARITY_EXPECT_BOXES(
+        "<!DOCTYPE html><style>body{margin:0;font:10px/10px "
+        "monospace}.W{width:200px;border-bottom:1px solid;"
+        "overflow:hidden}.b{width:30px;height:20px}</style><div "
+        "class=W><div id=a1 style='contain:size;padding:3px;border:1px "
+        "solid'><div class=b></div></div><div id=a2 "
+        "style='contain:strict;min-height:12px'><div class=b></div>"
+        "</div><div id=a3 style='contain:size;"
+        "contain-intrinsic-size:50px 60px;max-height:40px'><div "
+        "class=b></div></div><div id=a4></div></div><div class=W "
+        "style='display:flex'><div id=b1 style='contain:size;"
+        "contain-intrinsic-size:auto 25px auto 35px'><div class=b>"
+        "</div></div><div id=b2 style='contain:inline-size'><div "
+        "class=b></div></div><div id=b3 style='flex:1'></div></div>"
+        "<div class=W style='display:flex;flex-direction:column;"
+        "height:60px'><div id=c1 style='contain:strict;flex:1'><div "
+        "class=b></div></div><div id=c2 style='contain:size'><div "
+        "class=b></div></div><div id=c3><div class=b></div></div></div>"
+        "<div class=W style='display:grid;grid-template-columns:auto "
+        "1fr'><div id=d1 style='contain:size;"
+        "contain-intrinsic-width:40px'><div class=b></div></div><div "
+        "id=d2><div class=b></div></div></div><div class=W><div id=e1 "
+        "style='contain:size;contain-intrinsic-block-size:30px;"
+        "display:grid'><div id=e2><div class=b></div></div></div><div "
+        "id=e3 style='contain:size;display:flex;"
+        "contain-intrinsic-height:auto none'><div class=b></div></div>"
+        "<div id=e4></div></div><div class=W style='position:relative'>"
+        "<div id=f1 style='contain:size;position:absolute;"
+        "contain-intrinsic-size:10px 8px'><div class=b></div></div>"
+        "<div id=f2 style='contain:size;display:inline-block;"
+        "vertical-align:top;contain-intrinsic-size:15px'><div class=b>"
+        "</div></div></div><div class=W><div id=g1 "
+        "style='contain:layout'><div style='margin:10px 0' class=b>"
+        "</div></div><div id=g2 style='contain:style'><div id=g3 "
+        "style='margin:10px 0' class=b></div></div><div id=g4 "
+        "style='contain:size;height:20px'><div class=b></div></div>"
+        "<span id=g5 style='contain:size'>x</span></div><div class=W>"
+        "<div id=h1 style='content-visibility:hidden;float:left'><div "
+        "class=b></div></div><div id=h2 style='contain:size;"
+        "aspect-ratio:2/1;width:40px'><div class=b></div></div></div>"
+        "<div class=W><div style='contain:strict;"
+        "contain-intrinsic-height:20px'><div style='contain:none' "
+        "id=i1><div class=b></div></div></div></div>", boxes);
+    return 0;
+}
+
+static int test_sizing_words(void)
+{
+    /* The six sizing properties take one set of words. */
+    static const ParityExpectedBox boxes[] = {
+        {"a1", 10, 0, 180, 10}, {"a2", 10, 10, 180, 10},
+        {"a3", 8, 24, 189, 54}, {"a4", 5, 82, 190, 10},
+        {"a7", 5, 109, 190, 70}, {"a8", 5, 190, 70, 40},
+        {"a9", 80, 185, 30, 20}, {"b1", 10, 236, 180, 10},
+        {"b2", 10, 246, 180, 10}, {"b3", 0, 257, 200, 50},
+        {"b4", 0, 308, 200, 50}, {"b5", 0, 359, 200, 28},
+        {"c1", 0, 388, 200, 24}, {"c2", 0, 412, 200, 24},
+        {"c3", 0, 437, 200, 20}, {"c4", 0, 457, 200, 40},
+        {"c5", 0, 498, 30, 20}, {"c6", 30, 498, 30, 20},
+        {"c7", 0, 549, 200, 20}, {"c8", 0, 569, 200, 10},
+        {"c9", 0, 580, 200, 20}, {"d1", 0, 641, 30, 20},
+        {"d2", 0, 702, 30, 20}, {"d3", 0, 723, 50, 10}, {"d4", 0, 733, 30, 10},
+        {"d5", 0, 743, 40, 10}, {"d6", 0, 753, 200, 10},
+        {"d7", 0, 764, 30, 20}, {"d8", 0, 764, 30, 20}};
+    PARITY_EXPECT_BOXES(
+        "<!DOCTYPE html><style>body{margin:0;font:10px/10px "
+        "monospace}.W{width:200px;border-bottom:1px solid;"
+        "overflow:hidden}.b{width:30px;"
+        "height:20px}.x{height:10px}</style><div class=W><div id=a1 "
+        "style='width:stretch;margin:0 10px;padding:0 5px' class=x>"
+        "</div><div id=a2 style='float:left;width:stretch;margin:0 "
+        "10px;padding:0 5px' class=x></div></div><div class=W "
+        "style='position:relative;height:60px'><div id=a3 "
+        "style='position:absolute;left:5px;width:stretch;"
+        "height:stretch;margin:3px'></div></div><div class=W "
+        "style='display:flex'><div id=a4 "
+        "style='width:-webkit-fill-available;margin:0 5px' class=x>"
+        "</div></div><div class=W style='display:flex'><div id=a5 "
+        "style='width:-webkit-fill-available' class=x></div><div id=a6 "
+        "style='width:60px' class=x></div></div><div class=W "
+        "style='display:flex;flex-direction:column;height:80px'><div "
+        "id=a7 style='height:stretch;margin:5px'></div></div><div "
+        "class=W style='display:grid;grid-template-columns:80px 1fr;"
+        "grid-template-rows:50px'><div id=a8 style='width:stretch;"
+        "height:stretch;margin:5px;padding:2px'></div><div id=a9 "
+        "style='width:-webkit-fit-content;height:-webkit-min-content'>"
+        "<div class=b></div></div></div><div class=W><div id=b1 "
+        "style='width:20px;min-width:stretch;margin:0 10px' class=x>"
+        "</div><div id=b2 style='width:500px;max-width:stretch;"
+        "margin:0 10px' class=x></div></div><div class=W "
+        "style='height:50px'><div id=b3 style='height:90px;"
+        "max-height:stretch'></div></div><div class=W "
+        "style='height:50px'><div id=b4 style='height:9px;"
+        "min-height:stretch;box-sizing:border-box;padding:3px'></div>"
+        "</div><div class=W><div id=b5 style='height:stretch;"
+        "padding:4px'><div class=b></div></div></div><div class=W><div "
+        "id=c1 style='height:5px;min-height:max-content;padding:2px'>"
+        "<div class=b></div></div><div id=c2 style='height:55px;"
+        "max-height:fit-content;padding:2px'><div class=b></div></div>"
+        "</div><div class=W><div id=c3 style='height:5px;"
+        "min-height:min-content;max-height:10px'><div class=b></div>"
+        "</div><div id=c4 style='height:max-content;min-height:40px'>"
+        "<div class=b></div></div></div><div class=W "
+        "style='display:flex;height:50px'><div id=c5 "
+        "style='max-height:min-content'><div class=b></div></div><div "
+        "id=c6 style='height:5px;min-height:fit-content'><div class=b>"
+        "</div></div></div><div class=W style='display:flex;"
+        "flex-direction:column;height:30px'><div id=c7 style='flex:1 1 "
+        "0;min-height:min-content'><div class=b></div></div><div id=c8 "
+        "style='flex:1 1 0;min-height:0'><div class=b></div></div>"
+        "</div><div class=W style='display:grid;"
+        "grid-template-rows:60px'><div id=c9 "
+        "style='max-height:max-content'><div class=b></div></div></div>"
+        "<div class=W style='position:relative;height:60px'><div id=d1 "
+        "style='position:absolute;top:0;bottom:0;"
+        "max-height:min-content'><div class=b></div></div></div><div "
+        "class=W><div id=d2 style='display:inline-block;height:5px;"
+        "min-height:min-content;vertical-align:top'><div class=b></div>"
+        "</div></div><div class=W><div id=d3 style='width:50px;"
+        "max-width:auto' class=x></div><div id=d4 "
+        "style='max-width:30px;max-width:auto' class=x></div><div "
+        "id=d5 style='width:40px;width:none' class=x></div><div id=d6 "
+        "style='max-width:40px;max-width:unset' class=x></div></div>"
+        "<div class=W><div style='float:left' id=d7><div id=d8 "
+        "style='width:stretch'><div class=b></div></div></div></div>", boxes);
+    return 0;
+}
+
+static int test_columns_and_far_places(void)
+{
+    /* Children across all columns, columns past a dozen or beside a full
+       box, percentage gaps, out-of-flow children in a reordered row, and
+       grid rows far down. */
+    static const ParityExpectedBox boxes[] = {
+        {"a2", 110, 0, 90, 10}, {"a3", 0, 10, 200, 10},
+        {"a5", 110, 20, 90, 10}, {"b10", 180, 30, 20, 4},
+        {"c3", 200, 34, 100, 10}, {"d2", 0, 52, 100, 8}, {"d3", 0, 60, 100, 4},
+        {"e0", 0, 64, 20, 4}, {"e1", 20, 64, 20, 4}, {"e2", 0, 64, 20, 4},
+        {"g1", 20, 72, 20, 4}, {"g2", 0, 68, 20, 4}};
+    PARITY_EXPECT_BOXES(
+        "<!doctype html><style>body{margin:0;"
+        "width:200px}b,i{display:block;height:4px}.m{column-gap:10%}.m "
+        "b{height:10px}.f{display:flex;width:80px;position:relative}.f "
+        "*{width:20px}</style><div class=m style='columns:2'><b></b><b "
+        "id=a2></b><b id=a3 style='column-span:all'></b><b></b><b "
+        "id=a5></b></div><div style='columns:10;column-gap:0'><b></b>"
+        "<b></b><b></b><b></b><b></b><b></b><b></b><b></b><b></b><b "
+        "id=b10></b></div><div style='columns:2;column-gap:0;"
+        "height:10px;overflow:hidden'><b style='height:10px'></b><b "
+        "style='height:10px'></b><b id=c3 style='height:10px'></b>"
+        "</div><div style='columns:2;column-gap:0;column-fill:auto;"
+        "height:20px'><b style='height:8px'></b><b id=d2 "
+        "style='height:8px'></b><b id=d3></b></div><div class=f><i "
+        "style='position:absolute;order:3' id=e0></i><b "
+        "style='order:2' id=e1></b><b id=e2 style='order:1'></b></div>"
+        "<div style='display:grid;grid-template-columns:20px 20px'><b "
+        "id=g1 style='grid-area:80/2'></b><b id=g2 "
+        "style='grid-area:70/1'></b></div>", boxes);
+    return 0;
+}
+
+static int test_tables_like_chromium(void)
+{
+    /* Cells over several rows share their height among the rows, a bottom
+       caption follows them, an rtl table starts at the right, and a table
+       is as wide as its columns however many there are. */
+    static const ParityExpectedBox boxes[] = {
+        {"g1", 0, 10, 40, 40}, {"r1", 0, 10, 40, 20}, {"s1", 0, 10, 20, 40},
+        {"r2", 0, 30, 40, 20}, {"n2", 20, 30, 20, 20}, {"m2", 20, 35, 20, 10},
+        {"g3", 0, 50, 40, 10}, {"k1", 0, 60, 40, 10}, {"k2", 0, 70, 40, 40},
+        {"l1", 0, 110, 40, 15}, {"l2", 0, 125, 40, 15}, {"l3", 0, 140, 40, 30},
+        {"t4", 0, 170, 40, 40}, {"c4", 0, 200, 40, 10}, {"t5", 0, 210, 90, 20},
+        {"x1", 30, 210, 60, 10}, {"x2", 0, 210, 30, 10},
+        {"x3", 60, 220, 30, 10}, {"x4", 30, 220, 30, 10},
+        {"t6", 0, 230, 300, 10}, {"r6", 0, 230, 300, 10},
+        {"y2", 150, 230, 150, 10}, {"t7", 0, 240, 130, 10},
+        {"t8", 0, 250, 90, 10}, {"z18", 85, 250, 5, 10},
+        {"v1", 2, 262, 24, 14}};
+    PARITY_EXPECT_BOXES(
+        "<!doctype html><style>body{margin:0;"
+        "width:200px}table{border-spacing:0}td{padding:0}b{display:bloc"
+        "k;width:20px;height:10px}</style><table><thead><tr><td><b></b>"
+        "</thead><tbody id=g1><tr id=r1><td id=s1 rowspan=2><b "
+        "style='height:40px'></b><td><b></b><tr id=r2><td id=n2><b "
+        "id=m2></b></tbody><tfoot id=g3><tr><td><b></b></table><table>"
+        "<tr id=k1 style='height:10px'><td rowspan=2><b "
+        "style='height:50px'></b><td><tr id=k2><td><b></b></table>"
+        "<table><tr id=l1><td rowspan=0><b style='height:60px'></b><td>"
+        "<b></b><tr id=l2><td><b></b><tr id=l3><td><b "
+        "style='height:20px'></b></table><table id=t4><caption id=c4 "
+        "style='caption-side:bottom'><b></b></caption><tr><td "
+        "rowspan=2><b style='height:30px'></b><td><b></b><tr><td><b>"
+        "</b></table><table id=t5 dir=rtl style='width:90px'><tr><td "
+        "id=x1 colspan=2><b></b><td id=x2><b></b><tr><td id=x3><b></b>"
+        "<td id=x4><b></b><td><b></b></table><div "
+        "style='overflow:auto'><table id=t6><tr id=r6><td nowrap><b "
+        "style='width:150px'></b><td id=y2><b style='width:150px'></b>"
+        "</table></div><table id=t7 style='width:100px'><tr><td><b "
+        "style='width:130px'></b></table><table id=t8><tr><td><b "
+        "style='width:5px'></b><td><b style='width:5px'></b><td><b "
+        "style='width:5px'></b><td><b style='width:5px'></b><td><b "
+        "style='width:5px'></b><td><b style='width:5px'></b><td><b "
+        "style='width:5px'></b><td><b style='width:5px'></b><td><b "
+        "style='width:5px'></b><td><b style='width:5px'></b><td><b "
+        "style='width:5px'></b><td><b style='width:5px'></b><td><b "
+        "style='width:5px'></b><td><b style='width:5px'></b><td><b "
+        "style='width:5px'></b><td><b style='width:5px'></b><td><b "
+        "style='width:5px'></b><td id=z18><b style='width:5px'></b>"
+        "</table><table style='border-collapse:collapse'><tr id=v1><td "
+        "style='border:4px solid'><b></b></table>", boxes);
+    return 0;
+}
+
+static int test_long_lists_of_items(void)
+{
+    /* More distinct `order` values, and more boxes that wait for their
+       container's height, than any fixed table: both keep their places. */
+    char html[16384];
+    size_t used = (size_t) snprintf(html, sizeof(html),
+        "<!doctype html><style>body{margin:0}b{width:2px;height:5px}"
+        "p{position:relative;margin:0;height:auto}"
+        "i{position:absolute;width:2px;height:2px}</style>"
+        "<div style='display:flex'>");
+    for (int i = 0; i < 90; i++)
+        used += (size_t) snprintf(html + used, sizeof(html) - used,
+            "<b id=o%d style='order:%d'></b>", i, 90 - i);
+    used += (size_t) snprintf(html + used, sizeof(html) - used, "</div><p>");
+    for (int i = 0; i < 60; i++)
+        used += (size_t) snprintf(html + used, sizeof(html) - used,
+            "<i id=p%d style='left:%dpx;%s'></i>", i, 2 * i,
+            i % 2 == 0 ? "bottom:0" : "top:50%");
+    used += (size_t) snprintf(html + used, sizeof(html) - used,
+        "<span style='display:block;height:40px'></span></p>");
+    CHECK(used < sizeof(html));
+    ParityPage page;
+    CHECK(parity_page_load(&page, html));
+    for (int i = 0; i < 150; i++) {
+        char id[8];
+        bool ordered = i < 90;
+        int at = ordered ? i : i - 90;
+        snprintf(id, sizeof(id), "%c%d", ordered ? 'o' : 'p', at);
+        const LayoutNodeBox *box = parity_box(&page, id);
+        CHECK(box != NULL && box->x == 2 * (ordered ? 89 - at : at)
+              && box->y == (ordered ? 0 : at % 2 == 0 ? 43 : 25));
+    }
     CHECK(parity_page_destroy(&page));
     return 0;
 }
@@ -1366,8 +1846,9 @@ static int test_unknown_media_dimensions(void)
         "<video id=tall></video>"));
     CHECK(parity_box(&page, "video")->width == 448
         && parity_box(&page, "video")->height == 150);
-    CHECK(parity_box(&page, "frame")->width == 448
-        && parity_box(&page, "frame")->height == 150);
+    /* With its default border of two pixels. */
+    CHECK(parity_box(&page, "frame")->width == 452
+        && parity_box(&page, "frame")->height == 154);
     CHECK(parity_box(&page, "canvas")->width == 448
         && parity_box(&page, "canvas")->height == 224);
     CHECK(parity_box(&page, "ratio")->height == 252);
@@ -2146,7 +2627,8 @@ static int test_parity_inherited_box_sizing(void)
     CHECK(parity_box(&page, "initial")->width == 236);
     CHECK(parity_box(&page, "unset")->width == 236);
     CHECK(parity_box(&page, "last")->width == 236);
-    CHECK(parity_box(&page, "var")->width == 200);
+    /* --size itself inherits, and no ancestor has one: box-sizing is unset. */
+    CHECK(parity_box(&page, "var")->width == 236);
     CHECK(parity_box(&page, "invalid")->width == 200);
     CHECK(parity_box(&page, "inline")->width == 200);
     const DrawCommand *edge = parity_fill(&page.layout, 0x123456u, 0);
@@ -2675,12 +3157,319 @@ static int test_background_position_word_order(void)
     CHECK(parity_page_load(&page, "<!doctype html><p>x</p>"));
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         ComputedStyle style = {0};
-        CHECK(style_parse_background_position(
-                  &page.sheet, cases[i].text, strlen(cases[i].text), &style)
+        CHECK(style_parse_layer_list(
+                  &page.sheet, cases[i].text, strlen(cases[i].text), &style,
+                  true, STYLE_LAYER_POSITION)
               && style.background_position_x == cases[i].x
               && style.background_position_y == cases[i].y);
     }
     CHECK(parity_page_destroy(&page));
+    return 0;
+}
+
+typedef struct {
+    const char *id;
+    int x, y, width, height;
+} ParityRect;
+
+/* Whether every named box lies where it is expected; reports the others. */
+static bool parity_rects_match(ParityPage *page, const ParityRect *expected,
+                               size_t count)
+{
+    bool match = true;
+    for (size_t i = 0; i < count; i++) {
+        const ParityRect *want = &expected[i];
+        const LayoutNodeBox *box = parity_box(page, want->id);
+        if (box != NULL && box->x == want->x && box->y == want->y
+            && box->width == want->width && box->height == want->height)
+            continue;
+        match = false;
+        fprintf(stderr, "box %s: want %d,%d %dx%d, got %d,%d %dx%d\n",
+                want->id, want->x, want->y, want->width, want->height,
+                box == NULL ? -1 : box->x, box == NULL ? -1 : box->y,
+                box == NULL ? -1 : box->width, box == NULL ? -1 : box->height);
+    }
+    return match;
+}
+
+/* Heights known only after a box is laid out, from its container's stretch,
+   its ratio, its shrinking or its content, reach the boxes sized by them. */
+static int test_definite_heights_reach_nested_boxes(void)
+{
+    static const ParityRect expected[] = {
+        {"scroller", 0, 0, 300, 20},
+        {"arrow", 420, 20, 60, 40},
+        {"ratio", 0, 60, 80, 40},
+        {"cover", 0, 60, 80, 40},
+        {"level1", 40, 100, 20, 40},
+        {"level2", 60, 100, 20, 40},
+        {"least", 80, 100, 20, 40},
+        {"shrunk", 0, 140, 100, 70},
+        {"inside", 0, 140, 100, 70}
+    };
+    ParityPage page;
+    CHECK(parity_page_load(&page,
+        "<!doctype html>"
+        "<style>*{margin:0;"
+        "padding:0}body{font:14px/16px Arial}.r{position:relative}"
+        ".f{display:flex}.c{display:flex;flex-direction:column;width:100px;"
+        "height:100px}i,b{display:block;height:10px;"
+        "width:20px}.t{height:40px;width:40px}</style>"
+        "<div id=scroller style='overflow-x:auto;width:300px'><b></b>"
+        "<div class=r><b></b><i style='position:absolute;bottom:0'></i>"
+        "</div></div><div class='f r'>"
+        "<div style='display:flex;height:40px;overflow-x:scroll;"
+        "overflow-y:hidden'><nav>"
+        "<button id=arrow style='position:absolute;right:0;top:0;bottom:0;"
+        "width:60px;border:0'></button><i style='width:900px'></i></nav>"
+        "</div></div><div style='width:80px;aspect-ratio:2'>"
+        "<div id=ratio style='height:100%;position:relative'>"
+        "<i id=cover style='position:absolute;width:100%;height:100%'></i>"
+        "</div></div><div class=f><div class=t></div><div>"
+        "<div id=level1 style='height:100%'><b></b></div></div>"
+        "<div class=f><div><div id=level2 style='height:100%'><b></b></div>"
+        "</div></div><div><div id=least style='min-height:100%'><b></b>"
+        "</div></div></div><div class=c><div id=shrunk style='height:100%'>"
+        "<div id=inside style='height:100%'></div></div>"
+        "<div style='height:30px;flex:none'></div></div>"));
+    CHECK(parity_rects_match(&page, expected,
+                             sizeof(expected) / sizeof(expected[0])));
+    /* The provisional place of the bottom inset is not scrolled to. */
+    CHECK(parity_box(&page, "scroller")->content_height == 20);
+    CHECK(parity_page_destroy(&page));
+    return 0;
+}
+
+/* Margins pass through boxes with nothing in them, and stop at a clearfix
+   that clears a float and at a box that contains its own. */
+static int test_margins_collapse_through_empty_blocks(void)
+{
+    static const ParityRect expected[] = {
+        {"late", 0, 13, 480, 10},
+        {"tails", 0, 23, 480, 10},
+        {"aftertails", 0, 42, 480, 10},
+        {"clearfix", 0, 52, 480, 32},
+        {"afterfix", 0, 74, 480, 10},
+        {"bfc", 0, 90, 480, 16},
+        {"afterbfc", 0, 96, 480, 10},
+        {"afterzero", 0, 112, 480, 10}
+    };
+    ParityPage page;
+    CHECK(parity_page_load(&page,
+        "<!doctype html>"
+        "<style>*{margin:0;"
+        "padding:0}body{font:14px/16px Arial}b{display:block;"
+        "height:10px}.cf:after{content:'';display:table;clear:both}</style>"
+        "<div id=empty><div><div style='margin-bottom:13px'></div></div>"
+        "<div></div><b id=late></b></div><div id=tails><b></b>"
+        "<p style='margin:4px 0'></p><p style='margin:9px 0'></p></div>"
+        "<b id=aftertails></b><div id=clearfix><div>"
+        "<div style='margin-bottom:12px'><div class=cf>"
+        "<b style='float:left;width:50px'></b></div></div></div>"
+        "<b id=afterfix></b></div><div id=bfc>"
+        "<div style='overflow:hidden;margin:6px 0'></div><b id=afterbfc>"
+        "</b></div><div id=zero><div style='margin:6px 0;height:0'></div>"
+        "<b id=afterzero></b></div>"));
+    CHECK(parity_rects_match(&page, expected,
+                             sizeof(expected) / sizeof(expected[0])));
+    CHECK(parity_page_destroy(&page));
+    return 0;
+}
+
+/* align-content and buttons place short content, auto margins a column's
+   items, the align attribute blocks; a ratio and a height give a width. */
+static int test_blocks_align_in_free_space(void)
+{
+    static const ParityRect expected[] = {
+        {"middle", 0, 15, 20, 10},
+        {"low", 0, 70, 20, 10},
+        {"pressed", 0, 95, 20, 10},
+        {"pressed2", 40, 95, 20, 10},
+        {"corner", 40, 80, 0, 0},
+        {"pinned", 220, 135, 40, 10},
+        {"pushed", 180, 160, 20, 10},
+        {"kept", 0, 170, 20, 10},
+        {"centered", 230, 180, 20, 10},
+        {"table", 190, 190, 100, 0},
+        {"right", 460, 190, 20, 10},
+        {"reset", 0, 200, 20, 10},
+        {"own", 0, 210, 100, 0},
+        {"floated", 380, 210, 100, 0},
+        {"wide", 0, 210, 40, 20},
+        {"atomic", 40, 230, 40, 20},
+        {"float", 0, 230, 40, 20},
+        {"cell", 0, 250, 40, 20}
+    };
+    ParityPage page;
+    CHECK(parity_page_load(&page,
+        "<!doctype html>"
+        "<style>*{margin:0;padding:0;"
+        "box-sizing:border-box}body{font:14px/16px Arial}b{display:block;"
+        "height:10px;width:20px}.f{display:flex;"
+        "height:40px}.f>*{width:40px}.a{aspect-ratio:2;height:20px}</style>"
+        "<div style='height:40px;align-content:center'><b id=middle></b>"
+        "</div><div style='min-height:40px;align-content:end'><b id=low>"
+        "</b></div><div class=f><button style='border:0'><b id=pressed></b>"
+        "</button><button style='border:0;position:relative'>"
+        "<b id=pressed2></b>"
+        "<i id=corner style='position:absolute;left:0;top:0'></i></button>"
+        "</div>"
+        "<div class=f style='justify-content:center;align-items:center'>"
+        "<b id=pinned style='position:fixed'></b></div>"
+        "<div style='display:flex;flex-direction:column;width:200px'>"
+        "<div id=pushed style='margin-left:auto'><b></b></div>"
+        "<div id=kept style='margin-right:auto'><b></b></div></div><center>"
+        "<b id=centered></b><table id=table cellspacing=0 width=100><tr>"
+        "<td></table></center><div align=right><b id=right></b>"
+        "<div style='text-align:left'><b id=reset></b></div></div>"
+        "<table align=center cellspacing=0 width=100 id=own><tr><td>"
+        "</table><table align=right cellspacing=0 width=100 id=floated><tr>"
+        "<td></table><div class=a id=wide style='display:flex'></div>"
+        "<span class=a id=atomic style='display:inline-block;"
+        "vertical-align:top'></span>"
+        "<div class=a id=float style='float:left'></div>"
+        "<div style='display:grid;grid-template-columns:100px;clear:both'>"
+        "<div class=a id=cell></div></div>"));
+    CHECK(parity_rects_match(&page, expected,
+                             sizeof(expected) / sizeof(expected[0])));
+    CHECK(parity_page_destroy(&page));
+    return 0;
+}
+
+/* A stretched item without content keeps the background and border it is
+   given only by its container. */
+static int test_empty_stretched_item_paints(void)
+{
+    ParityPage page;
+    CHECK(parity_page_load(&page,
+        "<!doctype html><style>body{margin:0}.f{display:flex}"
+        "b{height:26px;width:20px}i{flex:1}</style><div class=f><b></b>"
+        "<i style='background:#010203'></i>"
+        "<i style='border-left:4px solid #040506'></i></div>"));
+    int background = 0, border = 0;
+    for (size_t i = 0; i < page.layout.count; i++) {
+        const DrawCommand *command = &page.layout.commands[i];
+        if (command->height != 26 || command->y != 0) continue;
+        if (command->color == 0x010203) background = command->width;
+        if (command->color == 0x040506) border = command->width;
+    }
+    CHECK(background == 228 && border == 4);
+    CHECK(parity_page_destroy(&page));
+    return 0;
+}
+
+/* A shorthand layer with a calc() position and size, and one clipped to its
+   padding box. */
+static int test_background_layer_geometry(void)
+{
+    ParityPage page;
+    CHECK(parity_page_load(&page,
+        "<!doctype html><style>body{margin:0}div{width:100px;height:50px}"
+        "#a{background:linear-gradient(#f00,#00f) calc(100% - 4px) "
+        "calc(50% + 5px)/calc(20% + 10px) 10px no-repeat}"
+        "#b{border:10px solid transparent;"
+        "background:linear-gradient(#0f0,#0ff) padding-box}</style>"
+        "<div id=a></div><div id=b></div>"));
+    bool placed = false, clipped = false;
+    for (size_t i = 0; i < page.layout.count; i++) {
+        const DrawCommand *command = &page.layout.commands[i];
+        placed |= command->x == 66 && command->y == 25
+            && command->width == 30 && command->height == 10;
+        clipped |= command->x == 10 && command->y == 60
+            && command->width == 100 && command->height == 50;
+    }
+    CHECK(placed && clipped);
+    CHECK(parity_page_destroy(&page));
+    return 0;
+}
+
+/* Views an app hides stay hidden, whether or not they hold the heading. */
+static int test_hidden_main_views_stay_hidden(void)
+{
+    ParityPage page;
+    CHECK(parity_page_load(&page,
+        "<!doctype html><style>.v{display:none}</style><main>"
+        "<section>shown</section><section id=view class=v><h1>View</h1>"
+        "hidden</section></main>"));
+    CHECK(parity_box(&page, "view") == NULL
+          && text_command(&page.layout, "View") == NULL);
+    stylesheet_enable_static_custom_element_fallback(&page.sheet);
+    layout_destroy(&page.layout);
+    page.layout_ready = layout_build(&page.layout, &page.budget,
+        &page.document, &page.sheet, NULL, NULL, 480);
+    CHECK(page.layout_ready && text_command(&page.layout, "View") != NULL);
+    CHECK(parity_page_destroy(&page));
+    return 0;
+}
+
+static int test_review_12_24_standards_layout_fixes(void)
+{
+    /* table-layout: fixed with an empty first <tr> must keep table tracks. */
+    {
+        ParityPage page;
+        CHECK(parity_page_load(&page,
+            "<!doctype html><style>body{margin:0}"
+            "table{table-layout:fixed;width:200px;border-collapse:collapse}"
+            "</style><table><tr></tr><tr><td id=a>A</td><td id=b>B</td></tr></table>"));
+        const LayoutNodeBox *a = parity_box(&page, "a");
+        const LayoutNodeBox *b = parity_box(&page, "b");
+        CHECK(a && b && a->width >= 95 && b->width >= 95 && b->x >= a->x + a->width);
+        CHECK(parity_page_destroy(&page));
+    }
+    /* Sticky <thead> with percentage top resolves against viewport height,
+       not raw hundredths-of-percent (1000). */
+    {
+        ParityPage page;
+        CHECK(parity_page_load(&page,
+            "<!doctype html><style>body{margin:0}"
+            "thead{position:sticky;top:10%}"
+            "</style><table><thead><tr><td>H</td></tr></thead>"
+            "<tbody><tr><td style='height:500px'>B</td></tr></tbody></table>"));
+        CHECK(page.layout.sticky_count >= 1u);
+        CHECK(page.layout.sticky_ranges[0].top >= 20
+              && page.layout.sticky_ranges[0].top <= 40);
+        CHECK(parity_page_destroy(&page));
+    }
+    /* Unbound root body { position: sticky } must not leak raw margins as
+       sticky travel bounds. */
+    {
+        ParityPage page;
+        CHECK(parity_page_load(&page,
+            "<!doctype html><style>body{position:sticky;top:0;margin:12px}</style>"
+            "<p>Root</p>"));
+        CHECK(page.layout.sticky_count == 0u);
+        CHECK(parity_page_destroy(&page));
+    }
+    /* auto-fit grid with many explicit tracks + negative explicit line must
+       not trigger shift >= 32 UB. */
+    {
+        ParityPage page;
+        CHECK(parity_page_load(&page,
+            "<!doctype html><style>body{margin:0}"
+            "#g{display:grid;width:480px;grid-template-columns:"
+            "10px 10px 10px 10px 10px 10px 10px 10px "
+            "10px 10px 10px 10px 10px 10px 10px 10px "
+            "repeat(auto-fit, 10px)}"
+            "#i{grid-column:-35;height:10px}</style>"
+            "<div id=g><div id=i></div></div>"));
+        CHECK(parity_box(&page, "i") != NULL);
+        CHECK(parity_page_destroy(&page));
+    }
+    return 0;
+}
+
+static int test_block_layout_parity(void)
+{
+    puts("test: definite heights reach nested boxes");
+    CHECK(test_definite_heights_reach_nested_boxes() == 0);
+    puts("test: margins collapse through empty blocks");
+    CHECK(test_margins_collapse_through_empty_blocks() == 0);
+    puts("test: blocks align in the space around them");
+    CHECK(test_blocks_align_in_free_space() == 0);
+    puts("test: an empty stretched item paints");
+    CHECK(test_empty_stretched_item_paints() == 0);
+    puts("test: hidden views of main stay hidden");
+    CHECK(test_hidden_main_views_stay_hidden() == 0);
     return 0;
 }
 
@@ -2911,6 +3700,15 @@ static int test_site_parity(void)
     CHECK(test_nested_toolbar_intrinsics() == 0);
     CHECK(test_legacy_grid_gaps() == 0);
     CHECK(test_nested_button_duration() == 0);
+    CHECK(test_grid_track_lists() == 0);
+    CHECK(test_grid_rows_after_content() == 0);
+    CHECK(test_ratio_and_empty_boxes() == 0);
+    CHECK(test_scrolled_end_margins() == 0);
+    CHECK(test_size_containment() == 0);
+    CHECK(test_sizing_words() == 0);
+    CHECK(test_columns_and_far_places() == 0);
+    CHECK(test_tables_like_chromium() == 0);
+    CHECK(test_long_lists_of_items() == 0);
     CHECK(test_auto_fractional_grid_rows() == 0);
     CHECK(test_unknown_media_dimensions() == 0);
     CHECK(test_flex_thumbnail_text_column() == 0);
@@ -2932,6 +3730,7 @@ static int test_site_parity(void)
     CHECK(test_line_alignment_keeps_positioned_boxes() == 0);
     puts("test: background positions take their words in either order");
     CHECK(test_background_position_word_order() == 0);
+    CHECK(test_background_layer_geometry() == 0);
     puts("test: bottom insets follow an auto-height containing block");
     CHECK(test_parity_bottom_inset_auto_height() == 0);
     puts("test: bottom insets follow growth beyond a minimum height");
@@ -2953,5 +3752,7 @@ static int test_site_parity(void)
     CHECK(test_inline_badge_baseline_and_mask_size(3) == 0);
     CHECK(test_generated_rounded_border_sides() == 0);
     CHECK(test_review_12_23_layout_fixes() == 0);
+    CHECK(test_block_layout_parity() == 0);
+    CHECK(test_review_12_24_standards_layout_fixes() == 0);
     return 0;
 }

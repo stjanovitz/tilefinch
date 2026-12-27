@@ -9,6 +9,7 @@
 #include "tilefinch/navigation.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifndef TILEFINCH_TEST_SOURCE_DIR
@@ -201,9 +202,9 @@ static int test_zero_delay_redirect(void)
     CHECK(take(engine, url) == NAVIGATION_REFRESH_TAKE_NAVIGATE);
     CHECK(strcmp(url, "https://refresh.test/next") == 0);
     NavigationSession *navigation = browser_engine_navigation(engine);
-    CHECK(strcmp(navigation->pending_navigation_referer,
+    CHECK(strcmp(navigation->intent.initiator_url,
                  "https://refresh.test/start") == 0
-          && !navigation->pending_navigation_user_activated);
+          && !navigation->intent.user_activated);
     CHECK(take(engine, url) == NAVIGATION_REFRESH_TAKE_NONE);
     browser_engine_destroy(engine);
     return 0;
@@ -569,7 +570,7 @@ static int test_frames_do_not_navigate_the_top(void)
                 engine, url, sizeof(url), &record_history));
         }
         CHECK(navigation->page.frame_count == 1
-              && navigation->page.frames[0].loaded);
+              && navigation->page.frames[0]->loaded);
         CHECK(navigation->page.refresh.state == NAVIGATION_REFRESH_NONE
               && strcmp(current_url(engine), tops[at]) == 0);
         browser_engine_destroy(engine);
@@ -667,10 +668,10 @@ static int test_location_replace_history(void)
         script = browser_engine_take_script_navigation(
             engine, url, sizeof(url), &record_history);
     }
-    CHECK(script && !record_history && navigation->history_replace_armed);
+    CHECK(script && !record_history && navigation->intent.replace_history);
     CHECK(load(engine, url, record_history) == 0);
     CHECK(strcmp(navigation->page.document.title, "Script target") == 0);
-    CHECK(navigation->history_count == 2 && !navigation->history_replace_armed
+    CHECK(navigation->history_count == 2 && !navigation->intent.replace_history
           && strcmp(current_url(engine),
                     "https://refresh.test/target?via=script") == 0);
     CHECK(browser_engine_begin_navigation_history(engine, false, 1u * MIB,
@@ -692,7 +693,7 @@ static int test_location_replace_history(void)
             script = browser_engine_take_script_navigation(
                 engine, url, sizeof(url), &record_history);
         }
-        CHECK(script && record_history && !navigation->history_replace_armed);
+        CHECK(script && record_history && !navigation->intent.replace_history);
         CHECK(load(engine, url, record_history) == 0);
         CHECK(navigation->history_count == count + 1
               && strcmp(current_url(engine), "https://refresh.test/target")
@@ -707,7 +708,7 @@ static int test_location_replace_history(void)
     advance(engine, 16);
     CHECK(!browser_engine_take_script_navigation(
               engine, url, sizeof(url), &record_history)
-          && !navigation->history_replace_armed
+          && !navigation->intent.replace_history
           && navigation->history_count == count);
     browser_engine_destroy(engine);
 
@@ -716,7 +717,8 @@ static int test_location_replace_history(void)
     CHECK(engine != NULL);
     navigation = browser_engine_navigation(engine);
     CHECK(commit(engine, "https://refresh.test/again",
-                 "<!doctype html><p>x</p><script>setTimeout(function(){"
+                 "<!doctype html><p>x</p><script>history.scrollRestoration="
+                 "'manual';setTimeout(function(){"
                  "location.reload()},0)</script>"));
     script = false;
     for (unsigned tick = 0; tick < 8 && !script; tick++) {
@@ -724,8 +726,54 @@ static int test_location_replace_history(void)
         script = browser_engine_take_script_navigation(
             engine, url, sizeof(url), &record_history);
     }
-    CHECK(script && !record_history && !navigation->history_replace_armed);
+    CHECK(script && !record_history && !navigation->intent.replace_history);
+    /* A page that places its own view starts at the top. */
+    CHECK(navigation_current(navigation)->scroll_manual);
     browser_engine_destroy(engine);
+    fetch_trace_end();
+    return 0;
+}
+
+/* A page that reloads itself comes back where the reader was, for the
+   reader and for its scripts. Going to the same address any other way
+   starts at the top. */
+static int test_reload_keeps_position(void)
+{
+    static const struct { const char *action; int scroll; } cases[] = {
+        {"location.reload()", 700},
+        {"location.href=location.href", 0},
+        {"location.replace(location.href)", 0},
+    };
+    char error[256] = {0};
+    CHECK(fetch_trace_replay_begin_response_keyed(FIXTURE, error,
+                                                  sizeof(error)));
+    for (size_t at = 0; at < sizeof(cases) / sizeof(cases[0]); at++) {
+        BrowserEngine *engine = create_engine(true);
+        CHECK(engine != NULL);
+        NavigationSession *navigation = browser_engine_navigation(engine);
+        CHECK(load(engine, "https://refresh.test/tall", true) == 0);
+        advance(engine, 32);
+        char source[128], url[NAVIGATION_URL_LIMIT] = {0};
+        bool record_history = true;
+        snprintf(source, sizeof(source), "scrollTo(0,700);%s", cases[at].action);
+        CHECK(script_runtime_evaluate_diagnostic(
+            navigation->page.runtime, source, "<reload>",
+            &navigation->page.script_result));
+        advance(engine, 16);
+        CHECK(navigation_current(navigation)->scroll_y == 700);
+        CHECK(browser_engine_take_script_navigation(
+            engine, url, sizeof(url), &record_history) && !record_history);
+        CHECK(load(engine, url, record_history) == 0);
+        advance(engine, 32);
+        CHECK(script_runtime_evaluate_diagnostic(
+            navigation->page.runtime, "pocSummary=String(scrollY)",
+            "<reload>", &navigation->page.script_result));
+        CHECK(navigation->history_count == 1
+              && navigation_current(navigation)->scroll_y == cases[at].scroll
+              && atoi(navigation->page.script_result.summary)
+                     == cases[at].scroll);
+        browser_engine_destroy(engine);
+    }
     fetch_trace_end();
     return 0;
 }
@@ -755,10 +803,10 @@ static int test_adapter_replace_history(void)
         script = browser_engine_take_script_navigation(
             engine, url, sizeof(url), &record_history);
     }
-    CHECK(script && !record_history && navigation->history_replace_armed);
+    CHECK(script && !record_history && navigation->intent.replace_history);
     CHECK(strcmp(url, "https://www.google.com/search?q=tilefinch") == 0);
     CHECK(load(engine, url, record_history) == 0);
-    CHECK(navigation->history_count == 2 && !navigation->history_replace_armed
+    CHECK(navigation->history_count == 2 && !navigation->intent.replace_history
           && strcmp(current_url(engine), url) == 0
           && strcmp(navigation->history[0].url,
                     "https://refresh.test/first") == 0);
@@ -774,10 +822,12 @@ static int test_adapter_replace_history(void)
         script = browser_engine_take_script_navigation(
             engine, url, sizeof(url), &record_history);
     }
-    CHECK(script && !record_history && navigation->history_replace_armed);
+    CHECK(script && !record_history && navigation->intent.replace_history);
     CHECK(commit(engine, "https://refresh.test/elsewhere",
                  "<!doctype html><title>Elsewhere</title><p>x</p>"));
-    CHECK(!navigation->history_replace_armed
+    BrowserScriptNavigationAttribution stale;
+    CHECK(!browser_engine_capture_script_navigation_attribution(engine, &stale));
+    CHECK(!navigation->intent.replace_history
           && navigation->history_count == count + 1);
     CHECK(load(engine, url, false) == 0);
     CHECK(navigation->history_count == count + 1
@@ -794,6 +844,7 @@ int main(void)
     failed |= test_zero_delay_redirect();
     failed |= test_delayed_redirect();
     failed |= test_same_url_reload();
+    failed |= test_reload_keeps_position();
     failed |= test_document_cases();
     failed |= test_refused_schemes();
     failed |= test_loop_guard();

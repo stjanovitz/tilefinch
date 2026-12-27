@@ -39,6 +39,42 @@ that do not opt in retain their non-touch browser surface.
 Call `tilefinch_view_note_user_input` when the user interacts with native
 controls.
 
+## Hover and active
+
+Pages use the `:hover` rules of their style sheets for menus that open under
+the mouse. `(hover: hover)` is false, so a page that has a layout for touch
+screens gives that one, and for the others the view decides when an element
+hovers:
+
+- The pointer rests on it for 300 ms. Send every move with
+  `TILEFINCH_POINTER_MOVE` and keep stepping the view, which counts the time.
+  Moves alone change nothing and lay nothing out.
+- A press ends on it, by pointer, touch or key, and the page stays. The
+  element hovers after the page's click handlers and the default action have
+  run. So a press opens the menu of an element that goes nowhere: a button, a
+  list item, a link to `#` or one whose click the page cancels.
+
+An element that hovers does so until the pointer rests on another one or a
+press ends on another one, which closes its menu. Everything that holds it
+hovers too, so an open menu stays open while the pointer or a press is inside
+it, and its links can be pressed.
+
+A press on a link to another page always follows the link, even when a rule
+would open a menu there. A phone browser may use up that first tap to open the
+menu; here no press is ever lost to one. To open such a menu, rest the pointer
+on the link. A host that has only touch input cannot, and the page the link
+leads to is then the way on.
+
+`:active` matches what is pressed, and all that holds it, once the press has
+been held for 100 ms, until it ends. A tap does not wait for it.
+
+To save memory and layouts, a rule that needs `:hover` or `:active` is kept
+only when its block sets `display`, `visibility`, `opacity`, `transform`,
+`position`, `top`, `right`, `bottom`, `left`, `inset`, `width`, `height`,
+`max-width`, `max-height` or a clip. Such a rule applies whole, colors
+included. One that only changes colors or underlines never applies. On a page
+without any kept rule no element hovers, and `matches(':hover')` is false.
+
 ## Keys
 
 Use `tilefinch_view_key` for editing/navigation keys. Step again after
@@ -81,9 +117,12 @@ directional keys, a dial and physical buttons.
 
 ## Text fields
 
-The standalone SDK edits fields up to `TILEFINCH_FIELD_BYTE_LIMIT`
-(4,096 UTF-8 bytes, excluding the terminator). An edit that exceeds the
-limit is refused, not truncated. Selection uses UTF-8 byte offsets. Copy with
+A field's text lives in the page's memory budget, up to
+`TILEFINCH_FIELD_BYTE_LIMIT` (1 MiB of UTF-8, excluding the terminator).
+Text that does not fit is refused with `TILEFINCH_FAILURE_LIMIT`, not
+truncated; only the page's own `maxlength` shortens what is typed. Typing,
+Backspace and Delete work at the caret, which page scripts read and move
+too. Selection uses UTF-8 byte offsets. Copy with
 `tilefinch_view_copy_selection` and paste with `tilefinch_view_insert_text`;
 the host owns the system clipboard. Copy refuses sensitive fields. The
 host draws IME preedit between

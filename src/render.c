@@ -207,6 +207,22 @@ static const unsigned char *decoded_image_pixels(
         return NULL;
     }
     cache->decoded_image_builds++;
+    /* A photo over its preview can evict it on every tile, then get
+       evicted in turn. Bypass storage only for a conflicting smaller
+       decode of the same aspect ratio. This is an admission hint only;
+       each layer still paints from its own pixels. */
+    size_t bytes = budget_usable_size(pixels);
+    if (cache->hold_decodes && bytes > TILEFINCH_DECODED_IMAGE_CACHE_BYTES / 2u
+        && bytes <= TILEFINCH_DECODED_IMAGE_CACHE_BYTES
+        && cache->decoded_image_cache_bytes > TILEFINCH_DECODED_IMAGE_CACHE_BYTES - bytes) {
+        for (size_t i = 0; i < TILEFINCH_IMAGE_CACHE_ENTRIES; i++) {
+            const DecodedImageCacheEntry *other = &cache->decoded_images[i];
+            if (other->bytes > TILEFINCH_DECODED_IMAGE_CACHE_BYTES - bytes
+                && other->width < image->width
+                && (int64_t) other->width * image->height == (int64_t) other->height * image->width
+                && held_image_take(cache, key, pixels)) return pixels;
+        }
+    }
     DecodedImageCacheEntry *entry = decoded_image_insert(
         cache, identity, serial, image->width, image->height, pixels, false);
     if (entry == NULL) {
@@ -479,6 +495,7 @@ const unsigned char *render_image_pixels_for_command(
        images on the reusable cache path and make canvases single-pass. */
     bool wants_scaled = !image->is_canvas
         && command->image_fit == LAYOUT_IMAGE_FIT_STRETCH
+        && !render_image_letterboxed(command, box_width, box_height)
         && (scaled_width != image->width || scaled_height != image->height);
     /* A raster still held encoded is decoded straight at the size it is
        painted when that is smaller (any format: the decoders reduce while
@@ -894,6 +911,7 @@ static bool tile_cache_prepare_layout(TileCache *cache,
     cache->source_layout = layout;
     cache->scroll_synced_layout = NULL;
     cache->overflow_scroll_layout = NULL;
+    cache->canvas_scan_layout = NULL;
     if (viewport_context_is_scaled(&layout->viewport)) {
         if (!layout_clone_visual(&cache->visual_layout, layout)) return false;
         cache->layout = &cache->visual_layout;
@@ -1083,7 +1101,7 @@ static void paint_overflow_commands(TileCache *cache, uint16_t *frame,
             /* Fixed and sticky content paints in its own pass, never
                here (the banded path below never sees it either). */
             if (cache->layout->command_flags[index]
-                & LAYOUT_COMMAND_UNTILED) continue;
+                & LAYOUT_COMMAND_LAYERED) continue;
             if (cache->layout->command_flags[index]
                 & LAYOUT_COMMAND_OVERFLOW) {
                 render_paint_overflow_command(cache, frame, index, scroll_y,
@@ -1178,6 +1196,8 @@ void tile_cache_destroy(TileCache *cache)
         budget_free(cache->budget, cache->fixed_alpha);
         budget_free(cache->budget, cache->fixed_pixels);
         budget_free(cache->budget, cache->frame_scratch_tile);
+        budget_free(cache->budget, cache->turn_layer);
+        budget_free(cache->budget, cache->mask_layer);
         budget_free(cache->budget, cache->glyph_cache);
         for (size_t i = 0; cache->tiles != NULL && i < cache->tile_capacity;
              i++) {
@@ -1793,26 +1813,8 @@ bool tile_cache_render_frame(TileCache *cache, int scroll_y,
         cache->max_frame_sticky_us = phase_elapsed;
     }
     phase_started = phase_finished;
-    if (ok && cache->layout->fixed_count != 0) {
-        if (fixed_cached) {
-            bool bounded_first = false;
-            (void) render_fixed_cache_composition_order(
-                cache->layout, &bounded_first);
-            if (bounded_first) {
-                render_paint_fixed_overlays(cache, frame, scroll_y, viewport_width,
-                                     viewport_height, true);
-            }
-            render_paint_cached_fixed_overlays(cache, frame, viewport_width,
-                                        viewport_height);
-            if (!bounded_first) {
-                render_paint_fixed_overlays(cache, frame, scroll_y, viewport_width,
-                                     viewport_height, true);
-            }
-        } else {
-            render_paint_fixed_overlays(cache, frame, scroll_y, viewport_width,
-                                 viewport_height, false);
-        }
-    }
+    if (ok) render_paint_layers(cache, frame, scroll_y, viewport_width,
+                                viewport_height, fixed_cached);
     phase_finished = render_now_us();
     phase_elapsed = phase_finished - phase_started;
     cache->frame_fixed_us += phase_elapsed;
@@ -2512,6 +2514,9 @@ static void tile_cache_clear_layout_transients(TileCache *cache, bool retain_ima
                                                bool retain_fixed)
 {
     (void) held_image_release(cache);
+    /* Its polygon went with the layout; another may get the address. */
+    budget_free(cache->budget, cache->mask_layer);
+    cache->mask_layer = NULL;
     for (size_t i = 0; i < TILEFINCH_IMAGE_CACHE_ENTRIES; i++) {
         if (!retain_images || cache->scaled_images[i].serial == 0)
             scaled_image_evict(cache, i);
@@ -2597,6 +2602,7 @@ void tile_cache_commit_layout(TileCache *cache,
     cache->source_layout = layout;
     cache->scroll_synced_layout = NULL;
     cache->overflow_scroll_layout = NULL;
+    cache->canvas_scan_layout = NULL;
     if (visual->budget != NULL) {
         cache->visual_layout = *visual;
         memset(visual, 0, sizeof(*visual));

@@ -8,6 +8,7 @@
    Part of the DOM bridge owner (src/js_dom/js_dom_private.h). */
 
 #include "js_dom/js_dom_private.h"
+#include "style_animations.h"
 
 /* Exported by Lexbor's dom/interfaces/element.c but not declared in its
    headers: records an element's qualified name with its case. */
@@ -51,6 +52,30 @@ static void bridge_note_children_styles(DomBridge *bridge,
     journal->stylesheet_rebuild_required = true;
 }
 
+/* Leaving the document takes a dialog or popover out of the top layer (the
+   HTML removing steps): a dialog stays open, no longer modal, and a popover
+   closes. A document that never showed one does not know the name. */
+static void bridge_leave_top_layer(DomBridge *bridge, lxb_dom_node_t *root)
+{
+    static const char *const markers[] = {
+        "data-tilefinch-modal", "data-tilefinch-popover-open"
+    };
+    if (bridge->document == NULL || bridge->document->html == NULL) return;
+    for (size_t i = 0; i < 2u; i++) {
+        size_t size = strlen(markers[i]);
+        if (lxb_dom_attr_data_by_local_name(
+                lxb_dom_interface_document(bridge->document->html)->attrs,
+                (const lxb_char_t *) markers[i], size) == NULL) continue;
+        DomDocumentOrderTraversal traversal = {.next = root, .boundary = root};
+        for (lxb_dom_node_t *at = dom_document_order_next(&traversal);
+             at != NULL; at = dom_document_order_next(&traversal))
+            if (at->type == LXB_DOM_NODE_TYPE_ELEMENT)
+                (void) lxb_dom_element_remove_attribute(
+                    lxb_dom_interface_element(at),
+                    (const lxb_char_t *) markers[i], size);
+    }
+}
+
 static void bridge_detach_and_discard_children(
     DomBridge *bridge, lxb_dom_node_t *parent)
 {
@@ -58,8 +83,12 @@ static void bridge_detach_and_discard_children(
     bool trace = tilefinch_trace_script_failures();
     /* A removed subtree a wrapper keeps may hold rooted event state that
        must move to its wrappers, as for bridge_note_removal. */
-    if (parent->first_child != NULL) bridge_arm_wrapper_sweep(bridge);
+    if (parent->first_child != NULL) {
+        js_dom_bridge_event_state_splitting(bridge, parent);
+        bridge_arm_wrapper_sweep(bridge);
+    }
     bridge_note_children_styles(bridge, parent);
+    bridge_leave_top_layer(bridge, parent);
     while (parent->first_child != NULL) {
         lxb_dom_node_t *child = parent->first_child;
         unsigned child_type = (unsigned) child->type;
@@ -124,9 +153,6 @@ static bool script_element_states_register_parsed_subtree(
         } else if (!unstarted) {
             bridge->fragment_script_state_overflow = true;
         } else {
-            memset(bridge->script_elements + initial_count, 0,
-                   (bridge->script_element_count - initial_count)
-                       * sizeof(bridge->script_elements[0]));
             bridge->script_element_count = initial_count;
             return false;
         }
@@ -176,9 +202,6 @@ static bool script_element_states_clone_pass(
             ScriptElementState *clone_state =
                 js_rt_script_element_state_register(bridge, clone_node, html);
             if (clone_state == NULL) {
-                memset(bridge->script_elements + initial_count, 0,
-                       (bridge->script_element_count - initial_count)
-                           * sizeof(bridge->script_elements[0]));
                 bridge->script_element_count = initial_count;
                 return false;
             }
@@ -255,7 +278,7 @@ static bool bridge_mutation_node_name_is(lxb_dom_node_t *node,
 static bool bridge_mutation_inside_svg(lxb_dom_node_t *node)
 {
     size_t depth = 0;
-    for (lxb_dom_node_t *at = node; at != NULL && depth++ < 64;
+    for (lxb_dom_node_t *at = node; at != NULL && depth++ < DOCUMENT_ANCESTOR_LIMIT;
          at = at->parent) {
         if (bridge_mutation_node_name_is(at, "svg")) return true;
     }
@@ -392,7 +415,9 @@ typedef enum {
     /* An inline <svg> below the root. Nothing to retire when it leaves, but
        an inserted one is drawn only once image discovery has seen it, and
        no record names it: it arrived inside the record's root. */
-    BRIDGE_MUTATION_RESOURCE_NESTED_SVG = 1u << 4
+    BRIDGE_MUTATION_RESOURCE_NESTED_SVG = 1u << 4,
+    /* A <link> that is neither a stylesheet nor a style preload. */
+    BRIDGE_MUTATION_RESOURCE_OTHER_LINK = 1u << 5
 } BridgeMutationResourceFlags;
 
 /* An HTML <meta> whose http-equiv is "refresh" (ASCII case-insensitive,
@@ -522,6 +547,24 @@ static bool bridge_mutation_style_property_is_resource(
         || bridge_mutation_name_equal(name, length, "mask-image");
 }
 
+/* Preload and prefetch links that arrive with `root` owe an event. */
+static void bridge_queue_link_events(DomBridge *bridge, lxb_dom_node_t *root)
+{
+    lxb_dom_node_t *node = root;
+    for (size_t work = 0; work < 256u; work++) {
+        if (node->type == LXB_DOM_NODE_TYPE_ELEMENT
+            && node->local_name == LXB_TAG_LINK && node->ns == LXB_NS_HTML)
+            js_rt_queue_link_event(bridge, node);
+        if (node->first_child != NULL) {
+            node = node->first_child;
+            continue;
+        }
+        while (node != root && node->next == NULL) node = node->parent;
+        if (node == root) return;
+        node = node->next;
+    }
+}
+
 static BridgeMutationResourceFlags bridge_mutation_resource_subtree(
     const PocDocument *document, lxb_dom_node_t *root)
 {
@@ -563,6 +606,8 @@ static BridgeMutationResourceFlags bridge_mutation_resource_subtree(
                 link && bridge_mutation_link_is_style_resource(node);
             if (stylesheet_link) {
                 result |= BRIDGE_MUTATION_RESOURCE_STYLESHEET;
+            } else if (link) {
+                result |= BRIDGE_MUTATION_RESOURCE_OTHER_LINK;
             }
             /* bridge_mutation_resource_attribute() classifies attributes of
                these elements only; on any other element every lookup below
@@ -712,33 +757,60 @@ static void bridge_mutation_overflow_root(ScriptMutationJournal *journal,
     bridge_mutation_overflow_add(journal, root);
 }
 
-/* ScriptMutationRecord.inside_insert for a write to connected `node` now:
-   the earliest record that inserted detached content holding it. */
+static size_t mutation_bucket(const lxb_dom_node_t *node)
+{
+    uintptr_t address = (uintptr_t) node;
+    return ((address >> 4) ^ (address >> 12)) % SCRIPT_MUTATION_BUCKETS;
+}
+
+/* Retired records lose their node but stay chained. Only a null query
+   needs to consider every bucket. Entries are strictly decreasing. */
+static size_t mutation_previous(const ScriptMutationJournal *journal,
+    const lxb_dom_node_t *node, size_t entry)
+{
+    if (!node) return entry ? entry - 1u : journal->count;
+    return entry ? journal->records[entry - 1u].previous_in_bucket
+                 : journal->node_heads[mutation_bucket(node)];
+}
+
+/* At write time we want the earliest enclosing insertion. At layout time
+   we ask the same question of the final, detached tree, excluding later
+   insertions. A move can change the answer, so never cache ancestry. */
+uint16_t script_mutation_containing_insert(const ScriptMutationJournal *journal,
+    const lxb_dom_node_t *node, size_t end, bool detached_only)
+{
+    uint16_t first = 0;
+    size_t depth = 0;
+    for (const lxb_dom_node_t *at = node; at; at = at->parent) {
+        if (at->type == LXB_DOM_NODE_TYPE_DOCUMENT)
+            return detached_only ? 0 : first;
+        if (++depth > 64) return 0;
+        if (first == 1) continue;
+        uint16_t entry = journal->node_heads[mutation_bucket(at)];
+        for (size_t limit = journal->count; entry && entry <= limit; ) {
+            limit = entry - 1u;
+            const ScriptMutationRecord *insert = &journal->records[entry - 1u];
+            /* Retiring a node clears its pointer, not the chain. */
+            if (entry <= end && insert->inserted_from_detached
+                && insert->node == at && (!first || entry < first))
+                first = entry;
+            entry = insert->previous_in_bucket;
+        }
+    }
+    return first;
+}
+
 static uint16_t bridge_mutation_inside_insert(
     const ScriptMutationJournal *journal, const lxb_dom_node_t *node)
 {
-    /* Nothing was inserted this turn: the common write, answered without
-       the walks below. Asked for every new record, so the plain test. */
-    if ((journal->effects & SCRIPT_MUTATION_EFFECT_INSERTED) == 0) return 0;
-    const lxb_dom_node_t *ancestors[64];
-    size_t depth = 0;
-    for (const lxb_dom_node_t *at = node; at != NULL; at = at->parent) {
-        if (at->type == LXB_DOM_NODE_TYPE_DOCUMENT) break;
-        if (depth == 64) return 0;
-        ancestors[depth++] = at;
-    }
-    for (size_t i = 0; i < journal->count; i++) {
-        const ScriptMutationRecord *record = &journal->records[i];
-        if (!record->inserted_from_detached || record->node == NULL) continue;
-        for (size_t at = 0; at < depth; at++)
-            if (ancestors[at] == record->node) {
-                SCRIPT_MUTATION_FACT_ACTED(journal, record,
-                                           SCRIPT_MUTATION_EFFECT_INSERTED,
-                                           "inside-insert");
-                return (uint16_t) (i + 1u);
-            }
-    }
-    return 0;
+    if (!(journal->effects & SCRIPT_MUTATION_EFFECT_INSERTED)) return 0;
+    uint16_t first = script_mutation_containing_insert(
+        journal, node, journal->count, false);
+    if (first)
+        SCRIPT_MUTATION_FACT_ACTED(journal, &journal->records[first - 1u],
+                                   SCRIPT_MUTATION_EFFECT_INSERTED,
+                                   "inside-insert");
+    return first;
 }
 
 void js_dom_bridge_mutation_journal_append(
@@ -759,7 +831,8 @@ void js_dom_bridge_mutation_journal_append(
             journal->reuse_cache = NULL;
         }
     }
-    for (size_t reverse = journal->count; reverse != 0; reverse--) {
+    for (size_t reverse = mutation_previous(journal, node, 0); reverse;
+         reverse = mutation_previous(journal, node, reverse)) {
         ScriptMutationRecord *record = &journal->records[reverse - 1];
         if (bridge_mutation_record_equal(
                 record, kind, node, attribute, attribute_length)) {
@@ -834,6 +907,9 @@ void js_dom_bridge_mutation_journal_append(
     uint16_t inside_insert = node == NULL ? 0
         : bridge_mutation_inside_insert(journal, node);
     ScriptMutationRecord *record = &journal->records[journal->count++];
+    uint16_t *head = &journal->node_heads[mutation_bucket(node)];
+    record->previous_in_bucket = *head;
+    *head = (uint16_t) journal->count;
     record->inside_insert = inside_insert;
     record->focus_edge = (bridge->mutation_hints & BRIDGE_MUTATION_FOCUS_EDGE) != 0;
     record->kind = kind;
@@ -933,7 +1009,11 @@ static void bridge_mutated_summarized(
     if (kind == SCRIPT_MUTATION_ATTRIBUTE && node != NULL
         && node->local_name == LXB_TAG_IFRAME && attribute != NULL
         && bridge->frame_source_changed != NULL
-        && ((attribute_length == 3 && !strncasecmp(attribute, "src", 3))
+        /* src says nothing while srcdoc is there. */
+        && ((attribute_length == 3 && !strncasecmp(attribute, "src", 3)
+                && !lxb_dom_element_has_attribute(
+                       lxb_dom_interface_element(node),
+                       (const lxb_char_t *) "srcdoc", 6))
             || (attribute_length == 6 && !strncasecmp(attribute, "srcdoc", 6)))) {
         long handle = (long) js_rt_bridge_find_node_handle(bridge, node);
         if (handle > 0)
@@ -986,8 +1066,10 @@ static void bridge_mutated_summarized(
             script_runtime_end_parser_layouts(bridge->host);
         }
     }
+    const uint16_t effects =
+        script_mutation_effects(kind, attribute, attribute_length);
     js_rt_bridge_computed_style_note_mutation(
-        bridge, kind, node, attribute, attribute_length,
+        bridge, kind, effects, node, attribute, attribute_length,
         relational_selector_sensitive, changed_tokens, changed_token_count);
     /* Attribute and tree mutations can change which connected <base href> is
        first. Invalidating conservatively keeps the mutation fast and avoids a
@@ -1014,10 +1096,12 @@ static void bridge_mutated_summarized(
     bool attribute_only = kind == SCRIPT_MUTATION_ATTRIBUTE
         || kind == SCRIPT_MUTATION_INLINE_STYLE
         || kind == SCRIPT_MUTATION_CANVAS;
+    bool text_stats_handled = kind == SCRIPT_MUTATION_TEXT
+        && (bridge->mutation_hints & BRIDGE_MUTATION_TEXT_STATS_HANDLED) != 0;
     if (attribute_only)
         document_note_attribute_mutation(
             bridge->document, attribute, attribute_length);
-    if (!attribute_only || bridge->document == NULL
+    if ((!attribute_only && !text_stats_handled) || bridge->document == NULL
         || bridge->document->html == NULL
         || bridge->document->html->ready_state
                != LXB_HTML_DOCUMENT_READY_STATE_COMPLETE)
@@ -1028,10 +1112,6 @@ static void bridge_mutated_summarized(
         bridge->mutation_hints = !bridge_mutation_style_property_reaches_images(
             attribute, attribute_length) ? BRIDGE_MUTATION_KEEPS_IMAGES : 0;
     bool keeps_images = (bridge->mutation_hints & BRIDGE_MUTATION_KEEPS_IMAGES) != 0;
-    /* The write's kind and name class, found once: the record keeps it and
-       the tests below reuse it. */
-    const uint16_t effects =
-        script_mutation_effects(kind, attribute, attribute_length);
     js_dom_bridge_mutation_journal_append(
         bridge, kind, node, attribute, attribute_length, effects,
         changed_tokens, changed_token_count, relational_selector_sensitive,
@@ -1105,6 +1185,14 @@ static void bridge_mutated_summarized(
         /* A style attribute is an inline declaration block, not a sheet:
            a URL (or var() that may resolve to one) in the new value needs
            additive image discovery, never a stylesheet rebuild. */
+        if (node != NULL && node->local_name == LXB_TAG_LINK
+            && node->ns == LXB_NS_HTML
+            && (bridge_mutation_name_equal(attribute, attribute_length, "href")
+                || bridge_mutation_name_equal(attribute, attribute_length,
+                                              "rel")
+                || bridge_mutation_name_equal(attribute, attribute_length,
+                                              "as")))
+            js_rt_queue_link_event(bridge, node);
         bool style_attribute =
             effects == SCRIPT_MUTATION_EFFECT_STYLE_ATTRIBUTE
             && !bridge_mutation_node_name_is(node, "style");
@@ -1137,6 +1225,8 @@ static void bridge_mutated_summarized(
             && (bridge_mutation_inside_style(node)
                 || (subtree & (BRIDGE_MUTATION_RESOURCE_IMAGE
                                | BRIDGE_MUTATION_RESOURCE_STYLESHEET)) != 0);
+        if ((subtree & BRIDGE_MUTATION_RESOURCE_OTHER_LINK) != 0)
+            bridge_queue_link_events(bridge, node);
         image_rebuild = node != NULL
             && (subtree & BRIDGE_MUTATION_RESOURCE_IMAGE) != 0;
         stylesheet_cause = node != NULL
@@ -1167,6 +1257,8 @@ static void bridge_mutated_summarized(
             stylesheet_cause =
                 (subtree & BRIDGE_MUTATION_RESOURCE_STYLESHEET) != 0;
         } else {
+            if ((subtree & BRIDGE_MUTATION_RESOURCE_OTHER_LINK) != 0)
+                bridge_queue_link_events(bridge, node);
             /* A child inserted into or removed from a <style> (a removal is
                journaled while still connected) changes that sheet's text,
                whatever the child's own subtree holds. */
@@ -1351,6 +1443,21 @@ static void bridge_mutated(DomBridge *bridge, ScriptMutationKind kind,
         has_entries, has_serial);
 }
 
+void script_runtime_note_pointer_marker(ScriptRuntime *runtime,
+                                        lxb_dom_node_t *node,
+                                        const char *marker)
+{
+    DomBridge *bridge = &runtime->bridge;
+    size_t length = strlen(marker);
+    bridge_mutated_with_relational(
+        bridge, SCRIPT_MUTATION_ATTRIBUTE, node, marker, length,
+        stylesheet_attribute_change_may_affect_has(
+            bridge->stylesheet, marker, length, NULL, 0, "", 0),
+        NULL, 0);
+    if (bridge->mutations != NULL)
+        bridge->mutations->image_reveal_possible = true;
+}
+
 JSValue js_dom_assign_slot(JSContext *context, JSValueConst this_value,
                            int argc, JSValueConst *argv)
 {
@@ -1360,18 +1467,25 @@ JSValue js_dom_assign_slot(JSContext *context, JSValueConst this_value,
         || (unsigned) (argc - 1) > DOCUMENT_MANUAL_SLOT_LIST_LIMIT) return JS_FALSE;
     lxb_dom_node_t *slot = js_rt_bridge_node_arg(context, bridge, argv[0]);
     if (slot == NULL) return JS_FALSE;
-    lxb_dom_node_t *nodes[DOCUMENT_MANUAL_SLOT_LIST_LIMIT];
+    lxb_dom_node_t **nodes = js_malloc(context,
+                                       (size_t) argc * sizeof(*nodes));
+    if (nodes == NULL) return JS_EXCEPTION;
     size_t count = 0;
     for (int i = 1; i < argc; i++) {
         lxb_dom_node_t *node = js_rt_bridge_node_arg(context, bridge, argv[i]);
         if (node == NULL || (node->type != LXB_DOM_NODE_TYPE_ELEMENT
-                             && node->type != LXB_DOM_NODE_TYPE_TEXT)) return JS_FALSE;
+                             && node->type != LXB_DOM_NODE_TYPE_TEXT)) {
+            js_free(context, nodes);
+            return JS_FALSE;
+        }
         /* Another document's node can never be slotted here; assign()
            ignores it rather than failing. */
         if (node->owner_document == slot->owner_document) nodes[count++] = node;
     }
-    if (!document_shadow_assign_manually(bridge->document, slot, nodes, count))
-        return JS_FALSE;
+    bool assigned = document_shadow_assign_manually(
+        bridge->document, slot, nodes, count);
+    js_free(context, nodes);
+    if (!assigned) return JS_FALSE;
     /* Assignment may remove a node from another slot, including one in a
        different shadow tree. No single host bounds the invalidation. The
        host's own record lets a newly slotted light image be discovered. */
@@ -1381,6 +1495,30 @@ JSValue js_dom_assign_slot(JSContext *context, JSValueConst this_value,
     if (carrier != NULL && carrier->parent != NULL)
         bridge_mutated(bridge, SCRIPT_MUTATION_CHILD_LIST, carrier->parent, NULL, 0);
     return JS_TRUE;
+}
+
+/* The pointer is over the original, not over its copy. What is marked is one
+   chain from the root down. */
+static void bridge_drop_cloned_pointer_markers(lxb_dom_node_t *clone)
+{
+    static const char *const markers[] = {
+        STYLE_HOVER_MARKER, STYLE_ACTIVE_MARKER
+    };
+    for (size_t i = 0; i < 2u; i++) {
+        const lxb_char_t *name = (const lxb_char_t *) markers[i];
+        size_t length = strlen(markers[i]);
+        for (lxb_dom_node_t *at = clone; at != NULL;) {
+            if (at->type != LXB_DOM_NODE_TYPE_ELEMENT
+                || !lxb_dom_element_has_attribute(
+                       lxb_dom_interface_element(at), name, length)) {
+                at = at == clone ? NULL : at->next;
+                continue;
+            }
+            (void) lxb_dom_element_remove_attribute(
+                lxb_dom_interface_element(at), name, length);
+            at = at->first_child;
+        }
+    }
 }
 
 static bool bridge_clear_cloned_node_user_walk(
@@ -1488,7 +1626,7 @@ JSValue js_dom_clone(JSContext *context, JSValueConst this_value,
                     context, "DOM clone exceeds the bounded node limit");
             }
             if (at->first_child != NULL) {
-                if (depth >= 64) {
+                if (depth >= DOM_ROOT_NODE_ANCESTOR_LIMIT) {
                     return JS_ThrowInternalError(
                         context, "DOM clone exceeds the bounded depth limit");
                 }
@@ -1516,6 +1654,7 @@ JSValue js_dom_clone(JSContext *context, JSValueConst this_value,
         clone = NULL;
     }
     if (clone != NULL) bridge_clone_qualified_names(node, clone, deep);
+    bridge_drop_cloned_pointer_markers(clone);
     if (clone != NULL && deep) bridge_drop_cloned_carriers(bridge, clone);
     document_style_quiet_end();
     return bridge_node_handle_value(context, bridge, clone);
@@ -1541,6 +1680,9 @@ static bool bridge_attr_is_engine_marker(lxb_dom_attr_t *attr)
              && memcmp(name, carrier, length) == 0);
 }
 
+/* Only a page's own loop makes more. */
+enum { SCRIPT_ATTRIBUTE_LIST_LIMIT = 4096 };
+
 JSValue js_dom_attributes(JSContext *context,
                           JSValueConst this_value,
                           int argc, JSValueConst *argv)
@@ -1557,7 +1699,7 @@ JSValue js_dom_attributes(JSContext *context,
     lxb_dom_element_t *element = lxb_dom_interface_element(node);
     uint32_t index = 0;
     for (lxb_dom_attr_t *attr = element->first_attr; attr != NULL
-         && index < 64; attr = attr->next) {
+         && index < SCRIPT_ATTRIBUTE_LIST_LIMIT; attr = attr->next) {
         if (bridge_attr_is_engine_marker(attr)) continue;
         size_t name_length = 0, value_length = 0;
         const lxb_char_t *name = lxb_dom_attr_qualified_name(attr,
@@ -1856,12 +1998,15 @@ JS_RT_GUARDED_NATIVE(, js_dom_set_text)(JSContext *context, JSValueConst this_va
     if (text == NULL) return JS_EXCEPTION;
     lxb_status_t status = LXB_STATUS_OK;
     bool style_invariant = false;
+    bool text_stats_handled = false;
     /* The TEXT note below covers every write here. Brackets stay around
        Lexbor calls only: discarding a subtree can run JavaScript cleanup,
        whose native side effects must still count. */
     if (node->type == LXB_DOM_NODE_TYPE_TEXT
         || node->type == LXB_DOM_NODE_TYPE_COMMENT) {
         size_t old_length = lxb_dom_interface_character_data(node)->data.length;
+        bool ascii_change = node->type == LXB_DOM_NODE_TYPE_TEXT
+            && document_text_change_is_ascii(node, text, length);
         bool in_style = node->parent != NULL
             && node->parent->type == LXB_DOM_NODE_TYPE_ELEMENT
             && node->parent->local_name == LXB_TAG_STYLE;
@@ -1871,6 +2016,17 @@ JS_RT_GUARDED_NATIVE(, js_dom_set_text)(JSContext *context, JSValueConst this_va
         status = lxb_dom_node_text_content_set(
             node, (const lxb_char_t *) text, length);
         document_style_quiet_end();
+        if (status == LXB_STATUS_OK && bridge != NULL
+            && bridge->document != NULL && bridge->document->html != NULL
+            && bridge->document->html->ready_state
+                   == LXB_HTML_DOCUMENT_READY_STATE_COMPLETE) {
+            if (node->type == LXB_DOM_NODE_TYPE_COMMENT) {
+                text_stats_handled = true;
+            } else {
+                text_stats_handled = document_note_text_mutation(
+                    bridge->document, node, old_length, length, ascii_change);
+            }
+        }
     } else {
         if (node->type == LXB_DOM_NODE_TYPE_ELEMENT
             && node->local_name != LXB_TAG_STYLE
@@ -1895,7 +2051,10 @@ JS_RT_GUARDED_NATIVE(, js_dom_set_text)(JSContext *context, JSValueConst this_va
         } else {
             /* As bridge_detach_and_discard_children: the sweep hands the
                event state of a retained removed subtree to its wrappers. */
-            if (node->first_child != NULL) bridge_arm_wrapper_sweep(bridge);
+            if (node->first_child != NULL) {
+                js_dom_bridge_event_state_splitting(bridge, node);
+                bridge_arm_wrapper_sweep(bridge);
+            }
             bridge_note_children_styles(bridge, node);
             while (node->first_child != NULL) {
                 lxb_dom_node_t *removed = node->first_child;
@@ -1918,8 +2077,9 @@ JS_RT_GUARDED_NATIVE(, js_dom_set_text)(JSContext *context, JSValueConst this_va
     }
     JS_FreeCString(context, text);
     if (status == LXB_STATUS_OK) {
-        if (style_invariant)
-            bridge->mutation_hints = BRIDGE_MUTATION_TEXT_STYLE_INVARIANT;
+        bridge->mutation_hints =
+            (style_invariant ? BRIDGE_MUTATION_TEXT_STYLE_INVARIANT : 0u)
+            | (text_stats_handled ? BRIDGE_MUTATION_TEXT_STATS_HANDLED : 0u);
         bridge_mutated(bridge, SCRIPT_MUTATION_TEXT, node, NULL, 0);
         lxb_dom_node_t *preparation_root = node;
         for (lxb_dom_node_t *at = node->parent; at != NULL; at = at->parent) {
@@ -2134,6 +2294,21 @@ static bool bridge_journal_reaches_subtree(const DomBridge *bridge,
     return false;
 }
 
+/* Before parsing: a tag starts an element and most often ends a text. */
+static bool bridge_large_markup_fits(DomBridge *bridge,
+                                     const char *html, size_t length)
+{
+    size_t nodes = 0;
+    for (size_t i = 0; i + 1u < length; i++) {
+        if (html[i] == '<') nodes += isalpha((unsigned char) html[i + 1u]) != 0;
+        else if (html[i] == '>') nodes += html[i + 1u] != '<';
+    }
+    return nodes <= DOCUMENT_TRAVERSAL_NODE_LIMIT
+        && budget_make_room(bridge->document->budget,
+                            length * DOM_INNER_HTML_LARGE_ROOM
+                                + nodes * DOM_INNER_HTML_NODE_ROOM);
+}
+
 /* `context_name`, when given, replaces the target's own name as the
    fragment parser's context element (Range.createContextualFragment parses
    into a new DocumentFragment, which has none) and leaves parsed scripts
@@ -2152,7 +2327,10 @@ static bool bridge_replace_inner_html(
         || (node->type != LXB_DOM_NODE_TYPE_ELEMENT
             && node->type != LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT)
         || (html == NULL && length != 0)
-        || length > DOM_INNER_HTML_LIMIT) return false;
+        || length > DOM_INNER_HTML_LARGE_LIMIT
+        || (length > DOM_INNER_HTML_LIMIT
+            && !bridge_large_markup_fits(bridge, html, length)))
+        return false;
     static const char div_name[] = "div", body_name[] = "body";
     size_t context_name_length = sizeof(div_name) - 1u;
     const char *context_name = div_name;
@@ -2194,6 +2372,15 @@ static bool bridge_replace_inner_html(
                bridge->document, container_node,
                html == NULL ? "" : html, length);
     document_style_quiet_end();
+    size_t nodes = 0;
+    if (valid)
+        valid = document_admit_markup(
+                    bridge->document, node, bridge_node_is_connected(node),
+                    container_node, length, &nodes)
+            && (length <= DOM_INNER_HTML_LIMIT
+                || budget_make_room(bridge->document->budget,
+                                    length * DOM_INNER_HTML_LARGE_ROOM
+                                        + nodes * DOM_INNER_HTML_NODE_ROOM));
     bool changed = false;
     /* The :has() entries the old children leave (probed before they go)
        and the new ones reach (after they arrive). */
@@ -2306,12 +2493,18 @@ JS_RT_GUARDED_NATIVE(, js_dom_set_inner_html)(JSContext *context,
     }
     size_t length = 0;
     const char *html = JS_ToCStringLen(context, &length, argv[1]);
+    size_t scripts = bridge->script_element_count;
     bool valid = html != NULL && bridge_replace_inner_html(
         bridge, node, html, length, context_name == NULL,
         context_name, context_length, context_element);
     if (context_name != NULL) JS_FreeCString(context, context_name);
     if (html == NULL) return JS_EXCEPTION;
     JS_FreeCString(context, html);
+    /* document.write()'s markup: its scripts run when they are inserted, but
+       stay the parser's to a content security policy. */
+    if (valid && argc > 3 && JS_ToBool(context, argv[3]) > 0)
+        for (size_t i = scripts; i < bridge->script_element_count; i++)
+            bridge->script_elements[i].written = true;
     return JS_NewBool(context, valid);
 }
 
@@ -2420,13 +2613,24 @@ JS_RT_GUARDED_NATIVE(, js_dom_set_attribute)(JSContext *context,
         if (value != NULL) JS_FreeCString(context, value);
         return JS_EXCEPTION;
     }
+    /* The focus marker is always empty: "p" only says how focus came. */
+    if (name_length == sizeof(STYLE_FOCUS_MARKER) - 1u
+        && memcmp(name, STYLE_FOCUS_MARKER, name_length) == 0) {
+        style_focus_set_by_press(node, value_length != 0);
+        value_length = 0;
+    }
+    lxb_dom_element_t *element = lxb_dom_interface_element(node);
     size_t old_value_length = 0;
-    const lxb_char_t *old_value = lxb_dom_element_get_attribute(
-        lxb_dom_interface_element(node), (const lxb_char_t *) name,
-        name_length, &old_value_length);
-    bool old_present = old_value != NULL || lxb_dom_element_has_attribute(
-        lxb_dom_interface_element(node), (const lxb_char_t *) name,
-        name_length);
+    const lxb_char_t *old_value = NULL;
+    bool old_present = false;
+    if (element->first_attr != NULL) {
+        lxb_dom_attr_t *existing = lxb_dom_element_attr_by_name(
+            element, (const lxb_char_t *) name, name_length);
+        if (existing != NULL) {
+            old_present = true;
+            old_value = lxb_dom_attr_value(existing, &old_value_length);
+        }
+    }
     /* Timed only for the profiler; the counts are free. */
     bool timed = bridge != NULL && bridge->host != NULL
         && bridge->host->profile != NULL;
@@ -2567,10 +2771,34 @@ JSValue js_dom_set_control_value(JSContext *context,
         JS_FreeCString(context, value);
         return JS_FALSE;
     }
+    if (JS_IsNull(argv[1])) {
+        /* The control is no longer dirty: the attribute is its value. */
+        JS_FreeCString(context, value);
+        if (document_control_value_forget(bridge->document, node))
+            bridge_mutated(
+                bridge, SCRIPT_MUTATION_ATTRIBUTE, node, "value", 5);
+        return JS_TRUE;
+    }
+    if (argc >= 4) {
+        /* (handle, "", flag, on): what script knows of its validity. The
+           page changes only where a rule asks. */
+        JS_FreeCString(context, value);
+        bool touched = JS_ToBool(context, argv[2]) != 0;
+        if (document_control_validity_set(
+                bridge->document, node, touched ? DOCUMENT_CONTROL_TOUCHED
+                    : DOCUMENT_CONTROL_INVALID, JS_ToBool(context, argv[3]) != 0)
+            && bridge->stylesheet != NULL
+            && stylesheet_selectors_contain(bridge->stylesheet,
+                                            touched ? ":user-" : "valid"))
+            bridge_mutated(
+                bridge, SCRIPT_MUTATION_ATTRIBUTE, node, "value", 5);
+        return JS_TRUE;
+    }
     size_t old_length = 0;
     const char *old = document_control_value(node, &old_length);
     if (old != NULL && old_length == length
-        && (length == 0 || memcmp(old, value, length) == 0)) {
+        && (length == 0 || memcmp(old, value, length) == 0)
+        && !document_control_value_refused(bridge->document, node)) {
         /* Native text entry already published these exact live bytes before
            dispatching input. Synchronizing the JS wrapper must not invalidate
            the entire page again. A first write still establishes dirty/default
@@ -2586,7 +2814,7 @@ JSValue js_dom_set_control_value(JSContext *context,
            bounded mutation path to invalidate layout and paint. */
         bridge_mutated(
             bridge, SCRIPT_MUTATION_ATTRIBUTE, node, "value", 5);
-    }
+    } else document_control_value_refuse(bridge->document, node);
     JS_FreeCString(context, value);
     return JS_NewBool(context, set);
 }
@@ -2755,15 +2983,18 @@ JS_RT_GUARDED_NATIVE(, js_dom_remove_attribute)(JSContext *context,
         JS_FreeCString(context, name);
         return JS_FALSE;
     }
-    bool existed = lxb_dom_element_has_attribute(
-        lxb_dom_interface_element(node), (const lxb_char_t *) name,
-        name_length);
+    lxb_dom_element_t *element = lxb_dom_interface_element(node);
     size_t old_value_length = 0;
-    const lxb_char_t *old_value = existed
-        ? lxb_dom_element_get_attribute(
-              lxb_dom_interface_element(node), (const lxb_char_t *) name,
-              name_length, &old_value_length)
-        : NULL;
+    const lxb_char_t *old_value = NULL;
+    bool existed = false;
+    if (element->first_attr != NULL) {
+        lxb_dom_attr_t *existing = lxb_dom_element_attr_by_name(
+            element, (const lxb_char_t *) name, name_length);
+        if (existing != NULL) {
+            existed = true;
+            old_value = lxb_dom_attr_value(existing, &old_value_length);
+        }
+    }
     bool relational_selector_sensitive =
         stylesheet_attribute_change_may_affect_has(
             bridge == NULL ? NULL : bridge->stylesheet,
@@ -2816,8 +3047,18 @@ JS_RT_GUARDED_NATIVE(, js_dom_remove_attribute)(JSContext *context,
     return preload_ok ? JS_NewBool(context, status == LXB_STATUS_OK) : JS_EXCEPTION;
 }
 
-/* One declaration of an inline style attribute. A `;` inside quotes or
-   parentheses (`url(data:image/png;base64,...)`) does not end it. */
+/* The end of the comment that starts at `at`, or `at` where none does. */
+static size_t inline_comment_end(const char *style, size_t at, size_t end)
+{
+    if (end - at < 2u || style[at] != '/' || style[at + 1u] != '*') return at;
+    for (size_t i = at + 2u; i + 1u < end; i++)
+        if (style[i] == '*' && style[i + 1u] == '/') return i + 2u;
+    return end;
+}
+
+/* One declaration of an inline style attribute. A `;` inside quotes,
+   parentheses (`url(data:image/png;base64,...)`) or a comment does not end
+   it, and comments around its name are no part of that. */
 typedef struct {
     size_t start, end;             /* the whole declaration, without `;` */
     size_t name_start, name_end;   /* trimmed; name_end == start if none */
@@ -2842,22 +3083,33 @@ static bool inline_declaration_next(const char *style, size_t length,
             parentheses++;
         } else if (character == ')' && parentheses > 0) {
             parentheses--;
-        } else if (character == ';' && parentheses == 0) {
-            break;
+        } else if (parentheses == 0) {
+            if (character == ';') break;
+            size_t past = inline_comment_end(style, end, length);
+            if (past != end) {
+                end = past;
+                continue;
+            }
         }
         end++;
     }
-    size_t colon = start;
+    size_t name = start;
+    for (size_t past = 0; name < end; name = past) {
+        past = isspace((unsigned char) style[name]) ? name + 1u
+            : inline_comment_end(style, name, end);
+        if (past == name) break;
+    }
+    size_t colon = name;
     while (colon < end && style[colon] != ':') colon++;
     InlineDeclaration declaration = {
         .start = start, .end = end,
-        .name_start = start, .name_end = colon,
+        .name_start = name, .name_end = colon,
         .value_start = colon < end ? colon + 1 : end, .value_end = end,
         .has_colon = colon < end
     };
-    while (declaration.name_start < declaration.name_end
-           && isspace((unsigned char) style[declaration.name_start]))
-        declaration.name_start++;
+    for (size_t at_name = name; at_name < declaration.name_end; at_name++)
+        if (inline_comment_end(style, at_name, colon) != at_name)
+            declaration.name_end = at_name;
     while (declaration.name_end > declaration.name_start
            && isspace((unsigned char) style[declaration.name_end - 1]))
         declaration.name_end--;
@@ -2888,6 +3140,130 @@ static bool inline_declaration_named(const char *style,
         && memcmp(decoded, wanted, wanted_length) == 0;
 }
 
+/* Whether `word` of `length` bytes stands in `list`, whose words are apart
+   by single spaces with one at each end. */
+static bool inline_word_listed(const char *list, const char *word,
+                               size_t length)
+{
+    while (*list != '\0') {
+        const char *end = strchr(++list, ' ');
+        if (end == NULL) return false;
+        if ((size_t) (end - list) == length
+            && strncasecmp(list, word, length) == 0) return true;
+        list = end;
+    }
+    return false;
+}
+
+typedef enum {
+    INLINE_APART,
+    /* Two names of one property. */
+    INLINE_SAME,
+    /* A shorthand or a flow-relative name beside what it may set. */
+    INLINE_SHARED
+} InlineRelation;
+
+/* A property name asked for, and what names can share its value: those that
+   start with one of `family`'s words, or with its own first word. */
+typedef struct {
+    const char *name, *family;
+    size_t length, word;
+    bool custom, shorthand;
+} InlineName;
+
+static bool inline_name_is_shorthand(const char *name, size_t length)
+{
+    for (size_t at = 0; at + 5u <= length; at++)
+        if (strncasecmp(name + at, "inline", 6) == 0
+            || strncasecmp(name + at, "block", 5) == 0
+            || strncasecmp(name + at, "-start-", 7) == 0
+            || strncasecmp(name + at, "-end-", 5) == 0) return true;
+    return inline_word_listed(
+        " border border-width border-style border-color border-top"
+        " border-right border-bottom border-left border-image border-radius"
+        " margin padding scroll-margin scroll-padding inset background"
+        " background-position mask mask-position mask-border transition"
+        " animation animation-range font font-variant font-synthesis flex"
+        " flex-flow outline list-style columns column-rule text-decoration"
+        " text-emphasis text-stroke text-wrap white-space overflow"
+        " overscroll-behavior gap grid-gap grid-row-gap grid-column-gap"
+        " contain-intrinsic-size place-items place-content place-self"
+        " grid-area grid-row grid-column grid grid-template container"
+        " position-try scroll-timeline margin-start margin-end margin-before"
+        " margin-after padding-start padding-end padding-before padding-after"
+        " border-start border-end border-before border-after ", name, length);
+}
+
+static size_t inline_name_word(const char *name, size_t length)
+{
+    const char *dash = memchr(name, '-', length);
+    return dash == NULL ? length : (size_t) (dash - name);
+}
+
+/* `name` without what the engine reads through: a vendor prefix, or the
+   first word of page-break-inside and its like. */
+static void inline_name_unprefixed(const char **name, size_t *length)
+{
+    size_t prefix = *length > 8u && strncasecmp(*name, "-webkit-", 8) == 0 ? 8u
+        : *length > 11u && strncasecmp(*name, "page-break-", 11) == 0 ? 5u : 0u;
+    *name += prefix;
+    *length -= prefix;
+}
+
+static InlineName inline_name(const char *name, size_t length)
+{
+    static const char *const families[] = {
+        " top right bottom left inset ", " gap row column columns grid ",
+        " width height inline block min max ", " align justify place ",
+        " text white ", " font line ",
+    };
+    InlineName own = {
+        .custom = length > 1u && name[0] == '-' && name[1] == '-'
+    };
+    if (own.custom || length == 0) return own;
+    inline_name_unprefixed(&name, &length);
+    own.name = name;
+    own.length = length;
+    own.word = inline_name_word(name, length);
+    own.shorthand = inline_name_is_shorthand(name, length);
+    for (size_t i = 0; own.family == NULL
+         && i < sizeof(families) / sizeof(families[0]); i++)
+        if (inline_word_listed(families[i], name, own.word))
+            own.family = families[i];
+    return own;
+}
+
+/* Whether `name` is the property `own` is, under this or another name. */
+static bool inline_name_same(const InlineName *own, const char *name,
+                             size_t length)
+{
+    static const char wrap[] = " word-wrap overflow-wrap ";
+    if (own->length == 0) return false;
+    inline_name_unprefixed(&name, &length);
+    if (length == own->length) return strncasecmp(name, own->name, length) == 0;
+    return (length == 9u || length == 13u)
+        && inline_word_listed(wrap, name, length)
+        && inline_word_listed(wrap, own->name, own->length);
+}
+
+static InlineRelation inline_name_relation(const InlineName *own,
+                                           const char *name, size_t length)
+{
+    if (own->length == 0) return INLINE_APART;
+    if (inline_name_same(own, name, length)) return INLINE_SAME;
+    inline_name_unprefixed(&name, &length);
+    size_t word = inline_name_word(name, length);
+    if (word == 0) return INLINE_APART;
+    bool family = own->family != NULL
+        ? inline_word_listed(own->family, name, word)
+        : word == own->word && strncasecmp(name, own->name, word) == 0;
+    return family && (own->shorthand || inline_name_is_shorthand(name, length))
+        ? INLINE_SHARED : INLINE_APART;
+}
+
+/* __tilefinchStyleGet(handle, name, sole) -> the text declared for a
+   property, "" without one. With `sole` the answer is null where other
+   declarations take part in it: then only the whole block tells. */
 JS_RT_GUARDED_NATIVE(, js_style_get)(JSContext *context, JSValueConst this_value,
                      int argc, JSValueConst *argv)
 {
@@ -2895,26 +3271,68 @@ JS_RT_GUARDED_NATIVE(, js_style_get)(JSContext *context, JSValueConst this_value
     DomBridge *bridge = JS_GetContextOpaque(context);
     lxb_dom_node_t *node = argc > 0
         ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
-    if (node == NULL || argc < 2) return JS_NewString(context, "");
+    if (node == NULL) return JS_NewString(context, "");
     size_t wanted_length = 0;
-    const char *wanted = JS_ToCStringLen(context, &wanted_length, argv[1]);
-    if (wanted == NULL) return JS_EXCEPTION;
+    const char *wanted = argc == 1 ? NULL
+        : JS_ToCStringLen(context, &wanted_length, argv[1]);
+    if (argc != 1 && !wanted) return JS_EXCEPTION;
     size_t style_length = 0;
     const char *style = document_attribute(node, "style", &style_length);
+    /* Only InlineStyle.write() omits the property name. The probe must
+       not occupy a name observable through getPropertyValue(). */
+    if (argc == 1) {
+        if (style == NULL || style_length < 10u) return JS_FALSE;
+        bool has_word = false;
+        for (size_t i = 0; i + 9u <= style_length; i++) {
+            if ((style[i] == 'r' || style[i] == 'R')
+                && strncasecmp(style + i, "ransition", 9u) == 0) {
+                has_word = true;
+                break;
+            }
+        }
+        if (!has_word) return JS_FALSE;
+        InlineDeclaration declaration;
+        bool has_dur = false, has_short = false;
+        for (size_t at = 0;
+             inline_declaration_next(style, style_length, &at, &declaration);) {
+            if (!declaration.has_colon) continue;
+            bool non_empty = declaration.value_end > declaration.value_start;
+            if (inline_declaration_named(style, &declaration,
+                                         "transition-duration", 19u))
+                has_dur = non_empty;
+            else if (inline_declaration_named(style, &declaration,
+                                              "transition", 10u))
+                has_short = non_empty;
+        }
+        return JS_NewBool(context, has_dur || has_short);
+    }
     /* The last declaration of a name wins, as in the cascade. The raw
        value keeps any !important; script strips the priority itself. */
     size_t value_start = 0, value_end = 0;
-    bool found = false;
+    bool found = false, shared = false;
+    bool sole = argc > 2 && JS_ToBool(context, argv[2]) > 0;
+    InlineName own = inline_name(wanted, sole ? wanted_length : 0);
     InlineDeclaration declaration;
-    for (size_t at = 0;
-         inline_declaration_next(style, style_length, &at, &declaration);) {
+    for (size_t at = 0; !shared
+         && inline_declaration_next(style, style_length, &at, &declaration);) {
         if (!inline_declaration_named(style, &declaration,
-                                      wanted, wanted_length)) continue;
+                                      wanted, wanted_length)) {
+            InlineRelation relation = !declaration.has_colon
+                ? INLINE_APART : inline_name_relation(
+                    &own, style + declaration.name_start,
+                    declaration.name_end - declaration.name_start);
+            shared = relation == INLINE_SHARED;
+            if (relation != INLINE_SAME) continue;
+        }
+        /* An earlier important declaration outranks this one. */
+        if (sole && found && memchr(style + value_start, '!',
+                                    value_end - value_start) != NULL)
+            shared = true;
         value_start = declaration.value_start;
         value_end = declaration.value_end;
         found = true;
     }
-    JSValue result = found
+    JSValue result = shared ? JS_NULL : found
         ? JS_NewStringLen(context, style + value_start,
                           value_end - value_start)
         : JS_NewString(context, "");
@@ -2922,11 +3340,147 @@ JS_RT_GUARDED_NATIVE(, js_style_get)(JSContext *context, JSValueConst this_value
     return result;
 }
 
+typedef struct {
+    DomBridge *bridge;
+    JSContext *context;
+    JSValue list;
+    uint32_t count;
+    /* A step wrote a property that can show or hide an element. */
+    bool display;
+} MotionEvents;
+
+/* What animations change is restyled as a write of the element's style
+   attribute is: one record a property, or one for all when there are many or
+   they fall on a generated box. */
+static void motion_changed(void *context, lxb_dom_node_t *node,
+                           PseudoElement pseudo, const char *text,
+                           size_t length)
+{
+    enum { NAMED = 4 };
+    DomBridge *bridge = ((MotionEvents *) context)->bridge;
+    const char *names[NAMED];
+    size_t lengths[NAMED];
+    unsigned count = 0;
+    if (length == 0) return;
+    for (size_t at = 0; at < length && count <= NAMED; count++) {
+        const char *colon = memchr(text + at, ':', length - at);
+        const char *end = memchr(text + at, ';', length - at);
+        if (colon == NULL || end == NULL || end < colon) count = NAMED;
+        if (count < NAMED) {
+            names[count] = text + at;
+            lengths[count] = (size_t) (colon - (text + at));
+        }
+        at = end == NULL ? length : (size_t) (end - text) + 1u;
+    }
+    bool display = count > NAMED;
+    for (unsigned i = 0; !display && i < count; i++)
+        display = (lengths[i] == 7u && memcmp(names[i], "display", 7u) == 0)
+            || (lengths[i] > 2u && memcmp(names[i], "--", 2u) == 0);
+    if (display) ((MotionEvents *) context)->display = true;
+    bool whole = count > NAMED || pseudo != PSEUDO_NONE;
+    for (unsigned i = 0; i < (whole ? 1u : count); i++)
+        bridge_mutated_with_relational(
+            bridge, SCRIPT_MUTATION_INLINE_STYLE, node,
+            whole ? NULL : names[i], whole ? 0 : lengths[i], false, NULL, 0);
+}
+
+static bool motion_rendered(void *context, lxb_dom_node_t *node)
+{
+    return js_rt_bridge_node_shown(((MotionEvents *) context)->bridge, node);
+}
+
+static bool motion_event(void *context, const StyleAnimationEvent *event)
+{
+    MotionEvents *events = context;
+    JSContext *js = events->context;
+    int64_t handle = js_rt_bridge_register_node(events->bridge, event->node);
+    if (handle <= 0) return false;
+    JSValue values[] = {
+        JS_NewInt32(js, event->type), JS_NewInt64(js, handle),
+        JS_NewInt32(js, event->pseudo), JS_NewString(js, event->name),
+        JS_NewFloat64(js, event->elapsed), JS_NewFloat64(js, event->when)
+    };
+    bool stored = true;
+    for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+        if (stored)
+            stored = js_rt_define_index(js, events->list, events->count++,
+                                        values[i]) >= 0;
+        else JS_FreeValue(js, values[i]);
+    }
+    return stored;
+}
+
+/* __tilefinchMotionAdvance(now, deliver, iterations): moves the document's
+   CSS animations to `now` -> [wait, then for each event its type, element
+   handle, pseudo-element, animation name, elapsed time and due time]. `wait`
+   is the milliseconds until the next call is worth it, or negative. */
+JSValue js_rt_motion_advance(JSContext *context, JSValueConst this_value,
+                             int argc, JSValueConst *argv)
+{
+    (void) this_value;
+    DomBridge *bridge = JS_GetContextOpaque(context);
+    double now = 0.0;
+    if (argc < 3 || JS_ToFloat64(context, &now, argv[0]) < 0)
+        return JS_EXCEPTION;
+    MotionEvents events = {
+        .bridge = bridge, .context = context,
+        .list = JS_NewArray(context), .count = 1u
+    };
+    if (JS_IsException(events.list)) return events.list;
+    if (js_rt_define_index(context, events.list, 0,
+                           JS_NewFloat64(context, -1.0)) < 0) {
+        JS_FreeValue(context, events.list);
+        return JS_EXCEPTION;
+    }
+    double wait = -1.0;
+    if (bridge != NULL && bridge->document != NULL
+        && bridge->document->html != NULL && bridge->stylesheet != NULL) {
+        StyleAnimationService service = {
+            .now = now, .deliver = JS_ToBool(context, argv[1]) > 0,
+            .iterations = JS_ToBool(context, argv[2]) > 0,
+            .generation = js_rt_bridge_shown_generation(bridge),
+            .context = &events, .rendered = motion_rendered,
+            .changed = motion_changed, .event = motion_event
+        };
+        wait = style_animations_service(
+            document_animations(lxb_dom_interface_node(bridge->document->html)),
+            bridge->stylesheet, &service);
+        /* No page code has run since the generation was read. */
+        if (!events.display) js_rt_bridge_keep_shown_generation(bridge);
+    }
+    if (js_rt_define_index(context, events.list, 0,
+                           JS_NewFloat64(context, wait)) < 0) {
+        JS_FreeValue(context, events.list);
+        return JS_EXCEPTION;
+    }
+    return events.list;
+}
+
+static size_t inline_declaration_write(char *text, size_t used,
+                                       const char *name, size_t name_length,
+                                       const char *value, size_t value_length)
+{
+    if (used != 0) text[used++] = ' ';
+    memcpy(text + used, name, name_length); used += name_length;
+    text[used++] = ':';
+    text[used++] = ' ';
+    memcpy(text + used, value, value_length); used += value_length;
+    text[used++] = ';';
+    return used;
+}
+
 /* The longest style attribute a script's property writes may build. It
    holds one long picture address (STYLE_IMAGE_LONG_URL_CAPACITY) beside
    other declarations. */
 #define INLINE_STYLE_WRITE_LIMIT (64u * 1024u)
 
+/* __tilefinchStyleSet(handle, name, value, inPlace) writes one declaration
+   of the style attribute, or the whole of it for an empty name. The
+   declaration goes last, where no earlier one outranks it. With `inPlace` it
+   goes where the property already stands, unless another declaration shares
+   its value; the answer is null, and nothing written, where such a neighbour
+   needs the block to be written anew: it is important, or a shorthand still
+   gives what the property loses. */
 JS_RT_GUARDED_NATIVE(, js_style_set)(JSContext *context, JSValueConst this_value,
                      int argc, JSValueConst *argv)
 {
@@ -2938,7 +3492,7 @@ JS_RT_GUARDED_NATIVE(, js_style_set)(JSContext *context, JSValueConst this_value
     size_t wanted_length = 0, value_length = 0;
     const char *wanted = JS_ToCStringLen(context, &wanted_length, argv[1]);
     const char *value = JS_ToCStringLen(context, &value_length, argv[2]);
-    if (wanted == NULL || value == NULL || wanted_length == 0
+    if (wanted == NULL || value == NULL
         || wanted_length > 96 || value_length >= INLINE_STYLE_WRITE_LIMIT) {
         if (wanted != NULL) JS_FreeCString(context, wanted);
         if (value != NULL) JS_FreeCString(context, value);
@@ -2948,9 +3502,32 @@ JS_RT_GUARDED_NATIVE(, js_style_set)(JSContext *context, JSValueConst this_value
     const char *old = document_attribute(node, "style", &old_length);
     char local[1024];
     char *updated = local;
-    /* Every kept declaration is followed by `;`, which the last one may
-       lack; the new one adds `: ` and `;`. */
-    size_t used = 0, needed = value_length + wanted_length + 5u;
+    /* Every kept declaration is written as "name: value;" after a space:
+       up to three bytes more than it had. */
+    InlineDeclaration declaration;
+    bool in_place = argc > 3 && JS_ToBool(context, argv[3]) > 0;
+    bool shared = false, related = false;
+    InlineName own = inline_name(wanted, in_place ? wanted_length : 0);
+    size_t used = 0, needed = value_length + wanted_length + 8u;
+    for (size_t at = 0; wanted_length != 0
+         && inline_declaration_next(old, old_length, &at, &declaration);) {
+        needed += 3u;
+        if (!in_place || !declaration.has_colon) continue;
+        const char *name = old + declaration.name_start;
+        size_t name_length = declaration.name_end - declaration.name_start;
+        if (inline_declaration_named(old, &declaration, "all", 3u))
+            shared = true;
+        else if (inline_name_relation(&own, name, name_length)
+                 == INLINE_SHARED)
+            shared = related = true;
+    }
+    if (related && (value_length == 0
+                    || memchr(old, '!', old_length) != NULL)) {
+        JS_FreeCString(context, value);
+        JS_FreeCString(context, wanted);
+        return JS_NULL;
+    }
+    if (shared) in_place = false;
     if (needed > INLINE_STYLE_WRITE_LIMIT
         || old_length > INLINE_STYLE_WRITE_LIMIT - needed)
         goto style_too_large;
@@ -2960,22 +3537,42 @@ JS_RT_GUARDED_NATIVE(, js_style_set)(JSContext *context, JSValueConst this_value
             bridge->budget, BUDGET_CATEGORY_DOM, needed);
         if (updated == NULL) goto style_too_large;
     }
-    InlineDeclaration declaration;
-    for (size_t at = 0;
-         inline_declaration_next(old, old_length, &at, &declaration);) {
-        if (inline_declaration_named(old, &declaration,
-                                     wanted, wanted_length)
-            || declaration.end == declaration.start) continue;
-        size_t span = declaration.end - declaration.start;
-        memcpy(updated + used, old + declaration.start, span); used += span;
-        updated[used++] = ';';
-    }
-    if (value_length != 0) {
-        memcpy(updated + used, wanted, wanted_length); used += wanted_length;
-        updated[used++] = ':';
-        updated[used++] = ' ';
-        memcpy(updated + used, value, value_length); used += value_length;
-        updated[used++] = ';';
+    if (wanted_length == 0) {
+        memcpy(updated, value, value_length);
+        used = value_length;
+    } else {
+        bool written = value_length == 0;
+        for (size_t at = 0;
+             inline_declaration_next(old, old_length, &at, &declaration);) {
+            if (declaration.name_end == declaration.name_start) continue;
+            /* Text that is no declaration can be a part of a comment. */
+            if (!declaration.has_colon) {
+                size_t span = declaration.end - declaration.start;
+                memcpy(updated + used, old + declaration.start, span);
+                used += span;
+                updated[used++] = ';';
+                continue;
+            }
+            if (inline_declaration_named(old, &declaration,
+                                         wanted, wanted_length)
+                || inline_name_same(
+                    &own, old + declaration.name_start,
+                    declaration.name_end - declaration.name_start)) {
+                if (!in_place || written) continue;
+                used = inline_declaration_write(
+                    updated, used, wanted, wanted_length, value, value_length);
+                written = true;
+                continue;
+            }
+            used = inline_declaration_write(
+                updated, used, old + declaration.name_start,
+                declaration.name_end - declaration.name_start,
+                old + declaration.value_start,
+                declaration.value_end - declaration.value_start);
+        }
+        if (!written)
+            used = inline_declaration_write(
+                updated, used, wanted, wanted_length, value, value_length);
     }
     updated[used] = '\0';
     /* A CSSOM assignment of the existing declaration is not a DOM write.
@@ -3073,7 +3670,8 @@ static void bridge_mutation_note_scope(
     ScriptMutationJournal *journal = bridge->mutations;
     if (scope == NULL || scope->type == LXB_DOM_NODE_TYPE_DOCUMENT
         || journal == NULL) return;
-    for (size_t reverse = journal->count; reverse != 0; reverse--) {
+    for (size_t reverse = mutation_previous(journal, node, 0); reverse;
+         reverse = mutation_previous(journal, node, reverse)) {
         ScriptMutationRecord *record = &journal->records[reverse - 1];
         if (record->kind != kind || record->node != node) continue;
         if (record->scope == NULL) {
@@ -3103,7 +3701,9 @@ static bool bridge_node_is_last_element(const lxb_dom_node_t *node)
 static void bridge_note_removal(DomBridge *bridge, lxb_dom_node_t *node)
 {
     /* The removed tree's rooted event state may move to its wrappers. */
+    js_dom_bridge_event_state_splitting(bridge, node->parent);
     bridge_arm_wrapper_sweep(bridge);
+    bridge_leave_top_layer(bridge, node);
     BridgeMutationResourceFlags removed_resources =
         bridge_mutation_resource_subtree(bridge->document, node);
     ScriptMutationKind removal_kind =
@@ -3168,13 +3768,18 @@ static BridgeDeparture bridge_note_departure(DomBridge *bridge,
                                              lxb_dom_node_t *node)
 {
     BridgeDeparture departure = {0};
-    if (bridge == NULL || node == NULL || node->parent == NULL
-        || !bridge_node_is_connected(node)) return departure;
+    if (bridge == NULL || node == NULL || node->parent == NULL) return departure;
+    if (!bridge_node_is_connected(node)) {
+        if (node->parent != parent)
+            js_dom_bridge_event_state_splitting(bridge, node->parent);
+        return departure;
+    }
     if (!bridge_node_is_connected(parent)) {
         bridge_note_removal(bridge, node);
         departure.departed = true;
         return departure;
     }
+    bridge_leave_top_layer(bridge, node);
     departure.probed = true;
     departure.relational = stylesheet_tree_change_has_entries(
         bridge->stylesheet, node, node->parent, &departure.has_entries,

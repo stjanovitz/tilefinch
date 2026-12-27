@@ -5,6 +5,6 @@
    wraps every host native in a trampoline, which must keep that. */
 const real=Object.prototype.toString;let calls=0;
 Object.prototype.toString=function(){calls++;return 'https://page.test/patched'};
-let resolved='';try{resolved=String(__tilefinchResolveURL({},'https://base.test/dir/'))}
+let resolved='';try{resolved=String(__tilefinchParseURL({},'https://base.test/dir/'))}
 finally{Object.prototype.toString=real}
 pocSummary='calls='+calls+' wrapped=1 distinct='+calls+' :: '+resolved})()

@@ -30,7 +30,7 @@
 
 TILEFINCH_ABI_SIZE(BrowserController)
 TILEFINCH_ABI_OFFSET(BrowserController, focus_node)
-TILEFINCH_ABI_OFFSET(BrowserController, pointer_node)
+TILEFINCH_ABI_OFFSET(BrowserController, pointer_down_handle)
 TILEFINCH_ABI_OFFSET(BrowserController, has_authored_focus_outline)
 TILEFINCH_ABI_SIZE(NavigationSession)
 TILEFINCH_ABI_SIZE(NavigationPerformance)

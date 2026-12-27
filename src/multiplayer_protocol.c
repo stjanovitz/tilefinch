@@ -5,31 +5,6 @@
 #define TILEFINCH_MULTIPLAYER_WIRE_MAGIC UINT32_C(0x54464d50)
 #define TILEFINCH_MULTIPLAYER_WIRE_VERSION 1u
 
-static uint16_t multiplayer_read_u16(const unsigned char *bytes)
-{
-    return (uint16_t) (((uint16_t) bytes[0] << 8) | bytes[1]);
-}
-
-static uint32_t multiplayer_read_u32(const unsigned char *bytes)
-{
-    return ((uint32_t) bytes[0] << 24) | ((uint32_t) bytes[1] << 16)
-        | ((uint32_t) bytes[2] << 8) | bytes[3];
-}
-
-static void multiplayer_write_u16(unsigned char *bytes, uint16_t value)
-{
-    bytes[0] = (unsigned char) (value >> 8);
-    bytes[1] = (unsigned char) value;
-}
-
-static void multiplayer_write_u32(unsigned char *bytes, uint32_t value)
-{
-    bytes[0] = (unsigned char) (value >> 24);
-    bytes[1] = (unsigned char) (value >> 16);
-    bytes[2] = (unsigned char) (value >> 8);
-    bytes[3] = (unsigned char) value;
-}
-
 static bool multiplayer_packet_kind_valid(unsigned value)
 {
     return value >= TILEFINCH_MULTIPLAYER_PACKET_ADVERTISE

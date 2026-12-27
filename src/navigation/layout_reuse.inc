@@ -205,6 +205,9 @@ void navigation_prepare_layout_reuse(
     } else {
         const bool shadow_roots =
             script_runtime_has_shadow_roots(session->page.runtime);
+        const bool controls = layout_reuse_reads_controls(cache);
+        lxb_dom_node_t *changed_control = NULL;
+        bool controls_changed = false;
         for (size_t i = 0; i < mutations->count; i++) {
             ScriptMutationRecord *record = &mutations->records[i];
             if (record->reuse_applied) {
@@ -248,9 +251,20 @@ void navigation_prepare_layout_reuse(
             layout_reuse_cache_set_structure_filter(
                 session->page.layout_reuse, record->has_entries,
                 mutations->has_serial_mixed ? 0 : mutations->has_serial);
-            if (record->scope != NULL)
+            if (record->scope != NULL) {
                 navigation_reuse_invalidate_scope(session, record, retire);
-            if (record->node == NULL) continue;
+                lxb_dom_node_t *root = style_direction_root(record->scope);
+                if (root != NULL)
+                    layout_reuse_cache_invalidate_node_scoped(cache, root, false);
+            }
+            /* Retirement clears the pointer, not the effect of removing a
+               control on its former form or radio group. */
+            if (record->node == NULL) {
+                if (controls && (record->effects & (SCRIPT_MUTATION_EFFECT_TEXT
+                    | SCRIPT_MUTATION_EFFECT_CHILD_LIST | SCRIPT_MUTATION_EFFECT_MARKUP)))
+                    controls_changed = true;
+                continue;
+            }
             /* <style> content is not rendered; an appended sheet has already
                told the cache which lists the new rules can change. */
             if (navigation_style_owner(record->node) != NULL) continue;
@@ -259,13 +273,26 @@ void navigation_prepare_layout_reuse(
                attr(data-*), but retain the already resolved cascade. Prefix
                dependency checks remain conservative for truncated journals;
                native data-tilefinch state keeps its ordinary semantics. */
-            if ((record->effects & SCRIPT_MUTATION_EFFECT_AUTHOR_DATA) != 0
-                && !stylesheet_selectors_reference_attribute_prefix(
-                    &session->page.stylesheet, record->attribute,
-                    strlen(record->attribute))) {
-                layout_reuse_cache_invalidate_measurements(
-                    session->page.layout_reuse, record->node);
-                continue;
+            if ((record->effects & SCRIPT_MUTATION_EFFECT_AUTHOR_DATA)
+                || (controls && !controls_changed)) {
+                StyleMutationReach reach = style_mutation_reach(
+                    &session->page.stylesheet, controls, record->effects,
+                    record->node, record->attribute, strlen(record->attribute));
+                if (reach == STYLE_REACH_MEASUREMENTS) {
+                    layout_reuse_cache_invalidate_measurements(cache, record->node);
+                    continue;
+                }
+                if (reach == STYLE_REACH_CONTROLS) {
+                    controls_changed = true;
+                    changed_control = record->node;
+                }
+            }
+            if ((record->effects & (SCRIPT_MUTATION_EFFECT_TEXT
+                     | SCRIPT_MUTATION_EFFECT_CHILD_LIST | SCRIPT_MUTATION_EFFECT_MARKUP))
+                && record->node->type != LXB_DOM_NODE_TYPE_COMMENT) {
+                lxb_dom_node_t *root = style_direction_root(record->node);
+                if (root != NULL)
+                    layout_reuse_cache_invalidate_node_scoped(cache, root, false);
             }
             if (record->kind == SCRIPT_MUTATION_CHILD_LIST
                 || record->kind == SCRIPT_MUTATION_INNER_HTML
@@ -372,6 +399,12 @@ void navigation_prepare_layout_reuse(
                     session->page.layout_reuse, mutations->overflow_roots[i]);
         }
         layout_reuse_cache_flush_invalidations(session->page.layout_reuse);
+        /* Local entries went above. Drop selectors that read another
+           control's state once per batch, not once per changed field. */
+        if (overflow_roots && controls)
+            layout_reuse_cache_reset(cache);
+        else if (controls_changed)
+            layout_reuse_cache_invalidate_checked(cache, &changed_control, 1);
     }
     if (script_mutations_trust(mutations) == SCRIPT_MUTATIONS_COMPLETE
         && !mutations->has_serial_mixed) {
@@ -476,7 +509,7 @@ size_t navigation_yield_style_memos(NavigationSession *session,
         for (size_t i = 0; i < session->page.frame_count
                            && i < NAVIGATION_FRAME_LIMIT; i++) {
             NavigationFramePresentation *presentation =
-                session->page.frames[i].presentation;
+                session->page.frames[i]->presentation;
             if (presentation != NULL)
                 released += stylesheet_yield_inline_scans(
                     &presentation->stylesheet);

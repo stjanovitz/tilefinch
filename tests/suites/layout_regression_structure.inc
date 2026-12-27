@@ -132,10 +132,11 @@
     }
     CHECK(tile_cache_render_frame(&fixed_cache, background_scroll, 480, 272,
                                   NULL));
+    /* The top right quarter of the centered picture ends in the middle. */
     int background_sample_x = background_image_command->x
                               + background_image_command->width / 2;
     int background_sample_y = background_image_command->y - background_scroll
-                              + background_image_command->height / 2;
+                              + background_image_command->height / 2 - 4;
     CHECK(background_sample_x >= 0 && background_sample_x < 480
           && background_sample_y >= 20 && background_sample_y < 272
           && fixed_frame[(size_t) background_sample_y * 480

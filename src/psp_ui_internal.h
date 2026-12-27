@@ -143,7 +143,6 @@
 #define UI_FOCUS_REPEAT_INTERVAL_MS 120u
 #define UI_CURSOR_MAX_X 479000
 #define UI_CURSOR_MAX_Y 271000
-#define UI_TEXT_SUGGESTION_LABEL_CAPACITY 64
 /*
  * HOME geometry. Fixed at build time so hit-testing, focus traversal, and
  * drawing all read the same numbers and no frame has to measure anything.

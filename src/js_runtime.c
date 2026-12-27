@@ -160,7 +160,12 @@ static ScriptRuntime *runtime_create_host(
     host->bridge.current_script = JS_NULL;
     host->page_visibility_desired = true;
     host->document = document;
-    if (document != NULL) document->script_realm_bound = true;
+    if (document != NULL) {
+        document->script_realm_bound = true;
+        StyleAnimations *animations = document->html == NULL ? NULL
+            : document_animations(lxb_dom_interface_node(document->html));
+        if (animations != NULL) animations->clocked = true;
+    }
     host->document_scope = options->document_scope;
     host->timeout_ms = timeout_ms;
     host->session = options->session;
@@ -407,9 +412,13 @@ static bool runtime_create_bind_bridge(
     if (options->session != NULL)
         host->bridge.session_storage_scope = options->session->session_storage_scope;
     host->bridge.expect_navigation_layout = options->expect_navigation_layout;
+    host->bridge.frames_owned = options->frames_owned;
+    host->bridge.load_owned = options->load_owned;
     host->bridge.fonts = options->fonts;
-    script_runtime_set_canvas_author_font_policy(host,
-        options->canvas_author_fonts_allowed, options->canvas_author_fonts_opaque);
+    script_runtime_set_author_fonts(host, options->author_fonts,
+                                    options->author_fonts_opaque);
+    script_runtime_set_node_retirement_callback(
+        host, options->node_retirement, options->node_retirement_opaque);
     host->bridge.document_url = host->document_url;
     host->bridge.top_level_url = host->top_level_url;
     host->bridge.document_base_dirty = true;
@@ -675,12 +684,14 @@ static bool runtime_remove_transient_globals(ScriptRuntime *host,
         JS_FreeAtom(host->context, visibility_query_atom);
         JS_FreeAtom(host->context, user_activation_atom);
     }
-    /* platform.js captured and deleted the frame message senders; a page
-       that could call one would queue bytes no encoder produced. */
+    /* The bootstrap has captured these; a page that could call one would
+       queue bytes no encoder produced, or send a frame where it may not. */
     static const char *const senders[] = {
-        "__tilefinchPostMessage", "__tilefinchPostKeyMessage"
+        "__tilefinchPostMessage", "__tilefinchPostKeyMessage",
+        "__tilefinchNavigateFrame"
     };
-    for (size_t i = 0; evaluated && i < 2; i++) {
+    for (size_t i = 0;
+         evaluated && i < sizeof(senders) / sizeof(senders[0]); i++) {
         JSAtom sender = JS_NewAtom(host->context, senders[i]);
         evaluated = sender != JS_ATOM_NULL
             && JS_DeleteProperty(host->context, global, sender, 0) > 0;
@@ -740,6 +751,8 @@ static bool runtime_prepare_author_code(
         host->document->content_security_policy_changed =
             runtime_document_policy_changed;
         host->document->content_security_policy_changed_opaque = host;
+        host->document->picture_blob = js_rt_picture_blob_read;
+        host->document->picture_blob_opaque = host;
     }
     /* Host bootstrap activity is not part of the page-visible contract.
        timeOrigin was captured from zero; author code and future event-loop
@@ -883,6 +896,11 @@ static ScriptRuntime *script_runtime_create_internal(
             evaluated = runtime_take_host_handoffs(host, global);
         if (evaluated)
             evaluated = runtime_remove_transient_globals(host, global);
+        /* A handler can create the realm after parsing, without another
+           parser checkpoint. Adopt pending roots once the lazy shadow
+           helpers are ready and before the first author code can run. */
+        if (evaluated && document->declared_shadow_root_count != 0)
+            evaluated = script_runtime_refresh_named_properties(host);
         if (evaluated)
             evaluated = js_rt_capture_frame_page_names(host, global);
         if (evaluated)

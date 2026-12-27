@@ -116,9 +116,9 @@ static const char *const valid_selectors[] = {
     ":where(.x > .y)", "a:has(> b)", "a:has(+ b, ~ c)", "a:has(b c)",
     ":root", ":scope > li", ":host", ":host(.a)", ":host-context(.a)",
     "::slotted(span)", "::part(a b)", "p::before", "p:before", "p::after",
-    "p:first-line", "p::first-letter", "p::before:hover", "::placeholder",
-    ":lang(en, \"de-*\")", ":dir(rtl)", ":state(open)", ":heading(1, 2)",
-    ":current", ":current(p, li)", "input:-webkit-autofill",
+    "p:first-line", "p::first-letter", "::part(a):hover", "::placeholder",
+    ":lang(en, \"de-*\")", ":dir(rtl)", ":state(open)",
+    ":current", "&", "p&:hover", ".a &", "input:-webkit-autofill",
     ":focus-visible", ":popover-open", "\xc3\xa9t\xc3\xa9", ".\xe2\x9c\x93",
     "a:not(:has(b))",
 };
@@ -133,6 +133,8 @@ static const char *const invalid_selectors[] = {
     ":has(1)", "a:has(b:has(c))", ":is(:bogus, li)", ":is(::before)",
     ":not(p::before)", ":hover(x)", ":not(.a", "a)", "a]", "::bogus",
     ":bogus", "p::before span", "p::before.a", "p::before > a", "p:before(x)",
+    "::before:hover", "::before::after", "::part(a):first-child",
+    ":heading(1)", ":current(p)", ":playing", "&p", ":not(&",
     "::part", "::slotted", "::slotted(a b)", ":host(a b)",
     ":host(:not(a b))", "*|a", "|a", "ns|a", "[*|href]", "[xlink|href]",
     "a || b", "a/**/b", ":lang()", ":dir()", ":dir(a b)", "a\\\n", "a\"",
@@ -160,7 +162,7 @@ static int test_selector_syntax_table(void)
         }
     }
     /* Nesting is capped; a deeper selector is refused, not recursed into. */
-    char deep[16 * 6 + 8 + 16];
+    char deep[SELECTOR_SYNTAX_NESTING_LIMIT * 6 + 8];
     size_t used = 0;
     for (unsigned i = 0; i < SELECTOR_SYNTAX_NESTING_LIMIT; i++) {
         memcpy(deep + used, ":not(", 5);
@@ -215,6 +217,41 @@ static const char selector_probe[] =
     "t('supports',()=>CSS.supports('selector(li:first-child)')"
     "&&!CSS.supports('selector(li:first)')"
     "&&!CSS.supports('selector([a!=b])'));"
+    "t('normal forms',()=>['li/**/.x','LI.x','*|li.x','li:NOT(:not(.x))',"
+    "'li[class=\"x\"'].every(s=>document.querySelectorAll(s).length===1));"
+    "t('scope',()=>document.querySelector(':scope')===document.documentElement"
+    "&&d.querySelector(':scope')===null);"
+    "t('caseless value',()=>document.querySelector('[type=HIDDEN]')!==null"
+    "&&document.querySelector('[name=Q]')===null);"
+    "const sheet=document.head.appendChild(document.createElement('style'))"
+    ".sheet;"
+    "t('insertRule',()=>['a:bogus{}','a::-moz-x{}','a,{}','{}'].every(s=>"
+    "throwsName(()=>sheet.insertRule(s),'SyntaxError'))"
+    "&&sheet.insertRule('a::-webkit-x,b/**/{}')===0);"
+    "const yes=s=>s.split('|').filter(q=>!CSS.supports(q)).join(),"
+    "no=s=>s.split('|').filter(q=>CSS.supports(q)).join();"
+    "t('supports conditions',()=>yes('color:red|(color:red)|(color:RED)|"
+    "not (color:foo)|not unknown(a)|(a b) or (color:red)|"
+    "((color:red) and (not (color:foo)))or (a:b)|(color:red !important)|"
+    "/**/(--a:0)|--a:b|(--a:)|font-format(woff)|at-rule(@layer)|"
+    "(content:\")\")|(((((((((((color:red)))))))))))')"
+    "+no('color|(color)|not(color:red)|(color:red) (color:red)|"
+    "(color:red) and (color:red) or (color:red)|(color:red) and|"
+    "and (color:red)|unknown(a)|font-format(svg)|at-rule(@foo)|()|')==='');"
+    "t('supports values',()=>yes('transition:color 1s|"
+    "-webkit-transition:all 1s|transition-timing-function:ease,steps(3)|"
+    "animation:a 1s|animation-duration:1s|animation-name:a|all:unset|"
+    "opacity:2|display:-webkit-flex|display:INLINE-BLOCK|"
+    "-webkit-border-radius:2px|counter-reset:a 1 b')"
+    "+no('transition:1s 2s 3s|transition-duration:-1s|animation-foo:a|"
+    "animation-duration:red|all:red|position:-webkit-sticky|"
+    "counter-reset:reversed(a)|background-image:cross-fade(url(a),url(b))|"
+    "-webkit-color:red')===''&&CSS.supports('display','grid')"
+    "&&!CSS.supports('display','grid !important')"
+    "&&!CSS.supports('a:display','grid'));"
+    "t('supports one selector',()=>CSS.supports('selector(a > b)')"
+    "&&!CSS.supports('selector(a, b)')&&!CSS.supports('selector(a::-webkit-x)')"
+    "&&!CSS.supports('selector(::view-transition)'));"
     PROBE_SUMMARY("SELECTORS-OK");
 
 static int test_selector_errors(void)
@@ -298,8 +335,8 @@ static const char cssom_probe[] =
     "&&R[5] instanceof CSSSupportsRule);"
     "t('types',()=>[...R].map(r=>r.type).join()==='1,1,4,7,5,12');"
     "t('selectorText',()=>R[1].selectorText==='.a');"
-    "t('media',()=>R[2].conditionText==='(min-width:1px)'"
-    "&&R[2].media.mediaText==='(min-width:1px)'&&R[2].cssRules.length===1"
+    "t('media',()=>R[2].conditionText==='(min-width: 1px)'"
+    "&&R[2].media.mediaText==='(min-width: 1px)'&&R[2].cssRules.length===1"
     "&&R[2].cssRules[0].selectorText==='.b'&&R[2].cssRules[0].parentRule===R[2]);"
     "t('keyframes',()=>R[3].name==='k'&&R[3].cssRules.length===2"
     "&&R[3].findRule('to').style.opacity==='1');"
@@ -324,40 +361,40 @@ static int test_cssom_rules(void)
 /* ---- Writes through rule objects keep the sheet's text bound and roll
    back when refused ---- */
 
-/* The 256 KiB bound of the sheet's own insertRule applies to writes through
+/* The 1 MiB bound of the sheet's own insertRule applies to writes through
    nested rules too, adopted or not, and a refused write leaves the rule
    objects matching the applied text, so later writes still work. */
 static const char cssom_rule_quota_probe[] =
     PROBE_PRELUDE
     "const big=(n,k)=>'.'+n+'{background:url('+'a'.repeat(k*1024)+')}',"
-    "count=s=>(s.match(/\\.x\\d+\\{/g)||[]).length,"
+    "count=s=>(s.match(/\\.x\\d+ ?\\{/g)||[]).length,"
     "quota=f=>throwsName(f,'QuotaExceededError');"
     "const u=new CSSStyleSheet();u.replaceSync('@media screen{.a{}}');"
     "const gu=u.cssRules[0];"
-    "t('unadopted group insert',()=>{gu.insertRule(big('x1',100),1);"
-    "gu.insertRule(big('x2',100),2);return quota(()=>gu.insertRule(big('x3',100),3))"
+    "t('unadopted group insert',()=>{gu.insertRule(big('x1',400),1);"
+    "gu.insertRule(big('x2',400),2);return quota(()=>gu.insertRule(big('x3',400),3))"
     "&&gu.cssRules.length===3&&count(gu.cssText)===2"
-    "&&u.cssRules[0].cssText.length<=262144&&u.__rules[0]===gu.cssText});"
+    "&&u.__rules[0].length<=1048576&&count(u.__rules[0])===2});"
     "const b=new CSSStyleSheet();b.replaceSync('@media screen{.a{color:red}}');"
     "document.adoptedStyleSheets=[b];const g=b.cssRules[0];let refused=false;"
-    "for(let i=1;i<9&&!refused;i++)refused=quota(()=>g.insertRule(big('x'+i,200),"
+    "for(let i=1;i<9&&!refused;i++)refused=quota(()=>g.insertRule(big('x'+i,800),"
     "g.cssRules.length));"
     "t('adopted group insert',()=>refused&&g.cssRules.length===2"
-    "&&count(g.cssText)===1&&count(b.__rules[0])===1&&b.__rules[0]===g.cssText);"
+    "&&count(g.cssText)===1&&count(b.__rules[0])===1);"
     "t('writes after a refusal',()=>{g.cssRules[0].selectorText='.b';"
     "g.deleteRule(1);return g.cssRules.length===1&&/^\\.b \\{/.test(g.cssRules[0].cssText)"
-    "&&b.__rules[0]===g.cssText&&count(b.__rules[0])===0&&/\\.b \\{/.test(b.__rules[0])});"
+    "&&count(b.__rules[0])===0&&/\\.b \\{/.test(b.__rules[0])});"
     "const c=new CSSStyleSheet();c.replaceSync('@media screen{.a{color:red}}');"
     "document.adoptedStyleSheets=[c];const h=c.cssRules[0],r=h.cssRules[0];"
-    "t('near-full group',()=>h.insertRule(big('x1',100),1)===1"
-    "&&h.insertRule(big('x2',100),2)===2);"
+    "t('near-full group',()=>h.insertRule(big('x1',400),1)===1"
+    "&&h.insertRule(big('x2',400),2)===2);"
     "t('refused style write',()=>quota(()=>r.style.setProperty('background',"
-    "'url('+'q'.repeat(64*1024)+')'))&&r.style.getPropertyValue('background')===''"
+    "'url('+'q'.repeat(256*1024)+')'))&&r.style.getPropertyValue('background')===''"
     "&&r.style.getPropertyValue('color')==='red'&&!c.__rules[0].includes('qqq')"
-    "&&h.cssText===c.__rules[0]);"
+    "&&count(h.cssText)===2);"
     "t('style write after a refusal',()=>{r.style.setProperty('top','1px');"
     "return /top: 1px/.test(c.__rules[0])&&r.style.getPropertyValue('top')==='1px'});"
-    "t('refused selectorText',()=>quota(()=>{r.selectorText='.'+'s'.repeat(64*1024)})"
+    "t('refused selectorText',()=>quota(()=>{r.selectorText='.'+'s'.repeat(256*1024)})"
     "&&r.selectorText==='.a'&&/^@media screen \\{\\n  \\.a \\{/.test(c.__rules[0]));"
     "t('shrinking write',()=>{h.deleteRule(2);h.deleteRule(1);"
     "return count(c.__rules[0])===0&&h.cssRules.length===1});"
@@ -631,7 +668,8 @@ static const char legacy_events_probe[] =
     PROBE_PRELUDE
     "(async()=>{try{"
     "t('null init',()=>[Event,CustomEvent,UIEvent,MouseEvent,PointerEvent,"
-    "KeyboardEvent,InputEvent,FocusEvent,CompositionEvent,SubmitEvent,"
+    "KeyboardEvent,InputEvent,FocusEvent,CompositionEvent,ClipboardEvent,"
+    "SubmitEvent,"
     "TransitionEvent,ToggleEvent,ProgressEvent,ErrorEvent,MessageEvent,"
     "CloseEvent].every(E=>{const e=new E('x',null);return e.type==='x'"
     "&&e.bubbles===false;}));"
@@ -685,34 +723,35 @@ static const char performance_buffers_probe[] =
     "p.mark('start-a');for(let i=0;i<130;i++)p.mark('m'+i);"
     "t('measure after 130 marks',()=>p.measure('x','start-a').duration>=0);"
     "p.mark('start-b');"
-    "for(let i=0;i<200;i++)__tilefinchRecordResourceTiming('https://a.test/r'+i,'img');"
+    "for(let i=0;i<260;i++)__tilefinchRecordResourceTiming('https://a.test/r'+i,'img');"
     "t('resources keep marks',()=>p.measure('y','start-b').duration>=0"
     "&&p.getEntriesByName('start-a','mark').length===1);"
     "const res=p.getEntriesByType('resource');"
-    "t('resource bound',()=>res.length===128&&res[127].name==='https://a.test/r199'"
-    "&&res[0].name==='https://a.test/r72');"
+    /* Resource Timing keeps its first 250 entries; User Timing keeps all. */
+    "t('resource bound',()=>res.length===250&&res[249].name==='https://a.test/r249'"
+    "&&res[0].name==='https://a.test/r0');"
     "for(let i=0;i<300;i++)p.mark('n'+i);"
     "const marks=p.getEntriesByType('mark');"
-    "t('mark bound',()=>marks.length===256&&marks[255].name==='n299'"
-    "&&!throwsName(()=>p.measure('z','n44'),'SyntaxError')"
-    "&&throwsName(()=>p.measure('z','n43'),'SyntaxError'));"
+    "t('marks kept',()=>marks.length===432&&marks[431].name==='n299'"
+    "&&p.measure('z','start-a').duration>=0"
+    "&&throwsName(()=>p.measure('z','absent'),'SyntaxError'));"
     "for(let i=0;i<200;i++)p.measure('q'+i);"
-    "t('measure bound',()=>p.getEntriesByType('measure').length===64);"
+    "t('measures kept',()=>p.getEntriesByType('measure').length===205);"
     "const all=p.getEntries();"
     "t('navigation kept',()=>all[0].entryType==='navigation'"
     "&&p.getEntriesByType('navigation').length===1"
     "&&p.getEntriesByType('visibility-state').length===1);"
     "t('sorted',()=>all.every((e,i)=>!i||all[i-1].startTime<=e.startTime)"
-    "&&all.length===1+1+256+64+128);"
+    "&&all.length===1+1+432+205+250);"
     "t('by name',()=>p.getEntriesByName('n299').length===1"
     "&&p.getEntriesByName('n299','measure').length===0);"
-    "p.clearMarks('n299');t('clear one mark',()=>p.getEntriesByType('mark').length===255"
+    "p.clearMarks('n299');t('clear one mark',()=>p.getEntriesByType('mark').length===431"
     "&&p.getEntriesByName('n298').length===1);"
     "p.clearMarks();p.clearMeasures('q199');"
     "t('clear',()=>p.getEntriesByType('mark').length===0"
-    "&&p.getEntriesByType('measure').length===63);"
+    "&&p.getEntriesByType('measure').length===204);"
     "p.clearResourceTimings();t('clear resources',()=>p.getEntriesByType('resource')"
-    ".length===0&&p.getEntriesByType('measure').length===63);"
+    ".length===0&&p.getEntriesByType('measure').length===204);"
     "p.mark('late');const seen=await new Promise(ok=>{new PerformanceObserver("
     "(list,o)=>{o.disconnect();ok(list.getEntries().map(e=>e.name))})"
     ".observe({type:'mark',buffered:true});});"
@@ -748,8 +787,8 @@ static const char adopted_sheets_probe[] =
     "&&Reflect.set(list,'length',4)===false);"
     "t('not constructed',()=>throwsName(()=>list.push(document.createElement('style')"
     ".sheet),'NotAllowedError')&&list.length===1);"
-    "t('limit',()=>throwsName(()=>{for(let i=0;i<20;i++)list.push(new CSSStyleSheet())},"
-    "'QuotaExceededError')&&list.length===16);"
+    "t('limit',()=>throwsName(()=>{for(let i=0;i<70;i++)list.push(new CSSStyleSheet())},"
+    "'QuotaExceededError')&&list.length===64);"
     "document.adoptedStyleSheets=[b];"
     "t('setter keeps array',()=>list.length===1&&list[0]===b"
     "&&document.adoptedStyleSheets===list);"
@@ -805,7 +844,7 @@ static const char fetch_value_probe[] =
     "guarded.append('Set-Cookie','untouched=true');"
     "return guarded.getSetCookie().length===0&&!guarded.has('set-cookie');});"
     "t('separate cookies count toward quota',()=>{const quota=new Headers();"
-    "for(let i=0;i<256;i++)quota.append('set-cookie','a=1');"
+    "for(let i=0;i<4096;i++)quota.append('set-cookie','a=1');"
     "return throwsName(()=>quota.append('set-cookie','a=2'),'RangeError')"
     "&&throwsName(()=>quota.set('x','z'),'RangeError')"
     "&&(quota.set('set-cookie','b=1'),quota.set('x','z'),quota.getSetCookie().length===1);});"
@@ -907,7 +946,7 @@ static const char fetch_form_body_probe[] =
     "+'\\r\\n--short--').formData());"
     "t('multipart header scan stays bounded',()=>largeHeader==='TypeError');"
     "const tooMany=await failureName(typed(('"
-    "--short\\r\\nContent-Disposition: form-data; name=x\\r\\n\\r\\nx\\r\\n').repeat(257)"
+    "--short\\r\\nContent-Disposition: form-data; name=x\\r\\n\\r\\nx\\r\\n').repeat(4097)"
     "+'--short--').formData());"
     "t('multipart entries stay bounded',()=>tooMany==='RangeError');"
     "}catch(e){failures.push('aborted:'+e)}"
@@ -1530,11 +1569,11 @@ static int test_rejection_events_after_full_queue(void)
     CHECK(script_runtime_evaluate_diagnostic(runtime,
         "globalThis.seen=[];globalThis.refs=[];globalThis.ids=[];"
         "addEventListener('unhandledrejection',e=>seen.push(e.reason));"
-        "for(let i=0;i<256;i++){const id=setTimeout(()=>{},1e6);"
+        "for(let i=0;i<20000;i++){const id=setTimeout(()=>{},1e6);"
         "if(!id)break;ids.push(id)}"
         "for(let i=0;i<24;i++){const reason={i};refs.push(new WeakRef(reason));"
         "Promise.reject(reason)}"
-        "pocSummary=ids.length<256?'FULL':'NOT-FULL'",
+        "pocSummary=ids.length<20000?'FULL':'NOT-FULL'",
         "rejections-full-queue", &result));
     CHECK(strcmp(result.summary, "FULL") == 0);
     CHECK(script_runtime_advance(runtime, 1u, 8u, &result));
@@ -1583,8 +1622,9 @@ static const char window_handlers_probe[] =
     "__tilefinchCommitSameDocument(at+'#next',at);"
     "__tilefinchRestoreSameDocument(at,at+'#next');"
     "t('browser hashchange and popstate',()=>"
-    "seen.join()==='hashchange,popstate,hashchange');"
-    "t('not on elements',()=>!('onhashchange' in document.body)"
+    "seen.join()==='popstate,hashchange,popstate,hashchange');"
+    "t('on body, not on other elements',()=>'onhashchange' in document.body"
+    "&&!('onhashchange' in document.documentElement)"
     "&&!('onpopstate' in document));"
     PROBE_SUMMARY("WINDOW-HANDLERS-OK");
 
@@ -2068,7 +2108,7 @@ static int test_receiver_interfaces(void)
 /* ---- Web IDL receivers, call by call ----
 
    A member a native layer holds (a text node's layer holds Element's
-   remove, tagName and the rest, a meta element's HTMLTemplateElement's
+   remove and before, a meta element's HTMLTemplateElement's
    content) accepts that layer's nodes call by call. One such call widened
    the member for the rest of the page, so Element.prototype.remove then
    accepted any object inheriting from Node.prototype, and copying a member
@@ -2086,15 +2126,16 @@ static const char receiver_per_call_probe[] =
     "text=()=>document.body.appendChild(document.createTextNode('t')),"
     "frag=()=>{const f=document.createDocumentFragment();"
     "f.appendChild(document.createElement('i'));return f},"
+    "plain=()=>document.createElement('u'),"
     "meta=()=>document.querySelector('meta'),"
     "call=(desc,kind,r)=>kind==='get'?desc.get.call(r):kind==='set'?"
     "desc.set.call(r,null):desc.value.call(r),"
     "use=(o,key,kind)=>kind==='get'?o[key]:kind==='set'?(o[key]=null):"
     "o[key](),cases=[],bad=[];"
     "for(const [key,kind,valid] of [['remove','value',text],"
-    "['before','value',text],['tagName','get',text],"
-    "['attributes','get',text],['id','get',text],['localName','get',text],"
-    "['lastElementChild','get',text],['children','get',frag],"
+    "['before','value',text],['tagName','get',plain],"
+    "['attributes','get',plain],['id','get',plain],['localName','get',plain],"
+    "['lastElementChild','get',plain],['children','get',frag],"
     "['firstElementChild','get',frag]])"
     "cases.push([key+' '+kind,d(Element.prototype,key),kind,"
     "[node,()=>document],valid,Node.prototype,key]);"

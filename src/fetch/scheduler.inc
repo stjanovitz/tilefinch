@@ -55,7 +55,6 @@ static bool scheduled_trace_request_shape(
     if (source->cookie_session != NULL) {
         const TilefinchRequestContext *context = source->cookie_context;
         TilefinchRequestContext secured_context;
-        char target[TILEFINCH_URL_SERIALIZED_LIMIT];
         const char *method = source->method == NULL ? "GET" : source->method;
         TilefinchCredentialsMode expected =
             source->credentials == FETCH_CREDENTIALS_OMIT
@@ -66,10 +65,7 @@ static bool scheduled_trace_request_shape(
         if (context == NULL) return false;
         secured_context = *context;
         secured_context.target_url = url;
-        if (!tilefinch_url_request_key(
-                   secured_context.target_url, target, sizeof(target))
-            || strcmp(target, url) != 0
-            || strcasecmp(
+        if (strcasecmp(
                    context->method == NULL ? "GET" : context->method,
                    method) != 0
             || context->credentials != expected
@@ -449,6 +445,12 @@ static bool scheduled_fetch_prepare_failure(
     return false;
 }
 
+/* Whether the body may go on arriving after the request's deadline. */
+static bool scheduled_body_streams(const ScheduledFetch *item)
+{
+    return item->streaming || item->request.body_on_arrival;
+}
+
 static FetchRequest scheduled_background_hop_shape(
     ScheduledFetch *item)
 {
@@ -470,8 +472,7 @@ static FetchRequest scheduled_background_hop_shape(
             ? item->content_type : NULL,
         .extra_headers = hop == NULL ? NULL : hop->extra_headers,
         .cache_mode = base == NULL ? FETCH_CACHE_DEFAULT : base->cache_mode,
-        .cookie = hop == NULL || hop->cookie_header[0] == '\0'
-            ? NULL : hop->cookie_header,
+        .cookie = hop == NULL ? NULL : hop->cookie_header,
         .if_none_match = base == NULL ? NULL : base->if_none_match,
         .if_modified_since = base == NULL ? NULL : base->if_modified_since,
         .allow_http_errors = base != NULL && base->allow_http_errors,
@@ -502,7 +503,7 @@ static FetchRequest scheduled_background_hop_shape(
            a stream's deadline bounds only its headers. */
         .stall_abort_seconds = item == NULL ? 0
             : item->background_stall_seconds,
-        .worker_timing = item != NULL && item->streaming
+        .worker_timing = item != NULL && scheduled_body_streams(item)
             ? FETCH_WORKER_TIMING_STREAM : FETCH_WORKER_TIMING_BUFFERED,
         .block_private_network = base != NULL
             && base->block_private_network,
@@ -668,7 +669,7 @@ static long scheduled_stall_seconds(const ScheduledFetch *item,
 {
     if (item->request.stall_abort_seconds > 0)
         return item->request.stall_abort_seconds;
-    if (!item->streaming) return 0;
+    if (!scheduled_body_streams(item)) return 0;
     return timeout_ms >= 1000 ? timeout_ms / 1000 : 1;
 }
 
@@ -682,9 +683,10 @@ static bool scheduled_fetch_prepare(FetchScheduler *scheduler,
         fetch_diagnostic_mobile_safari();
     const char *method = source == NULL || source->method == NULL
                          ? "GET" : source->method;
-    item->url = scheduler_copy(scheduler->budget, url, 4095);
+    item->url = scheduler_copy(scheduler->budget, url,
+                               TILEFINCH_URL_LONG_LIMIT - 1u);
     item->logical_url = scheduler_copy(
-        scheduler->budget, logical_url, 4095);
+        scheduler->budget, logical_url, TILEFINCH_URL_LONG_LIMIT - 1u);
     item->method = scheduler_copy(scheduler->budget, method, 16);
     item->body = scheduler_copy_bytes(
         scheduler->budget, source == NULL ? NULL : source->body,
@@ -697,7 +699,8 @@ static bool scheduled_fetch_prepare(FetchScheduler *scheduler,
         scheduler->budget, source == NULL ? NULL : source->extra_headers,
         FETCH_EXTRA_HEADERS_MAX);
     item->cookie = scheduler_copy(
-        scheduler->budget, source == NULL ? NULL : source->cookie, 4095);
+        scheduler->budget, source == NULL ? NULL : source->cookie,
+        BROWSER_COOKIE_HEADER_LIMIT - 1u);
     item->referer = scheduler_copy(
         scheduler->budget, source == NULL ? NULL : source->referer, 4095);
     item->origin = scheduler_copy(
@@ -820,6 +823,7 @@ static bool scheduled_fetch_prepare(FetchScheduler *scheduler,
         .connect_timeout_ms = source == NULL ? 0 : source->connect_timeout_ms,
         .stall_abort_seconds =
             source == NULL ? 0 : source->stall_abort_seconds,
+        .body_on_arrival = source != NULL && source->body_on_arrival,
         .force_fresh_connection =
             source != NULL && source->force_fresh_connection,
         .block_private_network = source != NULL
@@ -866,6 +870,8 @@ static bool scheduled_fetch_prepare(FetchScheduler *scheduler,
     item->writer = (WriteContext) {
         .result = &item->result,
         .maximum_bytes = maximum_bytes,
+        .consumer_paced = item->request.body_on_arrival
+            && FETCH_TRACE_MODE == FETCH_TRACE_OFF,
         .credentials = item->request.credentials,
         .credential_origin = item->credential_origin,
         .diagnostic_mobile_safari = diagnostic_mobile_safari
@@ -992,7 +998,7 @@ static bool scheduled_fetch_prepare(FetchScheduler *scheduler,
                    &item->request, timeout_ms)) != CURLE_OK
         || curl_easy_setopt(
                item->easy, CURLOPT_TIMEOUT_MS,
-               item->streaming ? 0L : timeout_ms) != CURLE_OK
+               scheduled_body_streams(item) ? 0L : timeout_ms) != CURLE_OK
         || curl_easy_setopt(
                item->easy, CURLOPT_LOW_SPEED_LIMIT,
                scheduled_stall_seconds(item, timeout_ms) > 0
@@ -1137,14 +1143,15 @@ static SchedulerAdmission scheduler_slot_admission(
         ? SCHEDULER_ADMIT_ORDINARY : SCHEDULER_ADMIT_NONE;
 }
 
-static uint64_t fetch_scheduler_enqueue_internal(
+/* `addresses` is buffers of `capacity` bytes for what the request is for and
+   for what goes on the wire, and with `long_url` a third as scratch. */
+static uint64_t fetch_scheduler_enqueue_with(
     FetchScheduler *scheduler, const char *url, const FetchRequest *request,
     size_t maximum_bytes, long timeout_ms,
-    const FetchStreamOptions *stream, bool blocking)
+    const FetchStreamOptions *stream, bool blocking, char *addresses,
+    size_t capacity, bool long_url)
 {
-    char normalized_logical_url[TILEFINCH_URL_SERIALIZED_LIMIT];
-    char canonical_url[TILEFINCH_URL_SERIALIZED_LIMIT];
-    const char *logical_url = normalized_logical_url;
+    char *logical_url = addresses, *canonical_url = addresses + capacity;
     bool diagnostic_mobile_safari =
         fetch_diagnostic_mobile_safari();
     if (scheduler == NULL) return 0;
@@ -1162,11 +1169,9 @@ static uint64_t fetch_scheduler_enqueue_internal(
         fetch_scheduler_set_error(scheduler, "request policy is invalid");
         return 0;
     }
-    if (!tilefinch_url_normalize(
-            url, normalized_logical_url, sizeof(normalized_logical_url))
-        || !tilefinch_url_request_key(
-               normalized_logical_url, canonical_url,
-               sizeof(canonical_url))) {
+    if (!tilefinch_url_normalize_long(url, logical_url, capacity)
+        || !tilefinch_url_request_key_long(logical_url, canonical_url,
+                                           capacity)) {
         fetch_scheduler_set_error(scheduler, "request URL is invalid");
         return 0;
     }
@@ -1175,15 +1180,20 @@ static uint64_t fetch_scheduler_enqueue_internal(
             scheduler, "page request context target mismatch");
         return 0;
     }
-    /* Security preparation first snapshots its input into a private
-       normalized buffer, so using the logical URL as both input and output
-       is supported.  Avoid keeping a third 2 KiB URL alive in this already
-       request-envelope-heavy frame. */
-    if (!fetch_request_prepare_security_url(
-            request, normalized_logical_url, true, normalized_logical_url)
-        || !tilefinch_url_request_key(
-               normalized_logical_url, canonical_url,
-               sizeof(canonical_url))) {
+    /* Preparation reads its input into scratch before it writes. A short
+       address leaves that scratch to the callee: this frame, heavy with the
+       request's envelope, does not carry a third buffer. */
+    if (!(long_url
+              ? fetch_request_prepare_security_url_sized(
+                    request,
+                    request == NULL
+                        ? NULL : (BrowserSession *) request->cookie_session,
+                    logical_url, true, logical_url, canonical_url + capacity,
+                    capacity, true)
+              : fetch_request_prepare_security_url(request, logical_url, true,
+                                                   logical_url))
+        || !tilefinch_url_request_key_long(logical_url, canonical_url,
+                                           capacity)) {
         fetch_scheduler_set_error(scheduler, "request security upgrade failed");
         return 0;
     }
@@ -1422,10 +1432,10 @@ static uint64_t fetch_scheduler_enqueue_internal(
         item->writer.metrics = &item->stream_metrics;
     }
     if (FETCH_TRACE_MODE == FETCH_TRACE_CAPTURE) {
-        if (item->hop->cookie_header[0] != '\0') {
+        if (item->hop->cookie_header != NULL) {
             item->trace_cookie = scheduler_copy(
                 scheduler->budget, item->hop->cookie_header,
-                sizeof(item->hop->cookie_header) - 1);
+                BROWSER_COOKIE_HEADER_LIMIT - 1u);
             if (item->trace_cookie == NULL) {
                 fetch_trace_capture_invalidate(
                     "scheduled Cookie snapshot allocation failed",
@@ -1479,6 +1489,33 @@ static uint64_t fetch_scheduler_enqueue_internal(
     scheduler->pending++;
     TF_PROBE(fetch_timeline(scheduler, item, "enqueue"));
     return item->id;
+}
+
+static uint64_t fetch_scheduler_enqueue_internal(
+    FetchScheduler *scheduler, const char *url, const FetchRequest *request,
+    size_t maximum_bytes, long timeout_ms,
+    const FetchStreamOptions *stream, bool blocking)
+{
+    if (scheduler != NULL && url != NULL && FETCH_TRACE_MODE == FETCH_TRACE_OFF
+        && strlen(url) >= TILEFINCH_URL_SERIALIZED_LIMIT) {
+        /* A trace's records hold no such address. */
+        char *addresses = budget_malloc(scheduler->budget,
+                                        3u * TILEFINCH_URL_LONG_LIMIT);
+        if (addresses == NULL) {
+            fetch_scheduler_set_error(
+                scheduler, "request address exceeded page memory");
+            return 0;
+        }
+        uint64_t id = fetch_scheduler_enqueue_with(
+            scheduler, url, request, maximum_bytes, timeout_ms, stream,
+            blocking, addresses, TILEFINCH_URL_LONG_LIMIT, true);
+        budget_free(scheduler->budget, addresses);
+        return id;
+    }
+    char addresses[2u * TILEFINCH_URL_SERIALIZED_LIMIT];
+    return fetch_scheduler_enqueue_with(
+        scheduler, url, request, maximum_bytes, timeout_ms, stream, blocking,
+        addresses, TILEFINCH_URL_SERIALIZED_LIMIT, false);
 }
 
 uint64_t fetch_scheduler_enqueue(FetchScheduler *scheduler, const char *url,
@@ -1654,8 +1691,7 @@ static bool scheduled_replay_headers(ScheduledFetch *item)
     return true;
 }
 
-static bool scheduled_replay_body(FetchScheduler *scheduler,
-                                  ScheduledFetch *item,
+static bool scheduled_replay_body(ScheduledFetch *item,
                                   size_t *bytes_remaining,
                                   size_t *callbacks_remaining,
                                   FetchPumpMetrics *pump,
@@ -1776,7 +1812,6 @@ static bool scheduled_replay_body(FetchScheduler *scheduler,
             }
         }
     }
-    (void) scheduler;
     return true;
 }
 
@@ -1832,7 +1867,7 @@ static bool scheduled_retry_tls12_compatibility(
     }
     item->result.tls12_compatibility_retry = true;
     item->error[0] = '\0';
-    if (item->streaming
+    if (scheduled_body_streams(item)
         && curl_easy_setopt(item->easy, CURLOPT_TIMEOUT_MS, 0L)
                != CURLE_OK) return false;
     return curl_multi_add_handle(scheduler->multi, item->easy) == CURLM_OK;
@@ -1978,7 +2013,7 @@ static bool scheduled_finish_transport(FetchScheduler *scheduler,
             } else if (!fetch_configure_redirect_hop(
                            item->easy, &item->request, item->hop,
                            &item->writer, &item->headers)
-                       || (item->easy && item->streaming
+                       || (item->easy && scheduled_body_streams(item)
                            && curl_easy_setopt(
                                   item->easy, CURLOPT_TIMEOUT_MS, 0L)
                                   != CURLE_OK)) {
@@ -2055,7 +2090,7 @@ static size_t scheduled_expire_stream_headers(FetchScheduler *scheduler)
     size_t expired = 0;
     for (size_t i = 0; i < scheduler->capacity; i++) {
         ScheduledFetch *item = scheduler->items[i];
-        if (item == NULL || !item->active || !item->streaming
+        if (item == NULL || !item->active || !scheduled_body_streams(item)
             || item->easy == NULL || item->background_backend
             || item->transport_complete || item->writer.headers_delivered
             || fetch_hop_remaining_ms(item->hop) > 0) continue;
@@ -2135,7 +2170,7 @@ static bool scheduled_background_deliver_headers(
        be, not end on one (fetch_receive_header's rule on the browser-thread
        path). */
     if (!item->writer.redirect_response
-        && fetch_hop_url_is_long(item->hop)) {
+        && fetch_hop_ends_on_long_url(item->hop)) {
         item->result.chain.limit = FETCH_CHAIN_LIMIT_DOCUMENT_LENGTH;
         scheduled_background_abort(scheduler, item,
                                    FETCH_LONG_DOCUMENT_ERROR);
@@ -2270,7 +2305,8 @@ static bool scheduled_background_finish_hop(
     }
     uint64_t completed_id = item->background_request_id;
     size_t consumed = item->streaming
-        ? item->stream_metrics.bytes_received : item->result.length;
+        ? item->stream_metrics.bytes_received
+        : item->writer.consumed + item->result.length;
     bool success = fetch_background_transport_take_fetch_result_consumed(
         completed_id, scheduler->budget, &item->result, consumed);
     item->background_request_id = 0;
@@ -2474,7 +2510,7 @@ size_t fetch_scheduler_pump_bounded(
             }
             if (!scheduled_replay_headers(item)
                 || !scheduled_replay_body(
-                    scheduler, item, &bytes_remaining,
+                    item, &bytes_remaining,
                     &callbacks_remaining, pump, started_us,
                     maximum_time_us)) {
                 scheduled_mark_complete(
@@ -2582,7 +2618,20 @@ size_t fetch_scheduler_pump_bounded(
                     : item->result.error;
                 scheduled_mark_complete(scheduler, item, false, error, false);
                 completed++;
-            } else if (item->transport_complete
+                continue;
+            }
+            /* May call back at once with the bytes it held. */
+            if (item->writer.receive_paused
+                && fetch_stream_consumer_capacity(&item->writer) != 0) {
+                item->writer.receive_paused = false;
+                CURLcode resumed = curl_easy_pause(item->easy, CURLPAUSE_CONT);
+                if (resumed != CURLE_OK) {
+                    if (scheduled_finish_transport(scheduler, item, resumed))
+                        completed++;
+                    continue;
+                }
+            }
+            if (item->transport_complete
                        && item->writer.pending_offset
                               >= item->writer.pending_length
                        && completed < maximum_completions
@@ -2830,6 +2879,51 @@ bool fetch_scheduler_request_progress(
         return true;
     }
     return false;
+}
+
+static ScheduledFetch *scheduled_partial_item(
+    const FetchScheduler *scheduler, uint64_t request_id)
+{
+    if (scheduler == NULL || request_id == 0
+        || FETCH_TRACE_MODE != FETCH_TRACE_OFF) return NULL;
+    for (size_t i = 0; i < scheduler->capacity; i++) {
+        ScheduledFetch *item = scheduler->items[i];
+        if (item == NULL || item->id != request_id) continue;
+        return item->active && !item->complete && !item->streaming
+            && item->request.body_on_arrival && item->writer.headers_delivered
+            && !item->writer.redirect_response ? item : NULL;
+    }
+    return NULL;
+}
+
+const FetchResult *fetch_scheduler_partial_result(
+    FetchScheduler *scheduler, uint64_t request_id)
+{
+    ScheduledFetch *item = scheduled_partial_item(scheduler, request_id);
+    return item == NULL ? NULL : &item->result;
+}
+
+void fetch_scheduler_partial_consume(
+    FetchScheduler *scheduler, uint64_t request_id, size_t length)
+{
+    ScheduledFetch *item = scheduled_partial_item(scheduler, request_id);
+    if (item == NULL) return;
+    FetchResult *result = &item->result;
+    WriteContext *writer = &item->writer;
+    if (length > result->length) length = result->length;
+    if (length == 0) return;
+    result->length -= length;
+    memmove(result->data, result->data + length, result->length + 1u);
+    writer->consumed += length;
+    writer->delivered = result->length;
+    writer->accepted -= length < writer->accepted ? length : writer->accepted;
+}
+
+void fetch_scheduler_partial_decline(
+    FetchScheduler *scheduler, uint64_t request_id)
+{
+    ScheduledFetch *item = scheduled_partial_item(scheduler, request_id);
+    if (item != NULL) item->writer.consumer_paced = false;
 }
 
 bool fetch_scheduler_request_chain(

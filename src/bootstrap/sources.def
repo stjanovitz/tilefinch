@@ -110,6 +110,9 @@ BOOTSTRAP_SOURCE(browser_bootstrap_validation, "validation.js",
 BOOTSTRAP_SOURCE(browser_bootstrap_detached_documents,
                  "detached-documents.js", "<browser-detached-documents>",
                  browser_bootstrap_detached_documents_bytecode)
+BOOTSTRAP_SOURCE(browser_bootstrap_frame_content, "frame-content.js",
+                 "<browser-frame-content>",
+                 browser_bootstrap_frame_content_bytecode)
 BOOTSTRAP_SOURCE(browser_bootstrap_dom_attributes,
                  "dom-attributes.js", "<browser-dom-attributes>",
                  browser_bootstrap_dom_attributes_bytecode)
@@ -135,6 +138,9 @@ BOOTSTRAP_SOURCE(browser_bootstrap_websocket, "websocket.js",
                  "<browser-websocket>", browser_bootstrap_websocket_bytecode)
 BOOTSTRAP_SOURCE(browser_bootstrap_range, "range.js",
                  "<browser-range>", browser_bootstrap_range_bytecode)
+BOOTSTRAP_SOURCE(browser_bootstrap_cssom_values, "cssom-values.js",
+                 "<browser-cssom-values>",
+                 browser_bootstrap_cssom_values_bytecode)
 BOOTSTRAP_DIAGNOSTIC(browser_eval_source_diagnostic,
                      "eval-source-diagnostic.js", "<eval-source-diagnostic>")
 /* The modules every realm evaluates when it is created (the unconditional
@@ -161,4 +167,5 @@ BOOTSTRAP_PINNED_ATOMS(browser_bootstrap_frame_clone)
 BOOTSTRAP_PINNED_ATOMS(browser_bootstrap_geometry)
 BOOTSTRAP_PINNED_ATOMS(browser_bootstrap_validation)
 BOOTSTRAP_PINNED_ATOMS(browser_bootstrap_detached_documents)
+BOOTSTRAP_PINNED_ATOMS(browser_bootstrap_frame_content)
 #undef BOOTSTRAP_PINNED_ATOMS

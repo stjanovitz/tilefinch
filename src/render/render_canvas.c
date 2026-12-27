@@ -278,17 +278,42 @@ static bool canvas_fast_frame_candidate_impl(
         || viewport_width <= 0 || viewport_height <= 0
         || cache->frame_pixels
                < (size_t) viewport_width * (size_t) viewport_height
-        || cache->layout->paint_order_count != cache->layout->count
-        || render_layout_has_css_backdrop_filter(cache->layout)) return false;
+        || cache->layout->paint_order_count != cache->layout->count)
+        return false;
 
-    size_t canvas_count = 0;
-    for (size_t order = 0; order < cache->layout->count; order++) {
-        size_t index = cache->layout->paint_order[order];
-        if (index >= cache->layout->count) return false;
+    if (cache->canvas_scan_layout != cache->layout) {
+        TileCache *mutable_cache = (TileCache *) cache;
+        mutable_cache->canvas_scan_layout = cache->layout;
+        mutable_cache->canvas_scan_has_backdrop_filter =
+            render_layout_has_css_backdrop_filter(cache->layout);
+        size_t found = 0, single_index = 0, single_order = 0;
+        if (!mutable_cache->canvas_scan_has_backdrop_filter) {
+            for (size_t order = 0; order < cache->layout->count; order++) {
+                size_t index = cache->layout->paint_order[order];
+                if (index >= cache->layout->count) {
+                    found = 2u;
+                    break;
+                }
+                const DrawCommand *command = &cache->layout->commands[index];
+                if (command->type != DRAW_IMAGE || command->image == NULL
+                    || !command->image->is_canvas) continue;
+                found++;
+                single_index = index;
+                single_order = order;
+                if (found > 1u) break;
+            }
+        }
+        mutable_cache->canvas_scan_count = found;
+        mutable_cache->canvas_scan_index = single_index;
+        mutable_cache->canvas_scan_order = single_order;
+    }
+    if (cache->canvas_scan_has_backdrop_filter
+        || cache->canvas_scan_count != 1u) return false;
+
+    {
+        size_t index = cache->canvas_scan_index;
+        size_t order = cache->canvas_scan_order;
         const DrawCommand *command = &cache->layout->commands[index];
-        if (command->type != DRAW_IMAGE || command->image == NULL
-            || !command->image->is_canvas) continue;
-        canvas_count++;
         bool positioned_range = false;
         for (size_t range = 0; range < cache->layout->fixed_count; range++) {
             const FixedRange *fixed = &cache->layout->fixed_ranges[range];
@@ -297,25 +322,19 @@ static bool canvas_fast_frame_candidate_impl(
                 break;
             }
         }
-        for (size_t range = 0;
-             !positioned_range && range < cache->layout->sticky_count;
-             range++) {
-            const StickyRange *sticky = &cache->layout->sticky_ranges[range];
-            if (index >= sticky->command_start
-                && index < sticky->command_end) positioned_range = true;
-        }
+        if (layout_sticky_range_at(cache->layout, index) != NULL)
+            positioned_range = true;
         uint8_t flags = cache->layout->command_flags == NULL
             ? 0 : cache->layout->command_flags[index];
-        if (canvas_count != 1u
-            || positioned_range
-            || (flags & (LAYOUT_COMMAND_FIXED
+        if (positioned_range
+            || (flags & (LAYOUT_COMMAND_FIXED | LAYOUT_COMMAND_RAISED
                          | LAYOUT_COMMAND_LATE_POSITIONED)) != 0
             || (flags != 0 && (flags & LAYOUT_COMMAND_OVERFLOW) == 0)
             || command->image_fit != LAYOUT_IMAGE_FIT_STRETCH
             || draw_command_image_turned(command)
             || draw_command_image_clip_radius(command) != 0
             || draw_command_filter_code(command) != 0u
-            || draw_command_blend_mode(command) != LAYOUT_MIX_BLEND_NORMAL
+            || draw_command_blend_code(command) != 0
             || command->opacity_scale != 256u) {
             return false;
         }
@@ -382,8 +401,7 @@ static bool canvas_fast_frame_candidate_impl(
        it, and the overlay and fixed layer are rebuilt over it. Rasterizing
        that hidden page in tile slices is what made a full-screen game's
        first frame wait about a second on a PSP. */
-    return canvas_count == 1u
-        && (frame_valid
+    return (frame_valid
             || (candidate->clip_left == 0
                 && candidate->clip_top == scroll_y
                 && candidate->clip_right == viewport_width
@@ -580,14 +598,14 @@ static bool canvas_overlay_plan(
          order < cache->layout->count; order++) {
         size_t index = cache->layout->paint_order[order];
         uint8_t flags = cache->layout->command_flags[index];
-        if ((flags & LAYOUT_COMMAND_UNTILED) != 0) continue;
+        if ((flags & LAYOUT_COMMAND_LAYERED) != 0) continue;
         bool overflow = (flags & LAYOUT_COMMAND_OVERFLOW) != 0;
         if (!overflow && flags != 0
             && (flags & LAYOUT_COMMAND_LATE_POSITIONED) == 0) {
             continue;
         }
         const DrawCommand *command = &cache->layout->commands[index];
-        if (draw_command_blend_mode(command) != LAYOUT_MIX_BLEND_NORMAL
+        if (draw_command_blend_code(command) != 0
             || draw_command_backdrop_blur(command) != 0u
             || (command->type == DRAW_IMAGE && command->image != NULL
                 && command->image->is_canvas)) return false;
@@ -634,7 +652,7 @@ static void canvas_overlay_raster(
         size_t index = cache->layout->paint_order[order];
         uint8_t flags = cache->layout->command_flags[index];
         bool overflow = (flags & LAYOUT_COMMAND_OVERFLOW) != 0;
-        if ((flags & LAYOUT_COMMAND_UNTILED) != 0
+        if ((flags & LAYOUT_COMMAND_LAYERED) != 0
             || (!overflow && flags != 0
                 && (flags & LAYOUT_COMMAND_LATE_POSITIONED) == 0)) continue;
         CanvasOverlayCommand resolved;
@@ -1570,7 +1588,7 @@ RenderCanvasFrameResult tile_cache_render_canvas_frame_fast(
             size_t index = cache->layout->paint_order[order];
             uint8_t flags = cache->layout->command_flags == NULL
                 ? 0 : cache->layout->command_flags[index];
-            if ((flags & LAYOUT_COMMAND_UNTILED) != 0) continue;
+            if ((flags & LAYOUT_COMMAND_LAYERED) != 0) continue;
             if ((flags & LAYOUT_COMMAND_OVERFLOW) != 0
                 || (cache->layout->command_flags == NULL
                     && command_in_overflow(cache->layout, index))) {
@@ -1598,26 +1616,10 @@ RenderCanvasFrameResult tile_cache_render_canvas_frame_fast(
     render_paint_sticky_overlays(cache, cache->frame, scroll_y,
                           viewport_width, viewport_height,
                           candidate.paint_order + 1u);
-    if (cache->layout->fixed_count != 0) {
-        if (render_build_fixed_cache(cache, viewport_width, viewport_height)) {
-            bool bounded_first = false;
-            (void) render_fixed_cache_composition_order(
-                cache->layout, &bounded_first);
-            if (bounded_first) {
-                render_paint_fixed_overlays(cache, cache->frame, scroll_y,
-                                     viewport_width, viewport_height, true);
-            }
-            render_paint_cached_fixed_overlays(cache, cache->frame,
-                                        viewport_width, viewport_height);
-            if (!bounded_first) {
-                render_paint_fixed_overlays(cache, cache->frame, scroll_y,
-                                     viewport_width, viewport_height, true);
-            }
-        } else {
-            render_paint_fixed_overlays(cache, cache->frame, scroll_y,
-                                 viewport_width, viewport_height, false);
-        }
-    }
+    render_paint_layers(cache, cache->frame, scroll_y, viewport_width,
+                        viewport_height,
+                        render_build_fixed_cache(cache, viewport_width,
+                                                 viewport_height));
     paint_scroll_indicator(cache, cache->frame, scroll_y,
                            viewport_width, viewport_height);
 #ifdef TILEFINCH_LIBRARY_DISPLAY

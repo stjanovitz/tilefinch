@@ -42,7 +42,8 @@
     { EventTarget, addListener, removeListener } =
       globalThis.__tilefinchEventInterfaces;
 
-  const DATABASE_LIMIT = 8;
+  /* A runaway stop: BYTE_LIMIT bounds what the databases hold. */
+  const DATABASE_LIMIT = 64;
   const STORE_LIMIT = 64;
   const INDEX_LIMIT = 16;
   const RECORD_LIMIT = 8192;
@@ -51,7 +52,7 @@
   const REQUEST_LIMIT = 4096;
   const TASK_QUEUE_LIMIT = 8192;
   const PENDING_REQUEST_LIMIT = 4096;
-  const TRANSACTION_QUEUE_LIMIT = 128;
+  const TRANSACTION_QUEUE_LIMIT = 1024;
   const OPEN_QUEUE_LIMIT = 32;
   const KEY_BINARY_BYTE_LIMIT = 4096;
   const databases = new Map();
@@ -78,12 +79,14 @@
      how many requests a transaction may queue. Arming never throws, and
      scheduleDatabaseTask refuses (false, which callers report) rather
      than throw, so no caller is left with a raised count. */
-  let taskHead = null, taskTail = null, taskCount = 0, taskArmed = false;
+  let taskHead = null, taskTail = null, taskCount = 0, taskArmed = false,
+    tasksRun = 0;
+  const TASKS_PER_TIMER = 32;
   const armDatabaseTask = () => {
     /* A scheduler that throws (allocation failure) refuses as 0 does. */
     try {
       taskArmed = intrinsicApply(scheduleReservedTask || trustedScheduleTask,
-        globalThis, [runDatabaseTask, 0]) !== 0;
+        globalThis, [startDatabaseTasks, 0]) !== 0;
     } catch (_) {
       taskArmed = false;
     }
@@ -94,6 +97,21 @@
       taskArmed = true;
     } catch (_) {}
     return taskArmed;
+  }, continueDatabaseTasks = () => {
+    /* Steps that follow at once: each after the promise jobs of the one
+       before, so a transaction of many requests does not wait a timer for
+       each. The count hands the thread back to the page's own work. */
+    if (!taskHead || ++tasksRun >= TASKS_PER_TIMER) return false;
+    try {
+      intrinsicApply(trustedQueueCheckpointContinuation, globalThis,
+        [runDatabaseTask]);
+      return taskArmed = true;
+    } catch (_) {
+      return false;
+    }
+  }, startDatabaseTasks = () => {
+    tasksRun = 0;
+    runDatabaseTask();
   }, runDatabaseTask = () => {
     taskArmed = false;
     let failed = false, failure;
@@ -109,7 +127,8 @@
       } catch (error) {
         if (!failed) failed = true, failure = error;
       }
-      if (!taskHead || taskArmed || armDatabaseTask()) break;
+      if (!taskHead || taskArmed || continueDatabaseTasks()
+          || armDatabaseTask()) break;
     }
     if (failed) throw failure;
   }, scheduleDatabaseTask = (callback) => {
@@ -760,9 +779,19 @@
     }
   }
 
+  let exactStoreKey;
   class IDBKeyRange {
     #lower; #upper; #lowerOpen; #upperOpen;
     #lowerValue; #upperValue; #realm;
+    static {
+      /* Match closed scalar bounds using the private snapshots. Object
+         bounds are separate copies, so they keep the range comparison. */
+      exactStoreKey = (query) => {
+        if (!(query instanceof IDBKeyRange)) return query;
+        if (#lower in query && !query.#lowerOpen && !query.#upperOpen &&
+            query.#lower === query.#upper) return query.#lower;
+      };
+    }
     /* realm: the IDBKeyRange a static was called on, whose realm reads
        the bounds back (realmReader). */
     constructor(lower, upper, lowerOpen, upperOpen, realm) {
@@ -876,9 +905,13 @@
        them. _request checks again before it publishes a request. */
     query = readQuery(source, query, many);
     return tx._request(source, () => {
-      if (!many && !indexed && !(query instanceof IDBKeyRange)) {
-        const record = source._store.records.get(keyToken(query));
-        return record ? readResult(record, keys, tx) : undefined;
+      const key = indexed ? undefined : exactStoreKey(query);
+      if (key != null) {
+        /* A primary key selects at most one record for any valid count. */
+        const record = source._store.records.get(keyToken(key));
+        if (!record) return many ? [] : undefined;
+        const result = readResult(record, keys, tx);
+        return many ? [result] : result;
       }
       const entries = source._entries(query, many ? count : 1);
       if (many) return entries.map(entry =>
@@ -901,7 +934,8 @@
       if (indexed) return source._entries(query).length;
       const records = source._store.records;
       if (query == null) return records.size;
-      if (!(query instanceof IDBKeyRange)) return +records.has(keyToken(query));
+      const key = exactStoreKey(query);
+      if (key != null) return +records.has(keyToken(key));
       let count = 0;
       for (const record of records.values()) if (rangeIncludes(query, record.key)) count++;
       return count;

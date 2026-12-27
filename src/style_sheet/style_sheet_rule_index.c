@@ -198,14 +198,8 @@ static void selector_compound_functional_keys(const char *compound,
             at = end == name ? at : end - 1;
             continue;
         }
-        int nesting = 1;
-        size_t close = end + 1;
-        while (close < length && nesting != 0) {
-            if (compound[close] == '(') nesting++;
-            else if (compound[close] == ')') nesting--;
-            if (nesting != 0) close++;
-        }
-        if (nesting != 0) return;
+        size_t close = style_selector_block_close(compound, length, end);
+        if (close == length) return;
         if (style_pseudo_kind(compound + name, end - name)
             == STYLE_PSEUDO_IS) {
             const char *argument = compound + end + 1;
@@ -489,40 +483,12 @@ static void style_query_selector_any_attributes(StyleQuerySelector *item)
     }
     if (open == SIZE_MAX) return;
     /* The argument's extent. */
-    size_t close = open + 1;
-    unsigned depth = 1;
-    quote = 0;
-    for (; close < length && depth != 0; close++) {
-        char character = text[close];
-        if (quote != 0) {
-            if (character == quote) quote = 0;
-            continue;
-        }
-        if (character == '\'' || character == '"') quote = character;
-        else if (character == '(') depth++;
-        else if (character == ')') depth--;
-    }
-    if (depth != 0) return;
-    size_t end = close - 1; /* the matching ')' */
+    size_t end = style_selector_block_close(text, length, open);
+    if (end == length) return;
     size_t start = open + 1;
     uint8_t count = 0;
-    int square = 0, round = 0;
-    quote = 0;
-    for (size_t at = start; at <= end; at++) {
-        char character = at < end ? text[at] : ',';
-        if (quote != 0) {
-            if (character == quote) quote = 0;
-            continue;
-        }
-        if (character == '\'' || character == '"') {
-            quote = character;
-            continue;
-        }
-        if (character == '[') square++;
-        else if (character == ']' && square > 0) square--;
-        else if (character == '(') round++;
-        else if (character == ')' && round > 0) round--;
-        if (character != ',' || square != 0 || round != 0) continue;
+    while (start <= end) {
+        size_t at = style_selector_list_option_end(text, end, start);
         const char *argument = text + start;
         size_t argument_length = at - start;
         start = at + 1;
@@ -604,7 +570,10 @@ bool style_query_selector_list_prepare(StyleQuerySelectorList *list,
         while (first < last && isspace((unsigned char) text[first])) first++;
         while (last > first && isspace((unsigned char) text[last - 1])) last--;
         if (last == first) continue;
-        if (list->count == STYLE_QUERY_SELECTOR_LIMIT) return false;
+        if (list->count == STYLE_QUERY_SELECTOR_LIMIT) {
+            list->rest = first;
+            return false;
+        }
         StyleQuerySelector *item = &list->items[list->count++];
         memset(item, 0, sizeof(*item));
         item->text = text + first;
@@ -642,8 +611,6 @@ bool style_selector_prepare_complex(const char *text, size_t length,
     rule.selector_length = length;
     rule.rightmost_compound_offset = UINT16_MAX;
     style_selector_assign_fast_key(&rule, text, length);
-    /* The raw field: these selectors may exceed the 191 bytes whose
-       offsets fit the masked stylesheet encoding. */
     size_t offset = rule.rightmost_compound_offset;
     if (offset != UINT16_MAX && offset < length) *rightmost = offset;
     const char *key = style_rule_fast_key(&rule);
@@ -841,7 +808,7 @@ static StyleTokenBloom style_rule_compound_bloom(
         return style_token_bloom_empty();
     }
     const StyleRule *rule = &sheet->rules[rule_index];
-    size_t offset = style_rule_rightmost_compound(rule);
+    size_t offset = rule->rightmost_compound_offset;
     if (rule->selector == NULL
         || offset >= rule->selector_length) {
         return style_token_bloom_empty();
@@ -941,7 +908,7 @@ static bool style_rule_matcher_compound(const StyleRule *rule,
                                         const char **text, size_t *length)
 {
     if (rule == NULL || rule->selector == NULL) return false;
-    size_t start = style_rule_rightmost_compound(rule);
+    size_t start = rule->rightmost_compound_offset;
     if (start >= rule->selector_length) return false;
     const char *whole = rule->selector;
     size_t whole_length = rule->selector_length;
@@ -1025,7 +992,9 @@ static void style_rule_functional_ancestor_tokens(
 {
     const char *text = NULL;
     size_t length = 0;
-    if (!style_rule_matcher_compound(rule, &text, &length)) return;
+    if (rule->selector == NULL
+        || memchr(rule->selector, '(', rule->selector_length) == NULL
+        || !style_rule_matcher_compound(rule, &text, &length)) return;
     size_t at = 0;
     if (text[at] == '*') at++;
     else if (name_character(text[at]) || text[at] == '\\')
@@ -1054,14 +1023,9 @@ static void style_rule_functional_ancestor_tokens(
             while (at < length && name_character(text[at])) at++;
             StylePseudoKind kind = style_pseudo_kind(text + name, at - name);
             if (at >= length || text[at] != '(') continue;
-            int depth = 1;
-            size_t close = ++at;
-            while (close < length && depth != 0) {
-                if (text[close] == '(') depth++;
-                else if (text[close] == ')') depth--;
-                if (depth != 0) close++;
-            }
-            if (depth != 0) return;
+            size_t close = style_selector_block_close(text, length, at);
+            if (close == length) return;
+            at++;
             const char *option = text + at;
             size_t option_length = close - at;
             trim(&option, &option_length);
@@ -1237,7 +1201,7 @@ bool stylesheet_rules_subject_keys(const Stylesheet *sheet,
         const StyleRule *rule = &sheet->rules[indices[i]];
         uint32_t key = style_selector_compound_key_at(
             rule->selector, rule->selector_length,
-            style_rule_rightmost_compound(rule));
+            rule->rightmost_compound_offset);
         if (key == 0) return false;
         bool known = false;
         for (size_t k = 0; !known && k < *key_count; k++)
@@ -1248,8 +1212,6 @@ bool stylesheet_rules_subject_keys(const Stylesheet *sheet,
     }
     return true;
 }
-
-static size_t style_index_skip_block(const char *, size_t, size_t);
 
 /* Only recognize a whole attribute predicate, or a flat list of such
    alternatives. Never infer subject requirements from a negation, a
@@ -1271,7 +1233,7 @@ static uint8_t style_attribute_alternatives(const StyleRule *rule)
         if ((unsigned) ((name[0] | 32) - 'a') >= 26u
             || (unsigned) ((name[1] | 32) - 'a') >= 26u) return 0;
         bits |= style_attribute_bit(name);
-        p = style_index_skip_block(s, n, p);
+        p = style_selector_skip_block(s, n, p);
         if (s[p - 1] != ']') return 0;
         while (p < n && isspace((unsigned char) s[p])) p++;
         if (p == n) return bits;
@@ -1303,6 +1265,7 @@ static void stylesheet_prepare_rule_filters(Stylesheet *sheet,
     bool attributes_useful = false;
     uint8_t pseudo_bits = 0;
     for (size_t i = 0; i < sheet->count; i++) {
+        rule_index_checkpoint(i);
         bool dead = dead_bits != NULL
             ? ((dead_bits[i >> 3] >> (i & 7u)) & 1u) != 0
             : style_rule_is_dead_never_match(sheet, i);
@@ -1796,9 +1759,6 @@ const char *style_rule_fast_key(const StyleRule *rule)
    at the rule's prepared rightmost-compound offset, the split both the
    string matcher and the compiled program use. Nothing else reads this key:
    every other fast-key consumer still treats the rule as keyless. */
-static size_t style_index_skip_block(const char *text, size_t length,
-                                     size_t at);
-
 static const char *style_compound_index_key_ex(
     const char *text, size_t length, char *scratch, size_t capacity,
     SelectorType *type, size_t *key_length, bool allow_tag, bool allow_attr)
@@ -1844,7 +1804,7 @@ static const char *style_compound_index_key_ex(
             }
             at = end;
         } else if (ch == '[') {
-            size_t close = style_index_skip_block(text, length, at);
+            size_t close = style_selector_skip_block(text, length, at);
             if (close > length || close < at + 3u || text[close - 1] != ']')
                 return NULL;
             if (allow_attr && attr_key == NULL) {
@@ -1876,7 +1836,7 @@ static const char *style_compound_index_key_ex(
             if (end == at) return NULL;
             at = end;
             if (at < length && text[at] == '(') {
-                size_t close = style_index_skip_block(text, length, at);
+                size_t close = style_selector_skip_block(text, length, at);
                 if (close > length || text[close - 1] != ')') return NULL;
                 at = close;
             }
@@ -1929,31 +1889,6 @@ static const char *style_rule_index_derived_key(
         !rule->has_fast_key, true);
 }
 
-/* Past the string, bracket or parenthesis block opening at `at`. */
-static size_t style_index_skip_block(const char *text, size_t length,
-                                     size_t at)
-{
-    char open = text[at];
-    if (open == '"' || open == '\'') {
-        for (at++; at < length; at++) {
-            if (text[at] == '\\') at++;
-            else if (text[at] == open) return at + 1;
-        }
-        return length;
-    }
-    char close = open == '(' ? ')' : ']';
-    unsigned depth = 0;
-    for (; at < length; at++) {
-        char value = text[at];
-        if (value == '\\') at++;
-        else if (value == '"' || value == '\'')
-            at = style_index_skip_block(text, length, at) - 1;
-        else if (value == open) depth++;
-        else if (value == close && --depth == 0) return at + 1;
-    }
-    return length;
-}
-
 #define STYLE_RULE_INDEX_OPTION_LIMIT 16u
 typedef bool (*StyleRuleOptionVisit)(void *context, SelectorType type,
                                      const char *key, size_t length);
@@ -1972,7 +1907,7 @@ static size_t style_index_list_keys(const char *text, size_t at, size_t end,
             char value = text[item_end];
             item_end = value == '\\' ? item_end + 2
                 : value == '(' || value == '[' || value == '"'
-                  || value == '\'' ? style_index_skip_block(text, end, item_end)
+                  || value == '\'' ? style_selector_skip_block(text, end, item_end)
                 : item_end + 1;
         }
         if (item_end > end) item_end = end;
@@ -2020,7 +1955,7 @@ static size_t style_rule_index_option_keys(const StyleRule *rule,
             continue;
         }
         if (value == '"' || value == '\'' || value == '[' || value == '(') {
-            at = style_index_skip_block(text, length, at);
+            at = style_selector_skip_block(text, length, at);
             continue;
         }
         if (value != ':' || (at + 1 < length && text[at + 1] == ':')) {
@@ -2035,7 +1970,7 @@ static size_t style_rule_index_option_keys(const StyleRule *rule,
                  || (open - name == 5
                      && strncasecmp(text + name, "where", 5) == 0)))
             continue;
-        size_t close = style_index_skip_block(text, length, open);
+        size_t close = style_selector_skip_block(text, length, open);
         if (close > length || text[close - 1] != ')') return 0;
         at = close;
         size_t options = style_index_list_keys(text, open + 1, close - 1,
@@ -2179,8 +2114,6 @@ static void stylesheet_compact_storage(Stylesheet *sheet)
                  deferred_instruction_capacity);
     STYLE_SHRINK(generated_texts, generated_text_count,
                  generated_text_capacity);
-    STYLE_SHRINK(counter_operation_sets, counter_operation_set_count,
-                 counter_operation_set_capacity);
     STYLE_SHRINK(image_urls, image_url_count, image_url_capacity);
 #undef STYLE_SHRINK
 }
@@ -2248,6 +2181,18 @@ static bool style_rule_option_fill(void *context, SelectorType type,
     return file->failed;
 }
 
+/* Whether only elements in the adopting shadow trees can meet the rule: a
+   ::part() rule is for the trees inside those. */
+static bool style_rule_index_scoped(const Stylesheet *sheet,
+                                    const StyleRule *rule,
+                                    uint64_t shadow_only)
+{
+    return shadow_only != 0
+        && (style_adopted_source_bit(sheet, rule->order) & shadow_only) != 0
+        && !(sheet->scopes.part_rules
+             && style_selector_is_part(rule->selector, rule->selector_length));
+}
+
 /* Builds Stylesheet.rule_index_groups for a sheet with a shadow tree's
    <style>. Without it (none, too many rules, or a refused allocation)
    every rule keeps group 0, as before the groups. */
@@ -2277,6 +2222,10 @@ static void stylesheet_prepare_rule_groups(Stylesheet *sheet)
         if (shadow_only != 0
             && (style_adopted_source_bit(sheet, rule->order) & shadow_only)
                 != 0) continue;
+        /* A ::part() rule is for the trees inside its own. */
+        if (sheet->scopes.part_rules
+            && style_selector_is_part(rule->selector, rule->selector_length))
+            continue;
         groups[i] = (uint16_t) style_shadow_carrier_group(
             sheet, style_shadow_scope_carrier(sheet, rule->order));
         if (groups[i] != 0) grouped = true;
@@ -2410,15 +2359,14 @@ void stylesheet_prepare_rule_index(Stylesheet *sheet)
     uint8_t *dead_bits = budget_calloc(
         sheet->budget, (sheet->count + 7u) / 8u, 1u);
     for (size_t i = 0; i < sheet->count; i++) {
+        rule_index_checkpoint(i);
         const StyleRule *rule = &sheet->rules[i];
         if (style_rule_is_dead_never_match(sheet, i)) {
             if (dead_bits != NULL) dead_bits[i >> 3] |= (uint8_t) (1u << (i & 7u));
             skipped_dead++;
             continue;
         }
-        bool scoped = shadow_only != 0
-            && (style_adopted_source_bit(sheet, rule->order)
-                & shadow_only) != 0;
+        bool scoped = style_rule_index_scoped(sheet, rule, shadow_only);
         if (scoped) sheet->rule_index_scoped_split = true;
         bool tail = scoped || (groups != NULL && groups[i] != 0);
         SelectorType key_type = SELECTOR_TAG;
@@ -2519,14 +2467,14 @@ void stylesheet_prepare_rule_index(Stylesheet *sheet)
     int pass_limit = (sheet->rule_index_scoped_split || groups != NULL) ? 2 : 1;
     for (int pass = 0; pass < pass_limit; pass++) {
         for (size_t i = 0; i < sheet->count; i++) {
+            rule_index_checkpoint(i);
             bool dead = dead_bits != NULL
                 ? ((dead_bits[i >> 3] >> (i & 7u)) & 1u) != 0
                 : style_rule_is_dead_never_match(sheet, i);
             if (dead) continue;
             const StyleRule *rule = &sheet->rules[i];
             bool tail = (sheet->rule_index_scoped_split
-                         && (style_adopted_source_bit(sheet, rule->order)
-                             & shadow_only) != 0)
+                         && style_rule_index_scoped(sheet, rule, shadow_only))
                 || (groups != NULL && groups[i] != 0);
             if (pass == 1 && !tail) continue;
             SelectorType key_type = SELECTOR_TAG;

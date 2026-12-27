@@ -603,6 +603,7 @@ bool psp_media_resolved_stream_reusable(const PspMediaSession *media)
 
 static bool psp_media_create_playback_once(PspMediaSession *media,
                                            uint64_t audio_start_us,
+                                           size_t *working,
                                            char *error, size_t error_size)
 {
     /* Claim the existing packet allowance before the decoder's picture
@@ -624,7 +625,7 @@ static bool psp_media_create_playback_once(PspMediaSession *media,
             ? media_psp_swdec_backend_create_sources(
                 media->budget, &media->hls_source, hls_audio,
                 psp_swdec_component_api(&media->swdec),
-                &backend, error, error_size)
+                &backend, working, error, error_size)
             : media_psp_backend_create_sources(
                 media->budget, &media->hls_source, hls_audio,
                 &backend, error, error_size)
@@ -632,7 +633,7 @@ static bool psp_media_create_playback_once(PspMediaSession *media,
         ? media_psp_swdec_backend_create_split(
             media->budget, media->demux, media->audio_demux,
             psp_swdec_component_api(&media->swdec),
-            &backend, error, error_size)
+            &backend, working, error, error_size)
         : media->use_swdec && media->audio_only
         ? media_psp_swdec_backend_create_audio(
             media->budget, media->audio_demux,

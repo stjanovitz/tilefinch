@@ -747,7 +747,7 @@ void psp_focus_feedback_begin(TilefinchView *page_view, int action, uint64_t sta
     started_us += psp_focus_frame_settle_timed(engine);
     if (engine != NULL && !psp_focus_feedback_page_action(action)) {
         psp_focus_frame_moves++;
-        psp_focus_frame_settle_pending = true;
+        psp_focus_frame_settle_pending = psp_input_script_focus_hashes();
     }
     if (engine == NULL) {
         psp_focus_feedback.engine = NULL;
@@ -897,7 +897,7 @@ static void psp_focus_feedback_published(const uint16_t *frame, const PspUiState
            (unsigned long long) render->frame_tile_us);
     psp_focus_feedback.engine = NULL;
     /* After the elapsed time above was taken: hashing reads VRAM. */
-    psp_focus_frame_report(engine, "complete");
+    if (psp_input_script_focus_hashes()) psp_focus_frame_report(engine, "complete");
 }
 
 /* psp_media_track_menu_blit's GE blit: its cost, and on a changed source a

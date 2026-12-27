@@ -21,8 +21,9 @@
         for (size_t i = 0; i < layout.count; i++) {
             const DrawCommand *command = &layout.commands[i];
             size_t slot = 0;
+            /* The opaque border covers what lies under it. */
             gradient |= draw_command_fill_gradient(command, &slot)
-                && command->width == 80 && command->height == 30;
+                && command->width == 78 && command->height == 28;
             rounded_border |= command->type == DRAW_STROKE_RECT
                 && command->width == 80 && command->height == 30
                 && command->radius == 4;
@@ -97,7 +98,7 @@
     CHECK(max_content_style.has_width && max_content_style.width_max_content
           && empty_clip_style.clip_rect_empty && empty_clip_style.hidden
           && zero_scale_style.transform_scale_q14 == 0
-          && zero_scale_style.hidden
+          && zero_scale_style.transform_hides
           && border_none_style.border.bottom == 0);
     CHECK(layout_build(&collapsed_layout, &budget, &collapsed_document,
                        &collapsed_sheet, NULL, NULL, 480));
@@ -131,7 +132,7 @@
           && flattened_b_box->x == flattened_a_box->x + 34
           && flattened_c_box->x == flattened_b_box->x + 44
           && layout_box_for_node(&collapsed_layout, empty_clip) == NULL
-          && layout_box_for_node(&collapsed_layout, zero_scale) == NULL
+          && layout_box_for_node(&collapsed_layout, zero_scale) != NULL
           && collapsed_layout.performance
                  .intrinsic_paired_text_measurements > 0);
     layout_destroy(&collapsed_layout);
@@ -835,14 +836,9 @@
     CHECK(budget.current == 0);
 
     puts("test: multi-layer background shorthand keeps the base image layer");
-    /* A representative signup banner has two comma-separated url layers with
-       the fill color in the final layer.  The engine paints one background-image
-       slot, so it keeps the bottommost (last) url layer -- the wide scene the
-       author positions "-970px" -- not the small "left top" overlay, and it
-       reads that layer's own position, repeat, and the final color.  The
-       media rule (single-quoted url, lone negative-length position) must win
-       at this viewport so the position resolves to -970px, not the base
-       rule's unparseable "center right". */
+    /* Two pictures, each with its own place, over the color of the last
+       layer. The rule of the media query wins; a lone length leaves the
+       other axis centered. */
     static const char multilayer_bg_page[] =
         "<!doctype html><style>body{margin:0}"
         ".infobar.listingsignupbar{background:"
@@ -870,16 +866,21 @@
           && signupbar_style.background == 0xfefbda
           && signupbar_style.background_image != NULL
           && strcmp(signupbar_style.background_image,
-                    "../listingsignupbar-orbit-1.png") == 0
-          && signupbar_style.background_position_x == -970
-          && signupbar_style.background_position_y == 0
-          && (signupbar_style.background_size_flags
-              & STYLE_BACKGROUND_POSITION_PIXELS)
-          && (signupbar_style.background_size_flags
-              & STYLE_BACKGROUND_NO_REPEAT_X)
-          && (signupbar_style.background_size_flags
-              & STYLE_BACKGROUND_NO_REPEAT_Y)
-          && signupbar_style.background_fit == 0);
+                    "../listingsignupbar-orbit-1.png") == 0);
+    const StylePaintStack *signupbar_paint = stylesheet_paint_stack(
+        &multilayer_bg_sheet,
+        computed_style_paint_stack_id(&signupbar_style));
+    CHECK(signupbar_paint != NULL && signupbar_paint->backgrounds.count == 2);
+    const StylePaintLayer *signupbar_layer =
+        style_paint_layer(&signupbar_paint->backgrounds, 1);
+    CHECK(strcmp(signupbar_layer->image, "../listingsignupbar-orbit-1.png")
+              == 0
+          && signupbar_layer->position_x == -970
+          && signupbar_layer->position_y == 50
+          && signupbar_layer->position_edges == STYLE_PAINT_POSITION_X_PIXELS
+          && signupbar_layer->flags == (STYLE_BACKGROUND_NO_REPEAT_X
+                                        | STYLE_BACKGROUND_NO_REPEAT_Y)
+          && signupbar_layer->fit == 0);
     stylesheet_destroy(&multilayer_bg_sheet);
     document_destroy(&multilayer_bg_document);
     CHECK(budget.current == 0);
@@ -888,11 +889,8 @@
     /* An unparseable `background` falls back to a background the SAME
        declaration block already set -- old.reddit's "BECOME A REDDITOR"
        button ships exactly that chain in one block -- but must NOT reach
-       across rules.  "Unparseable" here means "this engine could not parse
-       it", which is a larger set than "invalid CSS": mastodon's media pills
-       use the valid relative-colour form `rgb(from #000 r g b/65%)`, and
-       letting that reach across rules resurrected a light UA button
-       background and repainted the dark "Hide" pill opaque white. */
+       across rules. A relative color is a color: the later rule wins with
+       it. */
     static const char invalid_fallback_page[] =
         "<!doctype html><style>body{margin:0}"
         ".primary-button{background:#ff9770;"
@@ -900,9 +898,7 @@
         ".exotic{background:#336699;"
         "background:radial-gradient(circle,#fff,#000)}"
         ".ghosted{background:#123456;background:var(--not-defined)}"
-        /* Cross-rule: the unparseable value must still clear, exactly as it
-           did before the in-block fallback existed, so the cascade under it
-           is unaffected.  This is the mastodon media-pill shape. */
+        /* Cross-rule: a relative color replaces the earlier background. */
         ".pill{background:#c0c0c0}"
         ".pill.pill-skin{background:rgb(from #000 r g b/65%)}"
         ".framed{border:2px solid #112233}"
@@ -941,9 +937,9 @@
           && fallback_primary_gradient != NULL
           && fallback_primary_gradient->stop_count == 2
           && fallback_primary_gradient->angle == 180
-          && fallback_primary_gradient->stop_argb[0]
+          && fallback_primary_gradient->stops[0].argb
              == 0xffff9770u
-          && fallback_primary_gradient->stop_argb[1]
+          && fallback_primary_gradient->stops[1].argb
              == 0xffff7d4du);
     ComputedStyle fallback_exotic_style = style_for_node(
         &invalid_fallback_sheet,
@@ -968,7 +964,9 @@
     ComputedStyle fallback_pill_style = style_for_node(
         &invalid_fallback_sheet,
         find_id(invalid_fallback_root, "fallback-pill"), NULL);
-    CHECK(!fallback_pill_style.has_background);
+    CHECK(fallback_pill_style.has_background
+          && fallback_pill_style.background == 0
+          && fallback_pill_style.background_alpha == 166);
     ComputedStyle fallback_framed_style = style_for_node(
         &invalid_fallback_sheet,
         find_id(invalid_fallback_root, "fallback-framed"), NULL);
@@ -992,7 +990,8 @@
     ComputedStyle fallback_tracked_style = style_for_node(
         &invalid_fallback_sheet,
         find_id(invalid_fallback_root, "fallback-tracked"), NULL);
-    CHECK(computed_style_grid_column_count(&fallback_tracked_style) == 0);
+    CHECK(stylesheet_grid_track_count(
+              &invalid_fallback_sheet, &fallback_tracked_style, false) == 0);
     stylesheet_destroy(&invalid_fallback_sheet);
     document_destroy(&invalid_fallback_document);
     CHECK(budget.current == 0);

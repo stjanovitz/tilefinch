@@ -106,26 +106,26 @@ def main() -> int:
             width, height, pixels = read_png(
                 args.source, allow_mismatch=args.accept_mislabeled_input
             )
-            write_png_rgb(temporary, width, height, pixels)
             decoder = "builtin-png"
         elif actual == "ppm":
             width, height, pixels = read_ppm(
                 args.source, allow_mismatch=args.accept_mislabeled_input
             )
-            write_png_rgb(temporary, width, height, pixels)
             decoder = "builtin-ppm"
         else:
             decoder = decode_jpeg(args.source, temporary)
+            width, height, pixels = read_png(temporary)
 
-        width, height, pixels = read_png(temporary)
         if (width, height) != (args.width, args.height):
             raise ValueError(
                 f"normalized frame is {width}x{height}, expected "
                 f"{args.width}x{args.height}"
             )
-        # Re-encode decoder output so every accepted artifact has one simple,
-        # non-interlaced RGB representation regardless of the host backend.
+        # Validate the actual file being published, not an intermediate encode.
         write_png_rgb(temporary, width, height, pixels)
+        if read_png(temporary, expected_width=width, expected_height=height,
+                    required_color=2)[2] != pixels:
+            raise ValueError("normalized PNG pixels differ from the source")
         os.replace(temporary, args.output)
         temporary = None
         print(

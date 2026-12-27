@@ -14,13 +14,20 @@ static void replacement_abort(void *opaque)
 
 static void replacement_commit(void *opaque)
 {
-    (void) opaque;
+    CandidateHookProbe *probe = opaque;
+    probe->replacement_commit_calls++;
 }
 
 static bool replacing_prepare(void *opaque,
                               NavigationSession *candidate)
 {
-    (void) candidate;
+    /* A staged presentation can publish damage before shell admission fails. */
+    candidate->relayout_damage_valid = true;
+    candidate->relayout_damage_left = 0;
+    candidate->relayout_damage_top = 0;
+    candidate->relayout_damage_right = 480;
+    candidate->relayout_damage_bottom = 272;
+    navigation_publish_layout(candidate);
     CandidateHookProbe *probe = opaque;
     return navigation_set_candidate_commit_hooks(
                probe->navigation, replacement_prepare,
@@ -36,7 +43,8 @@ static void original_abort(void *opaque)
 
 static void original_commit(void *opaque)
 {
-    (void) opaque;
+    CandidateHookProbe *probe = opaque;
+    probe->original_commit_calls++;
 }
 
 /* navigation_commit_document runs in phases separated by named
@@ -169,6 +177,80 @@ static bool test_commit_phase_refusals_keep_incumbent(void)
     return ok;
 }
 
+static bool unload_prepared_page(void *opaque, NavigationSession *candidate)
+{
+    (void) opaque;
+    candidate->page.loaded = false;
+    return true;
+}
+
+static bool cancel_prepared_page(void *opaque, NavigationSession *candidate)
+{
+    (void) opaque;
+    navigation_cancel(candidate, candidate->generation);
+    return true;
+}
+
+static bool switch_next_hooks(void *opaque, NavigationSession *candidate)
+{
+    (void) candidate;
+    CandidateHookProbe *probe = opaque;
+    return navigation_set_replacement_mode(probe->navigation,
+               NAVIGATION_REPLACEMENT_LOW_MEMORY)
+        && navigation_set_candidate_commit_hooks(probe->navigation,
+               replacement_prepare, replacement_abort, replacement_commit, probe);
+}
+
+static bool test_unloaded_candidate_cannot_publish(void)
+{
+    Budget budget;
+    budget_init(&budget, 16 * MIB);
+    if (!budget_install_lexbor(&budget)) return false;
+    NavigationSession navigation = {0};
+    CandidateHookProbe probe = {.navigation = &navigation};
+    bool ok = navigation_init(&navigation, &budget, 4)
+        && prior_page(&navigation) && navigation_set_scroll(&navigation, 51)
+        && navigation_set_candidate_commit_hooks(&navigation, unload_prepared_page,
+               original_abort, original_commit, &probe);
+    lxb_html_document_t *original = navigation.page.document.html;
+    for (size_t attempt = 0; ok && attempt < 3; attempt++) {
+        bool streamed = attempt != 0;
+        if (attempt == 2 && !navigation_set_candidate_commit_hooks(&navigation,
+                cancel_prepared_page, original_abort, original_commit, &probe)) {
+            ok = false;
+            break;
+        }
+        if (streamed && !replay_begin()) { ok = false; break; }
+        uint64_t generation = navigation_begin(&navigation);
+        static const char html[] = "<title>New</title><p>candidate";
+        bool committed = streamed
+            ? navigation_load_url(&navigation, generation, "https://stream.test/document",
+                                  4096, 1000, 480, NULL, NULL, true)
+            : navigation_commit_html(&navigation, generation, "https://candidate.test/",
+                                     html, sizeof(html) - 1, 480, NULL, NULL, true);
+        if (streamed) fetch_trace_end();
+        ok = !committed && probe.original_abort_calls == attempt + 1
+            && navigation.page.loaded && navigation.page.document.html == original
+            && navigation.history_count == 1 && navigation_current(&navigation)
+            && navigation_current(&navigation)->scroll_y == 51
+            && incumbent_is_renderable(&navigation);
+    }
+    /* Retry on the surviving page. Installing new hooks during preparation
+       must not switch the current commit, or be lost on promotion. */
+    bool replay = ok && replay_begin();
+    ok = replay && navigation_set_candidate_commit_hooks(&navigation,
+        switch_next_hooks, original_abort, original_commit, &probe)
+        && navigation_load_url(&navigation, navigation_begin(&navigation),
+               "https://stream.test/document", 4096, 1000, 480, NULL, NULL, true)
+        && navigation.page.loaded && navigation.history_count == 2
+        && navigation.replacement_mode == NAVIGATION_REPLACEMENT_LOW_MEMORY
+        && navigation.candidate_hooks.prepare == replacement_prepare
+        && probe.original_commit_calls == 1 && probe.replacement_commit_calls == 0;
+    if (replay) fetch_trace_end();
+    navigation_destroy(&navigation);
+    return budget_uninstall_lexbor(&budget) && budget.current == 0 && ok;
+}
+
 static bool test_candidate_hook_set_is_transactional(void)
 {
     Budget budget;
@@ -183,11 +265,18 @@ static bool test_candidate_hook_set_is_transactional(void)
                original_commit, &probe);
     static const char candidate[] =
         "<!doctype html><title>Rejected hook candidate</title><p>new";
+    const size_t published = navigation.incremental_relayouts;
+    navigation.owed_damage[2] = 7;
+    navigation.owed_damage[3] = 12;
+    navigation.owed_layout_damage = false;
     uint64_t generation = ok ? navigation_begin(&navigation) : 0;
     ok = ok && !navigation_commit_html(
         &navigation, generation, "https://candidate.test/", candidate,
         sizeof(candidate) - 1, 480, NULL, NULL, true);
     ok = ok && probe.original_abort_calls == 1
+        && navigation.incremental_relayouts == published
+        && navigation.owed_damage[2] == 7 && navigation.owed_damage[3] == 12
+        && !navigation.owed_layout_damage
         && probe.replacement_abort_calls == 0
         && navigation.page.loaded
         && strcmp(navigation.page.document.title, "Prior") == 0;
@@ -195,7 +284,7 @@ static bool test_candidate_hook_set_is_transactional(void)
        swapping live hooks from inside it cannot redirect rollback. */
     ok = ok && navigation_set_candidate_commit_hooks(
         &navigation, replacement_prepare, original_abort, original_commit, &probe);
-    navigation.candidate_graph_prepare = replacing_prepare;
+    navigation.candidate_hooks.restore = replacing_prepare;
     generation = ok ? navigation_begin(&navigation) : 0;
     ok = ok && !navigation_commit_html(&navigation, generation,
         "https://candidate.test/", candidate, sizeof(candidate) - 1,
@@ -780,11 +869,11 @@ static bool test_late_script_oom_frees_queued_frame_messages(void)
     bool primed = committed
         && navigation_advance_runtime(&navigation, 2, 4)
         && navigation.page.runtime != NULL;
-    NavigationFrame *frame = &navigation.page.frames[0];
-    bool child_ready = primed && document_parse(
+    NavigationFrame *frame = primed ? navigation_test_add_frame(&navigation)
+                                    : NULL;
+    bool child_ready = frame != NULL && document_parse(
         &frame->document, &budget, child_html, sizeof(child_html) - 1u, 8u);
     if (child_ready) {
-        navigation.page.frame_count = 1u;
         lxb_dom_node_t *anchor = test_find_id(
             lxb_dom_interface_node(navigation.page.document.html),
             "message-anchor");
@@ -912,7 +1001,7 @@ static bool frame_oom_layout_has_text(const NavigationSession *navigation,
 static bool frame_oom_records_released(const NavigationSession *navigation)
 {
     for (size_t i = 0; i < navigation->page.frame_count; i++) {
-        const NavigationFrame *frame = &navigation->page.frames[i];
+        const NavigationFrame *frame = navigation->page.frames[i];
         if (!frame->retired || frame->fetch_pending || frame->loaded
             || frame->runtime != NULL || frame->document.html != NULL)
             return false;
@@ -976,8 +1065,8 @@ static bool frame_oom_next_page_starts_frames(NavigationSession *navigation)
     return committed && navigation->page.runtime != NULL
         && navigation->frames_discovered == discovered + 1u
         && navigation->page.frame_count == 1u
-        && !navigation->page.frames[0].retired
-        && navigation->page.frames[0].parent_runtime
+        && !navigation->page.frames[0]->retired
+        && navigation->page.frames[0]->parent_runtime
                == navigation->page.runtime;
 }
 
@@ -1049,18 +1138,18 @@ static bool test_frame_window_setup_oom_commits_top_document(void)
 static bool test_frame_error_event_oom_commits_top_document(void)
 {
     /* The unit fetch backend cannot start a frame fetch, so discovery
-       dispatches an error event at the first iframe while setting it up; its
+       dispatches a load event at the first iframe while setting it up; its
        listener exhausts the realm. The second iframe must not start after
        the realm is retired. */
     static const char html[] =
         "<!doctype html><title>Frame error OOM</title><body><main>"
         "<h1>Survivor heading</h1><p>The top document commits and paints "
-        "although a frame error listener ran its realm out of memory."
+        "although a frame load listener ran its realm out of memory."
         "</p></main>"
         "<iframe id=victim src='https://frame-oom.test/a.html'></iframe>"
         "<iframe id=later src='https://frame-oom.test/b.html'></iframe>"
         "<script>" FRAME_OOM_EXHAUST_JS
-        "document.getElementById('victim').addEventListener('error',"
+        "document.getElementById('victim').addEventListener('load',"
         "()=>exhaust())</script></body>";
     Budget budget;
     bool lexbor_installed = false;
@@ -1170,8 +1259,8 @@ static bool frame_completion_oom_commit(NavigationSession *navigation,
                length, 480, NULL, NULL, true)
         && navigation->page.runtime != NULL
         && navigation->page.frame_count == 1u
-        && !navigation->page.frames[0].retired
-        && !navigation->page.frames[0].fetch_pending
+        && !navigation->page.frames[0]->retired
+        && !navigation->page.frames[0]->fetch_pending
         && (arm_js == NULL
             || script_runtime_evaluate_diagnostic(
                    navigation->page.runtime, arm_js, "frame-oom-test",
@@ -1183,21 +1272,25 @@ static const char frame_completion_child_html[] =
 
 /* Script retirement leaves the page scheduler and static content alive.
    An unclaimed response must not occupy a scheduler slot until navigation. */
-static bool test_frame_retirement_with_unclaimed_response(void)
+static bool frame_finish_unclaimed_response(bool consume)
 {
     static const char html[] =
         "<!doctype html><body><p>Survivor</p>"
-        "<iframe src='/loaded'></iframe><iframe src='/waiting'></iframe>";
+        "<iframe src='/loaded'></iframe><iframe src='/page'></iframe>";
     Budget budget;
     NavigationSession nav = {0};
     bool installed = false;
     bool ready = frame_oom_session_init(&budget, &nav, &installed);
-    NavigationFrame *loaded = &nav.page.frames[0];
-    NavigationFrame *waiting = &nav.page.frames[1];
     bool ok = ready && navigation_commit_html(
-        &nav, navigation_begin(&nav), "https://frame-oom.test/", html,
+        &nav, navigation_begin(&nav), "https://async-engine.test/", html,
         sizeof(html) - 1u, 480, NULL, NULL, true)
         && nav.page.frame_count == 2u && nav.page.runtime != NULL;
+    if (!ok) {
+        (void) frame_oom_session_clean(&budget, &nav, ready, installed);
+        return false;
+    }
+    NavigationFrame *loaded = nav.page.frames[0];
+    NavigationFrame *waiting = nav.page.frames[1];
     if (ok) nav.images = &nav.page.images;
     ok = ok && navigation_test_complete_frame(
             &nav, loaded, 200, frame_completion_child_html,
@@ -1207,12 +1300,28 @@ static bool test_frame_retirement_with_unclaimed_response(void)
     FetchScheduler *scheduler = nav.page.resource_scheduler;
     const FetchRequest request = {.method = "GET"};
     uint64_t id = 0;
-    if (ok && scheduler != NULL) {
-        fetch_inject_failure_once(FETCH_INJECT_CANCELLED);
+    char error[128] = {0};
+    bool replay = consume && fetch_trace_replay_begin(
+        TILEFINCH_TEST_SOURCE_DIR "/tests/fixtures/http-browser-engine-async", error, sizeof(error));
+    if (ok && scheduler != NULL && (!consume || replay)) {
+        if (!consume) fetch_inject_failure_once(FETCH_INJECT_CANCELLED);
         id = fetch_scheduler_enqueue(scheduler, waiting->url, &request, 1024, 100);
         fetch_inject_failure_once(FETCH_INJECT_NONE);
         waiting->fetch_request_id = id;
         waiting->fetch_pending = id != 0;
+    }
+    if (consume) {
+        /* A successfully delivered document keeps its frame but no longer
+           owns a transport request. */
+        for (int i = 0; id && waiting->fetch_pending && i < 8; ++i)
+            if (!navigation_advance_runtime(&nav, 16, 4)) break;
+        if (replay) fetch_trace_end();
+        bool cleared = id && waiting->loaded && !waiting->fetch_pending && !waiting->fetch_request_id
+            && !fetch_scheduler_request_complete(scheduler, id);
+        if (!cleared) fprintf(stderr, "frame completion: loaded=%d pending=%d id=%llu\n",
+            waiting->loaded, waiting->fetch_pending, (unsigned long long)waiting->fetch_request_id);
+        navigation_cancel_network_work(&nav, "stop after frame");
+        return frame_oom_session_clean(&budget, &nav, ready, installed) && cleared;
     }
     bool queued = ok && fetch_scheduler_request_complete(scheduler, id);
     if (queued) {
@@ -1236,8 +1345,13 @@ static bool test_frame_retirement_with_unclaimed_response(void)
     return released && kept && clean;
 }
 
-/* A refused fifth frame is not a failed network request. The same
-   source can start once an earlier element frees a slot. */
+static bool test_frame_retirement_with_unclaimed_response(void)
+{
+    return frame_finish_unclaimed_response(false) && frame_finish_unclaimed_response(true);
+}
+
+/* A fifth frame the page has no memory for is not a failed network
+   request. The same source can start once an earlier element is gone. */
 static bool test_frame_source_waits_for_slot(void)
 {
     static const char html[] =
@@ -1250,10 +1364,19 @@ static bool test_frame_source_waits_for_slot(void)
     bool installed = false;
     bool ready = frame_oom_session_init(&budget, &nav, &installed);
     ScriptResult result = {0};
+    /* With the memory for it, all five start. */
     bool ok = ready && navigation_commit_html(
         &nav, navigation_begin(&nav), "https://frame-oom.test/", html,
         sizeof(html) - 1u, 480, NULL, NULL, true)
-        && nav.page.frame_count == NAVIGATION_FRAME_LIMIT
+        && nav.page.frame_count == 5u;
+    size_t kept_free = NAVIGATION_FRAME_ADMISSION_BYTES - 64u * 1024u;
+    void *ballast = budget_malloc(&budget, budget_remaining(&budget)
+                                  - kept_free);
+    nav.frames_discovered = 0;
+    ok = ok && ballast != NULL && navigation_commit_html(
+        &nav, navigation_begin(&nav), "https://frame-oom.test/", html,
+        sizeof(html) - 1u, 480, NULL, NULL, true)
+        && nav.page.frame_count == NAVIGATION_FRAME_UNASKED
         && nav.frames_discovered == 5u
         && script_runtime_evaluate_diagnostic(nav.page.runtime,
             "document.getElementById('statusline').textContent='busy'",
@@ -1264,13 +1387,14 @@ static bool test_frame_source_waits_for_slot(void)
             "document.getElementById('first').remove()", "frame-wait", &result)
         && navigation_advance_runtime(&nav, 16, 4)
         && navigation_advance_runtime(&nav, 16, 4)
-        && !nav.page.frames[0].retired
-        && !strcmp(nav.page.frames[0].url, "https://frame-oom.test/waiting")
+        && !nav.page.frames[0]->retired
+        && !strcmp(nav.page.frames[0]->url, "https://frame-oom.test/waiting")
         && nav.frames_discovered == 6u;
     if (!ok)
         fprintf(stderr, "frame wait: count=%zu failed=%zu attempts=%zu retired=%d\n",
                 nav.page.frame_count, nav.frames_failed, nav.frames_discovered,
-                nav.page.frames[0].retired);
+                nav.page.frames[0]->retired);
+    budget_free(&budget, ballast);
     return frame_oom_session_clean(&budget, &nav, ready, installed) && ok;
 }
 
@@ -1285,11 +1409,15 @@ static bool test_frame_source_lifetime(void)
     NavigationSession nav = {0};
     bool installed = false;
     bool ready = frame_oom_session_init(&budget, &nav, &installed);
-    NavigationFrame *frame = &nav.page.frames[0];
     ScriptResult result = {0};
     bool ok = ready && frame_completion_oom_commit(&nav, html, sizeof(html) - 1u,
         "var f=document.getElementById('child'),"
         "line=document.getElementById('statusline')");
+    if (!ok) {
+        (void) frame_oom_session_clean(&budget, &nav, ready, installed);
+        return false;
+    }
+    NavigationFrame *frame = nav.page.frames[0];
     if (ok) nav.images = &nav.page.images;
     ok = ok && navigation_test_complete_frame(&nav, frame, 200,
         frame_completion_child_html, sizeof(frame_completion_child_html) - 1u);
@@ -1316,15 +1444,15 @@ static bool test_frame_source_lifetime(void)
         "f.src='/missing'", "frame-source", &result)
         && navigation_advance_runtime(&nav, 16, 4) && !frame->retired
         && script_runtime_evaluate_diagnostic(nav.page.runtime,
-            "var errors=0;f.onerror=()=>{line.textContent=String(++errors)}",
+            "var loads=0;f.onload=()=>{line.textContent=String(++loads)}",
             "frame-source", &result)
-        && navigation_test_complete_frame(&nav, frame, 404, "", 0);
+        && navigation_test_complete_frame(&nav, frame, 0, "", 0);
     size_t attempts = nav.frames_discovered;
     bool quiet = failed && navigation_advance_runtime(&nav, 16, 4)
         && navigation_advance_runtime(&nav, 16, 4)
         && frame->retired && nav.frames_discovered == attempts
         && script_runtime_evaluate_diagnostic(nav.page.runtime,
-            "if(errors!==1)throw Error('error count')", "frame-source", &result);
+            "if(loads!==1)throw Error('load count')", "frame-source", &result);
     bool retry = quiet && script_runtime_evaluate_diagnostic(nav.page.runtime,
         "f.src='/missing'", "frame-source", &result)
         && navigation_advance_runtime(&nav, 16, 4)
@@ -1361,7 +1489,7 @@ static bool test_remote_frame_local_replacement(void)
         bool ok = ready && frame_completion_oom_commit(
             &navigation, html, sizeof(html) - 1u, NULL)
             && navigation_test_complete_frame(
-                &navigation, &navigation.page.frames[0], 200,
+                &navigation, navigation.page.frames[0], 200,
                 frame_completion_child_html,
                 sizeof(frame_completion_child_html) - 1u);
         ScriptResult probe = {0};
@@ -1369,7 +1497,7 @@ static bool test_remote_frame_local_replacement(void)
            from both old realms. They must not outlive the local replacement. */
         if (variant == 0u) {
             ok = ok && script_runtime_evaluate_diagnostic(
-                navigation.page.frames[0].runtime,
+                navigation.page.frames[0]->runtime,
                 "var child=document.createElement('iframe');"
                 "child.src='https://frame-oom.test/nested';"
                 "document.body.appendChild(child);",
@@ -1377,21 +1505,21 @@ static bool test_remote_frame_local_replacement(void)
                 && navigation_advance_runtime(&navigation, 16, 4)
                 && navigation.page.frame_count == 2u
                 && navigation_test_complete_frame(
-                    &navigation, &navigation.page.frames[1], 200,
+                    &navigation, navigation.page.frames[1], 200,
                     frame_completion_child_html,
                     sizeof(frame_completion_child_html) - 1u)
                 && script_runtime_evaluate_diagnostic(
-                    navigation.page.frames[1].runtime,
+                    navigation.page.frames[1]->runtime,
                     "parent.postMessage('old descendant','*');",
                     "frame-local-test", &probe);
         }
         ok = ok && script_runtime_evaluate_diagnostic(
-            navigation.page.frames[0].runtime,
+            navigation.page.frames[0]->runtime,
             "parent.postMessage('old remote','*');",
             "frame-local-test", &probe)
             && navigation.page.message_count != 0u;
         size_t discovered = navigation.frames_discovered;
-        uint64_t old_generation = navigation.page.frames[0].lifecycle_generation;
+        uint64_t old_generation = navigation.page.frames[0]->lifecycle_generation;
         char script[512];
         snprintf(script, sizeof(script),
             "var f=document.getElementById('victim');%s"
@@ -1399,15 +1527,18 @@ static bool test_remote_frame_local_replacement(void)
         ok = ok && script_runtime_evaluate_diagnostic(
             navigation.page.runtime, script, "frame-local-test", &probe)
             && navigation_advance_runtime(&navigation, 16, 4);
-        bool retired = ok && navigation.page.frames[0].retired
-            && navigation.page.frames[0].runtime == NULL
-            && !navigation.page.frames[0].loaded
-            && !navigation.page.frames[0].fetch_pending
-            && navigation.frames_discovered == discovered
+        /* srcdoc and blob: text loads in the old frame's place, and needs
+           no realm; the others leave a blank document. */
+        bool has_text = variant == 0u || variant == 4u;
+        const NavigationFrame *left = navigation.page.frames[0];
+        bool retired = ok && left->runtime == NULL && !left->fetch_pending
+            && left->loaded == has_text && left->local == has_text
+            && left->retired == !has_text
+            && navigation.frames_discovered == discovered + has_text
             && navigation.page.message_count == 0u;
         if (variant == 0u)
-            retired = retired && navigation.page.frames[1].retired
-                && navigation.page.frames[1].runtime == NULL;
+            retired = retired && navigation.page.frames[1]->retired
+                && navigation.page.frames[1]->runtime == NULL;
         bool local = ok && script_runtime_evaluate_diagnostic(
             navigation.page.runtime,
             "if(f.contentWindow.replacementMarker!=='kept')"
@@ -1419,14 +1550,14 @@ static bool test_remote_frame_local_replacement(void)
             "f.src='https://frame-oom.test/new';",
             "frame-local-test", &probe)
             && navigation_advance_runtime(&navigation, 16, 4)
-            && !navigation.page.frames[0].retired
-            && navigation.page.frames[0].lifecycle_generation > old_generation
+            && !navigation.page.frames[0]->retired
+            && navigation.page.frames[0]->lifecycle_generation > old_generation
             && navigation_test_complete_frame(
-                &navigation, &navigation.page.frames[0], 200,
+                &navigation, navigation.page.frames[0], 200,
                 frame_completion_child_html,
                 sizeof(frame_completion_child_html) - 1u)
-            && navigation.page.frames[0].loaded
-            && navigation.page.frames[0].runtime != NULL;
+            && navigation.page.frames[0]->loaded
+            && navigation.page.frames[0]->runtime != NULL;
         bool clean = frame_oom_session_clean(
             &budget, &navigation, ready, installed);
         if (!retired || !local || !restarted || !clean) {
@@ -1438,6 +1569,266 @@ static bool test_remote_frame_local_replacement(void)
     }
     return all_ok;
 }
+
+/* Advances the page, then runs an assertion that throws when it fails. */
+static bool frame_memory_check(NavigationSession *nav, unsigned turns,
+                               const char *assertion)
+{
+    ScriptResult result = {0};
+    for (unsigned i = 0; i < turns; i++)
+        if (!navigation_advance_runtime(nav, 16, 4)) return false;
+    bool ok = script_runtime_evaluate_diagnostic(
+        nav->page.runtime, assertion, "frame-memory", &result);
+    if (!ok)
+        fprintf(stderr, "frame from memory: %s; page: %s; frames=%zu\n",
+                result.error, nav->page.script_result.error,
+                nav->page.frame_count);
+    return ok;
+}
+
+/* Documents the page makes itself: each kind loads once, runs its scripts,
+   and has the origin its source gives it. */
+static bool test_frames_from_memory(void)
+{
+#define TELL(name) "<script>parent.postMessage('" name "|'+origin+'|'+location.href.split(',')[0].split('/')[0],'*')<\\/script>"
+#define TELL_ATTRIBUTE(name) "<script>parent.postMessage('" name "|'+origin+'|'+location.href.split(',')[0].split('/')[0],'*')</script>"
+    static const char html[] =
+        "<!doctype html><body><script>var got=[],loads=[];"
+        "onmessage=e=>got.push(e.data+(e.origin===origin?'':'|'+e.origin));"
+        "</script>"
+        "<iframe id=a srcdoc=\"" TELL_ATTRIBUTE("doc") "\"></iframe>"
+        "<iframe id=b sandbox srcdoc=\"" TELL_ATTRIBUTE("quiet") "\"></iframe>"
+        "<iframe id=c sandbox=allow-scripts srcdoc=\""
+        TELL_ATTRIBUTE("boxed") "<script>{let n=document.createElement("
+        "'iframe');n.srcdoc='<script>top.postMessage(`nested|`+origin,`*`)"
+        "</scr'+'ipt>';document.documentElement.append(n)}</script>"
+        "\"></iframe>"
+        "<iframe id=d src=\"data:text/html," TELL_ATTRIBUTE("data")
+        "\"></iframe><iframe id=e></iframe><iframe id=f></iframe>"
+        "<iframe id=g></iframe><script>"
+        "for(const f of document.querySelectorAll('iframe'))"
+        "f.addEventListener('load',()=>loads.push(f.id));"
+        "e.contentDocument.open();e.contentDocument.write(\""
+        TELL("written") "\");e.contentDocument.close();"
+        "f.src=URL.createObjectURL(new Blob([\"" TELL("blob") "\"],"
+        "{type:'text/html'}));"
+        "g.contentDocument.body.textContent='put in';"
+        "</script></body>";
+#undef TELL
+#undef TELL_ATTRIBUTE
+    Budget budget;
+    NavigationSession nav = {0};
+    bool installed = false;
+    bool ready = frame_oom_session_init(&budget, &nav, &installed);
+    budget.limit = 40 * MIB;
+    bool ok = ready && navigation_commit_html(
+        &nav, navigation_begin(&nav), "https://frame-oom.test/", html,
+        sizeof(html) - 1u, 480, NULL, NULL, true)
+        && frame_memory_check(&nav, 24,
+            "{const want=['blob|https://frame-oom.test|blob:https:',"
+            "'boxed|null|about:srcdoc|null','data|null|data:text|null',"
+            "'doc|https://frame-oom.test|about:srcdoc','nested|null|null',"
+            "'written|https://frame-oom.test|https:'].join();"
+            "if(got.sort().join()!==want)throw Error(got.join());"
+            "if(new Set(loads).size!==loads.length"
+            "||!['a','b','c','d','e','f'].every(x=>loads.includes(x)))"
+            "throw Error('loads '+loads);"
+            "if(a.contentDocument.URL!=='about:srcdoc'||c.contentDocument"
+            "||d.contentDocument)throw Error('reach')}");
+    /* A document without script draws without a realm. */
+    size_t still = 0;
+    for (size_t i = 0; ok && i < nav.page.frame_count; i++)
+        still += nav.page.frames[i]->loaded
+            && nav.page.frames[i]->runtime == NULL;
+    if (ok && still != 2u) {
+        fprintf(stderr, "frame from memory: %zu without realm\n", still);
+        ok = false;
+    }
+    return frame_oom_session_clean(&budget, &nav, ready, installed) && ok;
+}
+
+/* The page's policy holds in every document it makes, and decides which
+   addresses a frame may load. */
+static bool test_frames_from_memory_policy(void)
+{
+#define PAIR(name) "<script nonce=n>parent.postMessage('" name "','*')<\\/script><script>parent.postMessage('" name " bare','*')<\\/script>"
+    static const char html[] =
+        "<!doctype html><meta http-equiv=Content-Security-Policy "
+        "content=\"script-src 'nonce-n'; frame-src 'self'\"><body>"
+        "<iframe id=a></iframe><iframe id=b></iframe><iframe id=c></iframe>"
+        "<iframe id=d></iframe><script nonce=n>var got=[];"
+        "onmessage=e=>got.push(e.data);"
+        "a.srcdoc=\"" PAIR("doc") "\";"
+        "b.contentDocument.write(\"" PAIR("written") "\");"
+        "b.contentDocument.close();"
+        "c.src='data:text/html,'+encodeURIComponent(\"" PAIR("data") "\");"
+        "d.src=URL.createObjectURL(new Blob([\"" PAIR("blob") "\"],"
+        "{type:'text/html'}));</script></body>";
+#undef PAIR
+    Budget budget;
+    NavigationSession nav = {0};
+    bool installed = false;
+    bool ready = frame_oom_session_init(&budget, &nav, &installed);
+    budget.limit = 40 * MIB;
+    bool ok = ready && navigation_commit_html(
+        &nav, navigation_begin(&nav), "https://frame-oom.test/", html,
+        sizeof(html) - 1u, 480, NULL, NULL, true)
+        && frame_memory_check(&nav, 24,
+            "if(got.sort().join()!=='doc,written')throw Error(got.join())");
+    return frame_oom_session_clean(&budget, &nav, ready, installed) && ok;
+}
+
+/* A link or form goes to the frame its target names, and a frame's own to
+   the frame; the page stays. A sandbox can refuse a form. */
+static bool test_frame_targets(void)
+{
+    static const char html[] =
+        "<!doctype html><body><iframe name=fr></iframe>"
+        "<iframe name=box sandbox=allow-scripts></iframe>"
+        "<form id=f action='/post' method=post target=fr>"
+        "<input name=a value='1 2'></form>"
+        "<a id=l href='/link' target=fr>link</a></body>";
+    static const char child[] = "<!doctype html><body>"
+        "<a id=own href='/own'>own</a>"
+        "<a id=up href='/up'>up</a><a id=out href='/out'>out</a>"
+        "<form id=form action='/sent' method=post><input name=c value=d>"
+        "</form></body>";
+    static const struct { const char *name, *script; bool from_frame;
+        const char *url; ScriptFrameNavigationKind kind; const char *body;
+    } steps[] = {
+        {"form", "f.submit()", false, "https://frame-oom.test/post",
+         SCRIPT_FRAME_POST, "a=1+2"},
+        {"link", "l.click()", false, "https://frame-oom.test/link",
+         SCRIPT_FRAME_GET, ""},
+        {"own link", "own.click()", true, "https://frame-oom.test/own",
+         SCRIPT_FRAME_GET, ""},
+        /* <base> cannot send the page around the frame on. */
+        {"base _top", "document.head.innerHTML='<base target=_top>';"
+         "up.click()", true, "https://frame-oom.test/up",
+         SCRIPT_FRAME_GET, ""},
+        {"base _blank", "document.head.innerHTML='<base target=_blank>';"
+         "out.click()", true, "https://frame-oom.test/out",
+         SCRIPT_FRAME_GET, ""},
+        {"own form", "form.submit()", true, "https://frame-oom.test/sent",
+         SCRIPT_FRAME_POST, "c=d"}
+    };
+    Budget budget;
+    NavigationSession nav = {0};
+    bool installed = false;
+    bool ready = frame_oom_session_init(&budget, &nav, &installed);
+    budget.limit = 40 * MIB;
+    bool ok = ready && navigation_commit_html(
+        &nav, navigation_begin(&nav), "https://frame-oom.test/", html,
+        sizeof(html) - 1u, 480, NULL, NULL, true)
+        && navigation_advance_runtime(&nav, 16, 4);
+    for (size_t i = 0; ok && i < sizeof(steps) / sizeof(steps[0]); i++) {
+        ScriptResult result = {0};
+        NavigationFrame *frame = nav.page.frame_count == 0
+            ? NULL : nav.page.frames[0];
+        ok = script_runtime_evaluate_diagnostic(
+                steps[i].from_frame ? frame->runtime : nav.page.runtime,
+                steps[i].script, "frame-target", &result)
+            && navigation_advance_runtime(&nav, 16, 4)
+            && navigation_advance_runtime(&nav, 16, 4);
+        frame = nav.page.frame_count == 0 ? NULL : nav.page.frames[0];
+        ok = ok && frame != NULL && frame->request != NULL
+            && strcmp(frame->url, steps[i].url) == 0
+            && frame->request->kind == steps[i].kind
+            && strcmp(frame->request->body, steps[i].body) == 0
+            && nav.page.frame_count == 1u
+            && navigation_test_complete_frame(&nav, frame, 200, child,
+                                              sizeof(child) - 1u)
+            && frame->loaded && frame->runtime != NULL;
+        if (!ok)
+            fprintf(stderr, "frame target %s: %s url=%s frames=%zu\n",
+                    steps[i].name, result.error,
+                    frame == NULL ? "" : frame->url, nav.page.frame_count);
+    }
+    /* The same document under a sandbox without allow-forms. */
+    ScriptResult result = {0};
+    ok = ok && script_runtime_evaluate_diagnostic(nav.page.runtime,
+            "document.querySelector('[name=box]').src='/boxed'",
+            "frame-target", &result)
+        && navigation_advance_runtime(&nav, 16, 4)
+        && nav.page.frame_count == 2u
+        && navigation_test_complete_frame(&nav, nav.page.frames[1], 200,
+                                          child, sizeof(child) - 1u)
+        && script_runtime_evaluate_diagnostic(nav.page.frames[1]->runtime,
+            "form.submit()", "frame-target", &result)
+        && navigation_advance_runtime(&nav, 16, 4)
+        && navigation_advance_runtime(&nav, 16, 4)
+        && nav.page.frames[1]->loaded
+        && strcmp(nav.page.frames[1]->url,
+                  "https://frame-oom.test/boxed") == 0;
+    if (!ok) fprintf(stderr, "frame targets failed: %s\n", result.error);
+    return frame_oom_session_clean(&budget, &nav, ready, installed) && ok;
+}
+
+/* The window's load event waits for what the page asked for, here a frame
+   and a script the page adds, but not for a frame that never answers. */
+static bool load_event_case(bool answered)
+{
+    static const char html[] =
+        "<!doctype html><head><script>var log=[];"
+        "document.onreadystatechange=()=>log.push(document.readyState);"
+        "onpageshow=e=>log.push('show:'+e.persisted);"
+        "</script></head><body onload=\"log.push('load')\""
+        " onoffline=\"log.push('offline:'+(onoffline===document.body.onoffline))\">"
+        "<iframe src=/slow onload=\"log.push('frame')\"></iframe>"
+        "<iframe src=/far loading=lazy></iframe>"
+        "<script>document.addEventListener('DOMContentLoaded',()=>{"
+        "log.push('dcl');const l=document.createElement('link');"
+        "l.rel='prefetch';l.onload=()=>log.push('link');l.href='/later';"
+        "document.head.append(l);"
+        "const no=document.createElement('link');no.rel='preload';"
+        "no.onload=()=>log.push('no as');no.href='/x';"
+        "document.head.append(no);dispatchEvent(new Event('offline'))})"
+        "</script></body>";
+    static const char child[] = "<!doctype html><p>child</p>";
+    Budget budget;
+    NavigationSession nav = {0};
+    bool installed = false;
+    bool ready = frame_oom_session_init(&budget, &nav, &installed);
+    budget.limit = 40 * MIB;
+    ScriptResult result = {0};
+    bool ok = ready && navigation_commit_html(
+        &nav, navigation_begin(&nav), "https://frame-oom.test/", html,
+        sizeof(html) - 1u, 480, NULL, NULL, true);
+    /* The test transport answers at once with a failure. Ask again: no answer
+       comes for a request the scheduler does not know. */
+    ok = ok && nav.page.frame_count != 0;
+    if (ok) {
+        nav.page.frames[0]->fetch_request_id = 0;
+        nav.page.frames[0]->fetch_pending = true;
+    }
+    for (int i = 0; ok && i < 4; i++)
+        ok = navigation_advance_runtime(&nav, 16, 4);
+    ok = ok && script_runtime_waits_for_load(nav.page.runtime)
+        && script_runtime_evaluate_diagnostic(
+               nav.page.runtime, "pocSummary=log.join()", "load-event", &result)
+        && strcmp(result.summary, "interactive,dcl,offline:true,frame,link") == 0;
+    if (ok && answered)
+        ok = navigation_test_complete_frame(&nav, nav.page.frames[0], 200,
+                                            child, sizeof(child) - 1u);
+    uint64_t started = tilefinch_platform_monotonic_time_us();
+    while (ok && script_runtime_waits_for_load(nav.page.runtime)
+           && tilefinch_platform_monotonic_time_us() - started < 5000000u) {
+        ok = navigation_advance_runtime(&nav, 16, 4);
+        if (!answered) usleep(20000);
+    }
+    ok = ok && script_runtime_evaluate_diagnostic(
+            nav.page.runtime, "pocSummary=log.slice(5).join()", "load-event", &result)
+        && strcmp(result.summary, answered
+                  ? "frame,complete,load,show:false"
+                  : "complete,load,show:false") == 0;
+    if (!ok)
+        fprintf(stderr, "load event (answered=%d): %s %s %s\n", answered, nav.last_error,
+                result.summary, result.error);
+    return frame_oom_session_clean(&budget, &nav, ready, installed) && ok;
+}
+
+static bool test_load_event_waits(void) { return load_event_case(true); }
+static bool test_load_event_limit(void) { return load_event_case(false); }
 
 /* While a managed challenge frame works, the page's idle realm gives back
    the garbage its own automatic collection has not reached, before the
@@ -1472,9 +1863,9 @@ static bool challenge_frame_collect_case(const char *frame_url, bool pressure,
     bool ok = ready && frame_completion_oom_commit(
             &navigation, html, strlen(html), NULL)
         && navigation_test_complete_frame(
-            &navigation, &navigation.page.frames[0], 200, child_html,
+            &navigation, navigation.page.frames[0], 200, child_html,
             sizeof(child_html) - 1u)
-        && navigation.page.frames[0].runtime != NULL;
+        && navigation.page.frames[0]->runtime != NULL;
     ScriptRuntime *parent = ok ? navigation.page.runtime : NULL;
     /* Start the measurement just after a real collection so the dirty
        interval is independent of the bootstrap's last automatic GC. */
@@ -1566,7 +1957,7 @@ static bool frame_completion_window_state_failure_keeps_page(unsigned failure)
         &navigation, html, sizeof(html) - 1u,
         failure == 2u ? author_arm : failure == 1u ? recover_arm : arm);
     bool completed = committed && navigation_test_complete_frame(
-        &navigation, &navigation.page.frames[0], 200,
+        &navigation, navigation.page.frames[0], 200,
         frame_completion_child_html,
         sizeof(frame_completion_child_html) - 1u);
     bool degraded = completed && (failure == 2u
@@ -1629,8 +2020,8 @@ static bool frame_lite_complete_child(const char *child, size_t length,
         && navigation.page.runtime != NULL
         && navigation.page.frame_count == 1u;
     bool completed = committed && navigation_test_complete_frame(
-        &navigation, &navigation.page.frames[0], 200, child, length);
-    NavigationFrame *frame = completed ? &navigation.page.frames[0] : NULL;
+        &navigation, navigation.page.frames[0], 200, child, length);
+    NavigationFrame *frame = completed ? navigation.page.frames[0] : NULL;
     *skipped = frame != NULL && frame->lite_realm_skipped;
     *has_runtime = frame != NULL && frame->runtime != NULL;
     /* The unit session has no parent layout box for the frame, so the
@@ -1736,9 +2127,9 @@ static bool test_hidden_frame_snapshot_drawn_when_shown(void)
         && navigation.page.frame_count == 1u;
     if (committed) navigation.images = &navigation.page.images;
     bool completed = committed && navigation_test_complete_frame(
-        &navigation, &navigation.page.frames[0], 200, child,
+        &navigation, navigation.page.frames[0], 200, child,
         sizeof(child) - 1u);
-    NavigationFrame *frame = completed ? &navigation.page.frames[0] : NULL;
+    NavigationFrame *frame = completed ? navigation.page.frames[0] : NULL;
     int width = 0, height = 0;
     bool drawn_hidden = false;
     bool hidden = frame != NULL && frame->runtime != NULL
@@ -1808,22 +2199,22 @@ static bool test_frame_load_event_oom_retires_realm(void)
         "<!doctype html><title>Frame load OOM</title><body><main>"
         "<h1>Survivor heading</h1><p>The page keeps painting although a "
         "frame load listener ran its realm out of memory.</p></main>"
-        "<iframe id=victim src='https://frame-oom.test/a.html'></iframe>"
-        "<script>" FRAME_OOM_EXHAUST_JS
-        "document.getElementById('victim').addEventListener('load',"
-        "()=>exhaust())</script></body>";
+        "<iframe id=victim src='https://frame-oom.test/a.html'></iframe></body>";
     Budget budget;
     bool lexbor_installed = false;
     NavigationSession navigation = {0};
     bool ready = frame_oom_session_init(&budget, &navigation,
                                         &lexbor_installed);
     bool committed = ready && frame_completion_oom_commit(
-        &navigation, html, sizeof(html) - 1u, NULL);
+        &navigation, html, sizeof(html) - 1u,
+        FRAME_OOM_EXHAUST_JS "globalThis.pocSummary='';"
+        "document.getElementById('victim').addEventListener('load',"
+        "()=>exhaust())");
     bool completed = committed && navigation_test_complete_frame(
-        &navigation, &navigation.page.frames[0], 200,
+        &navigation, navigation.page.frames[0], 200,
         frame_completion_child_html,
         sizeof(frame_completion_child_html) - 1u);
-    const NavigationFrame *frame = &navigation.page.frames[0];
+    const NavigationFrame *frame = navigation.page.frames[0];
     bool degraded = completed && frame_oom_page_degraded(&navigation);
     bool kept = completed && navigation.frames_loaded == 1u
         && frame->loaded && !frame->retired && frame->runtime == NULL
@@ -1883,11 +2274,11 @@ static bool frame_realm_oom_stops_only_child(bool budget_bound, bool in_timer)
     bool committed = ready && frame_completion_oom_commit(
         &navigation, html, sizeof(html) - 1u, NULL);
     bool completed = committed && navigation_test_complete_frame(
-        &navigation, &navigation.page.frames[0], 200, child, child_length);
+        &navigation, navigation.page.frames[0], 200, child, child_length);
     bool advanced = completed;
     for (unsigned tick = 0; advanced && tick < 4; tick++)
         advanced = navigation_advance_runtime(&navigation, 16, 4);
-    const NavigationFrame *frame = &navigation.page.frames[0];
+    const NavigationFrame *frame = navigation.page.frames[0];
     bool stopped = advanced && frame->loaded && !frame->retired
         && frame->runtime == NULL && frame->realm_memory_stopped
         && frame->document.html != NULL
@@ -1960,10 +2351,10 @@ static bool test_child_realm_caught_refusal_keeps_realm(void)
     bool committed = ready && frame_completion_oom_commit(
         &navigation, html, sizeof(html) - 1u, NULL);
     bool completed = committed && navigation_test_complete_frame(
-        &navigation, &navigation.page.frames[0], 200,
+        &navigation, navigation.page.frames[0], 200,
         child, sizeof(child) - 1u)
         && navigation_advance_runtime(&navigation, 16, 4);
-    const NavigationFrame *frame = &navigation.page.frames[0];
+    const NavigationFrame *frame = navigation.page.frames[0];
     ScriptResult probe = {0};
     bool kept = completed && frame->runtime != NULL
         && !frame->realm_memory_stopped
@@ -2506,6 +2897,39 @@ static bool preload_map_page_done(Budget *budget,
     return clean;
 }
 
+/* A producer can still own the offered bytes. Admission can only rely on
+   the last reference, and the parser takes that reference out of the map. */
+static bool test_preload_last_owner(void)
+{
+    NavigationSession navigation = {0};
+    Budget budget;
+    bool installed;
+    bool ready = preload_map_page(&budget, &navigation, &installed, false);
+    ScriptRuntime *runtime = navigation.page.runtime;
+    const char *url = "https://preload.test/held.js";
+    size_t baseline = script_runtime_admission_reclaimable(runtime, false);
+    unsigned char *data = ready ? budget_calloc(&budget, 4097, 1) : NULL;
+    BrowserSharedBody *body = data ? browser_shared_body_take(&budget, data, 4096) : NULL;
+    if (!body) budget_free(&budget, data);
+    bool offered = body && script_runtime_offer_preloaded_script(
+        runtime, url, TILEFINCH_REQUEST_MODE_CORS,
+        TILEFINCH_CREDENTIALS_SAME_ORIGIN, NULL, body, 4096, url,
+        "text/javascript", 0);
+    size_t shared = script_runtime_admission_reclaimable(runtime, false);
+    browser_shared_body_release(body);
+    size_t owned = script_runtime_admission_reclaimable(runtime, false);
+    ScriptPreloadedResponse response = {0};
+    bool taken = offered && script_runtime_consume_preloaded_script(
+        runtime, url, TILEFINCH_REQUEST_MODE_CORS,
+        TILEFINCH_CREDENTIALS_SAME_ORIGIN, NULL, 0, 0, &response);
+    bool ok = taken && shared == baseline && owned == baseline + 4096
+        && response.body == body && response.length == 4096
+        && script_runtime_admission_reclaimable(runtime, false) == baseline
+        && script_runtime_release_preloaded_scripts(runtime, 1) == 0;
+    script_runtime_preloaded_response_release(runtime, &response);
+    return preload_map_page_done(&budget, &navigation, installed, ready) && ok;
+}
+
 /* Inserts a CORS dynamic script for url, then advances until it settled. */
 static bool preload_map_insert(NavigationSession *navigation, const char *url)
 {
@@ -2658,16 +3082,16 @@ static bool test_preload_map_byte_bound(void)
 
 static bool test_frame_completion_error_event_oom_retires_realm(void)
 {
-    /* The frame's response fails (404), and the error listener the
+    /* The frame gets no response, and the load listener the
        completion dispatches runs the top realm out of heap. The listener is
-       armed only after commit: discovery already dispatched one error. */
+       armed only after commit: discovery already dispatched one load. */
     static const char html[] =
         "<!doctype html><title>Frame failure OOM</title><body><main>"
         "<h1>Survivor heading</h1><p>The page keeps painting although a "
-        "frame error listener ran its realm out of memory.</p></main>"
+        "frame load listener ran its realm out of memory.</p></main>"
         "<iframe id=victim src='https://frame-oom.test/a.html'></iframe>"
         "<script>" FRAME_OOM_EXHAUST_JS "globalThis.armed=false;"
-        "document.getElementById('victim').addEventListener('error',"
+        "document.getElementById('victim').addEventListener('load',"
         "()=>{if(globalThis.armed)exhaust()})</script></body>";
     Budget budget;
     bool lexbor_installed = false;
@@ -2677,7 +3101,7 @@ static bool test_frame_completion_error_event_oom_retires_realm(void)
     bool committed = ready && frame_completion_oom_commit(
         &navigation, html, sizeof(html) - 1u, "globalThis.armed=true");
     bool completed = committed && navigation_test_complete_frame(
-        &navigation, &navigation.page.frames[0], 404,
+        &navigation, navigation.page.frames[0], 0,
         frame_completion_child_html,
         sizeof(frame_completion_child_html) - 1u);
     bool degraded = completed && frame_oom_page_degraded(&navigation);
@@ -2740,7 +3164,7 @@ static size_t frame_event_relayout_html(char *html, size_t capacity)
     int n = snprintf(html + length, capacity - length,
         "</main><iframe id=victim src='https://frame-oom.test/a.html'>"
         "</iframe><script>globalThis.armed=false;"
-        "document.getElementById('victim').addEventListener('error',"
+        "document.getElementById('victim').addEventListener('load',"
         "()=>{if(globalThis.armed)document.body.style.fontSize='18px'})"
         "</script></body>");
     if (n < 0 || (size_t) n >= capacity - length) return 0;
@@ -2775,13 +3199,13 @@ static bool test_frame_event_static_relayout_case(bool load_event)
         navigation.page.layout_reuse = NULL;
         tilefinch_platform_set_services(&services);
         completed = navigation_test_complete_frame(
-            &navigation, &navigation.page.frames[0],
-            load_event ? 200 : 404, frame_completion_child_html,
+            &navigation, navigation.page.frames[0],
+            load_event ? 200 : 0, frame_completion_child_html,
             sizeof(frame_completion_child_html) - 1u);
         tilefinch_platform_set_services(NULL);
     }
     budget.limit = original_limit;
-    const NavigationFrame *frame = &navigation.page.frames[0];
+    const NavigationFrame *frame = navigation.page.frames[0];
     bool degraded = completed && clamp.clamped
         && frame_oom_page_degraded(&navigation)
         && navigation.performance.mutation_layout_script_retirements == 1u
@@ -4046,7 +4470,7 @@ static bool retired_style_source_case(bool indexed)
         "<p class=sample id=out>Outside</p><div id=ha></div><script>"
         "globalThis.a=new CSSStyleSheet();a.replaceSync('.sample{color:#112233}');"
         "globalThis.ra=document.getElementById('ha').attachShadow({mode:'open'});"
-        "ra.innerHTML='<span class=sample>InsideA</span>';"
+        "ra.innerHTML='<style>.sample{background:red}</style><span class=sample>InsideA</span>';"
         "ra.adoptedStyleSheets=[a];</script>";
     if (!indexed) (void) setenv("TILEFINCH_DISABLE_STYLE_INDEX", "1", 1);
     Budget budget;
@@ -4069,10 +4493,39 @@ static bool retired_style_source_case(bool indexed)
         && sheet->scopes.adopted_shadow_only_mask == 1
         && append_order_text_color(&navigation.page.layout, "Outside") == 0x010203
         && append_order_text_color(&navigation.page.layout, "InsideA") == 0x112233;
-    /* What the retirement observer does when a recorded source dies. This
-       harness keeps removed nodes' wrappers alive, so the observer itself
-       cannot be driven to that point here. */
-    if (ok) sheet->style_sources_bounded_out = true;
+    /* Exercise the registered observer while the backing DOM is still
+       live, just as the bridge does immediately before freeing a tree.
+       Losing the adopted boundary must not hide a later retirement. */
+    ok = ok && sheet->style_source_count >= 2 && navigation.page.runtime;
+    if (ok) {
+        DomBridge *bridge = &navigation.page.runtime->bridge;
+        size_t last = sheet->style_source_count - 1u;
+        const lxb_dom_node_t *adopted = sheet->style_source_nodes[last];
+        const lxb_dom_node_t *ordinary = sheet->style_source_nodes[0];
+        ok = bridge->node_retirement != NULL && ordinary && adopted;
+        if (ok) {
+            lxb_dom_node_t *host = test_find_id(lxb_dom_interface_node(
+                navigation.page.document.html), "ha");
+            lxb_dom_node_t *carrier = document_shadow_carrier_of_host(host);
+            ok = carrier && sheet->scopes.adopted_scope_root_count
+                && sheet->scopes.shadow_scope_count;
+            if (ok) bridge->node_retirement(bridge->node_retirement_opaque, host);
+            for (size_t i = 0; i < sheet->scopes.adopted_scope_root_count; i++)
+                ok &= sheet->scopes.adopted_scope_roots[i].root != carrier;
+            for (size_t i = 0; i < sheet->scopes.shadow_scope_count; i++)
+                ok &= sheet->scopes.shadow_scopes[i].carrier != carrier
+                    && sheet->scopes.shadow_scopes[i].carrier != NULL;
+            for (size_t i = 0; i < sheet->shadow_carrier_count; i++)
+                ok &= sheet->shadow_carriers[i] != carrier;
+        }
+        if (ok) {
+            bridge->node_retirement(bridge->node_retirement_opaque, adopted);
+            bridge->node_retirement(bridge->node_retirement_opaque, ordinary);
+            ok = sheet->style_sources_bounded_out
+                && !stylesheet_style_source_known(sheet, adopted)
+                && !stylesheet_style_source_known(sheet, ordinary);
+        }
+    }
     ScriptResult result = {0};
     ok = ok && script_runtime_evaluate_diagnostic(navigation.page.runtime,
         "pocSummary=getComputedStyle(document.getElementById('out')).color",
@@ -4103,6 +4556,34 @@ static bool test_retired_style_source_keeps_adopted_confinement(void)
 {
     return retired_style_source_case(false)
         && retired_style_source_case(true);
+}
+
+static bool test_revisited_history_owner(void)
+{
+    Budget budget;
+    budget_init(&budget, 16 * MIB);
+    NavigationSession nav = {0};
+    bool installed = budget_install_lexbor(&budget);
+    bool ready = installed && navigation_init(&nav, &budget, 4);
+    if (ready) navigation_enable_scripts(&nav, 4 * MIB, 1000);
+    const char *url = "https://stream.test/document";
+    bool ok = ready && navigation_commit_html(&nav, navigation_begin(&nav),
+        url, "<p>first", 8, 480, NULL, NULL, true);
+    for (int i = 0; ok && i < 2; i++) {
+        nav.next_visit = i ? SCRIPT_VISIT_TRAVERSE : SCRIPT_VISIT_RELOAD;
+        if (!replay_begin()) { ok = false; break; }
+        ok = navigation_load_url(&nav, navigation_begin(&nav), url,
+            4096, 1000, 480, NULL, NULL, false);
+        fetch_trace_end();
+        DomBridge *bridge = nav.page.runtime ? &nav.page.runtime->bridge : NULL;
+        ok = ok && bridge && bridge->history_lookup && bridge->history_opaque == &nav;
+        if (!ok) fprintf(stderr, "restored history: visit=%d runtime=%d lookup=%d owner=%d\n",
+            nav.visit, !!bridge, bridge && !!bridge->history_lookup,
+            bridge && bridge->history_opaque == &nav);
+    }
+    if (ready) navigation_destroy(&nav);
+    if (installed) ok = budget_uninstall_lexbor(&budget) && ok;
+    return ok && !budget.current;
 }
 
 /* The rebuild a bounded-out confining sheet requires is not skipped by a
@@ -4482,6 +4963,186 @@ static bool test_svg_use_swap_refreshes_without_rebuild(void)
     return ok && clean;
 }
 
+/* An SVG drawn without what a <use> names is drawn again once the page adds
+   an element with that id, and not for other content. */
+static bool test_svg_use_draws_when_its_target_arrives(void)
+{
+    static const char html[] =
+        "<!doctype html><title>Late sprite</title><body>"
+        "<svg width=16 height=16 viewBox='0 0 16 16'>"
+        "<rect width=16 height=16 fill='#ff0000'/>"
+        "<use href='#late'/></svg><p id=p>Icon</p></body>";
+    Budget budget;
+    budget_init(&budget, 16 * MIB);
+    bool installed = budget_install_lexbor(&budget);
+    BrowserSession browser = {0};
+    NavigationSession navigation = {0};
+    bool browser_ready = installed
+        && browser_session_init(&browser, &budget, 64 * 1024);
+    bool ready = browser_ready && navigation_init(&navigation, &budget, 4);
+    if (ready) {
+        navigation_attach_browser_session(&navigation, &browser);
+        navigation_enable_scripts(&navigation, 4 * MIB, 1000);
+        navigation_enable_external_resources(
+            &navigation, 16, 64 * 1024, 16 * 1024,
+            16, 64 * 1024, 64 * 1024, 256 * 1024, 1000);
+    }
+    uint64_t generation = ready ? navigation_begin(&navigation) : 0;
+    bool ok = ready && navigation_commit_html(
+        &navigation, generation, "https://late-sprite.test/document", html,
+        sizeof(html) - 1, 480, NULL, NULL, true);
+    unsigned char before[4] = {0}, after[4] = {0};
+    ok = ok && svg_use_first_pixel(&navigation.page.layout, before)
+        && before[0] > 200 && before[1] < 50;
+    size_t full = navigation.performance.full_relayouts;
+    size_t rebuilds = navigation.performance.mutation_resource_rebuilds;
+    ok = ok && append_order_mutate(&navigation,
+        "document.getElementById('p').innerHTML='<b id=late2>x</b>'",
+        "<late-sprite>")
+        && svg_use_first_pixel(&navigation.page.layout, before)
+        && before[0] > 200 && before[1] < 50
+        && append_order_mutate(&navigation,
+        "var d=document.createElement('div');d.innerHTML='<svg width=0 "
+        "height=0><symbol id=late><rect width=16 height=16 fill=\\'#0f0\\'/>"
+        "</symbol></svg>';document.body.appendChild(d)",
+        "<late-sprite>");
+    ok = ok && navigation.performance.full_relayouts == full
+        && navigation.performance.mutation_resource_rebuilds == rebuilds
+        && svg_use_first_pixel(&navigation.page.layout, after)
+        && after[0] < 50 && after[1] > 200;
+    if (!ok) fprintf(stderr, "late sprite: full=%zu rebuilds=%zu before=%u,%u "
+                     "after=%u,%u\n", navigation.performance.full_relayouts,
+                     navigation.performance.mutation_resource_rebuilds,
+                     before[0], before[1], after[0], after[1]);
+    if (ready) navigation_destroy(&navigation);
+    if (browser_ready) browser_session_destroy(&browser);
+    bool clean = budget.current == 0
+        && budget_active_allocations(&budget, NULL) == 0
+        && budget_categories_reconcile(&budget);
+    if (installed) clean = budget_uninstall_lexbor(&budget) && clean;
+    return ok && clean;
+}
+
+/* An inline SVG in a box of another size: without a viewBox it keeps its
+   scale and is cut, shows more, or shows what overflows it; with one it
+   keeps its ratio. Lengths in percent are of the box layout gave it. */
+static bool test_inline_svg_meets_its_box(void)
+{
+#define BARS "<rect width=8 height=8 fill='#0f0'/>" \
+             "<rect x=30 width=10 height=8 fill='#00f'/>"
+    static const struct {
+        const char *svg;
+        int x, width, height;
+        /* A place in the painted picture, and the color there. */
+        int at_x, at_y;
+        uint8_t color[4];
+    } cases[] = {
+        {"width=80 height=8>" BARS, 0, 80, 8, 35, 4, {0, 0, 255, 255}},
+        {"width=80 height=8 style='max-width:100%'>" BARS, 0, 40, 8, 35, 4,
+         {0, 0, 255, 255}},
+        {"width='100%' height=8>" BARS, 0, 40, 8, 35, 4, {0, 0, 255, 255}},
+        {"width='100%' height=8><rect x='50%' width='50%' height=8 "
+         "fill='#0f0'/>", 0, 40, 8, 25, 4, {0, 255, 0, 255}},
+        {"width=20>" BARS, 0, 20, 150, 4, 4, {0, 255, 0, 255}},
+        /* The 8x8 picture itself, in the middle of the box. */
+        {"viewBox='0 0 8 8' style='width:100%;height:8px'>" BARS,
+         0, 40, 8, 4, 4, {0, 255, 0, 255}},
+        {"viewBox='0 0 8 8' width='100%' height=8 "
+         "preserveAspectRatio='xMinYMid'>" BARS, 0, 40, 8, 4, 4,
+         {0, 255, 0, 255}},
+        {"width=8 height=8 style='overflow:visible'><rect x=-4 width=20 "
+         "height=8 fill='#00f'/>", -4, 20, 8, 18, 4, {0, 0, 255, 255}},
+    };
+#undef BARS
+    char html[4096];
+    size_t used = (size_t) snprintf(html, sizeof(html),
+        "<!doctype html><meta name=viewport content='width=device-width'>"
+        "<title>Boxes</title><style>div{margin-left:50px;"
+        "width:40px;line-height:0}.z{width:0;height:0}</style><body>"
+        "<svg width=0 height=0><rect width=9 height=9 /></svg>"
+        "<svg class=z><symbol id=q><path d='M0 0h1'/></symbol></svg>"
+        "<svg width=0 height=0 viewBox='0 0 9 9'><rect width=9 height=9 />"
+        "</svg>");
+    size_t count = sizeof(cases) / sizeof(cases[0]);
+    for (size_t i = 0; i < count; i++)
+        used += (size_t) snprintf(html + used, sizeof(html) - used,
+                                  "<div><svg id=s%zu %s</svg></div>", i,
+                                  cases[i].svg);
+    Budget budget;
+    budget_init(&budget, 16 * MIB);
+    bool installed = budget_install_lexbor(&budget);
+    BrowserSession browser = {0};
+    NavigationSession navigation = {0};
+    bool browser_ready = installed
+        && browser_session_init(&browser, &budget, 64 * 1024);
+    bool ready = browser_ready && navigation_init(&navigation, &budget, 4);
+    if (ready) {
+        navigation_attach_browser_session(&navigation, &browser);
+        navigation_enable_external_resources(
+            &navigation, 16, 64 * 1024, 16 * 1024,
+            16, 64 * 1024, 64 * 1024, 256 * 1024, 1000);
+    }
+    uint64_t generation = ready ? navigation_begin(&navigation) : 0;
+    bool ok = ready && navigation_commit_html(
+        &navigation, generation, "https://svg-boxes.test/document", html,
+        used, 480, NULL, NULL, false);
+    const LayoutDocument *layout = &navigation.page.layout;
+    /* Where symbols are kept takes no room and shows nothing. */
+    for (size_t c = 0; ok && c < layout->count; c++) {
+        size_t length = 0;
+        const DrawCommand *command = &layout->commands[c];
+        ok = command->type != DRAW_IMAGE || command->image == NULL
+            || document_attribute(command->image->node, "id", &length) != NULL;
+        if (!ok) fprintf(stderr, "svg boxes: an empty one is drawn\n");
+    }
+    ok = ok && layout->height < 400;
+    for (size_t i = 0; ok && i < count; i++) {
+        char id[8];
+        snprintf(id, sizeof(id), "s%zu", i);
+        const DrawCommand *command = NULL;
+        for (size_t c = 0; c < layout->count && command == NULL; c++) {
+            if (layout->commands[c].type != DRAW_IMAGE
+                || layout->commands[c].image == NULL) continue;
+            size_t length = 0;
+            const char *name = document_attribute(
+                layout->commands[c].image->node, "id", &length);
+            if (name != NULL && length == strlen(id)
+                && memcmp(name, id, length) == 0)
+                command = &layout->commands[c];
+        }
+        const ImageResource *image = command == NULL ? NULL : command->image;
+        bool own = image != NULL
+            && command->image_fit != LAYOUT_IMAGE_FIT_STRETCH;
+        bool fits = image != NULL && image->pixels != NULL
+            && command->x == 58 + cases[i].x
+            && command->width == cases[i].width
+            && command->height == cases[i].height
+            && (own || (image->width == command->width
+                        && image->height == command->height));
+        const uint8_t *pixel = !fits ? NULL : image->pixels
+            + ((size_t) cases[i].at_y * (size_t) image->width
+               + (size_t) cases[i].at_x) * 4u;
+        if (pixel == NULL || memcmp(pixel, cases[i].color, 4) != 0) {
+            fprintf(stderr, "svg box %zu: %d %dx%d fit=%u raster=%dx%d "
+                    "pixel=%u,%u,%u,%u\n", i, command ? command->x : -1,
+                    command ? command->width : 0,
+                    command ? command->height : 0,
+                    command ? command->image_fit : 0u,
+                    image ? image->width : 0, image ? image->height : 0,
+                    pixel ? pixel[0] : 0u, pixel ? pixel[1] : 0u,
+                    pixel ? pixel[2] : 0u, pixel ? pixel[3] : 0u);
+            ok = false;
+        }
+    }
+    if (ready) navigation_destroy(&navigation);
+    if (browser_ready) browser_session_destroy(&browser);
+    bool clean = budget.current == 0
+        && budget_active_allocations(&budget, NULL) == 0
+        && budget_categories_reconcile(&budget);
+    if (installed) clean = budget_uninstall_lexbor(&budget) && clean;
+    return ok && clean;
+}
+
 static int image_tier_image_width(const LayoutDocument *layout)
 {
     for (size_t i = 0; layout != NULL && i < layout->count; i++) {
@@ -4540,14 +5201,22 @@ static bool test_image_only_changes_rebuild_images_alone(void)
     size_t full = navigation.performance.full_relayouts;
     size_t tiers = navigation.performance.mutation_image_rebuilds;
     /* Removing an image-bearing subtree. The unchanged SVG keeps its
-       raster: the rebuilt table takes it over instead of rasterizing. */
-    ok = ok && append_order_mutate(&navigation,
+       raster: the rebuilt table takes it over instead of rasterizing. So
+       does the picture that stays, which is not requested again. */
+    lxb_dom_node_t *pic = !ok ? NULL : test_find_id(
+        lxb_dom_interface_node(navigation.page.document.html), "pic");
+    const ImageResource *picture = pic == NULL ? NULL
+        : images_find_node(&navigation.page.images, pic);
+    const unsigned char *pixels = picture == NULL ? NULL : picture->pixels;
+    ok = ok && pixels != NULL && append_order_mutate(&navigation,
         "document.getElementById('box').remove()", "<image-removal>")
         && navigation.performance.full_relayouts == full
         && navigation.performance.mutation_image_rebuilds == tiers + 1
         && navigation.page.images.count == 2
         && navigation.page.images.stats.inline_svg_refresh_reused == 1
-        && navigation.page.images.stats.inline_svg_rasterized == 0;
+        && navigation.page.images.stats.inline_svg_rasterized == 0
+        && (picture = images_find_node(&navigation.page.images, pic)) != NULL
+        && picture->pixels == pixels;
     if (!ok) fprintf(stderr, "image removal: full=%zu tiers=%zu images=%zu "
                      "svg=%zu/%zu\n",
                      navigation.performance.full_relayouts,
@@ -5053,6 +5722,14 @@ static bool test_style_preloads_never_crowd_out_stylesheets(void)
     return ok && queued;
 }
 
+/* A sheet that joins the page's in place reports in a later task. */
+static bool relayout_with_sheet_events(NavigationSession *navigation)
+{
+    return navigation_relayout(navigation)
+        && navigation_advance_runtime(navigation, 2, 4)
+        && navigation_advance_runtime(navigation, 2, 4);
+}
+
 static bool test_dynamic_stylesheet_event_rescan_is_reentrant_safe(void)
 {
     static const char html[] =
@@ -5103,11 +5780,11 @@ static bool test_dynamic_stylesheet_event_rescan_is_reentrant_safe(void)
         && script_runtime_evaluate_diagnostic(
             navigation.page.runtime, install, "<style-event-rescan>",
             &diagnostic)
-        && navigation_relayout(&navigation)
+        && relayout_with_sheet_events(&navigation)
+        /* Emptying the head took both sheets away again. */
         && strcmp(navigation.page.script_result.summary,
                   "style-rescan:ok") == 0
-        && navigation.page.external_stylesheets.loaded == 2
-        && navigation.page.external_stylesheets.cache_hits == 2
+        && navigation.page.external_stylesheets.loaded == 0
         && navigation.page.script_result.events_dispatched
                == events_before + 1;
     if (navigation_ready) navigation_destroy(&navigation);
@@ -5162,7 +5839,7 @@ static bool test_stylesheet_event_microtask_exception_is_nonfatal(void)
         && script_runtime_evaluate_diagnostic(
             navigation.page.runtime, install, "<style-job-install>",
             &diagnostic)
-        && navigation_relayout(&navigation)
+        && relayout_with_sheet_events(&navigation)
         && navigation.page.loaded
         && strcmp(navigation.page.script_result.summary,
                   "style-job:handled") == 0
@@ -5233,10 +5910,7 @@ static bool test_dynamic_stylesheet_href_base_and_reinsert_lifecycle(void)
         && script_runtime_evaluate_diagnostic(
             navigation.page.runtime, install, "<style-lifecycle>",
             &diagnostic)
-        && navigation_relayout(&navigation)
-        && strcmp(navigation.page.script_result.summary,
-                  "style-lifecycle:mutated") == 0
-        && navigation_relayout(&navigation)
+        && relayout_with_sheet_events(&navigation)
         && strcmp(navigation.page.script_result.summary,
                   "style-lifecycle:second") == 0
         && navigation.page.external_stylesheets.loaded == 1
@@ -5252,12 +5926,12 @@ static bool test_dynamic_stylesheet_href_base_and_reinsert_lifecycle(void)
         && script_runtime_evaluate_diagnostic(
             navigation.page.runtime, remove_link, "<style-remove>",
             &diagnostic)
-        && navigation_relayout(&navigation)
+        && relayout_with_sheet_events(&navigation)
         && navigation.page.stylesheet_event_count == 0
         && script_runtime_evaluate_diagnostic(
             navigation.page.runtime, reinsert_link, "<style-reinsert>",
             &diagnostic)
-        && navigation_relayout(&navigation)
+        && relayout_with_sheet_events(&navigation)
         && strcmp(navigation.page.script_result.summary,
                   "style-lifecycle:ok") == 0
         && navigation.page.external_stylesheets.loaded == 1
@@ -5283,6 +5957,94 @@ static bool test_dynamic_stylesheet_href_base_and_reinsert_lifecycle(void)
     bool clean = budget.current == 0
         && budget_active_allocations(&budget, NULL) == 0
         && budget_categories_reconcile(&budget);
+    if (lexbor_installed) clean = budget_uninstall_lexbor(&budget) && clean;
+    return ok && clean;
+}
+
+/* Loaders wait for every style sheet they add: each link reports, however
+   many a page has, and a lost connection is an error at once. The retry that
+   loads the sheet after all reports that too. */
+static bool test_many_and_lost_stylesheet_links_report(void)
+{
+    static const char html[] =
+        "<!doctype html><title>Style links</title><body>READY</body>";
+    static const unsigned char css[] = "body{color:#123456}";
+    static const char many[] =
+        "globalThis.many=0;globalThis.lost='';for(let i=0;i<40;i++){"
+        "const l=document.createElement('link');l.rel='stylesheet';"
+        "l.href='/many-'+i+'.css';l.onload=()=>{many++;pocSummary='m'+many};"
+        "document.head.append(l)}";
+    static const char lost[] =
+        "{const l=document.createElement('link');l.rel='stylesheet';"
+        "l.href='/lost.css';l.onload=l.onerror=e=>{lost+=e.type+';';"
+        "pocSummary=lost};document.head.append(l)}";
+    Budget budget;
+    budget_init(&budget, 16 * MIB);
+    bool lexbor_installed = budget_install_lexbor(&budget);
+    BrowserSession browser = {0};
+    NavigationSession navigation = {0};
+    ScriptResult diagnostic = {0};
+    bool browser_ready = lexbor_installed
+        && browser_session_init(&browser, &budget, 256 * 1024);
+    bool ok = browser_ready;
+    for (unsigned i = 0; ok && i < 40u; i++) {
+        char url[64];
+        snprintf(url, sizeof(url), "https://links.test/many-%u.css", i);
+        ok = put_stylesheet_cache(&browser, "https://links.test/page", url,
+                                  css, sizeof(css) - 1);
+    }
+    bool navigation_ready = ok && navigation_init(&navigation, &budget, 4);
+    ok = navigation_ready;
+    if (ok) {
+        navigation_attach_browser_session(&navigation, &browser);
+        navigation_enable_scripts(
+            &navigation, 2 * MIB + 192u * 1024u, 1000);
+        navigation_enable_external_resources(
+            &navigation, 64, 64 * 1024, 16 * 1024,
+            1, 16 * 1024, 16 * 1024, 64 * 1024, 1000);
+        ok = navigation_commit_html(
+                &navigation, navigation_begin(&navigation),
+                "https://links.test/page", html, sizeof(html) - 1, 480,
+                NULL, NULL, true)
+            && script_runtime_evaluate_diagnostic(
+                navigation.page.runtime, many, "<many-links>", &diagnostic);
+    }
+    for (unsigned pass = 0; ok && pass < 8u
+         && strcmp(navigation.page.script_result.summary, "m40") != 0; pass++)
+        ok = relayout_with_sheet_events(&navigation);
+    bool all = ok
+        && strcmp(navigation.page.script_result.summary, "m40") == 0;
+    ok = all && script_runtime_evaluate_diagnostic(
+        navigation.page.runtime, lost, "<lost-link>", &diagnostic);
+    if (ok) {
+        fetch_inject_failure_once(FETCH_INJECT_TLS);
+        ok = navigation_relayout(&navigation)
+            && navigation_advance_runtime(&navigation, 16, 4)
+            && navigation_advance_runtime(&navigation, 16, 4);
+    }
+    bool failed = ok
+        && strcmp(navigation.page.script_result.summary, "error;") == 0;
+    ok = failed && put_stylesheet_cache(
+            &browser, "https://links.test/page",
+            "https://links.test/lost.css", css, sizeof(css) - 1)
+        /* The user's sheet rebuilds the page's, which tries again. */
+        && navigation_set_user_css(&navigation, "p{color:red}", 12)
+        && navigation_relayout(&navigation)
+        && navigation_advance_runtime(&navigation, 16, 4)
+        && navigation_advance_runtime(&navigation, 16, 4);
+    ok = ok && strcmp(navigation.page.script_result.summary,
+                      "error;load;") == 0;
+    if (!ok)
+        fprintf(stderr, "stylesheet links all=%d failed=%d summary=\"%s\" "
+                "error=\"%s\" css=%zu/%zu/%zu\n", all, failed,
+                navigation.page.script_result.summary, navigation.last_error,
+                navigation.page.external_stylesheets.attempted,
+                navigation.page.external_stylesheets.failed,
+                navigation.page.external_stylesheets.transient_failures);
+    if (navigation_ready) navigation_destroy(&navigation);
+    if (browser_ready) browser_session_destroy(&browser);
+    bool clean = budget.current == 0
+        && budget_active_allocations(&budget, NULL) == 0;
     if (lexbor_installed) clean = budget_uninstall_lexbor(&budget) && clean;
     return ok && clean;
 }

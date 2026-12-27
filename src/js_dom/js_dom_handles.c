@@ -792,6 +792,14 @@ void js_rt_bridge_wrapper_refs_free(DomBridge *bridge)
 }
 
 static lxb_dom_node_t *bridge_owned_lifetime_root(lxb_dom_node_t *node);
+static JSGCWeakTrace bridge_trace_detached;
+static bool bridge_wrapper_slot_live(DomBridge *bridge, size_t slot);
+
+static bool bridge_tree_has_peers(const lxb_dom_node_t *root,
+                                  const lxb_dom_node_t *node)
+{
+    return root != node || root->first_child || root->local_name == LXB_TAG_TEMPLATE;
+}
 
 /* Around a collection. A wrapper with nothing on it can die and be remade
    from its node; one with an expando, or that is a WeakMap key, cannot: the
@@ -809,6 +817,9 @@ void js_rt_bridge_hold_stateful_wrappers(DomBridge *bridge, bool hold)
     JSRuntime *runtime = bridge->host->runtime;
     if (!hold) {
         if (bridge->node_wrappers_held == 0) return;
+        if (bridge->result != NULL
+            && bridge->node_wrappers_held > bridge->result->dom_handle_wrappers_held_peak)
+            bridge->result->dom_handle_wrappers_held_peak = bridge->node_wrappers_held;
         for (size_t word = 0; word <= bridge->node_count / 32u
              && word < bridge->node_capacity / 32u; word++) {
             uint32_t bits = bridge->node_wrapper_held_bits[word];
@@ -832,15 +843,18 @@ void js_rt_bridge_hold_stateful_wrappers(DomBridge *bridge, bool hold)
                                           bridge->wrapper_plain_key_count))
             continue;
         lxb_dom_node_t *root = bridge_owned_lifetime_root(bridge->nodes[slot]);
-        if ((root == NULL || root->type != LXB_DOM_NODE_TYPE_DOCUMENT)
-            && !bridge->detached_state_held) continue;
+        if (root != NULL && root->type != LXB_DOM_NODE_TYPE_DOCUMENT
+            && !bridge->detached_state_held) {
+            /* Do not root the whole detached tree. Only the collector can
+               distinguish a reachable peer from a cycle of wrappers. */
+            if (bridge_tree_has_peers(root, bridge->nodes[slot]))
+                JS_TraceWeakEdges(runtime, bridge_trace_detached);
+            continue;
+        }
         JS_DupValueRT(runtime, js_rt_bridge_wrapper_ref(bridge, slot));
         bridge->node_wrapper_held_bits[slot / 32u] |= 1u << (slot % 32u);
         bridge->node_wrappers_held++;
     }
-    if (bridge->result != NULL
-        && bridge->node_wrappers_held > bridge->result->dom_handle_wrappers_held_peak)
-        bridge->result->dom_handle_wrappers_held_peak = bridge->node_wrappers_held;
 }
 
 /* __tilefinchNodeWrapper(handle): the live wrapper the handle's slot
@@ -882,10 +896,7 @@ JSValue js_dom_node_wrapper(JSContext *context, JSValueConst this_value,
 }
 
 /* __tilefinchKeepNodeHandle(handle): a handle-keyed bootstrap table names
-   the handle, so its connected node keeps the slot when its wrapper dies.
-   __tilefinchHoldHandleRelease(held): the bootstrap holds (or no longer
-   holds) raw handles of connected nodes across owner turns. Either only
-   keeps slots that could otherwise be released. */
+   the handle, so its connected node keeps the slot when its wrapper dies. */
 JSValue js_dom_keep_node_handle(JSContext *context, JSValueConst this_value,
                                 int argc, JSValueConst *argv)
 {
@@ -895,20 +906,6 @@ JSValue js_dom_keep_node_handle(JSContext *context, JSValueConst this_value,
     if (bridge != NULL && argc > 0
         && JS_ToInt64(context, &handle, argv[0]) == 0)
         js_rt_bridge_keep_node_handle(bridge, handle);
-    return JS_UNDEFINED;
-}
-
-JSValue js_dom_hold_handle_release(JSContext *context, JSValueConst this_value,
-                                   int argc, JSValueConst *argv)
-{
-    (void) this_value;
-    DomBridge *bridge = JS_GetContextOpaque(context);
-    if (bridge == NULL) return JS_UNDEFINED;
-    bool held = argc > 0 && JS_ToBool(context, argv[0]) > 0;
-    /* The slots the hold kept are released on the next turns. */
-    if (bridge->connected_release_held && !held)
-        bridge_arm_wrapper_sweep(bridge);
-    bridge->connected_release_held = held;
     return JS_UNDEFINED;
 }
 
@@ -1303,9 +1300,7 @@ static void bridge_retired_wrappers_flush(DomBridge *bridge,
      it (node_handle_kept_bits);
    - no adopted owner tag a new registration would not inherit (only the
      document's: connected nodes inherit 1);
-   - not the document, a shadow root's carrier or the fullscreen element;
-   - the bootstrap is not holding raw handles across turns
-     (connected_release_held).
+   - not the document, a shadow root's carrier or the fullscreen element.
    A dead wrapper carried no page state: one with an expando or used as a
    weak key is held through each collection while its node is connected
    (js_rt_bridge_hold_stateful_wrappers). Only the owner-turn sweep asks:
@@ -1315,11 +1310,9 @@ static bool bridge_connected_slot_releasable(const DomBridge *bridge,
                                              size_t slot,
                                              const lxb_dom_node_t *node)
 {
-    if (bridge->connected_release_held
-        || (bridge->node_retention_flags[slot]
-            & (BRIDGE_NODE_RETAINING | BRIDGE_NODE_EVENT_STATE
-               | BRIDGE_NODE_EVENT_STUCK | BRIDGE_NODE_EVENT_IN_HELD_TREE))
-               != 0
+    if ((bridge->node_retention_flags[slot]
+         & (BRIDGE_NODE_RETAINING | BRIDGE_NODE_EVENT_STATE
+            | BRIDGE_NODE_EVENT_STUCK | BRIDGE_NODE_EVENT_IN_HELD_TREE)) != 0
         || bridge_node_slot_kept(bridge, slot)
         || (bridge->node_owner_tags != NULL
             && bridge->node_owner_tags[slot] > 1u)
@@ -1797,6 +1790,52 @@ static lxb_dom_node_t *bridge_owned_lifetime_root(lxb_dom_node_t *node)
     return root;
 }
 
+typedef struct {
+    DomBridge *bridge;
+    size_t remaining;
+} BridgeTreeTrace;
+
+static bool bridge_reached_peer(void *opaque, lxb_dom_node_t *node)
+{
+    BridgeTreeTrace *trace = opaque;
+    if (!trace->remaining) return true; /* keep on inconclusive walk */
+    trace->remaining--;
+    DomBridge *bridge = trace->bridge;
+    size_t slot = js_dom_bridge_node_index_find(bridge, node);
+    return slot != SIZE_MAX && bridge_wrapper_slot_live(bridge, slot);
+}
+
+/* The JS graph has settled for this round. A live wrapper anywhere in a
+   detached tree makes the other nodes discoverable, including through a
+   sibling or a template. The marked references use the existing one-GC
+   hold bitmap. No holder object, allocation or JS call during collection. */
+static void bridge_trace_detached(void *opaque, JS_MarkFunc *mark, int last)
+{
+    ScriptRuntime *host = opaque;
+    DomBridge *bridge = &host->bridge;
+    BridgeTreeTrace trace = {bridge, DOM_TRAVERSAL_VISIT_LIMIT};
+    lxb_dom_node_t *previous = NULL;
+    bool reached = false;
+    for (size_t i = 0; i < bridge->node_count; i++) {
+        if (!bridge->wrapper_refs[i] || !bridge->nodes[i]) continue;
+        JSValue target = js_rt_bridge_wrapper_ref(bridge, i);
+        if (!JS_GCPendingStatefulTarget(host->runtime, target,
+                bridge->wrapper_plain_keys, bridge->wrapper_plain_key_count))
+            continue;
+        lxb_dom_node_t *root = bridge_owned_lifetime_root(bridge->nodes[i]);
+        if (!root || !bridge_tree_has_peers(root, bridge->nodes[i])) continue;
+        if (root != previous) {
+            previous = root;
+            reached = last || bridge_live_subtree_visit(
+                root, 0, bridge_reached_peer, &trace) != BRIDGE_SUBTREE_NOT_FOUND;
+        }
+        if (!reached) continue;
+        JS_MarkValue(host->runtime, target, mark);
+        bridge->node_wrapper_held_bits[i / 32u] |= 1u << (i % 32u);
+        bridge->node_wrappers_held++;
+    }
+}
+
 #include "js_event_state.inc"
 
 typedef struct {
@@ -1856,6 +1895,7 @@ static void bridge_prepare_owned_tree_destroy(DomBridge *bridge,
            image/style/layout consumers cannot retain freed descendants. */
         images_retire_subtree(bridge->images, content);
         js_rt_bridge_canvas_taints_retire_subtree(bridge, content);
+        js_rt_bridge_scroll_intents_retire(bridge, content);
         if (bridge->node_retirement != NULL)
             bridge->node_retirement(bridge->node_retirement_opaque, content);
         document_parser_insertions_discard_subtree(bridge->document, content);
@@ -1991,13 +2031,12 @@ static size_t bridge_discard_subtree_marking(DomBridge *bridge,
     if (bridge_live_subtree_visit(
             root, 0, bridge_subtree_visit_handles, &handle_scan)
         != BRIDGE_SUBTREE_NOT_FOUND) return 0;
-    unsigned char script_states[SCRIPT_DYNAMIC_NODE_LIMIT] = {0};
     for (size_t i = 0; i < bridge->script_element_count; i++) {
         BridgeSubtreeSearchResult result =
             bridge_live_subtree_contains_node(
                 root, bridge->script_elements[i].node);
         if (result == BRIDGE_SUBTREE_INDETERMINATE) return 0;
-        script_states[i] = result == BRIDGE_SUBTREE_FOUND;
+        bridge->script_elements[i].retiring = result == BRIDGE_SUBTREE_FOUND;
     }
     ScriptMutationJournal *journal = bridge->mutations;
     size_t mutation_count = journal == NULL ? 0
@@ -2093,7 +2132,7 @@ static size_t bridge_discard_subtree_marking(DomBridge *bridge,
             journal->retirement_unobserved = true;
         }
     }
-    js_rt_script_element_states_purge_marked(bridge, script_states);
+    js_rt_script_element_states_purge_retiring(bridge);
     size_t released = 0;
     for (size_t i = handle_scan.first_slot;
          i <= handle_scan.last_slot && i < bridge->node_count; i++) {
@@ -2116,6 +2155,7 @@ static size_t bridge_discard_subtree_marking(DomBridge *bridge,
     script_runtime_end_parser_layouts(bridge->host);
     images_retire_subtree(bridge->images, root);
     js_rt_bridge_canvas_taints_retire_subtree(bridge, root);
+    js_rt_bridge_scroll_intents_retire(bridge, root);
     /* Every handle in the subtree, template contents included, is retired
        above. */
     js_rt_image_preload_forget_released(bridge);

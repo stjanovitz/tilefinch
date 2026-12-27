@@ -470,8 +470,10 @@ static int run_location_stage(ScriptRuntime *runtime, const char *source,
     }
     char url[2048];
     bool replace = false, activated = false;
-    CHECK(script_runtime_consume_navigation(runtime, url, sizeof(url),
-                                            &replace, &activated));
+    bool requested = script_runtime_consume_navigation(
+        runtime, url, sizeof(url), &replace, NULL, &activated);
+    CHECK(requested == (expected_url != NULL));
+    if (!requested) return 0;
     if (strcmp(url, expected_url) != 0 || replace != expected_replace) {
         fprintf(stderr, "location probe: navigation url=%s replace=%d\n",
                 url, replace);
@@ -500,13 +502,12 @@ static int test_location_navigation_timing(void)
        not have moved for any of them. */
     int failed = run_location_stage(runtime, location_cross_document_probe,
                                     "CROSS-OK",
-                                    "https://conformance.test/doc-set", false);
-    /* Fragment navigations and history entries stay same-document and
-       update the URL synchronously. */
+                                    "https://conformance.test/doc-set", true);
+    /* Fragment navigations and history entries update the URL at once and
+       ask the host for nothing. */
     if (failed == 0)
         failed = run_location_stage(
-            runtime, location_same_document_probe, "SAME-OK",
-            "https://conformance.test/pushed?z=1#four", true);
+            runtime, location_same_document_probe, "SAME-OK", NULL, false);
     script_runtime_destroy(runtime);
     document_destroy(&document);
     CHECK(failed == 0 && budget.current == 0);
@@ -833,9 +834,7 @@ static const char element_members_probe[] =
     "globalThis.pocSummary=failures.length?'FAIL '+failures.join(' | ')"
     ":'ELEMENT-MEMBERS-OK';";
 
-/* URL and URLSearchParams statics and attributes. Tilefinch's URL layer
-   rejects userinfo by design (src/url.c), so username and password are
-   always empty and setting them leaves the URL unchanged. */
+/* URL and URLSearchParams statics and attributes. */
 static const char url_members_probe[] =
     "const failures=[],expect=(name,ok)=>{if(!ok)failures.push(name)};"
     "const t=(name,f)=>{try{expect(name,f())}catch(e){failures.push(name+':'+e)}};"
@@ -847,10 +846,10 @@ static const char url_members_probe[] =
     "&&typeof Object.getOwnPropertyDescriptor(URLSearchParams.prototype,"
     "'size').get==='function';});"
     "t('userinfo',()=>{const u=new URL('https://example.test/p?q#h');"
-    "u.username='who';u.password='secret';"
-    "return 'username' in URL.prototype&&'password' in URL.prototype"
-    "&&u.username===''&&u.password===''"
-    "&&u.href==='https://example.test/p?q#h';});"
+    "u.username='who:';u.password='secret';"
+    "return u.username==='who%3A'&&u.password==='secret'"
+    "&&u.origin==='https://example.test'&&u.host==='example.test'"
+    "&&u.href==='https://who%3A:secret@example.test/p?q#h';});"
     "t('canParse',()=>URL.canParse('https://example.test/')===true"
     "&&URL.canParse('nope')===false&&URL.canParse('/x')===false"
     "&&URL.canParse('/x','https://example.test/a/')===true"
@@ -866,10 +865,10 @@ static const char url_members_probe[] =
     ":'URL-MEMBERS-OK';";
 
 /* A refused query must not leave a live URL and its searchParams describing
-   different addresses. The 8192-entry ceiling is intentionally exercised. */
+   different addresses. More pairs than any page may add are refused. */
 static const char url_query_refusal_probe[] =
     "const u=new URL('https://example.test/a?old=1'),p=u.searchParams;"
-    "let refused=false;try{u.search='?'+Array(8193).fill('a=1').join('&')}"
+    "let refused=false;try{u.search='?'+'a=1&'.repeat(70000)}"
     "catch(e){refused=e instanceof RangeError}"
     "globalThis.pocSummary=refused&&u.search==='?old=1'"
     "&&u.href==='https://example.test/a?old=1'&&p===u.searchParams"
@@ -1098,13 +1097,15 @@ static const char face_focus_probe[] =
 /* sendBeacon() returns true only for a beacon the network queue admitted:
    it measures the request the way the queue does (URL and headers too),
    not by its body alone. Native starts are held pending so the first
-   request keeps its bytes queued. */
+   requests keep their bytes queued, just short of the four full bodies the
+   queue holds. */
 static const char beacon_admission_probe[] =
     "const real=__tilefinchFetchAsync;let next=1000;"
     "globalThis.__tilefinchFetchAsync=()=>++next;"
     "const s=__tilefinchNetworkQueueStats;"
-    "fetch('/hold',{method:'POST',body:new Uint8Array(40000)}).catch(()=>{});"
-    "const remaining=96*1024-s.currentBytes,before=s.admitted,"
+    "for(let i=0;i<4;i++)"
+    "fetch('/hold',{method:'POST',body:new Uint8Array(250000)}).catch(()=>{});"
+    "const remaining=4*256*1024-s.currentBytes,before=s.admitted,"
     "sent=navigator.sendBeacon('/beacon-with-a-long-path',"
     "new Uint8Array(remaining-8)),admitted=s.admitted-before,"
     "fits=navigator.sendBeacon('/b',new Uint8Array(64)),"
@@ -1147,18 +1148,18 @@ static const char constructed_split_probe[] =
     "const texts=css=>{const s=new CSSStyleSheet();s.replaceSync(css);"
     "return [...s.cssRules].map(r=>r.cssText).join('|')};"
     "t('parentheses',()=>texts('@media (min-width:1px;) {.a{color:red}}"
-    " .b{color:blue}')==='@media (min-width:1px;) {.a{color:red}}|"
-    ".b{color:blue}');"
+    " .b{color:blue}')==='@media (min-width: 1px;) {\\n  .a { color: red; }\\n}|"
+    ".b { color: blue; }');"
     "t('stray brace',()=>texts('} .a{color:red} .b{color:blue}')==="
-    "'} .a{color:red}|.b{color:blue}');"
+    "'.b { color: blue; }');"
     "t('unclosed',()=>texts('.a{color:red} .b{color:blue  ')==="
-    "'.a{color:red}|.b{color:blue}');"
+    "'.a { color: red; }|.b { color: blue; }');"
     "t('bridges deleted',()=>!['__tilefinchCssStatementEnds',"
     "'__tilefinchConstructedSheetText','__tilefinchSetAdoptedSheets']"
     ".some(name=>name in globalThis));"
     "t('wide text',()=>texts('.\\u00e9{content:\"\\ud83d\\ude00;\"}"
-    ".c{color:red}')==='.\\u00e9{content:\"\\ud83d\\ude00;\"}|"
-    ".c{color:red}');"
+    ".c{color:red}')==='.\\u00e9 { content: \"\\ud83d\\ude00;\"; }|"
+    ".c { color: red; }');"
     "globalThis.pocSummary=failures.length?'FAIL '+failures.join(' | ')"
     ":'CONSTRUCTED-SPLIT-OK';";
 
@@ -1231,13 +1232,14 @@ static const char url_opaque_base_probe[] =
     ":'URL-OPAQUE-BASE-OK';";
 
 /* A document whose own URL is not a network URL (a fixture file path, as
-   psp-browser-lab --fixture runs) still resolves relative input against its
-   fallback base, through location.href and document.baseURI too, while an
-   opaque base passed by script rejects it. */
+   psp-browser-lab --fixture runs) still resolves relative input through
+   location.href and document.baseURI, while an opaque base passed by script
+   rejects it. */
 static const char url_document_base_probe[] =
     "const failures=[],t=(name,f)=>{try{if(!f())failures.push(name)}"
     "catch(e){failures.push(name+':'+e)}};"
-    "t('implicit',()=>new URL('a/../b.js').pathname.endsWith('/b.js'));"
+    "t('no base',()=>{try{new URL('a/../b.js')}catch(e){"
+    "return e instanceof TypeError}return false});"
     "t('location',()=>/^https?:/.test(location.href)"
     "&&new URL('c.js',location.href).pathname.endsWith('/c.js'));"
     "t('baseURI',()=>new URL('d.js',document.baseURI).pathname.endsWith('/d.js'));"
@@ -1756,8 +1758,11 @@ static int test_writable_terminal_handoffs(void)
         "{const root=await navigator.storage.getDirectory(),file=await root.getFileHandle("
         "'task-refusal.txt',{create:true});for(const close of [false,true]){const stream="
         "await file.createWritable(),owner=stream.getWriter(),closed=out(owner.closed),ids=[];"
-        "for(let i=0;i<256;i++){const id=setTimeout(()=>{},60000);if(!id)break;ids.push(id)}"
-        "expect('bounded timer fixture',ids.length>0&&ids.length<256);const error=await out("
+        /* Memory decides the bound, so what a collection gives back after
+           the first refusal is filled as well. */
+        "for(let pass=0;pass<8;pass++){for(let i=0;i<20000;i++){const id=setTimeout("
+        "()=>{},60000);if(!id)break;ids.push(id)}await 0}"
+        "expect('bounded timer fixture',ids.length>0&&ids.length<20000);const error=await out("
         "close?owner.close():owner.write('discard'));for(const id of ids)clearTimeout(id);"
         "expect('writer task refuses safely',error.name==='QuotaExceededError'&&await closed"
         "===error);const retry=await file.createWritable();await retry.abort();expect('refused "
@@ -1931,7 +1936,7 @@ static const char reflected_attributes_probe[] =
     "t('rowspan',()=>td.rowSpan===1&&(td.setAttribute('rowspan','0'),td.rowSpan===0));"
     "const ta=document.createElement('textarea');"
     "t('cols',()=>ta.cols===20&&ta.rows===2);"
-    "t('cols0',()=>{try{ta.cols=0;return false}catch(e){return e.name==='IndexSizeError'}});"
+    "t('cols0',()=>(ta.cols=0,ta.cols===20&&ta.getAttribute('cols')==='20'));"
     "const b=document.createElement('button');"
     "t('formAction',()=>b.formAction===location.href&&(b.formAction='/go',b.formAction==='https://conformance.test/go'));"
     "t('formMethod',()=>b.formMethod===''&&(b.formMethod='POST',b.formMethod==='post')&&(b.formMethod='x',b.formMethod==='get'));"
@@ -2229,13 +2234,14 @@ static const char aria_reflection_probe[] =
     "catch(e){return isTypeError(e)}});"
     COMPAT_SUMMARY("ARIA-REFLECTION-OK");
 
-/* Everywhere else only the ARIA members every site had before the set was
-   added (v0.1.50: role, ariaAtomic, ariaLive) exist, reflecting their
-   content attributes; no other ARIA member exists, on elements or their
-   prototypes, and the content attributes still work. */
+/* Everywhere else only the ARIA members pages commonly set exist,
+   reflecting their content attributes; no other ARIA member exists, on
+   elements or their prototypes, and the content attributes still work. */
 static const char aria_absent_probe[] =
     COMPAT_PRELUDE
-    "const kept=['role','ariaAtomic','ariaLive'],names=" ARIA_STRING_NAMES
+    "const kept=('role ariaAtomic ariaLive ariaLabel ariaHidden ariaExpanded "
+    "ariaCurrent ariaDisabled ariaSelected ariaPressed ariaChecked')"
+    ".split(' '),names=" ARIA_STRING_NAMES
     ".concat(" ARIA_ELEMENT_NAMES ").filter(n=>!kept.includes(n));"
     "const img=document.createElement('img');"
     "t('kept',()=>kept.every(n=>{const d=Object.getOwnPropertyDescriptor("
@@ -2247,8 +2253,8 @@ static const char aria_absent_probe[] =
     "&&!Object.hasOwn(img,n)}));"
     "t('absent',()=>names.every(n=>!(n in img)&&!(n in Element.prototype)"
     "&&!(n in document.body)));"
-    "t('attributes',()=>(img.setAttribute('aria-label','x'),"
-    "img.getAttribute('aria-label')==='x'&&img.ariaLabel===undefined));"
+    "t('attributes',()=>(img.setAttribute('aria-sort','x'),"
+    "img.getAttribute('aria-sort')==='x'&&img.ariaSort===undefined));"
     "t('no host channel',()=>!('__tilefinchHostChannel' in globalThis));"
     COMPAT_SUMMARY("ARIA-ABSENT-OK");
 
@@ -2666,7 +2672,7 @@ static int test_window_and_document_constants(void)
         failed++;
     /* The ARIA reflections: present on google.com and its subdomains (the
        sign-in page and its /_/bscframe child frame among them), absent
-       elsewhere, look-alike hosts included. */
+       elsewhere but for the common ones, look-alike hosts included. */
     static const char *const aria_sites[] = {
         "https://accounts.google.com/v3/signin/identifier",
         "https://accounts.google.com/_/bscframe",

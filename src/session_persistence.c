@@ -1,4 +1,5 @@
 #include "tilefinch/session_persistence.h"
+#include "store_binary.h"
 #include "store_io.h"
 #include "tilefinch/platform.h"
 
@@ -121,50 +122,13 @@ struct BrowserSessionPersistenceLoad {
     char response[TILEFINCH_URL_SERIALIZED_LIMIT];
     char policy[BROWSER_REFERRER_POLICY_LIMIT];
     char origin[BROWSER_ORIGIN_LIMIT];
-    char key[BROWSER_KEY_LIMIT];
+    char key[BROWSER_STORAGE_KEY_LIMIT];
     unsigned char *value;
     size_t body_length;
     uint64_t stamp;
     uint32_t flags;
     bool body_skipped;
 };
-
-static uint32_t hash_update(uint32_t hash, const void *data, size_t length)
-{
-    const unsigned char *bytes = data;
-    for (size_t i = 0; i < length; i++) {
-        hash = (hash ^ bytes[i]) * UINT32_C(16777619);
-    }
-    return hash;
-}
-
-static void put_u32(unsigned char output[4], uint32_t value)
-{
-    output[0] = (unsigned char) value;
-    output[1] = (unsigned char) (value >> 8);
-    output[2] = (unsigned char) (value >> 16);
-    output[3] = (unsigned char) (value >> 24);
-}
-
-static void put_u64(unsigned char output[8], uint64_t value)
-{
-    put_u32(output, (uint32_t) value);
-    put_u32(output + 4, (uint32_t) (value >> 32));
-}
-
-static uint32_t get_u32(const unsigned char input[4])
-{
-    return (uint32_t) input[0]
-        | (uint32_t) input[1] << 8
-        | (uint32_t) input[2] << 16
-        | (uint32_t) input[3] << 24;
-}
-
-static uint64_t get_u64(const unsigned char input[8])
-{
-    return (uint64_t) get_u32(input)
-        | (uint64_t) get_u32(input + 4) << 32;
-}
 
 static bool add_size(size_t *value, size_t addition)
 {
@@ -207,20 +171,20 @@ static void writer_bytes(PersistWriter *writer, const void *data,
         return;
     }
     if (!writer->size_only)
-        writer->hash = hash_update(writer->hash, data, length);
+        writer->hash = store_hash_update(writer->hash, data, length);
 }
 
 static void writer_u32(PersistWriter *writer, uint32_t value)
 {
     unsigned char encoded[4];
-    put_u32(encoded, value);
+    store_put_u32(encoded, value);
     writer_bytes(writer, encoded, sizeof(encoded));
 }
 
 static void writer_u64(PersistWriter *writer, uint64_t value)
 {
     unsigned char encoded[8];
-    put_u64(encoded, value);
+    store_put_u64(encoded, value);
     writer_bytes(writer, encoded, sizeof(encoded));
 }
 
@@ -467,13 +431,13 @@ static void build_header(unsigned char header[PERSIST_HEADER_BYTES],
 {
     memset(header, 0, PERSIST_HEADER_BYTES);
     memcpy(header, persist_magic, sizeof(persist_magic));
-    put_u32(header + 8, plan->version);
-    put_u32(header + 12, PERSIST_HEADER_BYTES);
-    put_u32(header + 16, plan->mask);
-    put_u32(header + 20, (uint32_t) payload_bytes);
-    put_u32(header + 24, hash);
-    put_u32(header + 28, (uint32_t) plan->cache_count);
-    put_u32(header + 32, (uint32_t) plan->storage_count);
+    store_put_u32(header + 8, plan->version);
+    store_put_u32(header + 12, PERSIST_HEADER_BYTES);
+    store_put_u32(header + 16, plan->mask);
+    store_put_u32(header + 20, (uint32_t) payload_bytes);
+    store_put_u32(header + 24, hash);
+    store_put_u32(header + 28, (uint32_t) plan->cache_count);
+    store_put_u32(header + 32, (uint32_t) plan->storage_count);
 }
 
 /* Missing files and clean short/non-snapshot headers have no version.
@@ -489,7 +453,7 @@ static bool persist_file_version(const char *path, uint32_t *version)
     bool ok = !ferror(file);
     if (fclose(file) != 0 || !ok) return false;
     if (read == sizeof(header) && memcmp(header, persist_magic, sizeof(persist_magic)) == 0)
-        *version = get_u32(header + 8);
+        *version = store_get_u32(header + 8);
     return true;
 }
 
@@ -703,7 +667,7 @@ static bool async_read(
     }
     if (payload) {
         load->payload_remaining -= received;
-        load->hash = hash_update(load->hash, at, received);
+        load->hash = store_hash_update(load->hash, at, received);
     }
     if (record) load->record_remaining -= received;
     *offset += received;
@@ -726,7 +690,7 @@ static bool async_read_scalar(
 
 static uint32_t async_take_u32(BrowserSessionPersistenceLoad *load)
 {
-    uint32_t value = get_u32(load->scalar);
+    uint32_t value = store_get_u32(load->scalar);
     load->scalar_read = 0;
     load->scalar_size = 0;
     return value;
@@ -734,7 +698,7 @@ static uint32_t async_take_u32(BrowserSessionPersistenceLoad *load)
 
 static uint64_t async_take_u64(BrowserSessionPersistenceLoad *load)
 {
-    uint64_t value = get_u64(load->scalar);
+    uint64_t value = store_get_u64(load->scalar);
     load->scalar_read = 0;
     load->scalar_size = 0;
     return value;
@@ -799,12 +763,18 @@ static bool async_commit_cache(BrowserSessionPersistenceLoad *load)
         || !http_field_value_valid(load->vary)
         || !tilefinch_url_request_key(
                load->url, request_key, sizeof(request_key))
-        || strcmp(load->url, request_key) != 0
         || cache_entry_direct(staging, load->url) != NULL) {
         load->status = BROWSER_SESSION_PERSISTENCE_CORRUPT;
         return false;
     }
     if (load->body_skipped) return true;
+    /* An address an earlier version spelled another way is asked for under
+       its new spelling, so nothing would find this record. */
+    if (strcmp(load->url, request_key) != 0) {
+        budget_free(load->target->budget, load->value);
+        load->value = NULL;
+        return true;
+    }
     BrowserSharedBody *body = browser_shared_body_take(
         staging->budget, load->value, body_length);
     if (body == NULL) {
@@ -1033,12 +1003,12 @@ BrowserSessionPersistenceLoadProgress browser_session_persistence_load_pump(
             if (!async_read(
                     load, load->header, sizeof(load->header),
                     &load->header_read, &budget, false, false)) break;
-            load->version = get_u32(load->header + 8);
-            load->stored_mask = get_u32(load->header + 16);
-            load->payload_remaining = get_u32(load->header + 20);
-            load->expected_hash = get_u32(load->header + 24);
-            load->expected_cache = get_u32(load->header + 28);
-            load->expected_storage = get_u32(load->header + 32);
+            load->version = store_get_u32(load->header + 8);
+            load->stored_mask = store_get_u32(load->header + 16);
+            load->payload_remaining = store_get_u32(load->header + 20);
+            load->expected_hash = store_get_u32(load->header + 24);
+            load->expected_cache = store_get_u32(load->header + 28);
+            load->expected_storage = store_get_u32(load->header + 32);
             if (memcmp(load->header, persist_magic,
                        sizeof(persist_magic)) == 0
                 && load->version > PERSIST_VERSION) {
@@ -1049,7 +1019,7 @@ BrowserSessionPersistenceLoadProgress browser_session_persistence_load_pump(
             if (memcmp(
                     load->header, persist_magic, sizeof(persist_magic)) != 0
                 || load->version < PERSIST_VERSION_LEGACY
-                || get_u32(load->header + 12) != PERSIST_HEADER_BYTES
+                || store_get_u32(load->header + 12) != PERSIST_HEADER_BYTES
                 || load->stored_mask == 0
                 || (load->stored_mask & ~BROWSER_SESSION_PERSIST_ALL) != 0
                 || load->payload_remaining

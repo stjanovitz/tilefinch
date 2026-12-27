@@ -17,8 +17,7 @@
 
 #include "tilefinch/budget.h"
 #include "tilefinch/budget_quickjs.h"
-
-#define MIB (1024u * 1024u)
+#include "quickjs_test_limits.h"
 
 /* ASan's stack redzones make each nested parser frame much larger. Keep the
    closure/first-call comparison deep without crossing its 4 MiB JS stack
@@ -37,18 +36,6 @@
 #define TILEFINCH_TEST_NESTING "40"
 #define TILEFINCH_TEST_NESTING_RESULT "1,40 12345"
 #endif
-
-static size_t test_stack_limit(void)
-{
-#if defined(__has_feature)
-#if __has_feature(address_sanitizer)
-    return 4u * MIB;
-#endif
-#elif defined(__SANITIZE_ADDRESS__)
-    return 4u * MIB;
-#endif
-    return 256u * 1024u;
-}
 
 /* ---------------------------------------------------------------- realms */
 
@@ -1602,11 +1589,6 @@ static const char serialized_module[] =
     "export function position() { try { null.q; } catch (e) { return e.stack.split('\\n')[0].trim(); } }\n"
     "early();\n";
 
-static const ModuleSource serialized_modules[] = {
-    { "serialized", serialized_module },
-    { NULL, NULL }
-};
-
 static const char serialized_probe[] =
     "import { hit, Counter, arrow, text, position, early } from 'serialized';\n"
     "const c = new Counter(); c.up();\n"
@@ -1863,6 +1845,31 @@ static int interrupt_when_armed(JSRuntime *rt, void *opaque)
 {
     (void) rt;
     return *(const int *) opaque;
+}
+
+/* Below the parser's token interval, but enough uses of outer names to
+   interrupt the following scope-resolution pass. No execution polls. */
+static int run_interrupted_scope_resolution(void)
+{
+    Realm realm;
+    if (!realm_open(&realm, 0u)) return 1;
+    char source[8192];
+    size_t n = (size_t)sprintf(source, "(function(a){return function(){return a");
+    for (int i = 0; i < 700; i++) { source[n++] = '+'; source[n++] = 'a'; }
+    n += (size_t)sprintf(source + n, "}})(1)()");
+    int armed = 1;
+    JS_SetInterruptHandler(realm.rt, interrupt_when_armed, &armed);
+    JSValue value = JS_Eval(realm.ctx, source, n, "scope.js",
+                            JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    JS_SetInterruptHandler(realm.rt, NULL, NULL);
+    char *error = JS_IsException(value) ? value_text(realm.ctx, value) : NULL;
+    if (!error && !JS_IsException(value)) JS_FreeValue(realm.ctx, value);
+    int failed = !error || strcmp(error, "EXC InternalError: interrupted") != 0;
+    free(error);
+    if (!eval_equals(&realm, source, "701")) failed = 1;
+    if (!realm_close(&realm)) failed = 1;
+    if (failed) fprintf(stderr, "scope resolution interrupt/retry failed\n");
+    return failed;
 }
 
 static int run_interrupted_first_call(void)
@@ -2296,6 +2303,7 @@ int main(void)
     if (run_serialized_module(true) != 0) failed = 1;
     if (run_serialized_after_calls() != 0) failed = 1;
     if (run_interrupted_first_call() != 0) failed = 1;
+    if (run_interrupted_scope_resolution() != 0) failed = 1;
     if (run_native_capture_getter() != 0) failed = 1;
     bool refused = false;
     for (size_t allowance = 0; allowance <= 16384; allowance += 128) {

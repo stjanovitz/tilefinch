@@ -56,8 +56,11 @@ def verify(sdk, files):
             path.write_bytes(data)
         pthread = root / "pthread-embedded/platform/psp"
         kernel = root / "psp-cfw-sdk/src/SystemCtrlForKernel"
-        subprocess.run(["make", "-s", "-j4", "install", f"DESTDIR={root}/local"], cwd=pthread, check=True)
-        subprocess.run(["make", "-s", "-j4", "quiet=quiet_"], cwd=kernel,
+        jobs = min(4, int(os.environ.get("PSP_BROWSER_JOBS", "4")))
+        if jobs < 1:
+            raise ValueError("expected a positive job count")
+        subprocess.run(["make", "-s", f"-j{jobs}", "install", f"DESTDIR={root}/local"], cwd=pthread, check=True)
+        subprocess.run(["make", "-s", f"-j{jobs}", "quiet=quiet_"], cwd=kernel,
                        stdout=subprocess.DEVNULL, check=True)
         for base, dest in [(root / "local/include", sdk / "psp/include"),
                            (root / "psp-cfw-sdk/include", sdk / "psp/sdk/include")]:
@@ -66,7 +69,9 @@ def verify(sdk, files):
                     raise ValueError(f"PSPDEV header mismatch: {header.name}")
         def native(path, options):
             normalized = root / "normalized.a"
-            subprocess.run(["psp-objcopy", *options, path, normalized], check=True)
+            # Otherwise two consecutive objcopy invocations can stamp the
+            # same archive index with different seconds. Compare every byte.
+            subprocess.run(["psp-objcopy", "-D", *options, path, normalized], check=True)
             return normalized.read_bytes()
 
         archives = [(pthread / "libpthread.a", "psp/lib", ["-R", ".gnu.lto_*", "-R", ".comment"]),
@@ -81,7 +86,10 @@ def main():
     parser.add_argument("--cache", type=Path, default=ROOT / "third_party/cache")
     parser.add_argument("--version", required=True)
     parser.add_argument("--sequence", required=True, type=int)
-    parser.add_argument("--output", required=True, type=Path)
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--output", type=Path)
+    action.add_argument("--check-inputs", action="store_true",
+                        help="check revisions and source pins only; not a substitute for building")
     args = parser.parse_args()
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.version) or args.sequence < 1:
         parser.error("expected VERSION and a positive release sequence")
@@ -118,6 +126,8 @@ def main():
     files["psp-cfw-sdk/COPYING"] = (ROOT / "third_party/notices/pspdev/psp-cfw-sdk/gpl-3.0.txt").read_bytes()
     files["README.md"] = (ROOT / "docs/PSP_RELINK.md").read_bytes()
     files["BUILD.txt"] = ("\n".join(info) + "\n").encode()
+    if args.check_inputs:
+        return
     verify(sdk, files)
     with zipfile.ZipFile(args.output, "x") as archive:
         for name in sorted(files):

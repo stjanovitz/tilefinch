@@ -173,7 +173,7 @@ bool navigation_stream_prepare_runtime(NavigationDocumentStream *stream,
         stream->referrer_policy, true,
         &stream->viewport,
         SCRIPT_DOCUMENT_SCOPE_TOP_LEVEL, stream->fetch_domain,
-        NULL, &stream->canvas_images, stream->fonts,
+        NULL, &stream->canvas_images, stream->fonts, NULL,
         &stream->script_result);
 #ifdef TILEFINCH_LIBRARY_BRIDGE
     /* Only the runner's explicit entry navigation carries this grant.

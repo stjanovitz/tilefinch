@@ -109,12 +109,13 @@ cp "$root/certs/roots.pem" "$work/roots.pem"
 printf '\n' >>"$work/roots.pem"
 cat "$work/tls-ca.pem" >>"$work/roots.pem"
 
-cmake --preset psp -B "$build_dir" \
+python3 -B "$root/scripts/release_stage.py" update-config cmake --preset psp -B "$build_dir" \
     -DTILEFINCH_PSP_VALIDATION_LOG=ON \
     -DTILEFINCH_RELEASE_SEQUENCE=1 \
     -DTILEFINCH_UPDATE_ROOT_V1="$work/root-v1.tfur" \
     -DPSP_BROWSER_PSP_CA_BUNDLE="$work/roots.pem"
-cmake --build "$build_dir" --target tilefinch-psp-install-tree -j8
+python3 -B "$root/scripts/release_stage.py" update-build cmake --build "$build_dir" \
+    --target tilefinch-psp-install-tree -j "${PSP_BROWSER_JOBS-${TILEFINCH_RELEASE_CPUS-8}}"
 
 python3 "$root/tools/tilefinch_update_tool.py" pack \
     --directory "$build_dir/tilefinch-install/Tilefinch/slot-a" \
@@ -157,6 +158,7 @@ done
 port=$(sed -n '1p' "$work/port")
 
 PSP_BROWSER_PSP_BUILD_DIR="$build_dir" \
+    python3 -B "$root/scripts/release_stage.py" update-journey \
     "$root/scripts/run-ppsspp-network.sh" \
         --update-e2e \
         "https://127.0.0.1:$port/tilefinch-update-v1.tfum" \

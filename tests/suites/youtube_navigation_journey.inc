@@ -138,7 +138,7 @@ static int test_youtube_interrupted_details(void)
         fprintf(stderr,"Details replay matched=%zu unmatched=%zu served=%zu: %s\n",stats.matched_request_count,
                 stats.unmatched_request_count,fetch_trace_replay_served_count(),browser_engine_last_error(e));
     CHECK(stats.matched_request_count == 3 && !stats.unmatched_request_count);
-    fetch_trace_end(); remove_youtube_records_replay(dir,3);
+    fetch_trace_end(); remove_records_replay(dir,3);
     /* Make the good response available only after explicit Retry. A keyed
        replay can otherwise prefer it over the matching transport failure. */
     CHECK(write_youtube_records_replay(dir,records+3,1)
@@ -160,7 +160,7 @@ static int test_youtube_interrupted_details(void)
         && controller_focused_node(browser_engine_controller(e)) == youtube_journey_link(e,"TFTEST00009","details"));
     Budget *owned = browser_engine_budget(e);
     CHECK(browser_engine_shutdown(e) && !owned->current && !owned->external_reserved);
-    browser_engine_destroy(e); fetch_trace_end(); remove_youtube_records_replay(dir,1); free(list);
+    browser_engine_destroy(e); fetch_trace_end(); remove_records_replay(dir,1); free(list);
     return 0;
 }
 
@@ -208,15 +208,19 @@ static int test_youtube_superseded_search_journey(void)
         {"GET", "https://i.ytimg.com/vi/TFNEW000009/default.jpg", "image/png", thumb, sizeof(thumb) - 1u},
         youtube_fixture_record("POST", "https://m.youtube.com/youtubei/v1/browse?key=fixture-key&prettyPrint=false",
             "application/json", "http-youtube-personalized/0001.body", &feed),
+        {"GET", "https://i.ytimg.com/vi/TFNEW000009/hqdefault.jpg", "image/png", thumb, sizeof(thumb) - 1u},
     };
     CHECK(feed_identity && feed);
-    const unsigned delays[] = {0u, 80u, 5u, 0u, 20u, 80u};
+    const unsigned delays[] = {0u, 80u, 5u, 0u, 20u, 80u, 12u};
     static const int zooms[] = {100, 125, 150};
     for (unsigned lane = 0; lane < 3u; lane++) {
         const unsigned old_status = lane == 1u ? 503u : 200u;
-        const unsigned statuses[] = {200u, old_status, 200u, 200u, 200u, old_status};
+        const unsigned statuses[] = {200u, old_status, 200u, 200u, 200u, old_status, 200u};
+        /* Omit the watch thumbnail in the middle replay. */
+        const bool missing = lane == 1u;
+        const size_t record_count = missing ? 6u : 7u;
         char directory[128], error[256] = {0};
-        CHECK(write_youtube_records_replay_delayed(directory, records, 6, delays, statuses)
+        CHECK(write_youtube_records_replay_delayed(directory, records, record_count, delays, statuses)
             && fetch_trace_replay_begin_response_keyed(directory, error, sizeof(error)));
         BrowserDeviceProfile profile;
         BrowserConfig config;
@@ -348,8 +352,38 @@ static int test_youtube_superseded_search_journey(void)
         snprintf(selected_details_url, sizeof(selected_details_url), "%s", action.url);
         CHECK(browser_engine_begin_navigation_action(engine, &action, MIB, 1000)
             && youtube_journey_finish(engine) == BROWSER_NAVIGATION_JOB_SUCCEEDED
-            && strstr(nav->page.document_url, selected_id)
-            && browser_engine_begin_navigation_history(engine, false, MIB, 1000)
+            && strstr(nav->page.document_url, selected_id));
+        /* The watch picture arrives after the play target. It must paint
+           into the existing box, leaving focus and hit testing intact even
+           when the picture fails to load. */
+        lxb_dom_node_t *play = youtube_journey_link(engine, selected_id, "watch-target");
+        CHECK(play && browser_engine_focus_node(engine, play)
+            && browser_engine_render_frame(engine, NULL));
+        const uint32_t empty = youtube_journey_thumb_ink(engine, play);
+        const size_t flows = nav->performance.background_image_relayouts;
+        CHECK(empty && nav->page.image_continuation_pending);
+        for (unsigned pump = 0; nav->page.image_continuation_pending && pump < 320u; pump++) {
+            if (lane == 0u) (void)browser_engine_prepare_focused_provider_media_thumbnail(engine);
+            (void)browser_engine_run_idle_work(engine, NULL);
+        }
+        CHECK(!nav->page.image_continuation_pending && browser_engine_render_frame(engine, NULL)
+            && controller_focused_node(browser_engine_controller(engine)) == play);
+        const uint32_t painted = youtube_journey_thumb_ink(engine, play);
+        CHECK(painted && (painted == empty) == missing);
+        CHECK(nav->performance.background_image_relayouts == flows);
+        const LayoutNodeBox *target = layout_box_for_node(&nav->page.layout, play);
+        CHECK(target);
+        int px = viewport_css_to_device(&nav->viewport, target->x + target->width / 4);
+        int py = viewport_css_to_device(&nav->viewport, target->y + target->height / 2
+            - navigation_current(nav)->scroll_y);
+        bool activate = false;
+        CHECK(browser_engine_pointer_event(engine, CONTROLLER_POINTER_MOVE, px, py, NULL, NULL)
+            && browser_engine_pointer_event(engine, CONTROLLER_POINTER_DOWN, px, py, NULL, NULL)
+            && browser_engine_pointer_event(engine, CONTROLLER_POINTER_UP, px, py, &activate, NULL)
+            && activate && browser_engine_pointer_commit_click(engine)
+            && browser_engine_activate(engine, &action) && action.prefer_native_media
+            && strstr(action.url, selected_id));
+        CHECK(browser_engine_begin_navigation_history(engine, false, MIB, 1000)
             && youtube_journey_finish(engine) == BROWSER_NAVIGATION_JOB_SUCCEEDED);
         /* The old records outlive Back in the replay, but cancellation destroys
            their scheduler owners, so neither HTTP outcome reaches the page. */
@@ -376,7 +410,7 @@ static int test_youtube_superseded_search_journey(void)
         CHECK(browser_engine_shutdown(engine) && owned->current == 0);
         browser_engine_destroy(engine);
         fetch_trace_end();
-        remove_youtube_records_replay(directory, 6);
+        remove_records_replay(directory, record_count);
     }
     free(feed_identity);
     free(feed);
@@ -443,7 +477,7 @@ static int test_youtube_search_admits_request_before_bold_faces(void)
         }
         Budget *budget = browser_engine_budget(e);
         CHECK(browser_engine_shutdown(e) && budget->current == 0);
-        browser_engine_destroy(e); fetch_trace_end(); remove_google_identity_replay(dir, 1);
+        browser_engine_destroy(e); fetch_trace_end(); remove_records_replay(dir, 1);
     }
     return 0;
 }
@@ -560,7 +594,7 @@ static int test_youtube_results_player_handoff(void)
         CHECK(browser_engine_shutdown(engine) && !budget->current && !budget->external_reserved);
         browser_engine_destroy(engine);
         fetch_trace_end();
-        remove_youtube_records_replay(directory, 6);
+        remove_records_replay(directory, 6);
     }
     free(search);
     free(watch);
@@ -688,7 +722,7 @@ static int test_youtube_history_reordered_results(void)
         CHECK(browser_engine_shutdown(engine) && owned->current == 0);
         browser_engine_destroy(engine);
         fetch_trace_end();
-        remove_youtube_records_replay(directory, 3u);
+        remove_records_replay(directory, 3u);
     }
     return 0;
 }
@@ -735,7 +769,7 @@ static int test_youtube_history_keeps_duplicate_playlist_occurrence(void)
     CHECK(browser_engine_shutdown(engine) && owned->current == 0);
     browser_engine_destroy(engine);
     fetch_trace_end();
-    remove_youtube_records_replay(directory, 2u);
+    remove_records_replay(directory, 2u);
     return 0;
 }
 
@@ -860,7 +894,7 @@ static int test_youtube_refresh_defers_to_later_browsing(void)
         browser_engine_destroy(engine);
         fetch_trace_end();
     }
-    remove_youtube_records_replay(directory, 2u);
+    remove_records_replay(directory, 2u);
     return 0;
 }
 
@@ -914,7 +948,7 @@ static int test_youtube_header_refresh_keeps_recommendation_focus(void)
     CHECK(browser_engine_shutdown(engine) && owned->current == 0);
     browser_engine_destroy(engine);
     fetch_trace_end();
-    remove_google_identity_replay(directory, 2u);
+    remove_records_replay(directory, 2u);
     return 0;
 }
 
@@ -1087,7 +1121,7 @@ static int test_youtube_provider_layout_states(void)
         CHECK(browser_engine_render_frame(engine, NULL));
         Budget *owned = browser_engine_budget(engine);
         CHECK(browser_engine_shutdown(engine) && owned->current == 0);
-        browser_engine_destroy(engine); fetch_trace_end(); remove_google_identity_replay(fixture, 1u);
+        browser_engine_destroy(engine); fetch_trace_end(); remove_records_replay(fixture, 1u);
     }
     return 0;
 }
@@ -1166,7 +1200,7 @@ static int test_youtube_watch_timestamps(void)
     Budget *owned = browser_engine_budget(engine);
     CHECK(browser_engine_shutdown(engine) && owned->current == 0);
     browser_engine_destroy(engine);
-    fetch_trace_end(); remove_google_identity_replay(fixture, 1u);
+    fetch_trace_end(); remove_records_replay(fixture, 1u);
     return 0;
 }
 
@@ -1222,7 +1256,7 @@ static int test_youtube_system_language(void)
         youtube_lite_document_destroy(&document);
     }
     tilefinch_platform_set_services(NULL);
-    remove_google_identity_replay(fixture, 1u);
+    remove_records_replay(fixture, 1u);
     browser_session_destroy(&session);
     CHECK(!budget.current && !budget.external_reserved);
     return 0;
@@ -1297,7 +1331,7 @@ static int test_youtube_filters_and_chapters(void)
         }
         youtube_lite_document_destroy(&document);
         youtube_lite_load_destroy(job);
-        fetch_trace_end(); remove_google_identity_replay(fixture, 1u);
+        fetch_trace_end(); remove_records_replay(fixture, 1u);
         browser_session_site_adapter_document_cache_clear(&session);
     }
     /* Invalid local enum values and unowned service parameters are inert. */
@@ -1308,7 +1342,7 @@ static int test_youtube_filters_and_chapters(void)
     CHECK(youtube_lite_load(&budget, &session,
         "https://www.youtube.com/results?search_query=fixture&tilefinch_date=99&tilefinch_duration=-1&tilefinch_sort=1x&sp=arbitrary",
         1u * MIB, 1000, &filters, error, sizeof(error)));
-    fetch_trace_end(); remove_google_identity_replay(fixture, 1u);
+    fetch_trace_end(); remove_records_replay(fixture, 1u);
 
     static const char watch[] = "<script>var ytInitialData='{\"chapters\":["
         "{\"notchapterRenderer\":{\"title\":{\"simpleText\":\"Suffix only\"},\"timeRangeStartMillis\":0}},"
@@ -1356,7 +1390,7 @@ static int test_youtube_filters_and_chapters(void)
         1u * MIB, 1000, &cooperative, error, sizeof(error))
         && strstr(cooperative.html, "&amp;t=60\">1:00 &mdash; One &amp; two"));
     youtube_lite_document_destroy(&cooperative);
-    fetch_trace_end(); remove_google_identity_replay(fixture, 1u);
+    fetch_trace_end(); remove_records_replay(fixture, 1u);
 
     /* From an hour on, a position names its hours. */
     static const char hours[] = "<script>var ytInitialData='{\"chapters\":["
@@ -1484,7 +1518,7 @@ static int test_youtube_filters_and_chapters(void)
         && strstr(action.url, "tilefinch_date=1")
         && strstr(action.url, "tilefinch_duration=1")
         && strstr(action.url, "tilefinch_sort=1"));
-    fetch_trace_end(); remove_google_identity_replay(fixture, 1u);
+    fetch_trace_end(); remove_records_replay(fixture, 1u);
     /* Exercise Apply through the native navigation receiver, not just its
        serialized URL. Only the exact combined filter request can replay. */
     CHECK(write_document_replay(fixture,
@@ -1510,7 +1544,7 @@ static int test_youtube_filters_and_chapters(void)
         CHECK(count == strlen(expected_selection[i])
             && !memcmp(state, expected_selection[i], count));
     }
-    fetch_trace_end(); remove_google_identity_replay(fixture, 1u);
+    fetch_trace_end(); remove_records_replay(fixture, 1u);
     CHECK(browser_engine_focus_node(engine, panel->first_child)
         && browser_engine_activate(engine, &action));
     for (unsigned i = 0; i < 3u; i++) {
@@ -1543,7 +1577,7 @@ static int test_youtube_filters_and_chapters(void)
         CHECK(count == strlen(expected_selection[i]) && state[0] == '1');
         for (size_t option = 1; option < count; option++) CHECK(state[option] == '0');
     }
-    fetch_trace_end(); remove_google_identity_replay(fixture, 1u);
+    fetch_trace_end(); remove_records_replay(fixture, 1u);
     static const char select_fixture[] = "<form><select id=s multiple>"
         "<optgroup><option value=same selected>A</option>"
         "<option value=same disabled>B</option></optgroup>"

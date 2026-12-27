@@ -31,6 +31,102 @@ class WebStateTest(unittest.TestCase):
 
 
 
+    def test_dialog_nested_close_does_not_restart_toggle(self):
+        self.assertEqual(self.probe("""(() => {
+            a.focus(); d.showModal(); let count=0;
+            d.addEventListener("beforetoggle", e=>{
+                if(e.newState==="closed" && ++count===1) d.close("nested");
+            });
+            d.close("outer");
+            const first=[count,d.returnValue,document.activeElement.id];
+            d.showModal(); d.close("again");
+            return [...first,count,d.returnValue,document.activeElement.id];
+        })()""", '<input id=a><dialog id=d><input></dialog>'),
+            [1, "outer", "a", 2, "again", "a"])
+
+    def test_custom_event_misses_do_not_retain_arbitrary_names(self):
+        def growth(name):
+            return self.probe("""(() => {
+                const send=t=>h.dispatchEvent(new Event(t,{bubbles:true}));
+                send("row:0");
+                const start=performance.memory.usedJSHeapSize;
+                for(let i=0;i<512;i++) send("row:"+%s);
+                const bytes=performance.memory.usedJSHeapSize-start;
+                h.setAttribute("onrow:0","this.id='called'");
+                send("row:0");
+                return [bytes,document.querySelector('div').id];
+            })()""" % name, '<div id=h></div>')
+        repeated, _ = growth("0")
+        unique, called = growth("i")
+        self.assertLess(unique, repeated + 16384)
+        self.assertEqual(called, "called")
+
+    def test_transition_probe_is_not_a_css_property(self):
+        self.assertEqual(self.probe("""(() => {
+            h.style.transition="opacity 1s";
+            return [h.style.getPropertyValue(":transition-hint"),h.style.transition];
+        })()""", '<div id=h></div>'), ["", "opacity 1s"])
+
+    def test_focus_rechecks_target_after_blur(self):
+        page = '<input id=a><input id=b><dialog><input id=c></dialog>'
+        for handler, expected in [
+                ("a.focus()", "a"),
+                ("b.remove()", ""),
+                ("document.querySelector('dialog').showModal()", "c")]:
+            with self.subTest(handler=handler):
+                self.assertEqual(self.probe("""(() => {
+                    const [a,b]=document.querySelectorAll('input');
+                    a.focus(); a.onblur=()=>{%s}; b.focus();
+                    return [document.activeElement.id,
+                      [...document.querySelectorAll(':focus')].map(e=>e.id)];
+                })()""" % handler, page), [expected, [expected] if expected else []])
+
+    def test_dialog_releases_focus_on_close(self):
+        page = '<input id=a><dialog><input id=b></dialog>'
+        for opening, closing, expected in [
+                ("d.showModal()", "d.close()", ""),
+                ("a.focus();d.show()", "d.close()", "a"),
+                ("a.focus();d.showModal();a.remove()", "d.close()", ""),
+                ("d.showModal()", "d.open=false;a.focus()", "a"),
+                ("d.showModal()", "d.removeAttribute('open');a.focus()", "a")]:
+            with self.subTest(opening=opening, closing=closing):
+                self.assertEqual(self.probe("""(() => {
+                    const a=document.querySelector('input'),d=document.querySelector('dialog');
+                    %s; const during=document.activeElement.id; %s;
+                    return [during,document.activeElement.id,!!d.querySelector(':focus')];
+                })()""" % (opening, closing), page), ["b", expected, False])
+
+    def test_focus_options_can_disable_target(self):
+        self.assertEqual(self.probe("""(() => {
+            a.focus();
+            b.focus({get preventScroll(){b.disabled=true; return true}});
+            return [document.activeElement.id,
+              [...document.querySelectorAll(':focus')].map(el=>el.id)];
+        })()""", '<input id=a><input id=b>'), ["a", ["a"]])
+
+    def test_dialog_restores_focus_from_shadow_input(self):
+        self.assertEqual(self.probe("""(() => {
+            const a=document.querySelector('input'),d=document.querySelector('dialog'),
+              root=d.firstChild.attachShadow({mode:'closed'});
+            root.innerHTML='<input id=inner>';
+            a.focus(); d.showModal(); root.firstChild.focus();
+            const during=root.activeElement.id;
+            d.close();
+            return [during,document.activeElement.id,root.activeElement===null];
+        })()""", '<input id=a><dialog><div></div></dialog>'), ["inner","a",True])
+
+    def test_focus_mark_clears_when_target_becomes_unavailable(self):
+        for lose, restore in [('a.remove()', 'document.body.append(saved)'),
+                              ('a.disabled=true', 'a.disabled=false')]:
+            with self.subTest(lose=lose):
+                self.assertEqual(self.probe("""(() => {
+                    b.focus(); %s;
+                    return [document.activeElement.id,
+                      [...document.querySelectorAll(':focus')].map(el=>el.id)];
+                })()""" % restore, '<input id=a><input id=b>',
+                    commands='js (globalThis.saved=a,a.focus(),%s)\ntick 8 16\n' % lose),
+                    ["b",["b"]])
+
     def test_edit_preserves_rich_text_boundaries(self):
         self.assertEqual(self.probe("document.getElementById('t').innerHTML",
             '<div id=t contenteditable><p>A</p><p>B<br><b>C</b></p></div>',
@@ -194,7 +290,7 @@ class WebStateTest(unittest.TestCase):
             out.push(n.currentEntry===now);
           })();
           </script>""",commands='tick 10 16\n'),
-          [['#one','#two',True,True,-1,1,True,2,'','#two',True],'#two',2])
+          [[True,True,-1,1,True,2,'#two','#two','','#two',True],'#two',2])
 
     def test_navigation_fragment_state_inheritance(self):
         self.assertEqual(self.probe("[out,location.hash,n.entries().length]", """
@@ -300,7 +396,7 @@ class WebStateTest(unittest.TestCase):
           <script>var out=[],ids=[];
           history.replaceState(0,'');history.pushState(1,'');history.pushState(2,'');
           addEventListener('popstate',e=>out.push(e.state));
-          for(let i=0;i<128;i++)ids.push(setTimeout(()=>{},10000));
+          for(let f=()=>{},t;t=setTimeout(f,10000);)ids.push(t);
           history.back();history.back();history.forward();
           ids.forEach(clearTimeout);out.push('sync');</script>""", commands='tick 12 16\n'),
           [['sync',1,0,1],1])
@@ -309,7 +405,7 @@ class WebStateTest(unittest.TestCase):
         self.assertEqual(self.probe("[out,scrollY]", """
           <div style="height:3000px"></div><script>var ids=[],out=[];
           document.addEventListener('scrollend',()=>out.push(scrollY));
-          for(let i=0;i<128;i++)ids.push(setTimeout(()=>{},10000));
+          for(let f=()=>{},t;t=setTimeout(f,10000);)ids.push(t);
           scrollTo(0,50);scrollTo(0,100);</script>""",
           commands='tick 12 16\njs (ids.forEach(clearTimeout),true)\ntick 12 16\n'),
           [[100],100])
@@ -321,7 +417,7 @@ class WebStateTest(unittest.TestCase):
           p.addEventListener('scroll',()=>out.push(p.scrollTop));
           p.addEventListener('scrollend',()=>out.push(-p.scrollTop));
           function fill(){
-            for(let i=0;i<128;i++)ids.push(setTimeout(()=>{},10000));
+            for(let f=()=>{},t;t=setTimeout(f,10000);)ids.push(t);
             p.scrollTop=20;p.scrollTop=80;
           }</script>""", commands='tick 3 16\njs fill()\ntick 6 16\n'
           'js (ids.forEach(clearTimeout),true)\ntick 12 16\n'

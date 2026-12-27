@@ -468,8 +468,8 @@ static void dynamic_snapshot_candidate(
    `parent` itself when it is a script (its children changed); scripts
    elsewhere under `parent` were not inserted and are left alone.
 
-   The script-state table, not the tree, is scanned first: it holds at most
-   SCRIPT_DYNAMIC_NODE_LIMIT entries, nearly all already started, so an
+   The script-state table, not the tree, is scanned first: it holds the
+   page's scripts, nearly all already started, so an
    insertion with nothing preparable in its scope walks no tree at all.
    Only then does a walk of the inserted subtrees (never the receiver's
    existing ones) put the candidates in tree order, and it stops once it
@@ -505,7 +505,7 @@ static int dynamic_prepare_scope(JSContext *context, lxb_dom_node_t *parent,
     size_t candidate_count = 0;
     for (size_t pass = 0; pass < 2; pass++) {
         size_t found = 0;
-        for (size_t i = 0; i < states && i < SCRIPT_DYNAMIC_NODE_LIMIT; i++) {
+        for (size_t i = 0; i < states; i++) {
             ScriptElementState *state = &bridge->script_elements[i];
             bool preparable = dynamic_state_preparable(state);
 #if TILEFINCH_SCRIPT_CLONE_CENSUS

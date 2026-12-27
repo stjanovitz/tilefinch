@@ -477,6 +477,91 @@ bool script_runtime_evaluate_inline(ScriptRuntime *runtime,
     return evaluated;
 }
 
+/* Whether the document holds anything its load event waits for. Also gives
+   the preload links of the markup their event, where a script may listen. */
+static bool runtime_document_delays_load(ScriptRuntime *runtime)
+{
+    bool delays = runtime->bridge.dynamic_script_count != 0u
+        || js_rt_image_preloads_pending(runtime) != 0
+        || script_runtime_has_pending_resource_mutations(runtime);
+    lxb_dom_node_t *root = lxb_dom_interface_node(runtime->document->html);
+    for (lxb_dom_node_t *node = root; node != NULL;) {
+        size_t length = 0;
+        const char *loading = NULL;
+        if (node->type == LXB_DOM_NODE_TYPE_ELEMENT
+            && (node->local_name == LXB_TAG_IMG
+                || node->local_name == LXB_TAG_IFRAME)
+            && (document_attribute(node, "src", &length) != NULL
+                || document_attribute(node, "srcset", &length) != NULL
+                || document_attribute(node, "srcdoc", &length) != NULL)
+            && ((loading = document_attribute(node, "loading", &length)) == NULL
+                || length != 4u || strncasecmp(loading, "lazy", 4u) != 0))
+            delays = true;
+        if (node->type == LXB_DOM_NODE_TYPE_ELEMENT
+            && node->local_name == LXB_TAG_LINK
+            && (js_rt_bridge_find_node_handle(&runtime->bridge, node) > 0
+                || document_attribute(node, "onload", &length) != NULL
+                || document_attribute(node, "onerror", &length) != NULL))
+            js_rt_queue_link_event(&runtime->bridge, node);
+        if (node->first_child != NULL) {
+            node = node->first_child;
+            continue;
+        }
+        while (node != root && node->next == NULL) node = node->parent;
+        node = node == root ? NULL : node->next;
+    }
+    return delays;
+}
+
+bool script_runtime_waits_for_load(const ScriptRuntime *runtime)
+{
+    return runtime != NULL && runtime->bridge.load_waiting;
+}
+
+bool script_runtime_settle_load(ScriptRuntime *runtime, bool pending,
+                                ScriptResult *result)
+{
+    if (!script_runtime_waits_for_load(runtime)) return true;
+    DomBridge *bridge = &runtime->bridge;
+    uint64_t now = js_rt_bridge_elapsed_ms(bridge);
+    if (bridge->load_limit_ms == 0) {
+        /* The first turn only starts what the document asked for. */
+        bridge->load_limit_ms = now + SCRIPT_LOAD_EVENT_WAIT_MS;
+        return true;
+    }
+    pending = pending || bridge->dynamic_script_count != 0u
+        || runtime->image_load_pending != 0u
+        || js_rt_image_preloads_pending(runtime) != 0
+        || script_runtime_has_pending_resource_mutations(runtime);
+    if ((pending && now < bridge->load_limit_ms)
+        || !script_runtime_message_dispatch_ready(runtime)) return true;
+    bridge->load_waiting = false;
+    js_rt_runtime_arm_watchdog(runtime);
+    bool evaluated = js_runtime_call_captured(
+        runtime, runtime->host_callbacks[SCRIPT_HOST_DISPATCH_LOAD],
+        "__tilefinchDispatchLoad", 0, NULL, NULL);
+    if (evaluated) evaluated = js_rt_runtime_run_jobs(runtime);
+    if (evaluated) evaluated = js_rt_runtime_refresh(runtime);
+    js_rt_preloaded_scripts_note_load(bridge);
+    runtime->result.success = evaluated;
+    js_rt_runtime_update_result(runtime, result);
+    return evaluated;
+}
+
+bool script_runtime_finish_parsing(ScriptRuntime *runtime)
+{
+    if (runtime->result.dom_content_loaded_dispatched) return true;
+    js_rt_runtime_arm_watchdog(runtime);
+    JSValueConst deferred_scripts_follow = JS_NULL;
+    return js_runtime_call_captured(
+               runtime,
+               runtime->host_callbacks[
+                   SCRIPT_HOST_DISPATCH_DOM_CONTENT_LOADED],
+               "__tilefinchDispatchDOMContentLoaded", 1,
+               &deferred_scripts_follow, NULL)
+        && js_rt_runtime_run_jobs(runtime);
+}
+
 bool script_runtime_finish_loading(ScriptRuntime *runtime,
                                    ScriptResult *result)
 {
@@ -510,18 +595,21 @@ bool script_runtime_finish_loading(ScriptRuntime *runtime,
     bridge->loading_layout_first = 0;
     bridge->loading_count_valid = false;
     bridge->synchronous_layout_loading = bridge->synchronous_layout_images_only;
+    bridge->load_waiting = runtime_document_delays_load(runtime)
+        && bridge->load_owned;
+    JSValueConst waits = JS_NewBool(runtime->context, bridge->load_waiting);
     bool evaluated = js_runtime_call_captured(
         runtime,
         runtime->host_callbacks[SCRIPT_HOST_DISPATCH_DOM_CONTENT_LOADED],
-        "__tilefinchDispatchDOMContentLoaded", 0, NULL, NULL);
+        "__tilefinchDispatchDOMContentLoaded", 1, &waits, NULL);
     js_lazy_webpack_recover_failure(runtime);
     if (evaluated) evaluated = js_rt_runtime_run_jobs(runtime);
     bridge->synchronous_layout_loading = false;
     if (evaluated) evaluated = js_rt_runtime_refresh(runtime);
     if (!evaluated) capture_cached_error_source(runtime);
     runtime->result.dom_content_loaded_dispatched = evaluated;
-    /* The window's load event fired with DOMContentLoaded. */
-    js_rt_preloaded_scripts_note_load(&runtime->bridge);
+    if (!bridge->load_waiting)
+        js_rt_preloaded_scripts_note_load(&runtime->bridge);
     runtime->result.success = evaluated;
     js_rt_runtime_update_result(runtime, result);
     return evaluated;

@@ -7,7 +7,9 @@ import sys
 import tempfile
 
 
-HTML = r"""<!doctype html><meta charset="utf-8"><div id="mount"></div>
+HTML = r"""<!doctype html><meta charset="utf-8">
+<style>.priority-font-probe {font-family:monospace !important}</style>
+<div id="mount"></div>
 <script>
 const mount = document.getElementById('mount');
 function item(markup) {
@@ -25,6 +27,49 @@ async function drainMicrotasks() {
   for (let i = 0; i < 12; i++) await Promise.resolve();
 }
 const cases = {
+  disabledOnlyOnControls() {
+    const group = item('<fieldset disabled><a disabled href="#target">go</a>' +
+      '<div disabled tabindex="0"></div><button>inherited</button></fieldset>');
+    for (const el of group.children) {
+      let clicks = 0;
+      el.onclick = event => { clicks++; event.preventDefault(); };
+      el.click();
+      el.focus();
+      const enabled = el.localName !== 'button';
+      if (clicks !== Number(enabled) || (document.activeElement === el) !== enabled ||
+          el.matches(':disabled') === enabled) return false;
+    }
+    return true;
+  },
+  disabledCustomControls() {
+    customElements.define('test-field', class extends HTMLElement {
+      static formAssociated = true;
+      constructor() { super(); this.attachInternals().setFormValue('value'); }
+    });
+    const form = item('<form><test-field disabled name="off"></test-field>' +
+      '<fieldset disabled><legend><test-field name="on"></test-field></legend>' +
+      '<test-field name="inherited"></test-field></fieldset></form>');
+    return Array.from(new FormData(form).keys()).join(',') === 'on';
+  },
+  computedFontKeepsFamilyList() {
+    const el = item('<div>sample</div>');
+    el.style.font = "italic 700 20px/24px 'Open Sans', serif";
+    const css = getComputedStyle(el);
+    if (css.font !== 'italic 700 20px / 24px "Open Sans", serif' ||
+        css.fontFamily !== '"Open Sans", serif') return 'list: ' + css.font;
+    el.style.font = '16px Arial';
+    if (css.font !== '16px Arial') return 'single: ' + css.font;
+    el.style.fontFamily = 'monospace';
+    if (css.font !== '16px monospace') return 'generic: ' + css.font;
+    el.setAttribute('style', 'font:16px Arial; font-family:1bad');
+    if (css.fontFamily !== 'Arial') return 'invalid: ' + css.fontFamily;
+    el.style.cssText = '--list:"Test 1em", serif; font:18px var(--list)';
+    if (css.font !== '18px "Test 1em", serif') return 'variable: ' + css.font;
+    el.className = 'priority-font-probe';
+    if (css.fontFamily !== 'monospace') return 'cascade: ' + css.fontFamily;
+    el.style.setProperty('font-family', 'Arial', 'important');
+    return css.fontFamily === 'Arial' || 'priority: ' + css.fontFamily;
+  },
   async pipeClosedBeforePull() {
     for (const preventCancel of [false, true]) {
       let pulls = 0, canceled;

@@ -112,7 +112,6 @@ void swdec_arena_aux_sp_range(void *lo, void *hi) { aux_sp_lo = (uintptr_t) lo; 
 void swdec_arena_route_aux(int on) { route_aux = on; }
 void swdec_arena_unbind(void) { ar[0].arena_base = NULL; ar[0].arena_bytes = 0; ar[0].free_head = NULL; }
 size_t swdec_arena_peak(void) { return ar[0].peak; }
-size_t swdec_arena_in_use(void) { return ar[0].in_use; }
 size_t swdec_arena_aux_peak(void) { return ar[1].peak; }
 void *swdec_arena_aux_base(void) { return ar[1].arena_base; }
 size_t swdec_arena_aux_bytes(void) { return ar[1].arena_bytes; }

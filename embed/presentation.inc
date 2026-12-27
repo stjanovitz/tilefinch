@@ -82,22 +82,21 @@ enum { READY_WAKE_MS = 1, ACTIVE_WAKE_MS = 16 };
 static unsigned next_wakeup(TilefinchView *view, const TilefinchStep *step, bool idle)
 {
     BrowserEngine *engine = view->engine;
-    if (step->paint == TILEFINCH_PAINT_PENDING || browser_engine_page_task_runnable(engine))
-        return READY_WAKE_MS;
+    if (step->paint == TILEFINCH_PAINT_PENDING
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+        && !browser_engine_frame_held(engine)
+#endif
+        ) return READY_WAKE_MS;
     const NavigationSession *nav = browser_engine_navigation_view(engine);
-    if (step->navigation == TILEFINCH_NAV_LOADING || idle || (nav && nav->page.frame_count)
-        || browser_engine_background_pending(engine)) return ACTIVE_WAKE_MS;
-    ScriptRunnableState js;
-    if (browser_engine_runnable_state(engine, &js)) {
-        if (js.jobs_pending || js.cleanup_pending || js.continuation_pending ||
-            js.responses_ready) return READY_WAKE_MS;
-        if (js.requests_in_flight || (js.timers && !js.timer_known)) return ACTIVE_WAKE_MS;
-        if (js.timer_known && js.timer_due_in_us < TILEFINCH_MAX_STEP_MS * 1000) {
-            if (js.timer_frame_callback) return ACTIVE_WAKE_MS;
-            return js.timer_due_in_us <= 0 ? READY_WAKE_MS : (unsigned)(js.timer_due_in_us + 999) / 1000;
-        }
-    }
-    return TILEFINCH_MAX_STEP_MS;
+    ScriptTaskSchedule work = {
+        .delay_ms = TILEFINCH_MAX_STEP_MS,
+        .poll = step->navigation == TILEFINCH_NAV_LOADING || idle || (nav && nav->page.frame_count)
+    };
+    if (browser_engine_poll_tasks(engine, &work) || work.cleanup) return READY_WAKE_MS;
+    /* Background work bounds sleep; it must never postpone an earlier task. */
+    if (work.delay_ms > ACTIVE_WAKE_MS && (work.poll || browser_engine_background_pending(engine)))
+        return ACTIVE_WAKE_MS;
+    return work.delay_ms;
 }
 
 static void report_changes(TilefinchView *view, TilefinchStep *step)

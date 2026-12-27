@@ -105,8 +105,10 @@ the active top-level document; it is not a veto over script redirects.
 
 New-window notices require transient user activation in the top-level
 document. One URL can wait at a time. No opener or scriptable window
-handle is exposed: `window.open()` still returns `null`. Blank windows,
-named-window reuse and cross-window messaging are not implemented.
+handle is exposed for a new window: `window.open()` returns `null` for one.
+The name of a frame of the page, or `_self`, loads there and makes no notice.
+Blank windows, named-window reuse and cross-window messaging are not
+implemented.
 
 The host is responsible for permission UI and for validating destinations
 before launching an external handler. File selection delivers a FileList

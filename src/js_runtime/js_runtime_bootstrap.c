@@ -511,6 +511,7 @@ static const LazyBootstrapProperty lazy_bootstrap_properties[] = {
     {"createImageBitmap", LAZY_BOOTSTRAP_CANVAS, LAZY_BOOTSTRAP_GLOBAL},
     {"OffscreenCanvas", LAZY_BOOTSTRAP_CANVAS, LAZY_BOOTSTRAP_GLOBAL},
     {"Path2D", LAZY_BOOTSTRAP_CANVAS, LAZY_BOOTSTRAP_GLOBAL},
+    {"TextMetrics", LAZY_BOOTSTRAP_CANVAS, LAZY_BOOTSTRAP_GLOBAL},
     {"getContext", LAZY_BOOTSTRAP_CANVAS,
      LAZY_BOOTSTRAP_CANVAS_PROTOTYPE},
     {"toDataURL", LAZY_BOOTSTRAP_CANVAS,
@@ -577,6 +578,8 @@ static const LazyBootstrapProperty lazy_bootstrap_properties[] = {
      LAZY_BOOTSTRAP_GLOBAL},
     {"FontFace", LAZY_BOOTSTRAP_CAPABILITIES, LAZY_BOOTSTRAP_GLOBAL},
     {"FontFaceSet", LAZY_BOOTSTRAP_CAPABILITIES, LAZY_BOOTSTRAP_GLOBAL},
+    {"FontFaceSetLoadEvent", LAZY_BOOTSTRAP_CAPABILITIES,
+     LAZY_BOOTSTRAP_GLOBAL},
     {"fonts", LAZY_BOOTSTRAP_CAPABILITIES,
      LAZY_BOOTSTRAP_DOCUMENT_PROTOTYPE},
     {"PerformanceEventTiming", LAZY_BOOTSTRAP_CAPABILITIES,
@@ -683,6 +686,8 @@ static const char *runtime_lazy_bootstrap_name(LazyBootstrapFeature feature)
     case LAZY_BOOTSTRAP_SERIALIZE: return "Markup serialization";
     case LAZY_BOOTSTRAP_FRAME_CLONE: return "Window messaging";
     case LAZY_BOOTSTRAP_WEBGL_INTERFACES: return "WebGL interfaces";
+    case LAZY_BOOTSTRAP_FRAME_CONTENT: return "Frame content";
+    case LAZY_BOOTSTRAP_STYLE_VALUES: return "Style values";
     case LAZY_BOOTSTRAP_GEOMETRY: return "Layout-less geometry";
     case LAZY_BOOTSTRAP_VALIDATION: return "Constraint validation";
     case LAZY_BOOTSTRAP_DETACHED_DOCUMENTS: return "Detached documents";
@@ -886,6 +891,7 @@ static JSValue runtime_harden_global_hooks(JSContext *context,
         "__tilefinchDispatchDOMContentLoaded",
         "__tilefinchDispatchHandle",
         "__tilefinchDispatchInputHandle",
+        "__tilefinchDispatchLoad",
         "__tilefinchDispatchSubmitHandle",
         "__tilefinchDispatchWindowEventCheckpointed",
         "__tilefinchDispatchEventTargetCheckpointed",
@@ -920,11 +926,12 @@ static JSValue runtime_harden_global_hooks(JSContext *context,
         "__tilefinchDeliverWebSocket",
         "__tilefinchDeliverNetwork",
         "__tilefinchDocumentURLRevision",
+        "__tilefinchEntryState",
+        "__tilefinchPictureBlob",
         "__tilefinchIntersectionRecheck",
         "__tilefinchMediaRecheck",
         "__tilefinchMaybeStartMotion",
         "__tilefinchMotionRecheck",
-        "__tilefinchBeginMotionObservation",
         "__tilefinchParserMutationCheckpoint",
         "__tilefinchPumpTimers",
         "__tilefinchSchedulerSnapshot",
@@ -1134,11 +1141,8 @@ static bool runtime_lazy_privileges(ScriptRuntime *runtime, bool trusted,
 static const JsRtNative runtime_checkpoint_continuation = {
     "__tilefinchQueueCheckpointContinuation",
     js_rt_queue_checkpoint_continuation, 1, JS_RT_NATIVE_TRANSIENT };
-static const JsRtNative runtime_motion_source_bridge = {
-    "__tilefinchMotionSourceBridge", js_rt_stylesheet_motion_source, 0,
-    JS_RT_NATIVE_TRANSIENT };
-static const JsRtNative runtime_css_motion_extract = {
-    "__tilefinchCssMotionExtract", js_css_motion_extract, 1,
+static const JsRtNative runtime_motion_advance = {
+    "__tilefinchMotionAdvance", js_rt_motion_advance, 3,
     JS_RT_NATIVE_TRANSIENT };
 static const JsRtNative runtime_css_rule_open = {
     "__tilefinchCssRuleOpen", js_css_rule_open, 1,
@@ -1164,7 +1168,7 @@ static const JsRtNative runtime_canvas_private_natives[] = {
       JS_RT_NATIVE_TRANSIENT },
     { "__tilefinchCanvasOriginClean", js_canvas_origin_clean, 1,
       JS_RT_NATIVE_TRANSIENT },
-    { "__tilefinchCanvasRasterPattern", js_canvas_raster_pattern, 11,
+    { "__tilefinchCanvasFont", js_font_shorthand_valid, 2,
       JS_RT_NATIVE_TRANSIENT },
     { "__tilefinchCanvasPngChecksum", js_canvas_png_checksum, 3,
       JS_RT_NATIVE_TRANSIENT },
@@ -1290,20 +1294,16 @@ static bool runtime_load_lazy_bootstrap_module(
     } else if (feature == LAZY_BOOTSTRAP_MOTION) {
         JSValue global = JS_GetGlobalObject(runtime->context);
         JSAtom bridge_atom = JS_NewAtom(
-            runtime->context, "__tilefinchMotionSourceBridge");
-        JSAtom extract_atom = JS_NewAtom(
-            runtime->context, "__tilefinchCssMotionExtract");
+            runtime->context, "__tilefinchMotionAdvance");
         JSAtom share_atom = JS_NewAtom(
             runtime->context, "__tilefinchDomShared");
         /* Only TRUE counts for the share: a page-owned non-configurable
            name fails the load instead of reaching the module. */
         bool bridge_ready = !JS_IsException(global)
-            && bridge_atom != JS_ATOM_NULL && extract_atom != JS_ATOM_NULL
+            && bridge_atom != JS_ATOM_NULL
             && share_atom != JS_ATOM_NULL
             && js_rt_install_native(
-                runtime->context, global, &runtime_motion_source_bridge)
-            && js_rt_install_native(
-                runtime->context, global, &runtime_css_motion_extract)
+                runtime->context, global, &runtime_motion_advance)
             && JS_DefinePropertyValue(
                 runtime->context, global, share_atom,
                 JS_DupValue(runtime->context, runtime->dom_share),
@@ -1318,16 +1318,11 @@ static bool runtime_load_lazy_bootstrap_module(
                 &browser_bootstrap_motion_bytecode, false, trace,
                 &total_us, &compile_us);
         }
-        /* Capture only inside trusted initialization: exposing raw external
-           stylesheet text to authors would bypass CSSOM origin checks. Also
-           remove the capability when initialization fails before its cleanup. */
+        /* Only trusted initialization captures it: a page must not move the
+           clock. It goes too when that fails before its own cleanup. */
         if (bridge_atom != JS_ATOM_NULL) {
             (void) JS_DeleteProperty(runtime->context, global, bridge_atom, 0);
             JS_FreeAtom(runtime->context, bridge_atom);
-        }
-        if (extract_atom != JS_ATOM_NULL) {
-            (void) JS_DeleteProperty(runtime->context, global, extract_atom, 0);
-            JS_FreeAtom(runtime->context, extract_atom);
         }
         if (share_atom != JS_ATOM_NULL) {
             if (JS_DeleteProperty(runtime->context, global, share_atom, 0) <= 0)
@@ -1661,6 +1656,22 @@ static bool runtime_load_lazy_bootstrap_module(
                          browser_bootstrap_frame_clone_bytecode),
             "<browser-frame-clone-lazy>",
             &browser_bootstrap_frame_clone_bytecode, false, trace,
+            &total_us, &compile_us);
+    } else if (feature == LAZY_BOOTSTRAP_FRAME_CONTENT) {
+        evaluated = runtime_evaluate_bootstrap_profiled(
+            runtime, TILEFINCH_BOOTSTRAP_SOURCE_ARGS(
+                         browser_bootstrap_frame_content,
+                         browser_bootstrap_frame_content_bytecode),
+            "<browser-frame-content-lazy>",
+            &browser_bootstrap_frame_content_bytecode, false, trace,
+            &total_us, &compile_us);
+    } else if (feature == LAZY_BOOTSTRAP_STYLE_VALUES) {
+        evaluated = runtime_evaluate_bootstrap_profiled(
+            runtime, TILEFINCH_BOOTSTRAP_SOURCE_ARGS(
+                         browser_bootstrap_cssom_values,
+                         browser_bootstrap_cssom_values_bytecode),
+            "<browser-cssom-values-lazy>",
+            &browser_bootstrap_cssom_values_bytecode, false, trace,
             &total_us, &compile_us);
     } else if (feature == LAZY_BOOTSTRAP_GEOMETRY) {
         evaluated = runtime_evaluate_bootstrap_profiled(
@@ -2194,7 +2205,7 @@ static JSContext *js_runtime_worker_realm_context(
     ScriptRuntime *host, JSValueConst global)
 {
     if (host == NULL || !JS_IsObject(global)) return NULL;
-    for (size_t slot = 0; slot < SCRIPT_WORKER_REALM_LIMIT; slot++) {
+    for (size_t slot = 0; slot < host->worker_realm_capacity; slot++) {
         if (host->worker_realms[slot].context != NULL
             && JS_VALUE_GET_PTR(host->worker_realms[slot].global)
                    == JS_VALUE_GET_PTR(global))
@@ -2315,15 +2326,22 @@ static JSValue js_runtime_create_worker_realm(
         return JS_ThrowOutOfMemory(context);
     }
 #endif
-    size_t slot = SCRIPT_WORKER_REALM_LIMIT;
-    for (size_t i = 0; i < SCRIPT_WORKER_REALM_LIMIT; i++) {
-        if (host->worker_realms[i].context == NULL) { slot = i; break; }
+    size_t slot = 0, capacity = host->worker_realm_capacity;
+    while (slot < capacity && host->worker_realms[slot].context != NULL)
+        slot++;
+    struct ScriptWorkerRealm *realms = host->worker_realms;
+    if (slot == capacity && capacity < SCRIPT_WORKER_REALM_LIMIT) {
+        capacity += 2u;
+        realms = budget_realloc(host->budget, realms,
+                                capacity * sizeof(*realms));
+        if (realms != NULL) {
+            memset(realms + slot, 0, 2u * sizeof(*realms));
+            host->worker_realms = realms;
+            host->worker_realm_capacity = (uint8_t) capacity;
+        }
     }
-    if (slot == SCRIPT_WORKER_REALM_LIMIT) {
-        if (initializer != NULL) JS_FreeCString(context, initializer);
-        return JS_ThrowRangeError(context, "worker realm quota exceeded");
-    }
-    JSContext *realm = JS_NewContext(host->runtime);
+    JSContext *realm = realms == NULL || slot == capacity
+        ? NULL : JS_NewContext(host->runtime);
     if (realm == NULL) {
         if (initializer != NULL) JS_FreeCString(context, initializer);
         return JS_ThrowOutOfMemory(context);
@@ -2380,7 +2398,7 @@ static JSValue js_runtime_destroy_worker_realm(
     if (bridge == NULL || bridge->host == NULL || argc < 1)
         return JS_UNDEFINED;
     ScriptRuntime *host = bridge->host;
-    for (size_t slot = 0; slot < SCRIPT_WORKER_REALM_LIMIT; slot++) {
+    for (size_t slot = 0; slot < host->worker_realm_capacity; slot++) {
         if (host->worker_realms[slot].context == NULL
             || JS_VALUE_GET_PTR(host->worker_realms[slot].global)
                    != JS_VALUE_GET_PTR(argv[0]))

@@ -62,7 +62,7 @@ static int test_image_marker_and_focus_reuse(void)
     CHECK(test_image_marker_dependencies(&budget) == 0);
     static const char page[] =
         "<!doctype html><style>main:has(.present){color:#123456}"
-        "main:has(:active){display:none}main:has(:unknown-pseudo){display:none}"
+        "main:has(:visited){display:none}main:has(:unknown-pseudo){display:none}"
         "img.big{width:80px}img[class~=wide]+span{display:none}"
         "main:has(img.dim){display:none}"
         "img.flag+span{--ink:#445566}span{color:var(--ink,black)}"
@@ -884,7 +884,8 @@ static int test_full_rebuild_shares_discovery_styles(void)
         ".none{display:none}"
         "</style></head><body>"
         "<div class=banner><img id=hidden src='%s'></div>"
-        "<img id=first src='%s'>", dot, dot, dot, dot);
+        "<div hidden=until-found><div><img src='%s'></div></div>"
+        "<img id=first src='%s'>", dot, dot, dot, dot, dot);
     for (int i = 0; i < 1200 && used + 160 < sizeof(page); i++) {
         const char *extra = i % 300 == 7 ? " bg-[url]"
             : i % 300 == 150 ? " ico" : i % 97 == 5 ? " none" : "";
@@ -912,7 +913,8 @@ static int test_full_rebuild_shares_discovery_styles(void)
     size_t committed_count = discovered_images(&session.page.images,
                                                committed, 64);
     /* The two data <img>, four backgrounds and four generated pictures;
-       the banner's image is hidden by the user sheet. */
+       the banner's image is hidden by the user sheet, and the content of
+       the closed section is skipped. */
     CHECK(committed_count == 10);
     lxb_dom_node_t *hidden = find_id(
         lxb_dom_interface_node(session.page.document.html), "hidden");

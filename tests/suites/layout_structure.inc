@@ -647,13 +647,13 @@ static int test_bounded_container_queries(Budget *budget)
     }
     CHECK(inline_state != NULL
           && inline_state->type == STYLE_CONTAINER_TYPE_INLINE_SIZE
-          && inline_state->name_bits == 0
+          && inline_state->name_list == 0
           && size_state != NULL
           && size_state->type == STYLE_CONTAINER_TYPE_SIZE
-          && size_state->name_bits == 0
+          && size_state->name_list == 0
           && named_state != NULL
           && named_state->type == STYLE_CONTAINER_TYPE_NONE
-          && named_state->name_bits != 0);
+          && named_state->name_list != 0);
     style_container_layout_state_clear(&shorthand_sheet);
     stylesheet_destroy(&shorthand_sheet);
     document_destroy(&shorthand_document);
@@ -899,7 +899,7 @@ static int container_relayout_rescale(Budget *budget, bool units)
           && warm.node_container_contained_heights == NULL
           && warm.node_container_padding_capacity == 0
           && !warm.retain_container_padding);
-    if (units) CHECK(sheet.container_units_used && !sheet.has_container_relative_units);
+    if (units) CHECK(sheet.container_units_used);
     const LayoutNodeBox *box = layout_box_for_node(&warm, target);
     CHECK(box != NULL && box->height == (units ? 26 : 28));
 
@@ -1976,9 +1976,8 @@ static int test_international_line_flow(Budget *budget)
         document_destroy(&document);
     }
 
-    /* An oversized paragraph must degrade in logical source order. In
-       particular it must never fall back to the historical codepoint
-       reversal bit after the bounded UAX #9 pipeline declined the input. */
+    /* Text past the analysis bound still reads from right to left where
+       every strong character does. */
     char oversized_page[TEXT_BIDI_PARAGRAPH_BYTE_LIMIT + 512u];
     static const char oversized_prefix[] =
         "<!doctype html><style>p{direction:rtl}</style><p>";
@@ -2002,8 +2001,76 @@ static int test_international_line_flow(Budget *budget)
           && layout.bidi_command_count == 0);
     for (size_t i = 0; i < layout.count; i++) {
         CHECK(layout.commands[i].type != DRAW_TEXT
-              || !draw_command_text_rtl(&layout.commands[i]));
+              || draw_command_text_rtl(&layout.commands[i]));
     }
+    layout_destroy(&layout);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    CHECK(budget->current == 0);
+    return 0;
+}
+
+/* Source line breaks and tabs that collapse to a space do not end a bidi
+   paragraph, kept ones do, and a long paragraph is analysed whole. */
+static int test_bidi_source_white_space(Budget *budget)
+{
+    static const char *const pages[] = {
+        "<!doctype html><p dir=rtl>\xd7\x90\xd7\x91\n\xd7\x92\xd7\x93</p>",
+        "<!doctype html><p dir=rtl>\xd7\x90\xd7\x91\t\xd7\x92\xd7\x93</p>",
+        "<!doctype html><p dir=rtl>\n  <b>\xd7\x90\xd7\x91</b>\r\n"
+        " \xd7\x92\xd7\x93\n</p>",
+        "<!doctype html><pre dir=rtl>\xd7\x90\xd7\x91\n\xd7\x92\xd7\x93"
+        "</pre>",
+        "<!doctype html><p dir=rtl>\xd7\x90\xd7\x91<br>\n\xd7\x92\xd7\x93",
+    };
+    for (size_t at = 0; at < sizeof(pages) / sizeof(pages[0]); at++) {
+        PocDocument document = {0};
+        Stylesheet sheet = {0};
+        LayoutDocument layout = {0};
+        CHECK(document_parse(&document, budget, pages[at], strlen(pages[at]),
+                             21u + (unsigned) at)
+              && stylesheet_build(&sheet, budget, &document, 480)
+              && layout_build(&layout, budget, &document, &sheet, NULL, NULL,
+                              480)
+              && layout.performance.bidi_limit_degradations == 0);
+        int first = 0, second = 0, first_y = 0, second_y = 0, found = 0;
+        for (size_t i = 0; i < layout.bidi_glyph_count; i++) {
+            const LayoutBidiGlyph *glyph = &layout.bidi_glyphs[i];
+            if (glyph->codepoint == 0x5d0u) first = glyph->x_fixed, found++;
+            if (glyph->codepoint == 0x5d3u) second = glyph->x_fixed, found++;
+            CHECK(glyph->codepoint != '\n' && glyph->codepoint != '\t');
+        }
+        for (size_t i = 0; i < layout.count; i++) {
+            const DrawCommand *command = &layout.commands[i];
+            if (command->type != DRAW_TEXT || command->text_length < 2)
+                continue;
+            if (!memcmp(command->text, "\xd7\x90", 2)) first_y = command->y;
+            if (!memcmp(command->text, "\xd7\x92", 2)
+                || !memcmp(command->text, "\xd7\x90\xd7\x91 ", 5))
+                second_y = command->y;
+        }
+        CHECK(found == 2);
+        if (at < 3) CHECK(first > second && first_y == second_y);
+        else CHECK(second_y > first_y);
+        layout_destroy(&layout);
+        stylesheet_destroy(&sheet);
+        document_destroy(&document);
+    }
+    enum { WORDS = 2000 };
+    static char page[WORDS * 9 + 64];
+    size_t used = (size_t) snprintf(page, sizeof(page),
+                                    "<!doctype html><p dir=rtl>");
+    for (int w = 0; w < WORDS; w++)
+        used += (size_t) snprintf(page + used, sizeof(page) - used,
+                                  "\xd7\x90\xd7\x91\xd7\x92\xd7\x93\n");
+    PocDocument document = {0};
+    Stylesheet sheet = {0};
+    LayoutDocument layout = {0};
+    CHECK(document_parse(&document, budget, page, used, 29)
+          && stylesheet_build(&sheet, budget, &document, 480)
+          && layout_build(&layout, budget, &document, &sheet, NULL, NULL, 480)
+          && layout.performance.bidi_limit_degradations == 0
+          && layout.bidi_glyph_count >= (size_t) WORDS * 4u);
     layout_destroy(&layout);
     stylesheet_destroy(&sheet);
     document_destroy(&document);
@@ -2269,14 +2336,15 @@ static int test_control_text_visual_order(Budget *budget)
     stylesheet_destroy(&sheet);
     document_destroy(&document);
 
-    /* A paragraph over the span limit gets no flow, so its right-to-left lines
+    /* A paragraph over the analysis bound gets no flow, so its right-to-left lines
        mirror instead of resolving, and the control's glyphs must follow. */
-    static char degraded[32768];
+    static char degraded[65536];
     size_t used = (size_t) snprintf(degraded, sizeof(degraded),
         "<!doctype html><div dir=rtl>");
     for (size_t span = 0; span < 600; span++)
         used += (size_t) snprintf(degraded + used, sizeof(degraded) - used,
-                                  "<span>a </span>");
+            "<span>aaaaaaaaaaaaaaa aaaaaaaaaaaaaaa aaaaaaaaaaaaaaa "
+            "aaaaaaaaaaaa </span>");
     snprintf(degraded + used, sizeof(degraded) - used,
              "<input placeholder=\"\xd8\xb7" CONTROL_WORD_TAIL "\"></div>");
     CHECK(document_parse(&document, budget, degraded, strlen(degraded), 443)
@@ -3068,7 +3136,7 @@ static int test_relative_walk_scope(Budget *budget)
     return 0;
 }
 
-static int test_selector_walk_bounds(Budget *budget)
+static int test_deep_selectors_match(Budget *budget)
 {
     char page[4096];
     size_t page_used = (size_t) snprintf(
@@ -3114,8 +3182,8 @@ static int test_selector_walk_bounds(Budget *budget)
         " > #deep");
     CHECK(relative_used < sizeof(relative)
           && ancestry_used < sizeof(ancestry)
-          && !style_selector_matches(root, relative, relative_used)
-          && !style_selector_matches(deep, ancestry, ancestry_used));
+          && style_selector_matches(root, relative, relative_used)
+          && style_selector_matches(deep, ancestry, ancestry_used));
 
     document_destroy(&document);
     CHECK(budget->current == 0);
@@ -3797,11 +3865,12 @@ static int test_reference_resolved_css_math(Budget *budget)
     /* Invalid later declarations do not partially commit over valid ones. */
     CHECK(invalid_typed != NULL && invalid_typed->width == 73
           && invalid_unit != NULL && invalid_unit->width == 74
-          && invalid_divide != NULL && invalid_divide->width == 75);
+          /* A quotient by zero is as wide as a box gets. */
+          && invalid_divide != NULL && invalid_divide->width > 100000);
 
-    /* Deliberately bounded parser inputs are rejected transactionally. */
-    CHECK(bounded_depth != NULL && bounded_depth->width == 61
-          && bounded_arguments != NULL && bounded_arguments->width == 62);
+    /* Neither nesting nor the number of arguments is short. */
+    CHECK(bounded_depth != NULL && bounded_depth->width == 1
+          && bounded_arguments != NULL && bounded_arguments->width == 1);
 
     layout_destroy(&layout);
     stylesheet_destroy(&sheet);
@@ -4258,9 +4327,10 @@ static int test_native_form_control_fidelity(Budget *budget)
     const DrawCommand *disabled_text = text_command(&layout, "NO");
     ComputedStyle disabled_style = style_for_node(
         &sheet, disabled, NULL);
-    CHECK(disabled_style.opacity == 128 && disabled_text != NULL
-          && disabled_text->opacity_scale >= 127
-          && disabled_text->opacity_scale <= 129);
+    /* A disabled field is paler through its colors, not as a whole. */
+    CHECK(disabled_style.opacity == 255 && disabled_text != NULL
+          && disabled_style.color == 0x545454
+          && disabled_text->color == 0x545454);
     ComputedStyle transparent_style = style_for_node(
         &sheet, transparent_submit, NULL);
     bool transparent_shell = false;
@@ -4322,13 +4392,14 @@ static int test_positioned_range_caps(Budget *budget)
     CHECK(first_fixed != NULL && first_fixed_style.fixed_position
           && layout_build(
               &layout, budget, &document, &sheet, NULL, NULL, 480));
+    /* A page keeps every sticky box. */
     if (layout.fixed_count != LAYOUT_FIXED_RANGE_LIMIT
-        || layout.sticky_count != LAYOUT_STICKY_RANGE_LIMIT) {
+        || layout.sticky_count != COUNT) {
         fprintf(stderr, "positioned range caps fixed=%zu sticky=%zu\n",
                 layout.fixed_count, layout.sticky_count);
     }
     CHECK(layout.fixed_count == LAYOUT_FIXED_RANGE_LIMIT
-          && layout.sticky_count == LAYOUT_STICKY_RANGE_LIMIT);
+          && layout.sticky_count == COUNT);
     layout_destroy(&layout);
     stylesheet_destroy(&sheet);
     document_destroy(&document);
@@ -4336,6 +4407,8 @@ static int test_positioned_range_caps(Budget *budget)
     return 0;
 }
 
+/* Generated items are found by a walk per `order` value: past the cap the
+   items keep their document order. */
 static int test_flex_order_group_cap(Budget *budget)
 {
     enum { COUNT = FLEX_ORDER_VALUE_LIMIT + 1u };
@@ -4344,7 +4417,7 @@ static int test_flex_order_group_cap(Budget *budget)
         page, sizeof(page),
         "<!doctype html><style>html,body{margin:0}#host{display:flex;"
         "width:80px}#host>i{display:block;flex:0 0 1px;height:1px}"
-        "</style><div id=host>");
+        "#host::before{content:''}</style><div id=host>");
     for (size_t i = 0; i < COUNT && used < sizeof(page); i++) {
         int wrote = snprintf(
             page + used, sizeof(page) - used,
@@ -5927,9 +6000,9 @@ static int test_modern_mobile_css_interaction_and_presentation(Budget *budget)
           && transform_matrix.individual_rotate_quadrants == 1
           && transform_rejected.has_transform
           && transform_rejected.individual_rotate_quadrants == 0);
-    const StylePaintStack *rotated_paint = stylesheet_paint_stack(
-        &sheet, computed_style_paint_stack_id(&transform_rejected));
-    CHECK(rotated_paint != NULL && rotated_paint->rotation_q6 == 45 * 64);
+    const float *turn = style_transform_turn(&sheet, &transform_rejected);
+    CHECK(turn != NULL && turn[0] > 0.707f && turn[0] < 0.7072f
+          && turn[1] == turn[0] && turn[2] == -turn[1] && turn[3] == turn[0]);
     CHECK(style_border_radius_corner(transform.border_radius, 0) == 7
           && style_border_radius_corner(transform.border_radius, 1) == 9
           && style_border_radius_corner(transform.border_radius, 2) == 13

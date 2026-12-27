@@ -13,6 +13,7 @@ static void fetch_hop_destroy(FetchHopState *hop)
     if (hop == NULL) return;
     Budget *budget = hop->budget;
     budget_free(budget, hop->fetch_site);
+    budget_free(budget, hop->cookie_header);
     budget_free(budget, hop->cookie_top_level);
     budget_free(budget, hop->cookie_initiator);
     browser_cookie_overlay_destroy(hop->cookie_overlay);
@@ -37,6 +38,31 @@ static bool fetch_method_omits_same_origin_origin(const char *method)
     return method != NULL
         && (strcasecmp(method, "GET") == 0
             || strcasecmp(method, "HEAD") == 0);
+}
+
+/* Whether the cookie context names the address the request goes to, once
+   that is upgraded as the request's own was. */
+static bool fetch_context_target_matches(Budget *budget,
+                                         const FetchRequest *request,
+                                         const char *url)
+{
+    const char *target = request->cookie_context->target_url;
+    if (target == NULL) return false;
+    if (strlen(target) < TILEFINCH_URL_SERIALIZED_LIMIT) {
+        char secured[TILEFINCH_URL_SERIALIZED_LIMIT];
+        return fetch_request_prepare_security_url(request, target, true,
+                                                  secured)
+            && fetch_same_request_key(secured, url);
+    }
+    char *secured = budget_malloc(budget, 2u * TILEFINCH_URL_LONG_LIMIT);
+    bool same = secured != NULL
+        && fetch_request_prepare_security_url_sized(
+               request, (BrowserSession *) request->cookie_session, target,
+               true, secured, secured + TILEFINCH_URL_LONG_LIMIT,
+               TILEFINCH_URL_LONG_LIMIT, true)
+        && fetch_same_request_key(secured, url);
+    budget_free(budget, secured);
+    return same;
 }
 
 static FetchHopState *fetch_hop_create(Budget *budget, const char *url,
@@ -79,7 +105,7 @@ static FetchHopState *fetch_hop_create(Budget *budget, const char *url,
            origin boundary. */
         wire_origin = NULL;
     }
-    hop->url = hop_copy(budget, url, 4095);
+    hop->url = hop_copy(budget, url, TILEFINCH_URL_LONG_LIMIT - 1u);
     hop->logical_url = hop_normalized_url(budget, logical_url);
     hop->initiator = hop_copy(budget, initiator, 4095);
     hop->method = hop_copy(budget, method, 16);
@@ -118,14 +144,12 @@ static FetchHopState *fetch_hop_create(Budget *budget, const char *url,
     }
     if (request != NULL && request->cookie_session != NULL) {
         const TilefinchRequestContext *context = request->cookie_context;
-        char target[TILEFINCH_URL_SERIALIZED_LIMIT];
         TilefinchCredentialsMode expected_credentials =
             request->credentials == FETCH_CREDENTIALS_OMIT
                 ? TILEFINCH_CREDENTIALS_OMIT
                 : (request->credentials == FETCH_CREDENTIALS_SAME_ORIGIN
                       ? TILEFINCH_CREDENTIALS_SAME_ORIGIN
                       : TILEFINCH_CREDENTIALS_INCLUDE);
-        char secured_target[TILEFINCH_URL_SERIALIZED_LIMIT];
         hop->cookie_overlay = browser_session_cookie_overlay_create(
             budget, request->cookie_session);
         hop->cookie_initiator = hop_copy(
@@ -133,11 +157,7 @@ static FetchHopState *fetch_hop_create(Budget *budget, const char *url,
         hop->cookie_top_level = hop_copy(
             budget, context->top_level_url, 2047);
         if (hop->cookie_overlay == NULL
-            || !fetch_request_prepare_security_url(
-                   request, context->target_url, true, secured_target)
-            || !tilefinch_url_request_key(
-                   secured_target, target, sizeof(target))
-            || strcmp(target, url) != 0
+            || !fetch_context_target_matches(budget, request, url)
             || strcasecmp(
                    context->method == NULL ? "GET" : context->method,
                    method) != 0
@@ -200,28 +220,31 @@ static bool fetch_hop_configure_cookie(CURL *easy, FetchHopState *hop,
        worker, and therefore deliberately passes NULL here. */
     (void) easy;
     if (hop == NULL) return false;
-    hop->cookie_header[0] = '\0';
+    budget_free(hop->budget, hop->cookie_header);
+    hop->cookie_header = NULL;
     if (request != NULL && request->credentials != FETCH_CREDENTIALS_OMIT
         && !(request->credentials == FETCH_CREDENTIALS_SAME_ORIGIN
              && hop->credentials_tainted)) {
         if (hop->cookie_overlay != NULL) {
             TilefinchRequestContext context = fetch_hop_cookie_context(
                 hop, hop->url);
-            if (!browser_cookie_overlay_header_context(
-                    hop->cookie_overlay, &context,
-                    hop->cookie_header, sizeof(hop->cookie_header))) {
+            if (!browser_cookie_overlay_header_copy(
+                    hop->cookie_overlay, &context, hop->budget,
+                    &hop->cookie_header)) {
                 return false;
             }
-        } else if (initial_hop && request->cookie != NULL) {
-            size_t length = strlen(request->cookie);
-            if (length >= sizeof(hop->cookie_header)) return false;
-            memcpy(hop->cookie_header, request->cookie, length + 1);
+        } else if (initial_hop && request->cookie != NULL
+                   && !hop_replace(hop->budget, &hop->cookie_header,
+                                   request->cookie,
+                                   BROWSER_COOKIE_HEADER_LIMIT - 1u)) {
+            return false;
         }
     }
     const char *cookie_trace = tilefinch_trace_cookie_value();
     if (cookie_trace != NULL) {
-        bool has_clearance = strstr(
-            hop->cookie_header, "cf_clearance=") != NULL;
+        const char *sent = hop->cookie_header == NULL
+            ? "" : hop->cookie_header;
+        bool has_clearance = strstr(sent, "cf_clearance=") != NULL;
         if (strcmp(cookie_trace, "summary") == 0) {
             fprintf(stderr,
                     "cookie-send-summary initial=%s destination=%s "
@@ -236,7 +259,7 @@ static bool fetch_hop_configure_cookie(CURL *easy, FetchHopState *hop,
             fprintf(stderr,
                     "cookie-send url=%.240s bytes=%zu cf-clearance=%s\n",
                     hop->url == NULL ? "" : hop->url,
-                    strlen(hop->cookie_header),
+                    strlen(sent),
                     has_clearance ? "yes" : "no");
         }
     }
@@ -461,9 +484,9 @@ static bool fetch_hop_advance_with(FetchHopState *hop,
 
 /* A navigation's chain may pass through an address up to
    TILEFINCH_URL_LONG_LIMIT - 1 bytes (sign-in hand-overs carry one-time
-   tokens of several kilobytes); any other request's hops keep
-   TILEFINCH_URL_SERIALIZED_LIMIT. The three working addresses of a
-   navigation's hop come from the budget, sized to this redirect, so the
+   tokens of several kilobytes), and a script's request may start at one;
+   any other hop keeps TILEFINCH_URL_SERIALIZED_LIMIT. The three working
+   addresses of a long hop come from the budget, sized to this redirect, so the
    common short one costs a few hundred bytes and no caller's stack grows. */
 static bool fetch_hop_advance(FetchHopState *hop,
                               const FetchResult *response)
@@ -473,7 +496,8 @@ static bool fetch_hop_advance(FetchHopState *hop,
         || hop->redirects >= FETCH_REDIRECT_LIMIT) return false;
     /* The cookie context's mode is the hop's own copy: a scheduled request
        drops its session pointers once the hop is built. */
-    bool long_hop = fetch_request_is_navigation(hop->base)
+    bool long_hop = strlen(hop->logical_url) >= TILEFINCH_URL_SERIALIZED_LIMIT
+        || fetch_request_is_navigation(hop->base)
         || (hop->cookie_overlay != NULL
             && (hop->cookie_top_level_navigation
                 || (hop->cookie_mode == TILEFINCH_REQUEST_MODE_NAVIGATE

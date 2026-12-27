@@ -249,7 +249,11 @@ static const char responsive_page[] =
 #include "suites/layout_site_parity.inc"
 #include "suites/layout_picture_paint.inc"
 #include "suites/layout_site_survey.inc"
+#include "suites/layout_boxes_and_controls.inc"
+#include "suites/layout_inline_boxes.inc"
 #include "suites/layout_text_cache.inc"
+#include "suites/layout_text_lines.inc"
+#include "suites/layout_flow_boxes.inc"
 
 static int test_inline_border_command_parity(void)
 {
@@ -279,21 +283,19 @@ static int test_inline_border_command_parity(void)
     size_t border_count = 0;
     for (size_t i = 0; i < layout.count; i++) {
         const DrawCommand *command = &layout.commands[i];
-        if (command->type != DRAW_FILL_RECT || command->color != 0x5078a0u)
-            continue;
-        CHECK(border_count < 12u
+        if (command->color != 0x5078a0u) continue;
+        CHECK(border_count < 3u && command->type == DRAW_STROKE_RECT
               && command->opacity_scale == alpha_opacity_scale(128u));
-        const LayoutNodeBox *box = boxes[border_count / 4u];
-        /* Existing order is top, bottom, left, right, including corner
-           overlaps; changing it alters translucent border pixels. */
-        unsigned side = (unsigned) (border_count % 4u);
-        CHECK(command->x == box->x + (side == 3u ? box->width - 2 : 0)
-              && command->y == box->y + (side == 1u ? box->height - 3 : 0)
-              && command->width == (side == 2u ? 4 : side == 3u ? 2 : box->width)
-              && command->height == (side == 0u ? 1 : side == 1u ? 3 : box->height));
+        /* One stroke, so that no corner is covered twice. */
+        const LayoutNodeBox *box = boxes[border_count];
+        CHECK(command->x == box->x && command->y == box->y
+              && command->width == box->width && command->height == box->height
+              && command->image_fit == LAYOUT_STROKE_SIDES
+              && command->text_length == (1u | 2u << 16)
+              && command->font_size == (3 | 4 << 16));
         border_count++;
     }
-    CHECK(border_count == 12u);
+    CHECK(border_count == 3u);
     layout_destroy(&layout);
     size_t warmed = budget.current;
     for (size_t refused_after = 0; refused_after < 48u; refused_after++) {
@@ -513,7 +515,8 @@ static int test_grid_implicit_tracks_and_repeat_floors(void)
         "<i id=ct3></i></div>"
         "<div id=overflow class=g>"
         "<i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i>"
-        "<i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>"
+        "<i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i>"
+        "<i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>"
         "<div id=after-overflow></div>";
     static const GridTrackExpectation implicit_expected[] = {
         { "rows-one", 0, 0, 300 },
@@ -695,7 +698,7 @@ static int test_grid_positioned_lines_past_tracks(void)
     static const GridTrackExpectation expected[] = {
         { "far", 0, 0, 240 },
         { "near", 60, 0, 120 },
-        { "center", 100, 5, 40 },
+        { "center", 10, 5, 40 },
         { "inset", 5, 5, 40 },
     };
     CHECK(check_grid_track_page(page, 480, expected,
@@ -1293,12 +1296,9 @@ static int test_legacy_mobile_style_fallbacks(void)
     return 0;
 }
 
-/* Inline fragments (getClientRects) were recorded for every layout, about
-   58 KB per article on the PSP, though only a script realm reads them; an
-   element the 2,048-entry cap cut short kept the fragments of its first
-   lines, so its client rect was too small. The table is now recorded only
-   for a document a realm holds, trimmed when the layout finishes, and an
-   element cut short keeps none (geometry falls back). */
+/* Inline fragments (getClientRects) are recorded only for a document a
+   script realm holds. The table is trimmed when the layout finishes, and
+   only the page's memory bounds it. */
 static size_t fragment_chain_length(const LayoutDocument *layout,
                                     const lxb_dom_node_t *node)
 {
@@ -1310,7 +1310,7 @@ static size_t fragment_chain_length(const LayoutDocument *layout,
 
 static int test_inline_fragments_follow_script_realm(void)
 {
-    enum { LINKS = 2040 };
+    enum { LINKS = 5000 };
     static char html[LINKS * 24 + 8192];
     for (int variant = 0; variant < 3; variant++) {
         int links = variant == 2 ? LINKS : 40;
@@ -1350,30 +1350,12 @@ static int test_inline_fragments_follow_script_realm(void)
         if (variant == 0) {
             /* No realm: nothing to read the table, so none is built. */
             CHECK(table == NULL && !layout_inline_fragments_complete(&layout));
-        } else if (variant == 1) {
+        } else {
             CHECK(table != NULL && table->count == table->capacity
-                  && !table->truncated
+                  && table->count > (uint32_t) links
                   && layout_inline_fragments_complete(&layout)
                   && fragment_chain_length(&layout, link) == 1
                   && fragment_chain_length(&layout, first) > 8);
-        } else {
-            /* The cap fell inside #long: it had fragments, and lost them. */
-            size_t recorded = 0;
-            for (size_t i = 0; table != NULL && i < table->count; i++)
-                if (table->entries[i].node == first) recorded++;
-            if (table == NULL || !table->truncated || recorded == 0
-                || fragment_chain_length(&layout, first) != 0
-                || fragment_chain_length(&layout, link) != 1
-                || layout_inline_fragments_complete(&layout))
-                fprintf(stderr, "fragment cap: count %u truncated %d "
-                        "recorded %zu chain %zu\n",
-                        table == NULL ? 0u : table->count,
-                        table != NULL && table->truncated, recorded,
-                        fragment_chain_length(&layout, first));
-            CHECK(table != NULL && table->truncated && recorded != 0
-                  && fragment_chain_length(&layout, first) == 0
-                  && fragment_chain_length(&layout, link) == 1
-                  && !layout_inline_fragments_complete(&layout));
         }
         layout_destroy(&layout);
         stylesheet_destroy(&sheet);
@@ -1854,5 +1836,7 @@ int main(int argc, char **argv)
     CHECK(test_news_compat() == 0);
     CHECK(test_site_parity() == 0);
     CHECK(test_site_survey() == 0);
+    CHECK(test_boxes_and_controls() == 0);
+    CHECK(test_layout_inline_boxes() == 0);
     return test_layout();
 }

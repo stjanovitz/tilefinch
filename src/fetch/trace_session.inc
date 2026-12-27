@@ -500,14 +500,14 @@ static bool trace_session_matches_seed(
     if (session == NULL || session->budget == NULL) return false;
     size_t active = 0, total = 0, maximum_sequence = 0;
     bool matched[BROWSER_COOKIE_ENTRIES] = {false};
-    for (size_t i = 0; i < BROWSER_COOKIE_ENTRIES; i++) {
+    for (size_t i = 0; i < session->cookie_capacity; i++) {
         if (session->cookies[i].value != NULL) active++;
     }
     if (active != count) return false;
     for (size_t seed_index = 0; seed_index < count; seed_index++) {
         const BrowserCookieSeedEntry *seed = &entries[seed_index];
         bool found = false;
-        for (size_t i = 0; i < BROWSER_COOKIE_ENTRIES; i++) {
+        for (size_t i = 0; i < session->cookie_capacity; i++) {
             const BrowserCookieEntry *entry = &session->cookies[i];
             if (matched[i] || entry->value == NULL
                 || strcmp(entry->domain, seed->domain) != 0

@@ -30,13 +30,9 @@ typedef struct DocumentRegisteredProperty {
 } DocumentRegisteredProperty;
 typedef struct MediaDeclaredVideoCache MediaDeclaredVideoCache;
 
-/* Native keyboards keep their small stack scratch. The standalone SDK
-   also edits longer fields using a desktop keyboard or IME. */
-#ifdef TILEFINCH_LIBRARY
-#define DOCUMENT_CONTROL_VALUE_LIMIT 4096u
-#else
-#define DOCUMENT_CONTROL_VALUE_LIMIT 512u
-#endif
+/* A field's text lives in the page budget, which decides how long it may
+   grow. This stops only a runaway page, and never sizes an array. */
+#define DOCUMENT_CONTROL_VALUE_LIMIT (1024u * 1024u)
 
 /* A fixed-size, allocation-free rollback record for one native value edit.
    The controller takes this after beforeinput author work has settled and
@@ -127,6 +123,9 @@ typedef struct {
     char *title;
     char *body_text;
     size_t node_count;
+    /* No fewer than the nodes in the tree now: node_count and what script
+       markup may have added since (document_admit_markup). */
+    size_t node_bound;
     size_t element_count;
     size_t text_node_count;
     size_t attribute_count;
@@ -148,6 +147,7 @@ typedef struct {
     uint64_t font_text_pages;
     /* The page most of that text is on, as the bloom's bit number. */
     uint8_t font_primary_page;
+    bool font_script_letters_present;
     /* The same pass's usage census, for the in-page language-pack offer. */
     DocumentGlyphCensus glyph_census;
     /* Existing parser-census fact that keeps ordinary LTR pages out of the
@@ -175,6 +175,8 @@ typedef struct {
        repaint without making input.getAttribute("value") lie. */
     DocumentControlState *control_states;
     size_t control_state_count;
+    /* A refused value whose record memory refused too. */
+    bool control_value_lost;
     size_t parser_form_owner_count;
     /* Aggregate parser/refresh fact used to keep ordinary pointer motion out
        of the JavaScript realm when no authored mouse/pointer attribute can
@@ -217,6 +219,11 @@ typedef struct {
     lxb_dom_node_t *declared_video_card_node;
     lxb_dom_node_t *reader_declared_video_card_node;
     DocumentParserInsertionJournal parser_insertions;
+    /* Shadow roots the markup declared (<template shadowrootmode>) and
+       script has not taken up yet: carriers, already in the tree. */
+    struct DocumentDeclaredShadowRoot *declared_shadow_roots;
+    size_t declared_shadow_root_count;
+    size_t declared_shadow_root_capacity;
     /* [[CryptographicNonce]] slots; see document_element_nonce(). */
     DocumentNonceRegistry *nonce_registry;
     /* Constructed stylesheets and the adoptedStyleSheets lists naming them;
@@ -244,6 +251,14 @@ typedef struct {
        realm). Set by the realm that owns the document. */
     void (*content_security_policy_changed)(void *opaque);
     void *content_security_policy_changed_opaque;
+    /* Copies the bytes and type of a picture out of the realm that made its
+       blob: address; answers a DataUrlDecodeResult. Set by the realm that
+       owns the document. */
+    int (*picture_blob)(void *opaque, Budget *budget,
+                        uint64_t source_hash, const char *source,
+                        size_t length, size_t maximum, unsigned char **body,
+                        size_t *body_length, char *type, size_t capacity);
+    void *picture_blob_opaque;
     /* Classic deferred/async requests prepared at their parser end tag.
        A later meta policy does not judge that exact target. Missing or
        refused records grant nothing; retired nodes lose their records. */
@@ -257,6 +272,11 @@ typedef struct {
        caches (its DOM version) follow it, since a script's own write()
        changes the tree under the caches it filled. */
     uint64_t parser_writes;
+    /* The addresses control values were written at since layouts were last
+       compared: painted text borrows them, so the same address may hold
+       other text. An end of 0 means none. */
+    uintptr_t control_writes_start;
+    uintptr_t control_writes_end;
 } PocDocument;
 
 static inline bool document_is_declared_video_card(
@@ -558,11 +578,15 @@ bool document_nonce_clone_subtree(lxb_dom_node_t *source,
    The active tier is the adopted sheets of the document and of connected
    shadow roots: lists in the order they were first set, each list in array
    order, a sheet at its first appearance. Bounded: a list holds at most
-   DOCUMENT_ADOPTED_SHEETS_PER_ROOT sheets, and the registry at most
+   DOCUMENT_ADOPTED_SHEETS_PER_ROOT sheets (a shadow root's
+   DOCUMENT_ADOPTED_SHEETS_PER_SHADOW), and the registry at most
    DOCUMENT_ADOPTION_ROOT_LIMIT lists, DOCUMENT_CONSTRUCTED_SHEET_LIMIT
    sheets and DOCUMENT_CONSTRUCTED_TEXT_LIMIT bytes of sheet text; a
    refused registration leaves everything as it was. */
-#define DOCUMENT_ADOPTED_SHEETS_PER_ROOT 16u
+#define DOCUMENT_ADOPTED_SHEETS_PER_ROOT 64u
+/* Every component instance has a list of its own, and only the document's
+   gathers a sheet for each component of the page. */
+#define DOCUMENT_ADOPTED_SHEETS_PER_SHADOW 16u
 /* Lit gives every component instance's shadow root its class's sheets, so
    a component page needs one list per live root (MDN: ~100; the Internet
    Archive's search results six per result tile, ~385 for 64 tiles and
@@ -573,7 +597,7 @@ bool document_nonce_clone_subtree(lxb_dom_node_t *source,
    grows with use; the sorted index is uint16_t; the registry exists only
    on pages that adopt sheets. */
 #define DOCUMENT_ADOPTION_ROOT_LIMIT 2048u
-#define DOCUMENT_CONSTRUCTED_SHEET_LIMIT 128u
+#define DOCUMENT_CONSTRUCTED_SHEET_LIMIT 256u
 #define DOCUMENT_CONSTRUCTED_TEXT_LIMIT (1024u * 1024u)
 /* CSSOM override entries: one per <style> node a script edited. Each edit
    needs a DOM handle, so this is SCRIPT_DOM_HANDLE_SLOT_CAPACITY_MAX
@@ -591,6 +615,14 @@ bool document_cssom_sheet_set_text(PocDocument *document, lxb_dom_node_t *node,
 /* The text the cascade reads in place of the element's own: the edited
    text, "" while the sheet is disabled, or NULL when script changed
    neither. */
+/* Puts `text` in the sheet's text `tail` UTF-16 units before its end, where
+   the sheet is still at `revision` and has the room: adding a rule need not
+   write a long sheet again. False changes nothing; set the whole text. */
+bool document_cssom_sheet_insert_text(PocDocument *document,
+                                      lxb_dom_node_t *node,
+                                      uint32_t revision, size_t tail,
+                                      const char *text, size_t length,
+                                      bool constructed, bool *active);
 const char *document_cssom_sheet_text(const lxb_dom_node_t *node,
                                      size_t *length);
 /* The edited text itself, disabled or not; NULL when there is none. */
@@ -717,17 +749,6 @@ bool document_constructed_sheet_cache_store(const PocDocument *document,
 bool document_constructed_sheet_note_parse(const PocDocument *document,
                                            const lxb_dom_node_t *sheet,
                                            uint32_t revision);
-/* Records whether a parse of `sheet`'s text at `revision` declared
-   @keyframes (Stylesheet.has_motion_keyframes). A text change forgets it. */
-void document_constructed_sheet_note_keyframes(const PocDocument *document,
-                                               const lxb_dom_node_t *sheet,
-                                               uint32_t revision,
-                                               bool keyframes);
-/* What the last parse of `sheet`'s current text recorded: 1 when it
-   declared @keyframes, 0 when not, -1 when no parse of this text was
-   recorded (or the sheet is not registered). */
-int document_constructed_sheet_keyframes(const PocDocument *document,
-                                         const lxb_dom_node_t *sheet);
 /* The text revision of a registered constructed sheet; false when `sheet`
    is not registered. */
 bool document_constructed_sheet_revision(const PocDocument *document,
@@ -793,6 +814,9 @@ bool document_parse_with_transport_encoding(
     PocDocument *document, Budget *budget, const char *html,
     size_t html_length, size_t chunk_size, TilefinchEncoding transport);
 bool document_refresh(PocDocument *document);
+/* Native rollback restored body text; the title did not change. Recount
+   without allocating a new title when there may be no spare memory. */
+bool document_refresh_restored_text(PocDocument *document);
 /* When a bounded script pass cannot start authored client-side UI, preserve
    useful static content: materialize a server-authored header navigation or
    replace a loading-only metadata-rich body with a small summary. Returns
@@ -813,6 +837,14 @@ void document_note_connected_mutation(PocDocument *document);
    flags in conservatively and marks the attribute totals stale. */
 void document_note_attribute_mutation(PocDocument *document,
                                       const char *name, size_t length);
+/* Check before overwriting the old bytes. After the write, false from
+   document_note_text_mutation requests the normal batched stats refresh. */
+bool document_text_change_is_ascii(lxb_dom_node_t *node,
+                                   const char *text, size_t length);
+bool document_note_text_mutation(PocDocument *document,
+                                 const lxb_dom_node_t *node,
+                                 size_t old_length, size_t new_length,
+                                 bool ascii_change);
 /* Recompute attribute_count/attribute_value_bytes if they are stale. */
 void document_refresh_attribute_totals(PocDocument *document);
 /* Lexbor's document-owned fragment parser is not reentrant with an active
@@ -911,11 +943,30 @@ void document_style_attribute_set_cssom_authorized(lxb_dom_node_t *node,
    slot does not render because it or a shadow ancestor is `hidden`) is
    also resolved display:none, so no path gives it a box. */
 bool document_mark_shadow_carrier(lxb_dom_node_t *node);
+/* What a <template shadowrootmode> says about its root. */
+enum {
+    DOCUMENT_DECLARED_SHADOW_CLOSED = 1,
+    DOCUMENT_DECLARED_SHADOW_DELEGATES_FOCUS = 2,
+    DOCUMENT_DECLARED_SHADOW_CLONABLE = 4
+};
+typedef struct DocumentDeclaredShadowRoot {
+    lxb_dom_node_t *carrier;
+    unsigned flags;
+} DocumentDeclaredShadowRoot;
+/* Nodes one walk of a document visits; a refresh fails past it. */
+#define DOCUMENT_TRAVERSAL_NODE_LIMIT 65536u
+/* The bound of a walk up the tree: it only ends a walk around a cycle. */
+#define DOCUMENT_ANCESTOR_LIMIT 4096u
+/* Whether `parsed`'s children, from `length` bytes of markup, may replace
+   `parent`'s without taking the document past that limit. */
+bool document_admit_markup(PocDocument *document, const lxb_dom_node_t *parent,
+                           bool connected, const lxb_dom_node_t *parsed,
+                           size_t length, size_t *nodes);
 /* Manual slot assignment (slot.assign()): nodes per call, slots with an
    assignment per document, and assigned nodes per document. */
-#define DOCUMENT_MANUAL_SLOT_LIST_LIMIT 256u
+#define DOCUMENT_MANUAL_SLOT_LIST_LIMIT 1024u
 #define DOCUMENT_MANUAL_SLOT_LIMIT 128u
-#define DOCUMENT_MANUAL_SLOT_NODE_LIMIT 1024u
+#define DOCUMENT_MANUAL_SLOT_NODE_LIMIT 4096u
 bool document_mark_manual_shadow_carrier(PocDocument *document,
                                          lxb_dom_node_t *node);
 bool document_shadow_assign_manually(PocDocument *document, lxb_dom_node_t *slot,
@@ -967,7 +1018,15 @@ bool document_flat_node_within(const lxb_dom_node_t *node,
 /* Explicit inertness follows the flat tree; an active modal dialog escapes
    ancestor inertness but not its own inert attribute. Bounded, no allocation. */
 bool document_node_is_inert(lxb_dom_node_t *node);
+/* The number a tabindex attribute gives, false without a valid one. */
+bool document_tabindex(const lxb_dom_node_t *node, int *value);
+/* Place of an open modal dialog among those shown (showModal numbers them
+   as it opens them), at least 1; 0 for any other node. */
+unsigned document_modal_order(const lxb_dom_node_t *node);
 const char *document_control_value(lxb_dom_node_t *node, size_t *length);
+/* The text an input or textarea holds: its live value, or the authored one
+   (a textarea's first text) until that changes. */
+const char *document_control_text(lxb_dom_node_t *node, size_t *length);
 /* True only when a live text value differs from its captured default. */
 bool document_control_value_changed(lxb_dom_node_t *node);
 /* Text entry, a native control default the user pressed and a restored
@@ -978,6 +1037,23 @@ void document_control_mark_user_edit(lxb_dom_node_t *node);
 bool document_control_user_draft(lxb_dom_node_t *node);
 bool document_control_value_set(PocDocument *document, lxb_dom_node_t *node,
                                 const char *value, size_t length);
+/* Script holds a value that document_control_value_set could not copy. The
+   text drawn is an older one, so an edit must not build on it. */
+/* Drops a field's own value, so that its markup says it again. */
+bool document_control_value_forget(PocDocument *document, lxb_dom_node_t *node);
+void document_control_value_refuse(PocDocument *document,
+                                   lxb_dom_node_t *node);
+/* What validation knows of a control beyond its attributes: script reports
+   a failure (a message of its own, text its type cannot read), and the user
+   or a submission has touched it (:user-valid, :user-invalid). */
+#define DOCUMENT_CONTROL_INVALID 1u
+#define DOCUMENT_CONTROL_TOUCHED 2u
+unsigned document_control_validity(const lxb_dom_node_t *node);
+/* Whether that changed anything. */
+bool document_control_validity_set(PocDocument *document, lxb_dom_node_t *node,
+                                   unsigned flag, bool on);
+bool document_control_value_refused(const PocDocument *document,
+                                    lxb_dom_node_t *node);
 bool document_control_value_snapshot(
     PocDocument *document, lxb_dom_node_t *node,
     DocumentControlValueSnapshot *snapshot);
@@ -1012,6 +1088,8 @@ int document_control_checked_state(lxb_dom_node_t *node);
 bool document_control_checked(lxb_dom_node_t *node);
 bool document_option_selected(lxb_dom_node_t *option);
 bool document_option_enabled(lxb_dom_node_t *option);
+/* A select that shows several options at once instead of a menu. */
+bool document_select_list_box(lxb_dom_node_t *select);
 lxb_dom_node_t *document_default_option(lxb_dom_node_t *select);
 lxb_dom_node_t *document_selected_option(lxb_dom_node_t *select);
 bool document_control_checked_set(

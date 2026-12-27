@@ -15,55 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "tilefinch/budget.h"
-#include "tilefinch/budget_quickjs.h"
-
-#define MIB (1024u * 1024u)
-
-static size_t test_stack_limit(void)
-{
-#if defined(__has_feature)
-#if __has_feature(address_sanitizer)
-    return 4u * MIB;
-#endif
-#elif defined(__SANITIZE_ADDRESS__)
-    return 4u * MIB;
-#endif
-    return 256u * 1024u;
-}
-
-typedef struct {
-    Budget budget;
-    BudgetQuickJSPool *pool;
-    JSRuntime *rt;
-    JSContext *ctx;
-} Realm;
-
-static bool realm_open(Realm *realm)
-{
-    memset(realm, 0, sizeof(*realm));
-    budget_init(&realm->budget, 16u * MIB);
-    realm->pool = budget_quickjs_pool_create(&realm->budget);
-    if (realm->pool == NULL) return false;
-    realm->rt = JS_NewRuntime2(budget_quickjs_pool_allocator(), realm->pool);
-    if (realm->rt == NULL) return false;
-    JS_SetMaxStackSize(realm->rt, test_stack_limit());
-    realm->ctx = JS_NewContext(realm->rt);
-    return realm->ctx != NULL;
-}
-
-/* Everything the realm allocated must be returned, including the closure
-   shapes the context keeps. */
-static bool realm_close(Realm *realm)
-{
-    if (realm->ctx) JS_FreeContext(realm->ctx);
-    if (realm->rt) JS_FreeRuntime(realm->rt);
-    if (realm->pool) {
-        (void) budget_quickjs_pool_trim(realm->pool, 0);
-        if (!budget_quickjs_pool_destroy(realm->pool)) return false;
-    }
-    return realm->budget.current == 0;
-}
+#include "quickjs_realm_fixture.h"
 
 /* Runs a script whose completion value is "ok" or a description of what
    differed; prints and returns 1 on anything else. */

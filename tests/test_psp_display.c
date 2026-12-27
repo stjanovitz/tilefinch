@@ -477,8 +477,8 @@ static bool test_video_surface_switches_format_and_buffers(void)
     CHECK(!fake.flush_after_present);
     CHECK(psp_display_video_back_buffer(&display) == video_front);
 
-    /* Leaving cannot wait for the next publish: it reasserts the last 16-bit
-       front buffer immediately, because what runs next writes that address. */
+    /* Exit itself must latch a cleared 16-bit page buffer before the next
+       page compose can reuse memory still being scanned out as video. */
     int presents_before_exit = fake.present_calls;
     CHECK(psp_display_video_end(&display));
     CHECK(!psp_display_video_active(&display));

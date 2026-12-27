@@ -40,6 +40,9 @@ with a JavaScript engine built from a profile of the current engine
 Optional update-channel overrides (defaults come from CMakeLists.txt):
   --update-owner NAME  GitHub owner the device fetches releases from
   --update-repo NAME   GitHub repository the device fetches releases from
+
+  --resume             record and reuse recent matching host test groups
+                       (does not resume packaging, PSP builds or fidelity)
 EOF
     exit 2
 }
@@ -53,6 +56,10 @@ step() {
     printf '\n==> %s\n' "$1"
 }
 
+stage() {
+    python3 -B "$root/scripts/release_stage.py" "$@"
+}
+
 trap 'status=$?; if [ "$status" -ne 0 ]; then
     printf "\ncut-release: FAILED (exit %s) — nothing was tagged or published\n" \
         "$status" >&2
@@ -64,8 +71,13 @@ update_owner=
 update_repo=
 pgo_dir=
 pgo_choice=
+resume=no
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --resume)
+            resume=yes
+            shift
+            ;;
         --update-root)
             [ "$#" -ge 2 ] || usage
             update_root=$2
@@ -181,22 +193,32 @@ dist="$root/dist/tilefinch-v$version"
 [ ! -e "$dist" ] \
     || fail "refusing to overwrite existing $dist; remove it first"
 
-for source in pthread-embedded psp-cfw-sdk; do
-    [ -s "$root/third_party/cache/$source.tar.gz" ] \
-        || fail "missing $source.tar.gz; see PSP library sources in docs/RELEASE_PROCESS.md"
+step "Checking release inputs before building"
+for tool in make psp-objcopy psp-objdump; do
+    command -v "$tool" >/dev/null 2>&1 || fail "$tool not found"
 done
-
-jobs=${PSP_BROWSER_JOBS:-}
-if [ -z "$jobs" ]; then
-    jobs=$(getconf _NPROCESSORS_ONLN 2>&1) || jobs=4
+for directory in captures references; do
+    [ -d "$root/fidelity/$directory" ] || fail "missing fidelity/$directory"
+done
+if [ "$pgo_choice" = profile ]; then
+    cmake "-DPROFILE_DIR=$pgo_dir" "-DSOURCE_DIR=$root" \
+        -P "$root/cmake/CheckQuickjsPgoSourceDir.cmake"
 fi
+jobs=${PSP_BROWSER_JOBS-${TILEFINCH_RELEASE_CPUS-8}}
+stage preflight python3 "$root/tools/psp_relink.py" --version "$version" \
+    --sequence "$sequence" --check-inputs
 
 # --- Host release gate ----------------------------------------------------
 
 step "Host release gate: configure, build, and test build-preset-release"
-(cd "$root" && cmake --preset release)
-(cd "$root" && cmake --build --preset release)
-ctest --test-dir "$root/build-preset-release" -j "$jobs" --output-on-failure
+(cd "$root" && stage host-config cmake --preset release)
+(cd "$root" && stage host-build cmake --build --preset release -j "$jobs")
+if [ "$resume" = yes ]; then
+    (cd "$root" && stage host-tests python3 -B scripts/release_host.py \
+        --commit "$commit" --jobs "$jobs")
+else
+    stage host-tests ctest --test-dir "$root/build-preset-release" -j "$jobs" --output-on-failure
+fi
 printf '%s\n' "Host suite passed. Note: the localhost redirect test reports \
 Skipped in sandboxes that forbid loopback sockets; a release cut must run \
 in an ordinary host environment where it actually runs."
@@ -211,7 +233,7 @@ in an ordinary host environment where it actually runs."
 step "Fidelity floor ratchet (must run, not skip)"
 floor_log="$root/build-preset-release/cut-release-fidelity-floor.log"
 floor_status=0
-ctest --test-dir "$root/build-preset-release" \
+stage fidelity ctest --test-dir "$root/build-preset-release" \
     -R '^tilefinch-fidelity-floor-tests$' --output-on-failure \
     >"$floor_log" 2>&1 || floor_status=$?
 cat "$floor_log"
@@ -263,10 +285,10 @@ fi
 if [ -n "$update_repo" ]; then
     set -- "$@" "-DTILEFINCH_UPDATE_REPOSITORY_NAME=$update_repo"
 fi
-(cd "$root" && cmake --preset psp "$@")
+(cd "$root" && stage psp-config cmake --preset psp "$@")
 
 step "Building the PSP install tree (launcher, browser, staged assets)"
-(cd "$root" && cmake --build build-preset-psp \
+(cd "$root" && stage psp-build cmake --build build-preset-psp \
     --target tilefinch-psp-install-tree -j "$jobs")
 
 # --- Verify the staged tree against the notices manifest ------------------
@@ -339,12 +361,12 @@ printf '%s\n' "Staged binaries contain no local source or home paths."
 step "Assembling release artifacts in $dist"
 mkdir -p "$dist/stage"
 relink_name="tilefinch-v$version-relink.zip"
-python3 "$root/tools/psp_relink.py" --version "$version" --sequence "$sequence" \
+stage relink python3 "$root/tools/psp_relink.py" --version "$version" --sequence "$sequence" \
     --output "$dist/$relink_name"
 # The zip unpacks directly into PSP/GAME/ on the Memory Stick.
 cp -R "$tree" "$dist/stage/TILEFINCH"
 zip_name="tilefinch-v$version-psp.zip"
-(cd "$dist/stage" && cmake -E tar cf "$dist/$zip_name" --format=zip TILEFINCH)
+(cd "$dist/stage" && stage install-zip cmake -E tar cf "$dist/$zip_name" --format=zip TILEFINCH)
 rm -rf "$dist/stage"
 [ -s "$dist/$zip_name" ] || fail "zip assembly produced no output"
 
@@ -353,7 +375,7 @@ rm -rf "$dist/stage"
 # identical. The packer enforces the slot allowlist and fails on anything
 # unexpected. Signing happens later, offline.
 tfup_name="tilefinch-psp-v$version.tfup"
-python3 "$root/tools/tilefinch_update_tool.py" pack \
+stage update-package python3 "$root/tools/tilefinch_update_tool.py" pack \
     --directory "$tree/slot-a" --output "$dist/$tfup_name"
 [ -s "$dist/$tfup_name" ] || fail "TFUP packing produced no output"
 

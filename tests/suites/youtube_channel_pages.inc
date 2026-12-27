@@ -25,127 +25,76 @@ static const char *youtube_channel_after(const char *html, const char *first,
 static int test_youtube_lite_channel_pages(void)
 {
     /* The metadata object's name also appears earlier as a string value. */
-    static const char home[] =
-        "<script>var ytInitialData = '{\"responseContext\":{\"serviceTrackingParam"
-        "s\":[{\"params\":[{\"key\":\"browse\",\"value\":\"channelMetadataRenderer\"}]}]},"
-        "\"contents\":{\"singleColumnBrowseResultsRenderer\":{\"tabs\":[{\"tabRenderer"
-        "\":{\"selected\":true,\"content\":{\"sectionListRenderer\":{\"contents\":[{\"ite"
-        "mSectionRenderer\":{\"contents\":[{\"channelFeaturedVideoRenderer\":{\"video"
-        "Id\":\"FEATURE0001\",\"title\":{\"runs\":[{\"text\":\"Featured trailer\"}]},\"leng"
-        "thText\":{\"runs\":[{\"text\":\"0:00\"}]}}}]}},{\"shelfRenderer\":{\"title\":{\"ru"
-        "ns\":[{\"text\":\"Coming up\",\"navigationEndpoint\":{\"commandMetadata\":{\"web"
-        "CommandMetadata\":{\"url\":\"/@fixture/videos?view=2&live_view=502\"}}}}]},"
-        "\"content\":{\"verticalListRenderer\":{\"items\":[{\"compactVideoRenderer\":{\""
-        "videoId\":\"UPCOMING001\",\"title\":{\"runs\":[{\"text\":\"Launch soon\"}]},\"shor"
-        "tViewCountText\":{\"runs\":[{\"text\":\"15\"},{\"text\":\" waiting\"}]},\"upcoming"
-        "EventData\":{\"upcomingEventText\":{\"runs\":[{\"text\":\"Scheduled for \"},{\"t"
-        "ext\":\"10/29\"}]}},\"thumbnailOverlays\":[{\"thumbnailOverlayTimeStatusRend"
-        "erer\":{\"text\":{\"runs\":[{\"text\":\"Upcoming\"}]},\"style\":\"UPCOMING\"}}]}},{"
-        "\"compactVideoRenderer\":{\"videoId\":\"LIVENOW0001\",\"title\":{\"runs\":[{\"tex"
-        "t\":\"Station view\"}]},\"shortViewCountText\":{\"runs\":[{\"text\":\"98\"},{\"tex"
-        "t\":\" watching\"}]},\"thumbnailOverlays\":[{\"thumbnailOverlayTimeStatusRen"
-        "derer\":{\"text\":{\"runs\":[{\"text\":\"LIVE\"}]},\"style\":\"LIVE\"}}]}}]}}}},{\"s"
-        "helfRenderer\":{\"title\":{\"runs\":[{\"text\":\"Mission & more\",\"navigationEn"
-        "dpoint\":{\"commandMetadata\":{\"webCommandMetadata\":{\"url\":\"/playlist?lis"
-        "t=PLfixture01&index=2\"}}}}]},\"content\":{\"verticalListRenderer\":{\"items"
-        "\":[{\"compactVideoRenderer\":{\"videoId\":\"VIDEO000001\",\"title\":{\"runs\":[{"
-        "\"text\":\"Mission part 1\"}]},\"lengthText\":{\"simpleText\":\"1:01\"}}},{\"comp"
-        "actVideoRenderer\":{\"videoId\":\"VIDEO000002\",\"title\":{\"runs\":[{\"text\":\"M"
-        "ission part 2\"}]},\"lengthText\":{\"simpleText\":\"1:02\"}}},{\"compactVideoR"
-        "enderer\":{\"videoId\":\"VIDEO000003\",\"title\":{\"runs\":[{\"text\":\"Mission pa"
-        "rt 3\"}]},\"lengthText\":{\"simpleText\":\"1:03\"}}},{\"compactVideoRenderer\":"
-        "{\"videoId\":\"VIDEO000004\",\"title\":{\"runs\":[{\"text\":\"Mission part 4\"}]},"
-        "\"lengthText\":{\"simpleText\":\"1:04\"}}},{\"compactVideoRenderer\":{\"videoId"
-        "\":\"VIDEO000005\",\"title\":{\"runs\":[{\"text\":\"Mission part 5\"}]},\"lengthTe"
-        "xt\":{\"simpleText\":\"1:05\"}}},{\"compactVideoRenderer\":{\"videoId\":\"VIDEO0"
-        "00006\",\"title\":{\"runs\":[{\"text\":\"Mission part 6\"}]},\"lengthText\":{\"sim"
-        "pleText\":\"1:06\"}}}]}}}},{\"shelfRenderer\":{\"title\":{\"runs\":[{\"text\":\"Th"
-        "eir playlists\"}]},\"content\":{\"verticalListRenderer\":{\"items\":[{\"compac"
-        "tPlaylistRenderer\":{\"playlistId\":\"PLfixture02\",\"title\":{\"runs\":[{\"text"
-        "\":\"Walks\"}]},\"thumbnail\":{\"thumbnails\":[{\"url\":\"https://i.ytimg.com/vi"
-        "/THUMB000001/default.jpg\"}]},\"videoCountText\":{\"runs\":[{\"text\":\"18\"},{"
-        "\"text\":\" videos\"}]}}},{\"lockupViewModel\":{\"contentType\":\"LOCKUP_CONTEN"
-        "T_TYPE_PLAYLIST\",\"contentId\":\"PLfixture03\",\"metadata\":{\"lockupMetadata"
-        "ViewModel\":{\"title\":{\"content\":\"Lockup list\"}}}}}]}}}},{\"shelfRenderer"
-        "\":{\"title\":{\"runs\":[{\"text\":\"Friends\",\"navigationEndpoint\":{\"showEngag"
-        "ementPanelEndpoint\":{\"panel\":{\"url\":\"/@other\"}}}}]},\"content\":{\"vertic"
-        "alListRenderer\":{\"items\":[{\"compactChannelRenderer\":{\"channelId\":\"UCzz"
-        "zzzzzzzzzzzzzzzzzzzz\"}}]}}}}]}}}}]}},\"header\":{\"pageHeaderRenderer\":{\""
-        "content\":{\"pageHeaderViewModel\":{\"image\":{\"decoratedAvatarViewModel\":{"
-        "\"avatar\":{\"avatarViewModel\":{\"image\":{\"sources\":[{\"url\":\"https://yt3.g"
-        "oogleusercontent.com/avatar=s72\",\"width\":72},{\"url\":\"https://yt3.googl"
-        "eusercontent.com/avatar=s160\",\"width\":160}]}}}}},\"metadata\":{\"contentM"
-        "etadataViewModel\":{\"metadataRows\":[{\"metadataParts\":[{\"text\":{\"content"
-        "\":\"@fixture\"}}]},{\"metadataParts\":[{\"text\":{\"content\":\"1.5K subscriber"
-        "s\"}},{\"text\":{\"content\":\"42 videos\"}}]}]}},\"banner\":{\"imageBannerViewM"
-        "odel\":{\"image\":{\"sources\":[{\"url\":\"https://yt3.googleusercontent.com/b"
-        "anner=w320\",\"width\":320},{\"url\":\"https://yt3.googleusercontent.com/ban"
-        "ner=w2120\",\"width\":2120},{\"url\":\"https://yt3.googleusercontent.com/ban"
-        "ner=w1060\",\"width\":1060},{\"url\":\"https://example.com/banner=w600\",\"wid"
-        "th\":600}]}}}}}}},\"metadata\":{\"channelMetadataRenderer\":{\"title\":\"Fixtu"
-        "re <Channel>\",\"externalId\":\"UCabcdefghijklmnopqrstuv\",\"description\":\"L"
-        "ine one.\\\\nLine two.\"}}}';</script>";
+#define CHANNEL_HOME_PREFIX \
+        "<script>var ytInitialData = '{\"responseContext\":{\"serviceTrackingParam" \
+        "s\":[{\"params\":[{\"key\":\"browse\",\"value\":\"channelMetadataRenderer\"}]}]}," \
+        "\"contents\":{\"singleColumnBrowseResultsRenderer\":{\"tabs\":[{\"tabRenderer" \
+        "\":{\"selected\":true,\"content\":{\"sectionListRenderer\":{\"contents\":[{\"ite" \
+        "mSectionRenderer\":{\"contents\":[{\"channelFeaturedVideoRenderer\":{\"video" \
+        "Id\":\"FEATURE0001\",\"title\":{\"runs\":[{\"text\":\"Featured trailer\"}]},\"leng" \
+        "thText\":{\"runs\":[{\"text\":\"0:00\"}]}}}]}},{\"shelfRenderer\":{\"title\":{\"ru" \
+        "ns\":[{\"text\":\"Coming up\",\"navigationEndpoint\":{\"commandMetadata\":{\"web" \
+        "CommandMetadata\":{\"url\":\"/@fixture/videos?view=2&live_view=502\"}}}}]}," \
+        "\"content\":{\"verticalListRenderer\":{\"items\":[{\"compactVideoRenderer\":{\"" \
+        "videoId\":\"UPCOMING001\",\"title\":{\"runs\":[{\"text\":\"Launch soon\"}]},\"shor" \
+        "tViewCountText\":{\"runs\":[{\"text\":\"15\"},{\"text\":\" waiting\"}]},\"upcoming" \
+        "EventData\":{\"upcomingEventText\":{\"runs\":[{\"text\":\"Scheduled for \"},{\"t" \
+        "ext\":\"10/29\"}]}},\"thumbnailOverlays\":[{\"thumbnailOverlayTimeStatusRend" \
+        "erer\":{\"text\":{\"runs\":[{\"text\":\"Upcoming\"}]},\"style\":\"UPCOMING\"}}]}},{" \
+        "\"compactVideoRenderer\":{\"videoId\":\"LIVENOW0001\",\"title\":{\"runs\":[{\"tex" \
+        "t\":\"Station view\"}]},\"shortViewCountText\":{\"runs\":[{\"text\":\"98\"},{\"tex" \
+        "t\":\" watching\"}]},\"thumbnailOverlays\":[{\"thumbnailOverlayTimeStatusRen" \
+        "derer\":{\"text\":{\"runs\":[{\"text\":\"LIVE\"}]},\"style\":\"LIVE\"}}]}}]}}}},{\"s" \
+        "helfRenderer\":{\"title\":{\"runs\":[{\"text\":\"Mission & more\",\"navigationEn" \
+        "dpoint\":{\"commandMetadata\":{\"webCommandMetadata\":{\"url\":\"/playlist?lis" \
+        "t=PLfixture01&index=2\"}}}}]},\"content\":{\"verticalListRenderer\":{\"items" \
+        "\":[{\"compactVideoRenderer\":{\"videoId\":\"VIDEO000001\",\"title\":{\"runs\":[{" \
+        "\"text\":\"Mission part 1\"}]},\"lengthText\":{\"simpleText\":\"1:01\"}}},{\"comp" \
+        "actVideoRenderer\":{\"videoId\":\"VIDEO000002\",\"title\":{\"runs\":[{\"text\":\"M" \
+        "ission part 2\"}]},\"lengthText\":{\"simpleText\":\"1:02\"}}},{\"compactVideoR" \
+        "enderer\":{\"videoId\":\"VIDEO000003\",\"title\":{\"runs\":[{\"text\":\"Mission pa" \
+        "rt 3\"}]},\"lengthText\":{\"simpleText\":\"1:03\"}}},{\"compactVideoRenderer\":" \
+        "{\"videoId\":\"VIDEO000004\",\"title\":{\"runs\":[{\"text\":\"Mission part 4\"}]}," \
+        "\"lengthText\":{\"simpleText\":\"1:04\"}}},{\"compactVideoRenderer\":{\"videoId" \
+        "\":\"VIDEO000005\",\"title\":{\"runs\":[{\"text\":\"Mission part 5\"}]},\"lengthTe" \
+        "xt\":{\"simpleText\":\"1:05\"}}},{\"compactVideoRenderer\":{\"videoId\":\"VIDEO0" \
+        "00006\",\"title\":{\"runs\":[{\"text\":\"Mission part 6\"}]},\"lengthText\":{\"sim" \
+        "pleText\":\"1:06\"}}}]}}}},{\"shelfRenderer\":{\"title\":{\"runs\":[{\"text\":\"Th" \
+        "eir playlists\"}]},\"content\":{\"verticalListRenderer\":{\"items\":[{\"compac" \
+        "tPlaylistRenderer\":{\"playlistId\":\"PLfixture02\",\"title\":{\"runs\":[{\"text" \
+        "\":\"Walks\"}]},\"thumbnail\":{\"thumbnails\":[{\"url\":\"https://i.ytimg.com/vi" \
+        "/THUMB000001/default.jpg\"}]},\"videoCountText\":{\"runs\":[{\"text\":\"18\"},{" \
+        "\"text\":\" videos\"}]}}},{\"lockupViewModel\":{\"contentType\":\"LOCKUP_CONTEN" \
+        "T_TYPE_PLAYLIST\",\"contentId\":\"PLfixture03\",\"metadata\":{\"lockupMetadata" \
+        "ViewModel\":{\"title\":{\"content\":\"Lockup list\"}}}}}]}}}},{\"shelfRenderer" \
+        "\":{\"title\":{\"runs\":[{\"text\":\"Friends\",\"navigationEndpoint\":{\"showEngag" \
+        "ementPanelEndpoint\":{\"panel\":{\"url\":\"/@other\"}}}}]},\"content\":{\"vertic" \
+        "alListRenderer\":{\"items\":[{\"compactChannelRenderer\":{\"channelId\":\"UCzz" \
+        "zzzzzzzzzzzzzzzzzzzz\"}}]}}}}]}}}}]}},\"header\":{\"pageHeaderRenderer\":{\"" \
+        "content\":{\"pageHeaderViewModel\":{\"image\":{\"decoratedAvatarViewModel\":{" \
+        "\"avatar\":{\"avatarViewModel\":{\"image\":{\"sources\":[{\"url\":\"https://yt3.g" \
+        "oogleusercontent.com/avatar=s72\",\"width\":72},{\"url\":\"https://yt3.googl" \
+        "eusercontent.com/avatar=s160\",\"width\":160}]}}}}},\"metadata\":{\"contentM" \
+        "etadataViewModel\":{\"metadataRows\":[{\"metadataParts\":[{\"text\":{\"content" \
+        "\":\"@fixture\"}}]},{\"metadataParts\":[{\"text\":{\"content\":\"1.5K subscriber" \
+        "s\"}},{\"text\":{\"content\":\"42 videos\"}}]}]}},\"banner\":{\"imageBannerViewM" \
+        "odel\":{\"image\":{\"sources\":[{\"url\":\"https://yt3.googleusercontent.com/b" \
+        "anner=w320\",\"width\":320},{\"url\":\"https://yt3.googleusercontent.com/ban" \
+        "ner=w2120\",\"width\":2120},{\"url\":\"https://yt3.googleusercontent.com/ban" \
+        "ner=w1060\",\"width\":1060},{\"url\":\"https://example.com/banner=w600\",\"wid" \
+        "th\":600}]}}}"
+#define CHANNEL_HOME_SUFFIX \
+        "}}}},\"metadata\":{\"channelMetadataRenderer\":{\"title\":\"Fixtu" \
+        "re <Channel>\",\"externalId\":\"UCabcdefghijklmnopqrstuv\",\"description\":\"L" \
+        "ine one.\\\\nLine two.\"}}}';</script>"
+    static const char home[] = CHANNEL_HOME_PREFIX CHANNEL_HOME_SUFFIX;
     static const char signed_home[] =
-        "<script>var ytInitialData = '{\"responseContext\":{\"serviceTrackingParam"
-        "s\":[{\"params\":[{\"key\":\"browse\",\"value\":\"channelMetadataRenderer\"}]}]},"
-        "\"contents\":{\"singleColumnBrowseResultsRenderer\":{\"tabs\":[{\"tabRenderer"
-        "\":{\"selected\":true,\"content\":{\"sectionListRenderer\":{\"contents\":[{\"ite"
-        "mSectionRenderer\":{\"contents\":[{\"channelFeaturedVideoRenderer\":{\"video"
-        "Id\":\"FEATURE0001\",\"title\":{\"runs\":[{\"text\":\"Featured trailer\"}]},\"leng"
-        "thText\":{\"runs\":[{\"text\":\"0:00\"}]}}}]}},{\"shelfRenderer\":{\"title\":{\"ru"
-        "ns\":[{\"text\":\"Coming up\",\"navigationEndpoint\":{\"commandMetadata\":{\"web"
-        "CommandMetadata\":{\"url\":\"/@fixture/videos?view=2&live_view=502\"}}}}]},"
-        "\"content\":{\"verticalListRenderer\":{\"items\":[{\"compactVideoRenderer\":{\""
-        "videoId\":\"UPCOMING001\",\"title\":{\"runs\":[{\"text\":\"Launch soon\"}]},\"shor"
-        "tViewCountText\":{\"runs\":[{\"text\":\"15\"},{\"text\":\" waiting\"}]},\"upcoming"
-        "EventData\":{\"upcomingEventText\":{\"runs\":[{\"text\":\"Scheduled for \"},{\"t"
-        "ext\":\"10/29\"}]}},\"thumbnailOverlays\":[{\"thumbnailOverlayTimeStatusRend"
-        "erer\":{\"text\":{\"runs\":[{\"text\":\"Upcoming\"}]},\"style\":\"UPCOMING\"}}]}},{"
-        "\"compactVideoRenderer\":{\"videoId\":\"LIVENOW0001\",\"title\":{\"runs\":[{\"tex"
-        "t\":\"Station view\"}]},\"shortViewCountText\":{\"runs\":[{\"text\":\"98\"},{\"tex"
-        "t\":\" watching\"}]},\"thumbnailOverlays\":[{\"thumbnailOverlayTimeStatusRen"
-        "derer\":{\"text\":{\"runs\":[{\"text\":\"LIVE\"}]},\"style\":\"LIVE\"}}]}}]}}}},{\"s"
-        "helfRenderer\":{\"title\":{\"runs\":[{\"text\":\"Mission & more\",\"navigationEn"
-        "dpoint\":{\"commandMetadata\":{\"webCommandMetadata\":{\"url\":\"/playlist?lis"
-        "t=PLfixture01&index=2\"}}}}]},\"content\":{\"verticalListRenderer\":{\"items"
-        "\":[{\"compactVideoRenderer\":{\"videoId\":\"VIDEO000001\",\"title\":{\"runs\":[{"
-        "\"text\":\"Mission part 1\"}]},\"lengthText\":{\"simpleText\":\"1:01\"}}},{\"comp"
-        "actVideoRenderer\":{\"videoId\":\"VIDEO000002\",\"title\":{\"runs\":[{\"text\":\"M"
-        "ission part 2\"}]},\"lengthText\":{\"simpleText\":\"1:02\"}}},{\"compactVideoR"
-        "enderer\":{\"videoId\":\"VIDEO000003\",\"title\":{\"runs\":[{\"text\":\"Mission pa"
-        "rt 3\"}]},\"lengthText\":{\"simpleText\":\"1:03\"}}},{\"compactVideoRenderer\":"
-        "{\"videoId\":\"VIDEO000004\",\"title\":{\"runs\":[{\"text\":\"Mission part 4\"}]},"
-        "\"lengthText\":{\"simpleText\":\"1:04\"}}},{\"compactVideoRenderer\":{\"videoId"
-        "\":\"VIDEO000005\",\"title\":{\"runs\":[{\"text\":\"Mission part 5\"}]},\"lengthTe"
-        "xt\":{\"simpleText\":\"1:05\"}}},{\"compactVideoRenderer\":{\"videoId\":\"VIDEO0"
-        "00006\",\"title\":{\"runs\":[{\"text\":\"Mission part 6\"}]},\"lengthText\":{\"sim"
-        "pleText\":\"1:06\"}}}]}}}},{\"shelfRenderer\":{\"title\":{\"runs\":[{\"text\":\"Th"
-        "eir playlists\"}]},\"content\":{\"verticalListRenderer\":{\"items\":[{\"compac"
-        "tPlaylistRenderer\":{\"playlistId\":\"PLfixture02\",\"title\":{\"runs\":[{\"text"
-        "\":\"Walks\"}]},\"thumbnail\":{\"thumbnails\":[{\"url\":\"https://i.ytimg.com/vi"
-        "/THUMB000001/default.jpg\"}]},\"videoCountText\":{\"runs\":[{\"text\":\"18\"},{"
-        "\"text\":\" videos\"}]}}},{\"lockupViewModel\":{\"contentType\":\"LOCKUP_CONTEN"
-        "T_TYPE_PLAYLIST\",\"contentId\":\"PLfixture03\",\"metadata\":{\"lockupMetadata"
-        "ViewModel\":{\"title\":{\"content\":\"Lockup list\"}}}}}]}}}},{\"shelfRenderer"
-        "\":{\"title\":{\"runs\":[{\"text\":\"Friends\",\"navigationEndpoint\":{\"showEngag"
-        "ementPanelEndpoint\":{\"panel\":{\"url\":\"/@other\"}}}}]},\"content\":{\"vertic"
-        "alListRenderer\":{\"items\":[{\"compactChannelRenderer\":{\"channelId\":\"UCzz"
-        "zzzzzzzzzzzzzzzzzzzz\"}}]}}}}]}}}}]}},\"header\":{\"pageHeaderRenderer\":{\""
-        "content\":{\"pageHeaderViewModel\":{\"image\":{\"decoratedAvatarViewModel\":{"
-        "\"avatar\":{\"avatarViewModel\":{\"image\":{\"sources\":[{\"url\":\"https://yt3.g"
-        "oogleusercontent.com/avatar=s72\",\"width\":72},{\"url\":\"https://yt3.googl"
-        "eusercontent.com/avatar=s160\",\"width\":160}]}}}}},\"metadata\":{\"contentM"
-        "etadataViewModel\":{\"metadataRows\":[{\"metadataParts\":[{\"text\":{\"content"
-        "\":\"@fixture\"}}]},{\"metadataParts\":[{\"text\":{\"content\":\"1.5K subscriber"
-        "s\"}},{\"text\":{\"content\":\"42 videos\"}}]}]}},\"banner\":{\"imageBannerViewM"
-        "odel\":{\"image\":{\"sources\":[{\"url\":\"https://yt3.googleusercontent.com/b"
-        "anner=w320\",\"width\":320},{\"url\":\"https://yt3.googleusercontent.com/ban"
-        "ner=w2120\",\"width\":2120},{\"url\":\"https://yt3.googleusercontent.com/ban"
-        "ner=w1060\",\"width\":1060},{\"url\":\"https://example.com/banner=w600\",\"wid"
-        "th\":600}]}}},\"actions\":{\"subscribeButtonViewModel\":{\"subscribeButtonCo"
-        "ntent\":{\"subscribed\":true}}}}}}},\"metadata\":{\"channelMetadataRenderer\""
-        ":{\"title\":\"Fixture <Channel>\",\"externalId\":\"UCabcdefghijklmnopqrstuv\","
-        "\"description\":\"Line one.\\\\nLine two.\"}}}';</script>";
+        CHANNEL_HOME_PREFIX
+        ",\"actions\":{\"subscribeButtonViewModel\":{"
+        "\"subscribeButtonContent\":{\"subscribed\":true}}}"
+        CHANNEL_HOME_SUFFIX;
+#undef CHANNEL_HOME_PREFIX
+#undef CHANNEL_HOME_SUFFIX
     static const char videos[] =
         "<script>var ytInitialData = '{\"contents\":{\"singleColumnBrowseResultsRe"
         "nderer\":{\"tabs\":[{\"tabRenderer\":{\"selected\":true,\"content\":{\"richGridR"

@@ -18,6 +18,7 @@
 #include "../src/layout_internal.h"
 #include "../src/navigation_staging_policy.h"
 #include "../src/style_match_internal.h"
+#include "../src/style_scopes.h"
 #include "../src/psp_navigation_watchdog.h"
 #include "../src/tilefinch_test_faults.h"
 #include "tilefinch_test_clocks.h"
@@ -839,6 +840,45 @@ static bool test_inline_svg_shape_reads_own_color(void)
         && last[0] == 0u && last[2] == 255u;
 }
 
+/* An inline SVG paints with the definitions of the page's other SVGs, clips
+   to a clipPath, and fits a symbol's viewBox to the size of its <use>. */
+static bool test_inline_svg_uses_page_definitions(void)
+{
+    static const char *const icons[] = {
+        "<svg width=8 height=8><defs><clipPath id=c><path d='M0 0h4v8H0z'/>"
+        "</clipPath></defs><rect width=8 height=8 fill=red "
+        "clip-path='url(#c)'/></svg>",
+        "<svg width=8 height=8><rect width=4 height=8 fill='url(#g)'/></svg>"
+        "<svg width=0 height=0><linearGradient id=g href='#h'/>"
+        "<linearGradient id=h><stop stop-color=red /></linearGradient></svg>",
+        "<svg width=8 height=8><symbol id=s viewBox='0 0 80 80'>"
+        "<rect width=80 height=80 fill=red /></symbol>"
+        "<use href='#s' width=4 height=4 /></svg>",
+        /* A symbol's own size serves where the <use> has none. */
+        "<svg width=8 height=8><symbol id=s viewBox='0 0 80 80' width=4 "
+        "height=4><rect width=80 height=80 fill=red /></symbol>"
+        "<use href='#s'/></svg>",
+        /* A picture whose <use> holds itself draws the rest. */
+        "<img width=8 height=8 src=\"data:image/svg+xml,%3Csvg xmlns='http:"
+        "//www.w3.org/2000/svg' width='8' height='8'%3E%3Cg id='a'%3E%3Crect "
+        "width='4' height='8' fill='red'/%3E%3Cg%3E%3Cuse href='%23a' "
+        "x='4'/%3E%3C/g%3E%3C/g%3E%3C/svg%3E\">",
+    };
+    for (size_t i = 0; i < sizeof(icons) / sizeof(icons[0]); i++) {
+        char html[512];
+        unsigned char first[4], last[4];
+        snprintf(html, sizeof(html),
+                 "<!doctype html><title>Definitions</title><body>%s</body>",
+                 icons[i]);
+        if (!load_inline_svg_pixels(html, first, last)
+            || first[0] != 255u || first[3] != 255u || last[3] != 0u) {
+            fprintf(stderr, "inline SVG definitions: icon %zu\n", i);
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool test_background_images_continue_after_useful_paint(void)
 {
     Budget budget;
@@ -1097,6 +1137,7 @@ typedef struct {
     /* Refuse the static rebuild too: clamp the ceiling once the realm is
        retired, so the page must be retired after all. */
     bool refuse_static;
+    bool inject_retry;
     bool retry_checkpoint;
     bool unsafe;
 } PressureRetryProbe;
@@ -1109,6 +1150,8 @@ static bool pressure_retry_checkpoint(void *context, const char *phase,
     PressureRetryProbe *probe = context;
     NavigationSession *navigation = probe->navigation;
     if (navigation->performance.mutation_layout_pressure_retries != 0) {
+        if (probe->inject_retry && !probe->retry_checkpoint)
+            budget_inject_failure_after(navigation->budget, 0);
         probe->retry_checkpoint = true;
         probe->unsafe |= navigation->committed_layout_servable
             || navigation->page.layout.commands != NULL;
@@ -1124,12 +1167,14 @@ typedef enum {
     PRESSURE_RECOVERS,     /* the retry without the incumbent fits */
     PRESSURE_STATIC,       /* only a static rebuild, scripts stopped, fits */
     PRESSURE_RETIRES,      /* not even that fits: the page is retired */
-    PRESSURE_CANCELLED     /* the retry is cancelled */
+    PRESSURE_CANCELLED,    /* the retry is cancelled */
+    PRESSURE_INJECTED      /* real first refusal, synthetic retry refusal */
 } PressureOutcome;
 
 static bool test_mutation_layout_pressure_case(PressureOutcome outcome)
 {
     bool recover = outcome == PRESSURE_RECOVERS
+        || outcome == PRESSURE_INJECTED
         || outcome == PRESSURE_CANCELLED;
     bool cancel_retry = outcome == PRESSURE_CANCELLED;
     char html[32768];
@@ -1178,11 +1223,13 @@ static bool test_mutation_layout_pressure_case(PressureOutcome outcome)
         budget.limit = budget.current + (recover ? 320 * 1024u : 0);
     }
     PressureRetryProbe probe = { &navigation, cancel_retry,
-                                 outcome == PRESSURE_RETIRES, false, false };
+                                 outcome == PRESSURE_RETIRES,
+                                 outcome == PRESSURE_INJECTED, false, false };
     TilefinchPlatformServices services = {
         .context = &probe, .cooperate = pressure_retry_checkpoint };
     tilefinch_platform_set_services(&services);
     bool rebuilt = mutated && navigation_relayout(&navigation);
+    if (probe.inject_retry) budget_clear_failure_injection(&budget);
     tilefinch_platform_set_services(NULL);
     const LayoutNodeBox *box = rebuilt
         ? layout_box_for_node(&navigation.page.layout, scroll) : NULL;
@@ -1216,6 +1263,7 @@ static bool test_mutation_layout_pressure_case(PressureOutcome outcome)
             && navigation_advance_runtime(&navigation, 16, 4);
         break;
     case PRESSURE_RETIRES:
+    case PRESSURE_INJECTED:
     case PRESSURE_CANCELLED:
         ok = !rebuilt && !navigation.page.loaded
             && navigation.page.runtime == NULL
@@ -1231,7 +1279,8 @@ static bool test_mutation_layout_pressure_case(PressureOutcome outcome)
                    == (outcome == PRESSURE_RETIRES);
         break;
     }
-    ok = ok && !probe.unsafe && (!cancel_retry
+    ok = ok && (!probe.inject_retry || budget.injected_failure_count != 0)
+        && !probe.unsafe && (!cancel_retry
         || (probe.retry_checkpoint && navigation.layout_build_cancelled));
     if (!ok) fprintf(stderr,
         "replacement-pressure outcome=%d loaded=%d mutated=%d rebuilt=%d "
@@ -1255,6 +1304,7 @@ static bool test_mutation_layout_pressure_releases_invalid_incumbent(void)
     return test_mutation_layout_pressure_case(PRESSURE_RECOVERS)
         && test_mutation_layout_pressure_case(PRESSURE_STATIC)
         && test_mutation_layout_pressure_case(PRESSURE_RETIRES)
+        && test_mutation_layout_pressure_case(PRESSURE_INJECTED)
         && test_mutation_layout_pressure_case(PRESSURE_CANCELLED);
 }
 
@@ -4361,7 +4411,7 @@ static bool test_parser_script_stage_watchdog_and_failure_reset(void)
         && reset_ok && reset_clean;
 }
 
-static bool test_parser_script_mutation_rebinds_live_node(void)
+static bool parser_script_mutation_rebind(unsigned limit)
 {
     Budget budget;
     budget_init(&budget, 16 * MIB);
@@ -4376,7 +4426,7 @@ static bool test_parser_script_mutation_rebinds_live_node(void)
         navigation_attach_browser_session(&navigation, &browser);
         navigation_enable_scripts(&navigation, 4 * MIB, 1000);
         navigation_enable_document_scripts(
-            &navigation, 8, 64 * 1024u, 64 * 1024u, 1000);
+            &navigation, limit, 64 * 1024u, 64 * 1024u, 1000);
         navigation_set_stream_delivery(&navigation, 37, 0, 0, 0, 0, 0);
     }
     uint64_t generation = ready ? navigation_begin(&navigation) : 0;
@@ -4415,9 +4465,9 @@ static bool test_parser_script_mutation_rebinds_live_node(void)
         && memcmp(type, "application/json", type_length) == 0
         && victim_ran == NULL && victim_ran_length == 0u
         && retyped_ran == NULL && retyped_ran_length == 0u
-        && tail != NULL && tail_length == 3u
+        && (limit == 1 ? tail == NULL : tail != NULL && tail_length == 3u)
         && navigation.page.runtime != NULL
-        && !navigation.page.script_degradation_observed
+        && navigation.page.script_degradation_observed == (limit == 1)
         && navigation.last_error[0] == '\0';
     if (!ok) {
         fprintf(stderr,
@@ -4449,6 +4499,13 @@ static bool test_parser_script_mutation_rebinds_live_node(void)
         && budget_categories_reconcile(&budget);
     if (installed) clean = budget_uninstall_lexbor(&budget) && clean;
     return ok && clean;
+}
+
+static bool test_parser_script_mutation_rebinds_live_node(void)
+{
+    /* Even after the first script consumes the last execution slot, its
+       observer may still detach or retype later parser-created scripts. */
+    return parser_script_mutation_rebind(8) && parser_script_mutation_rebind(1);
 }
 
 static bool test_failed_external_parser_source_counts_as_work(void)

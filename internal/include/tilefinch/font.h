@@ -67,6 +67,13 @@ _Static_assert(TILEFINCH_WEB_FONT_BASE
 _Static_assert(TILEFINCH_WEB_FONT_WEIGHT_LIMIT <= 8,
                "per-family face usage fits one byte");
 
+/* The metrics a @font-face rule changes, in tenths of a percent: the size of
+   its glyphs less 100%, and the lines' parts plus one, 0 for the font's. */
+typedef struct {
+    int16_t size;
+    uint16_t ascent, descent, line_gap;
+} FontFaceAdjust;
+
 typedef struct FontFace {
     Budget *budget;
     unsigned char *data;
@@ -80,6 +87,7 @@ typedef struct FontFace {
     /* Zero for application faces; declared CSS weight for loaded page faces.
        Reuses tail padding on both host and PSP. */
     uint16_t authored_weight;
+    FontFaceAdjust adjust;
     /* Stable lifetime identity, independent of allocator address reuse. */
     uint64_t serial;
 } FontFace;
@@ -147,9 +155,15 @@ typedef struct {
     uint16_t weights[TILEFINCH_WEB_FONT_WEIGHT_LIMIT];
     /* Zero means a static descriptor; otherwise the inclusive range end. */
     uint16_t weight_max[TILEFINCH_WEB_FONT_WEIGHT_LIMIT];
+    /* Loaded slots no layout has measured with yet; text does not resolve to
+       them, so paint keeps the glyphs the committed widths belong to. */
+    uint8_t held;
 } WebFontFamilyFaces;
 
 /* The same CSS weight ranking is used before admission and after loading. */
+/* How far a face of the weights from `low` to `high` is from one asked for;
+   the closest face has the least. */
+unsigned font_weight_distance(unsigned weight, unsigned low, unsigned high);
 size_t font_family_face_slot_at_weight(const WebFontFamilyFaces *faces,
     unsigned weight, bool loaded_only);
 uint8_t font_family_face_usage_mask(const WebFontFamilyFaces *faces, unsigned weight);
@@ -157,6 +171,13 @@ uint8_t font_family_face_usage_mask(const WebFontFamilyFaces *faces, unsigned we
 typedef struct {
     WebFontFamilyFaces families[TILEFINCH_WEB_FONT_FAMILY_LIMIT];
 } WebFontSet;
+
+/* The loaded faces text can resolve to, one bit per slot: family index times
+   TILEFINCH_WEB_FONT_WEIGHT_LIMIT plus face index. The setter holds every
+   other loaded face back; UINT64_MAX holds none. */
+uint64_t web_font_set_shown_faces(const WebFontSet *fonts);
+void web_font_set_show_faces(WebFontSet *fonts, uint64_t shown);
+bool web_font_set_holds_faces(const WebFontSet *fonts);
 
 bool font_face_needs_synthetic_bold(const FontSet *fonts,
     const WebFontSet *web_fonts, const FontFace *face, unsigned weight);

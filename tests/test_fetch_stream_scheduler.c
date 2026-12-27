@@ -1,6 +1,7 @@
 #include "tilefinch/budget.h"
 #include "tilefinch/fetch.h"
 #include "tilefinch/platform.h"
+#include "tilefinch/session.h"
 #include "tilefinch/sha256.h"
 
 #include <arpa/inet.h>
@@ -568,7 +569,7 @@ static bool test_request_header_decisions(void)
         size_t maximum;
     } fields[] = {
         {offsetof(FetchRequest, content_type), 255},
-        {offsetof(FetchRequest, cookie), 4095},
+        {offsetof(FetchRequest, cookie), BROWSER_COOKIE_HEADER_LIMIT - 1u},
         {offsetof(FetchRequest, if_none_match), 191},
         {offsetof(FetchRequest, if_modified_since), 127},
         {offsetof(FetchRequest, referer), 4095},
@@ -576,7 +577,7 @@ static bool test_request_header_decisions(void)
         {offsetof(FetchRequest, user_agent), 511},
         {offsetof(FetchRequest, referrer_policy), 63},
     };
-    static char value[4200];
+    static char value[BROWSER_COOKIE_HEADER_LIMIT + 16u];
     for (size_t f = 0; f < sizeof(fields) / sizeof(fields[0]); f++) {
         for (size_t length = fields[f].maximum - 1;
              length <= fields[f].maximum + 1; length++) {
@@ -801,6 +802,24 @@ static bool test_request_validation_before_replay(void)
     error = FETCH_REQUEST_VALIDATION_OK;
     if (fetch_request_validate(&candidate, &error)
         || error != FETCH_REQUEST_VALIDATION_CONTEXT) return false;
+
+    /* Cookie header limit matches BROWSER_COOKIE_HEADER_LIMIT - 1 (up to 16 KiB). */
+    {
+        char big_cookie[BROWSER_COOKIE_HEADER_LIMIT + 1u];
+        memset(big_cookie, 'a', BROWSER_COOKIE_HEADER_LIMIT);
+        big_cookie[5000] = '\0';
+        candidate = request();
+        candidate.cookie = big_cookie;
+        if (!fetch_request_validate(&candidate, NULL)) return false;
+        big_cookie[5000] = 'a';
+        big_cookie[BROWSER_COOKIE_HEADER_LIMIT - 1u] = '\0';
+        if (!fetch_request_validate(&candidate, NULL)) return false;
+        big_cookie[BROWSER_COOKIE_HEADER_LIMIT - 1u] = 'a';
+        big_cookie[BROWSER_COOKIE_HEADER_LIMIT] = '\0';
+        error = FETCH_REQUEST_VALIDATION_OK;
+        if (fetch_request_validate(&candidate, &error)
+            || error != FETCH_REQUEST_VALIDATION_HEADER_VALUE) return false;
+    }
 
     candidate = request();
     candidate.cache_mode = FETCH_CACHE_RELOAD;
@@ -1556,6 +1575,15 @@ static bool test_lazy_shared_scheduler_domain(void)
     ok = ok && discard_id != 0
         && fetch_scheduler_discard(left, discard_id)
         && fetch_scheduler_domain_metrics(domain, &metrics)
+        && metrics.active_slots == 1;
+    /* Abandon a completed result without consuming the other owner's slot. */
+    fetch_inject_failure_once(FETCH_INJECT_CANCELLED);
+    uint64_t abandoned = fetch_scheduler_enqueue(
+        left, "https://stream.test/document", &fetch_request, 4096, 1000);
+    ok = ok && abandoned != 0;
+    fetch_scheduler_release_request(left, &abandoned, "retired");
+    fetch_scheduler_release_request(left, &abandoned, "already retired");
+    ok = ok && !abandoned && fetch_scheduler_domain_metrics(domain, &metrics)
         && metrics.active_slots == 1;
     result = (FetchResult) {.budget = &budget};
     ok = ok && fetch_scheduler_take(right, right_id, &success, &result)

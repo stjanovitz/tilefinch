@@ -125,12 +125,31 @@ static inline int psp_input_queued_page_presses(const uint32_t *queued,
     return pages;
 }
 
+/* A light focus move can otherwise launch an arbitrarily expensive timer
+   before the next direction is sampled. Reserve one short burst, not a
+   sliding timeout: a held key must leave turns for the page. */
+static inline bool psp_input_focus_burst(uint64_t *until, uint64_t now,
+                                         PspUiAction action, bool bypass)
+{
+    bool move = action >= PSP_UI_ACTION_FOCUS_PREVIOUS
+        && action <= PSP_UI_ACTION_FOCUS_RIGHT;
+    if (bypass || (!move && action != PSP_UI_ACTION_NONE)) {
+        *until = 0;
+        return false;
+    }
+    if (*until == 0 && move) *until = now + 160000u;
+    if (now < *until) return true;
+    *until = 0;
+    return false;
+}
+
 static inline PspInputRoute psp_input_route(const PspInputRouteContext *c)
 {
     if (c == NULL) return PSP_INPUT_ROUTE_NONE;
     if (c->page_gamepad_capture && c->owner != PSP_INPUT_OWNER_MEDIA)
         return PSP_INPUT_ROUTE_NONE;
-    bool scroll_only = !c->analog_active && c->pressed != 0
+    bool scroll_only = c->loop != PSP_INPUT_LOOP_BEHIND
+        && !c->analog_active && c->pressed != 0
         && (c->pressed & ~PSP_INPUT_ROUTE_SCROLL_BUTTONS) == 0;
     bool forward_queued = c->forward_awaited && !c->analog_active
         && (c->pressed & ~PSP_INPUT_ROUTE_FORWARD_BUTTONS) == 0;

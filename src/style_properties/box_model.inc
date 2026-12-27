@@ -238,7 +238,8 @@ _Static_assert((unsigned) STYLE_OUTLINE_NONE == (unsigned) STYLE_BORDER_NONE
 static unsigned outline_style_code(const char *text, size_t length)
 {
     if (span_case_equal(text, length, "auto")) return STYLE_OUTLINE_SOLID;
-    return style_border_line_style(text, length);
+    unsigned line = style_border_line_style(text, length);
+    return line == UINT_MAX ? line : style_border_line_plain(line);
 }
 
 static void outline_set_width_style(ComputedStyle *style,
@@ -265,8 +266,9 @@ static bool style_property_outline(const StylePropertyParse *parse)
     }
     unsigned width = 3;
     unsigned line_style = STYLE_OUTLINE_NONE;
-    bool recognized = false;
-    bool color_set = false;
+    /* 1 a width, 2 a style, 4 a color: each once. */
+    unsigned seen = 0;
+    bool current = true;
     uint32_t color = 0;
     uint8_t alpha = 255;
     /* Components split at the top level only: `rgb(0 0 0 / 50%)`,
@@ -274,40 +276,37 @@ static bool style_property_outline(const StylePropertyParse *parse)
        token each. */
     size_t cursor = 0, at = 0, end = 0, length = strlen(resolved);
     while (style_next_top_level_token(resolved, length, &cursor, &at, &end)) {
-        unsigned candidate_style =
-            outline_style_code(resolved + at, end - at);
+        const char *token = resolved + at;
+        unsigned candidate_style = outline_style_code(token, end - at);
+        unsigned part = 4u;
+        int parsed = 0;
         if (candidate_style != UINT_MAX) {
             line_style = candidate_style;
-            recognized = true;
-        } else if (span_case_equal(resolved + at, end - at,
-                                   "currentcolor")) {
-            parse->style->outline_state |= STYLE_OUTLINE_CURRENT_COLOR;
-            color_set = true;
-            recognized = true;
-        } else if (style_parse_color_with_alpha(
-                       parse->sheet, resolved + at, end - at,
-                       &color, &alpha)) {
-            parse->style->outline_state &= ~STYLE_OUTLINE_CURRENT_COLOR;
-            color_set = true;
-            recognized = true;
-        } else {
-            int parsed = style_parse_length(
-                parse->sheet, resolved + at, end - at, -1, NULL);
-            if (parsed >= 0 || style_line_width_keyword(
-                    resolved + at, end - at, &parsed)) {
-                width = (unsigned) parsed;
-                recognized = true;
-            }
+            part = 2u;
+        } else if (style_parse_color_with_alpha(parse->sheet, token, end - at,
+                                                &color, &alpha)) {
+            current = false;
+        } else if ((parsed = style_parse_line_width(parse->sheet, token,
+                                                    end - at)) >= 0) {
+            width = (unsigned) parsed;
+            part = 1u;
+        } else if (style_word_set(token, end - at,
+                                  "currentcolor|invert"
+                                  "|-webkit-focus-ring-color|initial|unset"
+                                  "|revert|revert-layer") == 0) {
+            return true;
         }
+        if ((seen & part) != 0) return true;
+        seen |= part;
     }
-    if (!recognized) return true;
+    if (seen == 0) return true;
     outline_set_width_style(parse->style, width, line_style);
     parse->style->outline_state |=
         STYLE_OUTLINE_DECL_WIDTH | STYLE_OUTLINE_DECL_STYLE;
-    if (!color_set) parse->style->outline_state |=
-        STYLE_OUTLINE_CURRENT_COLOR;
-    else if ((parse->style->outline_state
-              & STYLE_OUTLINE_CURRENT_COLOR) == 0) {
+    if (current) {
+        parse->style->outline_state |= STYLE_OUTLINE_CURRENT_COLOR;
+    } else {
+        parse->style->outline_state &= ~STYLE_OUTLINE_CURRENT_COLOR;
         parse->style->outline_color = color;
         parse->style->outline_alpha = alpha;
     }
@@ -367,10 +366,9 @@ static bool style_property_outline_component(const StylePropertyParse *parse)
         return true;
     }
     if (span_equal(parse->name, parse->name_length, "outline-width")) {
-        int width = style_parse_length(
-            parse->sheet, resolved, strlen(resolved), -1, NULL);
-        if (width >= 0 || style_line_width_keyword(
-                resolved, strlen(resolved), &width)) {
+        int width = style_parse_line_width(
+            parse->sheet, resolved, strlen(resolved));
+        if (width >= 0) {
             outline_set_width_style(
                 parse->style, (unsigned) width,
                 computed_style_outline_style(parse->style));
@@ -400,13 +398,8 @@ static bool style_property_border(const StylePropertyParse *parse)
         if (parsed != 0) {
             *mask |= parsed;
             style->border = (StyleEdges) {width, width, width, width};
-            style->border_color = color;
-            style->border_alpha = alpha;
-            style->border_color_set = 0;
-            for (unsigned side = 0; side < STYLE_BORDER_SIDE_COUNT; side++) {
-                computed_style_set_border_line(
-                    style, (StyleBorderSide) side, line_style);
-            }
+            style_set_border_colors(sheet, style, color, alpha);
+            style_set_border_lines(sheet, style, 15u, line_style);
             *parse->mask_high |= S2_BORDER_COLOR_ALL | S2_BORDER_LINE_ALL;
         }
 
@@ -444,7 +437,8 @@ static STYLE_EDGE_BODY bool style_property_border_side(
         *parse->mask |= parsed;
         style_set_border_color(parse->sheet, style, (StyleBorderSide) edge,
                                color, alpha);
-        computed_style_set_border_line(style, (StyleBorderSide) edge, line_style);
+        style_set_border_line(parse->sheet, style, (StyleBorderSide) edge,
+                              line_style);
         *parse->mask_high |= (S2_BORDER_COLOR_TOP | S2_BORDER_LINE_TOP) << edge;
     }
     return true;
@@ -483,10 +477,10 @@ static bool style_property_border_inline(const StylePropertyParse *parse)
                     sheet, style, STYLE_BORDER_LEFT, color, alpha);
                 style_set_border_color(
                     sheet, style, STYLE_BORDER_RIGHT, color, alpha);
-                computed_style_set_border_line(
-                    style, STYLE_BORDER_LEFT, line_style);
-                computed_style_set_border_line(
-                    style, STYLE_BORDER_RIGHT, line_style);
+                style_set_border_line(
+                    sheet, style, STYLE_BORDER_LEFT, line_style);
+                style_set_border_line(
+                    sheet, style, STYLE_BORDER_RIGHT, line_style);
                 *parse->mask_high |= S2_BORDER_COLOR_LEFT
                     | S2_BORDER_COLOR_RIGHT | S2_BORDER_LINE_LEFT
                     | S2_BORDER_LINE_RIGHT;
@@ -496,10 +490,10 @@ static bool style_property_border_inline(const StylePropertyParse *parse)
                     sheet, style, STYLE_BORDER_TOP, color, alpha);
                 style_set_border_color(
                     sheet, style, STYLE_BORDER_BOTTOM, color, alpha);
-                computed_style_set_border_line(
-                    style, STYLE_BORDER_TOP, line_style);
-                computed_style_set_border_line(
-                    style, STYLE_BORDER_BOTTOM, line_style);
+                style_set_border_line(
+                    sheet, style, STYLE_BORDER_TOP, line_style);
+                style_set_border_line(
+                    sheet, style, STYLE_BORDER_BOTTOM, line_style);
                 *parse->mask_high |= S2_BORDER_COLOR_TOP
                     | S2_BORDER_COLOR_BOTTOM | S2_BORDER_LINE_TOP
                     | S2_BORDER_LINE_BOTTOM;
@@ -536,9 +530,7 @@ static bool style_property_border_color(const StylePropertyParse *parse)
         if (count == 0 || style_next_top_level_token(
                 resolved, length, &cursor, &at, &end)) return true;
         if (count == 1) {
-            style->border_color = colors[0];
-            style->border_alpha = alphas[0];
-            style->border_color_set = 0;
+            style_set_border_colors(sheet, style, colors[0], alphas[0]);
         } else {
             for (unsigned side = 0; side < 4; side++) {
                 unsigned index = side < count ? side : (side == 3 ? 1 : 0);
@@ -619,9 +611,7 @@ static bool style_property_border_color(const StylePropertyParse *parse)
                               : S2_BORDER_COLOR_LEFT));
                 }
             } else {
-                style->border_color = color;
-                style->border_alpha = alpha;
-                style->border_color_set = 0;
+                style_set_border_colors(sheet, style, color, alpha);
                 visuals = S2_BORDER_COLOR_ALL;
             }
             *parse->mask_high |= visuals;
@@ -633,14 +623,12 @@ static bool style_property_border_color(const StylePropertyParse *parse)
 static bool parse_border_width_value(Stylesheet *sheet, const char *text,
                                      size_t length, int *width)
 {
-    if (style_line_width_keyword(text, length, width)) return true;
-    StyleLength parsed = 0;
-    bool percent = false;
-    if (!parse_style_length(sheet, text, length, &parsed, &percent)
-        || percent || parsed < 0
-        || parsed >= STYLE_LENGTH_PERCENT_TAG) return false;
-    *width = parsed;
-    return true;
+    *width = style_parse_line_width(sheet, text, length);
+    /* A number without its unit is a length only where it is zero. */
+    if (length != 0 && *width != 0
+        && (isdigit((unsigned char) text[length - 1u])
+            || text[length - 1u] == '.')) return false;
+    return *width >= 0;
 }
 
 /* One to `capacity` <line-width> components; *count receives how many. */
@@ -731,8 +719,8 @@ static bool style_property_border_style(const StylePropertyParse *parse)
     }
     for (unsigned side = 0; side < STYLE_BORDER_SIDE_COUNT; side++) {
         if ((targets[target].sides & (1u << side)) == 0) continue;
-        computed_style_set_border_line(
-            parse->style, (StyleBorderSide) side, sides[side]);
+        style_set_border_line(
+            parse->sheet, parse->style, (StyleBorderSide) side, sides[side]);
         visual_mask |= S2_BORDER_LINE_TOP << side;
     }
     *parse->mask_high |= visual_mask;

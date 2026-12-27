@@ -64,6 +64,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "--preload-reuse-only") == 0) {
+        RUN_TEST(test_preload_last_owner);
         RUN_TEST(test_dynamic_script_consumes_preload);
         RUN_TEST(test_preload_map_releases_under_pressure);
         RUN_TEST(test_preload_map_releases_unused_after_load);
@@ -75,6 +76,11 @@ int main(int argc, char **argv)
         RUN_TEST(test_frame_source_lifetime);
         RUN_TEST(test_frame_source_waits_for_slot);
         RUN_TEST(test_remote_frame_local_replacement);
+        RUN_TEST(test_frames_from_memory);
+        RUN_TEST(test_frames_from_memory_policy);
+        RUN_TEST(test_frame_targets);
+        RUN_TEST(test_load_event_waits);
+        RUN_TEST(test_load_event_limit);
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "--challenge-collect-only") == 0) {
@@ -118,6 +124,8 @@ int main(int argc, char **argv)
         /* An optional second argument picks cases by name (comma
            separated). */
         const char *only = argc >= 3 ? argv[2] : "";
+        if (stream_growth_selected(only, "drawer"))
+            RUN_TEST(test_streaming_preview_drawer);
         if (stream_growth_selected(only, "siblings"))
             RUN_TEST(test_streaming_preview_restyles_trailing_siblings);
         if (stream_growth_selected(only, "keyed-siblings"))
@@ -187,6 +195,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "--paint-damage-only") == 0) {
+        RUN_TEST(test_damage_pending_across_publications);
         RUN_TEST(test_relayout_plan_classifies_journal);
         RUN_TEST(test_canvas_surface_survives_and_updates_without_relayout);
         RUN_TEST(test_relayout_damage_skips_unchanged_middle);
@@ -263,10 +272,13 @@ int main(int argc, char **argv)
         RUN_TEST(test_retarget_releases_each_cached_pixel_lease);
         RUN_TEST(test_display_retarget_follows_painted_size);
         RUN_TEST(test_retarget_generation_keeps_tiles_and_fixed_layer);
+        RUN_TEST(test_wide_picture_covers_its_box_sharply);
+        RUN_TEST(test_late_pictures_load_past_the_limit);
         RUN_TEST(test_svg_retarget_rasterizes_at_painted_size);
         RUN_TEST(test_svg_oversize_initial_raster_preserves_intrinsic_size);
         RUN_TEST(test_svg_display_p3_colors);
         RUN_TEST(test_svg_current_color);
+        RUN_TEST(test_svg_css_paints_and_use);
         RUN_TEST(test_svg_shadow_filters);
         RUN_TEST(test_svg_nesting_limits_are_limits);
         RUN_TEST(test_far_svg_background_allocates_no_surface_until_approached);
@@ -286,6 +298,8 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "--style-preload-only") == 0) {
+        RUN_TEST(test_retired_style_source_keeps_adopted_confinement);
+        RUN_TEST(test_revisited_history_owner);
         RUN_TEST(test_image_load_tasks_follow_publication);
         RUN_TEST(test_style_preload_event_promotion);
         RUN_TEST(test_style_preloads_never_crowd_out_stylesheets);
@@ -307,10 +321,11 @@ int main(int argc, char **argv)
         RUN_TEST(test_full_relayout_reclaims_owner_caches);
         RUN_TEST(test_confined_style_append_keeps_selector_cache);
         RUN_TEST(test_style_append_past_source_bound_keeps_confinement);
-        RUN_TEST(test_retired_style_source_keeps_adopted_confinement);
         RUN_TEST(test_required_style_rebuild_outranks_semantic_skip);
         RUN_TEST(test_stylesheet_completion_waits_for_checkpoint);
         RUN_TEST(test_svg_use_swap_refreshes_without_rebuild);
+        RUN_TEST(test_svg_use_draws_when_its_target_arrives);
+        RUN_TEST(test_inline_svg_meets_its_box);
         RUN_TEST(test_image_only_changes_rebuild_images_alone);
         RUN_TEST(test_identical_attribute_writes_need_no_relayout);
         puts("style preload tests passed");
@@ -322,6 +337,8 @@ int main(int argc, char **argv)
     RUN_TEST(test_parser_refusal_stops_speculative_preview_retries);
     RUN_TEST(test_display_retarget_follows_painted_size);
     RUN_TEST(test_retarget_generation_keeps_tiles_and_fixed_layer);
+    RUN_TEST(test_wide_picture_covers_its_box_sharply);
+    RUN_TEST(test_late_pictures_load_past_the_limit);
     RUN_TEST(test_inline_svg_css_viewport_preserves_circle);
     RUN_TEST(test_inline_svg_font_relative_attributes_use_computed_size);
     RUN_TEST(test_svg_one_dimension_uses_viewbox_ratio);
@@ -338,6 +355,7 @@ int main(int argc, char **argv)
     RUN_TEST(test_svg_oversize_initial_raster_preserves_intrinsic_size);
     RUN_TEST(test_svg_display_p3_colors);
     RUN_TEST(test_svg_current_color);
+    RUN_TEST(test_svg_css_paints_and_use);
     RUN_TEST(test_svg_shadow_filters);
     RUN_TEST(test_svg_nesting_limits_are_limits);
     RUN_TEST(test_far_svg_background_allocates_no_surface_until_approached);
@@ -354,6 +372,7 @@ int main(int argc, char **argv)
     RUN_TEST(test_markup_priority_skips_hidden_images);
     RUN_TEST(test_inline_svg_gradient_is_painted);
     RUN_TEST(test_inline_svg_shape_reads_own_color);
+    RUN_TEST(test_inline_svg_uses_page_definitions);
     RUN_TEST(test_svg_sprite_sheet_is_not_an_image);
     RUN_TEST(test_background_images_continue_after_useful_paint);
     RUN_TEST(test_background_image_failure_retains_visible_prefix);
@@ -420,6 +439,7 @@ int main(int argc, char **argv)
     RUN_TEST(test_parser_insertions_reach_mutation_observers);
     RUN_TEST(test_late_server_actions_refresh_hydration_snapshot);
     RUN_TEST(test_resource_scheduler_refusal_is_not_script_degradation);
+    RUN_TEST(test_streaming_preview_drawer);
     RUN_TEST(test_streaming_preview_skips_inert_prefix_layout);
     RUN_TEST(test_streaming_preview_slot_first_screen);
     RUN_TEST(test_streaming_preview_pressure_preserves_final_commit);
@@ -441,12 +461,14 @@ int main(int argc, char **argv)
     RUN_TEST(test_finalize_cancellation_is_transactional);
     RUN_TEST(test_candidate_cancel_preserves_late_incumbent_dom);
     RUN_TEST(test_bounded_finalize_preserves_history_pruning);
+    RUN_TEST(test_damage_pending_across_publications);
     RUN_TEST(test_relayout_plan_classifies_journal);
     RUN_TEST(test_relayout_damage_tracks_paint_only_fields);
     RUN_TEST(test_relayout_damage_skips_unchanged_middle);
     RUN_TEST(test_provisional_relayout_completes_in_idle_work);
     RUN_TEST(test_extension_reaching_the_end_queues_discovered_visuals);
     RUN_TEST(test_candidate_hook_set_is_transactional);
+    RUN_TEST(test_unloaded_candidate_cannot_publish);
     RUN_TEST(test_commit_phase_refusals_keep_incumbent);
     RUN_TEST(test_script_oom_retains_usable_target);
     RUN_TEST(test_late_script_oom_reveals_staged_page_shell);
@@ -466,6 +488,11 @@ int main(int argc, char **argv)
     RUN_TEST(test_frame_retirement_with_unclaimed_response);
     RUN_TEST(test_frame_source_lifetime);
     RUN_TEST(test_frame_source_waits_for_slot);
+    RUN_TEST(test_frames_from_memory);
+    RUN_TEST(test_frames_from_memory_policy);
+    RUN_TEST(test_frame_targets);
+    RUN_TEST(test_load_event_waits);
+    RUN_TEST(test_load_event_limit);
     RUN_TEST(test_frame_completion_window_state_oom_keeps_page);
     RUN_TEST(test_remote_frame_local_replacement);
     RUN_TEST(test_challenge_frame_collects_idle_parent);
@@ -480,6 +507,7 @@ int main(int argc, char **argv)
     RUN_TEST(test_memory_rule_padding_invariant);
     RUN_TEST(test_memory_rule_budget_refusal_as_heap_refusal);
     RUN_TEST(test_memory_rule_third_low_keep_stops);
+    RUN_TEST(test_preload_last_owner);
     RUN_TEST(test_dynamic_script_consumes_preload);
     RUN_TEST(test_preload_map_releases_under_pressure);
     RUN_TEST(test_preload_map_releases_unused_after_load);
@@ -514,13 +542,17 @@ int main(int argc, char **argv)
     RUN_TEST(test_confined_style_append_keeps_selector_cache);
     RUN_TEST(test_style_append_past_source_bound_keeps_confinement);
     RUN_TEST(test_retired_style_source_keeps_adopted_confinement);
+    RUN_TEST(test_revisited_history_owner);
     RUN_TEST(test_required_style_rebuild_outranks_semantic_skip);
     RUN_TEST(test_stylesheet_completion_waits_for_checkpoint);
     RUN_TEST(test_svg_use_swap_refreshes_without_rebuild);
+    RUN_TEST(test_svg_use_draws_when_its_target_arrives);
+    RUN_TEST(test_inline_svg_meets_its_box);
     RUN_TEST(test_image_only_changes_rebuild_images_alone);
     RUN_TEST(test_identical_attribute_writes_need_no_relayout);
     RUN_TEST(test_dynamic_stylesheet_event_rescan_is_reentrant_safe);
     RUN_TEST(test_stylesheet_event_microtask_exception_is_nonfatal);
+    RUN_TEST(test_many_and_lost_stylesheet_links_report);
     RUN_TEST(test_dynamic_stylesheet_href_base_and_reinsert_lifecycle);
     RUN_TEST(test_low_memory_external_script_incumbent_falls_back);
     RUN_TEST(test_low_memory_replacement_failure_boundaries);
@@ -555,7 +587,7 @@ int main(int argc, char **argv)
     RUN_TEST(test_canvas_surface_survives_and_updates_without_relayout);
     RUN_TEST(test_canvas_fallback_text_mutation_remains_replaced);
     RUN_TEST(test_canvas_oversized_dimensions_are_bounded);
-    RUN_TEST(test_canvas_surface_count_is_bounded);
+    RUN_TEST(test_many_canvases_are_all_shown);
     RUN_TEST(test_canvas_draw_image_accepts_loaded_html_image);
     RUN_TEST(test_image_load_tasks_follow_publication);
     RUN_TEST(test_load_layout_allowance_skips_unchanged_reads);

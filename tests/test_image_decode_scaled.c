@@ -919,6 +919,85 @@ static int test_worker_arena_leaves_reserve(Budget *budget)
 #include "suites/image_decode_fallback.inc"
 #include "suites/image_decode_held.inc"
 
+/* A photograph taken with the camera on its side is shown upright, with its
+   sides exchanged, at every size and on both decoders. */
+static int test_jpeg_orientation(Budget *budget)
+{
+    enum { WIDTH = 48, HEIGHT = 32 };
+    Bytes plain = jpeg_synthetic(WIDTH, HEIGHT, 3, 90);
+    for (unsigned form = 0; form < 32u; form++) {
+        unsigned orientation = form % 8u + 1u;
+        bool little = (form & 8u) != 0;
+        int shrink = (form & 16u) != 0 ? 4 : 1;
+        int width = WIDTH / shrink, height = HEIGHT / shrink;
+        unsigned char record[] = {
+            0xff, 0xe1, 0, 34, 'E', 'x', 'i', 'f', 0, 0,
+            'M', 'M', 0, 42, 0, 0, 0, 8, 0, 1,
+            0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, (unsigned char) orientation,
+            0, 0, 0, 0, 0, 0};
+        static const unsigned char other[] = {
+            'I', 'I', 42, 0, 8, 0, 0, 0, 1, 0,
+            0x12, 0x01, 3, 0, 1, 0, 0, 0, 0, 0};
+        if (little) {
+            memcpy(record + 10, other, sizeof(other));
+            record[28] = (unsigned char) orientation;
+        }
+        Bytes turned = {0};
+        bytes_append(&turned, plain.data, 2);
+        bytes_append(&turned, record, sizeof(record));
+        bytes_append(&turned, plain.data + 2, plain.length - 2);
+        int shown_width = 0, shown_height = 0, components = 0;
+        CHECK(image_decode_probe_info(budget, turned.data, turned.length,
+                  &shown_width, &shown_height, &components, NULL)
+                  == IMAGE_DECODE_PROBE_SUPPORTED);
+        bool sideways = orientation >= 5u;
+        CHECK(shown_width == (sideways ? HEIGHT : WIDTH)
+              && shown_height == (sideways ? WIDTH : HEIGHT));
+        DecodeRun stored = decode_at(budget, &plain, WIDTH, HEIGHT, width,
+                                     height);
+        int across = sideways ? height : width;
+        int down = sideways ? width : height;
+        DecodeRun upright = decode_at(budget, &turned, shown_width,
+                                      shown_height, across, down);
+        ImageDecodeWorkerResult worker = jpeg_worker_decode(
+            budget, &turned, shown_width, shown_height, across, down, NULL);
+        CHECK(stored.pixels != NULL && upright.pixels != NULL
+              && worker.pixels != NULL && worker.source_width == shown_width
+              && worker.source_height == shown_height
+              && memcmp(upright.pixels, worker.pixels,
+                        (size_t) across * (size_t) down * 4u) == 0);
+        /* Where the picture's upper left corner and the next pixel of its
+           first row went (Exif 2.3, 4.6.4). */
+        static const int corner[8][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1},
+                                         {0, 0}, {1, 0}, {1, 1}, {0, 1}};
+        int x = corner[orientation - 1u][0] * (across - 1);
+        int y = corner[orientation - 1u][1] * (down - 1);
+        int next_x = sideways ? x : x == 0 ? 1 : x - 1;
+        int next_y = !sideways ? y : y == 0 ? 1 : y - 1;
+        CHECK(memcmp(stored.pixels, upright.pixels + (y * across + x) * 4, 4)
+                  == 0
+              && memcmp(stored.pixels + 4,
+                        upright.pixels + (next_y * across + next_x) * 4, 4)
+                  == 0);
+        image_resource_free_decoded(budget, stored.pixels);
+        image_resource_free_decoded(budget, upright.pixels);
+        budget_free(budget, worker.pixels);
+        /* A record cut short says nothing. */
+        for (size_t cut = 2; form < 16u && cut < 40u; cut++) {
+            unsigned char *part = malloc(cut);
+            CHECK(part != NULL);
+            memcpy(part, turned.data, cut);
+            (void) image_decode_probe_info(budget, part, cut, &shown_width,
+                                           &shown_height, &components, NULL);
+            free(part);
+        }
+        free(turned.data);
+    }
+    free(plain.data);
+    CHECK(images_decode_worker_shutdown(budget) && budget->current == 0);
+    return 0;
+}
+
 static int test_rebuild_during_detached_decode(Budget *budget)
 {
     CHECK(budget_install_lexbor(budget));
@@ -1448,6 +1527,7 @@ int main(int argc, char **argv)
         {"jpeg", test_jpeg_scaled},
         {"jpeg-gray-rows", test_jpeg_gray_rows},
         {"jpeg-incomplete-header", test_jpeg_incomplete_header},
+        {"jpeg-orientation", test_jpeg_orientation},
         {"webp", test_webp_accounting},
         {"allocation-refusals", test_decode_allocation_refusals},
         {"worker-arena-reserve", test_worker_arena_leaves_reserve},
@@ -1466,6 +1546,7 @@ int main(int argc, char **argv)
         {"worker-fallback-aligned", test_worker_fallback_matches_submit},
         {"reduced-load-grows", test_reduced_load_grows_when_it_fits},
         {"held-decode-once", test_large_picture_decoded_once_per_pass},
+        {"layered-photo", test_layered_photo_decode},
         {"held-decode-pressure", test_pressure_frees_held_decode},
         {"held-paint-ahead", test_paint_ahead_holds_no_decode_between_runs},
         {"held-unreached-cache", test_unreached_cache_holds_no_decode},

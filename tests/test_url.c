@@ -185,6 +185,33 @@ int main(void)
     CHECK(!tilefinch_url_resolve("blob:https://example.com/uuid", "a.js",
                               output, sizeof(output)));
     CHECK(!tilefinch_url_resolve("about:blank", "", output, sizeof(output)));
+    /* What markup may write is encoded; what no request may carry is
+       refused. */
+    static const char *const written[][2] = {
+        {" caf\xc3\xa9 1.png\n", "https://example.com/a/caf%C3%A9%201.png"},
+        {"x\n\ty?q=\"it's\"#a b", "https://example.com/a/xy?q=%22it%27s%22#a%20b"},
+        {"https://B\xc3\xbc" "cher.example/", "https://xn--bcher-kva.example/"},
+        {"https://\xe4\xbe\x8b\xe3\x81\x88.test\xe3\x80\x82/",
+         "https://xn--r8jz45g.test./"},
+        {"https:c", "https://example.com/a/c"},
+        {"https://%65xample.org\\d\\..\\e", "https://example.org/e"},
+    };
+    for (size_t i = 0; i < sizeof(written) / sizeof(written[0]); i++) {
+        bool resolved = tilefinch_url_resolve(
+            "https://example.com/a/b", written[i][0], output, sizeof(output));
+        /* A root dot is a name of its own that no request uses. */
+        CHECK(resolved == (i != 3));
+        CHECK(strcmp(output, written[i][1]) == 0);
+    }
+    static const char *const refused[] = {
+        "https://user@example.com/", "//user:pass@example.com/",
+        "https://example.com:0/", "https://exa mple.com/",
+        "https://example.com:65536/", "https://a%00b.test/",
+        "https://\xe2\x80\x8d.test/", "javascript:1", "data:,x", "ftp://a.test/"
+    };
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++)
+        CHECK(!tilefinch_url_resolve("https://example.com/", refused[i],
+                                     output, sizeof(output)));
 
     CHECK(!tilefinch_url_parse("javascript:alert(1)", &url));
     CHECK(!tilefinch_url_parse("https:///missing-host", &url));
@@ -369,7 +396,6 @@ int main(void)
         {"http://192.168.0x1.1/", "http://192.168.1.1/"},
         {"https://010.010.010.010/", "https://8.8.8.8/"},
         {"http://8.8.8.8/", "http://8.8.8.8/"},
-        {"http://Example.123/", "http://example.123/"},
         {"http://1.0xg/", "http://1.0xg/"},
         {"http://[2001:db8::1]/", "http://[2001:db8::1]/"}
     };
@@ -384,6 +410,9 @@ int main(void)
                                       sizeof(output))
               && strcmp(output, canonical_hosts[i][1]) == 0);
     }
+    /* A last label that is a number names an address, and this is none. */
+    CHECK(!tilefinch_url_normalize("http://example.123/", output,
+                                   sizeof(output)));
     CHECK(tilefinch_url_origin("http://127.1:8080/x", output, sizeof(output))
           && strcmp(output, "http://127.0.0.1:8080") == 0);
     CHECK(tilefinch_url_same_origin("http://127.1/", "http://127.0.0.1/"));
@@ -415,7 +444,8 @@ int main(void)
     for (size_t i = 0; i < sizeof(long_lengths) / sizeof(long_lengths[0]);
          i++) {
         size_t length = long_lengths[i];
-        bool fits_plain = length < TILEFINCH_URL_SERIALIZED_LIMIT;
+        bool fits_plain = length < TILEFINCH_URL_SERIALIZED_LIMIT,
+             result_fits = length - shrink < TILEFINCH_URL_SERIALIZED_LIMIT;
         memcpy(long_url, long_prefix, sizeof(long_prefix) - 1u);
         memset(long_url + sizeof(long_prefix) - 1u, 't',
                length - (sizeof(long_prefix) - 1u));
@@ -436,9 +466,9 @@ int main(void)
                                         sizeof(long_output)) == fits_plain);
         CHECK(tilefinch_url_resolve("http://example.test/", long_url,
                                     long_output, sizeof(long_output))
-                  == fits_plain);
+                  == result_fits);
         CHECK(tilefinch_url_resolve(long_url, "/short", long_output,
-                                    sizeof(long_output)) == fits_plain);
+                                    sizeof(long_output)) == result_fits);
         /* The upgrade is one byte longer before it is normalized. */
         CHECK(tilefinch_url_upgrade_to_https(long_url, long_output,
                                              sizeof(long_output))
@@ -492,9 +522,13 @@ int main(void)
           && !tilefinch_url_origin(long_url, output, sizeof(output))
           && !tilefinch_url_same_origin(long_url, "http://hop.example.test/")
           && !tilefinch_url_normalize_long(long_url, long_output,
-                                           sizeof(long_output))
-          && !tilefinch_url_resolve_long("http://example.test/", long_url,
-                                         long_output, sizeof(long_output)));
+                                           sizeof(long_output)));
+    /* A resolver bounds the address it writes, not how it was written. */
+    CHECK(tilefinch_url_resolve_long("http://example.test/", long_url,
+                                     long_output, sizeof(long_output)));
+    CHECK(!tilefinch_url_resolve_long(
+        "http://example.test/", long_url + sizeof("http:") - 1u,
+        long_output, TILEFINCH_URL_LONG_LIMIT - shrink));
 
     puts("url-tests status=PASS");
     return 0;

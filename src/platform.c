@@ -511,6 +511,10 @@ bool tilefinch_platform_cooperate(const char *phase,
     return tilefinch_platform_cooperate_at(phase, completed_work_units, 0u);
 }
 
+#ifdef TILEFINCH_VALIDATION_CONTROLS
+bool tilefinch_input_reference;
+#endif
+
 bool tilefinch_platform_cooperate_at(const char *phase,
                                      size_t completed_work_units,
                                      unsigned boundary)

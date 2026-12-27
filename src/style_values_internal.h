@@ -188,7 +188,7 @@ struct StyleMathProgram {
 #define S2_OUTLINE_STYLE          (UINT64_C(1) << 34)
 #define S2_OUTLINE_OFFSET         (UINT64_C(1) << 35)
 #define S2_CLIP_PATH              (UINT64_C(1) << 36)
-#define S2_BACKGROUND_LAYERS      (UINT64_C(1) << 37)
+#define S2_LIST_STYLE_IMAGE       (UINT64_C(1) << 37)
 #define S2_BORDER_COLLAPSE        (UINT64_C(1) << 38)
 #define S2_BORDER_COLOR_TOP       (UINT64_C(1) << 39)
 #define S2_BORDER_COLOR_RIGHT     (UINT64_C(1) << 40)
@@ -202,7 +202,7 @@ struct StyleMathProgram {
 #define S2_COUNTER_RESET          (UINT64_C(1) << 48)
 #define S2_COUNTER_INCREMENT      (UINT64_C(1) << 49)
 #define S2_COUNTER_SET            (UINT64_C(1) << 50)
-#define S2_LIST_STYLE_TYPE        (UINT64_C(1) << 51)
+#define S2_QUOTES                 (UINT64_C(1) << 51)
 #define S2_LIST_STYLE_POSITION    (UINT64_C(1) << 52)
 #define S2_OBJECT_POSITION        (UINT64_C(1) << 53)
 #define S2_DIRECTION              (UINT64_C(1) << 54)
@@ -234,9 +234,32 @@ struct StyleMathProgram {
      | S_MIN_HEIGHT | S_MAX_WIDTH | S_MAX_HEIGHT | S_POSITION | S_TOP \
      | S_RIGHT | S_BOTTOM | S_LEFT | S_OVERFLOW_X | S_OVERFLOW_Y \
      | S_ALIGN_ITEMS | S_JUSTIFY_CONTENT | S_ASPECT_RATIO \
-     | S_VERTICAL_ALIGN | S_OBJECT_FIT | S_GRID_COLUMNS)
+     | S_VERTICAL_ALIGN | S_OBJECT_FIT | S_GRID_COLUMNS | S_OVERFLOW_WRAP \
+     | S_WORD_BREAK | S_LIST_STYLE)
+/* Those of the others whose handlers leave an earlier `inherit` standing. */
+#define S_INHERIT_KEPT \
+    (S_COLOR | S_BACKGROUND | S_BACKGROUND_IMAGE | S_Z_INDEX | S_OPACITY \
+     | S_BORDER_RADIUS)
+/* `revert` takes these back from the browser's own style of the element.
+   S_REVERT_MARK in an inherit mask, a bit no inheriting declaration sets,
+   says the block holds one: the properties of that mask that are not in the
+   declaration's own revert, and the others inherit. text-decoration-line has
+   no inherit bit, so it has a second unused one. */
+#define S_REVERTED \
+    (S_DISPLAY | S_COLOR | S_FONT_SCALE | S_FONT_FAMILY | S_FONT_WEIGHT \
+     | S_FONT_STYLE | S_LINE_HEIGHT | S_MARGIN_ALL | S_PADDING_ALL \
+     | S_VERTICAL_ALIGN | S_TEXT_ALIGN | S_WHITE_SPACE | S_LIST_STYLE \
+     | S_BOX_SIZING)
+#define S_REVERT_MARK S_TRANSFORM
+#define S_REVERT_DECORATION S_BACKGROUND_SIZE
 /* Declaration-only CSS-wide value; resolved before publication. */
 #define STYLE_TEXT_DECORATION_INHERIT UINT16_C(0x1000)
+/* Declaration-only as well: the shorthand, which resets the line's look. */
+#define STYLE_TEXT_DECORATION_SHORTHAND UINT16_C(0x0080)
+/* The own offset counts STYLE_TEXT_OFFSET_EM_PARTS of an em, until the end
+   of the cascade. */
+#define STYLE_TEXT_OFFSET_EM UINT16_C(0x8000)
+#define STYLE_TEXT_OFFSET_EM_PARTS 24
 #define STYLE_TEXT_STRUCK_OWN UINT16_C(0x2000)
 #define STYLE_TEXT_STRUCK_ANCESTOR UINT16_C(0x4000)
 #define STYLE_TEXT_OFFSET_SHIFT 2
@@ -262,6 +285,23 @@ bool style_span_case_equal(const char *text, size_t length,
 bool style_span_contains_text(const char *text, size_t length,
                               const char *wanted);
 
+/* Text kept until style_long_values_end; NULL when memory refuses. */
+char *style_long_value(const Stylesheet *sheet, size_t size);
+/* A value's resolved text: in `small`, of STYLE_CUSTOM_RESOLVED_CAPACITY
+   bytes, or a style_long_value when it is longer. NULL when it is invalid. */
+char *style_resolve_text(const Stylesheet *sheet, const char *text,
+                         size_t length, char *small);
+/* The first place in text that holds the lower-case ASCII `wanted` in any
+   case, or NULL. The PSP's C library declares no strcasestr. */
+const char *style_find_ignoring_case(const char *text, const char *wanted);
+/* Whether a value has a color that depends on the element's own color or
+   color scheme and is not just the keyword. */
+bool style_value_uses_element_color(const char *text, size_t length);
+/* A color inside another value, where currentcolor is read as a color. */
+bool style_parse_component_color(const Stylesheet *sheet, const char *text,
+                                 size_t length, uint32_t *color,
+                                 uint8_t *alpha);
+
 bool span_equal(const char *text, size_t length, const char *wanted);
 
 /* snprintf(output, size, "%s", text) without the formatter: copies at most
@@ -275,6 +315,9 @@ static inline void style_copy_text(char *output, size_t size,
     if (length != 0) memcpy(output, text, length);
     output[length] = '\0';
 }
+
+/* The span's first "var(" of a custom property, in any case, or its end. */
+const char *style_find_var(const char *text, size_t length);
 
 /* Whether the exact bytes of `wanted` occur anywhere in the span. */
 static inline bool span_contains_text(const char *text, size_t length,
@@ -389,13 +432,17 @@ typedef struct {
     uint8_t rows;
     uint8_t columns;
     uint8_t area_count;
-    uint8_t reserved;
-    StyleGridAreaRect areas[STYLE_GRID_AREA_RECT_LIMIT];
+    StyleGridAreaRect *areas;
 } StyleGridAreaTemplate;
 
 typedef struct {
     uint8_t track_count;
     uint8_t subgrid;
+    /* The tracks repeat(auto-fill/auto-fit) repeats: held twice, so that the
+       line between two repetitions exists. Zero tracks when there are none. */
+    uint8_t repeat_start;
+    uint8_t repeat_tracks;
+    uint8_t repeat_fits;
     uint8_t line_names[GRID_TRACK_REPEAT_LIMIT + 1]
                       [STYLE_GRID_LINE_NAMES_PER_LINE];
     uint8_t track_types[GRID_TRACK_REPEAT_LIMIT];
@@ -440,31 +487,30 @@ style_grid_track_storage_const_slot(
         (StyleGridTrackStorage *) storage, index);
 }
 
+typedef char *StyleGridName;
+
 struct StyleGridAreas {
-    uint8_t name_count;
-    uint8_t template_count;
-    uint8_t line_name_count;
-    char names[STYLE_GRID_AREA_NAME_LIMIT][STYLE_GRID_AREA_NAME_CAPACITY];
-    char line_names[STYLE_GRID_LINE_NAME_LIMIT][STYLE_GRID_AREA_NAME_CAPACITY];
-    StyleGridAreaTemplate templates[STYLE_GRID_AREA_TEMPLATE_LIMIT];
+    /* Grown as declarations add entries; each name and each template's
+       areas are allocations of their own. */
+    StyleGridName *names;
+    StyleGridName *line_names;
+    StyleGridAreaTemplate *templates;
+    uint8_t name_count, name_capacity;
+    uint8_t line_name_count, line_name_capacity;
+    uint8_t template_count, template_capacity;
 };
 
 _Static_assert(sizeof(StyleGridAreaRect) == 5,
                "named Grid area rectangles must remain compact");
-_Static_assert(sizeof(StyleGridAreaTemplate) == 64,
-               "named Grid templates must remain compact");
-/* 24 tracks with up to four names per line: 226 bytes per template,
-   allocated four at a time only by stylesheets that declare track lists (at
-   most 31 templates, 6.9 KiB). */
-_Static_assert(sizeof(StyleGridTrackTemplate) == 226,
+/* 31 tracks with up to four names per line, allocated four at a time only by
+   stylesheets that declare track lists. */
+_Static_assert(sizeof(StyleGridTrackTemplate) == 292,
                "Grid track templates must remain compact");
-_Static_assert(sizeof(StyleGridAreas) == 4355,
-               "optional Grid metadata must remain within its PSP budget");
 /* CSS initial font size and the engine's used-font-size clamp (px). */
 #define STYLE_DEFAULT_FONT_PX 16
 #define STYLE_GENERATED_SCALAR_LENGTH UINT8_MAX
 #define STYLE_FONT_MIN_PX 6
-#define STYLE_FONT_MAX_PX 128
+#define STYLE_FONT_MAX_PX TILEFINCH_FONT_RASTER_PIXEL_LIMIT
 
 /* The used size of a 26.6 computed one. Zero is a size of its own: the text
    has no ink and no advance, while a child can set its own size. */
@@ -477,10 +523,10 @@ static inline int style_used_font_size_fixed(int fixed)
 
 /* ComputedStyle is retained per cached node; its packing is a PSP memory
    commitment (see the field comments in tilefinch/style.h). */
-_Static_assert(STYLE_LAYER_CAPACITY < UINT8_MAX && SELECTOR_ID < 4
+_Static_assert(STYLE_LAYER_LIMIT < UINT8_MAX && SELECTOR_ID < 4
                && PSEUDO_COUNT <= 8, "check packed rule fields");
 #if UINTPTR_MAX == UINT64_MAX
-_Static_assert(sizeof(ComputedStyle) == 376,
+_Static_assert(sizeof(ComputedStyle) == 368,
                "ComputedStyle packing changed; update the PSP budget notes");
 _Static_assert(sizeof(StyleRule) == 32, "check retained rule size");
 #else
@@ -511,26 +557,23 @@ bool parse_dimension_length_flags(Stylesheet *sheet, const char *text,
                                   StyleLength *value, bool *has_percent);
 void style_math_restore(Stylesheet *sheet, size_t program_count,
                         size_t instruction_count);
+void computed_style_format_length(char *output, size_t output_size,
+                                  const Stylesheet *sheet, int length,
+                                  bool percent);
 bool style_keyword(const Stylesheet *sheet, const char *text, size_t length,
                    const char *keyword);
 bool style_math_resolve_instructions(const StyleMathInstruction *instructions,
                                      size_t count, uint8_t stack_depth,
                                      int reference, int *pixels);
-bool style_math_resolve_number_thousandths(
-    const Stylesheet *sheet, const char *text, size_t length,
-    int *thousandths);
-bool style_math_resolve_number_thousandths_in(
-    const Stylesheet *sheet, const char *text, size_t length,
-    int minimum, int maximum, int *thousandths);
-bool style_math_resolve_number_thousandths_wide(
-    const Stylesheet *sheet, const char *text, size_t length,
-    int64_t *thousandths);
 
-/* A size container condition (the @container prelude after its name) for a
-   content box of width x height, with the media condition grammar; vw/vh
-   lengths resolve against the viewport. A top-level comma separates
-   alternatives. Unknown features and syntax are false. */
-bool style_container_condition_matches(const char *text, size_t length,
+/* A container condition (the @container prelude after its name) for the
+   element `node` and its content box of width x height, with the media
+   condition grammar; vw/vh lengths resolve against the viewport. A
+   top-level comma separates alternatives. A condition with an unknown
+   feature is false, whatever else it holds: no container answers it. */
+bool style_container_condition_matches(const Stylesheet *sheet,
+                                       lxb_dom_node_t *node,
+                                       const char *text, size_t length,
                                        int width, int height,
                                        int viewport_width, int viewport_height);
 bool style_math_resolve_media_length(const char *text, size_t length,
@@ -554,8 +597,33 @@ bool style_parse_border_color(const Stylesheet *sheet, const char *text,
    Chrome draws them), shared by border-width, outline-width and the
    border and outline shorthands; ASCII case-insensitive. */
 bool style_line_width_keyword(const char *text, size_t length, int *width);
+/* A <line-width> in whole pixels, -1 for any other value. */
+int style_parse_line_width(const Stylesheet *sheet, const char *text,
+                           size_t length);
+/* The word (tilefinch/style.h) of the four corners, or of `corner` alone when
+   it is less than 4; false for an invalid value. */
+bool style_radius_tokens(const Stylesheet *sheet, const char *text,
+                         size_t length, unsigned corner, int *code);
+/* A CSS-wide keyword that gives a property that is not inherited its initial
+   value. */
+bool style_reset_keyword(const char *value, size_t length);
+/* Reads a border-image value, or a longhand of it from `section` on: 0 for
+   the slice, 1 the width, 2 the outset. */
+void style_border_picture_read(Stylesheet *sheet, const char *value,
+                               unsigned section, void *picture);
+bool style_border_image_gradient(Stylesheet *sheet, const char *value,
+                                 size_t length, StyleGradient *gradient);
 /* A border <line-style> keyword as STYLE_BORDER_*, or UINT_MAX. */
+extern const char *const style_border_line_names[STYLE_BORDER_HIDDEN + 1];
 unsigned style_border_line_style(const char *text, size_t length);
+/* The color of all four sides. */
+void style_set_border_colors(Stylesheet *sheet, ComputedStyle *style,
+                             uint32_t color, uint8_t alpha);
+/* The line of the sides whose bits (1 << StyleBorderSide) are set. */
+void style_set_border_lines(Stylesheet *sheet, ComputedStyle *style,
+                            unsigned sides, unsigned line);
+void style_set_border_line(Stylesheet *sheet, ComputedStyle *style,
+                           StyleBorderSide side, unsigned line);
 bool style_set_border_color(
     Stylesheet *sheet, ComputedStyle *style, StyleBorderSide side,
     uint32_t color, uint8_t alpha);
@@ -570,6 +638,14 @@ bool style_parse_grid_track(const Stylesheet *sheet, const char *text,
 bool style_parse_color_with_alpha(const Stylesheet *sheet, const char *text, size_t length, uint32_t *color, uint8_t *alpha);
 /* The degrees in one `unit` (deg, grad, rad or turn, ASCII
    case-insensitive); false for any other unit. */
+/* Which units of a value wait for the element: its font, the width of its
+   zero, its query container. */
+enum {
+    STYLE_UNITS_FONT = 1,
+    STYLE_UNITS_CH = 2,
+    STYLE_UNITS_CONTAINER = 4
+};
+unsigned style_value_relative_units(const char *value, size_t length);
 bool style_angle_unit_degrees(const char *unit, size_t length, double *scale);
 /* A CSS <angle> in degrees (finite, not normalized): a number and one of
    those units, surrounding whitespace allowed. A unitless zero is an angle
@@ -577,21 +653,27 @@ bool style_angle_unit_degrees(const char *unit, size_t length, double *scale);
 bool style_parse_angle_degrees(const char *text, size_t length,
                                bool unitless_zero, double *degrees);
 /* The rotate and scale properties as the retained display list applies
-   them (NUL-terminated values): quarter turns about z, and one uniform
-   factor in Q14. @supports asks the same functions. */
+   them (NUL-terminated values): quarter turns about z, and a factor for
+   each axis. @supports asks the same functions. */
 bool style_rotate_value_quadrants(const char *value, uint8_t *quadrants);
-/* Any angle of a `rotate` value, in 1/64 degree within half a turn. */
-bool style_rotate_value_q6(const char *value, int16_t *rotation_q6);
-bool style_scale_value_q14(const char *value, uint16_t *scale_q14,
-                           bool mirror[2]);
+/* Any angle of a `rotate` value about z, in degrees. */
+bool style_rotate_value_degrees(const char *value, double *angle);
+bool style_scale_value(const char *value, double scale[2]);
+/* Puts one more step, columns first, after a transform's turn. */
+void style_paint_turn_by(StylePaintStack *paint, const double by[4]);
 /* Mirrors a style's transform left to right (x), upside down (y) or both. */
 void style_transform_mirror(ComputedStyle *style, bool x, bool y);
 int style_font_size_from_fixed(int fixed, uint8_t *fraction);
 const char *style_store_generated_text(Stylesheet *sheet, const char *text, size_t length);
-uint8_t style_store_counter_operations(
-    Stylesheet *sheet, const StyleCounterOperations *operations);
-const StyleCounterOperations *style_counter_operations(
-    const Stylesheet *sheet, uint8_t id);
+/* Frees the texts past the first `count`, and the index over them all. */
+void style_generated_texts_truncate(Stylesheet *sheet, size_t count);
+/* Gives a style those of another's marks that `which` has a bit for. */
+void style_take_marks(const Stylesheet *sheet, ComputedStyle *style,
+                      const ComputedStyle *from, unsigned which);
+/* Sets one mark to a text the sheet keeps, or to none (NULL). False when
+   memory refuses. */
+bool style_set_mark(Stylesheet *sheet, ComputedStyle *style, unsigned mark,
+                    const char *text);
 bool style_parse_padding_pair(Stylesheet *sheet, const char *text, size_t length, int *first, int *second);
 bool style_parse_image_url(Stylesheet *sheet, const char *text, size_t length, const char **output);
 /* A value this long has its addresses replaced by tokens. */
@@ -613,30 +695,43 @@ bool style_next_top_level(const char *text, size_t length, char separator, size_
    `calc(1px + 1px)` stays one token. *cursor starts at zero; false once no
    token remains. */
 bool style_next_top_level_token(const char *text, size_t length, size_t *cursor, size_t *start, size_t *end);
-/* Bounded `linear-gradient()`; false for anything outside that grammar,
-   which makes the declaration invalid and triggers the fallback path. */
-bool style_parse_gradient(const Stylesheet *sheet, const char *text, size_t length, StyleGradient *gradient);
-bool style_parse_box_shadow(const Stylesheet *sheet, const char *text, size_t length, StyleBoxShadow *shadows, uint8_t *count);
-bool style_parse_text_shadow(const Stylesheet *sheet, const char *text,
-                             size_t length, StyleBoxShadow *shadows,
-                             uint8_t *count);
+/* The sheet's one copy of `size` bytes (a multiple of four, all of them
+   set) of layers, shadows or stops; NULL when memory refuses it. */
+const void *style_paint_run(Stylesheet *sheet, const void *data, size_t size);
+/* A gradient function; false for anything outside its grammar, which makes
+   the declaration invalid and triggers the fallback path. */
+bool style_parse_gradient(Stylesheet *sheet, const char *text, size_t length, StyleGradient *gradient);
+/* A box-shadow or text-shadow list; `none` and layers that show nothing give
+   no entry. */
+bool style_parse_box_shadow(Stylesheet *sheet, const char *text, size_t length, bool text_shadow, const StyleBoxShadow **shadows, uint8_t *count);
 /* The first name of a font-family list that a platform face stands for. */
 bool style_platform_font_family(const char *text, size_t length, FontFamily *family);
 bool style_parse_font_weight_component(const char *text, size_t length, uint16_t *weight);
 bool stylesheet_select_image_source_slot(Stylesheet *sheet, uint8_t slot);
 bool stylesheet_current_image_source_slot(Stylesheet *sheet, uint8_t *slot);
+/* False for a transform list with a function, count or kind of argument that
+   does not exist; the value is not `none`. */
+bool style_transform_valid(const Stylesheet *sheet, const char *value);
+/* The words of `text` as bits, in the order `words` ("a|b") lists them; 0
+   when one is unknown or repeated. */
+unsigned style_word_set(const char *text, size_t length, const char *words);
+/* An identifier in plain ASCII, wider text or escapes. */
+bool style_is_identifier(const char *text, size_t length);
+/* Whether `text` starts with the name of a function that makes an image. */
+bool style_names_image_function(const char *text, size_t length);
 void style_parse_transform_translation(Stylesheet *sheet, const char *text, size_t length, ComputedStyle *style);
-bool style_parse_text_underline_offset(const Stylesheet *sheet, const char *text, size_t length, unsigned *offset_code);
+bool style_parse_text_underline_offset(const Stylesheet *sheet, const char *text, size_t length, unsigned *offset_code, bool *em);
 bool style_parse_text_decoration_lines(const Stylesheet *sheet, const char *text, size_t length, bool *underline, bool *struck, bool *inherit);
 uint64_t style_parse_padding_box(Stylesheet *sheet, const char *text, size_t length, StyleEdges *edges);
 uint64_t style_parse_margin_box(const Stylesheet *sheet, const char *text, size_t length, ComputedStyle *style);
 int style_parse_line_height(const Stylesheet *sheet, const char *text, size_t length);
 /* Returns false when the value could not be resolved; the caller must
    then drop the declaration and leave the cascaded track list in force. */
-bool style_parse_grid_columns(Stylesheet *sheet, const char *text,
-                              size_t length, ComputedStyle *style);
-bool style_parse_grid_rows(Stylesheet *sheet, const char *text,
-                           size_t length, ComputedStyle *style);
+bool style_parse_grid_tracks(Stylesheet *sheet, const char *text,
+                             size_t length, bool rows, ComputedStyle *style);
+/* The list of grid-auto-rows/columns; an `id` of zero is `auto`. */
+bool style_parse_grid_auto_tracks(Stylesheet *sheet, const char *text,
+                                  size_t length, uint16_t *id);
 bool style_parse_grid_line_or_name(
     Stylesheet *sheet, const char *text, size_t length,
     int *line, int *span, uint8_t *name_id);
@@ -646,41 +741,27 @@ bool style_parse_grid_area_name(
     Stylesheet *sheet, const char *text, size_t length, ComputedStyle *style);
 int style_parse_font_size(const Stylesheet *sheet, const char *text, size_t length, uint8_t *unit, uint8_t *fraction);
 bool style_parse_color(const Stylesheet *sheet, const char *text, size_t length, uint32_t *color);
-bool style_parse_background_size(const Stylesheet *sheet, const char *text, size_t length, ComputedStyle *style);
-/* Whether a layer before the last holds a color, which makes the whole
-   (substituted) background shorthand invalid. */
-bool style_background_layers_invalid(const Stylesheet *sheet, const char *text, size_t length);
-bool style_parse_background_shorthand_color(const Stylesheet *sheet, const char *text, size_t length, uint32_t *color, uint8_t *alpha, bool *transparent, bool *current_color);
-bool style_parse_background_position(const Stylesheet *sheet, const char *text, size_t length, ComputedStyle *style);
-bool style_parse_background_shorthand_image(Stylesheet *sheet,
-                                            const char *text, size_t length,
-                                            ComputedStyle *style,
-                                            bool reset_geometry);
-bool style_parse_background_shorthand_position(
-    const Stylesheet *sheet, const char *text, size_t length,
-    ComputedStyle *style);
-bool style_parse_mask_image_layers(Stylesheet *sheet, const char *text,
-                                   size_t length, ComputedStyle *style);
+/* The `background` shorthand. False leaves `style` as it was: for an
+   invalid value, and with `fallback` for one this engine does not know. */
+bool style_parse_background_shorthand(Stylesheet *sheet, const char *text,
+                                      size_t length, ComputedStyle *style,
+                                      bool fallback);
+/* Puts the properties named by STYLE_LAYER_BIT()s of `from` into `into`,
+   whose lists repeat to the longest one. */
+void style_layers_take(Stylesheet *sheet, StylePaintLayers *into,
+                       const StylePaintLayers *from, unsigned properties,
+                       bool background);
+/* A longhand of the background (or else mask) layers. */
+bool style_parse_layer_list(Stylesheet *sheet, const char *text,
+                            size_t length, ComputedStyle *style,
+                            bool background, unsigned properties);
+/* The layers of a resolved `background` or `mask` shorthand, without the
+   color. */
+bool style_parse_layers_shorthand(Stylesheet *sheet, const char *value,
+                                  size_t length, ComputedStyle *style,
+                                  bool background);
 bool style_parse_mask_shorthand(Stylesheet *sheet, const char *text,
                                 size_t length, ComputedStyle *style);
-bool style_parse_mask_layer_size(Stylesheet *sheet, const char *text,
-                                 size_t length, ComputedStyle *style);
-bool style_parse_mask_layer_position(Stylesheet *sheet, const char *text,
-                                     size_t length, ComputedStyle *style);
-bool style_parse_background_layer_position(
-    Stylesheet *sheet, const char *text, size_t length,
-    ComputedStyle *style);
-bool style_parse_background_layer_position_axis(
-    Stylesheet *sheet, const char *text, size_t length,
-    ComputedStyle *style, bool horizontal);
-bool style_parse_background_layer_size(
-    Stylesheet *sheet, const char *text, size_t length,
-    ComputedStyle *style);
-bool style_parse_mask_layer_repeat(Stylesheet *sheet, const char *text,
-                                   size_t length, ComputedStyle *style);
-bool style_parse_background_box(Stylesheet *sheet, const char *text,
-                                size_t length, ComputedStyle *style,
-                                bool set_origin, bool set_clip);
 typedef enum {
     STYLE_PAINT_INTERN_INVALID,
     STYLE_PAINT_INTERN_RETAINED,
@@ -703,11 +784,19 @@ bool style_apply_paint_stack(
     Stylesheet *sheet, ComputedStyle *style, const StylePaintStack *stack,
     bool *retained);
 bool style_noninherited_length_is_auto(const Stylesheet *sheet, const char *text, size_t length);
+/* Whether a family list is the generic `monospace` alone. */
+bool style_font_family_is_monospace(const char *text, size_t length);
+bool style_parse_resolved_font(const Stylesheet *sheet, const char *resolved,
+                               ComputedStyle *font, const char **family);
 bool style_font_family_component(const Stylesheet *sheet, const char *text, size_t length, FontFamily *generic);
 bool style_font_family_append_codepoint(char *output, size_t capacity, size_t *written, unsigned codepoint);
 size_t style_decode_generated_text(const char *value, char *output, size_t capacity);
 bool style_css_hex_digit(unsigned char character, unsigned *value);
 bool style_canonical_font_family_name(const char *text, size_t length, char output[ STYLE_WEB_FONT_NAME_CAPACITY]);
 size_t style_append_css_codepoint(char *output, size_t length, size_t capacity, unsigned codepoint);
+/* Room for `needed` entries of `size` bytes in a table of the sheet's,
+   doubling up to `limit`. */
+bool style_table_reserve(Stylesheet *sheet, void **table, uint8_t *capacity,
+                         unsigned needed, unsigned limit, size_t size);
 
 #endif /* TILEFINCH_STYLE_VALUES_INTERNAL_H */

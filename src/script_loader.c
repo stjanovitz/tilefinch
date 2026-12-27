@@ -787,13 +787,6 @@ static bool attribute_present(lxb_dom_node_t *node, const char *name)
                (const lxb_char_t *) name, strlen(name));
 }
 
-static bool script_referrer_policy_valid(const char *policy)
-{
-    return policy != NULL
-        && tilefinch_referrer_policy_code(policy, strlen(policy), false)
-               != TILEFINCH_REFERRER_POLICY_UNKNOWN;
-}
-
 static void script_referrer_policy_for_node(
     lxb_dom_node_t *node, const char *fallback,
     char output[FETCH_REFERRER_POLICY_LIMIT])
@@ -810,12 +803,12 @@ static void script_referrer_policy_for_node(
                     (unsigned char) attribute[i]);
             }
             normalized[length] = '\0';
-            if (script_referrer_policy_valid(normalized)) {
+            if (tilefinch_referrer_policy_valid(normalized)) {
                 selected = normalized;
             }
         }
     }
-    if (!script_referrer_policy_valid(selected)) selected = "";
+    if (!tilefinch_referrer_policy_valid(selected)) selected = "";
     snprintf(output, FETCH_REFERRER_POLICY_LIMIT, "%s", selected);
 }
 
@@ -844,7 +837,17 @@ void script_static_cost_profile(
     char quote = 0;
     bool escaped = false;
     bool saw_document = false;
+    /* This scan precedes compilation, so the VM watchdog cannot service
+       input here. Stop optional diagnostics on a cancellation request. */
+    size_t checkpoint = 0;
     for (size_t i = 0; i < length;) {
+        if (i - checkpoint >= 16384u) {
+            checkpoint = i;
+            if (!tilefinch_platform_cooperate("script-profile", i)) {
+                *profile = (ScriptStaticCostProfile) {.bytes = length};
+                return;
+            }
+        }
         char value = source[i];
         if (line_comment) {
             if (value == '\n' || value == '\r') line_comment = false;
@@ -2466,9 +2469,8 @@ static void module_prefetch_sweep(ModuleLoadContext *context,
         if (!script_runtime_module_loaded(context->runtime, prefetch->url)
             && now - prefetch->started_us < MODULE_PREFETCH_STALE_US)
             continue;
-        (void) fetch_scheduler_cancel(scheduler, prefetch->id,
-                                      "module prefetch unused");
-        (void) fetch_scheduler_discard(scheduler, prefetch->id);
+        fetch_scheduler_release_request(scheduler, &prefetch->id,
+            "module prefetch unused");
         module_prefetch_remove(context, i - 1u);
     }
 }
@@ -3640,6 +3642,9 @@ static bool document_scripts_execute_internal(
         }
         script_runtime_frame_script_completed(runtime, plan->scripts[i]);
     }
+    if (deferred_count != 0 && !script_runtime_finish_parsing(runtime))
+        return script_execution_plan_finish(
+            module_context, plan, output_metrics, false);
     for (size_t i = 0; i < deferred_count; i++) {
         lxb_dom_node_t *node = script_runtime_node_handle_resolve(
             runtime, plan->deferred[i]);

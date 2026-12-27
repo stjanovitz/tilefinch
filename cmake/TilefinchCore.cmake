@@ -137,6 +137,7 @@ set(TILEFINCH_ENGINE_SOURCES
     src/layout_float.c
     src/layout_flex.c
     src/layout_grid_placement.c
+    src/layout_counters.c
     src/layout_inline.c
     src/layout_intrinsic.c
     src/layout_paint.c
@@ -144,6 +145,7 @@ set(TILEFINCH_ENGINE_SOURCES
     src/layout_reuse.c
     src/layout_text_cache.c
     src/layout_scroll.c
+    src/layout_hit.c
     src/layout_table.c
     src/navigation.c
     src/navigation/navigation_background.c
@@ -153,6 +155,7 @@ set(TILEFINCH_ENGINE_SOURCES
     src/navigation/navigation_history.c
     src/navigation/navigation_load.c
     src/navigation/navigation_mutations.c
+    src/navigation/navigation_pointer.c
     src/navigation/navigation_relayout.c
     src/navigation/navigation_style.c
     src/omnibox.c
@@ -185,7 +188,9 @@ set(TILEFINCH_ENGINE_SOURCES
     src/site_identity.c
     src/style.c
     src/style_focus.c
+    src/style_pointer.c
     src/style_compat_reveal.c
+    src/style_radius.c
     src/style_has_invalidation.c
     src/style_match.c
     src/style_math.c
@@ -197,6 +202,7 @@ set(TILEFINCH_ENGINE_SOURCES
     src/style_selector_program.c
     src/style_spans.c
     src/style_sheet.c
+    src/style_sheet/animations.c
     src/style_sheet/style_sheet_invalidation.c
     src/style_sheet/style_sheet_parser.c
     src/style_sheet/style_sheet_rule_index.c
@@ -207,6 +213,7 @@ set(TILEFINCH_ENGINE_SOURCES
     src/text_encoding.c
     src/url.c
     src/viewport.c
+    src/web_url.c
 )
 
 # Lab, census, and fault-injection instrumentation (never compiled into libtilefinch).

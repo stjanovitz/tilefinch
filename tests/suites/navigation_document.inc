@@ -834,6 +834,28 @@ static bool test_relayout_plan_classifies_journal(void)
         .mutation_driven = true
     }, "bounded-out sheet without shadow-only rules") && ok;
     memset(&session.page.stylesheet, 0, sizeof(session.page.stylesheet));
+    /* A late SVG definition can refresh an image without the writer
+       explicitly requesting a refresh. It needs the same decoder handoff. */
+    ImageResource waiting = {.lacks_definition = true};
+    lxb_dom_element_t definition = {0};
+    lxb_dom_attr_t id = {0};
+    definition.attr_id = &id;
+    lxb_dom_node_t *node = lxb_dom_interface_node(&definition);
+    node->ns = LXB_NS_SVG;
+    node->type = LXB_DOM_NODE_TYPE_ELEMENT;
+    session.page.images.items = &waiting;
+    session.page.images.count = 1;
+    journal.count = 1;
+    journal.records[0] = (ScriptMutationRecord) {
+        .node = node, .kind = SCRIPT_MUTATION_ATTRIBUTE, .attribute = "id"
+    };
+    plan = navigation_test_relayout_plan(&session, &journal, true);
+    ok = relayout_plan_is(&plan, &(NavigationRelayoutPlan) {
+        .mutation_driven = true, .pause_image_preloads = true,
+        .image_resource_refresh = true
+    }, "late SVG definition") && !plan.can_keep_geometry && ok;
+    session.page.images = (ImageResources) {0};
+    memset(&journal, 0, sizeof(journal));
     /* Image additions and image-node changes, only from a journal. */
     journal.image_resource_scan_required = true;
     plan = navigation_test_relayout_plan(&session, &journal, true);
@@ -848,6 +870,15 @@ static bool test_relayout_plan_classifies_journal(void)
         .mutation_driven = true, .pause_image_preloads = true,
         .image_resource_refresh = true
     }, "image refresh") && ok;
+    /* An incomplete list cannot identify all the SVG roots to repaint.
+       The plan must say so even before an append is attempted. */
+    journal.overflowed = true;
+    plan = navigation_test_relayout_plan(&session, &journal, true);
+    ok = relayout_plan_is(&plan, &(NavigationRelayoutPlan) {
+        .mutation_driven = true, .pause_image_preloads = true,
+        .image_resource_refresh = true, .image_rebuild = true
+    }, "incomplete image refresh") && ok;
+    journal.overflowed = false;
     plan = navigation_test_relayout_plan(&session, &journal, false);
     ok = relayout_plan_is(&plan, &(NavigationRelayoutPlan) {
         .conservative_scan = true, .pause_image_preloads = true
@@ -885,6 +916,33 @@ static bool test_relayout_plan_classifies_journal(void)
         }
     }
     return ok;
+}
+
+/* Exercise the navigation owner's publication boundary without a renderer. */
+void navigation_publish_layout(NavigationSession *session);
+
+static bool test_damage_pending_across_publications(void)
+{
+    static NavigationSession session;
+    memset(&session, 0, sizeof(session));
+    session.canvas_paint_damage_pending = true;
+    session.relayout_damage_valid = true;
+    session.relayout_damage_left = INT_MIN;
+    session.relayout_damage_top = 30;
+    session.relayout_damage_right = INT_MAX;
+    session.relayout_damage_bottom = 50;
+    navigation_publish_layout(&session);
+    if (session.owed_layout_damage) return false;
+    session.canvas_paint_damage_pending = false;
+    session.relayout_damage_left = 20;
+    session.relayout_damage_top = 10;
+    session.relayout_damage_right = 40;
+    navigation_publish_layout(&session);
+    session.relayout_damage_valid = false;
+    navigation_publish_layout(&session);
+    return session.incremental_relayouts == 3 && session.owed_layout_damage
+        && session.owed_damage[0] == INT_MIN && session.owed_damage[1] == 10
+        && session.owed_damage[2] == INT_MAX && session.owed_damage[3] == 50;
 }
 
 static bool test_relayout_damage_tracks_paint_only_fields(void)
@@ -998,4 +1056,6 @@ typedef struct {
     NavigationSession *navigation;
     size_t original_abort_calls;
     size_t replacement_abort_calls;
+    size_t original_commit_calls;
+    size_t replacement_commit_calls;
 } CandidateHookProbe;

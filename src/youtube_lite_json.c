@@ -403,6 +403,43 @@ bool youtube_lite_video_duplicate(const YoutubeLiteVideo *videos,
     return false;
 }
 
+/* A JSON key made of ASCII letters can only be spelled literally or
+   with at least one \u0040..\u007f escape. Common URL escapes such as
+   \u0026 do not qualify. A possible match still needs the ordinary
+   member lookup to check its name, depth and value. */
+static bool lite_card_key_possible(const YoutubeLiteSpan *renderer,
+                                   const char *key)
+{
+    size_t length = strlen(key);
+    /* Keep the prefilter cheaper than a full lookup on escape-heavy
+       values. Fall back to the parser when the probe limit is reached. */
+    size_t probes = 2u + (size_t) (renderer->end - renderer->start) / 64u;
+    if (probes > 128u) probes = 128u;
+    const char *at = renderer->start, *end = renderer->end;
+    if ((size_t) (end - at) < length) return false;
+    size_t anchor = 0;
+    while (anchor < length && key[anchor] >= 'a' && key[anchor] <= 'z') anchor++;
+    if (anchor == length) return true;
+    while ((size_t) (end - at) >= length) {
+        const char *hit = memchr(at + anchor, key[anchor],
+                                  (size_t) (end - at) - length + 1u);
+        if (hit == NULL) break;
+        if (!probes || memcmp(hit - anchor, key, length) == 0) return true;
+        probes--;
+        at = hit - anchor + 1;
+    }
+    at = renderer->start;
+    while (end - at >= 6) {
+        at = memchr(at, '\\', (size_t) (end - at) - 5u);
+        if (at == NULL) return false;
+        if (!probes || (at[1] == 'u' && at[2] == '0' && at[3] == '0'
+            && at[4] >= '4' && at[4] <= '7')) return true;
+        at++;
+        probes--;
+    }
+    return false;
+}
+
 static bool lite_parse_video(const YoutubeLiteSpan *renderer,
                              bool modern, YoutubeLiteVideo *video)
 {
@@ -414,7 +451,8 @@ static bool lite_parse_video(const YoutubeLiteSpan *renderer,
        it cannot be played. Only a playlist page keeps it, as a row its
        owner can remove (youtube_lite_parse_video_renderer). */
     YoutubeLiteSpan playable;
-    parsed.unplayable = youtube_lite_json_member(renderer, "isPlayable", &playable)
+    parsed.unplayable = lite_card_key_possible(renderer, "isPlayable")
+        && youtube_lite_json_member(renderer, "isPlayable", &playable)
         && playable.end - playable.start == 5
         && memcmp(playable.start, "false", 5u) == 0;
     if (!lite_text_object(
@@ -739,11 +777,14 @@ bool youtube_lite_parse_video_entry(const YoutubeLiteSpan *renderer,
     if (!parsed || (video->unplayable && !keep_unplayable)) return false;
     YoutubeLiteSpan overlay, value, endpoint;
     lite_parse_broadcast(renderer, video);
-    if ((youtube_lite_json_key(renderer, "thumbnailOverlayResumePlaybackProgressRenderer", NULL, &overlay)
-            && youtube_lite_json_member(&overlay, "percentDurationWatched", &value))
-        || youtube_lite_json_member(renderer, "percentDurationWatched", &value)
-        || (youtube_lite_json_member(renderer, "thumbnailOverlays", &overlay)
-            && youtube_lite_json_key(&overlay, "percentDurationWatched", NULL, &value))
+    bool progress = lite_card_key_possible(renderer, "percentDurationWatched")
+        && ((youtube_lite_json_key(renderer,
+                "thumbnailOverlayResumePlaybackProgressRenderer", NULL, &overlay)
+                && youtube_lite_json_member(&overlay, "percentDurationWatched", &value))
+            || youtube_lite_json_member(renderer, "percentDurationWatched", &value)
+            || (youtube_lite_json_member(renderer, "thumbnailOverlays", &overlay)
+                && youtube_lite_json_key(&overlay, "percentDurationWatched", NULL, &value)));
+    if (progress
         || (youtube_lite_json_key(renderer, "thumbnailOverlayProgressBarViewModel", NULL, &overlay)
             && youtube_lite_json_member(&overlay, "startPercent", &value))) {
         unsigned percent = 0;

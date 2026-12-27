@@ -80,7 +80,6 @@ typedef enum {
 
 typedef enum {
     PREVIEW_ACTION_NONE = 0,
-    /* The first preview. */
     PREVIEW_ACTION_FIRST,
     /* The first screen again, from more of the document. */
     PREVIEW_ACTION_REFRESH,

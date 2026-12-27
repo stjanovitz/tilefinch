@@ -19,12 +19,22 @@ void layout_block_style_paint_box_insets(const ComputedStyle *style,
                                          int *left, int *top,
                                          int *right, int *bottom);
 
-void layout_block_set_paint_layer_object_position(
-    DrawCommand *command, const StylePaintLayer *layer);
+/* The position of a fitted picture. */
+void layout_layer_object_position(DrawCommand *command,
+                                  const StylePaintLayer *layer);
 
-void layout_block_size_paint_image_command(
-    DrawCommand *command, const StylePaintLayer *layer,
-    const ImageResource *image, int area_width, int area_height);
+/* Turns `command`, whose box the mask covers and whose scale rounds it, into
+   the picture `image` placed as `layer` says. */
+void layout_place_mask(DrawCommand *command, const StylePaintLayer *layer,
+                       const ImageResource *image);
+
+/* Pixels of a stored background percentage of `basis`. */
+int layout_background_percent(int basis, int value);
+
+/* Where `layer` places a tile of `size` along one axis of its positioning
+   area. */
+int layout_paint_layer_offset(const StylePaintLayer *layer, bool vertical,
+                              int area, int size);
 
 /* The size an auto-sized background or mask layer paints `image` at in an
    area_width x area_height area: its natural size or, for an image with
@@ -62,32 +72,26 @@ int layout_block_resolve_positioned_inset(const Stylesheet *sheet, int value,
    exact commands once the content bottom is final.  Always passed by pointer:
    it lives in a layout_block_impl frame that recurses to depth 48. */
 typedef struct LayoutBlockPaintPlan {
-    const StylePaintStack *paint_stack;
     const StylePaintLayer *mask_layer;
-    const StylePaintLayer *background_geometry;
     const ImageResource *element_mask;
-    const ImageResource *element_background;
-    /* element_background is the box's <noscript> fallback image, painted
-       as a centered cover background (image_noscript_placeholder_source). */
-    bool noscript_cover;
-    const ImageResource *background_layer_resources[STYLE_PAINT_LAYER_LIMIT];
-    size_t background_layer_indices[STYLE_PAINT_LAYER_LIMIT];
-    uint8_t background_layer_stack_indices[STYLE_PAINT_LAYER_LIMIT];
-    uint8_t background_layer_count;
+    /* The box's <noscript> picture, painted as a centered cover
+       background (image_noscript_placeholder_source). */
+    const ImageResource *noscript_cover;
+    /* The commands of the background layers follow one another; until they
+       are placed, text_length is the layer of each. */
+    size_t first_layer;
+    size_t layer_count;
     /* (size_t) -1 when the corresponding command was not emitted. */
     size_t background_index;
-    size_t background_gradient_index;
-    size_t background_image_index;
-    size_t background_overlay_index;
-    size_t mask_gradient_index;
     size_t rounded_border_index;
     size_t shadow_index_start;
     size_t shadow_command_count;
     int border_radius_code;
-    int background_inset_left;
-    int background_inset_top;
-    int background_inset_right;
-    int background_inset_bottom;
+    /* The box the background color fills. */
+    StylePaintBox background_clip;
+    /* An opaque border hides what of the background lies under it, which
+       is then cut at the border's inner edge. */
+    bool background_covered;
     uint32_t border_colors[STYLE_BORDER_SIDE_COUNT];
     uint8_t border_alphas[STYLE_BORDER_SIDE_COUNT];
     bool rounded_border;
@@ -166,6 +170,27 @@ bool layout_block_emit_decoration(
     int outer_x, int outer_y, int outer_width,
     LayoutBlockPaintPlan *plan);
 
+/* Opens the top border, whose strokes are the commands from `first` to `*end`
+   and perhaps `rounded`, behind a legend. */
+bool layout_open_top_border(LayoutContext *context, size_t rounded,
+                            size_t first, size_t *end, int border_width,
+                            const LayoutOutsideParts *outside);
+
+/* The outline around a box, or false when it has none. */
+bool layout_outline_command(const ComputedStyle *style, int x, int y,
+                            int width, int height, int border_radius_code,
+                            DrawCommand *outline);
+/* Whether a style has a background of its own, color or picture. */
+bool layout_paints_background(const Stylesheet *sheet,
+                              const ComputedStyle *style);
+/* The canvas behind the page takes the background of `node`, the root or
+   else the body, whose own box then has none. Its layers are the first
+   commands of the layout, `count` of them once the page is laid out, and
+   start from the root's box. */
+bool layout_begin_canvas(LayoutContext *context, lxb_dom_node_t *node,
+                         const ComputedStyle *style);
+void layout_finish_canvas(LayoutContext *context, const ComputedStyle *style,
+                          size_t count, int root_height);
 bool layout_block_patch_decoration(
     LayoutContext *context, lxb_dom_node_t *node, const ComputedStyle *style,
     const LayoutBlockPaintPlan *plan, int outer_x, int outer_y,
@@ -259,17 +284,61 @@ static inline int collapsed_margin_add(CollapsedMargin *margin, int value)
     return (int) reduction;
 }
 
+/* Adds the margins of the edge the last margin walk looked at, whose sum is
+   `value`. Returns what collapsed_margin_add does. */
+static inline int collapsed_margin_add_edge(const LayoutContext *context,
+                                            CollapsedMargin *margin, int value)
+{
+    int before = collapsed_margin_value(margin);
+    int positive = context->margin_edge[0], negative = context->margin_edge[1];
+    if (!margin->valid) *margin = (CollapsedMargin) {.valid = true};
+    if (positive > margin->largest_positive)
+        margin->largest_positive = positive;
+    if (negative < margin->smallest_negative)
+        margin->smallest_negative = negative;
+    return layout_subtract_coordinate(layout_add_coordinate(before, value),
+                                      collapsed_margin_value(margin));
+}
+
 /* --- Block margin-collapsing predicates -------------------------------- */
+
+/* `align-content` on an ordinary block places its content as a whole, which
+   takes a formatting context of its own (CSS Box Alignment 5.1.1). */
+static inline bool block_aligns_content(const ComputedStyle *style)
+{
+    return style->display == DISPLAY_BLOCK
+           && style->align_content != JUSTIFY_STRETCH;
+}
+
+/* css-contain 3.3 and 4: the box is a formatting context of its own. */
+static inline bool block_contains_layout(const ComputedStyle *style)
+{
+    return style->has_layout_containment
+           || style->content_visibility != STYLE_CONTENT_VISIBILITY_VISIBLE;
+}
 
 static inline bool block_parent_shares_child_margins(
     const ComputedStyle *style)
 {
     return style != NULL && style->display == DISPLAY_BLOCK
-           && !style->margins_contained
+           && !block_contains_layout(style) && !style->margins_contained && !block_aligns_content(style)
            && style->float_mode == FLOAT_NONE
            && !style->out_of_flow && !style->fixed_position
            && !style->overflow_x_scroll && !style->overflow_y_scroll
            && !style->overflow_x_clip_only && !style->overflow_y_clip_only;
+}
+
+/* The prefixed clamp operates only in a vertical legacy box, whose children
+   then flow as those of a block. Keeping the computed count on ordinary
+   blocks is useful for CSSOM, but must not truncate their normally wrapping
+   text. */
+static inline bool block_clamps_lines(const ComputedStyle *style)
+{
+    return computed_style_line_clamp(style) != 0
+        && (style->display == DISPLAY_FLEX
+            || style->display == DISPLAY_INLINE_FLEX)
+        && (style->flex_direction == FLEX_COLUMN
+            || style->flex_direction == FLEX_COLUMN_REVERSE);
 }
 
 static inline bool block_establishes_formatting_context(
@@ -278,7 +347,8 @@ static inline bool block_establishes_formatting_context(
     return style != NULL
            && (style->overflow_x_scroll || style->overflow_y_scroll
                || style->overflow_x_clip_only || style->overflow_y_clip_only
-               || style->margins_contained
+               || block_contains_layout(style)
+               || style->margins_contained || block_aligns_content(style)
                || style->display == DISPLAY_FLOW_ROOT
                || style->display == DISPLAY_FLEX
                || style->display == DISPLAY_GRID

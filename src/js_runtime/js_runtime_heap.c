@@ -4,6 +4,7 @@
    Part of the js_runtime owner (src/js_runtime/js_runtime_private.h). */
 
 #include "js_runtime/js_runtime_private.h"
+#include "tilefinch/platform.h"
 
 void script_runtime_relocate_document_storage(ScriptRuntime *runtime,
                                               PocDocument *document)
@@ -65,13 +66,18 @@ size_t script_runtime_collect_and_trim(ScriptRuntime *runtime)
 {
     if (runtime == NULL || runtime->runtime == NULL
         || runtime->quickjs_pool == NULL) return 0;
+    js_rt_picture_blobs_sweep(runtime);
     /* A DOM wrapper can participate in a self-cycle (classList and author
        listeners are common examples).  Bellard QuickJS removes that cycle
        in one pass and clears its WeakRef/FinalizationRegistry target in the
        next.  This explicit full-collection boundary therefore needs both
-       bounded passes before allocator trimming. */
+       bounded passes before allocator trimming. Service input only at
+       complete graph boundaries. A pending cancellation belongs to the
+       caller: it must not skip the second pass or threshold rearming. */
+    (void) tilefinch_platform_cooperate("script-collect", 0);
     (void) script_runtime_collect_and_trim_phase(
         runtime, SCRIPT_RUNTIME_COLLECT_FIRST_GC);
+    (void) tilefinch_platform_cooperate("script-collect", 1);
     (void) script_runtime_collect_and_trim_phase(
         runtime, SCRIPT_RUNTIME_COLLECT_SECOND_GC);
     /* QuickJS raises its automatic-GC threshold from the allocation peak
@@ -86,6 +92,7 @@ size_t script_runtime_collect_and_trim(ScriptRuntime *runtime)
         runtime, SCRIPT_RUNTIME_COLLECT_TRIM);
     /* The collection above may have finalized the last instance. */
     js_wasm_release_idle_runtime();
+    (void) tilefinch_platform_cooperate("script-collect", 2);
     return reclaimed;
 }
 
@@ -648,7 +655,7 @@ size_t script_runtime_admission_reclaimable(const ScriptRuntime *runtime,
                                             bool include_store)
 {
     if (runtime == NULL || runtime->budget == NULL) return 0;
-    size_t total = runtime->bridge.preloaded_script_bytes;
+    size_t total = js_rt_preloaded_reclaimable(&runtime->bridge);
     size_t parked = fetch_scheduler_parked_bytes(
         runtime->bridge.fetch_scheduler);
     total = total > SIZE_MAX - parked ? SIZE_MAX : total + parked;

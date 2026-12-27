@@ -175,7 +175,7 @@ static const char *const ui_site_storage_states[4] = {
 
 static TILEFINCH_OUT_OF_LINE void draw_menu(
                       const PspUiState *ui, uint16_t *pixels, int width,
-                      int height, int stride, uint16_t panel,
+                      int height, int stride,
                       uint16_t accent, uint16_t text, uint16_t muted)
 {
     static const char *items[PSP_UI_MENU_ITEM_COUNT] = {
@@ -192,7 +192,6 @@ static TILEFINCH_OUT_OF_LINE void draw_menu(
     const int row_height = 21;
     UiRect shadow = { 58, 10, width - 116, 252 };
     ui_apply_overlay_motion(ui, &shadow);
-    (void) panel;
     draw_panel_furniture(pixels, width, height, stride, shadow, 40, 18);
     psp_ui_draw_text_bold(pixels, width, height, stride,
                    shadow.x + 16, shadow.y + 14,
@@ -1243,12 +1242,11 @@ static TILEFINCH_OUT_OF_LINE void draw_help_detail(
 
 static TILEFINCH_OUT_OF_LINE void draw_tabs(
                       const PspUiState *ui, uint16_t *pixels, int width,
-                      int height, int stride, uint16_t panel,
+                      int height, int stride,
                       uint16_t accent, uint16_t text, uint16_t muted)
 {
     UiRect box = {52, 8, width - 104, 256};
     ui_apply_overlay_motion(ui, &box);
-    (void) panel;
     draw_panel_furniture(pixels, width, height, stride, box, 40, 19);
     psp_ui_draw_text_bold(pixels, width, height, stride, box.x + 16, box.y + 13,
                    tilefinch_ui_text("Tabs"), 32, text, 2);
@@ -1397,12 +1395,11 @@ static TILEFINCH_OUT_OF_LINE void draw_tabs(
 
 static TILEFINCH_OUT_OF_LINE void draw_options(
                       const PspUiState *ui, uint16_t *pixels, int width,
-                         int height, int stride, uint16_t panel,
+                         int height, int stride,
                          uint16_t accent, uint16_t text, uint16_t muted)
 {
     UiRect box = {42, 17, width - 84, 238};
     ui_apply_overlay_motion(ui, &box);
-    (void) panel;
     draw_panel_furniture(pixels, width, height, stride, box, 43, 20);
     psp_ui_draw_fitted_ui_text(pixels, width, height, stride, box.x + 16, box.y + 14,
         tilefinch_ui_text("Settings"), box.x + box.width - 16, text, 2, true);
@@ -1758,12 +1755,11 @@ static TILEFINCH_OUT_OF_LINE void ui_option_row_presentation(
 static TILEFINCH_OUT_OF_LINE void draw_option_items(
                               const PspUiState *ui, uint16_t *pixels,
                               int width, int height, int stride,
-                              uint16_t panel, uint16_t accent,
+                              uint16_t accent,
                               uint16_t text, uint16_t muted)
 {
     UiRect box = {58, 10, width - 116, 252};
     ui_apply_overlay_motion(ui, &box);
-    (void) panel;
     draw_panel_furniture(pixels, width, height, stride, box, 48, 18);
     draw_ui_settings_heading(pixels, width, height, stride, box,
         ui_option_group_at(psp_ui_option_group_index(
@@ -1848,7 +1844,7 @@ static TILEFINCH_OUT_OF_LINE void draw_option_items(
 
 static TILEFINCH_OUT_OF_LINE void draw_experimental_options(
     const PspUiState *ui, uint16_t *pixels, int width, int height,
-    int stride, uint16_t panel, uint16_t accent, uint16_t text,
+    int stride, uint16_t accent, uint16_t text,
     uint16_t muted)
 {
     /* The optional component row made this a full-height menu. Keep every
@@ -1856,7 +1852,6 @@ static TILEFINCH_OUT_OF_LINE void draw_experimental_options(
        builds; a shorter panel caused the last rows to overlap the footer. */
     UiRect box = {42, 14, width - 84, 244};
     ui_apply_overlay_motion(ui, &box);
-    (void) panel;
     draw_panel_furniture(pixels, width, height, stride, box, 41, 22);
     psp_ui_draw_fitted_ui_text(pixels, width, height, stride, box.x + 16,
                         box.y + 14, tilefinch_ui_text("Experimental"),
@@ -2131,12 +2126,11 @@ static TILEFINCH_OUT_OF_LINE void draw_theme_options(
 
 static TILEFINCH_OUT_OF_LINE void draw_glyph_options(
     const PspUiState *ui, uint16_t *pixels, int width, int height,
-    int stride, uint16_t panel, uint16_t accent, uint16_t text,
+    int stride, uint16_t accent, uint16_t text,
     uint16_t muted)
 {
     UiRect box = {42, 14, width - 84, 244};
     ui_apply_overlay_motion(ui, &box);
-    (void) panel;
     draw_panel_furniture(pixels, width, height, stride, box, 41, 22);
     psp_ui_draw_fitted_ui_text(pixels, width, height, stride,
                    box.x + 16, box.y + 14,
@@ -2208,12 +2202,11 @@ static TILEFINCH_OUT_OF_LINE void draw_glyph_options(
 
 static TILEFINCH_OUT_OF_LINE void draw_video_language_options(
     const PspUiState *ui, uint16_t *pixels, int width, int height,
-    int stride, uint16_t panel, uint16_t accent, uint16_t text,
+    int stride, uint16_t accent, uint16_t text,
     uint16_t muted)
 {
     UiRect box = {42, 30, width - 84, 210};
     ui_apply_overlay_motion(ui, &box);
-    (void) panel;
     draw_panel_furniture(pixels, width, height, stride, box, 41, 22);
     draw_ui_settings_heading(pixels, width, height, stride, box,
         tilefinch_ui_text("Audio & subtitles"), text, accent);
@@ -2250,12 +2243,11 @@ static TILEFINCH_OUT_OF_LINE void draw_video_language_options(
 
 static TILEFINCH_OUT_OF_LINE void draw_update(
     const PspUiState *ui, uint16_t *pixels, int width, int height,
-    int stride, uint16_t panel, uint16_t accent, uint16_t text,
+    int stride, uint16_t accent, uint16_t text,
     uint16_t muted)
 {
     UiRect box = {42, 14, width - 84, 244};
     ui_apply_overlay_motion(ui, &box);
-    (void) panel;
     draw_panel_furniture(pixels, width, height, stride, box, 41, 18);
     int right = box.x + box.width - 14;
     psp_ui_draw_fitted_ui_text(
@@ -2939,14 +2931,13 @@ static TILEFINCH_OUT_OF_LINE void draw_image_panel(
 
 static TILEFINCH_OUT_OF_LINE void draw_find(
                       const PspUiState *ui, uint16_t *pixels, int width,
-                      int height, int stride, uint16_t panel,
+                      int height, int stride,
                       uint16_t accent, uint16_t text, uint16_t muted)
 {
     const PspUiFindView *view = ui->find_view;
     if (view == NULL) return;
     UiRect box = {14, height - UI_BOTTOM_HEIGHT - 48, width - 28, 42};
     ui_apply_overlay_motion(ui, &box);
-    (void) panel;
     psp_ui_draw_panel_shell(pixels, width, height, stride, box);
     psp_ui_draw_panel_hint_bar(pixels, width, height, stride, box, box.y + 26);
     psp_ui_fill_round_edge_bar(pixels, width, height, stride, box,
@@ -3409,8 +3400,6 @@ static void draw_toast(const PspUiState *ui, uint16_t *pixels, int width,
     if (toast_frames > PSP_THEME_MOTION_TOAST_FRAMES)
         toast_frames = PSP_THEME_MOTION_TOAST_FRAMES;
     box.y += (int) ui_toast_rise[toast_frames];
-    (void) panel;
-    (void) text;
     psp_ui_fill_round_rect(
         pixels, width, height, stride,
         (UiRect) {box.x + 2, box.y + 3, box.width, box.height},
@@ -3542,27 +3531,27 @@ static TILEFINCH_OUT_OF_LINE void psp_ui_composite_overlay_screen(
     if (ui_screen_mirrors(ui->screen) && psp_ui_chrome_right_to_left())
         psp_ui_mirror_axis = width;
     if (ui->screen == PSP_UI_SCREEN_MENU) {
-        draw_menu(ui, pixels, width, height, stride, panel, accent, text,
+        draw_menu(ui, pixels, width, height, stride, accent, text,
                   muted);
     }
     if (ui->screen == PSP_UI_SCREEN_UPDATE) {
         draw_update(
-            ui, pixels, width, height, stride, panel, accent, text, muted);
+            ui, pixels, width, height, stride, accent, text, muted);
     } else if (ui->screen == PSP_UI_SCREEN_UPDATE_VERSIONS) {
         draw_update_versions(
             ui, pixels, width, height, stride, accent, text, muted);
     } else if (ui->screen == PSP_UI_SCREEN_EXPERIMENTAL_OPTIONS) {
         draw_experimental_options(
-            ui, pixels, width, height, stride, panel, accent, text, muted);
+            ui, pixels, width, height, stride, accent, text, muted);
     } else if (ui->screen == PSP_UI_SCREEN_THEME_OPTIONS) {
         draw_theme_options(
             ui, pixels, width, height, stride, accent, text, muted);
     } else if (ui->screen == PSP_UI_SCREEN_GLYPH_OPTIONS) {
         draw_glyph_options(
-            ui, pixels, width, height, stride, panel, accent, text, muted);
+            ui, pixels, width, height, stride, accent, text, muted);
     } else if (ui->screen == PSP_UI_SCREEN_VIDEO_LANGUAGE_OPTIONS) {
         draw_video_language_options(
-            ui, pixels, width, height, stride, panel, accent, text, muted);
+            ui, pixels, width, height, stride, accent, text, muted);
     } else if (ui->screen == PSP_UI_SCREEN_DATA_OPTIONS) {
         draw_site_data(
             ui, pixels, width, height, stride, accent, text, muted);
@@ -3579,10 +3568,10 @@ static TILEFINCH_OUT_OF_LINE void psp_ui_composite_overlay_screen(
         draw_youtube_login_offer(ui, pixels, width, height, stride, accent,
                                  text, muted);
     } else if (ui->screen == PSP_UI_SCREEN_OPTIONS) {
-        draw_options(ui, pixels, width, height, stride, panel, accent, text,
+        draw_options(ui, pixels, width, height, stride, accent, text,
                      muted);
     } else if (ui->screen == PSP_UI_SCREEN_OPTION_ITEMS) {
-        draw_option_items(ui, pixels, width, height, stride, panel, accent,
+        draw_option_items(ui, pixels, width, height, stride, accent,
                           text, muted);
     } else if (ui->screen == PSP_UI_SCREEN_PAGE_TOOLS) {
         draw_page_tools(
@@ -3617,7 +3606,7 @@ static TILEFINCH_OUT_OF_LINE void psp_ui_composite_overlay_screen(
             ui, pixels, width, height, stride, accent, text, muted);
     }
     if (ui->screen == PSP_UI_SCREEN_TABS) {
-        draw_tabs(ui, pixels, width, height, stride, panel, accent, text,
+        draw_tabs(ui, pixels, width, height, stride, accent, text,
                   muted);
     } else if (ui->screen == PSP_UI_SCREEN_TEXT_ENTRY) {
         psp_ui_draw_text_entry(
@@ -3625,7 +3614,7 @@ static TILEFINCH_OUT_OF_LINE void psp_ui_composite_overlay_screen(
             panel, accent, text, muted);
     } else if (ui->screen == PSP_UI_SCREEN_FIND) {
         draw_find(ui, pixels, width, height, stride,
-                  panel, accent, text, muted);
+                  accent, text, muted);
     }
     psp_ui_mirror_axis = 0;
 }

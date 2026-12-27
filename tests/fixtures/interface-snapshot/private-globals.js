@@ -8,7 +8,7 @@ const names=['__tilefinchRegisterShadowRoot','__tilefinchAssignSlot',
  '__tilefinchSetNodeIteratorHooks','__tilefinchNodeIteratorHooks',
  '__tilefinchLazyLoading','__tilefinchTrustedEventShare'];
 for(const f of ['Shadow','Documents','Forms','Traversal','Rule','FrameClone',
- 'Geometry','Validation','DetachedDocuments'])
+ 'Geometry','Validation','DetachedDocuments','FrameContent'])
  names.push('__tilefinchEnsure'+f+'Bootstrap');
 for(const n of names)
  if(Object.getOwnPropertyDescriptor(globalThis,n)||n in globalThis){calls++;r+=' '+n}

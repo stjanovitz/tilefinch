@@ -170,12 +170,16 @@ _Static_assert(MBEDTLS_X509_BADCERT_BAD_KEY == TILEFINCH_TLS_VERIFY_BAD_KEY,
 #define budget_calloc(b, n, s) budget_calloc_category((b), BUDGET_CATEGORY_RESOURCE, (n), (s))
 #define budget_realloc(b, p, s) budget_realloc_category((b), BUDGET_CATEGORY_RESOURCE, (p), (s))
 
-#define FETCH_EXTRA_HEADERS_MAX 8192
+/* What a request's own headers may hold in all, and one of them with its
+   name (a bearer token). Copies are allocated to the size in use. */
+#define FETCH_EXTRA_HEADERS_MAX (32u * 1024u)
+#define FETCH_EXTRA_HEADER_LINE_MAX (16u * 1024u)
+/* A trace record's line: of extra headers it holds names and lengths. */
+#define FETCH_TRACE_LINE_MAX 8192
 /* The longest Content-Type fetch_request_validate() admits. The scheduler's
    copy and the PSP worker slot hold the same, so a valid request never
    fails on the worker over its type. */
 #define FETCH_REQUEST_CONTENT_TYPE_MAX 255u
-#define FETCH_EXTRA_HEADER_LINE_MAX 4096
 #define FETCH_TRACE_PATH_CAPACITY 4096
 #define FETCH_REDIRECT_LIMIT 8u
 #define FETCH_REDIRECT_LIMIT_ERROR "response exceeded the eight-hop redirect limit"
@@ -281,6 +285,12 @@ typedef struct {
     size_t pending_offset;
     size_t pending_length;
     size_t accepted;
+    /* A body taken as it arrives (fetch_scheduler_partial_result): the bytes
+       consumed, whether unread ones hold the transport back, and whether
+       libcurl is paused for them. */
+    size_t consumed;
+    bool consumer_paced;
+    bool receive_paused;
     bool defer_replay_body;
     FILE *deferred_replay_body;
     size_t deferred_replay_length;
@@ -687,7 +697,7 @@ static inline uint64_t fetch_trace_required_field_mask(unsigned count)
 typedef struct {
     char meta_path[4096];
     char body_path[4096];
-    char line[FETCH_EXTRA_HEADERS_MAX + 256];
+    char line[FETCH_TRACE_LINE_MAX + 256];
     char logical_url[TILEFINCH_URL_SERIALIZED_LIMIT];
     char request_key[TILEFINCH_URL_SERIALIZED_LIMIT];
     char request_initiator_url[TILEFINCH_URL_SERIALIZED_LIMIT];
@@ -695,7 +705,7 @@ typedef struct {
     char request_referrer_policy[64];
     char request_client_hint_tokens[1024];
     char request_client_hint_origin[TILEFINCH_ORIGIN_SERIALIZED_LIMIT];
-    char request_extra_header_shape[FETCH_EXTRA_HEADERS_MAX + 16];
+    char request_extra_header_shape[FETCH_TRACE_LINE_MAX + 16];
     char recorded_url[TILEFINCH_URL_SERIALIZED_LIMIT];
 } TraceReplayScratch;
 
@@ -852,7 +862,10 @@ const char *fetch_hop_wire_url(const FetchHopState *hop);
 void fetch_hop_clear_location(FetchHopState *hop);
 bool fetch_hop_note_location(FetchHopState *hop, const char *value,
                                     size_t length);
-bool fetch_hop_url_is_long(const FetchHopState *hop);
+bool fetch_hop_ends_on_long_url(const FetchHopState *hop);
+void fetch_copy_status_text(char *output, size_t capacity, const char *line,
+                            size_t length);
+bool fetch_same_request_key(const char *left, const char *right);
 bool fetch_enforce_response_credential_policy(WriteContext *context);
 bool fetch_enforce_response_cors_policy(WriteContext *context);
 void fetch_chain_note_response(FetchResult *result,

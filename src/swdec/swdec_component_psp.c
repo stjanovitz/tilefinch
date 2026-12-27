@@ -282,11 +282,6 @@ static int component_csc_close(void)
     return result;
 }
 
-static int component_audio_setup(void)
-{
-    return swdec_me_audio_setup(NULL);
-}
-
 static void component_bind_aux_arena(void *arena, size_t arena_bytes)
 {
     swdec_arena_bind_aux(arena, arena_bytes);
@@ -362,7 +357,7 @@ int module_start(SceSize argument_size, void *arguments)
         .detach_me = swdec_me_detach,
         .restore_me = swdec_me_restore,
         .me_failed = component_me_failed,
-        .audio_setup = component_audio_setup,
+        .audio_setup = swdec_me_audio_setup,
         .audio_submit = swdec_me_audio_submit,
         .audio_poll = swdec_me_audio_poll,
         .audio_done = swdec_me_audio_done,

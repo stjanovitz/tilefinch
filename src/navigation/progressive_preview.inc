@@ -83,8 +83,6 @@ static bool navigation_retained_preview_detach(
     const ImageResources *images, bool track_empty_slots)
 {
     LayoutDocument *layout = &preview->layout;
-    uintptr_t owned = (uintptr_t) layout->generated_text_storage;
-    uintptr_t owned_end = owned + layout->generated_text_used;
     size_t bytes = 0, image_count = 0;
     for (size_t i = 0; i < layout->count; i++) {
         const DrawCommand *command = &layout->commands[i];
@@ -93,10 +91,10 @@ static bool navigation_retained_preview_detach(
                 || (track_empty_slots
                     && navigation_preview_fixed_slot_node(command) != NULL)))
             image_count++;
+        command = layout_drawn_command(layout, command);
         if (command->type != DRAW_TEXT || command->text == NULL
             || command->text_length == 0) continue;
-        uintptr_t address = (uintptr_t) command->text;
-        if (owned != 0 && address >= owned && address < owned_end) continue;
+        if (layout_owns_text(layout, command->text)) continue;
         if (bytes > SIZE_MAX - command->text_length) return false;
         bytes += command->text_length;
     }
@@ -121,6 +119,11 @@ static bool navigation_retained_preview_detach(
     size_t used = 0, image = 0;
     for (size_t i = 0; i < layout->count; i++) {
         DrawCommand *command = &layout->commands[i];
+        if (draw_command_turned(command)
+            && command->text_length < layout->turned_count) {
+            DrawCommand *drawn = &layout->turned[command->text_length].drawn;
+            if (drawn->type == DRAW_TEXT) command = drawn;
+        }
         /* Detached preview ink owns its text and cannot retain a DOM identity
            for later alt-text retirement. It is never a paint-only candidate. */
         if (command->type == DRAW_TEXT
@@ -162,8 +165,7 @@ static bool navigation_retained_preview_detach(
         }
         if (command->type != DRAW_TEXT || command->text == NULL
             || command->text_length == 0) continue;
-        uintptr_t address = (uintptr_t) command->text;
-        if (owned != 0 && address >= owned && address < owned_end) continue;
+        if (layout_owns_text(layout, command->text)) continue;
         memcpy(preview->text + used, command->text, command->text_length);
         command->text = preview->text + used;
         used += command->text_length;

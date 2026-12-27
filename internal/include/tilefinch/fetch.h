@@ -21,11 +21,10 @@ struct TilefinchContentSecurityPolicy;
    60 to 80 fields from the password POST to the final landing page.
    Each entry is two pointers per FetchResult (8 bytes on the PSP). */
 #define FETCH_RESPONSE_COOKIE_CAPACITY 128
-/* Page fetch/XHR bodies are retained once by the JavaScript value and once by
-   the bounded scheduler while a request is in flight. 96 KiB admits measured
-   standards-based challenge redemption payloads (about 87 KiB) without
-   allowing request memory to scale with author input. */
-#define FETCH_REQUEST_BODY_LIMIT (96u * 1024u)
+/* The largest request body any caller may send. A page's own bound follows
+   the memory it has left (js_fetch_request_limit in src/js_fetch_cors.c);
+   each copy of a body is charged to the Budget and may be refused. */
+#define FETCH_REQUEST_BODY_LIMIT (8u * 1024u * 1024u)
 #define TILEFINCH_CA_BUNDLE_VERSION 2u
 #define TILEFINCH_CA_BUNDLE_SHA256_BYTES 32u
 #define TILEFINCH_TLS_PEER_ISSUER_LIMIT 96u
@@ -125,7 +124,7 @@ typedef enum {
     /* The response body crossed the request's maximum. */
     FETCH_CHAIN_LIMIT_BODY,
     /* A redirect's Location longer than a hop's address may be
-       (TILEFINCH_URL_LONG_LIMIT for a navigation,
+       (TILEFINCH_URL_LONG_LIMIT for a navigation or a script's long request,
        TILEFINCH_URL_SERIALIZED_LIMIT for any other request), or one the
        transport could not keep whole. */
     FETCH_CHAIN_LIMIT_TARGET_LENGTH,
@@ -229,6 +228,9 @@ typedef struct {
        it. Fragments are never sent on the wire. */
     char effective_url[2048];
     char content_type[128];
+    /* The status line's reason phrase; empty when it has none, as in HTTP/2,
+       or a longer one. */
+    char status_text[40];
     char etag[192];
     char last_modified[128];
     char cf_mitigated[32];
@@ -403,6 +405,10 @@ typedef struct {
     bool tls12_session_resumption;
     /* Internal transport snapshot for page-originated PNA enforcement. */
     bool block_private_network;
+    /* The caller may take the body while it arrives
+       (fetch_scheduler_partial_result). As for a stream, the deadline then
+       bounds only the wait for headers, and a stall the rest. */
+    bool body_on_arrival;
     /* Transport-level policy, independent of whether cookie is empty.
        OMIT keeps libcurl's cookie engine disabled, including across redirect
        hops. SAME_ORIGIN evaluates every hop against credential_origin. */
@@ -760,6 +766,9 @@ typedef struct {
     char effective_url[4096];
     char content_range[128];
     char content_type[128];
+    /* The status line's reason phrase; empty when it has none, as in HTTP/2,
+       or a longer one. */
+    char status_text[40];
     char etag[192];
     char last_modified[128];
     char cf_mitigated[32];
@@ -1411,6 +1420,20 @@ bool fetch_scheduler_stream_metrics(
 bool fetch_scheduler_request_progress(
     const FetchScheduler *scheduler, uint64_t request_id,
     FetchRequestProgress *progress);
+/* The response of a body_on_arrival request whose headers are final and whose
+   body has not ended: its metadata, and in data the bytes that have arrived
+   and were not consumed. NULL for any other state, and while a trace records
+   or replays, whose bodies are whole. The scheduler keeps it. */
+const FetchResult *fetch_scheduler_partial_result(
+    FetchScheduler *scheduler, uint64_t request_id);
+/* Drops the first `length` of those bytes; fetch_scheduler_take returns the
+   rest. The transport waits while the unconsumed ones fill half the request's
+   maximum, which so bounds what is unread, not the whole body. */
+void fetch_scheduler_partial_consume(
+    FetchScheduler *scheduler, uint64_t request_id, size_t length);
+/* The caller takes the body whole after all, within that maximum. */
+void fetch_scheduler_partial_decline(
+    FetchScheduler *scheduler, uint64_t request_id);
 /* How far a request the scheduler still holds has got along its redirect
    chain (FetchChainFacts), and the status of the last response it saw: a
    running request's counts as if it ended now, a completed one's as it
@@ -1434,8 +1457,6 @@ bool fetch_scheduler_request(FetchScheduler *scheduler, const char *url,
 bool fetch_scheduler_request_blocking(
     FetchScheduler *scheduler, const char *url, const FetchRequest *request,
     size_t maximum_bytes, long timeout_ms, FetchResult *result);
-/* Waits for a request enqueued earlier, pumping the scheduler with the same
-   cooperation as fetch_scheduler_request, and takes its result. */
 /* Cumulative owner time blocked in synchronous fetch waits (see
    fetch_scheduler_wait) and their count; fetch_sync_wait_note adds one wait
    measured by a caller (the script loader's byte-pool capacity wait). */
@@ -1464,6 +1485,8 @@ typedef enum {
    progress, for at most limit_us. Counted by fetch_sync_wait_note. */
 FetchBlockingWait fetch_scheduler_wait_for_blocking_capacity(
     FetchScheduler *scheduler, size_t maximum_bytes, uint64_t limit_us);
+/* Waits for a request enqueued earlier, pumping the scheduler with the same
+   cooperation as fetch_scheduler_request, and takes its result. */
 bool fetch_scheduler_wait(FetchScheduler *scheduler, uint64_t request_id,
                           FetchResult *result);
 bool fetch_scheduler_cancel(FetchScheduler *scheduler, uint64_t request_id,

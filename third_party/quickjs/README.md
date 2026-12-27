@@ -70,7 +70,7 @@ suites. `quickjs-oom` stands for `tilefinch-quickjs-oom-tests`, whose
 | Id | Behaviour | Test |
 |---|---|---|
 | `oom-backtrace` | Roots the current exception while its backtrace is built, so an out-of-memory during stack capture cannot free it. | `quickjs-oom` |
-| `compile-interrupt` | The watchdog interrupt handler can abort an oversized compile at a bounded token cadence. | `tilefinch-quickjs-lazy-function-tests` |
+| `compile-interrupt` | The watchdog interrupt handler can abort an oversized compile during tokenization and the subsequent scope lookup pass. | `tilefinch-quickjs-lazy-function-tests` |
 | `bounded-array-growth` | Caps dense-array spare capacity at 128 KiB once the value buffer reaches 512 KiB. | `tilefinch-fast-array-growth-tests` |
 | `module-bytecode-restore` | A module whose bytecode read or import resolution fails is left unregistered, as a failed source compile is, so the module cache can fall back to source. | `quickjs-oom` |
 | `lazy-functions` | `JS_SetLazyFunctionThreshold`: long inner functions are parsed for early errors and closure variables but compiled at first call; a first call refused for memory fails uncatchably and stays lazy, so a retry loop cannot recompile forever. | `tilefinch-quickjs-lazy-function-tests` |
@@ -101,12 +101,12 @@ suites. `quickjs-oom` stands for `tilefinch-quickjs-oom-tests`, whose
 | `required-arguments` | `JS_SetRequiredArguments` & `JS_SetPromiseOperation`: enforces Web IDL minimum argument counts and promise-returning rejection semantics. | `tilefinch-web-platform-conformance-tests` |
 | `platform-methods` | `JS_READ_OBJ_PLATFORM_METHODS`: lowercase plain functions in embedder bytecode get no `prototype` and are not constructors, like WebIDL operations. | `tilefinch-web-conformance-tests` |
 | `reference-proxy-has` | A global variable lookup that reaches a Proxy on the global object's prototype chain asks its `has` trap first and throws ReferenceError when absent. | `tilefinch-web-platform-conformance-tests` |
-| `pinned-atoms` | `JS_PinAtomTable` & `JS_WRITE_OBJ_PINNED_ATOMS`: allows `JS_READ_OBJ_ROM_DATA` bootstrap bytecode to run in place without copying/relocating atoms. | `tilefinch-quickjs-pinned-atoms-tests` |
+| `pinned-atoms` | `JS_PinAtomTable` & `JS_WRITE_OBJ_PINNED_ATOMS`: allows `JS_READ_OBJ_ROM_DATA` bootstrap bytecode to run in place without copying/relocating atoms. An inner function reached only through `OP_fclosure` is written after its size and gets its record at its first closure. | `tilefinch-quickjs-pinned-atoms-tests` |
 | `cleanup-jobs` | FinalizationRegistry callbacks use a runtime-owned job list drained by `JS_ExecutePendingCleanupJob`; retired realms never run them. | `tilefinch-browser-engine-tests` |
 | `proxy-brand` | Trap-free `JS_IsProxy`, used by structured clone to reject a Proxy before reflecting over it. | — |
 | `stack-active` / `stack-frame-info` / `stack-frame-origin` | Embedder microtask checkpoint and allocation-free sampling profiler helpers. | — |
 | `gc-hook` / `gc-pacing-hook` / `lazy-compile-hook` | Profiler and GC pacing hooks (`JS_SetGCHook`, `JS_SetGCPacingHook`, `JS_SetLazyCompileHook`). | — |
-| `weak-targets` / `weak-target-state` | Allocation-free embedder weak references (`JS_NewWeakTarget`, `JS_WeakTargetCarriesState`) for the DOM handle table. | `tilefinch-js-responsiveness-tests` |
+| `weak-targets` / `weak-target-state` | Allocation-free embedder weak references for DOM handles. For detached trees, `JS_TraceWeakEdges` alternates with WeakMap marking. The host marks only pending stateful wrappers reachable via their peers, conservatively retaining unresolved edges on the last round. Holds end with the collection. | `tilefinch-js-responsiveness-tests` |
 | `work-counters` / `opcode-histogram` / `execution-census` / `arena-census` / `test-refuse-allocation` | Deterministic host/validation counters, sampling tags, memory census, and allocation refusal hooks. | `tilefinch-quickjs-native-call-tests`, `tilefinch-js-responsiveness-tests` |
 | `property-fault-trace` | Lab-only (`#ifdef CONFIG_PROPERTY_FAULT_TRACE` via `-DPSP_BROWSER_JS_PROPERTY_FAULT_TRACE=ON`): records bounded property/call faults with function and line. | — |
 | `capture-getter-fastpath` | A trivial closure getter returns its captured value without an interpreter frame. | — |
@@ -139,6 +139,7 @@ suites. `quickjs-oom` stands for `tilefinch-quickjs-oom-tests`, whose
 | `compact-function-def` / `compact-function-bytecode` | Tighter `JSFunctionDef` and `JSFunctionBytecode` field packing to reduce compile-time and retained JS RAM. | `tilefinch-quickjs-lazy-function-tests` |
 | `esm-array-destructuring-export` | Registers module export entries for leaf bindings in `export const [a, b] = ...`. | `tilefinch-module-bytecode-tests` |
 | `closure-var-hash` | Incremental transient compile-time hash table on `JSFunctionDef::closure_var` (`closure_var_count >= 32`) for O(1) `resolve_scope_var` (direct-eval scope) and `find_closure_var` (module exports) lookups; freed on function creation/teardown. Dynamic `with`/`eval` scopes use the linear scan, and so does a function whose table allocation was refused: the table is allocated without throwing, so a refusal leaves no pending exception and no out-of-memory count, and is not retried for that function. | `tilefinch-dom-bridge-call-tests`, `quickjs-oom` |
+| `regexp-legacy-statics` | `RegExp.$1`-`$9`, `lastMatch`, `lastParen`, `leftContext`, `rightContext`, `input` and their short names. A match keeps two references; reading a property runs it again. | `tilefinch-dom-intrinsics-tests` |
 | `swar-line-col` | 8-byte SWAR pure-ASCII fast path in `get_line_col` and `get_line_col_cached` backward scans for minified single-line bundles. | `tilefinch-dom-bridge-call-tests` |
 
 ## Code compiled for size

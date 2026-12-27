@@ -68,11 +68,10 @@ static const char *page_dialog_argument(JSContext *context,
     return bytes;
 }
 
-static JSValue page_dialog_default(JSContext *context, PageDialogKind kind)
+static JSValue page_dialog_default(PageDialogKind kind)
 {
     if (kind == PAGE_DIALOG_CONFIRM) return JS_FALSE;
     if (kind == PAGE_DIALOG_PROMPT) return JS_NULL;
-    (void) context;
     return JS_UNDEFINED;
 }
 
@@ -154,7 +153,7 @@ static JSValue js_window_page_dialog(JSContext *context,
                                     + 2u * PAGE_DIALOG_PROMPT_BYTES);
         if (buffers == NULL) verdict = PAGE_DIALOG_DENIED_UNAVAILABLE;
     }
-    JSValue result = page_dialog_default(context, kind);
+    JSValue result = page_dialog_default(kind);
     if (verdict == PAGE_DIALOG_ADMITTED) {
         char *shown_message = buffers;
         char *shown_default = buffers + PAGE_DIALOG_MESSAGE_BYTES;

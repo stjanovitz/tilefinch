@@ -285,6 +285,13 @@ of scrolling as a whole. When the page itself cannot move any further, L and
 R and the analog stick scroll the box that fills most of the screen. To
 scroll a smaller box, point the cursor at it first.
 
+### Menus that open under the pointer
+
+Some pages open a menu when a mouse is over it. Rest the cursor on the menu's
+name for a moment to open it, then move to an entry and press X. If the name
+is not a link to another page, pressing X on it opens the menu too. A press
+elsewhere on the page closes it.
+
 ### While a page loads
 
 A page appears while it is still loading, as soon as its first screen has
@@ -1038,7 +1045,8 @@ scripts build takes time on top):
   it blank or without links, **Basic view fallback** takes over as usual. If
   the scripts run out of memory and wipe the page as they fail, Tilefinch
   puts back the page the site sent, stops its scripts and says **PAGE
-  SCRIPTS STOPPED: NOT ENOUGH MEMORY**.
+  SCRIPTS STOPPED: NOT ENOUGH MEMORY**. If the text and links still work,
+  you can keep reading in normal view or choose Basic view yourself.
 - **The page is an empty shell for an app**, as some social sites send when
   you are logged out. Basic view cannot help there, so Tilefinch asks first,
   with the script's size and an estimate of how long it takes to start.

@@ -197,6 +197,13 @@ static YoutubePageDataStatus youtube_page_data_decode_string(
         }
         if (at >= end) return YOUTUBE_PAGE_DATA_FAILED;
         char escape = *at++;
+        /* Quotation marks dominate escapes on mobile JSON pages. */
+        if (escape == 'x' && end - at >= 2 && at[0] == '2' && at[1] == '2') {
+            if (*used >= capacity - 1u) return YOUTUBE_PAGE_DATA_FAILED;
+            output[(*used)++] = '"';
+            at += 2;
+            continue;
+        }
         char simple = '\0';
         if (escape == 'n') simple = '\n';
         else if (escape == 'r') simple = '\r';

@@ -307,6 +307,10 @@ int main(void)
         /* This realm has no layout, so no box is authoritative. */
         {"geometry",
          "document.getElementById('p').getBoundingClientRect().width"},
+        /* The CSSOM text of a shorthand, which plain values do without. */
+        {"style-values",
+         "(s=>{s.color='red';s.width='1px';s.margin='1px 2px';"
+         "return s.margin})(document.createElement('p').style)"},
         {"validation",
          "document.createElement('input').validity.valid"},
         {"detached-doc",
@@ -443,6 +447,34 @@ int main(void)
                            "undefined|ok|undefined:undefined") == 0);
         script_runtime_destroy(runtime);
     }
+    document_destroy(&document);
+    /* A long article's IDs stay reachable as globals. Account only for
+       the JS realm: the accessor pair can share all but the name. */
+    static char article[48u * KIB];
+    size_t length = 0;
+    for (unsigned i = 0; i < 2048; i++) {
+        int size = snprintf(article + length, sizeof(article) - length,
+                            "<i id=part%u></i>", i);
+        CHECK(size > 0 && (size_t) size < sizeof(article) - length);
+        length += (size_t) size;
+    }
+    CHECK(document_parse(&document, &budget, article, length, 4096u));
+    runtime = script_runtime_create_configured(
+        &document, &budget, FOOTPRINT_REALM_BYTES, 8000,
+        "https://footprint.test/", &options, &result);
+    CHECK(runtime != NULL && result.success);
+    size_t named = used_bytes(runtime);
+    printf("footprint: 2048 named elements resident=%zu\n", named);
+    CHECK(script_runtime_evaluate_diagnostic(runtime,
+        "(()=>{const node=document.getElementById('part2047');"
+        "if(!node || part2047!==node || !('part2047' in window))return;"
+        "window.part2047=42;if(part2047!==42)return;"
+        "delete window.part2047;if(window.part2047!==node)return;"
+        "node.remove();if(window.part2047===undefined)pocSummary='names-ok'})()",
+        "<named>", &result));
+    CHECK(strcmp(result.summary, "names-ok") == 0);
+    CHECK(named <= resident + 2048u * 448u);
+    script_runtime_destroy(runtime);
     document_destroy(&document);
     CHECK(budget_uninstall_lexbor(&budget));
     CHECK(budget.current == 0);

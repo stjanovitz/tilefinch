@@ -609,9 +609,9 @@ bool Browser::key(QKeyEvent *event)
 {
     const bool shift = event->modifiers().testFlag(Qt::ShiftModifier);
     if (event->matches(QKeySequence::Copy)) {
-        char text[TILEFINCH_FIELD_BYTE_LIMIT + 1];
-        if (tilefinch_view_copy_selection(view, text, sizeof(text)))
-            QApplication::clipboard()->setText(QString::fromUtf8(text));
+        QByteArray text(TILEFINCH_FIELD_BYTE_LIMIT + 1, Qt::Uninitialized);
+        if (tilefinch_view_copy_selection(view, text.data(), text.size()))
+            QApplication::clipboard()->setText(QString::fromUtf8(text.constData()));
         return true;
     }
     if (event->matches(QKeySequence::SelectAll))

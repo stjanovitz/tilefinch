@@ -89,12 +89,23 @@ not load another tab's history or maintain an independent URL stack.
 refer to that window. Replacing an entry preserves its key; the replacement
 has its own ID. Navigation entry state is independent of `history.state`.
 
+`history.back()`, `forward()` and `go()` reach entries of other documents too.
+The page learns that such an entry exists, never its address: it asks for a
+step, and the owner that loads script navigations resolves it against the
+native cursor. The load then runs like the Back button's, so the page left
+behind is not the referrer. `history.state` outlives its realm: before a
+document goes, the encoded state of its entries (within the frame message
+limits, and while memory allows) moves to the native entries, and a reload or
+return to the same address hands it to the new realm before its first script.
+
 Script requests (`navigate`, `reload`, `back`, `forward`) return separate
 `committed` and `finished` promises. A same-document commit changes the
 current entry before waiting for any intercepted handlers. A failed handler
 does not rewind the committed URL. The module dispatches `navigate`,
 `currententrychange`, `navigatesuccess`, `navigateerror`, and entry
-`dispose` events. A device traversal already committed by the engine is an
+`dispose` events. A form submission into the page's own window and a link with
+`download` fire `navigate` too, with `formData` (POST) or `downloadRequest`; the
+page may refuse or intercept them. A device traversal already committed by the engine is an
 observation, not another cancelable navigation. An ordinary cross-document
 request goes to the browser loader; the outgoing realm does not fabricate
 an entry or a success for the incoming page. This is not a persisted
@@ -171,10 +182,12 @@ history entry as the HTML Standard's history handling says.
   navigation that starts, whichever it is, and only that navigation's load or
   direct commit (a site adapter's page) uses it.
 - `location.assign()`, assigning `location.href` or a URL part, and following
-  a link push a new entry.
+  a link push a new entry. Assigning the address already shown replaces the
+  entry, as `replace()` does, and the new document starts at the top.
 - `location.reload()` and a fragment-only `replace()` keep the entry they are
   on, and `history.replaceState()` renames the current entry in place without
-  loading anything.
+  loading anything. A reloaded document takes the entry's scroll position; its
+  first focus does not move the reader.
 
 History entries record which ones share a document in RAM. Back and Forward
 reuse the live page only for entries in that group; similar URLs alone do

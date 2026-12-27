@@ -450,11 +450,6 @@
       }
       return floodRead >= floodWrite;
     }
-    function flood(start, refused, retainParents, refusedSecond = -1) {
-      beginFlood(start, refused, retainParents, refusedSecond);
-      while (!stepFlood()) {}
-      return floodWrite;
-    }
     function lineClear(first, last) {
       let x = first & 31, z = first >> 5;
       const endX = last & 31, endZ = last >> 5;

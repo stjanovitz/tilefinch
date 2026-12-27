@@ -192,6 +192,11 @@ identical captured responses and an explicit emulator clock for A/Bs.
 Require one Down response (focus, or accepted completion-time scroll) and two
 focus-right receiver receipts, not merely a clean exit.
 
+For the [PSP responsiveness census](../RELEASE_PROCESS.md#psp-responsiveness-census),
+the optional first line `no-focus-hashes` suppresses only the completed and
+settled focus-frame hashes. It consumes no controller frame. Other scripts
+still produce the hashes. Do not use timing-only logs to establish pixel parity.
+
 ### wikipedia-native-priority-live
 
 `wikipedia-native-priority-live.txt` exercises Select, Settings navigation,

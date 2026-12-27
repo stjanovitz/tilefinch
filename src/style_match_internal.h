@@ -15,6 +15,7 @@
 #include "style_values_internal.h"
 
 #define STYLE_SELECTOR_CHUNK_MIN_BYTES 1024u
+/* Also the longest selector, with its end. */
 #define STYLE_SELECTOR_CHUNK_MAX_BYTES (16u * 1024u)
 
 bool stylesheet_extend_selector_program(
@@ -192,8 +193,11 @@ bool style_selector_identity_tokens(const char *text, size_t length,
 #define STYLE_ATTRIBUTE_TEST_EXACT 1u
 #define STYLE_ATTRIBUTE_TEST_WORD 2u
 #define STYLE_ATTRIBUTE_TEST_CASELESS 8u
+/* One whose value HTML compares without regard to case. */
+#define STYLE_ATTRIBUTE_TEST_HTML_CASELESS 16u
 bool style_attribute_identity_test_parse(const char *text, size_t length,
-                                         unsigned *form, char *wanted,
+                                         unsigned *form, char *scratch,
+                                         const char **wanted,
                                          size_t *wanted_length);
 bool style_attribute_identity_test_matches(unsigned form,
                                            const char *wanted,
@@ -250,9 +254,13 @@ typedef enum {
    selector compiler. */
 typedef enum {
     STYLE_PSEUDO_UNKNOWN,
-    STYLE_PSEUDO_INTERACTIVE,
+    STYLE_PSEUDO_VISITED, /* never matches, for privacy */
+    STYLE_PSEUDO_HOVER,
+    STYLE_PSEUDO_ACTIVE,
     STYLE_PSEUDO_FOCUS,
+    STYLE_PSEUDO_FOCUS_VISIBLE,
     STYLE_PSEUDO_FOCUS_WITHIN,
+    STYLE_PSEUDO_TARGET,
     STYLE_PSEUDO_FULLSCREEN,
     STYLE_PSEUDO_ROOT,
     STYLE_PSEUDO_SCOPE,
@@ -283,14 +291,47 @@ typedef enum {
     /* :host as the matcher sees it: an element hosting a shadow tree. Which
        tree's rules may use it is decided by style_shadow_scope_admits. */
     STYLE_PSEUDO_HOST,
+    /* :-tf-slot(P), what is left of P::slotted(X)
+       (style_shadow_selector_rewrite): the slot the element is assigned to
+       matches P. */
+    STYLE_PSEUDO_SLOT,
+    /* :-tf-part(a b), what is left of P::part(a b): an element of a shadow
+       tree. style_part_rule_admits judges its names and its host. */
+    STYLE_PSEUDO_PART,
+    /* :state(x): a state its ElementInternals holds. */
+    STYLE_PSEUDO_STATE,
+    /* What a control holds (state_pseudo_matches). */
+    STYLE_PSEUDO_PLACEHOLDER_SHOWN,
+    STYLE_PSEUDO_READ_WRITE,
+    STYLE_PSEUDO_READ_ONLY,
+    STYLE_PSEUDO_VALID,
+    STYLE_PSEUDO_INVALID,
+    STYLE_PSEUDO_USER_VALID, /* once the user or a submission touched it */
+    STYLE_PSEUDO_USER_INVALID,
+    STYLE_PSEUDO_IN_RANGE,
+    STYLE_PSEUDO_OUT_OF_RANGE,
+    STYLE_PSEUDO_DEFAULT,
+    STYLE_PSEUDO_INDETERMINATE,
+    STYLE_PSEUDO_LANG,
+    STYLE_PSEUDO_DIR,
 } StylePseudoKind;
 
 StylePseudoKind style_pseudo_kind(const char *text, size_t length);
+/* What a selector asks of states: a pseudo-class nothing satisfies, outside
+   any function; :hover or :active anywhere; and one of those two outside any
+   function, where the selector needs it to match. */
+#define STYLE_SELECTOR_NEVER_MATCHES 1u
+#define STYLE_SELECTOR_POINTER 2u
+#define STYLE_SELECTOR_POINTER_DIRECT 4u
+unsigned style_selector_state_pseudos(const char *selector, size_t length);
 bool style_selector_has_direct_never_match_pseudo(const char *selector,
                                                   size_t length);
 
 #define STYLE_SELECTOR_PROGRAM_DEPTH_LIMIT 32u
 #define STYLE_SELECTOR_IDENTIFIER_CAPACITY 192u
+/* How deep functional pseudo-classes nest, `:is(:is(...))`: each level
+   takes stack. */
+#define STYLE_SELECTOR_FUNCTION_DEPTH 32u
 
 struct StyleSelectorInstruction {
     uint16_t text_offset;
@@ -493,6 +534,16 @@ static inline bool style_ancestor_filter_missing(StyleAncestorFilter req,
     return false;
 }
 
+/* Opening quote, '[' or '(' at start. An unterminated block consumes the
+   rest of the slice. Callers that require a close test its index directly. */
+size_t style_selector_block_close(const char *text, size_t length, size_t start);
+static inline size_t style_selector_skip_block(const char *text, size_t length,
+                                               size_t start)
+{
+    size_t close = style_selector_block_close(text, length, start);
+    return close + (close < length);
+}
+
 /* End of the selector-list option starting at `start`: the next
    top-level comma outside quotes, parentheses and brackets, or `length`. */
 size_t style_selector_list_option_end(const char *text, size_t length,
@@ -523,9 +574,11 @@ bool style_register_container_query(Stylesheet *sheet,
                                     const char *prelude, size_t length,
                                     uint8_t parent_query,
                                     uint8_t *query_id);
+/* A generated box may be answered by its own element. */
 bool style_container_query_matches(const Stylesheet *sheet, uint8_t query,
-                                   lxb_dom_node_t *node);
+                                   lxb_dom_node_t *node, unsigned pseudo);
 bool stylesheet_prepare_focus_rule_index(Stylesheet *sheet);
+bool stylesheet_prepare_pointer_rule_index(Stylesheet *sheet);
 bool stylesheet_prepare_has_rule_index(Stylesheet *sheet);
 /* The sheet's classified :has() rules (style_has_invalidation.c). */
 void style_has_plan_destroy(Stylesheet *sheet);
@@ -547,6 +600,10 @@ typedef struct {
     /* Whether the element is inside a shadow tree, found on first need. */
     bool shadow_tree_known;
     bool in_shadow_tree;
+    /* The element's inherited `lang`, found on first need. */
+    bool language_known;
+    const char *language;
+    size_t language_length;
 } StyleMatchSubject;
 
 void style_match_subject_prepare(lxb_dom_node_t *node,
@@ -651,45 +708,50 @@ static inline bool style_subject_key_matches(const Stylesheet *sheet,
 void style_class_tokens_scope_begin(const Stylesheet *sheet);
 void style_class_tokens_scope_end(const Stylesheet *sheet);
 
-#define STYLE_CONTAINER_QUERY_LIMIT 63u
-#define STYLE_CONTAINER_NAME_LIMIT 32u
-#define STYLE_CONTAINER_QUERY_TEXT_CAPACITY 128u
-#define STYLE_CONTAINER_NAME_CAPACITY 48u
-#define STYLE_CONTAINER_WALK_LIMIT 64u
+/* A rule holds its query's id in eight bits. */
+#define STYLE_CONTAINER_QUERY_LIMIT 255u
+#define STYLE_CONTAINER_NAME_LIST_LIMIT 255u
+#define STYLE_CONTAINER_WALK_LIMIT 1024u
 
+/* The text lives in the sheet's text store. */
 typedef struct {
-    char condition[STYLE_CONTAINER_QUERY_TEXT_CAPACITY];
-    uint32_t name_bit;
+    const char *name;
+    const char *condition;
+    uint16_t name_length;
+    uint16_t condition_length;
     uint8_t parent;
-    uint8_t condition_length;
-    uint8_t needs_inline_size;
-    uint8_t needs_block_size;
+    bool needs_inline_size;
+    bool needs_block_size;
+    /* It, or a query around it, holds style(). */
+    bool reads_style;
 } StyleContainerQuery;
 
 struct StyleConditionalQueries {
-    StyleContainerQuery queries[STYLE_CONTAINER_QUERY_LIMIT];
-    char names[STYLE_CONTAINER_NAME_LIMIT][STYLE_CONTAINER_NAME_CAPACITY];
+    StyleContainerQuery *queries;
+    /* The container-name lists that containers use, each once. */
+    const char **name_lists;
     uint8_t query_count;
-    uint8_t name_count;
+    uint8_t query_capacity;
+    uint8_t name_list_count;
+    uint8_t name_list_capacity;
 };
 
 typedef struct StyleContainerState {
     lxb_dom_node_t *node;
-    uint32_t name_bits;
+    /* One-based in name_lists; 0 when no query names this container. */
+    uint32_t name_list;
     int content_width;
     int content_height;
-    /* Container conditions answered against this geometry, by query id
-       (bit id - 1): a condition depends only on the selected container's
-       size and the sheet's fixed viewport, so each is evaluated once per
-       stored state, not once per element. A store that changes the state
-       starts both masks over. */
+    /* Size conditions answered against this geometry, by query id
+       (bit id - 1) for the first 64: such a condition depends only on the
+       selected container's size and the sheet's fixed viewport, so each is
+       evaluated once per stored state, not once per element. A store that
+       changes the state starts both masks over. */
     uint64_t conditions_evaluated;
     uint64_t conditions_matched;
     uint8_t type;
     bool occupied;
 } StyleContainerState;
-_Static_assert(STYLE_CONTAINER_QUERY_LIMIT <= 64u,
-               "query ids must fit the per-container condition masks");
 
 typedef struct StyleContainerLogEntry {
     lxb_dom_node_t *node;
@@ -723,8 +785,10 @@ enum {
    :focus-within. Focus probes never write it: they set the matcher's
    focus override below. */
 #define STYLE_FOCUS_MARKER "data-tilefinch-focus"
-#define STYLE_RELATIVE_SELECTOR_VISIT_LIMIT 4096u
-#define STYLE_RELATIVE_SELECTOR_DEPTH_LIMIT 64u
+/* Marks the element the address's fragment names, for :target. */
+#define STYLE_TARGET_MARKER "data-tilefinch-target"
+/* What :state() reads: the ElementInternals.states of the element. */
+#define STYLE_STATE_MARKER "data-tilefinch-state"
 
 /* A focus probe's answer to "is `node` focused?": while `node` is set, the
    matcher reads `focused` for that element's focus marker instead of the
@@ -738,8 +802,17 @@ typedef struct {
     const lxb_dom_node_t *peer; /* when set: always in the opposite state */
 } StyleFocusOverride;
 StyleFocusOverride style_focus_override_swap(StyleFocusOverride next);
+/* Whether a probe is asking for styles as if the focus were elsewhere. */
+bool style_focus_overridden(void);
+/* Records whether `node` takes focus from a pointer press, which
+   :focus-visible leaves out. The record outlives the focus, so a probe of
+   the element that lost it still reads the look it had. */
+void style_focus_set_by_press(const lxb_dom_node_t *node, bool pressed);
+bool style_focus_by_press(const lxb_dom_node_t *node);
 /* Whether `node` carries the focus marker, as the matcher sees it. */
 bool style_node_has_focus_marker(lxb_dom_node_t *node);
+/* By itself or by a fieldset, optgroup or select around it. */
+bool style_node_effectively_disabled(lxb_dom_node_t *node);
 
 /* Every attribute a supported state pseudo-class reads (simple_pseudo_matches
    in style_match.c), paired with text that finds the pseudo-class in a
@@ -752,37 +825,6 @@ typedef struct {
 } StylePseudoAttribute;
 extern const StylePseudoAttribute style_pseudo_attributes[];
 extern const size_t style_pseudo_attribute_count;
-
-/* Ordinary selectors fit ten offset bits; the 63 one-based @container ids
-   fit the remaining six. Keep this packed field and the PSP rule size. */
-#define STYLE_RULE_COMPOUND_OFFSET_MASK UINT16_C(0x03ff)
-#define STYLE_RULE_CONTAINER_QUERY_SHIFT 10u
-_Static_assert(STYLE_SELECTOR_TEXT_CAPACITY
-                   <= STYLE_RULE_COMPOUND_OFFSET_MASK + 1u
-               && STYLE_CONTAINER_QUERY_LIMIT
-                   <= (UINT16_MAX >> STYLE_RULE_CONTAINER_QUERY_SHIFT),
-               "selector offsets and container ids must fit the rule field");
-
-static inline uint8_t style_rule_container_query(const StyleRule *rule)
-{
-    return rule == NULL ? 0 : (uint8_t) (
-        rule->rightmost_compound_offset >> STYLE_RULE_CONTAINER_QUERY_SHIFT);
-}
-
-static inline size_t style_rule_rightmost_compound(const StyleRule *rule)
-{
-    return rule == NULL ? 0
-        : rule->rightmost_compound_offset & STYLE_RULE_COMPOUND_OFFSET_MASK;
-}
-
-static inline void style_rule_set_container_query(StyleRule *rule,
-                                                  uint8_t query)
-{
-    if (rule == NULL) return;
-    rule->rightmost_compound_offset = (uint16_t) (
-        (rule->rightmost_compound_offset & STYLE_RULE_COMPOUND_OFFSET_MASK)
-        | ((uint16_t) query << STYLE_RULE_CONTAINER_QUERY_SHIFT));
-}
 
 /* Whether the character at `at` is part of an escape: behind a backslash, or
    the space that ends a numeric one ("\31 a"). */
@@ -802,13 +844,26 @@ bool style_selector_escaped(const char *text, size_t at);
    right; matching it walks up to whichever comes first. */
 #define STYLE_SCOPE_LIMIT_MARK ":not(*):not(*):not(*),"
 
-static inline bool style_selector_last_combinator(
+inline bool style_selector_last_combinator(
     const char *text, size_t length, size_t *split, char *combinator)
 {
     int square = 0;
     int round = 0;
     for (size_t i = length; i != 0; i--) {
-        char value = text[i - 1];
+        unsigned char value = (unsigned char) text[i - 1];
+        /* Skip common name bytes before checking punctuation and escapes. */
+        if ((value >= 'a' && value <= 'z')
+            || (value >= '-' && value <= ':')) continue;
+        if (value == '"' || value == '\'') {
+            if (style_selector_escaped(text, i - 1)) continue;
+            while (--i != 0 && (text[i - 1] != value
+                   || style_selector_escaped(text, i - 1))) {}
+            if (i == 0) return false;
+            continue;
+        }
+        if ((value == ']' || value == '[' || value == ')' || value == '(')
+            && i > 1 && text[i - 2] == '\\'
+            && style_selector_escaped(text, i - 1)) continue;
         if (value == ']') square++;
         else if (value == '[' && square > 0) square--;
         else if (value == ')') round++;
@@ -906,7 +961,7 @@ static inline bool rule_matches(const Stylesheet *sheet, size_t rule_index,
 {
     return rule_fast_matches(sheet, rule, subject)
            && style_container_query_matches(
-               sheet, style_rule_container_query(rule), node)
+               sheet, rule->container_query, node, rule->pseudo)
            && style_rule_selector_matches_subject(
                sheet, rule_index, node, subject);
 }

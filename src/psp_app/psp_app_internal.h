@@ -1519,6 +1519,7 @@ bool psp_input_script_begin(
     const TilefinchInstallPaths *install_paths, const char *argv0,
     const char *name);
 bool psp_input_script_running(void);
+bool psp_input_script_focus_hashes(void);
 unsigned psp_input_script_step_now(const char **kind);
 bool psp_input_script_report_pending(void);
 void psp_input_script_interrupt_by_user(void);

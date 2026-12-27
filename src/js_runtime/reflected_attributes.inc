@@ -14,13 +14,13 @@
    An accessor pair costs about 700 bytes of page heap on the desktop build
    (measured 2026-11-15: 43 members, 29.7 KiB), paid by every realm that
    installs it, so the table holds the members pages and fingerprint scripts
-   read, not every obsolete presentational attribute (body.bgColor,
-   font.face, table.cellPadding and the like stay undefined). The ARIA
+   read. The obsolete presentational attributes (body.bgColor, font.face,
+   table.cellPadding and the like) and the numbers of rarer elements are
+   compat.js's, which adds them with the first element of a kind. The ARIA
    members, most of that cost, are installed only on the sites
    site_identity_aria_reflection_site() names, with dom.js's
    element-reference attributes (reflect_install_aria_element_references),
-   except role, ariaAtomic and ariaLive, which every site has had since
-   before the ARIA set was added (v0.1.50). */
+   except the ones pages commonly set (the RV rows). */
 
 enum {
     REFLECT_STRING,
@@ -32,9 +32,10 @@ enum {
     REFLECT_LONG,              /* default in value */
     REFLECT_UNSIGNED,          /* default in value */
     REFLECT_POSITIVE,          /* limited to only positive numbers */
+    REFLECT_POSITIVE_FALLBACK, /* likewise, but zero writes the default */
     REFLECT_CLAMPED,           /* clamp range in keywords, default in value */
     REFLECT_ENUMERATED,        /* keyword set in keywords */
-    REFLECT_TEXT_CONTENT       /* a.text */
+    REFLECT_TEXT_CONTENT       /* a.text, title.text */
 };
 
 enum {
@@ -210,9 +211,9 @@ static const ReflectedAttribute reflected_attributes[] = {
     RI("HTMLSelectElement", "size", "size", REFLECT_UNSIGNED, 0),
 
     RS("HTMLTextAreaElement", "autocomplete", "autocomplete"),
-    RI("HTMLTextAreaElement", "cols", "cols", REFLECT_POSITIVE, 20),
+    RI("HTMLTextAreaElement", "cols", "cols", REFLECT_POSITIVE_FALLBACK, 20),
     RS("HTMLTextAreaElement", "dirName", "dirname"),
-    RI("HTMLTextAreaElement", "rows", "rows", REFLECT_POSITIVE, 2),
+    RI("HTMLTextAreaElement", "rows", "rows", REFLECT_POSITIVE_FALLBACK, 2),
     RS("HTMLTextAreaElement", "wrap", "wrap"),
 
     RC("HTMLTableCellElement", "colSpan", "colspan", 0, 1),
@@ -226,6 +227,7 @@ static const ReflectedAttribute reflected_attributes[] = {
     RB("HTMLOListElement", "reversed", "reversed"),
     RI("HTMLOListElement", "start", "start", REFLECT_LONG, 1),
     RS("HTMLStyleElement", "media", "media"),
+    R_("HTMLTitleElement", "text", "", REFLECT_TEXT_CONTENT),
 
     RE("HTMLTrackElement", "kind", "kind", TRACK_KIND),
     RS("HTMLTrackElement", "srclang", "srclang"),
@@ -248,20 +250,20 @@ static const ReflectedAttribute reflected_attributes[] = {
     RA("ariaBrailleLabel", "aria-braillelabel"),
     RA("ariaBrailleRoleDescription", "aria-brailleroledescription"),
     RA("ariaBusy", "aria-busy"),
-    RA("ariaChecked", "aria-checked"),
+    RV("ariaChecked", "aria-checked"),
     RA("ariaColCount", "aria-colcount"),
     RA("ariaColIndex", "aria-colindex"),
     RA("ariaColIndexText", "aria-colindextext"),
     RA("ariaColSpan", "aria-colspan"),
-    RA("ariaCurrent", "aria-current"),
+    RV("ariaCurrent", "aria-current"),
     RA("ariaDescription", "aria-description"),
-    RA("ariaDisabled", "aria-disabled"),
-    RA("ariaExpanded", "aria-expanded"),
+    RV("ariaDisabled", "aria-disabled"),
+    RV("ariaExpanded", "aria-expanded"),
     RA("ariaHasPopup", "aria-haspopup"),
-    RA("ariaHidden", "aria-hidden"),
+    RV("ariaHidden", "aria-hidden"),
     RA("ariaInvalid", "aria-invalid"),
     RA("ariaKeyShortcuts", "aria-keyshortcuts"),
-    RA("ariaLabel", "aria-label"),
+    RV("ariaLabel", "aria-label"),
     RA("ariaLevel", "aria-level"),
     RV("ariaLive", "aria-live"),
     RA("ariaModal", "aria-modal"),
@@ -270,7 +272,7 @@ static const ReflectedAttribute reflected_attributes[] = {
     RA("ariaOrientation", "aria-orientation"),
     RA("ariaPlaceholder", "aria-placeholder"),
     RA("ariaPosInSet", "aria-posinset"),
-    RA("ariaPressed", "aria-pressed"),
+    RV("ariaPressed", "aria-pressed"),
     RA("ariaReadOnly", "aria-readonly"),
     RA("ariaRelevant", "aria-relevant"),
     RA("ariaRequired", "aria-required"),
@@ -279,7 +281,7 @@ static const ReflectedAttribute reflected_attributes[] = {
     RA("ariaRowIndex", "aria-rowindex"),
     RA("ariaRowIndexText", "aria-rowindextext"),
     RA("ariaRowSpan", "aria-rowspan"),
-    RA("ariaSelected", "aria-selected"),
+    RV("ariaSelected", "aria-selected"),
     RA("ariaSetSize", "aria-setsize"),
     RA("ariaSort", "aria-sort"),
     RA("ariaValueMax", "aria-valuemax"),
@@ -481,15 +483,16 @@ static JSValue js_reflect_get(JSContext *context, JSValueConst this_value,
         break;
     case REFLECT_UNSIGNED:
     case REFLECT_POSITIVE:
+    case REFLECT_POSITIVE_FALLBACK:
         parsed = reflect_integer_value(context, value, &number);
-        if (!parsed || number < (entry->kind == REFLECT_POSITIVE ? 1 : 0)
+        if (!parsed || number < (entry->kind == REFLECT_UNSIGNED ? 0 : 1)
             || number > INT32_MAX) number = entry->value;
         result = JS_NewUint32(context, (uint32_t) number);
         break;
     case REFLECT_CLAMPED: {
         const int32_t *range = reflect_clamp_ranges[entry->keywords];
         parsed = reflect_integer_value(context, value, &number);
-        if (!parsed) number = entry->value;
+        if (!parsed || number < 0) number = entry->value;
         else if (number < range[0]) number = range[0];
         else if (number > range[1]) number = range[1];
         result = JS_NewUint32(context, (uint32_t) number);
@@ -552,6 +555,7 @@ static JSValue js_reflect_set(JSContext *context, JSValueConst this_value,
     }
     case REFLECT_UNSIGNED:
     case REFLECT_POSITIVE:
+    case REFLECT_POSITIVE_FALLBACK:
     case REFLECT_CLAMPED: {
         uint32_t number = 0;
         if (JS_ToUint32(context, &number, value) < 0) return JS_EXCEPTION;
@@ -567,7 +571,9 @@ static JSValue js_reflect_set(JSContext *context, JSValueConst this_value,
             JS_FreeValue(context, arguments[1]);
             return JS_IsException(error) ? error : JS_Throw(context, error);
         }
-        if (number > INT32_MAX) number = (uint32_t) entry->value;
+        if (number > INT32_MAX
+            || (number == 0 && entry->kind == REFLECT_POSITIVE_FALLBACK))
+            number = (uint32_t) entry->value;
         return reflect_write(context, host, this_value, entry,
                              JS_ToString(context,
                                          JS_NewUint32(context, number)));

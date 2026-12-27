@@ -1,22 +1,5 @@
 #define NAVIGATION_RUNTIME_JS_HEAP (2 * MIB + 256 * 1024u)
 
-static void script_frontier_probe(void *opaque, size_t script_index,
-                                  bool active)
-{
-    ScriptFrontierProbe *probe = opaque;
-    if (probe == NULL) return;
-    if (!active) {
-        probe->final_calls++;
-        probe->final_index = script_index;
-        return;
-    }
-    if (probe->active_calls < sizeof(probe->indices)
-                              / sizeof(probe->indices[0])) {
-        probe->indices[probe->active_calls] = script_index;
-    }
-    probe->active_calls++;
-}
-
 /* window.name is the tab's browsing context name: a same-site document
    that replaces the one that set it reads it, a document of another site
    starts with an empty name (HTML clears it on a cross-site top-level
@@ -258,13 +241,13 @@ static bool test_canvas_oversized_dimensions_are_bounded(void)
     return ok && clean;
 }
 
-static bool test_canvas_surface_count_is_bounded(void)
+static bool test_many_canvases_are_all_shown(void)
 {
     static const char html[] =
-        "<!doctype html><body>"
-        "<canvas></canvas><canvas></canvas><canvas></canvas>"
-        "<canvas></canvas><canvas></canvas><script>"
-        "for(const canvas of document.querySelectorAll('canvas')){"
+        "<!doctype html><body><script>"
+        "for(let i=0;i<40;i++){"
+        "const canvas=document.body.appendChild("
+        "document.createElement('canvas'));"
         "canvas.width=8;canvas.height=8;"
         "const context=canvas.getContext('2d');"
         "context.fillStyle='#123456';context.fillRect(0,0,8,8)}"
@@ -275,7 +258,7 @@ static bool test_canvas_surface_count_is_bounded(void)
     NavigationSession navigation = {0};
     bool ready = installed && navigation_init(&navigation, &budget, 4);
     if (ready) {
-        /* This exercises the surface-count policy, not the minimum viable JS
+        /* This exercises the byte policy, not the minimum viable JS
            heap. Leave bounded headroom for the lazily installed Canvas API;
            backing arrays are still charged to the 16 MiB page budget. */
         navigation_enable_scripts(&navigation, 3 * MIB, 1000);
@@ -290,9 +273,9 @@ static bool test_canvas_surface_count_is_bounded(void)
     for (size_t i = 0; committed && i < navigation.page.images.count; i++) {
         if (navigation.page.images.items[i].is_canvas) canvas_count++;
     }
-    bool ok = committed && navigation.page.images.count == 4u
-        && canvas_count == 4u
-        && navigation.page.images.stats.decoded_bytes == 4u * 8u * 8u * 4u;
+    bool ok = committed && navigation.page.images.count == 40u
+        && canvas_count == 40u
+        && navigation.page.images.stats.decoded_bytes == 40u * 8u * 8u * 4u;
     if (!ok) {
         fprintf(stderr,
                 "canvas quota ready=%d committed=%d images=%zu canvases=%zu "
@@ -402,6 +385,25 @@ static bool test_image_load_tasks_case(bool deferred)
             "!document.getElementById('source').classList.contains('loading')"
             "?'loaded':'failed:'+loads+':'+valid", "<image-after-task>", &result)
         && strcmp(result.summary, "loaded") == 0;
+    if (ok && deferred) {
+        /* Stopping a ranked queue drops all indexes, not pixels already
+           decoded for its next publication. A second Stop is harmless. */
+        NavigationPage *page = &navigation.page;
+        if (page->deferred_image_targets != NULL || !page->images.count) ok = false;
+        if (ok) page->deferred_image_targets = budget_calloc_category(
+            &budget, BUDGET_CATEGORY_RESOURCE, 1, sizeof(ImagePriorityTarget));
+        ok = ok && page->deferred_image_targets != NULL;
+        page->deferred_image_count = page->deferred_image_eligible_end = 1;
+        page->deferred_image_rank_valid = true;
+        page->deferred_image_publication_age = 1;
+        page->image_continuation_pending = true;
+        navigation_cancel_network_work(&navigation, "stop");
+        navigation_cancel_network_work(&navigation, "stop");
+        ok = ok && !page->deferred_image_targets && !page->deferred_image_count
+            && !page->deferred_image_rank_valid && !page->deferred_image_eligible_end
+            && !page->image_continuation_pending && !page->deferred_image_publication_age
+            && page->visual_image_publication_pending && page->images.count != 0;
+    }
     /* Reattaching the same pixels during a relayout must not re-fire load. */
     if (ok) ok = navigation_relayout(&navigation)
         && navigation_advance_runtime(&navigation, 0, 4)

@@ -56,8 +56,6 @@ STATUS_CALLS = (
     ("language_abort", 1),
     # Labels, hints and second lines the painter translates directly.
     ("tilefinch_ui_text", 0), ("tilefinch_ui_logical_text", 0),
-    # A reworded hint and the earlier wording a catalog may still carry.
-    ("ui_text_or_legacy", 0), ("ui_text_or_legacy", 1),
     # A setting's reloading, saved and reload-failed notices.
     ("psp_app_reload_after_setting", 2), ("psp_app_reload_after_setting", 3),
     ("psp_app_reload_after_setting", 4),
@@ -191,20 +189,31 @@ def split_arguments(arguments):
 def shipping_text(source):
     """Blank the lines a shipping build does not compile."""
     def evaluate(expression):
-        expression = re.sub(
-            r"defined\s*\(\s*(\w+)\s*\)|defined\s+(\w+)",
+        expanded = re.sub(
+            r"\bdefined\s*\(\s*(\w+)\s*\)|\bdefined\s+(\w+)",
             lambda m: "1" if (m.group(1) or m.group(2)) in SHIPPING_DEFINED
             else "0", expression)
-        expression = (expression.replace("&&", " and ")
-                      .replace("||", " or ").replace("!", " not "))
-        expression = re.sub(
-            r"\b[A-Za-z_]\w*\b",
-            lambda m: m.group(0) if m.group(0) in ("and", "or", "not")
-            else "0", expression)
-        try:
-            return bool(eval(expression, {"__builtins__": {}}))
-        except Exception:
-            return True  # Unknown: keep both branches.
+
+        # Accept only the predicates we can evaluate with C precedence.
+        # Guessing true for anything else would silently hide the #else.
+        def predicate(term):
+            match = re.fullmatch(
+                r"\s*(!?)\s*(0|[1-9][0-9]*)[uU]?"
+                r"(?:\s*(==|!=)\s*(0|[1-9][0-9]*)[uU]?)?\s*", term)
+            if not match:
+                raise ValueError(f"Unsupported shipping condition: {expression}")
+            negate, number, operator, other = match.groups()
+            value = int(number)
+            if negate:
+                value = int(not value)
+            if not operator:
+                return bool(value)
+            return value == int(other) if operator == "==" else value != int(other)
+
+        # Validate the whole expression before any short-circuiting.
+        clauses = [[predicate(term) for term in clause.split("&&")]
+                   for clause in expanded.split("||")]
+        return any(map(all, clauses))
 
     output, stack, active = [], [], True
     lines = source.split("\n")
@@ -441,6 +450,8 @@ def shipped_toasts():
 # catalog version lists them in generate_ui_translations.RETIRED_KEYS and
 # drops them; then remove them here.
 AWAITING_RETIREMENT = {
+    "L/R  X SELECT  O BACK",
+    "R Skip   Triangle Queue",
     "Tilefinch is MIT licensed.",
     "Search results",
     "Suggestions up to date.",
@@ -459,41 +470,80 @@ def join_adjacent_literals(text):
     return re.sub(r'"\s*"', "", text)
 
 
-def referenced_keys(catalog):
+def source_keys(text, catalog, unusual):
+    text = join_adjacent_literals(text.lower())
+    # A key is bounded by quotes or by template braces. Inspect the gaps
+    # between quotes once, including overlapping pairs, not once per key.
+    fields = text.split('"')
+    found = {fields[i] for i in range(1, len(fields) - 1)
+             if fields[i] in catalog}
+    if "{{" in text:
+        found.update(key for key in re.findall(r"(?=\{\{([^{}]*)\}\})", text)
+                     if key in catalog)
+    # Preserve literal substring semantics even for keys containing delimiters.
+    found.update(key for key in unusual
+                 if '"' + key + '"' in text or "{{" + key + "}}" in text)
+    return found
+
+
+def referenced_keys(catalog, toasts):
     """Catalog keys a C string or a {{key}} page template mentions."""
-    corpus = []
+    found = set(catalog).intersection(key.lower() for key in toasts)
+    unusual = [key for key in catalog if any(c in key for c in '"{}')]
     for pattern in ("src/**/*.c", "src/**/*.h", "src/**/*.inc",
                     "src/bootstrap/*.js", "include/**/*.h",
                     "internal/include/**/*.h", "embed/*.inc"):
         for path in ROOT.glob(pattern):
             if "generated" not in path.parts \
                     or path.name == "ui_languages.inc":
-                corpus.append(path.read_text(encoding="utf-8",
-                                             errors="replace").lower())
-    corpus = join_adjacent_literals("\n".join(corpus))
-    toasts = {key.lower() for key in shipped_toasts()}
-    return {key for key in catalog
-            if '"' + key + '"' in corpus or "{{" + key + "}}" in corpus
-            or key in toasts}
+                text = path.read_text(encoding="utf-8", errors="replace")
+                found.update(source_keys(text, catalog, unusual))
+    return found
 
 
 class UiToastCatalogTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.toasts = shipped_toasts()
+
+    def test_source_keys_match_whole_literals_and_templates(self):
+        source = '"Save " \n "As", "Resave", {{NEXT}}, {{next page}}, "a\\"b"'
+        catalog = {'save', 'save as', 'next', 'page', 'a\\"b', 'as'}
+        self.assertEqual({'save as', 'next', 'a\\"b'},
+                         source_keys(source, catalog, ['a\\"b']))
+
+    def test_shipping_conditions_select_the_compiled_arm(self):
+        for condition in ("0", "0u", "0 != 0", "!defined(__PSP__)",
+                          "defined(TILEFINCH_PSP_VALIDATION_LOG) && defined(__PSP__)"):
+            with self.subTest(condition=condition):
+                source = (f"#if {condition}\ninactive\n"
+                          "#elif 2U != 0u\nshipping\n#else\nfallback\n#endif")
+                self.assertEqual(["shipping"], shipping_text(source).split())
+
+    def test_unknown_shipping_condition_cannot_hide_other_arms(self):
+        for directive in ("#if", "#if 0\ninactive\n#elif", "#if 1 ||"):
+            with self.subTest(directive=directive):
+                source = (f"{directive} FEATURE ? 0 : 1\npossible\n"
+                          "#else\nalso_possible\n#endif")
+                with self.assertRaisesRegex(ValueError, "FEATURE"):
+                    shipping_text(source)
+
     def test_every_shipped_toast_has_a_catalog_key(self):
         catalog = active_catalog()
-        missing = sorted(key for key in shipped_toasts()
+        missing = sorted(key for key in self.toasts
                          if key.lower() not in catalog)
         self.assertEqual([], missing)
 
     def test_catalog_keeps_no_unreferenced_key(self):
         catalog = active_catalog()
         unused = sorted(catalog[key][0]
-                        for key in set(catalog) - referenced_keys(catalog))
+                        for key in set(catalog) - referenced_keys(catalog, self.toasts))
         self.assertEqual(sorted(AWAITING_RETIREMENT), unused)
 
     def test_helper_routed_toasts_are_seen(self):
         # Statuses that reach ui->status through a helper, a returned
         # literal, or a composed snprintf line.
-        toasts = shipped_toasts()
+        toasts = self.toasts
         for key in ("ARTICLE SAVED FOR LATER", "OFFLINE APP POLICY FAILED",
                     "LANGUAGE DOWNLOAD CANCELLED", "STOPPING...",
                     "STOPPING ZIP CHECK...", "Downloading...", "Checking...",
@@ -618,7 +668,7 @@ if __name__ == "__main__":
         for key in sorted(toasts, key=str.lower):
             if key.lower() not in catalog:
                 print("missing\t%s\t%s" % (key, ",".join(sorted(toasts[key]))))
-        for key in sorted(set(catalog) - referenced_keys(catalog)):
+        for key in sorted(set(catalog) - referenced_keys(catalog, toasts)):
             print("unused\t%s" % catalog[key][0])
         raise SystemExit(0)
     unittest.main(argv=[sys.argv[0]] + [a for a in sys.argv[2:]

@@ -55,10 +55,8 @@
  * all: run scanout in 8888 for the duration of playback so the decoder's bytes
  * reach the panel uninterpreted.
  *
- * So the browser owns two surface layouts over the same EDRAM, and switches
- * only while a video frame owns the whole screen. Both live at once and at
- * fixed offsets, which is what lets the page's own 16-bit buffers survive a
- * video session untouched.
+ * The layouts share EDRAM at fixed offsets. Fullscreen video overwrites the
+ * page buffers, so the page must be composed again after playback.
  */
 typedef enum {
     PSP_DISPLAY_SURFACE_RGB565 = 0,
@@ -127,28 +125,25 @@ void psp_display_set_latch_probe_enabled(bool enabled);
     ((size_t) PSP_DISPLAY_STRIDE * (size_t) PSP_DISPLAY_SCREEN_HEIGHT)
 
 /*
- * The EDRAM plan, in bytes from sceGeEdramGetAddr(). Nothing else in the
- * browser allocates from VRAM: the graphics engine's display list and its
- * sceGuGetMemory arena are .bss in main memory, and no depth buffer is ever
- * created.
- *
- * Two layouts share the same memory, because the two modes are never live at
- * once. The page's 16-bit buffers hold nothing that has to survive a video
- * session -- every page present memcpys the engine's own raster into the back
- * buffer from main memory and composites chrome over it, so the surface is
- * rebuilt from scratch on return -- and that is what pays for the texture.
+ * The EDRAM plan, in bytes from sceGeEdramGetAddr(). Page WebGL uses the
+ * space after the page buffers for its color, depth and texture storage
+ * (src/js_webgl_psp_ge.inc). Video reuses that space as well as the page
+ * buffers, invalidating retained textures on entry.
  *
  *   Page mode
  *     0x000000  page buffer 0      278,528 B
  *     0x044000  page buffer 1      278,528 B
  *     0x088000  page buffer 2      278,528 B
+ *     0x0cc000  WebGL color        557,056 B
+ *     0x154000  WebGL depth        278,528 B
+ *     0x198000  WebGL textures     425,984 B
  *
  *   Video mode
- *     0x000000  video buffer 0     557,056 B   (over both page buffers)
- *     0x088000  video buffer 1     557,056 B
- *     0x110000  staged texture   557,056 B
+ *     0x000000  video buffer 0     557,056 B   (over page buffers 0 and 1)
+ *     0x088000  video buffer 1     557,056 B   (starts at page buffer 2)
+ *     0x110000  staged texture     557,056 B
  *     0x198000  overlay scratch    278,528 B
- *     0x1dc000  unused             147,456 B
+ *     0x1dc000  track menu cache   147,456 B
  *
  * The texture is here rather than in main memory because that is the whole
  * cost of a video frame. The device measured the graphics engine's wait split
@@ -195,7 +190,8 @@ bool psp_display_begin(PspDisplay *display, const PspDisplayBackend *backend);
 
 /*
  * Buffer the CPU should compose into next, and the one currently scanned
- * out.  Both are compose-side (uncached on device) addresses.
+ * out. Both are compose-side addresses (cached on device, with writeback
+ * before scanout).
  *
  * NULL while the video surface is active. Every 16-bit composer in the
  * process reaches the panel through these accessors, so answering NULL is what
@@ -251,11 +247,10 @@ uint16_t *psp_display_front_buffer(const PspDisplay *display);
  * `begin` expands and latches the complete 16-bit front buffer as a visually
  * equivalent 32-bit bridge frame before exposing the other video buffer to a
  * decoded-frame composer. This makes the pixel-format transition occur at a
- * vertical boundary without a torn loading screen. `end` reasserts the last
- * 16-bit front buffer immediately, because the composers that follow it write
- * a different address and the panel must not be left scanning out video while
- * they do -- an 8888 surface still latched under a 565 compositor is the whole
- * screen turned to noise.
+ * vertical boundary without a torn loading screen. `end` clears a 16-bit
+ * page buffer disjoint from the live video front and, on success, latches
+ * that black frame at vblank before page composition resumes. Waiting for
+ * the next page publish would risk writing over video still on screen.
  *
  * `end` is idempotent and safe to call when the surface was never entered,
  * which is what lets every exit path assert it unconditionally.

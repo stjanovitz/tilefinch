@@ -235,7 +235,7 @@ int main(void)
     CHECK(unlink(blocker) == 0 && rmdir(aside) == 0 && youtube_login_remove(path));
     CHECK(youtube_login_load(&target, victim, 1700000000, NULL)); /* Link targets stayed intact. */
     browser_session_cookie_clear(&target);
-    for (size_t i = 0; i < BROWSER_COOKIE_ENTRIES; i++)
+    for (size_t i = 0; i < source.cookie_capacity; i++)
         if (source.cookies[i].value) source.cookies[i].expires_at = 1700000010;
     CHECK(youtube_login_save(&source, path, 1700000000));
     CHECK(youtube_login_load(&target, path, 1700000020, NULL) && target.cookie_bytes == 0);

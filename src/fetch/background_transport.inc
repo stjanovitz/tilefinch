@@ -19,22 +19,11 @@ extern void psp_transport_probe_tls_sessions(char *output, size_t size)
  * profile state, logging or the filesystem.
  */
 
-#define FETCH_BACKGROUND_URL_CAPACITY 4160u
-#define FETCH_BACKGROUND_REFERER_CAPACITY 2048u
-#define FETCH_BACKGROUND_BODY_CAPACITY 8192u
-#define FETCH_BACKGROUND_EXTRA_HEADERS_CAPACITY 2048u
-#define FETCH_BACKGROUND_COOKIE_CAPACITY BROWSER_COOKIE_HEADER_CAPACITY
-#define FETCH_BACKGROUND_ORIGIN_CAPACITY 2048u
-#define FETCH_BACKGROUND_ACCEPT_CAPACITY 512u
-#define FETCH_BACKGROUND_USER_AGENT_CAPACITY 512u
-#define FETCH_BACKGROUND_CONTENT_TYPE_CAPACITY \
-    (FETCH_REQUEST_CONTENT_TYPE_MAX + 1u)
-#define FETCH_BACKGROUND_METHOD_CAPACITY 16u
-#define FETCH_BACKGROUND_FETCH_TOKEN_CAPACITY 64u
-/* A body or extra-header block too large for the slot's inline field goes
+/* A body, Cookie or extra-header block too large for the slot's inline field goes
    to a Budget copy of its exact size, up to what fetch_request_validate()
    admits, so a valid page request never needs the browser-thread curl
    path (scheduler.inc) on the PSP. */
+#define FETCH_BACKGROUND_LARGE_COOKIE_LIMIT (BROWSER_COOKIE_HEADER_LIMIT - 1u)
 #define FETCH_BACKGROUND_LARGE_BODY_LIMIT FETCH_REQUEST_BODY_LIMIT
 #define FETCH_BACKGROUND_LARGE_EXTRA_HEADERS_LIMIT FETCH_EXTRA_HEADERS_MAX
 
@@ -80,7 +69,7 @@ bool fetch_background_transport_stream_shape_supported(
                request->extra_headers,
                FETCH_BACKGROUND_LARGE_EXTRA_HEADERS_LIMIT + 1u)
         && FETCH_BACKGROUND_FIELD_FITS(
-               request->cookie, FETCH_BACKGROUND_COOKIE_CAPACITY)
+               request->cookie, FETCH_BACKGROUND_LARGE_COOKIE_LIMIT + 1u)
         && FETCH_BACKGROUND_FIELD_FITS(
                request->referer, FETCH_BACKGROUND_REFERER_CAPACITY)
         && FETCH_BACKGROUND_FIELD_FITS(

@@ -96,6 +96,8 @@ typedef struct {
     uint64_t last_frame_hash;
     const char *first_frame_output;
     bool first_frame_written;
+    uint64_t last_checkpoint_us, max_gap_us;
+    char gap_phase[48];
 } HostPlatformSimulator;
 
 typedef struct {

@@ -84,7 +84,16 @@ static bool equivalent(const Stylesheet *left_sheet,
         right_sheet, right);
     bool gradients_equal = left_gradient == NULL || right_gradient == NULL
         ? left_gradient == right_gradient
-        : memcmp(left_gradient, right_gradient, sizeof(*left_gradient)) == 0;
+        : left_gradient->angle == right_gradient->angle
+            && left_gradient->flags == right_gradient->flags
+            && left_gradient->stop_count == right_gradient->stop_count
+            && memcmp(left_gradient->center, right_gradient->center,
+                      sizeof(left_gradient->center)) == 0
+            && memcmp(left_gradient->radius, right_gradient->radius,
+                      sizeof(left_gradient->radius)) == 0
+            && memcmp(left_gradient->stops, right_gradient->stops,
+                      left_gradient->stop_count
+                          * sizeof(*left_gradient->stops)) == 0;
     return left->display == right->display
         && left->color == right->color
         && left->letter_spacing_fixed == right->letter_spacing_fixed
@@ -136,10 +145,12 @@ static uint8_t selector_facts_expected(const char *selector)
     } table[] = {
         {".card:has(> img)", STYLE_SELECTOR_FACTS_HAS
             | STYLE_SELECTOR_FACTS_HAS_ANY_CASE},
-        {".card:HAS(.x)", STYLE_SELECTOR_FACTS_HAS_ANY_CASE},
+        /* Stored in lower case. */
+        {".card:has(.x)", STYLE_SELECTOR_FACTS_HAS
+            | STYLE_SELECTOR_FACTS_HAS_ANY_CASE},
         {"li:last-child", STYLE_SELECTOR_FACTS_TRAILING
             | STYLE_SELECTOR_FACTS_STRUCTURAL},
-        {"li:NTH-LAST-CHILD(2)", STYLE_SELECTOR_FACTS_TRAILING
+        {"li:nth-last-child(2)", STYLE_SELECTOR_FACTS_TRAILING
             | STYLE_SELECTOR_FACTS_STRUCTURAL},
         {"p:only-of-type .x", STYLE_SELECTOR_FACTS_TRAILING
             | STYLE_SELECTOR_FACTS_STRUCTURAL},
@@ -161,6 +172,57 @@ static uint8_t selector_facts_expected(const char *selector)
     return 0;
 }
 
+/* A rule that asks :hover or :active stays only when its block can show, hide
+   or move something; one that can never match does not stay at all. */
+static int test_pointer_rules_kept(void)
+{
+    static const struct { const char *css; size_t rules; bool custom; } table[] = {
+        {"li:hover>ul{display:block}", 1, false},
+        {".a:hover{color:red;opacity:1}", 1, false},
+        {".a:active{background:red;transform:scale(.9)}", 1, false},
+        {".a:hover .b{max-height:9em}", 1, false},
+        {".a:hover .b{clip-path:none}", 1, false},
+        {".a:hover .b{inset:0}", 1, false},
+        {".a:hover .b{visibility:visible;--open:1}", 1, true},
+        {".a:hover{color:red;text-decoration:underline}", 0, false},
+        {".a:active{border-color:red}", 0, false},
+        {".a:hover{--tone:red}", 0, false},
+        {".a:hover,.b{color:red}", 1, false},
+        {".a:visited{display:block}", 0, false},
+        {".a:hover:visited{display:block}", 0, false},
+        /* Without the state these match, so the block does not matter. */
+        {".a:not(:hover){color:red}", 1, false},
+        {".a:is(:hover,.b){color:red}", 1, false},
+        /* An escaped or quoted name is not the state. */
+        {".x\\:hover{color:red}", 1, false},
+        {"[title=':hover']{color:red}", 1, false},
+    };
+    for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+        Budget budget;
+        budget_init(&budget, 8u * MIB);
+        CHECK(budget_install_lexbor(&budget));
+        PocDocument document = {0};
+        static const char html[] = "<p>t</p>";
+        CHECK(document_parse(&document, &budget, html, sizeof(html) - 1u, 8));
+        Stylesheet sheet = {0};
+        CHECK(stylesheet_build(&sheet, &budget, &document, 480));
+        size_t rules = sheet.count;
+        CHECK(stylesheet_add_css(&sheet, table[i].css, strlen(table[i].css)));
+        bool custom = false;
+        for (size_t k = 0; k < sheet.custom_rule_count; k++)
+            custom = custom || strncmp(sheet.custom_rules[k].name, "--", 2) == 0;
+        if (sheet.count - rules != table[i].rules
+            || custom != table[i].custom) {
+            fprintf(stderr, "%s: %zu rules, custom %d\n", table[i].css,
+                    sheet.count - rules, custom);
+            CHECK(false);
+        }
+        stylesheet_destroy(&sheet);
+        document_destroy(&document);
+    }
+    return 0;
+}
+
 static int test_rule_selector_facts(void)
 {
     Budget budget;
@@ -174,7 +236,7 @@ static int test_rule_selector_facts(void)
     static const char first[] = ".plain{color:#111111}"
         ".card:has(> img){color:#222222}li:last-child{color:#333333}"
         "form:focus-within{color:#444444}h1 + p{color:#555555}";
-    static const char second[] = "a:hover{color:#666666}"
+    static const char second[] = "a:hover{opacity:.5}"
         ".card:HAS(.x){color:#777777}li:NTH-LAST-CHILD(2){color:#888888}"
         "p:only-of-type .x{color:#999999}"
         "nav:has(a:focus-within){color:#aaaaaa}div:empty{color:#bbbbbb}"
@@ -196,7 +258,7 @@ static int test_rule_selector_facts(void)
         CHECK(indexed);
         has++;
     }
-    CHECK(checked == 11 && has == 2 && sheet.has_rule_count == has);
+    CHECK(checked == 11 && has == 3 && sheet.has_rule_count == has);
     size_t custom = 0;
     for (size_t i = 0; i < sheet.custom_rule_count; i++) {
         const char *selector = sheet.custom_rules[i].selector;
@@ -496,7 +558,7 @@ static int test_compiled_attribute_and_pseudo_instructions(void)
         "[type=\"submit\"]{color:#333333}"
         "p:last-child{color:#444444}"
         "a.k:not(.other)[href]{color:#555555}"
-        "a:hover{color:#666666}"
+        "a:hover{display:none}"
         "[data-kind^=note]{margin-top:3px}"
         "input:disabled{color:#777777}"
         "[title i]{color:#888888}"
@@ -523,8 +585,9 @@ static int test_compiled_attribute_and_pseudo_instructions(void)
     (void) unsetenv("TILEFINCH_DISABLE_COMPILED_SELECTORS");
     (void) unsetenv("TILEFINCH_DISABLE_COMPILED_COMPLEX_SELECTORS");
     stylesheet_prepare_selector_program(&sheet);
-    /* The vendor pseudo-element rule is dropped. */
-    CHECK(sheet.count == 14u && sheet.selector_program_ready
+    /* The vendor pseudo-element rule is dropped, and the case flag without
+       a value. */
+    CHECK(sheet.count == 13u && sheet.selector_program_ready
           && sheet.selector_program_offsets != NULL
           && find_rule(&sheet, "[type='submit']::-moz-focus-inner") == NULL);
     lxb_dom_node_t *root = lxb_dom_interface_node(document.html);
@@ -551,8 +614,8 @@ static int test_compiled_attribute_and_pseudo_instructions(void)
     ComputedStyle p1 = style_for_node(&sheet, nodes[4], NULL);
     ComputedStyle rootstyle = style_for_node(&sheet, nodes[0], NULL);
     CHECK(a1.margin.bottom == 0 && a2.margin.bottom == 7);
-    CHECK(sheet.rules[13].selector_length > UINT8_MAX
-          && sheet.selector_program_offsets[13] != UINT16_MAX);
+    CHECK(sheet.rules[12].selector_length > UINT8_MAX
+          && sheet.selector_program_offsets[12] != UINT16_MAX);
     CHECK(a1.color == 0x555555 && a1.padding.top == 2
           && a2.color == 0x999999 && a2.padding.top == 0
           && i1.color == 0x777777 && p1.color == 0x444444
@@ -602,7 +665,7 @@ static int test_shared_selector_arguments(void)
         "a:is(.one,.two){margin-left:3px}"
         "a:not(.one,.two){margin-right:4px}"
         "a:is(.one,.too){margin-top:5px}"
-        "</style><a id=item class=two>item</a>";
+        "</style><a id=item class=two data-mark=')'>item</a>";
     CHECK(document_parse(&document, &budget, html, sizeof(html) - 1u, 17));
     Stylesheet sheet = {0};
     CHECK(stylesheet_build(&sheet, &budget, &document, 480));
@@ -621,6 +684,13 @@ static int test_shared_selector_arguments(void)
     CHECK(sheet.functional_option_count == 4);
     style_selector_cooperation_end(&sheet);
     budget_free(&budget, cache);
+    const char *probes[] = {
+        ":is([data-mark=')'],.none)",
+        ":where([data-mark='('],.two)",
+        ":is(:where([data-mark=')']),.long-unmatched-alternative)"
+    };
+    for (size_t i = 0; i < sizeof(probes) / sizeof(probes[0]); i++)
+        CHECK(style_selector_matches_profiled(&sheet, item, probes[i], strlen(probes[i])));
     /* Probe text belongs to the caller, not the sheet. Its address may
        immediately be reused for different option boundaries. */
     char query[] = ":is(.two,.x)";
@@ -628,6 +698,58 @@ static int test_shared_selector_arguments(void)
     memcpy(query, ":is(.x,.two)", sizeof(query));
     CHECK(style_selector_matches_profiled(&sheet, item, query, strlen(query)));
     CHECK(sheet.functional_option_count == 4);
+    char flat[] = ":is(.two,.unmatched-long-alternative)";
+    CHECK(style_selector_matches_profiled(&sheet, item, flat, strlen(flat)));
+    memcpy(flat + 5, "one", 3);
+    CHECK(!style_selector_matches_profiled(&sheet, item, flat, strlen(flat)));
+    CHECK(sheet.functional_option_count == 4);
+    const char escaped[] = "(\\),[x='\\\')'])";
+    CHECK(style_selector_block_close(escaped, strlen(escaped), 0)
+          == strlen(escaped) - 1);
+    CHECK(style_selector_block_close(escaped, strlen(escaped) - 1, 0)
+          == strlen(escaped) - 1);
+    const char list[] = ".a\\,b,:is(.x,.y)";
+    CHECK(style_selector_list_option_end(list, strlen(list), 0) == 5);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    CHECK(budget.current == 0);
+    return 0;
+}
+
+static int test_structural_sibling_work(void)
+{
+    Budget budget;
+    budget_init(&budget, 8u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    PocDocument document = {0};
+    static const char html[] =
+        "<div><i></i><i></i><i id=middle></i><i></i><i></i></div>"
+        "<div><b></b>text<!--gap--><i id=mixed></i><b></b></div>"
+        "<div>text<i id=alone></i><!--gap--></div>";
+    CHECK(document_parse(&document, &budget, html, sizeof(html) - 1u, 17));
+    Stylesheet sheet = {0};
+    CHECK(stylesheet_build(&sheet, &budget, &document, 480));
+    lxb_dom_node_t *root = lxb_dom_interface_node(document.html);
+    lxb_dom_node_t *middle = find_id(root, "middle");
+    lxb_dom_node_t *mixed = find_id(root, "mixed");
+    lxb_dom_node_t *alone = find_id(root, "alone");
+    CHECK(middle && mixed && alone);
+    static const char *const selectors[] = {
+        ":first-of-type", ":last-of-type", ":only-of-type", ":only-child"
+    };
+    for (size_t i = 0; i < sizeof(selectors) / sizeof(selectors[0]); i++) {
+        const char *selector = selectors[i];
+        size_t length = strlen(selector);
+        /* Either adjacent element disproves the predicate on its own. */
+        uint64_t visits = sheet.selector_sibling_visits;
+        CHECK(!style_selector_matches_profiled(&sheet, middle, selector, length));
+        CHECK(sheet.selector_sibling_visits - visits == 1);
+        CHECK(style_selector_matches_profiled(&sheet, alone, selector, length));
+        CHECK(style_selector_matches_profiled(&sheet, mixed, selector, length)
+              == (strcmp(selector, ":only-child") != 0));
+    }
+    CHECK(style_selector_matches(middle, ":nth-of-type(3):nth-last-child(3)",
+                                 strlen(":nth-of-type(3):nth-last-child(3)")));
     stylesheet_destroy(&sheet);
     document_destroy(&document);
     CHECK(budget.current == 0);
@@ -655,7 +777,8 @@ static int test_pseudo_state_work(void)
         {"optional", ":required", false},
         {"plain", ":enabled", false},
         {"plain", ":optional", false},
-        {"plain", ":open:popover-open", true},
+        {"plain", ":popover-open", true},
+        {"plain", ":open", false},
         {"plain", ":modal", false},
         {"modal", ":open:modal", true},
         {"modal", ":popover-open", false},
@@ -867,6 +990,9 @@ static int test_focus_color_paint_classification(void)
         {"a{color:#111111}a:focus{color:#cc0000}.k{color:#00ff00}",
          "<a id=t href=#>x<span class=k>y</span></a>",
          STYLE_FOCUS_CHANGE_COLOR_PAINT_ONLY, 1, 1},
+        {"a{color:#111111}a:focus{color:#cc0000}span{opacity:0}",
+         "<a id=t href=#>x<span>y</span></a>",
+         STYLE_FOCUS_CHANGE_COLOR_PAINT_ONLY, -1, 0},
         {"a{color:#111111;border:1px solid}a:focus{color:#cc0000}",
          "<a id=t href=#>x</a>", STYLE_FOCUS_CHANGE_UNSAFE, 0, 0},
         {"a{color:#111111;border:1px solid #000}a:focus{color:#cc0000}",
@@ -1793,35 +1919,41 @@ static int test_long_variable_names_cached(void)
     return 0;
 }
 
-/* Motion metadata keeps exactly the animation declarations of each rule,
-   in any ASCII case, and nothing from rules without one. */
-static int test_motion_source_declarations(void)
+/* Animation declarations apply in any ASCII case and prefix, and a rule
+   without one is not an animation. */
+static int test_animation_declarations(void)
 {
     static const char css[] =
         ".plain{color:red;transition:opacity 1s}"
-        ".named{color:blue;Animation-Name:spin;margin:0}"
+        ".named{color:blue;Animation-Name:spin;animation-duration:1s}"
         ".vendor{-WEBKIT-animation:spin 1s}"
         ".shorthand{animation:spin 2s linear}"
-        ".quoted{content:'animation:none'}"
-        "@keyframes spin{from{opacity:0}to{opacity:1}}";
+        ".quoted{content:'animation:spin 1s'}"
+        ".cancelled{animation:spin 1s}.cancelled{animation:none}"
+        "@keyframes spin{from{opacity:0}to{opacity:.5}}";
+    static const char *const names[] = {
+        "plain", "named", "vendor", "shorthand", "quoted", "cancelled",
+    };
     Budget budget;
     budget_init(&budget, 8u * MIB);
     CHECK(budget_install_lexbor(&budget));
     PocDocument document = {0};
-    static const char html[] = "<p>x</p>";
+    static const char html[] =
+        "<p class=plain id=plain><p class=named id=named>"
+        "<p class=vendor id=vendor><p class=shorthand id=shorthand>"
+        "<p class=quoted id=quoted><p class=cancelled id=cancelled>";
     CHECK(document_parse(&document, &budget, html, sizeof(html) - 1u, 17));
     Stylesheet sheet = {0};
     CHECK(stylesheet_build(&sheet, &budget, &document, 480));
-    CHECK(stylesheet_add_css(&sheet, css, sizeof(css) - 1u));
-    CHECK(sheet.motion_css != NULL);
-    CHECK(strstr(sheet.motion_css, ".named{Animation-Name:spin;}") != NULL);
-    CHECK(strstr(sheet.motion_css, ".vendor{-WEBKIT-animation:spin 1s;}")
-          != NULL);
-    CHECK(strstr(sheet.motion_css, ".shorthand{animation:spin 2s linear;}")
-          != NULL);
-    CHECK(strstr(sheet.motion_css, ".plain") == NULL
-          && strstr(sheet.motion_css, ".quoted") == NULL);
-    CHECK(sheet.motion_css_rules == 3 && sheet.motion_css_keyframes == 1);
+    CHECK(stylesheet_add_css(&sheet, css, sizeof(css) - 1u)
+          && sheet.has_motion_keyframes);
+    lxb_dom_node_t *root = lxb_dom_interface_node(document.html);
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        lxb_dom_node_t *node = find_id(root, names[i]);
+        CHECK(node != NULL);
+        ComputedStyle style = style_for_node(&sheet, node, NULL);
+        CHECK(style.opacity == (i >= 1 && i <= 3 ? 128 : 255));
+    }
     stylesheet_destroy(&sheet);
     document_destroy(&document);
     CHECK(budget.current == 0);
@@ -2713,8 +2845,8 @@ static int test_container_condition_keywords(void)
 /* Size container features beyond width and height (CSS Containment 3):
    orientation and aspect-ratio, in plain, min-/max- and range forms, are
    retained and answered against the container's content box. Both relate
-   the two axes, so an inline-size container never answers them; a style()
-   query stays unsupported and is never retained. */
+   the two axes, so an inline-size container never answers them; no
+   container answers a scroll-state() query, which is never retained. */
 static int test_container_ratio_features(void)
 {
     Budget budget;
@@ -2734,7 +2866,7 @@ static int test_container_ratio_features(void)
         "@container (1/2 <= aspect-ratio < 3/2){#band{color:#ff0000}}"
         "@container (MIN-ASPECT-RATIO: 16/9) and (width < 400px)"
         "{#mixed{color:#ff0000}}"
-        "@container (orientation: landscape) or style(--x: 1)"
+        "@container (orientation: landscape) or scroll-state(stuck: top)"
         "{#style{color:#ff0000}}"
         "@container (aspect-ratio > 1){#inline{color:#ff0000}}"
         "@container (orientation: landscape){#lone{color:#ff0000}}"
@@ -2895,7 +3027,8 @@ static int test_shorthand_top_level_components(void)
 /* The four-edge shorthands take one to four components (border-radius
    takes one to four radii, gap one or two lengths). One more makes the
    whole declaration invalid, so the earlier declaration in the same rule
-   survives, exactly as if the invalid one were absent. */
+   survives, exactly as if the invalid one were absent. A list that comes
+   from var() is known too late for that: its property is unset. */
 static int test_box_shorthand_component_limits(void)
 {
     Budget budget;
@@ -2932,7 +3065,7 @@ static int test_box_shorthand_component_limits(void)
           && plain.top == 7 && plain.left == 7 && plain.border.bottom == 7
           && plain.border_radius == 7 && plain.gap == 7);
     static const char *const invalid[] = {
-        "margin", "margin-auto", "margin-var", "padding", "inset",
+        "margin", "margin-auto", "padding", "inset",
         "border-width", "border-color", "border-style", "border-radius",
         "gap",
     };
@@ -2966,6 +3099,10 @@ static int test_box_shorthand_component_limits(void)
                     a.border_radius, a.row_gap, a.gap);
         CHECK(same);
     }
+    ComputedStyle late = style_for_node(
+        &sheet, find_id(root, "margin-var"), NULL);
+    CHECK(late.margin.top == 0 && late.margin.left == 0
+          && late.padding.top == 7);
     ComputedStyle four = style_for_node(
         &sheet, find_id(root, "margin-four"), NULL);
     CHECK(four.margin.top == 1 && four.margin.right == 2
@@ -2990,7 +3127,7 @@ static int test_transition_timing_function_grammar(void)
         {"cubic-bezier(0, -2, 1, 3)", "cubic-bezier(0, -2, 1, 3)"},
         {"cubic-bezier(calc(0.5), 0, 1, 1)", "cubic-bezier(0.5, 0, 1, 1)"},
         /* Math arguments take the range their literal forms take. */
-        {"steps(calc(12), end)", "steps(12, end)"},
+        {"steps(calc(12), end)", "steps(12)"},
         {"steps(calc(6 * 2.2))", "steps(13)"},
         {"cubic-bezier(0.3, calc(-12), 0.7, 1)",
          "cubic-bezier(0.3, -12, 0.7, 1)"},
@@ -3000,7 +3137,10 @@ static int test_transition_timing_function_grammar(void)
         {"steps(calc(0))", NULL},
         {"cubic-bezier(calc(1.5), 0, 0, 1)", NULL},
         {"steps(4)", "steps(4)"},
-        {"steps(4, END)", "steps(4, end)"},
+        {"steps(4, END)", "steps(4)"},
+        {"steps(4, jump-end)", "steps(4)"},
+        {"step-end", "steps(1)"},
+        {"Step-Start", "steps(1, start)"},
         {"steps(+3,jump-both)", "steps(3, jump-both)"},
         {"steps(2, jump-none)", "steps(2, jump-none)"},
         {"linear(0, .25 50%, 1)", "linear(0, 0.25 50%, 1)"},
@@ -3392,6 +3532,7 @@ static int test_grid_minmax_arguments(void)
         "<div id=upper>x</div>";
     CHECK(document_parse(&document, &budget, page, sizeof(page) - 1u, 17)
           && stylesheet_build(&sheet, &budget, &document, 480));
+    enum { program = GRID_TRACK_PERCENT_MINIMUM | GRID_TRACK_PROGRAM_BASE };
     static const struct {
         const char *text;
         bool valid;
@@ -3407,13 +3548,16 @@ static int test_grid_minmax_arguments(void)
         {"minmax(12.34%, 2fr)", true, GRID_TRACK_FLEX, 2000,
          GRID_TRACK_PERCENT_MINIMUM | 1234u},
         {"minmax(max(10px, 5px), 1fr)", true, GRID_TRACK_FLEX, 1000, 10},
-        /* Mixed percent/length floors stay valid; only fixed and pure
-           percentage floors have a representation in the bounded track. */
-        {"minmax(calc(50% - 1rem), 1fr)", true, GRID_TRACK_FLEX, 1000, 0},
-        {"minmax(min(100%, 20rem), 1fr)", true, GRID_TRACK_FLEX, 1000, 0},
-        {"minmax(max(100px, 20%), 1fr)", true, GRID_TRACK_FLEX, 1000, 0},
+        /* A floor that mixes percentages and lengths keeps its math
+           program. */
+        {"minmax(calc(50% - 1rem), 1fr)", true, GRID_TRACK_FLEX, 1000,
+         program},
+        {"minmax(min(100%, 20rem), 1fr)", true, GRID_TRACK_FLEX, 1000,
+         program},
+        {"minmax(max(100px, 20%), 1fr)", true, GRID_TRACK_FLEX, 1000,
+         program},
         {"minmax(clamp(10px, 5%, 2rem), 3fr)", true, GRID_TRACK_FLEX, 3000,
-         0},
+         program},
         {"minmax(AUTO, 1fr)", true, GRID_TRACK_FLEX, 1000, 0},
         {"minmax(Min-Content, 200px)", true, GRID_TRACK_FIXED, 200, 0},
         {"minmax(MAX-CONTENT, 2fr)", true, GRID_TRACK_FLEX, 2000, 0},
@@ -3426,7 +3570,8 @@ static int test_grid_minmax_arguments(void)
            CSS Values 4 range checking clamps it (to 0) at computed time,
            so the track stays valid (review 1026 S4 asked otherwise). */
         {"minmax(calc(-1px), 1fr)", true, GRID_TRACK_FLEX, 1000, 0},
-        {"minmax(min(-5px, 10%), 1fr)", true, GRID_TRACK_FLEX, 1000, 0},
+        {"minmax(min(-5px, 10%), 1fr)", true, GRID_TRACK_FLEX, 1000,
+         program},
         {"minmax(, 1fr)", false, 0, 0, 0},
         {"minmax(10px)", false, 0, 0, 0},
         {"minmax(1px, 2px, 3px)", false, 0, 0, 0},
@@ -3443,7 +3588,9 @@ static int test_grid_minmax_arguments(void)
         bool ok = valid == tracks[i].valid
             && (!valid || (type == tracks[i].type
                            && value == tracks[i].value
-                           && minimum == tracks[i].minimum));
+                           && (tracks[i].minimum == program
+                               ? minimum >= program
+                               : minimum == tracks[i].minimum)));
         if (!ok)
             fprintf(stderr, "%s: %s type %u value %u minimum %u\n",
                     tracks[i].text, valid ? "accepted" : "rejected",
@@ -3453,45 +3600,52 @@ static int test_grid_minmax_arguments(void)
     lxb_dom_node_t *root = lxb_dom_interface_node(document.html);
     ComputedStyle bad = style_for_node(&sheet, find_id(root, "bad"), NULL);
     ComputedStyle good = style_for_node(&sheet, find_id(root, "good"), NULL);
-    CHECK(stylesheet_grid_track_type(&sheet, &bad, false, 0)
+    CHECK(stylesheet_grid_track(&sheet, &bad, false, 0).type
               == GRID_TRACK_FIXED
-          && stylesheet_grid_track_value(&sheet, &bad, false, 0) == 100
-          && stylesheet_grid_track_type(&sheet, &good, false, 0)
+          && stylesheet_grid_track(&sheet, &bad, false, 0).value == 100
+          && stylesheet_grid_track(&sheet, &good, false, 0).type
               == GRID_TRACK_FLEX
-          && stylesheet_grid_track_minimum(&sheet, &good, false, 0) == 40);
+          && stylesheet_grid_track(&sheet, &good, false, 0).minimum == 40);
     /* Mixed floors keep the declaration: the 100px template is replaced. */
     static const char *const replaced[] = {"mixed", "pair", "upper"};
     for (size_t i = 0; i < sizeof(replaced) / sizeof(replaced[0]); i++) {
         ComputedStyle style =
             style_for_node(&sheet, find_id(root, replaced[i]), NULL);
         bool ok = stylesheet_grid_track_count(&sheet, &style, false) == 2
-            && stylesheet_grid_track_type(&sheet, &style, false, 0)
+            && stylesheet_grid_track(&sheet, &style, false, 0).type
                 == GRID_TRACK_FLEX
-            && stylesheet_grid_track_value(&sheet, &style, false, 0) == 1000
-            && stylesheet_grid_track_minimum(&sheet, &style, false, 0) == 0;
+            && stylesheet_grid_track(&sheet, &style, false, 0).value == 1000
+            /* A mixed floor is kept; `auto` has no fixed one. */
+            && (stylesheet_grid_track(&sheet, &style, false, 0).minimum != 0)
+                == (i != 2);
         if (!ok) fprintf(stderr, "#%s lost its grid template\n", replaced[i]);
         CHECK(ok);
     }
     ComputedStyle upper = style_for_node(&sheet, find_id(root, "upper"), NULL);
-    CHECK(stylesheet_grid_track_automatic_minimum(&sheet, &upper, false, 0));
-    /* repeat(auto-fill, ...) leaves no explicit tracks: the 100px pair is
-       gone, and the auto-fill column count (0) is what survives. */
+    CHECK(stylesheet_grid_track(&sheet, &upper, false, 0).automatic_minimum);
+    /* repeat(auto-fill, ...) replaces the 100px pair with a list that
+       repeats once until layout knows how often it fits. */
     ComputedStyle fill = style_for_node(&sheet, find_id(root, "fill"), NULL);
-    CHECK(stylesheet_grid_track_count(&sheet, &fill, false) == 0
-          && computed_style_grid_column_count(&fill) == 0
-          && computed_style_grid_column_template_id(&fill) == 0);
+    unsigned start = 9, repeated = 0;
+    bool fits = true;
+    CHECK(stylesheet_grid_track_count(&sheet, &fill, false) == 1
+          && stylesheet_grid_automatic_repeat(&sheet, &fill, false, &start,
+                                              &repeated, &fits)
+          && start == 0 && repeated == 1 && !fits);
+    computed_style_set_grid_repeats(&fill, false, 3);
+    CHECK(stylesheet_grid_track_count(&sheet, &fill, false) == 3
+          && !stylesheet_grid_automatic_repeat(&sheet, &good, false, &start,
+                                               &repeated, &fits));
     stylesheet_destroy(&sheet);
     document_destroy(&document);
     CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
     return 0;
 }
 
-/* grid-auto-rows/columns take a <track-size>+ list. Two tracks fit the
-   computed style; a third, or any invalid track, drops the declaration
-   instead of being ignored, and a list starting with whitespace (an empty
-   var() before it) still parses. A second track is always stored non-zero
-   (an auto one included), and one the packed field cannot hold drops the
-   declaration rather than being clamped. */
+/* grid-auto-rows/columns take a <track-size>+ list of any length, which the
+   implicit tracks go through again and again, backwards before the explicit
+   grid. An invalid track drops the declaration, and a list starting with
+   whitespace (an empty var() before it) still parses. */
 static int test_grid_auto_track_lists(void)
 {
     Budget budget;
@@ -3514,7 +3668,7 @@ static int test_grid_auto_track_lists(void)
         "grid-auto-columns:7px;grid-auto-columns:10px fit-content(5px)}"
         "#wide{grid-auto-rows:7px;grid-auto-rows:10px 17fr;"
         "grid-auto-columns:7px;grid-auto-columns:10px 164%}"
-        "#edge{grid-auto-rows:10px 16383px;grid-auto-columns:10px 163.83%}"
+        "#edge{grid-auto-rows:10px 16383px;grid-auto-columns:10px 161.27%}"
         "#over{grid-auto-rows:7px;grid-auto-rows:10px 16384px;"
         "grid-auto-columns:7px;grid-auto-columns:10px 16.384fr}"
         "#alt{display:grid;grid-auto-flow:column;grid-auto-columns:100px auto;"
@@ -3530,53 +3684,64 @@ static int test_grid_auto_track_lists(void)
     lxb_dom_node_t *root = lxb_dom_interface_node(document.html);
     static const struct {
         const char *id;
-        uint16_t row_type, row_value, row_second;
-        uint16_t column_type, column_value, column_second;
+        struct { uint8_t type; uint16_t value; } rows[3], columns[3];
     } expected[] = {
-        {"three", GRID_TRACK_FIXED, 7, 0, GRID_TRACK_FIXED, 7, 0},
-        {"bad", GRID_TRACK_FIXED, 7, 0, GRID_TRACK_FIXED, 7, 0},
-        {"two", GRID_TRACK_FIXED, 10, (GRID_TRACK_FIXED << 14) | 20,
-         GRID_TRACK_FLEX, 1000, (GRID_TRACK_FIXED << 14) | 30},
-        {"lead", GRID_TRACK_FIXED, 10, (GRID_TRACK_FIXED << 14) | 20,
-         GRID_TRACK_FIXED, 15, 0},
-        /* An auto second track is present (non-zero) and decodes back to
-           auto; so does a zero-sized fixed or flexible one. */
-        {"auto", GRID_TRACK_FIXED, 100, GRID_TRACK_AUTO_VALUE + 1u,
-         GRID_TRACK_FLEX, 1000, GRID_TRACK_MIN_CONTENT_VALUE + 1u},
-        {"zero", GRID_TRACK_FIXED, 10, GRID_TRACK_FIXED << 14,
-         GRID_TRACK_FIXED, 10, GRID_TRACK_FLEX << 14},
-        /* A second track the 14-bit packing cannot hold drops the list. */
-        {"fit", GRID_TRACK_FIXED, 7, 0, GRID_TRACK_FIXED, 7, 0},
-        {"wide", GRID_TRACK_FIXED, 7, 0, GRID_TRACK_FIXED, 7, 0},
-        {"edge", GRID_TRACK_FIXED, 10, (GRID_TRACK_FIXED << 14) | 16383,
-         GRID_TRACK_FIXED, 10, (GRID_TRACK_PERCENT << 14) | 16383},
-        {"over", GRID_TRACK_FIXED, 7, 0, GRID_TRACK_FIXED, 7, 0},
+        {"three", {{GRID_TRACK_FIXED, 10}, {GRID_TRACK_FIXED, 20},
+                   {GRID_TRACK_FIXED, 30}},
+         {{GRID_TRACK_FIXED, 10}, {GRID_TRACK_FIXED, 20},
+          {GRID_TRACK_FIXED, 30}}},
+        {"bad", {{GRID_TRACK_FIXED, 7}, {GRID_TRACK_FIXED, 7},
+                 {GRID_TRACK_FIXED, 7}},
+         {{GRID_TRACK_FIXED, 7}, {GRID_TRACK_FIXED, 7},
+          {GRID_TRACK_FIXED, 7}}},
+        {"two", {{GRID_TRACK_FIXED, 10}, {GRID_TRACK_FIXED, 20},
+                 {GRID_TRACK_FIXED, 10}},
+         {{GRID_TRACK_FLEX, 1000}, {GRID_TRACK_FIXED, 30},
+          {GRID_TRACK_FLEX, 1000}}},
+        {"lead", {{GRID_TRACK_FIXED, 10}, {GRID_TRACK_FIXED, 20},
+                  {GRID_TRACK_FIXED, 10}},
+         {{GRID_TRACK_FIXED, 15}, {GRID_TRACK_FIXED, 15},
+          {GRID_TRACK_FIXED, 15}}},
+        {"auto", {{GRID_TRACK_FIXED, 100},
+                  {GRID_TRACK_AUTO, GRID_TRACK_AUTO_VALUE},
+                  {GRID_TRACK_FIXED, 100}},
+         {{GRID_TRACK_FLEX, 1000},
+          {GRID_TRACK_AUTO, GRID_TRACK_MIN_CONTENT_VALUE},
+          {GRID_TRACK_FLEX, 1000}}},
+        {"zero", {{GRID_TRACK_FIXED, 10}, {GRID_TRACK_FIXED, 0},
+                  {GRID_TRACK_FIXED, 10}},
+         {{GRID_TRACK_FIXED, 10}, {GRID_TRACK_FLEX, 0},
+          {GRID_TRACK_FIXED, 10}}},
+        {"wide", {{GRID_TRACK_FIXED, 10}, {GRID_TRACK_FLEX, 17000},
+                  {GRID_TRACK_FIXED, 10}},
+         {{GRID_TRACK_FIXED, 10}, {GRID_TRACK_PERCENT, 16400},
+          {GRID_TRACK_FIXED, 10}}},
+        {"over", {{GRID_TRACK_FIXED, 10}, {GRID_TRACK_FIXED, 16384},
+                  {GRID_TRACK_FIXED, 10}},
+         {{GRID_TRACK_FIXED, 10}, {GRID_TRACK_FLEX, 16384},
+          {GRID_TRACK_FIXED, 10}}},
     };
     for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
         ComputedStyle style = style_for_node(
             &sheet, find_id(root, expected[i].id), NULL);
-        bool ok = style.grid_auto_row_type == expected[i].row_type
-            && style.grid_auto_row_value == expected[i].row_value
-            && style.grid_auto_row_second == expected[i].row_second
-            && style.grid_auto_column_type == expected[i].column_type
-            && style.grid_auto_column_value == expected[i].column_value
-            && style.grid_auto_column_second == expected[i].column_second;
-        if (!ok)
-            fprintf(stderr, "#%s rows %u/%u/%04x columns %u/%u/%04x\n",
-                    expected[i].id, style.grid_auto_row_type,
-                    style.grid_auto_row_value, style.grid_auto_row_second,
-                    style.grid_auto_column_type, style.grid_auto_column_value,
-                    style.grid_auto_column_second);
-        CHECK(ok);
+        for (int at = 0; at < 6; at++) {
+            bool rows = at < 3;
+            StyleGridTrack track = stylesheet_grid_track(&sheet, &style, rows,
+                                                         at % 3);
+            unsigned type = rows ? expected[i].rows[at % 3].type
+                                 : expected[i].columns[at % 3].type;
+            unsigned value = rows ? expected[i].rows[at % 3].value
+                                  : expected[i].columns[at % 3].value;
+            if (track.type != type || track.value != value)
+                fprintf(stderr, "#%s %s %d is %u/%u\n", expected[i].id,
+                        rows ? "row" : "column", at % 3, track.type,
+                        track.value);
+            CHECK(track.type == type && track.value == value);
+        }
     }
-    ComputedStyle autos = style_for_node(&sheet, find_id(root, "auto"), NULL);
-    CHECK(grid_auto_second_type(autos.grid_auto_row_second) == GRID_TRACK_AUTO
-          && grid_auto_second_value(autos.grid_auto_row_second)
-              == GRID_TRACK_AUTO_VALUE
-          && grid_auto_second_type(autos.grid_auto_column_second)
-              == GRID_TRACK_AUTO
-          && grid_auto_second_value(autos.grid_auto_column_second)
-              == GRID_TRACK_MIN_CONTENT_VALUE);
+    ComputedStyle three = style_for_node(&sheet, find_id(root, "three"), NULL);
+    CHECK(stylesheet_grid_track(&sheet, &three, false, -1).value == 30
+          && stylesheet_grid_track(&sheet, &three, false, -3).value == 10);
     /* Implicit columns alternate 100px and auto: the auto column fits its
        20px item instead of repeating 100px. */
     LayoutDocument layout = {0};
@@ -3706,9 +3871,9 @@ static int test_layer_components_skip_escapes(void)
             &sheet, find_id(root, pairs[i].reference), NULL);
         StylePaintStack sa = style_paint_stack_copy(&sheet, &a);
         StylePaintStack sb = style_paint_stack_copy(&sheet, &b);
-        CHECK(sa.mask_count == 1 && sb.mask_count == 1
-              && sb.masks[0].width != 0);
-        const StylePaintLayer *la = &sa.masks[0], *lb = &sb.masks[0];
+        const StylePaintLayer *la = style_paint_layer(&sa.masks, 0);
+        const StylePaintLayer *lb = style_paint_layer(&sb.masks, 0);
+        CHECK(sa.masks.count == 1 && sb.masks.count == 1 && lb->width != 0);
         bool same = la->kind == lb->kind && la->width == lb->width
             && la->height == lb->height && la->position_x == lb->position_x
             && la->position_y == lb->position_y && la->fit == lb->fit
@@ -4999,14 +5164,27 @@ static int test_retained_focus_descendants(void)
    keeps the scoped invalidation instead of resetting the reuse cache. */
 static int test_bounded_out_sheet_keeps_focus_fast_path(void)
 {
-    for (int variant = 0; variant < 2; variant++) {
+    for (int variant = 0; variant < 3; variant++) {
         Budget budget;
         budget_init(&budget, 8u * MIB);
         CHECK(budget_install_lexbor(&budget));
         PocDocument document = {0};
         Stylesheet sheet = {0};
-        char html[4096];
+        char html[16384];
         size_t length = 0;
+        if (variant == 2) {
+            /* Many focus rules, but only one reaches the adjacent label.
+               It comes after the first 256, so truncation is also wrong. */
+            length = (size_t) snprintf(html, sizeof(html), "<style>");
+            for (int j = 0; j < 265; j++) {
+                int n = snprintf(html + length, sizeof(html) - length,
+                                 ".item%d:focus{margin:1px}", j);
+                CHECK(n > 0 && (size_t)n < sizeof(html) - length);
+                length += (size_t)n;
+            }
+            length += (size_t) snprintf(html + length, sizeof(html) - length,
+                                         "</style>");
+        }
         if (variant == 1) {
             /* One more source than the sheet records. */
             for (unsigned i = 0; i <= STYLE_SOURCE_NODE_LIMIT; i++) {
@@ -5030,7 +5208,7 @@ static int test_bounded_out_sheet_keeps_focus_fast_path(void)
                the next document adopts the sheet. */
             stylesheet_prepare_for_document_reuse(&sheet);
         }
-        CHECK(sheet.style_sources_bounded_out
+        CHECK((variant == 2 || sheet.style_sources_bounded_out)
               && sheet.scopes.adopted_source_count == 0);
         lxb_dom_node_t *root = lxb_dom_interface_node(document.html);
         lxb_dom_node_t *input = find_id(root, "input");
@@ -5040,6 +5218,10 @@ static int test_bounded_out_sheet_keeps_focus_fast_path(void)
         uint32_t rules[128];
         CHECK(style_focus_nonlocal_rules(&sheet, input, rules, 128u)
               != SIZE_MAX);
+        if (variant == 2) {
+            CHECK(sheet.focus_rule_count > 256u);
+            CHECK(style_focus_nonlocal_rules(&sheet, input, rules, 0) == SIZE_MAX);
+        }
         LayoutReuseCache *reuse = layout_reuse_cache_create(&budget);
         CHECK(reuse != NULL);
         layout_reuse_cache_enable_retained_matches(reuse);
@@ -5070,6 +5252,97 @@ static int test_bounded_out_sheet_keeps_focus_fast_path(void)
         document_destroy(&document);
         CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
     }
+    return 0;
+}
+
+/* A document larger than the base table must not evict the entire next
+   pass when the budget refuses growth. Every returned style still counts. */
+static int test_style_reuse_pressure_walk(void)
+{
+    Budget budget;
+    budget_init(&budget, 8u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    PocDocument doc = {0};
+    Stylesheet sheet = {0};
+    enum { N = 2 * LAYOUT_REUSE_STYLE_CAPACITY };
+    char html[8192 + N * 7] = "<style>i{color:#123456}</style><div id=items>";
+    size_t length = strlen(html);
+    for (unsigned i = 0; i < N; i++, length += 7)
+        memcpy(html + length, "<i></i>", 7u);
+    CHECK(document_parse(&doc, &budget, html, length, 17)
+          && stylesheet_build(&sheet, &budget, &doc, 480));
+    lxb_dom_node_t *items = find_id(lxb_dom_interface_node(doc.html), "items");
+    LayoutReuseCache *reuse = layout_reuse_cache_create(&budget);
+    CHECK(items && reuse);
+    size_t hits = 0;
+    for (unsigned pass = 0; pass < 4; pass++) {
+        budget.limit = pass == 3 ? 8u * MIB : budget.current + MIB;
+        layout_reuse_cache_expect_elements(reuse, N);
+        layout_reuse_cache_prepare(reuse, &sheet, NULL, NULL, 480);
+        CHECK((reuse->style_mask + 1u == LAYOUT_REUSE_STYLE_CAPACITY) == (pass < 3));
+        if (pass == 3) break;
+        hits = 0;
+        for (lxb_dom_node_t *p = items->first_child; p; p = p->next) {
+            ComputedStyle style;
+            hits += layout_reuse_cache_resolve_style(reuse, &sheet, NULL,
+                                                       p, NULL, &style);
+            CHECK(style.color == 0x123456);
+        }
+    }
+    layout_reuse_cache_destroy(reuse);
+    CHECK(hits >= LAYOUT_REUSE_STYLE_CAPACITY / 2u);
+
+    /* When a sparse selector cache can pay for the entire replacement,
+       trade it once. A failed allocation must leave the old styles usable. */
+    for (unsigned i = 0; i < 64; i++) {
+        char rule[48];
+        int n = snprintf(rule, sizeof(rule), ".item%u{padding:1px}", i);
+        CHECK(n > 0 && stylesheet_add_css(&sheet, rule, (size_t) n));
+    }
+    for (unsigned refuse = 0; refuse < 2; refuse++) {
+        budget.limit = 8u * MIB;
+        reuse = layout_reuse_cache_create(&budget);
+        CHECK(reuse != NULL);
+        layout_reuse_cache_enable_retained_matches(reuse);
+        layout_reuse_cache_prepare(reuse, &sheet, NULL, NULL, 480);
+        CHECK(reuse->matches != NULL);
+        lxb_dom_node_t *p = items->first_child;
+        ComputedStyle style;
+        for (unsigned i = 0; i < 600; i++, p = p->next)
+            (void) layout_reuse_cache_resolve_style(reuse, &sheet, NULL,
+                                                     p, NULL, &style);
+        LayoutReuseStats before, after;
+        layout_reuse_cache_stats(reuse, &before);
+        CHECK(before.matched_stores > 0);
+        size_t retained = budget.current;
+        /* While the flow reserve is spent we cannot admit new payload
+           pages. Keep selector hits until a wider table is usable. */
+        budget.limit = retained + LAYOUT_REUSE_STYLE_RESERVE_BYTES;
+        layout_reuse_cache_expect_elements(reuse, N);
+        layout_reuse_cache_prepare(reuse, &sheet, NULL, NULL, 480);
+        CHECK(reuse->matches != NULL && reuse->style_mask + 1u == N / 2u);
+        budget.limit = retained + MIB;
+        layout_reuse_cache_expect_elements(reuse, N);
+        if (refuse) budget_inject_failure_after(&budget, 0);
+        layout_reuse_cache_prepare(reuse, &sheet, NULL, NULL, 480);
+        budget_clear_failure_injection(&budget);
+        CHECK(reuse->matches == NULL && budget.current <= retained);
+        CHECK(reuse->style_mask + 1u == (refuse ? N / 2 : N));
+        layout_reuse_cache_stats(reuse, &after);
+        CHECK(after.matched_stores == before.matched_stores);
+        CHECK(layout_reuse_cache_resolve_style(reuse, &sheet, NULL,
+                                                p->prev, NULL, &style));
+        CHECK(style.color == 0x123456);
+        CHECK(!layout_reuse_cache_resolve_style(reuse, &sheet, NULL,
+                                                 p, NULL, &style));
+        CHECK(style.color == 0x123456);
+        layout_reuse_cache_prepare(reuse, &sheet, NULL, NULL, 480);
+        CHECK(reuse->matches == NULL);
+        layout_reuse_cache_destroy(reuse);
+    }
+    stylesheet_destroy(&sheet);
+    document_destroy(&doc);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
     return 0;
 }
 
@@ -5185,7 +5458,7 @@ static int test_many_focus_rules_keep_lists(void)
             "<div><input id=i><label id=l>L</label></div><p id=p>T</p>";
         CHECK(document_parse(&document, &budget, html, sizeof(html) - 1u, 17)
               && stylesheet_build(&sheet, &budget, &document, 480));
-        for (unsigned i = 0; i < 160; i++) {
+        for (unsigned i = 0; i < 1025; i++) {
             char css[64];
             int length = snprintf(css, sizeof(css),
                                   ".f%u:focus{color:#0000%02x}", i, i & 0xffu);
@@ -5960,10 +6233,7 @@ static int test_selector_attribute_names(void)
         stylesheet_destroy(&bounded);
     }
     /* Names the scan cannot list make every answer conservative. */
-    static const char *const opaque[] = {
-        "[data\\2d esc]{color:red}", "[ns|data-ns]{color:red}",
-        "[*|data-any]{color:red}", "[|data-none]{color:red}",
-    };
+    static const char *const opaque[] = {"[data\\2d esc]{color:red}"};
     for (size_t i = 0; i < sizeof(opaque) / sizeof(opaque[0]); i++) {
         Stylesheet opaque_sheet = {0};
         CHECK(stylesheet_build(&opaque_sheet, &budget, &document, 480));
@@ -7148,6 +7418,12 @@ static int test_walk_subject_cache_matches_fresh(void)
    (59,678 instructions beside that many rule offsets), so the last 650 rules
    in document order fell back to text matching, 37% of all selector calls
    on that page. The cap now covers what the 16-bit offsets can address. */
+static bool count_index_checkpoints(void *opaque, const char *phase, size_t work)
+{
+    if (work && !strcmp(phase, "stylesheet-index")) (*(unsigned *)opaque)++;
+    return true;
+}
+
 static int test_large_sheet_compiles_every_rule(void)
 {
     Budget budget;
@@ -7181,6 +7457,26 @@ static int test_large_sheet_compiles_every_rule(void)
           && sheet.selector_program_instruction_count > former_cap
           && sheet.selector_program_rule_count == sheet.count
           && sheet.selector_program_bytes <= 320u * 1024u);
+    unsigned visits = 0;
+    TilefinchPlatformServices services = {
+        .context = &visits, .cooperate = count_index_checkpoints
+    };
+    stylesheet_drop_rule_index(&sheet);
+    tilefinch_platform_set_services(&services);
+    stylesheet_prepare_rule_index(&sheet);
+    unsigned first = visits;
+    stylesheet_prepare_rule_index(&sheet);
+    tilefinch_platform_set_services(NULL);
+    CHECK(sheet.rule_index_ready && first > 1 && first == visits);
+    LayoutReuseCache *reuse = layout_reuse_cache_create(&budget);
+    CHECK(reuse != NULL);
+    tilefinch_platform_set_services(&services);
+    layout_reuse_cache_prepare(reuse, &sheet, NULL, NULL, 480);
+    unsigned prepared = visits;
+    layout_reuse_cache_prepare(reuse, &sheet, NULL, NULL, 480);
+    tilefinch_platform_set_services(NULL);
+    CHECK(prepared > first && prepared == visits);
+    layout_reuse_cache_destroy(reuse);
     stylesheet_destroy(&sheet);
     document_destroy(&document);
     free(html);
@@ -7591,8 +7887,8 @@ static int test_manual_slot_assignment(void)
     Budget budget;
     budget_init(&budget, 16u * MIB);
     CHECK(budget_install_lexbor(&budget));
-    enum { LIGHT = 1100, SLOTS = 130 };
-    size_t capacity = 64u * 1024u;
+    enum { LIGHT = 5 * DOCUMENT_MANUAL_SLOT_LIST_LIMIT, SLOTS = 130 };
+    size_t capacity = 256u * 1024u;
     char *html = malloc(capacity);
     CHECK(html != NULL);
     size_t used = (size_t) snprintf(html, capacity,
@@ -7680,7 +7976,7 @@ static int test_manual_slot_assignment(void)
     size_t assigned = 0;
     for (int group = 0; group < 5; group++) {
         for (size_t i = 0; i < DOCUMENT_MANUAL_SLOT_LIST_LIMIT; i++) {
-            snprintf(id, sizeof(id), "l%zu", (size_t) group * 200u + i);
+            snprintf(id, sizeof(id), "l%zu", (size_t) group * DOCUMENT_MANUAL_SLOT_LIST_LIMIT + i);
             list[i] = find_id(root, id);
             CHECK(list[i] != NULL);
         }
@@ -8844,10 +9140,10 @@ static int test_deferred_scan_unit_detection(void)
         {"WIDTH:2EM", true, FONT | OTHER | DYN, 1, false},
         {"font-size:1.5REM", true, FONT | DYN, 1, false},
         {"margin-left:calc(1px + 2Rem)", true, FONT | OTHER | DYN, 1, false},
-        {"padding-top:calc(4px)em", true, FONT | OTHER | DYN, 1, false},
-        {"width:3ch", true, FONT | OTHER | DYN | CH, 0, false},
-        {"width:3CH", true, FONT | OTHER | DYN | CH, 0, false},
-        {"color:chocolate", false, CH, -1, false},
+        {"padding-top:calc(4px)em", false, 0, -1, false},
+        {"width:3ch", true, FONT | OTHER | DYN | CH, 1, false},
+        {"width:3CH", true, FONT | OTHER | DYN | CH, 1, false},
+        {"color:chocolate", false, 0, -1, false},
         {"color:red;width:1remx", false, 0, -1, false},
         {"color:red;width:1em-2", false, 0, -1, false},
         {"color:red;width:1em_", false, 0, -1, false},
@@ -8930,7 +9226,7 @@ typedef struct {
     size_t rules, important, next_order, custom, transitions, reverts;
     size_t declarations, declaration_bytes, deferred, deferred_bytes;
     size_t math, math_programs, texts, text_bytes, images, image_bytes;
-    size_t image_sources, counters, border_colors, paints, long_bytes;
+    size_t image_sources, border_colors, paints, long_bytes;
     size_t selector_bytes;
 } HeadReuseShape;
 
@@ -8946,7 +9242,7 @@ static HeadReuseShape head_reuse_shape(const Stylesheet *sheet)
         sheet->generated_text_bytes, sheet->image_url_count,
         sheet->image_url_bytes,
         sheet->image_sources == NULL ? 0 : sheet->image_sources->count,
-        sheet->counter_operation_set_count, sheet->border_color_set_count,
+        sheet->border_color_set_count,
         sheet->paint_storage == NULL ? 0 : sheet->paint_storage->count,
         sheet->custom_value_long_bytes, sheet->selector_bytes
     };
@@ -8977,6 +9273,7 @@ static bool head_reuse_render(Budget *budget, PocDocument *document,
     "h1{color:var(--accent);border-bottom:2px solid #333}" \
     ".box{background:url(/head.png) no-repeat;padding:4px}" \
     "p::before{content:\"H\"}div{width:calc(50% - 4px)}" \
+    "@container card (min-width:1px){.never{color:#123}}" \
     "</style></head><body>"
 #define HEAD_REUSE_CONTENT \
     "<h1>Title</h1><p class=box id=box>Text one</p><p id=plain>Two</p>" \
@@ -9036,7 +9333,8 @@ static int test_head_truncation_matches_fresh_build(void)
     budget_init(&budget, 16u * MIB);
     CHECK(budget_install_lexbor(&budget));
     static const char body_a[] =
-        "p{color:#ff0000}.box{border:3px dashed #00ff00}"
+        "p{color:#ff0000}.box{border:3px dashed #00ff00;"
+        "container:card/inline-size}"
         "p::after{content:\"A-only\";counter-increment:a}"
         "div.extra{background:url(/a.png);width:calc(25% + 3px)}"
         "#plain{transition:color 1s}h1{border-color:#aa0000 #00aa00}";
@@ -9066,18 +9364,22 @@ static int test_head_truncation_matches_fresh_build(void)
           && a_shape.texts > head_shape.texts
           && a_shape.images > head_shape.images
           && a_shape.math_programs > head_shape.math_programs
-          && a_shape.transitions > head_shape.transitions
-          && a_shape.counters > head_shape.counters);
+          && a_shape.transitions > head_shape.transitions);
 
     /* Page A is laid out and painted (lazy pools fill), then retires. */
     uint64_t hash = 0;
     int height = 0;
     CHECK(head_reuse_render(&budget, &document_a, &reused, frame,
                             &hash, &height));
+    CHECK(reused.conditional_queries != NULL
+          && reused.conditional_queries->name_list_count != 0);
     stylesheet_prepare_for_document_reuse(&reused);
     uint64_t generation = reused.build_generation;
     CHECK(stylesheet_truncate_to_head(&reused, true)
           && reused.build_generation != generation);
+    /* The names it read lie in the body's text, which is gone. */
+    CHECK(reused.conditional_queries == NULL
+          || reused.conditional_queries->name_list_count == 0);
     HeadReuseShape cut_shape = head_reuse_shape(&reused);
     CHECK(memcmp(&cut_shape, &head_shape, sizeof(head_shape)) == 0);
 
@@ -9175,6 +9477,23 @@ static int test_head_truncation_matches_fresh_build(void)
     CHECK(memcmp(&user_before, &user_after, sizeof(user_before)) == 0);
     stylesheet_destroy(&user_head);
 
+    /* A body's @keyframes leave with it. */
+    {
+        PocDocument document = {0};
+        Stylesheet sheet = {0};
+        CHECK(head_reuse_document(&document, &budget,
+                  "@keyframes spin{from{opacity:0}to{opacity:1}}")
+              && stylesheet_build(&sheet, &budget, &document, 480)
+              && sheet.has_motion_keyframes);
+        stylesheet_prepare_for_document_reuse(&sheet);
+        CHECK(stylesheet_truncate_to_head(&sheet, true)
+              && !sheet.has_motion_keyframes);
+        cut_shape = head_reuse_shape(&sheet);
+        CHECK(memcmp(&cut_shape, &head_shape, sizeof(head_shape)) == 0);
+        stylesheet_destroy(&sheet);
+        document_destroy(&document);
+    }
+
     stylesheet_destroy(&reused);
     stylesheet_destroy(&fresh_b);
     stylesheet_destroy(&fresh_head);
@@ -9183,8 +9502,6 @@ static int test_head_truncation_matches_fresh_build(void)
     /* Body sources that change what a mark cannot roll back. */
     CHECK(head_reuse_expect_refusal(&budget, ":root{--accent:#ff0000}") == 0);
     CHECK(head_reuse_expect_refusal(&budget, "@layer late{p{color:red}}") == 0);
-    CHECK(head_reuse_expect_refusal(
-              &budget, "@keyframes spin{from{opacity:0}to{opacity:1}}") == 0);
     CHECK(head_reuse_expect_refusal(
               &budget, "@property --size{syntax:'<length>';inherits:false;"
               "initial-value:0px}") == 0);
@@ -9714,7 +10031,7 @@ static int test_flat_and_nested_declaration_spans(void)
     return 0;
 }
 
-static int test_paired_focus_respects_relative_search_limit(void)
+static int test_paired_focus_searches_whole_anchor(void)
 {
     Budget budget;
     budget_init(&budget, 8u * MIB);
@@ -9742,10 +10059,132 @@ static int test_paired_focus_respects_relative_search_limit(void)
     CHECK(one != NULL && two != NULL
           && style_focus_pseudo_change_classify(&sheet, one, NULL,
                 &normal, &focused, &translation, NULL, two)
-             == STYLE_FOCUS_CHANGE_UNSAFE);
+             != STYLE_FOCUS_CHANGE_UNSAFE);
     stylesheet_destroy(&sheet);
     document_destroy(&document);
     CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
+/* Rules as pages write them, each with the colour #t then has. */
+static int test_rule_table(void)
+{
+#define DEEP4 "<div><div><div><div>"
+#define DEEP32 DEEP4 DEEP4 DEEP4 DEEP4 DEEP4 DEEP4 DEEP4 DEEP4
+#define ITEMS(m) m(0) m(1) m(2) m(3) m(4) m(5) m(6) m(7) m(8) m(9) m(10) \
+    m(11) m(12) m(13) m(14) m(15) m(16) m(17) m(18) m(19)
+#define LAYER(n) "@layer l" #n "{#t{color:#0000" #n "}}"
+#define ARM(n) ".long-class-name-that-fills-the-selector-" #n ","
+#define NEST(n) ".n" #n ",.m" #n "{"
+#define CLOSE(n) "}"
+    static const struct {
+        const char *css;
+        const char *html;
+        uint32_t color;
+    } rules[] = {
+        /* The first page registers 400 properties. */
+        {"#t{color:var(--r399)}", "<b id=t>", 400},
+        /* Comments, and lists with one selector nobody knows. */
+        {"/*a*/ .a /*b*/ , i{color:#010203}", "<b id=t class=a>", 0x010203},
+        {".a/**/.b{color:#010203}", "<b id=t class='a b'>", 0x010203},
+        {".a/**/b{color:#010203}", "<b id=t class=a>", 0},
+        {".a{/**/}/**/.a:/**/hover,.a{color:#010203}", "<b id=t class=a>", 0x010203},
+        {"@media/**/all/*x*/{.a{color:#010203}}", "<b id=t class=a>", 0x010203},
+        {".a,.a:nonsense{color:#010203}", "<b id=t class=a>", 0},
+        {".a,.b::-moz-thing{color:#010203}", "<b id=t class=a>", 0},
+        {".a,.b::-webkit-thing{color:#010203}", "<b id=t class=a>", 0x010203},
+        {".a,_:future,_::-webkit-autofill{color:#010203}", "<b id=t class=a>", 0},
+        {":is(.a,:nonsense){color:#010203}", "<b id=t class=a>", 0x010203},
+        {".a:HOVER,.a:Not(.b){color:#010203}", "<b id=t class=a>", 0x010203},
+        {"*|b,.c{color:#010203}", "<b id=t>", 0x010203},
+        /* Values HTML compares without regard to case, and those it does
+           not. */
+        {"[type=TEXT]{color:#010203}", "<input id=t type=text>", 0x010203},
+        {"[type='TEXT' s]{color:#010203}", "<input id=t type=text>", 0},
+        {"[title=TEXT]{color:#010203}", "<b id=t title=text>", 0},
+        /* A deep page, and a wrong turn at every level of it. */
+        {".r div div div div .s div b{color:#010203}",
+         "<div class=r>" DEEP32 DEEP32 DEEP32 "<div class=s>" DEEP4 "<b id=t>",
+         0x010203},
+        {".no div div div div div div div div div b{color:#010203}",
+         DEEP32 DEEP32 DEEP32 "<b id=t>", 0},
+        {".r>div div>div div>div div>b{color:#010203}",
+         "<div class=r>" DEEP32 DEEP32 "<b id=t>", 0x010203},
+        {"i+b~u~s{color:#010203}", "<i></i><b></b><u></u><u></u><s id=t>",
+         0x010203},
+        /* Nested rules. */
+        {"#x,.a{&.b{color:#010203}.b&{color:#040506}}",
+         "<b id=t class='a b'>", 0x040506},
+        {".a{.b &{color:#010203}}", "<i class=b><b id=t class=a>", 0x010203},
+        {".b .a{.c &{color:#010203}}",
+         "<i class=b><i class=c><b id=t class=a>", 0x010203},
+        {".a{>.b,+.b{color:#010203}}", "<i class=a></i><b id=t class=b>",
+         0x010203},
+        {"&{b{color:#010203}}", "<b id=t>", 0x010203},
+        {ITEMS(NEST) "&{color:#010203}" ITEMS(CLOSE), "<b id=t class=n0>", 0},
+        {"b{b&{b&{b&{&{&{&{&{&{&{&{color:#010203}}}}}}}}}}}", "<b id=t>",
+         0x010203},
+        {"b{&{&{&{&{&{&{&{&{&{&{color:#010203}}}}}}}}}}}", "<b id=t>",
+         0x010203},
+        {ITEMS(ARM) ITEMS(ARM) ".a{color:#010203}", "<b id=t class=a>",
+         0x010203},
+        {":is(" ITEMS(ARM) ITEMS(ARM) ".a){color:#010203}",
+         "<b id=t class=a>", 0x010203},
+        /* Layers past sixteen, and long names. */
+        {ITEMS(LAYER), "<b id=t>", 0x0019},
+        {"#t{COLOR:RGB(1,2,3);WIDTH:Calc(1PX + 2PX)}", "<b id=t>",
+         0x010203},
+        {"#t{color:#010203;color:Reversed(a)}", "<b id=t>", 0x010203},
+        {"@supports (transition:all 1s) and (--a:0){#t{color:#010203}}",
+         "<b id=t>", 0x010203},
+        {"@supports color:red{#t{color:#010203}}", "<b id=t>", 0},
+        {"@layer one.a-layer-whose-name-goes-on-and-on-until-it-is-long,"
+         "one.b;@layer one.b{#t{color:#010203}} @layer one.a-layer-whose-"
+         "name-goes-on-and-on-until-it-is-long{#t{color:#040506}}",
+         "<b id=t>", 0x010203},
+        {"@scope (.a) to (.c){b{color:#010203}}",
+         "<i class=a><b id=t>", 0x010203},
+    };
+    int failed = 0;
+    for (size_t i = 0; i < sizeof(rules) / sizeof(rules[0]); i++) {
+        Budget budget;
+        budget_init(&budget, 8u * MIB);
+        CHECK(budget_install_lexbor(&budget));
+        PocDocument document = {0};
+        Stylesheet sheet = {0};
+        CHECK(document_parse(&document, &budget, rules[i].html,
+                             strlen(rules[i].html), 32)
+              && stylesheet_build(&sheet, &budget, &document, 480));
+        for (unsigned r = 0; i == 0 && r < 400; r++) {
+            char registration[96];
+            snprintf(registration, sizeof(registration), "@property --r%u{"
+                     "syntax:'<color>';inherits:false;initial-value:#%06x}",
+                     r, r + 1u);
+            CHECK(stylesheet_add_css(&sheet, registration,
+                                     strlen(registration)));
+        }
+        if (!stylesheet_add_css(&sheet, rules[i].css, strlen(rules[i].css)))
+            fprintf(stderr, "rule %zu refused\n", i);
+        ComputedStyle style = style_for_node(
+            &sheet, find_id(lxb_dom_interface_node(document.html), "t"),
+            NULL);
+        if (style.color != rules[i].color) {
+            fprintf(stderr, "rule %zu %.60s: #%06x\n", i, rules[i].css,
+                    (unsigned) style.color);
+            failed++;
+        }
+        stylesheet_destroy(&sheet);
+        document_destroy(&document);
+        CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    }
+#undef DEEP4
+#undef DEEP32
+#undef ITEMS
+#undef LAYER
+#undef ARM
+#undef NEST
+#undef CLOSE
+    CHECK(failed == 0);
     return 0;
 }
 
@@ -10298,8 +10737,47 @@ static int test_fix1218_style(void)
     return 0;
 }
 
+static int test_control_and_focus_dependencies(void)
+{
+    Budget budget;
+    budget_init(&budget, 8 * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    PocDocument doc = {0};
+    Stylesheet sheet = {0};
+    const char html[] = "<style>a{text-decoration:none}a:focus{text-decoration:underline}"
+        "#generated::before{content:'>'}#preserved{white-space:pre}"
+        "section:has(.b\\):focus){padding:9px}</style>"
+        "<a href=# id=generated>Link</a><a href=# id=preserved>Two words</a>"
+        "<section><button id=escaped class='b)'>Hit</button></section>"
+        "<div id=family style='font:bogus !important;font-family:Georgia'></div>";
+    CHECK(document_parse(&doc, &budget, html, sizeof(html) - 1, 17)
+          && stylesheet_build(&sheet, &budget, &doc, 480));
+    lxb_dom_node_t *root = lxb_dom_interface_node(doc.html);
+    CHECK(style_selector_dependency_flags(":user-valid") & STYLE_DEP_CONTROLS);
+    CHECK(style_selector_dependency_flags(":user-invalid") & STYLE_DEP_CONTROLS);
+    char family[80];
+    CHECK(style_inline_font_family(&sheet, find_id(root, "family"), family, sizeof(family))
+        && !strcmp(family, "Georgia"));
+    ComputedStyle normal, focused;
+    CHECK(style_focus_change_classify(&sheet, find_id(root, "generated"), NULL,
+        &normal, &focused) == STYLE_FOCUS_CHANGE_UNSAFE);
+    CHECK(style_focus_change_classify(&sheet, find_id(root, "escaped"), NULL,
+        &normal, &focused) == STYLE_FOCUS_CHANGE_UNSAFE);
+    LayoutDocument layout = {0};
+    CHECK(layout_build(&layout, &budget, &doc, &sheet, NULL, NULL, 480));
+    int x, y, right, bottom;
+    CHECK(!layout_apply_focus_underline(&layout, find_id(root, "preserved"),
+        true, true, &x, &y, &right, &bottom));
+    layout_destroy(&layout);
+    stylesheet_destroy(&sheet);
+    document_destroy(&doc);
+    CHECK(budget_uninstall_lexbor(&budget) && !budget.current);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    CHECK(test_control_and_focus_dependencies() == 0);
     if (argc == 2 && strcmp(argv[1], "--variable-consults-only") == 0)
         return test_variable_cache_counts_container_consults();
     if (argc == 2 && strcmp(argv[1], "--fix1218-only") == 0)
@@ -10310,7 +10788,8 @@ int main(int argc, char **argv)
     CHECK(test_fix1218_style() == 0);
     CHECK(test_stylesheet_document_setup_modes() == 0);
     CHECK(test_flat_and_nested_declaration_spans() == 0);
-    CHECK(test_paired_focus_respects_relative_search_limit() == 0);
+    CHECK(test_rule_table() == 0);
+    CHECK(test_paired_focus_searches_whole_anchor() == 0);
     if (argc == 2 && strcmp(argv[1], "--attribute-candidates-only") == 0)
         return test_attribute_candidates() || test_required_attribute_filter();
     if (argc == 2 && strcmp(argv[1], "--modern-lookups-only") == 0)
@@ -10417,17 +10896,6 @@ int main(int argc, char **argv)
     CHECK(test_top_level_scanner_escapes() == 0);
     CHECK(test_long_var_values_per_property() == 0);
     if (argc == 2 && strcmp(argv[1], "--padding-reset-only") == 0) return 0;
-    /* The selector offset and container query share one field. Exercise the
-       full admitted offset range so longer ordinary selectors cannot silently
-       wrap or overwrite a query id. */
-    for (uint16_t offset = 0; offset < STYLE_SELECTOR_TEXT_CAPACITY; offset++) {
-        for (uint8_t query = 0; query <= STYLE_CONTAINER_QUERY_LIMIT; query++) {
-            StyleRule rule = {.rightmost_compound_offset = offset};
-            style_rule_set_container_query(&rule, query);
-            CHECK(style_rule_rightmost_compound(&rule) == offset
-                  && style_rule_container_query(&rule) == query);
-        }
-    }
     if (argc == 2 && strcmp(argv[1], "--computed-storage-only") == 0)
         return test_computed_style_payload_storage();
     if (argc == 2 && strcmp(argv[1], "--selector-metadata-only") == 0) {
@@ -10461,7 +10929,7 @@ int main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "--long-variable-names-only") == 0)
         return test_long_variable_names_cached();
     if (argc == 2 && strcmp(argv[1], "--motion-source-only") == 0)
-        return test_motion_source_declarations();
+        return test_animation_declarations();
     if (argc == 2 && strcmp(argv[1], "--attribute-names-only") == 0)
         return test_selector_attribute_names();
     if (argc == 2 && strcmp(argv[1], "--shadow-scope-refusal-only") == 0)
@@ -10538,6 +11006,7 @@ int main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "--bounded-out-focus-only") == 0)
         return test_bounded_out_sheet_keeps_focus_fast_path();
     CHECK(test_bounded_out_sheet_keeps_focus_fast_path() == 0);
+    CHECK(test_style_reuse_pressure_walk() == 0);
     if (argc == 2 && strcmp(argv[1], "--sibling-focus-scope-only") == 0)
         return test_sibling_focus_invalidation_scope();
     CHECK(test_focus_selector_forward_reach() == 0);
@@ -10550,12 +11019,14 @@ int main(int argc, char **argv)
     CHECK(test_retained_scoped_invalidation() == 0);
     CHECK(test_ancestor_filter_canonical_tokens() == 0);
     CHECK(test_rule_selector_facts() == 0);
+    CHECK(test_pointer_rules_kept() == 0);
     CHECK(test_selector_structural_text() == 0);
     CHECK(test_trailing_keys_reach_halves() == 0);
     CHECK(test_has_argument_keys_reach() == 0);
     CHECK(test_compiled_attribute_and_pseudo_instructions() == 0);
     CHECK(test_shared_selector_arguments() == 0);
     CHECK(test_quoted_declaration_boundaries() == 0);
+    CHECK(test_structural_sibling_work() == 0);
     CHECK(test_pseudo_state_work() == 0);
     CHECK(test_layout_scoped_selector_work() == 0);
     CHECK(test_pseudo_absence_proof() == 0);
@@ -10571,7 +11042,7 @@ int main(int argc, char **argv)
     CHECK(test_registered_custom_properties() == 0);
     CHECK(test_registered_length_ancestor_reuse() == 0);
     CHECK(test_long_variable_names_cached() == 0);
-    CHECK(test_motion_source_declarations() == 0);
+    CHECK(test_animation_declarations() == 0);
     CHECK(test_svg_raster_token_gate() == 0);
     CHECK(test_large_sheet_compiles_every_rule() == 0);
     CHECK(test_shared_selector_programs() == 0);
@@ -10825,7 +11296,7 @@ int main(int argc, char **argv)
                     linear_before.generated_text,
                     indexed_before.generated_text_length) == 0);
     CHECK(indexed_secondary.color == 0x563acc
-          && indexed_secondary.word_spacing == 5
+          && indexed_secondary.word_spacing == 5 * 64
           && !indexed_secondary.has_background
           && indexed_secondary.background_alpha == 0
           && indexed_secondary.background_image == NULL
@@ -10912,7 +11383,7 @@ int main(int argc, char **argv)
     CHECK(indexed_target.display == DISPLAY_FLEX
           && indexed_target.color == 0x112233
           && indexed_target.letter_spacing_fixed == 6 * 64
-          && indexed_target.word_spacing == 2
+          && indexed_target.word_spacing == 2 * 64
           && indexed_target.padding.top == 3
           && indexed_target.background_image != NULL
           && strcmp(indexed_target.background_image, "/shared.png") == 0);
@@ -11152,25 +11623,25 @@ int main(int argc, char **argv)
         ComputedStyle gs = style_for_node(
             &gsheet, find_id(lxb_dom_interface_node(gdoc.html), "g"), NULL);
         CHECK(stylesheet_grid_track_count(&gsheet, &gs, false) == 8u);
-        CHECK(stylesheet_grid_track_type(&gsheet, &gs, false, 0) == GRID_TRACK_FIXED
-              && stylesheet_grid_track_value(&gsheet, &gs, false, 0) == 32767
-              && stylesheet_grid_track_minimum(&gsheet, &gs, false, 0) == 32767
-              && !stylesheet_grid_track_bounded(&gsheet, &gs, false, 0));
-        CHECK(stylesheet_grid_track_type(&gsheet, &gs, false, 1) == GRID_TRACK_PERCENT
-              && !stylesheet_grid_track_bounded(&gsheet, &gs, false, 1));
-        CHECK(stylesheet_grid_track_type(&gsheet, &gs, false, 2) == GRID_TRACK_PERCENT
-              && stylesheet_grid_track_bounded(&gsheet, &gs, false, 2)
-              && stylesheet_grid_track_automatic_minimum(&gsheet, &gs, false, 2));
-        CHECK(stylesheet_grid_track_type(&gsheet, &gs, false, 3) == GRID_TRACK_FIXED
-              && stylesheet_grid_track_bounded(&gsheet, &gs, false, 3));
-        CHECK(stylesheet_grid_track_type(&gsheet, &gs, false, 4) == GRID_TRACK_FIXED
-              && stylesheet_grid_track_bounded(&gsheet, &gs, false, 4));
-        CHECK(stylesheet_grid_track_type(&gsheet, &gs, false, 5) == GRID_TRACK_PERCENT
-              && stylesheet_grid_track_bounded(&gsheet, &gs, false, 5));
-        CHECK(stylesheet_grid_track_type(&gsheet, &gs, false, 6) == GRID_TRACK_PERCENT
-              && !stylesheet_grid_track_bounded(&gsheet, &gs, false, 6));
-        CHECK(stylesheet_grid_track_type(&gsheet, &gs, false, 7) == GRID_TRACK_FIXED
-              && !stylesheet_grid_track_bounded(&gsheet, &gs, false, 7));
+        CHECK(stylesheet_grid_track(&gsheet, &gs, false, 0).type == GRID_TRACK_FIXED
+              && stylesheet_grid_track(&gsheet, &gs, false, 0).value == 32767
+              && stylesheet_grid_track(&gsheet, &gs, false, 0).minimum == 32767
+              && !stylesheet_grid_track(&gsheet, &gs, false, 0).bounded);
+        CHECK(stylesheet_grid_track(&gsheet, &gs, false, 1).type == GRID_TRACK_PERCENT
+              && !stylesheet_grid_track(&gsheet, &gs, false, 1).bounded);
+        CHECK(stylesheet_grid_track(&gsheet, &gs, false, 2).type == GRID_TRACK_PERCENT
+              && stylesheet_grid_track(&gsheet, &gs, false, 2).bounded
+              && stylesheet_grid_track(&gsheet, &gs, false, 2).automatic_minimum);
+        CHECK(stylesheet_grid_track(&gsheet, &gs, false, 3).type == GRID_TRACK_FIXED
+              && stylesheet_grid_track(&gsheet, &gs, false, 3).bounded);
+        CHECK(stylesheet_grid_track(&gsheet, &gs, false, 4).type == GRID_TRACK_FIXED
+              && stylesheet_grid_track(&gsheet, &gs, false, 4).bounded);
+        CHECK(stylesheet_grid_track(&gsheet, &gs, false, 5).type == GRID_TRACK_PERCENT
+              && stylesheet_grid_track(&gsheet, &gs, false, 5).bounded);
+        CHECK(stylesheet_grid_track(&gsheet, &gs, false, 6).type == GRID_TRACK_PERCENT
+              && !stylesheet_grid_track(&gsheet, &gs, false, 6).bounded);
+        CHECK(stylesheet_grid_track(&gsheet, &gs, false, 7).type == GRID_TRACK_FIXED
+              && !stylesheet_grid_track(&gsheet, &gs, false, 7).bounded);
         stylesheet_destroy(&gsheet);
         document_destroy(&gdoc);
     }

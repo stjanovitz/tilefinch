@@ -10,6 +10,12 @@
 #include <ctype.h>
 #include <string.h>
 
+/* Hidden by a clip or a scale, which showing the box does not undo. */
+static bool style_geometry_hides(const ComputedStyle *style)
+{
+    return style->hidden || style->transform_scale_q14 == 0;
+}
+
 static bool style_attribute_token_is(lxb_dom_node_t *node,
                                      const char *name,
                                      const char *wanted)
@@ -186,12 +192,6 @@ static bool style_subtree_is_readable_page_shell(lxb_dom_node_t *root)
     return heading && text_bytes >= 64u;
 }
 
-static bool style_is_direct_main_child(lxb_dom_node_t *node)
-{
-    return node != NULL && node->parent != NULL
-        && style_tag_is(node->parent, "main");
-}
-
 /* When the bounded script realm is retired, server-rendered pages can retain
    content staged behind the conventional opacity-0 utility while waiting for
    JavaScript. Reveal that explicit utility and already-visible-parent images.
@@ -203,7 +203,7 @@ static bool style_static_staged_content_reveals(
 {
     if (sheet == NULL || node == NULL || style == NULL || style->opacity != 0
         || style->display == DISPLAY_NONE || style->visibility_hidden
-        || style->hidden || (parent != NULL && parent->opacity == 0)) {
+        || style_geometry_hides(style) || (parent != NULL && parent->opacity == 0)) {
         return false;
     }
     /* The bounded subtree walk only when the cheap gate leaves it open. */
@@ -241,7 +241,7 @@ void style_compat_post_cascade(const Stylesheet *sheet,
         && (style_tag_is(node, "html") || style_tag_is(node, "body"))
         && (style->display == DISPLAY_NONE || style->visibility_hidden
             || style->opacity == 0)
-        && !style->hidden
+        && !style_geometry_hides(style)
         && style_subtree_is_readable_page_shell(node)) {
         if (!lxb_dom_element_has_attribute(
                 lxb_dom_interface_element(node),
@@ -271,10 +271,9 @@ void style_compat_post_cascade(const Stylesheet *sheet,
        remain behind a script-controlled wrapper.  Reveal only a non-modal
        wrapper containing an h1; successful pipelines preserve ordinary
        responsive and dialog hiding semantics. */
-    if (sheet != NULL && style->display == DISPLAY_NONE && !style->hidden
+    if (sheet != NULL && sheet->static_custom_element_fallback
+        && style->display == DISPLAY_NONE && !style_geometry_hides(style)
         && !style->fixed_position
-        && (sheet->static_custom_element_fallback
-            || style_is_direct_main_child(node))
         && style_subtree_has_primary_heading(node)) {
         if (!lxb_dom_element_has_attribute(
                 lxb_dom_interface_element(node),

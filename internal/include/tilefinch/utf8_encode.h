@@ -6,8 +6,8 @@
 /* Encode one Unicode scalar value as UTF-8 into bytes[4]. Returns the byte
    count, or 0 for a surrogate (U+D800..U+DFFF) or a value above U+10FFFF,
    neither of which has a UTF-8 encoding. */
-static inline size_t tilefinch_utf8_encode(unsigned codepoint,
-                                           unsigned char bytes[4])
+inline size_t tilefinch_utf8_encode(unsigned codepoint,
+                                    unsigned char bytes[4])
 {
     if (codepoint <= 0x7fu) {
         bytes[0] = (unsigned char) codepoint;
@@ -35,8 +35,8 @@ static inline size_t tilefinch_utf8_encode(unsigned codepoint,
 
 /* The longest prefix of text[0..length) that does not end inside a character,
    for cutting bounded text: a cut character would draw as a missing glyph. */
-static inline size_t tilefinch_utf8_complete_prefix(const char *text,
-                                                    size_t length)
+inline size_t tilefinch_utf8_complete_prefix(const char *text,
+                                             size_t length)
 {
     if (length == 0) return 0;
     size_t start = length - 1u;

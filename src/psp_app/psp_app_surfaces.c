@@ -516,7 +516,7 @@ const char *psp_collections_row_url(
     return surface->view.rows[row].detail;
 }
 
-/* The section a UI action refers to, so one handler serves all three. */
+/* Actions outside the Library leave the current section selected. */
 PspUiCollectionSection psp_collections_action_section(
     PspUiAction action, PspUiCollectionSection current)
 {

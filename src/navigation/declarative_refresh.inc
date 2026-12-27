@@ -226,48 +226,36 @@ static bool navigation_refresh_advance(NavigationSession *session,
     return true;
 }
 
-/* The next load of url replaces the current history entry (historyHandling
-   "replace"): a followed refresh, or location.replace() to another
-   document. A reload or fragment navigation keeps its entry, so callers
-   arm only cross-document targets. */
-static void navigation_arm_history_replace(NavigationSession *session,
-                                           const char *url)
+void navigation_clear_intent(NavigationSession *session)
 {
-    session->history_replace_url_hash = navigation_refresh_url_hash(url);
-    session->history_replace_armed = true;
+    /* Keep the URL buffer cold on the common address path. */
+    session->intent.initiator_url[0] = '\0';
+    session->intent.source = NAV_INTENT_ADDRESS;
+    session->intent.user_activated = false;
+    session->intent.replace_history = false;
+    session->intent.target_hash = 0;
+    session->intent.history_delta = 0;
+    session->intent.deferred = false;
+    session->history_replace_generation = 0;
 }
 
-/* A navigation this document starts (a page script, or its refresh): the
-   document is the referer and the activation is the script's; with
-   `replace` the navigation replaces the current history entry. */
-static void navigation_note_document_initiator(NavigationSession *session,
-                                               const char *url,
-                                               bool user_activated,
-                                               bool replace)
+void navigation_note_intent(NavigationSession *session, const char *url,
+    NavigationIntentSource source, bool activated, bool replace)
 {
-    const char *current_url = navigation_active_document_url(session);
-    if (current_url != NULL) {
-        snprintf(session->pending_navigation_referer,
-                 sizeof(session->pending_navigation_referer), "%s",
-                 current_url);
-        session->pending_navigation_same_origin =
-            tilefinch_url_same_origin(current_url, url);
-    }
-    session->pending_navigation_user_activated = user_activated;
-    if (replace) navigation_arm_history_replace(session, url);
+    navigation_clear_intent(session);
+    const char *current = navigation_active_document_url(session);
+    if (current)
+        snprintf(session->intent.initiator_url, sizeof(session->intent.initiator_url),
+                 "%s", current);
+    session->intent.source = source;
+    session->intent.target_hash = navigation_refresh_url_hash(url);
+    session->intent.user_activated = activated;
+    session->intent.replace_history = replace;
 }
 
-/* A page-script navigation the runtime marked "replace" (location.replace,
-   location.reload) replaces the entry when it leaves the document. */
-static void navigation_note_script_initiator(NavigationSession *session,
-                                             const char *url,
-                                             bool user_activated,
-                                             bool replace)
+bool navigation_intent_matches(const NavigationSession *session, const char *url)
 {
-    navigation_note_document_initiator(
-        session, url, user_activated,
-        replace && !navigation_urls_share_document(
-                       navigation_active_document_url(session), url));
+    return url && session->intent.target_hash == navigation_refresh_url_hash(url);
 }
 
 /* Marks the due refresh followed and records it like a page-script
@@ -282,7 +270,7 @@ static void navigation_refresh_follow(NavigationSession *session,
     snprintf(url, capacity, "%s", refresh->url);
     if (NAVIGATION_TEST_COUNTERS) session->refresh.followed++;
     session->refresh.chain++;
-    navigation_note_document_initiator(session, url, false, true);
+    navigation_note_intent(session, url, NAV_INTENT_REFRESH, false, true);
 }
 
 /* navigation_begin: any navigation of this browsing context ends a refresh
@@ -302,9 +290,9 @@ void navigation_refresh_supersede(NavigationSession *session)
 /* navigation_begin: the arming belongs to the navigation starting now. */
 void navigation_hand_history_replace(NavigationSession *session)
 {
-    session->history_replace_generation = session->history_replace_armed
+    session->history_replace_generation = session->intent.replace_history
         ? session->generation : 0;
-    session->history_replace_armed = false;
+    session->intent.replace_history = false;
 }
 
 /* Load start or direct commit of `generation`: whether it is the armed
@@ -318,8 +306,7 @@ bool navigation_take_history_replace(NavigationSession *session,
     bool replace = !record_history
         && session->history_replace_generation != 0
         && session->history_replace_generation == generation
-        && session->history_replace_url_hash
-               == navigation_refresh_url_hash(url);
+        && navigation_intent_matches(session, url);
     session->history_replace_generation = 0;
     return replace;
 }

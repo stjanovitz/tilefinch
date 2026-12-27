@@ -6,6 +6,7 @@ and drives the host lab with `js` commands, whose values come back on the
 tests/test_web_platform_conformance.c.
 """
 from pathlib import Path
+import base64
 import json
 import os
 import re
@@ -419,6 +420,134 @@ class ConformanceLabTest(unittest.TestCase):
                 results = json.loads(values[0])
                 self.assertEqual((results['seq'], results['fit']),
                                  (expected, '20,100'))
+
+    def test_history_state_outlives_the_page(self):
+        # A script goes back to an earlier document and reloads it: every
+        # entry has its state again, structured values included.
+        script = ('<script>var S=sessionStorage,n=+(S.n||0),'
+                  'log=JSON.parse(S.log||"[]");S.n=n+1;'
+                  'function note(){var s=history.state;log.push([n,'
+                  'location.search,s&&s.d instanceof Date?"d"+s.d.getTime()'
+                  ':s,performance.getEntriesByType("navigation")[0].type]'
+                  '.join("|"));S.log=JSON.stringify(log)}note();'
+                  'function go(f){setTimeout(f,60)}</script>')
+        first = ('<!doctype html><body><p>one</p>' + script + '<script>'
+                 'onpopstate=note;if(n===0){'
+                 'history.replaceState({d:new Date(5)},"");'
+                 'history.pushState("two","","?2");'
+                 'go(function(){location.href="/b"})}'
+                 'if(n===2)go(function(){location.reload()});'
+                 'if(n===3)go(function(){history.back()})</script></body>')
+        second = ('<!doctype html><body><p>two</p>' + script +
+                  '<script>go(function(){history.back()})</script></body>')
+        _, values = self.run_lab(
+            {'/a': (first, HTML), '/a?2': (first, HTML),
+             '/b': (second, HTML)}, '/a',
+            'tick 60 33\njs sessionStorage.log\n')
+        self.assertEqual(json.loads(values[0]), [
+            '0|||navigate', '1|||navigate', '2|?2|two|back_forward',
+            '3|?2|two|reload', '3||d5|reload'])
+
+    def test_pictures_at_blob_addresses(self):
+        # The address answers while it stands and the picture stays after
+        # it is revoked; a policy without blob: refuses it.
+        data = base64.b64encode(png(6, 4, (0, 128, 0))).decode()
+        page = ('<!doctype html>%s<body><img id=a><div id=b style="width:9px;'
+                'height:9px"></div><canvas id=c></canvas><script>var R={};'
+                'var bytes=Uint8Array.from(atob("' + data + '"),'
+                'function(c){return c.charCodeAt(0)});'
+                'function at(type){return URL.createObjectURL('
+                'new Blob([bytes],{type:type}))}'
+                'function show(name,image,url,then){image.onload=function(){'
+                'R[name]=image.naturalWidth;if(then)then(url)};'
+                'image.onerror=function(){R[name]="error"};image.src=url}'
+                'show("page",a,at("image/png"),URL.revokeObjectURL);'
+                'var gone=at("image/png");URL.revokeObjectURL(gone);'
+                'show("gone",new Image(),gone);'
+                'var apart=new Image();show("apart",apart,at(""),function(){'
+                'var pen=c.getContext("2d");pen.drawImage(apart,0,0);'
+                'R.pixel=[].join.call(pen.getImageData(1,1,1,1).data)});'
+                'b.style.backgroundImage="url("+at("image/png")+")"'
+                '</script></body>')
+        policy = ('<meta http-equiv=Content-Security-Policy '
+                  'content="img-src data:">')
+        for head, loaded in (('', True), (policy, False)):
+            with self.subTest(policy=head):
+                _, values = self.run_lab(
+                    {'/a': (page % head, HTML)}, '/a',
+                    'pump 20 33\njs a.after(document.createElement("hr"))\n'
+                    'pump 5 33\njs JSON.stringify([R,a.naturalWidth])\n')
+                results, width = json.loads(values[1])
+                self.assertEqual(results['gone'], 'error')
+                self.assertEqual(results['page'], 6 if loaded else 'error')
+                self.assertEqual(results['apart'], 6 if loaded else 'error')
+                self.assertEqual(width, 6 if loaded else 0)
+                if loaded:
+                    self.assertEqual(results['pixel'], '0,128,0,255')
+
+    def test_submissions_and_downloads_fire_navigate(self):
+        # The page may refuse a submission, by script or by a press, or take
+        # it over; a refused download starts nothing.
+        page = ('<!doctype html><body style="margin:0"><form id=f action=/to '
+                'method=post><button id=b name=n value=v style="width:90px;'
+                'height:40px">go</button></form><a id=d href=/file '
+                'download=x>d</a><script>var R=[],take=false;'
+                'navigation.onnavigate=function(e){R.push([e.navigationType,'
+                'e.destination.url.replace(location.origin,""),'
+                'e.formData&&e.formData.get("n"),e.userInitiated,'
+                'e.downloadRequest,e.sourceElement.id].join("|"));'
+                'if(take)e.intercept({handler:function(){R.push("taken")}});'
+                'else e.preventDefault()};'
+                'onload=function(){f.submit();f.requestSubmit(b);d.click()}'
+                '</script></body>')
+        _, values = self.run_lab(
+            {'/a': (page, HTML)}, '/a',
+            'pump 10 33\nclick 30 15\npump 10 33\n'
+            'js take=true,f.method="get",f.requestSubmit()\npump 5 33\n'
+            'js R.push(location.href.slice(location.origin.length)),JSON.stringify(R)\n')
+        self.assertEqual(json.loads(values[1]), [
+            'push|/to||false||f', 'push|/to|v|false||b',
+            'push|/file||false|x|d', 'push|/to|v|true||b',
+            'push|/to?||false||f', 'taken', '/to?'])
+
+    def test_page_sends_its_frames_on(self):
+        # location reads as the frame's own and sends it elsewhere; a frame
+        # of another origin can be sent on but not read, and the page's
+        # policy decides about each address.
+        policy = ('<meta http-equiv=Content-Security-Policy '
+                  'content="frame-src https://conformance.test/one">')
+        page = ('<!doctype html>%s<body><iframe id=a src=/one width=90 '
+                'height=40></iframe><iframe id=b src=/one sandbox=allow-scripts '
+                'width=90 height=40></iframe><script>var R=[];'
+                'onmessage=function(e){R.push(e.data)};'
+                'function read(f){try{return f()}catch(e){return e.name}}'
+                'var made=document.createElement("iframe");'
+                'made.src=URL.createObjectURL(new Blob(["<script>'
+                'parent.postMessage(\\"blob\\",\\"*\\")<"+"/script>"],'
+                '{type:"text/html"}));document.body.append(made)'
+                '</script></body>')
+        kid = ('<!doctype html><p>k</p><script>parent.postMessage('
+               'location.pathname+location.search,"*")</script>')
+        for head, reached in (
+                ('', ['/one', '/one', '/one', '/two?a', '/two?b', '/two?c',
+                      'blob']),
+                (policy, ['/one', '/one', '/one'])):
+            with self.subTest(policy=head):
+                _, values = self.run_lab(
+                    {'/a': (page % head, HTML), '/one': (kid, HTML),
+                     '/two?a': (kid, HTML), '/two?b': (kid, HTML),
+                     '/two?c': (kid, HTML)}, '/a',
+                    'pump 30 33\njs (()=>{var w=a.contentWindow;return ['
+                    'w.location.pathname,w.innerWidth,w.innerHeight,'
+                    'read(function(){return b.contentWindow.location.href})]'
+                    '.join()})()\n'
+                    'js a.contentWindow.location.reload()\npump 20 33\n'
+                    'js void(a.contentWindow.location.href="two?a")\n'
+                    'pump 20 33\njs void(a.contentWindow.location="/two?b")\n'
+                    'js b.contentWindow.location.replace("/two?c")\n'
+                    'pump 30 33\njs JSON.stringify(R.sort())\n')
+                self.assertEqual(values[0], '/one,90,40,SecurityError')
+                self.assertEqual(json.loads(values[-1]), reached)
 
 
 if __name__ == '__main__':

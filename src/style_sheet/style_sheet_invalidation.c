@@ -70,15 +70,18 @@ void style_rule_relational_filter(const StyleRule *rule,
     if (rule == NULL || rule->selector == NULL) return;
     const char *text = rule->selector;
     size_t length = rule->selector_length;
-    size_t split = style_rule_rightmost_compound(rule);
+    size_t split = rule->rightmost_compound_offset;
     if (split > length) return;
     /* :has() makes an element's match depend on its descendants, `of S`
        nth forms on its siblings' classes, and escaped identifiers cannot be
        hashed like the live class list. */
-    if (selector_text_has_ci(text, length, ":has(")
-        || memchr(text, '\\', length) != NULL
-        || (selector_text_has_ci(text, length, ":nth-")
-            && selector_text_has_ci(text, length, " of "))) return;
+    if (memchr(text, '\\', length) != NULL) return;
+    if (memchr(text, '(', length) == NULL) {
+        /* Without a function the subject's own tokens are not asked for. */
+        length = split;
+    } else if (selector_text_has_ci(text, length, ":has(")
+               || (selector_text_has_ci(text, length, ":nth-")
+                   && selector_text_has_ci(text, length, " of "))) return;
     filter->relational_opaque = false;
     unsigned square = 0;
     unsigned parentheses = 0;
@@ -368,11 +371,15 @@ static bool identity_test_token(const char *text, size_t length, size_t at,
                                 char kind, unsigned *form, char *value,
                                 size_t *value_length, uint32_t *token)
 {
+    const char *span = NULL;
     size_t close = identity_test_close(text, length, at);
     if (close == length
         || !style_attribute_identity_test_parse(
-               text + at + 1u, close - at - 1u, form, value, value_length))
+               text + at + 1u, close - at - 1u, form, value, &span,
+               value_length)
+        || *value_length >= STYLE_SELECTOR_IDENTIFIER_CAPACITY)
         return false;
+    if (span != value) memcpy(value, span, *value_length);
     if (kind == '#') *form |= STYLE_IDENTITY_TEST_ID;
     *token = identity_test_hash(*form, value, *value_length);
     return true;
@@ -431,8 +438,11 @@ static bool identity_tests_add_selector(Stylesheet *sheet,
         uint32_t token = 0;
         if (kind == 0 || kind == '\\'
             || !identity_test_token(text, length, at, kind, &form, value,
-                                    &value_length, &token))
-            continue;
+                                    &value_length, &token)) {
+            if (value_length < sizeof(value)) continue;
+            tests->complete = false;
+            return true;
+        }
         if (identity_tests_hold(tests, form, value, value_length)) continue;
         if (tests->count == STYLE_IDENTITY_TEST_ROW_LIMIT
             || value_length > UINT8_MAX
@@ -505,6 +515,11 @@ static const StyleIdentityTests *stylesheet_identity_tests(
     tests->complete = true;
     bool ok = true;
     for (size_t i = 0; ok && tests->complete && i < sheet->count; i++) {
+        if (i && (i & 255u) == 0
+            && !tilefinch_platform_cooperate("stylesheet-identity", i)) {
+            ok = false;
+            break;
+        }
         const StyleRule *rule = &sheet->rules[i];
         if (rule->selector != NULL
             && memchr(rule->selector, '[', rule->selector_length) != NULL)
@@ -839,7 +854,7 @@ bool stylesheet_identity_scan(const Stylesheet *sheet,
     for (size_t i = 0; i < sheet->count; i++) {
         const StyleRule *rule = &sheet->rules[i];
         if (!identity_scan_selector(rule->selector, rule->selector_length,
-                                    style_rule_rightmost_compound(rule),
+                                    rule->rightmost_compound_offset,
                                     scan, tests)) return false;
     }
     for (size_t i = 0; i < sheet->custom_rule_count; i++) {
@@ -1126,11 +1141,12 @@ bool style_rule_subject_attribute_bloom(
     const char *name = style_rule_leading_attribute(
         compound, compound_length, &length, &test, &test_length);
     if (name == NULL) return false;
-    char value[STYLE_SELECTOR_IDENTIFIER_CAPACITY];
+    char scratch[STYLE_SELECTOR_IDENTIFIER_CAPACITY];
+    const char *value = NULL;
     size_t value_length = 0;
     unsigned form = 0;
-    bool parsed = style_attribute_identity_test_parse(test, test_length, &form,
-                                                       value, &value_length);
+    bool parsed = style_attribute_identity_test_parse(
+        test, test_length, &form, scratch, &value, &value_length);
     StyleTokenBloom required;
     if (parsed && form == STYLE_ATTRIBUTE_TEST_EXACT && value_length <= 128u) {
         required = style_attribute_exact_bloom(name, length, value, value_length);
@@ -1287,7 +1303,7 @@ static bool svg_raster_selector_tokens(Stylesheet *sheet, const char *text,
             if (!counted) continue;
             const char *token = text + begin;
             size_t token_length = end - begin;
-            char unescaped[STYLE_CUSTOM_SELECTOR_CAPACITY];
+            char unescaped[STYLE_SELECTOR_IDENTIFIER_CAPACITY];
             if (memchr(token, '\\', token_length) != NULL) {
                 if (!style_css_unescape_value(token, token_length, unescaped,
                                         sizeof(unescaped))) return false;
@@ -1322,14 +1338,14 @@ static void stylesheet_prepare_svg_raster_tokens(Stylesheet *sheet)
         const StyleCustomRule *rule = &sheet->custom_rules[i];
         bool custom_property = rule->name_length > 2
             && rule->name[0] == '-' && rule->name[1] == '-';
-        if (!custom_property
-            && style_retained_presentation_index(
-                   rule->name, rule->name_length) < 0) continue;
-        /* Of the presentation values only opacity is not inherited: it
-           reaches a raster when it matches the SVG itself, whose own class
-           changes always refresh it. */
-        bool relational_only = !custom_property
-            && span_case_equal(rule->name, rule->name_length, "opacity");
+        int presentation = custom_property ? 0
+            : style_retained_presentation_index(rule->name, rule->name_length);
+        if (presentation < 0) continue;
+        /* A presentation value that is not inherited reaches a raster when
+           it matches the SVG itself, whose own class changes always refresh
+           it. */
+        bool relational_only =
+            presentation >= (int) STYLE_RETAINED_PRESENTATION_INHERITED;
         opaque = rule->selector == NULL
             || !svg_raster_selector_tokens(
                    sheet, rule->selector, rule->selector_length,
@@ -1636,6 +1652,18 @@ bool stylesheet_selectors_reference_attribute_prefix(
     return low < sheet->selector_attribute_name_count
         && selector_attribute_name_order(
                names + offsets[low], name, name_length) == 0;
+}
+
+bool stylesheet_selectors_contain(const Stylesheet *sheet, const char *text)
+{
+    for (size_t i = 0; i < sheet->count; i++)
+        if (style_find_ignoring_case(sheet->rules[i].selector, text) != NULL)
+            return true;
+    for (size_t i = 0; i < sheet->custom_rule_count; i++)
+        if (style_find_ignoring_case(sheet->custom_rules[i].selector, text)
+            != NULL)
+            return true;
+    return false;
 }
 
 static bool declaration_may_read_attr(const StyleDeclaration *declaration)

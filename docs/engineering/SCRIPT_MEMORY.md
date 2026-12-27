@@ -176,6 +176,20 @@ to the Budget. While the realm's bootstrap runs, automatic collection waits
 for an allocation that would not otherwise fit. It is armed from the
 bootstrap's live heap before page script starts.
 
+## Tables a page fills
+
+Timers, message ports, observers, custom-element definitions and the like
+have no limit in any standard. Each of their tables admits a small number
+unconditionally. Past it, `__tilefinchMayGrow` (`js_may_grow`,
+`src/js_runtime/js_runtime_host.c`) admits the next entry while the realm can
+still obtain memory for as many entries again, up to the headroom a realm
+must keep to survive a refusal
+(`SCRIPT_ADMISSION_MEMORY_STOP_HEADROOM_BYTES`); it collects garbage first
+when a collection is due. A fixed bound far above that stops a page that
+adds forever. A new table asks the same question rather than picking a limit
+that some page will meet. Timers the browser keeps for itself are never
+refused.
+
 ## Exhaustion
 
 A realm whose allocation was refused is judged by the heap it can still
@@ -211,8 +225,9 @@ obtain, never by how the refusal reached the page
   even if the script caught the exception. Otherwise keep the live body.
   The realm stops,
   the summary reads "JavaScript stopped at its memory limit", the
-  static-content cascade applies, the page qualifies for
-  [Basic view](../BASIC_VIEW.md#automatic-fallback), and the site is
+  static-content cascade applies, and the surviving layout is checked for
+  readable text and a painted, script-independent content link before
+  preparing [Basic view](../BASIC_VIEW.md#automatic-fallback). The site is
   noted for opening in Basic view next time.
 - **Keep otherwise.** The realm runs on and the exception is an ordinary
   author error; a turn that failed only because of it counts as a completed

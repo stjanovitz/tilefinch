@@ -20,6 +20,7 @@
                                    relayout: classification, style
                                    sources, layout reuse, geometry proofs
      navigation_relayout.c         relayout
+     navigation_pointer.c          what :hover and :active match
      navigation_background.c       background page work: deferred
                                    images, fonts and resources
      navigation_probes.c           validation builds only: the bodies of
@@ -130,7 +131,7 @@ struct NavigationFramePresentation {
    stacks and the full window together hold at most 64 positions. */
 typedef struct NavigationPosition {
     struct NavigationPosition *next;
-    char *url, *title, *effective_url;
+    char *url, *title, *effective_url, *script_state;
     uint32_t position;
     PageViewState view;
 } NavigationPosition;
@@ -416,6 +417,9 @@ typedef struct {
        arrive (a slow server, a parser waiting for a script). */
     bool preview_resting;
     bool pre_eof_preview_style_refresh_attempted;
+    /* Consecutive parser feeds coalesced for a header drawer. UINT8_MAX
+       retires this one-shot allowance, including after a stalled feed. */
+    uint8_t drawer_preview_feeds;
     /* Two slots: a new preview is built and painted at its final address
        while the live one stays scrollable. At most one is live. */
     NavigationRetainedPreview previews[2];
@@ -459,6 +463,22 @@ typedef enum {
     NAVIGATION_FINALIZE_COMMIT,
     NAVIGATION_FINALIZE_DONE
 } NavigationFinalizePhase;
+
+/* Common display checkpoint. If the page itself is retired, its inline
+   image table cannot be borrowed when displaying the failure overlay. */
+typedef struct {
+    ViewportContext viewport;
+    const FontSet *fonts;
+    const ImageResources *images;
+    uint64_t resource_fingerprint;
+    int left, top, right, bottom;
+    bool style_rebuild_required, damage_valid;
+} NavigationDisplayCheckpoint;
+
+void navigation_display_checkpoint(const NavigationSession *session,
+    NavigationDisplayCheckpoint *state);
+void navigation_display_restore(NavigationSession *session,
+    const NavigationDisplayCheckpoint *state);
 
 struct NavigationLoad {
     NavigationSession *session;
@@ -531,17 +551,7 @@ struct NavigationLoad {
     bool low_memory_replacement;
     bool incumbent_retired;
     bool replacement_outcome_reported;
-    ViewportContext incumbent_viewport;
-    const FontSet *incumbent_fonts;
-    const ImageResources *incumbent_images;
-    bool incumbent_images_page_owned;
-    uint64_t incumbent_resource_fingerprint;
-    bool incumbent_style_rebuild_required;
-    bool incumbent_relayout_damage_valid;
-    int incumbent_relayout_damage_left;
-    int incumbent_relayout_damage_top;
-    int incumbent_relayout_damage_right;
-    int incumbent_relayout_damage_bottom;
+    NavigationDisplayCheckpoint incumbent;
 };
 
 enum { NAVIGATION_FOCUS_PAINT_CANDIDATE_LIMIT = 4 };
@@ -637,7 +647,17 @@ bool navigation_build_usable_stylesheet_fallback(Stylesheet *stylesheet,
     Budget *budget, const PocDocument *document,
     const ViewportContext *viewport);
 bool navigation_install_usable_stylesheet_fallback(NavigationSession *session);
-bool navigation_install_minimal_stylesheet_fallback(NavigationSession *session);
+typedef struct {
+    size_t failures, injected;
+} NavigationLayoutAttempt;
+
+static inline NavigationLayoutAttempt navigation_layout_attempt(const Budget *budget)
+{
+    return (NavigationLayoutAttempt) {budget->failure_count, budget->injected_failure_count};
+}
+
+bool navigation_recover_initial_layout(NavigationSession *session,
+    NavigationLayoutAttempt attempt, LayoutBuildJob **job);
 ImageRetargetReader navigation_image_reader(const NavigationSession *session,
     int near, int far);
 void navigation_lend_image_boxes(NavigationSession *session,
@@ -661,14 +681,14 @@ bool navigation_load_web_fonts(NavigationSession *session,
 ScriptNavigationTiming navigation_timing_from_fetch(uint64_t navigation_started_us,
     uint64_t response_completed_us, uint64_t response_headers_elapsed_us,
     const FetchResult *fetch);
-bool navigation_canvas_author_fonts_allowed(const void *opaque);
+bool navigation_author_fonts(void *opaque, ScriptAuthorFonts *fonts);
 ScriptRuntime *navigation_create_runtime(NavigationSession *session,
     PocDocument *document, const char *url, const char *document_referrer,
     uint64_t navigation_started_us, const char *referrer_policy,
     bool defer_document_scripts, const ViewportContext *viewport,
     ScriptDocumentScope document_scope, FetchSchedulerDomain *fetch_domain,
     const Stylesheet *stylesheet, ImageResources *canvas_images,
-    const FontSet *fonts, ScriptResult *result);
+    const FontSet *fonts, const char *location_href, ScriptResult *result);
 bool navigation_flush_candidate_geometry(void *opaque);
 bool navigation_flush_committed_geometry(void *opaque);
 void navigation_update_font_usage(NavigationSession *session);
@@ -685,6 +705,11 @@ bool navigation_resource_fingerprint(NavigationSession *session,
     const PocDocument *document, uint64_t *hash);
 void navigation_damage_add(int *left, int *top, int *right, int *bottom,
     const DrawCommand *command);
+void navigation_set_damage(NavigationSession *session, int left, int top,
+                           int right, int bottom);
+void navigation_include_damage(NavigationSession *session, const int bounds[4]);
+void navigation_owe_damage(NavigationSession *session);
+void navigation_publish_layout(NavigationSession *session);
 void navigation_damage_add_rect(int *left, int *top, int *right, int *bottom,
     int x, int y, int width, int height);
 bool navigation_fixed_focus_context_equal(const LayoutDocument *old,
@@ -699,6 +724,9 @@ void navigation_record_soft_script_error(NavigationSession *session,
     const ExternalScriptMetrics *metrics);
 void navigation_positions_clear(Budget *budget, NavigationPosition **stack);
 void navigation_entry_destroy(Budget *budget, NavigationEntry *entry);
+void navigation_position_clear(Budget *budget, NavigationPosition *item);
+/* Before the page's realm goes: keep what its scripts put in history.state. */
+void navigation_keep_history_states(NavigationSession *session);
 bool navigation_page_has_owned_state(const NavigationPage *page);
 void navigation_free_frame_message(Budget *budget, NavigationMessage *message);
 void navigation_frame_drop_heavy_hold(NavigationFrame *frame);
@@ -709,8 +737,14 @@ void navigation_frame_release_document(NavigationSession *session,
     NavigationFrame *frame);
 void navigation_frame_dispose(NavigationSession *session,
     NavigationFrame *frame);
+void navigation_clear_image_targets(Budget *budget, NavigationPage *page);
 void navigation_release_image_job(NavigationPage *page,
     NavigationImageRelease mode);
+typedef enum {
+    PAGE_JOBS_STOP, PAGE_JOBS_RETIRE
+} NavigationPageJobEnd;
+void navigation_end_page_jobs(NavigationSession *session, NavigationPage *page,
+                              NavigationPageJobEnd mode, const char *reason);
 void navigation_page_destroy_value(NavigationSession *session,
     NavigationPage *page);
 void navigation_page_destroy(NavigationSession *session);
@@ -762,6 +796,8 @@ bool navigation_load_frames(NavigationSession *session,
 bool navigation_refresh_frame_presentation_or_defer(
     NavigationSession *session, NavigationFrame *frame);
 bool navigation_progress_frames(NavigationSession *session);
+void navigation_follow_frame(NavigationSession *session,
+                             NavigationFrame *frame);
 
 /* navigation/declarative_refresh.inc */
 void navigation_refresh_adopt_header(NavigationSession *session,
@@ -771,14 +807,13 @@ void navigation_hand_history_replace(NavigationSession *session);
 bool navigation_take_history_replace(NavigationSession *session,
     uint64_t generation, const char *url, bool record_history);
 
-/* navigation/configuration.inc */
-void navigation_history_pack(NavigationPosition *slot, NavigationEntry *entry,
-    NavigationPosition *next);
+/* navigation/navigation_history.c */
 bool navigation_history_push(NavigationSession *session, const char *url,
     const char *title, uint64_t document_id);
-bool navigation_history_push_live(NavigationSession *session, const char *url);
 bool navigation_history_replace_current(NavigationSession *session,
     const char *url, const char *title, uint64_t document_id);
+
+/* navigation/diagnostics.inc */
 bool navigation_page_capability_trace_setup(NavigationSession *session);
 void navigation_page_capability_trace_report(NavigationSession *session);
 
@@ -893,6 +928,12 @@ bool navigation_finish_authoritative_layout(NavigationSession *session,
 bool navigation_build_reader_band(NavigationSession *session,
     LayoutDocument *layout, const FontSet *fonts, const ImageResources *images,
     int ordinary, int available, bool *truncated, int *prefetch_start);
+const char *navigation_prepare_publication(
+    NavigationSession *owner, NavigationSession *candidate,
+    const NavigationCandidateHooks *hooks, uint64_t generation,
+    const char *url, bool record, bool replace);
+void navigation_retire_replaced_page(NavigationSession *owner, NavigationPage *page);
+void navigation_mark_committed(NavigationSession *session);
 bool navigation_commit_document(NavigationSession *session,
     uint64_t generation, const char *url, PocDocument *document,
     int viewport_width, const FontSet *fonts, const ImageResources *images,
@@ -916,13 +957,17 @@ void navigation_stream_try_pre_eof_preview(
 bool navigation_test_consume_static_fallback_layout_refusal(void);
 bool navigation_test_consume_same_document_relayout_refusal(void);
 void navigation_attach_history(NavigationSession *session);
+unsigned navigation_restored_target(void *opaque, int delta, ScriptHistoryTarget *target);
 void navigation_clamp_scroll_to_layout(NavigationSession *session);
+/* The same, after the content in view moved by `shift` (scroll anchoring). */
+void navigation_shift_scroll_to_layout(NavigationSession *session, int shift);
 
 /* navigation/navigation_mutations.c */
 bool navigation_selector_mentions_attribute(const Stylesheet *sheet,
     const char *attribute);
 bool navigation_head_scripts_are_nonvisual(const NavigationPage *page,
     bool relational, lxb_dom_node_t *changed);
+void navigation_retire_subtree(void *opaque, const lxb_dom_node_t *root);
 void navigation_bind_node_retirement(NavigationSession *session);
 void navigation_stream_bind_node_retirement(
     NavigationDocumentStream *stream);
@@ -944,7 +989,14 @@ const char *navigation_page_document_url(NavigationSession *session);
    its own between loading the sheets and laying out. */
 bool navigation_settle_style_preloads(
     NavigationSession *session, lxb_dom_node_t *const *nodes, size_t count);
-bool navigation_try_append_style_sources(NavigationSession *session,
+void navigation_pause_image_preloads(NavigationPage *page);
+typedef enum {
+    STYLE_APPEND_REFUSED,  /* original sheet remains usable */
+    STYLE_APPEND_APPLIED,
+    STYLE_APPEND_PARTIAL   /* rebuild before reusing any style */
+} NavigationStyleAppend;
+NavigationStyleAppend navigation_try_append_style_sources(
+    NavigationSession *session,
     const ScriptMutationJournal *mutations, bool images_rebuilt,
     bool *images_unaccounted, bool *images_affected,
     NavigationStyleImageScope *image_scope,
@@ -997,6 +1049,9 @@ void navigation_prepare_geometry_proof(
 
 /* navigation/navigation_background.c */
 size_t navigation_web_font_reserve(const NavigationSession *session);
+/* Whether the page still loads something its load event waits for: images
+   far below the reader and frames without room do not count. */
+bool navigation_load_event_waits(const NavigationSession *session);
 /* Laid-out entries far from the reader give way, as for a viewport look
    (navigation_background.c). */
 void navigation_evict_far_images(

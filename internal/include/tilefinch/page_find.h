@@ -23,7 +23,11 @@ typedef struct {
     PageFindPosition end;
     int top;
     int bottom;
-    bool fixed;
+    unsigned fixed : 1;
+    /* Only the outer edges can be partial. Cache their advances + 1
+       in the existing flag word until the next geometry refresh. */
+    unsigned first_px : 15;
+    unsigned last_px : 15;
 } PageFindMatch;
 
 typedef struct {

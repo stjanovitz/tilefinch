@@ -241,8 +241,7 @@ bool layout_block_flexrow_section(LayoutContext *context,
                 total_grow_frozen_basis,
                 item->style.flex_grow == 0 && child_basis < child_minimum
                     ? child_minimum : child_basis);
-            total_grow = layout_add_coordinate(
-                total_grow, item->style.flex_grow);
+            total_grow = flex_add_grow(total_grow, item->style.flex_grow);
             total_main_auto_margins += item->style.margin_left_auto + item->style.margin_right_auto;
             if (item->style.flex_shrink > 0) {
                 int shrink_capacity = child_basis - child_minimum;
@@ -261,7 +260,7 @@ bool layout_block_flexrow_section(LayoutContext *context,
     }
     if (flex_row && flex_children != 0 && !replaced_content) {
         layout_flush_line(line);
-        const TableTracks *table_tracks = table_row && context->placing_table_row == node
+        TableTracks *table_tracks = table_row && context->placing_table_row == node
             ? context->placing_row_tracks : NULL;
         /* The anonymous row of a separated-borders display:table box keeps
            border-spacing around and between its cells, as an explicit row
@@ -344,10 +343,6 @@ bool layout_block_flexrow_section(LayoutContext *context,
            this temporary side table. Keep retained box sizes unchanged. */
         size_t baseline_limit = flex_children < 128u ? flex_children : 128u;
         bool baseline_allocation_tried = false;
-        if (table_tracks != NULL && table_tracks->border_collapse) {
-            cursor_x = layout_add_coordinate(
-                cursor_x, table_tracks->collapsed_left_gutter);
-        }
         if (css_table_spacing) {
             cursor_x = layout_add_coordinate(cursor_x, css_spacing_x);
         }
@@ -458,13 +453,9 @@ bool layout_block_flexrow_section(LayoutContext *context,
                 && !item->anonymous_text) {
                 (void) table_cell_placement(
                     table_tracks, item->node, &placed_column,
-                    &table_span, NULL);
+                    &table_span);
                 table_child_index = placed_column;
-                cursor_x = layout_add_coordinate(
-                    content_x,
-                    table_tracks->border_collapse
-                        ? table_tracks->collapsed_left_gutter
-                        : 0);
+                cursor_x = content_x;
                 for (size_t i = 0;
                      i < placed_column && i < table_tracks->count; i++) {
                     cursor_x = layout_add_coordinate(
@@ -491,6 +482,12 @@ bool layout_block_flexrow_section(LayoutContext *context,
                         layout_clamp_coordinate(
                             (int64_t) table_tracks->spacing_x
                             * (int64_t) (table_span - 1u)));
+                }
+                if (table_tracks->rtl) {
+                    /* The columns run from the right edge. */
+                    cursor_x = layout_add_coordinate(
+                        content_x, content_width - child_width
+                                       - (cursor_x - content_x));
                 }
             } else if (table_row) {
                 child_width = content_width / (int) flex_children;
@@ -722,7 +719,10 @@ bool layout_block_flexrow_section(LayoutContext *context,
                     return false;
                 }
             }
-            if (child_bottom > row_bottom) row_bottom = child_bottom;
+            if (child_bottom > row_bottom
+                && !(table_tracks != NULL && !item->anonymous_text
+                     && table_cell_leaves_row(context, item->node)))
+                row_bottom = child_bottom;
             int natural = layout_item_natural_height(
                 context, item, child_bottom - cursor_y);
             if (!style->flex_wrap && natural > scratch->natural_content)
@@ -797,7 +797,10 @@ bool layout_block_flexrow_section(LayoutContext *context,
             int aligned_bottom = layout_add_coordinate(
                 layout_add_coordinate(aligned_box->y, aligned_box->height),
                 aligned_item->style.margin.bottom);
-            if (aligned_bottom > row_bottom) row_bottom = aligned_bottom;
+            if (aligned_bottom > row_bottom
+                && !(table_tracks != NULL && !aligned_item->anonymous_text
+                     && table_cell_leaves_row(context, aligned_item->node)))
+                row_bottom = aligned_bottom;
         }
         int cross_bottom = layout_add_coordinate(
             flex_flow_top, cross_height);

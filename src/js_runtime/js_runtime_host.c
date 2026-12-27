@@ -5,6 +5,7 @@
    Part of the js_runtime owner (src/js_runtime/js_runtime_private.h). */
 
 #include "js_runtime/js_runtime_private.h"
+#include "web_url.h"
 
 /* HTML's HostGetCodeForEval operation unwraps only authentic TrustedScript
    instances.  The bootstrap helper is non-configurable and validates its
@@ -68,7 +69,8 @@ static void clock_increment(uint64_t *value)
 }
 
 /* DOM "parse a selector" for querySelector(), matches() and closest():
-   true when the argument is a valid selector list (selector_syntax.c). */
+   false when the argument is no valid selector list (selector_syntax.c),
+   else true, or the text to use in its place when it was not normal. */
 static JSValue js_selector_syntax_valid(JSContext *context,
                                         JSValueConst this_value,
                                         int argc, JSValueConst *argv)
@@ -78,10 +80,28 @@ static JSValue js_selector_syntax_valid(JSContext *context,
     size_t length = 0;
     const char *text = JS_ToCStringLen(context, &length, argv[0]);
     if (text == NULL) return JS_EXCEPTION;
-    bool valid = selector_syntax_valid_mode(text, length,
-                                           argc > 1 && JS_ToBool(context, argv[1]) > 0);
+    unsigned mode = argc > 1 && JS_ToBool(context, argv[1]) > 0
+        ? SELECTOR_SYNTAX_FORGIVING : SELECTOR_SYNTAX_SUPPORTS;
+    JSValue result = JS_UNDEFINED;
+    if (mode == SELECTOR_SYNTAX_FORGIVING
+        && selector_syntax_plain(text, length)) {
+        result = JS_TRUE;
+    } else if (selector_text_is_normal(text, length, false)) {
+        result = JS_NewBool(context,
+                            selector_syntax_valid_mode(text, length, mode));
+    } else {
+        char *normal = length > (SIZE_MAX - 1u) / 6u ? NULL
+            : js_malloc(context, length * 6u + 1u);
+        if (normal == NULL) result = JS_EXCEPTION;
+        else {
+            length = selector_text_normalize(text, length, normal, false);
+            result = selector_syntax_valid_mode(normal, length, mode)
+                ? JS_NewStringLen(context, normal, length) : JS_FALSE;
+            js_free(context, normal);
+        }
+    }
     JS_FreeCString(context, text);
-    return JS_NewBool(context, valid);
+    return result;
 }
 
 static JSValue js_css_supports(JSContext *context,
@@ -96,9 +116,14 @@ static JSValue js_css_supports(JSContext *context,
     if (sheet == NULL) {
         scratch = budget_calloc(bridge->budget, 1u, sizeof(*scratch));
         if (scratch == NULL) return JS_FALSE;
-        scratch->budget = bridge->budget;
-        scratch->viewport_width = bridge->viewport_width;
-        scratch->viewport_height = bridge->viewport_height;
+        if (!stylesheet_initialize(
+                scratch, bridge->budget, bridge->viewport_width,
+                bridge->viewport_height, bridge->viewport_width,
+                bridge->viewport_height)) {
+            stylesheet_destroy(scratch);
+            budget_free(bridge->budget, scratch);
+            return JS_FALSE;
+        }
         sheet = scratch;
     }
     size_t first_length = 0;
@@ -126,14 +151,8 @@ static JSValue js_css_supports(JSContext *context,
             }
             return JS_EXCEPTION;
         }
-        if (first_length <= 95 && second_length <= 223) {
-            char query[320];
-            memcpy(query, first, first_length);
-            query[first_length] = ':';
-            memcpy(query + first_length + 1, second, second_length);
-            supported = stylesheet_supports_matches(
-                sheet, query, first_length + second_length + 1u);
-        }
+        supported = stylesheet_supports_declaration(
+            sheet, first, first_length, second, second_length);
         JS_FreeCString(context, second);
     }
     JS_FreeCString(context, first);
@@ -142,39 +161,6 @@ static JSValue js_css_supports(JSContext *context,
         budget_free(bridge->budget, scratch);
     }
     return JS_NewBool(context, supported);
-}
-
-static JSValue js_stylesheet_has_motion_keyframes(
-    JSContext *context, JSValueConst this_value, int argc,
-    JSValueConst *argv)
-{
-    (void) this_value;
-    (void) argc;
-    (void) argv;
-    DomBridge *bridge = JS_GetContextOpaque(context);
-    return JS_NewBool(
-        context, bridge != NULL && bridge->stylesheet != NULL
-                     && bridge->stylesheet->motion_css_keyframes != 0);
-}
-
-JSValue js_rt_stylesheet_motion_source(
-    JSContext *context, JSValueConst this_value, int argc,
-    JSValueConst *argv)
-{
-    (void) this_value;
-    (void) argc;
-    (void) argv;
-    DomBridge *bridge = JS_GetContextOpaque(context);
-    const Stylesheet *sheet = bridge == NULL ? NULL : bridge->stylesheet;
-    /* The captured, non-author-visible capability also supplies content
-       identity without copying the optional source on a cache hit. */
-    if (argc > 0 && JS_ToBool(context, argv[0]))
-        return JS_NewInt64(context, sheet == NULL ? 0 : (int64_t) sheet->build_generation);
-    /* An incomplete prefix cannot replace the DOM style fallback: later
-       inline rules may be absent even though the normal cascade has them. */
-    if (sheet == NULL || sheet->motion_css == NULL
-        || sheet->motion_css_bounded_out) return JS_UNDEFINED;
-    return JS_NewStringLen(context, sheet->motion_css, sheet->motion_css_length);
 }
 
 double js_rt_performance_clock_value(DomBridge *bridge, bool advance,
@@ -264,6 +250,36 @@ double js_rt_scheduler_sample(const DomBridge *bridge)
         ? (double) (current - bridge->performance_origin_ns)
               / 1000000.0
         : 0.0;
+}
+
+/* Whether a page may add one more to `count` things of a kind that no
+   standard limits (timers, observers, queued messages). The tables ask
+   only past the count any page may have, and then the memory the page has
+   left decides: room for as many again at JS_GROWN_ENTRY_BYTES each, up to
+   what a realm needs to survive a refused allocation. The fixed bound stops
+   a page that adds forever. */
+enum { JS_GROWN_ENTRY_LIMIT = 65536, JS_GROWN_ENTRY_BYTES = 1024 };
+static JSValue js_may_grow(JSContext *context, JSValueConst this_value,
+                           int argc, JSValueConst *argv)
+{
+    (void) this_value;
+    DomBridge *bridge = JS_GetContextOpaque(context);
+    ScriptRuntime *runtime = bridge == NULL ? NULL : bridge->host;
+    int64_t count = 0;
+    if (runtime == NULL || argc < 1
+        || JS_ToInt64(context, &count, argv[0]) < 0 || count < 0
+        || count >= JS_GROWN_ENTRY_LIMIT)
+        return JS_FALSE;
+    size_t needed = (size_t) count * JS_GROWN_ENTRY_BYTES;
+    if (needed > SCRIPT_ADMISSION_MEMORY_STOP_HEADROOM_BYTES)
+        needed = SCRIPT_ADMISSION_MEMORY_STOP_HEADROOM_BYTES;
+    size_t room = script_runtime_heap_obtainable(runtime);
+    if (room < needed
+        && js_rt_gc_due(runtime)) {
+        JS_RunGC(runtime->runtime);
+        room = script_runtime_heap_obtainable(runtime);
+    }
+    return JS_NewBool(context, room >= needed);
 }
 
 static JSValue js_scheduler_now(JSContext *context,
@@ -700,6 +716,25 @@ static JSValue js_request_navigation(JSContext *context,
     DomBridge *bridge = JS_GetContextOpaque(context);
     if (bridge == NULL || argc < 1)
         return JS_ThrowTypeError(context, "navigation URL is required");
+    if (JS_IsNumber(argv[0])) {
+        /* A step into another document. The owner resolves the address. */
+        int32_t delta = 0;
+        ScriptHistoryTarget target = {0};
+        if (bridge->history_callback == NULL || bridge->history_lookup == NULL
+            || bridge->host == NULL
+            || bridge->host->document_scope != SCRIPT_DOCUMENT_SCOPE_TOP_LEVEL
+            || JS_ToInt32(context, &delta, argv[0]) < 0
+            || bridge->history_lookup(bridge->history_opaque, delta, &target)
+                   != SCRIPT_HISTORY_OTHER_DOCUMENT) return JS_FALSE;
+        bridge->navigation_url[0] = '\0';
+        bridge->navigation_delta = delta;
+        bridge->navigation_requested = true;
+        bridge->navigation_follows_link = false;
+        bridge->navigation_replace = bridge->navigation_reload = false;
+        bridge->navigation_user_activated =
+            js_rt_bridge_user_activation_is_active(bridge);
+        return JS_TRUE;
+    }
     size_t length = 0;
     const char *url = JS_ToCStringLen(context, &length, argv[0]);
     if (url == NULL) return JS_EXCEPTION;
@@ -714,10 +749,13 @@ static JSValue js_request_navigation(JSContext *context,
     snprintf(bridge->navigation_url, sizeof(bridge->navigation_url), "%s",
              url);
     bridge->navigation_requested = true;
+    bridge->navigation_delta = 0;
     bridge->navigation_follows_link = false;
     JS_RT_XHR_COUNT(bridge->host, navigation_accepted);
     bridge->navigation_replace = argc > 1
                                  && JS_ToBool(context, argv[1]) > 0;
+    bridge->navigation_reload = argc > 2
+                                && JS_ToBool(context, argv[2]) > 0;
     /* Snapshot at the request boundary. The host may not consume this until
        a later turn, after the transient activation itself has expired. */
     bridge->navigation_user_activated =
@@ -733,6 +771,52 @@ static JSValue js_request_navigation(JSContext *context,
     JS_FreeCString(context, url);
     js_rt_bridge_filter_popunder(bridge);
     return JS_UNDEFINED;
+}
+
+/* __tilefinchNavigateFrame(handle, kind, url, body, contentType, mute):
+   leaves a frame's navigation for the page's owner. Null when no page owns
+   this realm: nothing then loads the frame but the bootstrap itself. */
+static JSValue js_navigate_frame(JSContext *context, JSValueConst this_value,
+                                 int argc, JSValueConst *argv)
+{
+    (void) this_value;
+    DomBridge *bridge = JS_GetContextOpaque(context);
+    int64_t handle = 0;
+    int32_t kind = 0;
+    if (bridge == NULL || !bridge->frames_owned) return JS_NULL;
+    if (argc < 2 || JS_ToInt64(context, &handle, argv[0]) < 0
+        || JS_ToInt32(context, &kind, argv[1]) < 0
+        || (handle <= 0 && handle != SCRIPT_FRAME_SELF)
+        /* A frame sends itself to addresses. Markup in memory would take the
+           origin of the page around it. */
+        || (handle == SCRIPT_FRAME_SELF && kind != SCRIPT_FRAME_GET
+            && kind != SCRIPT_FRAME_FORM && kind != SCRIPT_FRAME_POST))
+        return JS_FALSE;
+    size_t length = 0;
+    const char *url = argc > 2 ? JS_ToCString(context, argv[2]) : "";
+    /* A form with a file in it is bytes. */
+    bool binary = argc > 3 && JS_IsObject(argv[3]);
+    const char *body = argc <= 3 || JS_IsUndefined(argv[3]) ? NULL : binary
+        ? (const char *) JS_GetArrayBuffer(context, &length, argv[3])
+        : JS_ToCStringLen(context, &length, argv[3]);
+    const char *type = argc > 4 ? JS_ToCString(context, argv[4]) : "";
+    bool readable = url != NULL && type != NULL
+        && (body != NULL || argc <= 3 || JS_IsUndefined(argv[3]));
+    ScriptFrameNavigation *navigation = !readable ? NULL
+        : script_frame_navigation_create(
+              bridge->budget, (ScriptFrameNavigationKind) kind, url,
+              handle == SCRIPT_FRAME_SELF ? bridge->document_url : NULL,
+              type, body, length);
+    if (argc > 2 && url != NULL) JS_FreeCString(context, url);
+    if (body != NULL && !binary) JS_FreeCString(context, body);
+    if (argc > 4 && type != NULL) JS_FreeCString(context, type);
+    if (!readable) return JS_EXCEPTION;
+    if (navigation == NULL) return JS_ThrowOutOfMemory(context);
+    navigation->mute = argc > 5 && JS_ToBool(context, argv[5]) > 0;
+    navigation->reload = argc > 6 && JS_ToBool(context, argv[6]) > 0;
+    script_runtime_queue_frame_navigation(bridge->host, (long) handle,
+                                          navigation);
+    return JS_TRUE;
 }
 
 static JSValue js_user_activation_state(JSContext *context,
@@ -981,79 +1065,6 @@ static JSValue js_request_scroll(JSContext *context, JSValueConst this_value,
     return JS_NewInt32(context, next);
 }
 
-/* A box that paints nothing has an empty command span, which lies on the
-   edge of any fixed range that starts or ends at its index (a fixed
-   sibling's) as much as inside its own fixed ancestor's. Its nearest
-   ancestor box with commands places it among the ranges instead. On the
-   way, a viewport-fixed box that paints nothing (and so owns no range) is
-   found by node: NULL with *empty_fixed set. Only pages with fixed boxes
-   walk, and only for boxes that paint nothing. */
-static const LayoutNodeBox *fixed_span_box(const LayoutDocument *layout,
-                                           lxb_dom_node_t *node,
-                                           const LayoutNodeBox *box,
-                                           bool *empty_fixed)
-{
-    *empty_fixed = false;
-    if (box->command_start < box->command_end) return box;
-    for (unsigned depth = 0; node != NULL && depth < 256;
-         depth++, node = document_flat_parent(node)) {
-        for (size_t i = 0; i < layout->empty_fixed_count; i++) {
-            if (layout->empty_fixed_nodes[i] != node) continue;
-            *empty_fixed = true;
-            return NULL;
-        }
-        const LayoutNodeBox *at = depth == 0 ? box
-            : layout_box_for_node(layout, node);
-        if (at != NULL && at->command_start < at->command_end) return at;
-    }
-    return box;
-}
-
-static bool fixed_box_offset(const LayoutDocument *layout,
-                             lxb_dom_node_t *node,
-                             const LayoutNodeBox *box, int viewport_height,
-                             int scroll_y, bool *matched, int *dy)
-{
-    if (matched != NULL) *matched = false;
-    if (layout == NULL || box == NULL || dy == NULL
-        || viewport_height <= 0
-        || (layout->fixed_count == 0 && layout->empty_fixed_count == 0))
-        return false;
-    bool empty_fixed = false;
-    box = fixed_span_box(layout, node, box, &empty_fixed);
-    if (empty_fixed) {
-        /* Layout placed it at its viewport position. */
-        if (matched != NULL) *matched = true;
-        *dy = 0;
-        return true;
-    }
-    const FixedRange *owner = NULL;
-    size_t owner_index = SIZE_MAX;
-    size_t owner_span = SIZE_MAX;
-    for (size_t at = 0; at < layout->fixed_count; at++) {
-        const FixedRange *range = &layout->fixed_ranges[at];
-        if (box->command_start < range->command_start
-            || box->command_end > range->command_end) continue;
-        size_t span = range->command_end >= range->command_start
-            ? range->command_end - range->command_start : SIZE_MAX;
-        if (owner == NULL || span < owner_span
-            || (span == owner_span && at < owner_index)) {
-            owner = range;
-            owner_index = at;
-            owner_span = span;
-        }
-    }
-    if (owner == NULL) return false;
-    if (matched != NULL) *matched = true;
-    if (owner->scroll_end != INT_MAX
-        && scroll_y >= owner->scroll_end) return false;
-    int target_y = owner->from_bottom
-                   ? viewport_height - owner->inset - owner->height
-                   : owner->inset;
-    *dy = target_y - owner->origin_y;
-    return true;
-}
-
 /* __tilefinchGeometry's fields, in definition order. */
 enum {
     GEOMETRY_x, GEOMETRY_y, GEOMETRY_retained, GEOMETRY_authoritative,
@@ -1072,7 +1083,7 @@ static const char *const geometry_field_names[GEOMETRY_FIELD_COUNT] = {
 
 /* Range boundaries count UTF-16 code units; retained commands borrow
    UTF-8 slices of the text node. Do not split a supplementary glyph. */
-static size_t range_text_boundary(const char *text, size_t length,
+size_t js_rt_text_boundary(const char *text, size_t length,
                                   uint32_t units, bool end)
 {
     size_t offset = 0;
@@ -1085,25 +1096,6 @@ static size_t range_text_boundary(const char *text, size_t length,
         offset += step;
     }
     return offset;
-}
-
-static int range_prefix(const LayoutDocument *layout, const DrawCommand *cmd,
-                        size_t bytes)
-{
-    if (!bytes) return 0;
-    if (bytes >= cmd->text_length) return cmd->width;
-    DrawTextFace face = draw_command_text_face(layout, cmd);
-    int64_t width = font_text_width_for_family_at_size_fixed_mode(
-        face.face, face.metric_family, cmd->text, bytes,
-        draw_command_text_font_size_fixed(cmd), face.synthetic_bold,
-        face.bold_face, !draw_command_text_kerning_none(cmd));
-    int spacing = draw_command_text_letter_spacing_fixed(cmd);
-    if (spacing) {
-        for (size_t i = 0; i < bytes; i++)
-            if (((unsigned char)cmd->text[i] & 0xc0) != 0x80) width += spacing;
-    }
-    width = (width + 32) / 64;
-    return width < 0 ? 0 : width > cmd->width ? cmd->width : (int)width;
 }
 
 static JSValue range_text_rects(JSContext *ctx, const LayoutDocument *layout,
@@ -1119,8 +1111,8 @@ static JSValue range_text_rects(JSContext *ctx, const LayoutDocument *layout,
     for (lxb_dom_node_t *p = node->parent; p && !owner; p = p->parent)
         owner = layout_box_for_node(layout, p);
     if (!owner) return JS_NULL;
-    size_t begin = range_text_boundary(data, length, from, false);
-    size_t end = from == to ? begin : range_text_boundary(data, length, to, true);
+    size_t begin = js_rt_text_boundary(data, length, from, false);
+    size_t end = from == to ? begin : js_rt_text_boundary(data, length, to, true);
     JSValue result = JS_NewArray(ctx);
     if (JS_IsException(result)) return result;
     uint32_t at = 0;
@@ -1134,15 +1126,27 @@ static JSValue range_text_rects(JSContext *ctx, const LayoutDocument *layout,
         size_t last = offset + cmd->text_length;
         if (begin == end ? begin < offset || begin > last
                          : begin >= last || end <= offset) continue;
-        int left = range_prefix(layout, cmd, begin > offset ? begin - offset : 0);
-        int right = range_prefix(layout, cmd, end - offset);
+        int left = layout_text_prefix_width(
+            layout, cmd, begin > offset ? begin - offset : 0, true, NULL);
+        int right = begin == end ? left
+            : layout_text_prefix_width(layout, cmd, end - offset, true, NULL);
         if (right < left) right = left;
         int shift = draw_command_text_rtl(cmd) ? cmd->width - right : left;
         bool fixed = layout->command_flags &&
             (layout->command_flags[i] & LAYOUT_COMMAND_FIXED);
+        /* The font's own height, as an inline box reports, not the line's. */
+        const FontFace *face = draw_command_text_face(layout, cmd).face;
+        int size = draw_command_text_font_size_fixed(cmd);
+        int top = 0, height = cmd->height, ascent = 0, content = 0;
+        int baseline = font_line_baseline_at_size(face, size, height);
+        if (baseline >= 0
+            && font_content_area_at_size(face, size, &ascent, &content)) {
+            top = baseline - ascent;
+            height = content;
+        }
         double rect[] = { (double)cmd->x + dx + shift,
-                          (double)cmd->y + (fixed ? scroll + (double)dy : dy),
-                          right - left, cmd->height };
+                          (double)cmd->y + top + (fixed ? scroll + (double)dy : dy),
+                          right - left, height };
         for (unsigned j = 0; j < 4; j++) {
             if (js_rt_define_index(ctx, result, at++, JS_NewFloat64(ctx, rect[j])) < 0) {
                 JS_FreeValue(ctx, result);
@@ -1154,19 +1158,48 @@ static JSValue range_text_rects(JSContext *ctx, const LayoutDocument *layout,
     return result;
 }
 
+/* (handle, x, y): the shape or image map area at a point of the element's
+   box, for elementFromPoint, which has just read that box. */
+JS_RT_GUARDED_NATIVE(static, js_shape_at)(JSContext *context,
+                                          JSValueConst this_value,
+                                          int argc, JSValueConst *argv)
+{
+    (void) this_value;
+    DomBridge *bridge = JS_GetContextOpaque(context);
+    int32_t x = 0, y = 0;
+    if (argc < 3 || JS_ToInt32(context, &x, argv[1]) < 0
+        || JS_ToInt32(context, &y, argv[2]) < 0) return JS_EXCEPTION;
+    lxb_dom_node_t *node = js_rt_bridge_node_arg(context, bridge, argv[0]);
+    const LayoutDocument *layout = js_rt_bridge_layout(bridge);
+    if (layout == NULL || bridge->stylesheet == NULL
+        || !layout_node_has_shapes(node)) return JS_NewInt32(context, 0);
+    node = images_shape_at(bridge->document, (Stylesheet *) bridge->stylesheet, layout,
+                           node, x, y);
+    return JS_NewInt64(context, node == NULL ? 0
+        : (int64_t) js_rt_bridge_register_node(bridge, node));
+}
+
 JS_RT_GUARDED_NATIVE(static, js_element_geometry)(JSContext *context,
                                                   JSValueConst this_value,
                                                   int argc, JSValueConst *argv)
 {
     (void) this_value;
     DomBridge *bridge = JS_GetContextOpaque(context);
-    /* Optional private array-refill modes: -4 adds client fragments,
+    /* Optional private modes: -6 checks pending focus, -5 measures a
+       text range, -4 adds client fragments,
        -1 is pre-transform layout
        geometry; -2 is an observer root; non-negative is an observer
        target with a root handle (0 denotes the viewport). */
     int32_t mode = -3;
     if (argc > 2 && JS_IsNumber(argv[2])
         && JS_ToInt32(context, &mode, argv[2]) < 0) return JS_EXCEPTION;
+    /* Only the browser's queued intersection sample can wait. Never
+       substitute an old box for a synchronous geometry read. */
+    if (mode == -6)
+        return JS_NewBool(context, !tilefinch_input_reference
+            && bridge && bridge->layout && bridge->relayout_dirty
+            && *bridge->relayout_dirty && bridge->mutations
+            && (bridge->mutations->effects & SCRIPT_MUTATION_EFFECT_FOCUS_MARKER));
     bool observe = mode >= 0;
     bool untransformed = mode == -1;
     bool fragments_requested = mode == -4;
@@ -1343,16 +1376,18 @@ JS_RT_GUARDED_NATIVE(static, js_element_geometry)(JSContext *context,
     bool fixed_geometry = false;
     int viewport_dy = 0;
     if (bridge != NULL
-        && fixed_box_offset(layout, node, box, bridge->viewport_height,
+        && layout_fixed_box_offset(layout, node, box, bridge->viewport_height,
                             untransformed ? 0 : bridge->page_scroll_y,
                             &fixed_geometry,
                             &fixed_dy)) {
         viewport_dy = fixed_dy;
-    } else if (!untransformed && bridge != NULL) {
+    } else if (!untransformed && bridge != NULL
+               && !layout_node_unpinned(layout, node)) {
         viewport_dy = -bridge->page_scroll_y;
-        if (!fixed_geometry && layout != NULL && layout->sticky_count != 0)
-            viewport_dy += layout_node_sticky_offset(
-                layout, node, bridge->page_scroll_y, bridge->viewport_height);
+        if (!fixed_geometry && layout != NULL && layout->sticky_count != 0) {
+            layout_apply_node_sticky(layout, node, bridge->page_scroll_y,
+                                     bridge->viewport_height, &x, &viewport_dy);
+        }
     }
     y += viewport_dy;
     if (undisplayed) x = y = 0;
@@ -1381,9 +1416,11 @@ JS_RT_GUARDED_NATIVE(static, js_element_geometry)(JSContext *context,
     SET_GEOMETRY(y, y);
     SET_GEOMETRY(retained,
                  box != NULL || (undisplayed && !fragments_requested));
+    /* 2: under a display:none ancestor, so no size is derived from what it
+       contains either. */
     SET_GEOMETRY(
         authoritative,
-        unknown || (fragments_requested && box == NULL
+        undisplayed ? 2 : unknown || (fragments_requested && box == NULL
                     && layout_inline_fragments_complete(layout))
         || (box != NULL
             && (box->cssom_geometry_authoritative || fixed_geometry)));
@@ -1401,7 +1438,7 @@ JS_RT_GUARDED_NATIVE(static, js_element_geometry)(JSContext *context,
                           ? (viewport_root && bridge != NULL
                              ? bridge->viewport_height : 65) : 0;
     ElementScrollIntent *intent = box == NULL
-        ? js_rt_bridge_scroll_intent_find(bridge, node) : NULL;
+        ? js_rt_bridge_scroll_intent_wanted(bridge, node) : NULL;
     bool clipped_root = mode == -2 && box != NULL
         && (box->clips_x || box->clips_y);
     if (clipped_root) {
@@ -1524,13 +1561,9 @@ JS_RT_GUARDED_NATIVE(static, js_set_element_scroll)(JSContext *context,
         || JS_ToInt32(context, &y, argv[2]) < 0) {
         return JS_ThrowTypeError(context, "invalid element scroll");
     }
-    ElementScrollIntent *intent =
-        js_rt_bridge_scroll_intent_set(bridge, node, x, y);
-    bool applied = bridge->layout != NULL
-        && layout_scroll_node(bridge->layout, node,
-                              intent == NULL ? x : intent->scroll_x,
-                              intent == NULL ? y : intent->scroll_y);
-    return JS_NewBool(context, intent != NULL || applied);
+    js_rt_bridge_scroll_element(bridge, node, x, y,
+                                argc > 3 && JS_ToBool(context, argv[3]) > 0);
+    return JS_TRUE;
 }
 
 static bool frame_realm_prepare(JSContext *caller, ScriptRuntime *host,
@@ -2018,7 +2051,7 @@ static JSValue js_storage_set(JSContext *context, JSValueConst this_value,
        allocate up to three bytes per unit for a value no tier can take.
        The native store still checks the exact encoded lengths below. */
     if (JS_IsString(argv[1]) && JS_IsString(argv[2])) {
-        int over = js_rt_string_exceeds_bytes(context, argv[1], BROWSER_KEY_LIMIT - 1u);
+        int over = js_rt_string_exceeds_bytes(context, argv[1], BROWSER_STORAGE_KEY_LIMIT - 1u);
         if (!over) over = js_rt_string_exceeds_bytes(
             context, argv[2], BROWSER_SITE_STORAGE_STICK_VALUE_BYTES);
         if (over) return over < 0 ? JS_EXCEPTION : JS_FALSE;
@@ -2114,7 +2147,6 @@ static JSValue js_cookie_get(JSContext *context, JSValueConst this_value,
 {
     (void) this_value; (void) argc; (void) argv;
     DomBridge *bridge = JS_GetContextOpaque(context);
-    char cookies[BROWSER_COOKIE_HEADER_CAPACITY];
     if (bridge == NULL || bridge->session == NULL || bridge->opaque_origin) {
         return JS_NewString(context, "");
     }
@@ -2129,11 +2161,12 @@ static JSValue js_cookie_get(JSContext *context, JSValueConst this_value,
         .credentials = TILEFINCH_CREDENTIALS_INCLUDE,
         .destination = TILEFINCH_DESTINATION_OTHER
     };
-    if (!browser_session_cookie_get_context(
-            bridge->session, &request, cookies, sizeof(cookies))) {
-        return JS_NewString(context, "");
-    }
-    return JS_NewString(context, cookies);
+    char *cookies = NULL;
+    (void) browser_session_cookie_get_copy(
+        bridge->session, &request, &cookies);
+    JSValue text = JS_NewString(context, cookies == NULL ? "" : cookies);
+    budget_free(bridge->session->budget, cookies);
+    return text;
 }
 
 static JSValue js_cookie_set(JSContext *context, JSValueConst this_value,
@@ -2241,112 +2274,79 @@ static JSValue js_console_log(JSContext *context, JSValueConst this_value,
     return JS_UNDEFINED;
 }
 
-static JSValue js_resolve_url(JSContext *context, JSValueConst this_value,
-                              int argc, JSValueConst *argv)
+/* __tilefinchParseURL(input, base) is new URL(input, base): null, or an
+   array of the serialization, the offsets of WebUrlParts in order, and
+   whether the scheme is special. __tilefinchParseURL(url, value, part) is
+   the setter of the WebUrlPart. */
+static JSValue js_parse_url(JSContext *context, JSValueConst this_value,
+                            int argc, JSValueConst *argv)
 {
     (void) this_value;
     DomBridge *bridge = JS_GetContextOpaque(context);
     if (bridge == NULL || argc < 1) return JS_NULL;
-    const char *reference = JS_ToCString(context, argv[0]);
-    if (reference == NULL) return JS_EXCEPTION;
-    const char *base = bridge->document_url;
-    const char *base_argument = NULL;
+    size_t input_length = 0, other_length = 0;
+    int32_t part = -1;
+    if (argc > 2 && !JS_IsUndefined(argv[2])
+        && (JS_ToInt32(context, &part, argv[2]) < 0 || part < 0
+            || part >= WEB_URL_PART_COUNT)) return JS_EXCEPTION;
+    const char *input = JS_ToCStringLen(context, &input_length, argv[0]);
+    if (input == NULL) return JS_EXCEPTION;
+    const char *other = NULL;
     if (argc > 1 && !JS_IsUndefined(argv[1])) {
-        base_argument = JS_ToCString(context, argv[1]);
-        if (base_argument == NULL) {
-            JS_FreeCString(context, reference);
+        other = JS_ToCStringLen(context, &other_length, argv[1]);
+        if (other == NULL) {
+            JS_FreeCString(context, input);
             return JS_EXCEPTION;
         }
-        base = base_argument;
     }
-    /* __tilefinchResolveURL(input, base, documentBase). The resolver
-       parses only http(s) bases. An opaque base passed by script (blob:,
-       data:, about:blank: no '/' after the scheme) is used as given, so
-       absolute input resolves and relative input fails. The document's
-       own URL (a fixture file path, about:blank) and a hierarchical
-       non-special base such as "x:/", which pages use to normalize paths,
-       resolve against the fixture, whose path is the same. */
-    bool document_base = argc > 2 && JS_ToBool(context, argv[2]) > 0;
-    const char *colon = base == NULL ? NULL : strchr(base, ':');
-    bool opaque = base_argument != NULL && !document_base && colon != NULL
-        && colon[1] != '/';
-    const char *effective_base = opaque
-        || (base != NULL && strstr(base, "://") != NULL)
-        ? base : "https://fixture.invalid/";
-    /* Fragments never affect special-URL resolution. When a long URL carries
-       a #fragment (e.g. apps passing config state in location.hash), resolve
-       the pre-fragment URL through the bounded resolver and reattach the
-       fragment without failing the 2 KiB / 8 KiB path+query limit. */
-    size_t ref_len = strlen(reference);
-    const char *detached_hash = NULL;
-    char *ref_without_hash = NULL;
-    const char *resolve_ref = reference;
-    if (ref_len >= 1800u) {
-        const char *hash = strchr(reference, '#');
-        if (hash != NULL) {
-            size_t prefix_len = (size_t) (hash - reference);
-            ref_without_hash = budget_malloc(bridge->budget, prefix_len + 1u);
-            if (ref_without_hash != NULL) {
-                memcpy(ref_without_hash, reference, prefix_len);
-                ref_without_hash[prefix_len] = '\0';
-                resolve_ref = ref_without_hash;
-                detached_hash = hash;
-                ref_len = prefix_len;
-            }
-        }
-    }
-    char resolved_small[4096];
-    char *resolved = resolved_small;
-    size_t resolved_size = sizeof(resolved_small);
-    bool heap_resolved = false;
-    bool ok = false;
-    if (ref_len >= 1800u
-        || (effective_base != NULL && strlen(effective_base) >= 1800u)) {
-        resolved = budget_malloc(bridge->budget, TILEFINCH_URL_LONG_LIMIT);
-        if (resolved != NULL) {
-            heap_resolved = true;
-            resolved_size = TILEFINCH_URL_LONG_LIMIT;
-            ok = tilefinch_url_resolve_long(effective_base, resolve_ref,
-                                            resolved, resolved_size);
-        }
+    WebUrlText base = {.budget = bridge->budget},
+        url = {.budget = bridge->budget};
+    WebUrlParts base_parts, parts;
+    bool ok;
+    if (part >= 0) {
+        ok = other != NULL
+            && web_url_parse(&base, input, input_length, NULL, NULL,
+                             &base_parts)
+            && web_url_replace(&url, base.data, &base_parts,
+                               (WebUrlPart) part, other, other_length, &parts);
     } else {
-        ok = tilefinch_url_resolve(effective_base, resolve_ref, resolved,
-                                   resolved_size);
+        ok = (other == NULL
+              || web_url_parse(&base, other, other_length, NULL, NULL,
+                               &base_parts))
+            && web_url_parse(&url, input, input_length, base.data,
+                             &base_parts, &parts);
     }
-    if (ref_without_hash != NULL) budget_free(bridge->budget, ref_without_hash);
-    if (base_argument != NULL) JS_FreeCString(context, base_argument);
-    if (!ok) {
-        JS_FreeCString(context, reference);
-        if (heap_resolved) budget_free(bridge->budget, resolved);
-        return JS_NULL;
-    }
-    JSValue out;
-    if (detached_hash != NULL) {
-        char *existing_hash = strchr(resolved, '#');
-        size_t base_part_len = existing_hash != NULL
-            ? (size_t) (existing_hash - resolved) : strlen(resolved);
-        size_t hash_len = strlen(detached_hash);
-        if (hash_len > 65536u) {
-            out = JS_NULL;
-        } else {
-            char *combined = budget_malloc(bridge->budget,
-                                           base_part_len + hash_len + 1u);
-            if (combined == NULL) {
-                out = JS_NULL;
-            } else {
-                memcpy(combined, resolved, base_part_len);
-                memcpy(combined + base_part_len, detached_hash, hash_len + 1u);
-                out = JS_NewStringLen(context, combined,
-                                      base_part_len + hash_len);
-                budget_free(bridge->budget, combined);
-            }
+    JS_FreeCString(context, input);
+    if (other != NULL) JS_FreeCString(context, other);
+    JSValue result = JS_NULL;
+    if (ok) {
+        const size_t offsets[] = {
+            parts.protocol_end, parts.username_end, parts.host_start,
+            parts.host_end, parts.path_start, parts.search_start,
+            parts.hash_start, parts.special
+        };
+        result = JS_NewArray(context);
+        bool made = !JS_IsException(result)
+            && JS_DefinePropertyValueUint32(
+                   context, result, 0,
+                   JS_NewStringLen(context, url.data, url.length),
+                   JS_PROP_C_W_E) >= 0;
+        for (uint32_t i = 0;
+             made && i < sizeof(offsets) / sizeof(offsets[0]); i++)
+            made = JS_DefinePropertyValueUint32(
+                context, result, i + 1u,
+                JS_NewInt64(context, (int64_t) offsets[i]),
+                JS_PROP_C_W_E) >= 0;
+        if (!made) {
+            JS_FreeValue(context, result);
+            result = JS_EXCEPTION;
         }
-    } else {
-        out = JS_NewString(context, resolved);
+    } else if (base.failed || url.failed) {
+        result = JS_ThrowOutOfMemory(context);
     }
-    JS_FreeCString(context, reference);
-    if (heap_resolved) budget_free(bridge->budget, resolved);
-    return out;
+    web_url_text_free(&base);
+    web_url_text_free(&url);
+    return result;
 }
 
 const char *js_rt_bridge_calculated_base_url(DomBridge *bridge)
@@ -2373,6 +2373,12 @@ typedef struct ScriptHistoryPending {
     char url[];
 } ScriptHistoryPending;
 
+void script_runtime_relocate_history_opaque(ScriptRuntime *runtime, void *opaque)
+{
+    if (runtime && runtime->bridge.history_opaque)
+        runtime->bridge.history_opaque = opaque;
+}
+
 void script_runtime_bind_history(ScriptRuntime *runtime,
                                  ScriptHistoryCallback callback,
                                  ScriptHistoryLookup lookup, void *opaque)
@@ -2382,6 +2388,7 @@ void script_runtime_bind_history(ScriptRuntime *runtime,
     bridge->history_callback = callback;
     bridge->history_lookup = lookup;
     bridge->history_opaque = opaque;
+    if (lookup && !callback) return; /* Read-only until publication. */
     while (bridge->pending_history) {
         ScriptHistoryPending *item = bridge->pending_history;
         bridge->pending_history = item->next;
@@ -2395,6 +2402,7 @@ void script_runtime_bind_history(ScriptRuntime *runtime,
 static bool bridge_history_edit(DomBridge *bridge, ScriptHistoryAction action,
                                 uint32_t position, const char *url)
 {
+    bridge->history_edited = true;
     if (bridge->history_callback) {
         int y = bridge->page_scroll_y;
         if (!bridge->history_callback(bridge->history_opaque, action, position, url, &y))
@@ -2404,6 +2412,14 @@ static bool bridge_history_edit(DomBridge *bridge, ScriptHistoryAction action,
             bridge->scroll_requested = true;
         }
         return true;
+    }
+    /* Validate the restored cursor before the first staged edit changes
+       document_url. A replace can change the URL but not the neighbours. */
+    if (bridge->history_lookup && !bridge->pending_history) {
+        ScriptHistoryTarget owner = {0};
+        if (bridge->history_lookup(bridge->history_opaque, 0, &owner) != 1 ||
+            !owner.url || strcmp(owner.url, bridge->document_url))
+            bridge->history_lookup = NULL;
     }
     ScriptHistoryPending **slot = &bridge->pending_history, **last = NULL;
     unsigned count = 0;
@@ -2570,6 +2586,17 @@ static JSValue js_document_domain_valid(JSContext *context,
     return JS_NewBool(context, valid);
 }
 
+static JSValue js_quirks_mode(JSContext *context, JSValueConst this_value,
+                              int argc, JSValueConst *argv)
+{
+    (void) this_value; (void) argc; (void) argv;
+    DomBridge *bridge = JS_GetContextOpaque(context);
+    return JS_NewBool(context, bridge != NULL && bridge->document != NULL
+        && bridge->document->html != NULL
+        && lxb_dom_interface_document(bridge->document->html)->compat_mode
+               == LXB_DOM_DOCUMENT_CMODE_QUIRKS);
+}
+
 static JSValue js_document_url_revision(JSContext *context,
                                         JSValueConst this_value,
                                         int argc, JSValueConst *argv)
@@ -2598,15 +2625,54 @@ static JSValue js_history_target(JSContext *ctx, JSValueConst self,
 {
     (void) self;
     DomBridge *bridge = JS_GetContextOpaque(ctx);
-    if (!bridge || !bridge->history_lookup) return JS_UNDEFINED;
+    if (!bridge) return JS_UNDEFINED;
+    int pushes = 0;
+    if (!bridge->history_callback || !bridge->history_lookup) {
+        /* During parsing only the Navigation API's metadata lookup may
+           consult a restored cursor. Mutations still stage locally. */
+        if (!argc) {
+            if (!bridge->history_length) return JS_UNDEFINED;
+            for (const ScriptHistoryPending *item = bridge->pending_history;
+                 item; item = item->next)
+                pushes += item->action == SCRIPT_HISTORY_PUSH;
+            unsigned length = pushes && bridge->history_lookup
+                ? bridge->history_lookup(bridge->history_opaque, 0, NULL)
+                : bridge->history_length;
+            length += pushes;
+            return JS_NewUint32(ctx, length > 64u ? 64u : length);
+        }
+        if (argc < 2 || !JS_IsBool(argv[1]) || JS_ToBool(ctx, argv[1])
+            || !bridge->history_lookup) return JS_UNDEFINED;
+        ScriptHistoryTarget owner = {0};
+        if (!bridge->document_url ||
+            bridge->history_lookup(bridge->history_opaque, 0, &owner) != 1)
+            return JS_NULL;
+        const char *url = owner.url;
+        for (const ScriptHistoryPending *edit = bridge->pending_history;
+             edit; edit = edit->next) {
+            if (edit->action == SCRIPT_HISTORY_MOVE) return JS_UNDEFINED;
+            pushes += edit->action == SCRIPT_HISTORY_PUSH;
+            if (edit->position != owner.position + (uint32_t) pushes)
+                return JS_NULL;
+            url = edit->url;
+        }
+        if (!url || strcmp(url, bridge->document_url)) return JS_NULL;
+    }
     if (!argc) return JS_NewUint32(ctx,
         bridge->history_lookup(bridge->history_opaque, 0, NULL));
     int32_t delta;
     if (!JS_IsNumber(argv[0]) || JS_ToInt32(ctx, &delta, argv[0]) < 0
         || delta < -63 || delta > 63) return JS_NULL;
+    /* JS owns the staged snapshots. Only look behind them, relative to
+       the still-unmoved native cursor, never into its old forward list. */
+    delta += pushes;
+    if (pushes && delta > 0) return JS_NULL;
     ScriptHistoryTarget target = {0};
-    bridge->history_lookup(bridge->history_opaque, delta, &target);
+    if (bridge->history_lookup(bridge->history_opaque, delta, &target)
+            == SCRIPT_HISTORY_OTHER_DOCUMENT) return JS_TRUE;
     if (!target.url) return JS_NULL;
+    if (argc > 1 && JS_ToBool(ctx, argv[1]))
+        return target.state ? JS_NewString(ctx, target.state) : JS_NULL;
     if (!delta) return JS_NewUint32(ctx, target.position);
     JSValue pair = JS_NewArray(ctx);
     if (JS_IsException(pair)) return pair;
@@ -2626,6 +2692,11 @@ static JSValue js_set_document_url(JSContext *context,
     (void) this_value;
     DomBridge *bridge = JS_GetContextOpaque(context);
     if (bridge == NULL || argc < 1) return JS_FALSE;
+    if (JS_IsBool(argv[0])) {
+        /* history.scrollRestoration, for a reload. */
+        bridge->scroll_restoration_manual = JS_ToBool(context, argv[0]) > 0;
+        return JS_TRUE;
+    }
     const char *url = JS_ToCString(context, argv[0]);
     if (url == NULL) return JS_EXCEPTION;
     uint32_t action = 0, position = 0;
@@ -3270,6 +3341,10 @@ RUNTIME_ENSURE_NATIVE(rule, LAZY_BOOTSTRAP_CSSOM_RULES,
                       "CSSOM rules could not be initialized")
 RUNTIME_ENSURE_NATIVE(frame_clone, LAZY_BOOTSTRAP_FRAME_CLONE,
                       "Window messaging could not be initialized")
+RUNTIME_ENSURE_NATIVE(frame_content, LAZY_BOOTSTRAP_FRAME_CONTENT,
+                      "Frame content could not be initialized")
+RUNTIME_ENSURE_NATIVE(style_values, LAZY_BOOTSTRAP_STYLE_VALUES,
+                      "Style values could not be initialized")
 RUNTIME_ENSURE_NATIVE(geometry, LAZY_BOOTSTRAP_GEOMETRY,
                       "Layout-less geometry could not be initialized")
 RUNTIME_ENSURE_NATIVE(validation, LAZY_BOOTSTRAP_VALIDATION,
@@ -3342,6 +3417,12 @@ static const JsRtNative runtime_entry_natives[] = {
     { "__tilefinchEnsureFrameCloneBootstrap",
       js_runtime_ensure_frame_clone_bootstrap, 0,
       JS_RT_NATIVE_TRANSIENT },
+    { "__tilefinchEnsureFrameContentBootstrap",
+      js_runtime_ensure_frame_content_bootstrap, 0,
+      JS_RT_NATIVE_TRANSIENT },
+    { "__tilefinchEnsureStyleValuesBootstrap",
+      js_runtime_ensure_style_values_bootstrap, 0,
+      JS_RT_NATIVE_TRANSIENT },
     { "__tilefinchEnsureGeometryBootstrap",
       js_runtime_ensure_geometry_bootstrap, 0,
       JS_RT_NATIVE_TRANSIENT },
@@ -3402,12 +3483,12 @@ static const JsRtNative runtime_natives_first[] = {
     { "__tilefinchMarkPlatformLayer", js_runtime_mark_platform_layer, 1,
       JS_RT_NATIVE_TRANSIENT | JS_RT_NATIVE_UNPROFILED },
     { "__tilefinchCssSupports", js_css_supports, 2, 0 },
+    { "__tilefinchQuirksMode", js_quirks_mode, 0, 0 },
     { "__tilefinchSelectorSyntaxValid", js_selector_syntax_valid, 1, 0 },
     { "__tilefinchFontShorthandValid", js_font_shorthand_valid, 1, 0 },
+    { "__tilefinchCssFontFaces", js_css_font_faces, 0, 0 },
     { "__tilefinchCompileInlineEventHandler",
       js_compile_inline_event_handler, 4, 0 },
-    { "__tilefinchStylesheetHasMotionKeyframes",
-      js_stylesheet_has_motion_keyframes, 0, 0 },
 #ifndef TILEFINCH_DISABLE_WASM
     { "__tilefinchWasmAvailable", js_wasm_available, 0, 0 },
     { "__tilefinchWasmInstantiate", js_wasm_instantiate, 2, 0 },
@@ -3448,6 +3529,7 @@ static const JsRtNative runtime_natives_first[] = {
     { "__tilefinchRelation", js_dom_relation, 2, 0 },
     { "__tilefinchComparePosition", js_dom_compare_position, 2, 0 },
     { "__tilefinchIsAncestor", js_dom_is_ancestor, 2, 0 },
+    { "__tilefinchAncestorHandles", js_dom_ancestor_handles, 2, 0 },
     { "__tilefinchSelectorsTestAttribute",
       js_dom_selectors_test_attribute, 1, 0 },
     { "__tilefinchNextAncestorEntry", js_dom_next_ancestor_entry, 3, 0 },
@@ -3492,6 +3574,8 @@ static const JsRtNative runtime_natives_first[] = {
     { "__tilefinchCustomElementCandidates",
       js_dom_custom_element_candidates, 3, 0 },
     { "__tilefinchTraverse", js_dom_traverse, 4, 0 },
+    { "__tilefinchDeclaredShadowRoots",
+      js_dom_declared_shadow_roots, 0, 0 },
     { "__tilefinchObserveParserInsertions",
       js_dom_observe_parser_insertions, 1, 0 },
     { "__tilefinchNamedElementIds", js_dom_named_element_ids, 0, 0 },
@@ -3507,7 +3591,6 @@ static const JsRtNative runtime_natives_first[] = {
     { "__tilefinchGetCustomState", js_dom_get_custom_state, 2, 0 },
     { "__tilefinchRetainNodeWrapper", js_dom_retain_node_wrapper, 1, 0 },
     { "__tilefinchKeepNodeHandle", js_dom_keep_node_handle, 1, 0 },
-    { "__tilefinchHoldHandleRelease", js_dom_hold_handle_release, 1, 0 },
     { "__tilefinchMakeWrapper", js_dom_make_wrapper, 6, 0 },
     { "__tilefinchCacheFastProto", js_dom_cache_fast_proto, 2, 0 },
     { "__tilefinchWrapFast", js_dom_wrap_fast, 2, 0 },
@@ -3515,10 +3598,6 @@ static const JsRtNative runtime_natives_first[] = {
     { "__tilefinchNoteEventState", js_dom_note_event_state, 3, 0 },
     { "__tilefinchGrowEventTargets", js_dom_grow_event_targets, 1, 0 },
     { "__tilefinchGetText", js_dom_get_text, 1, 0 },
-    { "__tilefinchGetTextPrefix", js_dom_get_text_prefix, 3, 0 },
-    { "__tilefinchGetStyleAttributePrefix",
-      js_dom_get_style_attribute_prefix, 2, 0 },
-    { "__tilefinchInlineMotionHint", js_dom_inline_motion_hint, 2, 0 },
     { "__tilefinchSetText", js_dom_set_text, 2, 0 },
     { "__tilefinchGetInnerHTML", js_dom_get_inner_html, 1, 0 },
     { "__tilefinchSetInnerHTML", js_dom_set_inner_html, 2, 0 },
@@ -3542,7 +3621,7 @@ static const JsRtNative runtime_natives_second[] = {
     { "__tilefinchHasParserFormOwners", js_dom_has_parser_form_owners, 0, 0 },
     { "__tilefinchDomVersion", js_dom_version, 0, 0 },
     { "__tilefinchRemoveAttribute", js_dom_remove_attribute, 2, 0 },
-    { "__tilefinchStyleGet", js_style_get, 2, 0 },
+    { "__tilefinchStyleGet", js_style_get, 3, 0 },
     { "__tilefinchComputedStyleGet", js_computed_style_get, 2, 0 },
     { "__tilefinchComputedStyleRead", js_computed_style_read, 3, 0 },
     { "__tilefinchComputedStyleValues", js_computed_style_values, 2, 0 },
@@ -3552,9 +3631,9 @@ static const JsRtNative runtime_natives_second[] = {
     { "__tilefinchTransitionDiscover", js_transition_discover, 2, 0 },
     { "__tilefinchTimingFunction", js_timing_function, 1, 0 },
     { "__tilefinchAttributeChangeMayAffectHas",
-      js_attribute_change_may_affect_has, 3, 0 },
+      js_attribute_change_may_affect_has, 4, 0 },
     { "__tilefinchStyleReach", js_style_reach, 2, 0 },
-    { "__tilefinchStyleSet", js_style_set, 3, 0 },
+    { "__tilefinchStyleSet", js_style_set, 4, 0 },
     { "__tilefinchAppend", js_dom_append, 2, 0 },
     { "__tilefinchPrepareDynamicSubtree",
       js_dom_prepare_dynamic_subtree, 3, 0 },
@@ -3574,7 +3653,7 @@ static const JsRtNative runtime_natives_second[] = {
     { "__tilefinchCookieGet", js_cookie_get, 0, 0 },
     { "__tilefinchCookieSet", js_cookie_set, 1, 0 },
     { "__tilefinchConsoleLog", js_console_log, 1, 0 },
-    { "__tilefinchResolveURL", js_resolve_url, 3, 0 },
+    { "__tilefinchParseURL", js_parse_url, 3, 0 },
     { "__tilefinchDocumentBaseURI", js_document_base_uri, 0, 0 },
     { "__tilefinchCurrentDocumentURL", js_current_document_url, 0, 0 },
     { "__tilefinchSecureContext", js_secure_context, 0, 0 },
@@ -3595,6 +3674,8 @@ static const JsRtNative runtime_natives_third[] = {
     { "__tilefinchEncodingName", js_rt_encoding_name, 1, JS_RT_NATIVE_TRANSIENT },
     { "__tilefinchDecodeBytes", js_rt_decode_bytes, 3, JS_RT_NATIVE_TRANSIENT },
     { "__tilefinchEncodeUtf8", js_rt_utf8_encode, 1, JS_RT_NATIVE_TRANSIENT },
+    { "__tilefinchBodyByteLimit", js_rt_body_byte_limit, 1,
+      JS_RT_NATIVE_TRANSIENT },
     { "__tilefinchBlobFits", js_rt_blob_fits, 1, JS_RT_NATIVE_TRANSIENT },
     { "__tilefinchBlobUtf8Chunk", js_rt_blob_utf8_chunk, 1, JS_RT_NATIVE_TRANSIENT },
     { "__tilefinchDetachArrayBuffer", js_rt_detach_array_buffer, 1, 0 },
@@ -3612,6 +3693,7 @@ static const JsRtNative runtime_natives_third[] = {
     { "__tilefinchPerformanceNow", js_performance_now, 1, 0 },
     { "__tilefinchPerformanceSample", js_performance_sample, 1, 0 },
     { "__tilefinchSchedulerNow", js_scheduler_now, 0, 0 },
+    { "__tilefinchHeapRoom", js_may_grow, 1, 0 },
     { "__tilefinchCallbackCheckpoint", js_callback_checkpoint, 0, 0 },
     { "__tilefinchQueueCheckpointContinuation",
       js_rt_queue_checkpoint_continuation, 1, JS_RT_NATIVE_TRANSIENT },
@@ -3622,6 +3704,8 @@ static const JsRtNative runtime_natives_third[] = {
     { "__tilefinchPostKeyMessage", js_post_key_message, 6,
       JS_RT_NATIVE_TRANSIENT },
     { "__tilefinchRequestNavigation", js_request_navigation, 2, 0 },
+    { "__tilefinchNavigateFrame", js_navigate_frame, 2,
+      JS_RT_NATIVE_TRANSIENT },
     { "__tilefinchNoteNewWindow", js_note_new_window, 1, JS_RT_NATIVE_TRANSIENT },
     { "__tilefinchUserActivationState",
       js_user_activation_state, 0, JS_RT_NATIVE_TRANSIENT },
@@ -3631,7 +3715,8 @@ static const JsRtNative runtime_natives_third[] = {
 #endif
     { "__tilefinchRequestScroll", js_request_scroll, 1, 0 },
     { "__tilefinchGeometry", js_element_geometry, 1, 0 },
-    { "__tilefinchSetElementScroll", js_set_element_scroll, 3, 0 },
+    { "__tilefinchShapeAt", js_shape_at, 3, 0 },
+    { "__tilefinchSetElementScroll", js_set_element_scroll, 4, 0 },
     { "__tilefinchBindFrameRealm", js_bind_frame_realm, 3, 0 },
     { "__tilefinchFrameScope", js_frame_scope, 1, 0 },
     { "__tilefinchParserWrite",
@@ -3741,7 +3826,9 @@ bool js_runtime_install_globals(ScriptRuntime *host, JSValue global,
     if (setup_ok) {
         setup_ok = JS_SetPropertyStr(
             host->context, global, "__tilefinchLocationHref",
-            JS_NewString(host->context, host->document_url)) >= 0;
+            JS_NewString(host->context, options->location_href == NULL
+                                            ? host->document_url
+                                            : options->location_href)) >= 0;
     }
     if (setup_ok) {
         const char *document_referrer = options->document_referrer == NULL

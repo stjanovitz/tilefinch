@@ -23,7 +23,8 @@ static void style_text_own_value(const StylePropertyParse *parse,
 
 static bool style_property_font(const StylePropertyParse *parse)
 {
-    if (span_case_equal(parse->value, parse->value_length, "inherit")) {
+    if (span_case_equal(parse->value, parse->value_length, "inherit")
+        || span_case_equal(parse->value, parse->value_length, "unset")) {
         /* CSS-wide keyword on the shorthand: every font sub-property
            inherits.  Recorded as inherit bits and resolved against the
            parent's computed style at application time (the classic
@@ -38,6 +39,10 @@ static bool style_property_font(const StylePropertyParse *parse)
     Stylesheet *sheet = parse->sheet;
     const char *value = parse->value;
     size_t value_length = parse->value_length;
+    if (span_case_equal(value, value_length, "initial")) {
+        value = "16px sans-serif";
+        value_length = strlen(value);
+    }
     ComputedStyle *style = parse->style;
             ComputedStyle font = {0};
         if (style_parse_font_shorthand(sheet, value, value_length, &font)) {
@@ -45,7 +50,9 @@ static bool style_property_font(const StylePropertyParse *parse)
             style->font_size = font.font_size;
             style->font_size_fraction = font.font_size_fraction;
             style->font_size_unit = font.font_size_unit;
+            style->font_size_absolute = font.font_size_absolute;
             style->font_family = font.font_family;
+            style->font_monospace = font.font_monospace;
             style->font_weight = font.font_weight;
             style->font_bold = font.font_bold;
             style->font_italic = font.font_italic;
@@ -80,6 +87,7 @@ static bool style_property_font_size(const StylePropertyParse *parse)
         parse->style->font_size = STYLE_DEFAULT_FONT_PX;
         parse->style->font_size_fraction = 0;
         parse->style->font_size_unit = FONT_SIZE_UNIT_ABSOLUTE;
+        parse->style->font_size_absolute = false;
         parse->style->font_scale = 2;
         style_text_own_value(parse, S_FONT_SCALE);
         return true;
@@ -94,6 +102,8 @@ static bool style_property_font_size(const StylePropertyParse *parse)
             &fraction);
         if (pixels < 0) return true;
         style->font_size_unit = unit;
+        style->font_size_absolute =
+            !span_case_equal(value, value_length, "medium");
         style->font_size_fraction = fraction;
         if (style->font_size_unit == FONT_SIZE_UNIT_ABSOLUTE) {
             int fixed = pixels * 64 + style->font_size_fraction;
@@ -153,6 +163,7 @@ static bool style_property_font_family(const StylePropertyParse *parse)
     }
     if (span_case_equal(parse->value, parse->value_length, "initial")) {
         parse->style->font_family = FONT_SANS;
+        parse->style->font_monospace = false;
         *parse->mask |= S_FONT_FAMILY;
         *parse->inherit_mask &= ~S_FONT_FAMILY;
         return true;
@@ -162,12 +173,9 @@ static bool style_property_font_family(const StylePropertyParse *parse)
     size_t value_length = parse->value_length;
     ComputedStyle *style = parse->style;
     uint64_t *mask = parse->mask;
-    /* Design-system font stacks are often custom properties longer than
-       160 bytes (GitHub's --fontStack-sansSerif is 170); a stack that
-       does not fit drops the whole declaration. */
-    char resolved[STYLE_CUSTOM_RESOLVED_CAPACITY];
-        if (style_resolve_value(sheet, value, value_length, resolved,
-                          sizeof(resolved), 0)) {
+    char small[STYLE_CUSTOM_RESOLVED_CAPACITY];
+    char *resolved = style_resolve_text(sheet, value, value_length, small);
+        if (resolved != NULL) {
             for (size_t i = 0; resolved[i] != '\0'; i++) {
                 resolved[i] = (char) tolower((unsigned char) resolved[i]);
             }
@@ -176,12 +184,34 @@ static bool style_property_font_family(const StylePropertyParse *parse)
                                       strlen(resolved),
                                       &family)) {
                 style->font_family = family;
+                style->font_monospace = style_font_family_is_monospace(
+                    resolved, strlen(resolved));
                 *mask |= S_FONT_FAMILY;
                 *parse->inherit_mask &= ~S_FONT_FAMILY;
             }
         }
     
     return true;
+}
+
+/* A signed length, or a percentage of `unit`: the element's own line height
+   for vertical-align, its font size for letter-spacing. */
+static bool style_parse_text_offset(const Stylesheet *sheet, const char *text,
+                                    const char *unit, int16_t *offset)
+{
+    size_t length = strlen(text);
+    char scaled[32];
+    if (length > 1u && length < 16u && text[length - 1u] == '%') {
+        char *end = NULL;
+        double percent = strtod(text, &end);
+        if (end != text + length - 1u || !isfinite(percent)) return false;
+        if (percent < -10000.0) percent = -10000.0;
+        if (percent > 10000.0) percent = 10000.0;
+        length = (size_t) snprintf(scaled, sizeof(scaled), "%.4f%s",
+                                   percent / 100.0, unit);
+        text = scaled;
+    }
+    return style_parse_letter_spacing(sheet, text, length, offset);
 }
 
 static bool style_property_word_spacing(const StylePropertyParse *parse)
@@ -194,14 +224,18 @@ static bool style_property_word_spacing(const StylePropertyParse *parse)
             char resolved[STYLE_MATH_SOURCE_CAPACITY];
         if (style_resolve_value(sheet, value, value_length, resolved,
                           sizeof(resolved), 0)) {
-            int spacing = strstr(resolved, "normal") != NULL
-                ? 0 : style_parse_length(sheet, resolved, strlen(resolved), 0,
-                                         NULL);
-            style->word_spacing = spacing < INT16_MIN || spacing > INT16_MAX
-                ? 0 : (int16_t) spacing;
+            /* A percentage refers to the space of the used font, which the
+               cascade does not know. */
+            int16_t spacing = 0;
+            if (strchr(resolved, '%') != NULL
+                || (strcmp(resolved, "normal") != 0
+                    && strcmp(resolved, "initial") != 0
+                    && !style_parse_text_offset(sheet, resolved, "em",
+                                                &spacing))) return true;
+            style->word_spacing = spacing;
             style_text_own_value(parse, S_WORD_SPACING);
         }
-    
+
     return true;
 }
 
@@ -218,8 +252,7 @@ static bool style_property_letter_spacing(const StylePropertyParse *parse)
         int16_t spacing = 0;
         if (strcmp(resolved, "normal") == 0
             || strcmp(resolved, "initial") == 0
-            || style_parse_letter_spacing(sheet, resolved,
-                strlen(resolved), &spacing)) {
+            || style_parse_text_offset(sheet, resolved, "em", &spacing)) {
             style->letter_spacing_fixed = spacing;
             style_text_own_value(parse, S_LETTER_SPACING);
         }
@@ -257,18 +290,12 @@ static bool style_property_font_weight(const StylePropertyParse *parse)
 static bool style_property_font_style(const StylePropertyParse *parse)
 {
     if (style_text_inherits(parse, S_FONT_STYLE)) return true;
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-            char resolved[STYLE_CUSTOM_RESOLVED_CAPACITY];
-        if (style_resolve_value(sheet, value, value_length, resolved,
-                          sizeof(resolved), 0)) {
-            style->font_italic = strstr(resolved, "italic") != NULL
-                                 || strstr(resolved, "oblique") != NULL;
-            style_text_own_value(parse, S_FONT_STYLE);
-        }
-    
+    int keyword = style_declared_keyword(parse, "normal|italic|oblique");
+    /* An oblique angle changes nothing here: there is one slanted face. */
+    if (keyword < 0 && !(parse->value_length > 8u
+            && strncasecmp(parse->value, "oblique ", 8) == 0)) return true;
+    parse->style->font_italic = keyword != 0;
+    style_text_own_value(parse, S_FONT_STYLE);
     return true;
 }
 
@@ -280,25 +307,6 @@ static bool style_property_font_variation_settings(const StylePropertyParse *par
     /* Like the other declaration handlers, ignore unsupported values rather
        than failing the whole stylesheet. @supports validates normal only. */
     return true;
-}
-
-/* A length, or a percentage of the element's own line height. */
-static bool style_parse_vertical_raise(const Stylesheet *sheet,
-                                       const char *text, int16_t *raise)
-{
-    size_t length = strlen(text);
-    char lines[32];
-    if (length > 1u && length < 16u && text[length - 1u] == '%') {
-        char *end = NULL;
-        double percent = strtod(text, &end);
-        if (end != text + length - 1u || !isfinite(percent)) return false;
-        if (percent < -10000.0) percent = -10000.0;
-        if (percent > 10000.0) percent = 10000.0;
-        length = (size_t) snprintf(lines, sizeof(lines), "%.4flh",
-                                   percent / 100.0);
-        text = lines;
-    }
-    return style_parse_letter_spacing(sheet, text, length, raise);
 }
 
 static bool style_property_vertical_align(const StylePropertyParse *parse)
@@ -325,11 +333,15 @@ static bool style_property_vertical_align(const StylePropertyParse *parse)
                 style->vertical_align = VERTICAL_TEXT_TOP;
             } else if (strcmp(resolved, "text-bottom") == 0) {
                 style->vertical_align = VERTICAL_TEXT_BOTTOM;
-            } else if (style_parse_vertical_raise(sheet, resolved,
-                                                  &style->vertical_raise)) {
+            } else if (strcmp(resolved, "baseline") == 0
+                       || strcmp(resolved, "inherit") == 0
+                       || style_reset_keyword(resolved, strlen(resolved))) {
+                style->vertical_align = VERTICAL_BASELINE;
+            } else if (style_parse_text_offset(sheet, resolved, "lh",
+                                               &style->vertical_raise)) {
                 style->vertical_align = VERTICAL_LENGTH;
             } else {
-                style->vertical_align = VERTICAL_BASELINE;
+                return true;
             }
             *mask |= S_VERTICAL_ALIGN;
         }
@@ -367,6 +379,71 @@ static bool style_property_line_height(const StylePropertyParse *parse)
     return true;
 }
 
+/* The color, thickness and style of text lines: one of them for a longhand,
+   any of them, the others reset, for the shorthand. */
+static bool style_property_text_line_look(const StylePropertyParse *parse)
+{
+    char value[STYLE_CUSTOM_RESOLVED_CAPACITY];
+    if (!style_resolve_value(parse->sheet, parse->value, parse->value_length,
+                             value, sizeof(value), 0)) return true;
+    size_t length = strlen(value);
+    /* text-decoration, -color, -style, -thickness */
+    char wanted = parse->name_length > 16 ? parse->name[16] : '\0';
+    StylePaintStack stack = style_paint_stack_copy(parse->sheet, parse->style);
+    if (wanted == '\0') style_paint_clear_text_decoration(&stack);
+    size_t cursor = 0, at = 0, end = 0;
+    bool look = false;
+    while (style_next_top_level_token(value, length, &cursor, &at, &end)) {
+        const char *token = value + at;
+        size_t token_length = end - at;
+        uint32_t rgb = 0;
+        uint8_t alpha = 255;
+        int16_t fixed = 0;
+        StylePropertyParse word = *parse;
+        word.value = token;
+        word.value_length = token_length;
+        int style = style_declared_keyword(&word, STYLE_TEXT_LINE_KEYWORDS);
+        bool reset = wanted != '\0'
+            && (style_reset_keyword(token, token_length)
+                || span_case_equal(token, token_length, "auto")
+                || span_case_equal(token, token_length, "from-font"));
+        if ((wanted == 's' && reset) || (wanted != 'c' && wanted != 't'
+                                         && style >= 0)) {
+            stack.text_decoration_style = (uint8_t) (
+                reset ? STYLE_TEXT_LINE_SOLID : style + STYLE_TEXT_LINE_SOLID);
+        } else if ((wanted == 't' && reset)
+                   || (wanted != 'c' && wanted != 's'
+                       && style_parse_letter_spacing(
+                              parse->sheet, token, token_length, &fixed)
+                       && fixed >= 0)) {
+            int pixels = (fixed + 32) / 64;
+            if (pixels < 1) pixels = 1;
+            if (pixels > 32) pixels = 32;
+            stack.text_decoration_width = (uint8_t) (reset ? 1 : pixels + 1);
+        } else if (wanted == 't' || wanted == 's') {
+            return true;
+        } else if (reset || span_case_equal(token, token_length,
+                                            "currentcolor")) {
+            stack.text_decoration_color = STYLE_TEXT_STROKE_COLOR_CURRENT;
+        } else if (style_parse_color_with_alpha(
+                       parse->sheet, token, token_length, &rgb, &alpha)) {
+            stack.text_decoration_color = STYLE_TEXT_STROKE_COLOR_ARGB;
+            stack.text_decoration_argb = (uint32_t) alpha << 24
+                | (rgb & UINT32_C(0x00ffffff));
+        } else {
+            if (wanted == 'c') return true;
+            continue;
+        }
+        look = true;
+    }
+    if (!look && computed_style_paint_stack_id(parse->style) == 0) return true;
+    bool retained = false;
+    if (!style_apply_paint_stack(parse->sheet, parse->style, &stack,
+                                 &retained)) return false;
+    if (retained && look) *parse->mask_high |= S2_BACKGROUND_BOX;
+    return true;
+}
+
 static bool style_property_text_decoration(const StylePropertyParse *parse)
 {
     Stylesheet *sheet = parse->sheet;
@@ -380,9 +457,16 @@ static bool style_property_text_decoration(const StylePropertyParse *parse)
             style_set_text_underline(style, underline);
             style_set_text_struck(style, struck);
             style->text_decoration_state = (uint16_t) (
-                (style->text_decoration_state & ~STYLE_TEXT_DECORATION_INHERIT)
+                (style->text_decoration_state
+                 & ~(STYLE_TEXT_DECORATION_INHERIT
+                     | STYLE_TEXT_DECORATION_SHORTHAND))
                 | (inherit ? STYLE_TEXT_DECORATION_INHERIT : 0));
             *mask_high |= S2_TEXT_DECORATION;
+            if (parse->name_length == strlen("text-decoration")) {
+                style->text_decoration_state |=
+                    STYLE_TEXT_DECORATION_SHORTHAND;
+                return style_property_text_line_look(parse);
+            }
         }
     
     return true;
@@ -396,8 +480,12 @@ static bool style_property_text_underline_offset(const StylePropertyParse *parse
     ComputedStyle *style = parse->style;
     uint64_t *mask_high = parse->mask_high;
             unsigned offset_code = 0;
+            bool em = false;
         if (style_parse_text_underline_offset(
-                sheet, value, value_length, &offset_code)) {
+                sheet, value, value_length, &offset_code, &em)) {
+            style->text_decoration_state = (uint16_t) (
+                (style->text_decoration_state & ~STYLE_TEXT_OFFSET_EM)
+                | (em ? STYLE_TEXT_OFFSET_EM : 0));
             style_set_text_offset_code(
                 style, offset_code, STYLE_TEXT_OFFSET_SHIFT,
                 STYLE_TEXT_OFFSET_MASK);
@@ -409,63 +497,63 @@ static bool style_property_text_underline_offset(const StylePropertyParse *parse
 
 static bool style_property_text_align(const StylePropertyParse *parse)
 {
+    static const uint8_t alignments[] = {
+        TEXT_ALIGN_START, TEXT_ALIGN_END, TEXT_ALIGN_LEFT,
+        TEXT_ALIGN_BLOCKS | TEXT_ALIGN_LEFT, TEXT_ALIGN_RIGHT,
+        TEXT_ALIGN_BLOCKS | TEXT_ALIGN_RIGHT, TEXT_ALIGN_CENTER,
+        TEXT_ALIGN_BLOCKS | TEXT_ALIGN_CENTER, TEXT_ALIGN_JUSTIFY,
+        TEXT_ALIGN_MATCH_PARENT, TEXT_ALIGN_MATCH_PARENT
+    };
     if (style_text_inherits(parse, S_TEXT_ALIGN)) return true;
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-            char resolved[STYLE_KEYWORD_RESOLVED_CAPACITY];
-        if (style_resolve_value(sheet, value, value_length, resolved,
-                          sizeof(resolved), 0)) {
-            if (strstr(resolved, "center") != NULL) {
-                style->text_align = TEXT_ALIGN_CENTER;
-            } else if (strstr(resolved, "right") != NULL) {
-                style->text_align = TEXT_ALIGN_RIGHT;
-            } else if (strstr(resolved, "left") != NULL) {
-                style->text_align = TEXT_ALIGN_LEFT;
-            } else if (strstr(resolved, "end") != NULL) {
-                style->text_align = TEXT_ALIGN_END;
-            } else {
-                style->text_align = TEXT_ALIGN_START;
-            }
-            style_text_own_value(parse, S_TEXT_ALIGN);
-        }
-    
+    int keyword = style_declared_keyword(
+        parse, "start|end|left|-webkit-left|right|-webkit-right|center"
+               "|-webkit-center|justify|match-parent|-webkit-match-parent");
+    if (keyword < 0) return true;
+    parse->style->text_align = alignments[keyword];
+    style_text_own_value(parse, S_TEXT_ALIGN);
+    return true;
+}
+
+static bool style_property_text_align_last(const StylePropertyParse *parse)
+{
+    static const uint8_t alignments[] = {
+        TEXT_ALIGN_MATCH_PARENT, TEXT_ALIGN_START, TEXT_ALIGN_END,
+        TEXT_ALIGN_LEFT, TEXT_ALIGN_RIGHT, TEXT_ALIGN_CENTER,
+        TEXT_ALIGN_JUSTIFY
+    };
+    int keyword = style_declared_keyword(
+        parse, "auto|start|end|left|right|center|justify");
+    if (keyword < 0) return true;
+    if (style_inherits_keyword(parse)) {
+        parse->style->text_align_last = 0;
+        return true;
+    }
+    if ((*parse->mask & S_TEXT_ALIGN) == 0)
+        parse->style->text_align = TEXT_ALIGN_UNSET;
+    parse->style->text_align_last = alignments[keyword] + 1u;
+    style_text_own_value(parse, S_TEXT_ALIGN);
     return true;
 }
 
 static bool style_property_white_space(const StylePropertyParse *parse)
 {
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-    if (span_case_equal(value, value_length, "inherit")
-        || span_case_equal(value, value_length, "unset")) {
-        *parse->inherit_mask |= S_WHITE_SPACE;
-        return true;
-    }
-    if (span_case_equal(value, value_length, "initial")
-        || span_case_equal(value, value_length, "revert")
-        || span_case_equal(value, value_length, "revert-layer")) {
-        style->white_space_mode = WHITE_SPACE_NORMAL;
-        *mask |= S_WHITE_SPACE;
-        return true;
-    }
-            char resolved[STYLE_KEYWORD_RESOLVED_CAPACITY];
-        if (style_resolve_value(sheet, value, value_length, resolved,
-                          sizeof(resolved), 0)) {
-            style->white_space_mode =
-                strcmp(resolved, "nowrap") == 0 ? WHITE_SPACE_NOWRAP
-                : strcmp(resolved, "pre") == 0 ? WHITE_SPACE_PRE
-                : strcmp(resolved, "pre-wrap") == 0 ? WHITE_SPACE_PRE_WRAP
-                : strcmp(resolved, "pre-line") == 0 ? WHITE_SPACE_PRE_LINE
-                : strcmp(resolved, "break-spaces") == 0
-                    ? WHITE_SPACE_BREAK_SPACES : WHITE_SPACE_NORMAL;
-            *mask |= S_WHITE_SPACE;
-        }
-
+    /* Each mode is a way to collapse and whether lines wrap; the one-word
+       and the two-word spellings name the same modes. */
+    static const uint8_t modes[] = {
+        WHITE_SPACE_NORMAL, WHITE_SPACE_NOWRAP, WHITE_SPACE_PRE,
+        WHITE_SPACE_PRE_WRAP, WHITE_SPACE_PRE_LINE,
+        WHITE_SPACE_BREAK_SPACES, WHITE_SPACE_NORMAL, WHITE_SPACE_NORMAL,
+        WHITE_SPACE_NOWRAP, WHITE_SPACE_PRE_WRAP, WHITE_SPACE_PRE,
+        WHITE_SPACE_PRE, WHITE_SPACE_PRE_LINE
+    };
+    if (style_text_inherits(parse, S_WHITE_SPACE)) return true;
+    int keyword = style_declared_keyword(
+        parse, "normal|nowrap|pre|pre-wrap|pre-line|break-spaces|collapse"
+               "|wrap|collapse nowrap|preserve|preserve nowrap"
+               "|nowrap preserve|preserve-breaks");
+    if (keyword < 0) return true;
+    parse->style->white_space_mode = modes[keyword];
+    style_text_own_value(parse, S_WHITE_SPACE);
     return true;
 }
 
@@ -523,63 +611,25 @@ static bool style_property_text_wrap_mode(const StylePropertyParse *parse)
 
 static bool style_property_overflow_wrap(const StylePropertyParse *parse)
 {
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-            char resolved[STYLE_KEYWORD_RESOLVED_CAPACITY];
-        if (style_resolve_value(sheet, value, value_length, resolved,
-                          sizeof(resolved), 0)) {
-            const char *keyword = resolved;
-            size_t keyword_length = strlen(resolved);
-            trim(&keyword, &keyword_length);
-            OverflowWrap wrap = OVERFLOW_WRAP_NORMAL;
-            bool recognized = true;
-            if (span_case_equal(keyword, keyword_length,
-                                "normal")) {
-                wrap = OVERFLOW_WRAP_NORMAL;
-            } else if (span_case_equal(keyword, keyword_length,
-                                       "break-word")) {
-                wrap = OVERFLOW_WRAP_BREAK_WORD;
-            } else if (span_case_equal(keyword, keyword_length,
-                                       "anywhere")) {
-                wrap = OVERFLOW_WRAP_ANYWHERE;
-            } else {
-                recognized = false;
-            }
-            if (recognized) {
-                style->overflow_wrap = (OverflowWrap) (
-                    (style->overflow_wrap & ~STYLE_OVERFLOW_WRAP_MASK)
-                    | wrap);
-                *mask |= S_OVERFLOW_WRAP;
-            }
-        }
-    
+    static const uint8_t wraps[] = {
+        OVERFLOW_WRAP_NORMAL, OVERFLOW_WRAP_BREAK_WORD, OVERFLOW_WRAP_ANYWHERE
+    };
+    int keyword = style_declared_keyword(parse, "normal|break-word|anywhere");
+    if (keyword < 0) return true;
+    parse->style->overflow_wrap = (OverflowWrap) (
+        (parse->style->overflow_wrap & ~STYLE_OVERFLOW_WRAP_MASK)
+        | wraps[keyword]);
+    *parse->mask |= S_OVERFLOW_WRAP;
     return true;
 }
 
 static bool style_property_text_overflow(const StylePropertyParse *parse)
 {
-    char resolved[STYLE_KEYWORD_RESOLVED_CAPACITY];
-    if (!style_resolve_value(parse->sheet, parse->value,
-                             parse->value_length, resolved,
-                             sizeof(resolved), 0)) {
-        return true;
-    }
-    const char *keyword = resolved;
-    size_t length = strlen(resolved);
-    trim(&keyword, &length);
-    bool ellipsis = span_case_equal(keyword, length, "ellipsis");
-    bool clip = span_case_equal(keyword, length, "clip")
-        || span_case_equal(keyword, length, "initial")
-        || span_case_equal(keyword, length, "unset")
-        || span_case_equal(keyword, length, "revert")
-        || span_case_equal(keyword, length, "revert-layer");
-    if (!ellipsis && !clip) return true;
+    int keyword = style_declared_keyword(parse, "clip|ellipsis");
+    if (keyword < 0) return true;
     parse->style->overflow_wrap = (OverflowWrap) (
         (parse->style->overflow_wrap & ~STYLE_TEXT_OVERFLOW_ELLIPSIS)
-        | (ellipsis ? STYLE_TEXT_OVERFLOW_ELLIPSIS : 0));
+        | (keyword == 1 ? STYLE_TEXT_OVERFLOW_ELLIPSIS : 0));
     *parse->mask_high |= S2_TEXT_OVERFLOW;
     return true;
 }
@@ -595,23 +645,13 @@ static bool style_property_webkit_line_clamp(const StylePropertyParse *parse)
     const char *value = resolved;
     size_t length = strlen(resolved);
     trim(&value, &length);
-    unsigned clamp = 0;
-    if (span_case_equal(value, length, "none")
-        || span_case_equal(value, length, "initial")
-        || span_case_equal(value, length, "unset")
-        || span_case_equal(value, length, "revert")
-        || span_case_equal(value, length, "revert-layer")) {
-        clamp = 0;
-    } else {
-        char *end = NULL;
-        unsigned long parsed = strtoul(value, &end, 10);
-        if (end == value || (size_t) (end - value) != length || parsed == 0) {
-            return true;
-        }
-        clamp = parsed > 31 ? 31u : (unsigned) parsed;
+    int clamp = 0;
+    if (!span_case_equal(value, length, "none")
+        && !style_reset_keyword(value, length)) {
+        if (!style_integer_value(value, &clamp) || clamp < 1) return true;
+        if (clamp > UINT8_MAX) clamp = UINT8_MAX;
     }
-    parse->style->line_clamp = (uint8_t) (
-        (parse->style->line_clamp & STYLE_TAB_SIZE_MASK) | clamp);
+    parse->style->line_clamp = (uint8_t) clamp;
     parse->style->overflow_wrap = (OverflowWrap) (
         parse->style->overflow_wrap | STYLE_LINE_CLAMP_SPECIFIED);
     /* Clamp and ellipsis are applied by the same inline-overflow stage. */
@@ -621,62 +661,43 @@ static bool style_property_webkit_line_clamp(const StylePropertyParse *parse)
 
 static bool style_property_word_break(const StylePropertyParse *parse)
 {
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-    char resolved[STYLE_KEYWORD_RESOLVED_CAPACITY];
-    if (style_resolve_value(sheet, value, value_length, resolved,
-                            sizeof(resolved), 0)) {
-        if (strstr(resolved, "break-all") != NULL) {
-            style->word_break_mode = (uint8_t) (
-                (style->word_break_mode & ~STYLE_WORD_BREAK_MASK)
-                | WORD_BREAK_ALL);
-        } else if (strstr(resolved, "keep-all") != NULL) {
-            style->word_break_mode = (uint8_t) (
-                (style->word_break_mode & ~STYLE_WORD_BREAK_MASK)
-                | WORD_BREAK_KEEP_ALL);
-        } else if (strstr(resolved, "break-word") != NULL) {
-            style->word_break_mode = (uint8_t) (
-                (style->word_break_mode & ~STYLE_WORD_BREAK_MASK)
-                | WORD_BREAK_LEGACY);
-        } else {
-            style->word_break_mode = (uint8_t) (
-                style->word_break_mode & ~STYLE_WORD_BREAK_MASK);
-        }
-        *mask |= S_WORD_BREAK;
-    }
-    
+    static const uint8_t breaks[] = {
+        0, WORD_BREAK_ALL, WORD_BREAK_KEEP_ALL, WORD_BREAK_LEGACY, 0
+    };
+    int keyword = style_declared_keyword(
+        parse, "normal|break-all|keep-all|break-word|auto-phrase");
+    if (keyword < 0) return true;
+    parse->style->word_break_mode = (uint8_t) (
+        (parse->style->word_break_mode & ~STYLE_WORD_BREAK_MASK)
+        | breaks[keyword]);
+    *parse->mask |= S_WORD_BREAK;
     return true;
 }
+
+/* Only `anywhere` changes how these lines break: as break-all does. */
+static bool style_property_line_break(const StylePropertyParse *parse)
+{
+    if (style_declared_keyword(parse, "anywhere") != 0) return true;
+    parse->style->word_break_mode = (uint8_t) (
+        (parse->style->word_break_mode & ~STYLE_WORD_BREAK_MASK)
+        | WORD_BREAK_ALL);
+    *parse->mask |= S_WORD_BREAK;
+    return true;
+}
+
 static bool style_property_text_transform(const StylePropertyParse *parse)
 {
-    char resolved[STYLE_KEYWORD_RESOLVED_CAPACITY];
-    if (!style_resolve_value(parse->sheet, parse->value,
-                             parse->value_length, resolved,
-                             sizeof(resolved), 0)) {
-        return true;
-    }
-    TextTransformMode mode;
-    if (strcmp(resolved, "none") == 0
-        || strcmp(resolved, "initial") == 0
-        || strcmp(resolved, "revert") == 0
-        || strcmp(resolved, "revert-layer") == 0) {
-        mode = TEXT_TRANSFORM_NONE;
-    } else if (strcmp(resolved, "inherit") == 0
-               || strcmp(resolved, "unset") == 0) {
-        mode = TEXT_TRANSFORM_INHERIT;
-    } else if (strcmp(resolved, "uppercase") == 0) {
-        mode = TEXT_TRANSFORM_UPPERCASE;
-    } else if (strcmp(resolved, "lowercase") == 0) {
-        mode = TEXT_TRANSFORM_LOWERCASE;
-    } else if (strcmp(resolved, "capitalize") == 0) {
-        mode = TEXT_TRANSFORM_CAPITALIZE;
-    } else {
-        return true;
-    }
-    parse->style->text_transform = mode;
+    static const uint8_t modes[] = {
+        TEXT_TRANSFORM_NONE, TEXT_TRANSFORM_UPPERCASE,
+        TEXT_TRANSFORM_LOWERCASE, TEXT_TRANSFORM_CAPITALIZE
+    };
+    int keyword = style_declared_keyword(
+        parse, "none|uppercase|lowercase|capitalize");
+    if (keyword < 0) return true;
+    parse->style->text_transform =
+        span_case_equal(parse->value, parse->value_length, "inherit")
+            || span_case_equal(parse->value, parse->value_length, "unset")
+        ? TEXT_TRANSFORM_INHERIT : modes[keyword];
     *parse->mask_high |= S2_TEXT_TRANSFORM;
     return true;
 }

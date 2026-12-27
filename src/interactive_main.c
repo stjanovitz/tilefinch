@@ -89,6 +89,26 @@ static bool host_platform_poll_input(void *opaque, TilefinchPlatformInput *input
     return true;
 }
 
+/* Observe safe input boundaries inside a loading turn without reentering
+   the document or pretending that polling is visible feedback. */
+static bool host_preview_checkpoint(void *opaque, const char *phase,
+                                    size_t work, unsigned boundary)
+{
+    (void) work;
+    HostPlatformSimulator *sim = opaque;
+    if (!sim->last_checkpoint_us || (boundary &
+        (TILEFINCH_COOPERATE_RENDER_SHELL_BORROWED | TILEFINCH_COOPERATE_RENDER_COMPOSE
+         | TILEFINCH_COOPERATE_RENDER_INPUT))) return true;
+    uint64_t now = tilefinch_platform_monotonic_time_us();
+    uint64_t gap = now - sim->last_checkpoint_us;
+    if (gap > sim->max_gap_us) {
+        sim->max_gap_us = gap;
+        snprintf(sim->gap_phase, sizeof(sim->gap_phase), "%s", phase ? phase : "unknown");
+    }
+    sim->last_checkpoint_us = now;
+    return true;
+}
+
 static bool host_platform_present(void *opaque, const uint16_t *pixels,
                                   size_t width, size_t height, size_t stride)
 {
@@ -147,7 +167,7 @@ static char *instrument_probe_source(Budget *budget, char *source,
    job's reader-screen times (0 = never) for tools/site-census. */
 static bool interactive_pending_load(BrowserEngine *engine, const char *url,
                                      size_t maximum_bytes, long timeout_ms,
-                                     unsigned page_downs)
+                                     unsigned page_downs, unsigned focus_moves)
 {
     BrowserNavigationJobQuota quota = {
         .load = {
@@ -165,21 +185,79 @@ static bool interactive_pending_load(BrowserEngine *engine, const char *url,
     if (!browser_engine_begin_navigation_url(
             engine, url, maximum_bytes, timeout_ms, true)) return false;
     BrowserNavigationJobStatus status = BROWSER_NAVIGATION_JOB_PENDING;
-    unsigned pressed = 0;
+    unsigned pressed = 0, focused = 0;
+    HostPlatformSimulator *sim = focus_moves ? interactive_host_platform_simulator : NULL;
+    uint64_t longest_turn = 0;
+    size_t attempts = 0;
+    int longest_phase = -1;
     size_t pumps = 0;
     for (; status == BROWSER_NAVIGATION_JOB_PENDING
            && pumps < (size_t) 50000000u; pumps++) {
-        status = browser_engine_pump_navigation(engine, &quota);
         BrowserProvisionalViewport preview;
-        if (status == BROWSER_NAVIGATION_JOB_PENDING && pressed < page_downs
+        /* In the simulator queue a press just as the owner enters a
+           loading turn. Count a changed presentation, not just a handled
+           button. Compare with the frame after the pump so that a page
+           update alone cannot qualify as feedback. */
+        bool visible = sim && browser_engine_provisional_viewport(engine, &preview)
+            && preview.complete;
+        bool queued = visible && (focused < focus_moves || pressed < page_downs);
+        uint32_t button = focused < focus_moves ? TILEFINCH_PLATFORM_BUTTON_DOWN
+                                                : TILEFINCH_PLATFORM_BUTTON_RTRIGGER;
+        if (queued) {
+            attempts++;
+            sim->pending_input = (TilefinchPlatformInput) { .buttons = button };
+            sim->input_pending = true;
+        }
+        BrowserNavigationJobMetrics active;
+        int phase = visible && browser_engine_navigation_job_metrics(engine, &active)
+            ? (int) browser_navigation_job_phase(&active) : -1;
+        uint64_t start = visible ? tilefinch_platform_monotonic_time_us() : 0;
+        if (sim) sim->last_checkpoint_us = start;
+        status = browser_engine_pump_navigation(engine, &quota);
+        if (visible) {
+            host_preview_checkpoint(sim, "owner-return", 0, 0);
+            sim->last_checkpoint_us = 0;
+            uint64_t elapsed = tilefinch_platform_monotonic_time_us() - start;
+            if (elapsed > longest_turn) {
+                longest_turn = elapsed;
+                longest_phase = phase;
+            }
+        }
+        TilefinchPlatformInput input = {0};
+        if (queued && (!tilefinch_platform_poll_input(&input)
+                       || input.buttons != button)) return false;
+        if (status == BROWSER_NAVIGATION_JOB_PENDING
+            && (queued || (!sim && pressed < page_downs))
             && browser_engine_provisional_viewport(engine, &preview)
-            && preview.complete
-            && browser_engine_scroll_provisional_page(engine, 1))
-            pressed++;
+            && preview.complete) {
+            bool focus = focused < focus_moves;
+            uint64_t before = sim ? sim->last_frame_hash : 0;
+            uint64_t dispatch = queued ? tilefinch_platform_monotonic_time_us() : 0;
+            bool moved = focus
+                ? browser_engine_provisional_focus_direction(engine, CONTROLLER_FOCUS_DOWN)
+                : browser_engine_scroll_provisional_page(engine, 1);
+            if (moved) {
+                if (focus) focused++;
+                else pressed++;
+                if (queued) {
+                    uint64_t end = tilefinch_platform_monotonic_time_us();
+                    printf("pending-input command=%s changed=%d wait-us=%llu "
+                           "response-us=%llu frame=%016llx\n",
+                           focus ? "down" : "page-down", sim->last_frame_hash != before,
+                           (unsigned long long) (dispatch - start),
+                           (unsigned long long) (end - start),
+                           (unsigned long long) sim->last_frame_hash);
+                }
+            }
+        }
         while (browser_engine_provisional_raster_step(engine)) {}
     }
     if (status == BROWSER_NAVIGATION_JOB_PENDING)
         browser_engine_cancel_navigation(engine, "lab pending-load limit");
+    if (sim) printf("pending-preview attempts=%zu focus=%u/%u max-pump-us=%llu phase=%d "
+                    "max-gap-us=%llu until=%s\n",
+                    attempts, focused, focus_moves, (unsigned long long) longest_turn,
+                    longest_phase, (unsigned long long) sim->max_gap_us, sim->gap_phase);
     BrowserNavigationJobMetrics job = {0};
     (void) browser_engine_navigation_job_metrics(engine, &job);
     printf("pending-load status=%d pumps=%zu elapsed-us=%llu "
@@ -363,7 +441,7 @@ static bool interactive_run_frame_probe(
     bool evaluated = false;
     if (navigation == NULL || source == NULL) return false;
     for (size_t i = 0; i < navigation->page.frame_count; i++) {
-        NavigationFrame *frame = &navigation->page.frames[i];
+        NavigationFrame *frame = navigation->page.frames[i];
         if (!frame->loaded || frame->runtime == NULL) continue;
         bool ok = script_runtime_evaluate_diagnostic(
             frame->runtime, source, "<frame-probe>", &frame->script_result);
@@ -383,7 +461,7 @@ static bool interactive_activate_event_source_frame(
     if (navigation == NULL || source == 0) return false;
     NavigationFrame *frame = NULL;
     for (size_t i = 0; i < navigation->page.frame_count; i++) {
-        NavigationFrame *candidate = &navigation->page.frames[i];
+        NavigationFrame *candidate = navigation->page.frames[i];
         if (!candidate->retired && candidate->loaded
             && candidate->parent_handle == source
             && candidate->lifecycle_generation == source_generation) {
@@ -395,7 +473,7 @@ static bool interactive_activate_event_source_frame(
     while (frame->parent_frame_slot_plus_one != 0) {
         size_t parent = frame->parent_frame_slot_plus_one - 1u;
         if (parent >= navigation->page.frame_count) return false;
-        frame = &navigation->page.frames[parent];
+        frame = navigation->page.frames[parent];
         if (frame->retired || !frame->loaded) return false;
     }
     return pointer
@@ -452,7 +530,7 @@ static void lab_report_session(const BrowserSession *session)
            session->cache_evictions);
     printf("session cookie-names=");
     bool printed_cookie = false;
-    for (size_t i = 0; i < BROWSER_COOKIE_ENTRIES; i++) {
+    for (size_t i = 0; i < session->cookie_capacity; i++) {
         if (session->cookies[i].value == NULL) continue;
         printf("%s%s%s", printed_cookie ? "," : "",
                session->cookies[i].name,
@@ -584,6 +662,7 @@ int main(int argc, char **argv)
     bool progressive_first_paint = true;
     bool pending_load = false;
     unsigned pending_load_page_downs = 0;
+    unsigned pending_load_focus = 0;
     uint64_t relayout_preview_us = UINT64_C(150000);
     bool hide_cookie_banners = false;
     bool hide_page_ads = false;
@@ -665,6 +744,10 @@ int main(int argc, char **argv)
         }
         else if (strcmp(argv[i], "--pending-load") == 0) {
             pending_load = true;
+        }
+        else if (strcmp(argv[i], "--pending-load-focus") == 0 && i + 1 < argc) {
+            pending_load = platform_sim = true;
+            pending_load_focus = (unsigned) strtoul(argv[++i], NULL, 10);
         }
         else if (strcmp(argv[i], "--pending-load-page-downs") == 0
                  && i + 1 < argc) {
@@ -1143,7 +1226,8 @@ int main(int argc, char **argv)
             .context = &platform_simulator,
             .read_asset = host_platform_read_asset,
             .poll_input = host_platform_poll_input,
-            .present_rgb565 = host_platform_present
+            .present_rgb565 = host_platform_present,
+            .cooperate_at = pending_load_focus ? host_preview_checkpoint : NULL
         };
         interactive_host_platform_simulator = &platform_simulator;
         tilefinch_platform_set_services(&services);
@@ -1491,7 +1575,7 @@ int main(int argc, char **argv)
     if (url != NULL && pending_load) {
         if (!interactive_pending_load(
                 engine, url, pending_load_bytes, pending_load_timeout_ms,
-                pending_load_page_downs)) goto cleanup;
+                pending_load_page_downs, pending_load_focus)) goto cleanup;
     } else if (url != NULL) {
         if (!browser_engine_load_url(engine, url, true)) goto cleanup;
     } else {
@@ -1737,7 +1821,7 @@ int main(int argc, char **argv)
                 i + 1u, navigation.page.loaded, false);
             for (size_t frame_at = 0;
                  frame_at < navigation.page.frame_count; frame_at++) {
-                NavigationFrame *frame = &navigation.page.frames[frame_at];
+                NavigationFrame *frame = navigation.page.frames[frame_at];
                 print_runtime_liveness(
                     "child", frame_at, frame->lifecycle_generation,
                     frame->runtime, &frame->script_result, i + 1u,
@@ -1793,7 +1877,7 @@ int main(int argc, char **argv)
         script_runtime_report_memory(navigation.page.runtime, stdout);
         if (getenv("TILEFINCH_DUMP_FRAME_MEMORY") != NULL) {
             for (size_t i = 0; i < navigation.page.frame_count; i++) {
-                NavigationFrame *frame = &navigation.page.frames[i];
+                NavigationFrame *frame = navigation.page.frames[i];
                 if (frame->runtime == NULL) continue;
                 printf("script-memory-frame realm=child handle=%ld\n",
                        frame->parent_handle);
@@ -1804,7 +1888,7 @@ int main(int argc, char **argv)
             script_runtime_report_roots(navigation.page.runtime, stdout,
                                         "post-ticks", "top", 0);
             for (size_t i = 0; i < navigation.page.frame_count; i++) {
-                NavigationFrame *frame = &navigation.page.frames[i];
+                NavigationFrame *frame = navigation.page.frames[i];
                 if (frame->runtime != NULL) {
                     script_runtime_report_roots(
                         frame->runtime, stdout, "post-ticks", "child",
@@ -1847,7 +1931,7 @@ int main(int argc, char **argv)
        parent cannot read across origins. */
     if (getenv("TILEFINCH_TRACE_FRAME_DOM") != NULL) {
         for (size_t i = 0; i < navigation.page.frame_count; i++) {
-            NavigationFrame *frame = &navigation.page.frames[i];
+            NavigationFrame *frame = navigation.page.frames[i];
             if (!frame->loaded || frame->document.html == NULL) continue;
             printf("probe-frame-dom index=%zu url=\"%.256s\"\n",
                    i, frame->url);
@@ -2974,7 +3058,7 @@ int main(int argc, char **argv)
            "subject-cache=%llu/%llu tag-id=%llu "
            "compound-rejects=%llu/%llu "
            "relative=%llu/%llu/%llu visits=%llu max-visits=%llu "
-           "exhausted=%llu retained=%llu/%llu\n",
+           "retained=%llu/%llu\n",
            (unsigned long long) selector_profile->selector_match_calls,
            (unsigned long long) selector_profile->selector_match_successes,
            (unsigned long long) selector_profile->selector_match_characters,
@@ -3011,8 +3095,6 @@ int main(int argc, char **argv)
            (unsigned long long) selector_profile->selector_relative_visits,
            (unsigned long long)
              selector_profile->selector_relative_max_visits,
-           (unsigned long long)
-             selector_profile->selector_relative_exhaustions,
            (unsigned long long) selector_profile->retained_lookup_calls,
            (unsigned long long) selector_profile->retained_gate_skips);
     printf("frame-attribution-us setup=%llu/%llu tiles=%llu/%llu "
@@ -3635,7 +3717,7 @@ int main(int argc, char **argv)
     const char *challenge_outcome = interactive_challenge_outcome(
         &navigation, body_text);
     bool clearance_found = false;
-    for (size_t i = 0; i < BROWSER_COOKIE_ENTRIES; i++) {
+    for (size_t i = 0; i < session.cookie_capacity; i++) {
         if (session.cookies[i].value != NULL
             && strcmp(session.cookies[i].name, "cf_clearance") == 0) {
             clearance_found = true;
@@ -3794,7 +3876,7 @@ int main(int argc, char **argv)
                navigation.last_frame_trace);
     }
     for (size_t i = 0; i < navigation.page.frame_count; i++) {
-        const NavigationFrame *child = &navigation.page.frames[i];
+        const NavigationFrame *child = navigation.page.frames[i];
         printf("frame[%zu] status=%s summary=\"%s\" error=\"%s\"\n", i,
                child->retired ? "detached"
                    : (child->loaded ? "loaded" : "failed"),
@@ -3989,7 +4071,7 @@ cleanup:
                 script_runtime_report_memory(navigation.page.runtime, stderr);
             }
             for (size_t i = 0; i < navigation.page.frame_count; i++) {
-                NavigationFrame *frame = &navigation.page.frames[i];
+                NavigationFrame *frame = navigation.page.frames[i];
                 if (frame->runtime == NULL) continue;
                 fprintf(stderr, "script-memory-frame realm=child handle=%ld\n",
                         frame->parent_handle);
@@ -4072,7 +4154,7 @@ cleanup:
                     navigation.last_frame_trace);
         }
         for (size_t i = 0; i < navigation.page.frame_count; i++) {
-            const NavigationFrame *child = &navigation.page.frames[i];
+            const NavigationFrame *child = navigation.page.frames[i];
             fprintf(stderr,
                     "frame[%zu] status=%s http=%ld error=\"%s\" "
                     "network=%zu/%zu/%ld url=\"%s\"\n", i,
@@ -4117,11 +4199,18 @@ cleanup:
         (void) font_optional_glyph_provider_uninstall(glyph_provider);
         tilefinch_glyph_provider_destroy(glyph_provider);
     }
+    bool capturing = capture_http != NULL || capture_http_from_top_level != NULL;
+    if (capturing) {
+        /* Close pending navigation and page requests while their cancellation
+           records can still be written. Capture owns cookie provenance on
+           the engine budget, so finalize before shutdown checks that budget. */
+        browser_engine_cancel_navigation(engine, "browser engine shutdown");
+        (void) browser_engine_cancel_network_work(
+            engine, "request cancelled during scheduler teardown");
+        fetch_trace_end();
+    }
     bool engine_clean = browser_engine_shutdown(engine);
-    /* Scheduler shutdown finalizes or truthfully records cancellation for
-       every captured async request. Publish trace authority only afterward,
-       when each assigned sequence is guaranteed to have a record pair. */
-    fetch_trace_end();
+    if (!capturing) fetch_trace_end();
     size_t active_largest = 0;
     size_t active_allocations = budget_active_allocations(
         budget, &active_largest);

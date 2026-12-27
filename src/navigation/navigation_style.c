@@ -688,6 +688,7 @@ bool navigation_stream_stylesheet_head_key(
         const char *href = source.style ? NULL : document_attribute(
             source.node, STYLESHEET_INPUT_HREF, &length);
         char resolved[STYLESHEET_REFERENCE_SIZE];
+        if (length == 0) href = NULL;
         if (href != NULL
             && !stylesheet_resolve_reference(stream->resource_base_url, href,
                                              length, resolved)) return false;
@@ -965,7 +966,7 @@ bool navigation_stream_flush_cssom_layout(void *opaque)
     stream->cssom_layout_ready = true;
     script_runtime_set_stylesheet(
         stream->runtime, &stream->blocking_stylesheet);
-    script_runtime_set_layout(
+    script_runtime_set_parser_layout(
         stream->runtime, &stream->cssom_layout,
         stream->viewport.css_height);
     (void) script_runtime_consume_relayout(stream->runtime);

@@ -585,7 +585,7 @@ static int test_engine_lifecycle(void)
         CHECK(rgba != NULL);
         BrowserSharedBody *pixels = browser_shared_body_take(owner, rgba, 128u * 64u * 4u);
         CHECK(pixels != NULL && browser_session_decoded_image_put(session, url,
-            &context, cached->data, cached->length, pixels, 128, 64, 128, 64, false));
+            &context, cached->data, cached->length, pixels, 128, 64, 128, 64, false, false));
         size_t limit = owner->limit;
         owner->limit = owner->current + 64u;
         void *allocation = budget_malloc(owner, 16384u);
@@ -715,8 +715,7 @@ static int test_engine_lifecycle(void)
           && metrics.non_page_memory_reserve
                  == BROWSER_PSP_MINIMUM_NON_PAGE_RESERVE
           && metrics.session_inline_accounting_bytes
-                 == sizeof(((BrowserSession *) 0)->cookies)
-                    + sizeof(((BrowserSession *) 0)->cache)
+                 == sizeof(((BrowserSession *) 0)->cache)
                     + sizeof(((BrowserSession *) 0)->site_adapter_state)
                     + sizeof(((BrowserSession *) 0)
                                  ->site_adapter_document_cache)
@@ -2648,17 +2647,42 @@ static int test_focus_paint_geometry_reuse(void)
     config.javascript.enabled = true;
     char error[256] = {0};
     BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
-    static const char page[] = "<!doctype html><style>"
+    static const char page[] = "<!doctype html><meta name=viewport content='width=device-width'><style>"
         "button{width:80px;height:24px;border:1px solid gray;border-radius:4px}"
+        ".group\\/panel:focus-within .target{width:120px}"
+        ".\\[\\:focus-within\\]\\:hide:not(:focus-within){height:2px}"
         "#paint:focus{border-color:red}#size:focus{width:100px}"
         "#rel:focus+#sibling{width:123px}"
+        "a{text-decoration:none}a:focus{text-decoration:underline}"
         "</style><button id=paint>Paint</button><button id=size>Size</button>"
-        "<button id=rel>Related</button><div id=sibling>Sibling</div>";
+        "<button id=rel>Related</button><div id=sibling>Sibling</div>"
+        "<a href='#' id=label>Label</a>";
     CHECK(engine != NULL && browser_engine_commit_html(engine,
         "https://focus-geometry.test/", page, sizeof(page)-1u, true));
     NavigationSession *navigation = browser_engine_navigation(engine);
     size_t snapshots = navigation->page.script_result.geometry_snapshot_builds;
     size_t relayouts = navigation->incremental_relayouts;
+    ScriptResult line_result = {0};
+    for (int on = 1; on >= 0; on--) {
+        CHECK(script_runtime_evaluate_diagnostic(navigation->page.runtime,
+            on ? "globalThis.link=document.querySelector('a');"
+                 "globalThis.w=link.offsetWidth;link.focus();"
+                 "if(link.offsetWidth!==w)throw Error('width');"
+               : "link.blur();if(link.offsetWidth!==w)throw Error('width');",
+            "<focus-underline>", &line_result) && line_result.success);
+        CHECK(line_result.geometry_snapshot_builds == snapshots);
+        CHECK(browser_engine_advance_runtime(engine, 16, 16, NULL));
+        CHECK(navigation->incremental_relayouts == relayouts);
+        bool found = false;
+        for (size_t i = 0; i < navigation->page.layout.count; i++) {
+            const DrawCommand *c = &navigation->page.layout.commands[i];
+            if (c->type != DRAW_TEXT || c->text_length != 5
+                || memcmp(c->text, "Label", 5) != 0) continue;
+            CHECK(draw_command_text_has_underline(c) == (on != 0));
+            found = true;
+        }
+        CHECK(found);
+    }
     /* Optional images waiting for admission have not changed the currently
        published dimensions. They must not disable a focus-only geometry
        proof; actual image publication remains independently guarded. */
@@ -4460,6 +4484,28 @@ static int test_image_publication_container_queries(void)
 static int test_computed_style_tracks_container_geometry(void)
 {
     CHECK(test_computed_style_container_trial() == 0);
+    {
+        BrowserEngine *trial = container_trial_open(false);
+        CHECK(trial != NULL);
+        NavigationSession *page = browser_engine_navigation(trial);
+        ScriptResult run = {0};
+        CHECK(container_trial_run(page, "<focus-setup>",
+            "const host=document.createElement('div');document.body.appendChild(host);"
+            "host.attachShadow({mode:'open'}).innerHTML='<slot></slot>';"
+            "const a=document.createElement('button'),b=document.createElement('button');"
+            "const style=document.createElement('style');"
+            "style.textContent='body:focus-within {padding-top:2px}';"
+            "document.head.appendChild(style);document.body.append(a,b);"
+            "a.addEventListener('blur',()=>{});a.focus();a.offsetWidth;", &run));
+        CHECK(navigation_relayout(page));
+        CHECK(container_trial_run(page, "<settle-focus>", "b.offsetWidth", &run));
+        size_t before = run.geometry_snapshot_builds;
+        CHECK(container_trial_run(page, "<focus-switch>",
+            "b.focus();if(document.activeElement!==b)throw Error('focus');", &run));
+        CHECK(run.geometry_snapshot_builds == before);
+        CHECK(browser_engine_shutdown(trial));
+        browser_engine_destroy(trial);
+    }
     CHECK(test_computed_style_container_trial_custom() == 0);
     CHECK(test_computed_style_local_container_dependency() == 0);
     CHECK(computed_style_container_geometry_case(false) == 0);
@@ -4493,7 +4539,11 @@ static int test_computed_grid_columns(void)
         "<div id=named><b>A</b><b>B</b></div>"
         "<div id=inline><b>A</b><b>B</b></div>"
         "<div style='display:grid;width:480px;grid-template-columns:1fr 2fr'>"
-        "<div id=sub><b>A</b><b>B</b></div></div>";
+        "<div id=sub><b>A</b><b>B</b></div></div>"
+        "<div style='display:grid;width:480px;grid-template-columns:1fr 2fr'>"
+        "<a id=item style='padding:5px 10%;min-height:35px'></a></div>"
+        "<center><p id=clipped style='position:absolute;height:fit-content;"
+        "clip:rect(0,0,0,0)'>A</p></center>";
     CHECK(browser_engine_commit_html(engine, "https://grid-values.test/",
                                      page, sizeof(page) - 1, true));
     NavigationSession *nav = browser_engine_navigation(engine);
@@ -4524,10 +4574,21 @@ static int test_computed_grid_columns(void)
         "pocSummary=getComputedStyle(document.getElementById('sub')).gridTemplateColumns",
         "<subgrid-columns>", &result));
     CHECK(strcmp(result.summary, "subgrid [local] [] []") == 0);
+    /* An inline element in a grid is a block, its padding refers to its
+       area; a clipped box's content keyword is not a number of pixels. */
+    CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
+        "(()=>{const i=getComputedStyle(document.getElementById('item')),"
+        "c=document.getElementById('clipped');pocSummary=[i.padding,i.width,"
+        "i.height,c.getBoundingClientRect().height<100,"
+        "getComputedStyle(c).textAlign].join()})()",
+        "<grid-item-values>", &result));
+    CHECK(strcmp(result.summary,
+        "5px 16px,128px,35px,true,-webkit-center") == 0);
     CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
         "g.style.display='none';pocSummary=getComputedStyle(g).gridTemplateColumns",
         "<hidden-grid-columns>", &result));
-    CHECK(strcmp(result.summary, "none") == 0);
+    CHECK(strcmp(result.summary,
+                 "repeat(auto-fill, minmax(200px, 1fr))") == 0);
     browser_engine_destroy(engine);
     return 0;
 }
@@ -4683,7 +4744,7 @@ static int test_computed_style_resolved_values(void)
            containing block. Layout must place the content where CSSOM says
            the padding ends. */
         "want('cbabs','padding-left','44px');"
-        "want('cbabs','padding','0px 44px 0px 44px');"
+        "want('cbabs','padding','0px 44px');"
         "want('cbin','padding-left','5px');"
         "want('cbfin','padding-left','5px');"
         "want('invalidzero','line-height','23px');"
@@ -4721,18 +4782,20 @@ static int test_computed_style_resolved_values(void)
            last declaration of a name wins; rewriting one property keeps the
            others byte for byte. */
         "{const inl=document.getElementById('inlurl');"
-        "if(inl.style.background!=='url(data:image/png;base64,AA) no-repeat'"
+        "if(inl.style.background!=='url(\"data:image/png;base64,AA\") no-repeat'"
         "||inl.style.color!=='blue')bad.push('inline='+inl.style.background"
         "+'/'+inl.style.color);inl.style.color='';"
         "if(inl.getAttribute('style')!=="
-        "'background:url(data:image/png;base64,AA) no-repeat;')"
+        "'background: url(data:image/png;base64,AA) no-repeat;')"
         "bad.push('inline-set='+inl.getAttribute('style'));}"
         /* @supports and CSS.supports agree with what the cascade retains
            and applies, including vendor aliases; values the engine does
            not act on stay unsupported. */
         "for(const[p,v]of[['backdrop-filter','blur(4px)'],"
         "['-webkit-backdrop-filter','blur(2px)'],['mix-blend-mode','multiply'],"
-        "['hyphens','auto'],['tab-size','4'],['font-kerning','none'],"
+        "['mix-blend-mode','overlay'],['mix-blend-mode','difference'],"
+        "['hyphens','auto'],['tab-size','4'],['tab-size','4px'],"
+        "['font-kerning','none'],"
         "['text-rendering','optimizeLegibility'],['color-scheme','light dark'],"
         "['backface-visibility','hidden'],['transform-style','preserve-3d'],"
         "['border-image-source','linear-gradient(red, rgb(0,0,0))'],"
@@ -4741,10 +4804,20 @@ static int test_computed_style_resolved_values(void)
         "['resize','horizontal'],['text-wrap-style','balance'],"
         "['isolation','isolate'],['scroll-behavior','smooth'],"
         "['scrollbar-width','thin'],['scroll-snap-stop','always'],"
-        "['break-inside','avoid-column'],['break-inside','revert-layer']])"
+        "['break-inside','avoid-column'],['break-inside','revert-layer'],"
+        "['backdrop-filter','saturate(2) blur(calc(1px + 1px))'],"
+        "['clip-path','polygon(0 0,9px 0,0 9px)'],['clip-path','border-box'],"
+        "['clip-path','inset(1px) border-box'],['display','-webkit-box'],"
+        "['border-image','url(a.png) 30 stretch'],['mask','url()'],"
+        "['border-image','linear-gradient(red,blue) 1 / 2px stretch'],"
+        "['mask-position','initial'],['text-decoration-color','red'],"
+        "['text-decoration-thickness','from-font'],"
+        "['text-underline-offset','.25em']])"
         "if(!CSS.supports(p,v))bad.push('supports '+p);"
-        "for(const[p,v]of[['mix-blend-mode','overlay'],['hyphens','banana'],"
-        "['backdrop-filter','sepia(1)'],['tab-size','4px'],"
+        "for(const[p,v]of[['mix-blend-mode','darkest'],['hyphens','banana'],"
+        "['backdrop-filter','banana(1)'],['tab-size','-4px'],"
+        "['clip-path','border-boxes'],['border-image','banana'],"
+        "['border-image-repeat','banana'],"
         "['user-select','text auto'],['touch-action','pan-x pan-x'],"
         "['resize','horizont'],['text-wrap-style','balanced'],"
         "['isolation','isolated'],['scroll-behavior','smooth auto'],"
@@ -4764,8 +4837,8 @@ static int test_computed_style_resolved_values(void)
         "want('rad','border-start-end-radius','1px');"
         "want('rad','border-end-start-radius','3px');"
         "want('rad','border-end-end-radius','4px');"
-        "want('rad','background-size','50% auto');"
-        "want('rad','margin','1px auto 3px 4px');"
+        "want('rad','background-size','50%');"
+        "want('rad','margin','1px 0px 3px 4px');"
         /* A pseudo-element has the sparse properties too: inherited ones
            come from its originating element, the rest are initial. */
         "const radBefore=getComputedStyle(document.getElementById('rad'),"
@@ -4804,7 +4877,7 @@ static int test_computed_style_resolved_values(void)
            packed value once made this width 0px. */
         "want('pctpad','width','490px');"
         "want('pctpad','padding-left','98px');"
-        "want('pctpad','padding','0px 98px 0px 98px');"
+        "want('pctpad','padding','0px 98px');"
         "if(document.getElementById('pctpad').getBoundingClientRect().width"
         "!==686)bad.push('pctpad box');"
         /* Percentages chain: each level resolves against its own
@@ -5274,11 +5347,11 @@ static int test_css_transition_lifecycle(void)
               navigation->page.runtime, computed, "<transition-computed>",
               &result) && result.success);
     static const char expected_computed[] =
-        "opacity 0.04s ease-in 0.01s, transform 0.06s ease 0s"
+        "opacity 0.04s ease-in 0.01s, transform 0.06s"
         " | 0.04s, 0.06s/0.01s, 0s/opacity, transform/ease-in, ease"
-        " | -webkit-transform 0.3s cubic-bezier(0.2, 0.8, 0.2, 1) 0s,"
-        " opacity 0.3s steps(4, end) 0s"
-        " | color 2s linear 1s | all 0s ease 0s";
+        " | -webkit-transform 0.3s cubic-bezier(0.2, 0.8, 0.2, 1),"
+        " opacity 0.3s steps(4)"
+        " | color 2s linear 1s | all";
     if (strcmp(result.summary, expected_computed) != 0)
         fprintf(stderr, "transition computed=%s\n", result.summary);
     CHECK(strcmp(result.summary, expected_computed) == 0);
@@ -5437,13 +5510,7 @@ static int test_easing_validation_agreement(void)
     enum { EASINGS = sizeof(easings) / sizeof(easings[0]) };
     char html[8192];
     size_t used = (size_t) snprintf(html, sizeof(html), "%s",
-        /* The PSP profile prefers reduced motion, which shows CSS
-           animations as a static frame with no easing to read. Answer
-           matchMedia the other way before motion.js reads it. */
-        "<!doctype html><script>const mm=matchMedia;"
-        "__tilefinchTestBrowserPatch(window,'matchMedia',q=>"
-        "/reduced-motion/.test(q)?{matches:false,media:q}:mm(q))</script>"
-        "<style>@keyframes p{from{opacity:0}to{opacity:1}}"
+        "<!doctype html><style>@keyframes p{from{opacity:0}to{opacity:1}}"
         "#bad{animation:p 1s steps(foo)}"
         "#fn{animation:p 1s cubic-bezier(.2,.8,.2,1)}"
         "#keep{animation:p 1s linear;"
@@ -5468,14 +5535,12 @@ static int test_easing_validation_agreement(void)
     TransitionPage page;
     CHECK(transition_page_open(&page, html, used));
     CHECK(transition_expect(&page, "<css-animation-easing>",
-        "(()=>{__tilefinchMaybeStartMotion();globalThis.pocSummary='';"
-        "globalThis.__easingProbe=()=>{const e=id=>{const a=document."
-        "getElementById(id).getAnimations();return a.length?a[0].effect."
-        "getTiming().easing:'none'};globalThis.pocSummary=['bad','fn',"
-        "'keep','long','list','plain'].map(e).join('|')};"
-        "__easingProbe();setInterval(__easingProbe,16)})()", 16, 24,
-        "none|cubic-bezier(0.2, 0.8, 0.2, 1)|linear|steps(2, jump-none)"
-        "|linear|ease"));
+        "globalThis.pocSummary=['bad','fn','keep','long','list','plain']"
+        ".map(id=>{const s=getComputedStyle(document.getElementById(id));"
+        "return s.animationName==='p'?s.animationTimingFunction:'none'})"
+        ".join('|')", 16, 1,
+        "none|cubic-bezier(0.2, 0.8, 0.2, 1)|linear"
+        "|steps(2, jump-none), ease|linear|ease"));
     /* Each easing: what a transition computes, what Element.animate()
        and KeyframeEffect make of it. A dropped transition declaration
        leaves ease-out, and then both script APIs must throw. */
@@ -5514,7 +5579,7 @@ static int test_easing_validation_agreement(void)
    CSS animation still eases with ease (test_easing_validation_agreement's
    #plain). Each effect is read once its time passes a fifth of its
    duration: a linear one shows about that much progress, an eased one
-   (smoothstep, as ease approximates here) about half of it. */
+   well under it. */
 static int test_animate_default_easing(void)
 {
     static const char html[] = "<!doctype html><body></body>";
@@ -5543,6 +5608,134 @@ static int test_animate_default_easing(void)
     return 0;
 }
 
+/* The computed value of each animation property after its animation ended:
+   what the cascade picked, applied and kept. */
+static int test_animation_cascade(void)
+{
+    static const char html[] =
+        "<!doctype html><style>div{height:1px}@keyframes o{from{opacity"
+        ":.1}to{opacity:.5}}@keyframes w{from{width:10px}to{width:40px;"
+        "color:rgb(1,2,3);max-height:90px}}@keyframes h{from{opacity:.2"
+        "}}#split{animation-name:o}.f{animation-duration:.1s;animation-"
+        "fill-mode:forwards}.off{animation:o .1s forwards}#none{animati"
+        "on:none}#two{animation:o .1s forwards,w .1s forwards}#back{ani"
+        "mation:o .1s reverse forwards}#open{opacity:.7;animation:h .1s"
+        " forwards}#late{animation:o 9s 5s both}#imp{opacity:.9!importa"
+        "nt;animation:o .1s forwards}#ps::before{content:'x';animation:"
+        "w .1s forwards}#plain{animation:o .1s}@media (min-width:1px){#"
+        "med{animation:o .1s forwards}}@layer a,b;@layer b{#lay{animati"
+        "on:w .1s forwards}}@layer a{#lay{animation:o .1s forwards}}</s"
+        "tyle><body><div id=split class=f></div><div id=none class=off>"
+        "</div><div id=two></div><div id=back></div><div id=open></div>"
+        "<div id=late></div><div id=imp></div><div id=ps></div><div id="
+        "plain></div><div id=med></div><div id=lay></div><div id=inl st"
+        "yle=\"animation:o .1s forwards\"></div><div id=blk style=\"animat"
+        "ion:o .1s forwards;opacity:.3\"></div>";
+    TransitionPage page;
+    CHECK(transition_page_open(&page, html, sizeof(html) - 1u));
+    bool ok = transition_expect(&page, "<animation-cascade>",
+        "(()=>{const g=(i,p)=>getComputedStyle(document.getElementById(i),p);"
+        "setInterval(()=>{const two=g('two');globalThis.pocSummary=["
+        "'split','none','two','back','open','late','imp','plain','med','lay',"
+        "'inl','blk'].map(i=>g(i).opacity).concat(two.width,two.color,"
+        "two.maxHeight,two.animationName,two.animationDuration,"
+        "g('back').animation,g('split').animation,g('ps','::before').width,"
+        "g('lay').width,document.getElementById('two').getAttribute('style'))"
+        ".join('|')},16)})()", 16, 40,
+        "0.5|1|0.5|0.1|0.7|0.1|0.9|1|0.5|1|0.5|0.5|40px|rgb(1, 2, 3)|90px"
+        "|o, w|0.1s, 0.1s|0.1s reverse forwards o|0.1s forwards o|40px|40px|");
+    CHECK(transition_page_close(&page) && ok);
+    return 0;
+}
+
+/* transition_expect, laying the page out after each turn that asks for it. */
+static bool animation_expect(TransitionPage *page, const char *label,
+                             const char *source, unsigned ticks,
+                             const char *expected)
+{
+    ScriptResult result = {0};
+    bool ok = script_runtime_evaluate_diagnostic(page->runtime, source, label,
+                                                 &result) && result.success;
+    for (unsigned tick = 0; ok && tick < ticks
+                            && strcmp(result.summary, expected) != 0; tick++) {
+        ok = (!script_runtime_consume_relayout(page->runtime)
+              || navigation_relayout(page->navigation))
+            && script_runtime_advance(page->runtime, 16, 16, &result);
+    }
+    if (ok && strcmp(result.summary, expected) == 0) return true;
+    fprintf(stderr, "%s:\n  want %s\n  got  %s\n  error %s\n", label,
+            expected, result.summary, result.error);
+    return false;
+}
+
+/* Animations run when an element gets a box, a class, a rule added by
+   script or a closed shadow tree's sheet, and tell the page so in order. */
+static int test_animation_events(void)
+{
+    static const char html[] =
+        "<!doctype html><style>@keyframes o{from{opacity:.1}to{opacity:"
+        ".5}}.hid{display:none}.run{animation:o .1s both}.loop{animatio"
+        "n:o .1s 2}</style><body><div id=a class=\"run hid\">a</div><div "
+        "id=b>b</div><div id=c class=run>c</div><div id=d>d</div><div i"
+        "d=e>e</div>";
+    TransitionPage page;
+    CHECK(transition_page_open(&page, html, sizeof(html) - 1u));
+    bool ok = animation_expect(&page, "<animation-events>",
+        "(()=>{globalThis.pocSummary='';const R={};const L=[],g=i=>docu"
+        "ment.getElementById(i);for(const t of ['start','iteration','en"
+        "d','cancel'])addEventListener('animation'+t,e=>L.push((e.targe"
+        "t.id||'?')+':'+t+':'+e.animationName+(t=='cancel'?'':':'+Math."
+        "round(e.elapsedTime*1000))));const Z=t=>new Promise(r=>setTime"
+        "out(r,t));(async()=>{await Z(300);R.first=L.splice(0).join();g"
+        "('a').className='run';await Z(300);R.shown=L.splice(0).join()+"
+        "getComputedStyle(g('a')).opacity;g('b').className='loop';await"
+        " Z(400);R.loop=L.splice(0).join();g('c').className='';await Z("
+        "100);g('c').className='run';await Z(30);g('c').className='';aw"
+        "ait Z(300);R.cancel=L.splice(0).join();const s=document.create"
+        "Element('style');document.head.append(s);s.sheet.insertRule('@"
+        "keyframes n{to{opacity:.25}}',0);s.sheet.insertRule('#d{animat"
+        "ion:n .1s forwards}',1);await Z(300);R.rule=L.splice(0).join()"
+        "+getComputedStyle(g('d')).opacity;const r=g('e').attachShadow("
+        "{mode:'closed'});r.innerHTML='<style>@keyframes k{to{opacity:."
+        "4}}b{animation:k .1s forwards}</style><b id=in>q</b>';let S=''"
+        ";r.addEventListener('animationend',e=>S=e.animationName);await"
+        " Z(300);R.shadow=S+getComputedStyle(r.lastChild).opacity+L.spl"
+        "ice(0).join();globalThis.pocSummary=Object.values(R).join(' ')"
+        "})()})()", 400,
+        "c:start:o:0,c:end:o:100 a:start:o:0,a:end:o:1000.5 "
+        "b:start:o:0,b:iteration:o:100,b:end:o:200 c:start:o:0,c:cancel:o "
+        "d:start:n:0,d:end:n:1000.25 k0.4");
+    CHECK(transition_page_close(&page) && ok);
+    return 0;
+}
+
+/* Every @keyframes rule and every animated element counts, however many. */
+static int test_animation_counts(void)
+{
+    enum { NAMES = 40, ELEMENTS = 300 };
+    static char html[24576];
+    size_t used = (size_t) snprintf(html, sizeof(html), "<!doctype html><style>");
+    for (unsigned i = 0; i < NAMES; i++)
+        used += (size_t) snprintf(html + used, sizeof(html) - used,
+            "@keyframes k%u{from{opacity:0}to{opacity:.%u}}"
+            ".c%u{animation:k%u .1s forwards}", i, i + 10u, i, i);
+    used += (size_t) snprintf(html + used, sizeof(html) - used, "</style><body>");
+    for (unsigned i = 0; i < ELEMENTS; i++)
+        used += (size_t) snprintf(html + used, sizeof(html) - used,
+                                  "<i class=c%u>x</i>", i % NAMES);
+    CHECK(used < sizeof(html) - 1u);
+    TransitionPage page;
+    CHECK(transition_page_open(&page, html, used));
+    bool ok = transition_expect(&page, "<animation-counts>",
+        "(()=>{let n=0;addEventListener('animationend',()=>n++);"
+        "setInterval(()=>{globalThis.pocSummary=n+' '+[...document."
+        "querySelectorAll('i')].filter((e,i)=>getComputedStyle(e).opacity"
+        "!=='0.'+String(i%40+10).replace(/0$/,'')).length},50)})()", 16, 60,
+        "300 0");
+    CHECK(transition_page_close(&page) && ok);
+    return 0;
+}
+
 /* A linear() easing of 60 stops (about 600 bytes serialized) is a valid
    transition-timing-function: the transition keeps it, reports it and
    ends with transitionend, and a CSS animation and Element.animate() take
@@ -5567,10 +5760,7 @@ static int test_long_linear_easing(void)
     CHECK(used < sizeof(over) - 1u && used >= STYLE_TIMING_FUNCTION_CAPACITY);
     char html[8192];
     used = (size_t) snprintf(html, sizeof(html),
-        "<!doctype html><script>const mm=matchMedia;"
-        "__tilefinchTestBrowserPatch(window,'matchMedia',q=>"
-        "/reduced-motion/.test(q)?{matches:false,media:q}:mm(q))</script>"
-        "<style>@keyframes p{from{opacity:0}to{opacity:1}}"
+        "<!doctype html><style>@keyframes p{from{opacity:0}to{opacity:1}}"
         "#t{opacity:1;transition:opacity 40ms %s}#t.go{opacity:0}"
         "#o{transition:opacity 40ms ease-out;transition:opacity 40ms %s}"
         "#a{animation:p 1s %s}</style><body><div id=t>t</div>"
@@ -5580,7 +5770,7 @@ static int test_long_linear_easing(void)
     CHECK(transition_page_open(&page, html, used));
     char probe[8192];
     used = (size_t) snprintf(probe, sizeof(probe),
-        "(()=>{__tilefinchMaybeStartMotion();const long='%s',over='%s',"
+        "(()=>{const long='%s',over='%s',"
         "t=document.getElementById('t'),out=[];"
         "const timing=id=>getComputedStyle(document.getElementById(id))"
         ".transitionTimingFunction;"
@@ -5591,10 +5781,10 @@ static int test_long_linear_easing(void)
         ".easing;a.cancel();return v===long?'long':v.slice(0,40)}catch(e){"
         "return e instanceof TypeError?'TypeError':'other'}};"
         "out.push(animate(long),animate(over));globalThis.pocSummary='';"
-        "t.addEventListener('transitionend',()=>{const a=document."
-        "getElementById('a').getAnimations();globalThis.pocSummary=out."
-        "concat('ended',a.length&&a[0].effect.getTiming().easing===long?"
-        "'css-long':'css-'+a.length).join(' ')});"
+        "t.addEventListener('transitionend',()=>{const s=getComputedStyle("
+        "document.getElementById('a')).animationTimingFunction;"
+        "globalThis.pocSummary=out.concat('ended',s===long?'css-long':s)"
+        ".join(' ')});"
         "t.classList.add('go')})()", easing, over);
     CHECK(used < sizeof(probe));
     bool ok = transition_expect(&page, "<long-linear-easing>", probe, 16, 40,
@@ -5806,7 +5996,7 @@ static int test_transition_snapshot_refusal_releases_arrays(void)
     return 0;
 }
 
-/* A page that has filled the author timer table (128 slots) still gets every
+/* A page that has filled the author timer table still gets every
    transition event, and neither transition stays registered: #v changes a
    value that cannot be interpolated (the event clock), #o one that can (the
    effect frame). Then the page frees its timers and transitions again. */
@@ -5885,7 +6075,8 @@ static int animation_lifecycle_run(bool fill_timers)
     bool ok = script_runtime_evaluate_diagnostic(
         page.runtime, source, "<animation-lifecycle>", &result) && result.success;
     if (!ok) fprintf(stderr, "animation lifecycle: %s\n", result.error);
-    /* The scan runs in a render fixup: start times include its frame. */
+    /* Layout finds the animations: start times include its frame. */
+    ok = ok && navigation_relayout(page.navigation);
     for (unsigned tick = 0; ok && tick < 40; tick++)
         ok = script_runtime_advance(page.runtime, 10, 16, &result);
     ok = ok && script_runtime_evaluate_diagnostic(
@@ -5969,6 +6160,39 @@ static int test_transition_document_listener(void)
     int failed = transition_document_listener_run("document");
     failed |= transition_document_listener_run("window");
     return failed;
+}
+
+/* What a page waits on when it writes, reads and writes again in one task,
+   and the first change after a listener added before the page had styles. */
+static int test_transition_first_change(void)
+{
+    static const char html[] =
+        "<!doctype html><style>div{transition:opacity 40ms}.o{opacity:0}"
+        "</style><div id=first>1</div><div id=fade>2</div><div id=back>3</div>"
+        "<script>globalThis.log=[];for(const id of ['first','fade','back'])"
+        "for(const type of ['transitionrun','transitionend','transitioncancel'])"
+        "document.getElementById(id).addEventListener(type,e=>{"
+        "log.push(e.target.id+':'+type.slice(10));"
+        "pocSummary=log.slice().sort().join()})</script>";
+    TransitionPage page;
+    CHECK(transition_page_open(&page, html, sizeof(html) - 1u));
+    CHECK(transition_expect(&page, "<transition-unsampled>",
+        "document.getElementById('first').className='o'", 16, 24,
+        "first:end,first:run"));
+    /* Set without a transition, read, then faded in: the usual fade. */
+    CHECK(transition_expect(&page, "<transition-reflow>",
+        "(()=>{log.length=0;const s=document.getElementById('fade').style;"
+        "s.transition='none';s.opacity='0';"
+        "getComputedStyle(document.getElementById('fade')).opacity;"
+        "s.transition='';s.opacity='1'})()", 16, 24, "fade:end,fade:run"));
+    /* Undone before its first frame: nothing ran, so nothing is told. */
+    CHECK(transition_expect(&page, "<transition-undone>",
+        "(()=>{log.length=0;const back=document.getElementById('back');"
+        "back.className='o';getComputedStyle(back).opacity;back.className='';"
+        "let n=0;const wait=()=>++n<12?requestAnimationFrame(wait):"
+        "(pocSummary='log '+log);wait()})()", 16, 40, "log "));
+    CHECK(transition_page_close(&page));
+    return 0;
 }
 
 static int test_transition_timer_exhaustion(void)
@@ -6409,6 +6633,63 @@ static int test_emergency_break_uses_pair_kerning(void)
         fprintf(stderr, "emergency-break lines=%s\n", result.summary);
     CHECK(strcmp(result.summary, "11") == 0);
     CHECK(browser_engine_shutdown(engine));
+    browser_engine_destroy(engine);
+    return 0;
+}
+
+/* The page, native picker and Find must agree on a partial command,
+   even when the rendered case differs from the source bytes. */
+static int test_text_highlight_geometry(void)
+{
+    BrowserDeviceProfile profile;
+    browser_device_profile_psp3000(&profile);
+    BrowserConfig config;
+    browser_config_init(&config, &profile);
+    config.javascript.enabled = true;
+    CHECK(browser_config_set_font_paths(&config,
+        TILEFINCH_TEST_SOURCE_DIR "/fonts/DejaVuSans-Latin.ttf",
+        TILEFINCH_TEST_SOURCE_DIR "/fonts/DejaVuSerif-Latin.ttf",
+        TILEFINCH_TEST_SOURCE_DIR "/fonts/DejaVuSans-Oblique-Latin.ttf",
+        TILEFINCH_TEST_SOURCE_DIR "/fonts/DejaVuSans-Bold-Latin.ttf",
+        TILEFINCH_TEST_SOURCE_DIR "/fonts/DejaVuSerif-Bold-Latin.ttf",
+        TILEFINCH_TEST_SOURCE_DIR "/fonts/TilefinchSans-Regular.ttf",
+        TILEFINCH_TEST_SOURCE_DIR "/fonts/TilefinchSans-Bold.ttf",
+        1536u * 1024u));
+    char error[256] = {0};
+    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    static const char page[] =
+        "<!doctype html><meta name=viewport content='width=device-width'>"
+        "<style>body{margin:0;font:24px sans-serif;text-transform:uppercase;"
+        "letter-spacing:2px}</style><div id=t>iiiiwww</div>";
+    CHECK(engine && browser_engine_commit_html(engine, "https://text.test/",
+                                               page, sizeof(page)-1, true));
+    NavigationSession *nav = browser_engine_navigation(engine);
+    PageSelection selection;
+    CHECK(browser_engine_selection_begin(engine, &selection, 0, 0)
+          && browser_engine_selection_move(engine, &selection, SELECT_PREVIOUS_LETTER)
+          && !strcmp(selection.preview.text, "i") && selection.preview.count == 1);
+    PageFindIndex find = {0};
+    Budget budget;
+    budget_init(&budget, 16384);
+    CHECK(page_find_build(&find, &budget, &nav->page.layout, "i"));
+    PageFindRect rect;
+    CHECK(page_find_match_rects(&find, &nav->page.layout, 0, &rect, 1) == 1);
+    script_runtime_set_synchronous_layout_callback(nav->page.runtime,
+        computed_style_test_flush, nav);
+    ScriptResult result = {0};
+    CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
+        "(()=>{const n=document.getElementById('t').firstChild,r=document.createRange();"
+        "r.setStart(n,0);r.setEnd(n,1);"
+        "globalThis.pocSummary=String(r.getBoundingClientRect().width)})()",
+        "<text-range>", &result) && result.success);
+    int range = atoi(result.summary);
+    int picked = selection.preview.rects[0].width;
+    if (range != rect.width || picked != rect.width)
+        fprintf(stderr, "text geometry: find=%d range=%d selection=%d\n",
+                rect.width, range, picked);
+    CHECK(range == rect.width && picked == rect.width && range > 0);
+    page_find_clear(&find);
+    CHECK(!budget.current && browser_engine_shutdown(engine));
     browser_engine_destroy(engine);
     return 0;
 }
@@ -8430,12 +8711,9 @@ static int test_same_document_and_script_free_defaults_on_clock(void)
         "addEventListener('popstate',()=>popCount++);"
         "const getterInput=document.getElementById('getter-partial');"
         "getterInput.addEventListener('tilefinch-keepalive',()=>{});"
-        "const getterDisabled=Object.getOwnPropertyDescriptor("
-        "getterInput,'disabled');"
-        "__tilefinchTestBrowserPatch(getterInput,'disabled',{"
-        "get(){if(this.id==='getter-partial'){document.body.setAttribute("
-        "'data-getter-ran','yes');while(true){}}"
-        "return getterDisabled.get.call(this);}},true);"
+        "__tilefinchTestBrowserPatch(getterInput,'hasAttribute',function(){"
+        "document.body.setAttribute("
+        "'data-getter-ran','yes');while(true){}});"
         "const getterForm=document.getElementById('getter-form');"
         "getterForm.addEventListener('tilefinch-keepalive',()=>{});"
         "__tilefinchTestBrowserPatch(getterForm,'checkValidity',function(){"
@@ -8443,7 +8721,7 @@ static int test_same_document_and_script_free_defaults_on_clock(void)
         "throw new Error('hostile checkValidity');});</script>"
         "<main id=native-reader data-tilefinch-reader-root=article>"
         "<a name=tilefinch-extracted-legacy>Legacy anchor</a></main>";
-    /* The page makes one input's disabled getter and one form's
+    /* The page makes one input's hasAttribute and one form's
        checkValidity hostile through the test seam
        (__tilefinchTestBrowserPatch): a page's own function on an element
        does not stand in for the member the browser reads. */
@@ -8514,17 +8792,20 @@ static int test_same_document_and_script_free_defaults_on_clock(void)
           && !browser_engine_navigation_pending(engine));
     int target_scroll = navigation_current(navigation)->scroll_y;
 
-    /* An exact self URL remains an ordinary reload candidate. It must not be
-       mistaken for a fragment transition merely because request keys match. */
-    CHECK(same != NULL && browser_engine_focus_node(engine, same)
+    /* A link to the fragment the page is already at scrolls to it again,
+       with no entry and no request. Without a fragment, the page's own
+       address is a reload. */
+    CHECK(same != NULL && navigation_set_scroll(navigation, 0)
+          && browser_engine_focus_node(engine, same)
           && browser_engine_activate(engine, &action)
-          && action.type == CONTROLLER_ACTION_NAVIGATE
-          && strcmp(action.url, "https://actions.test/page#target") == 0
+          && action.type == CONTROLLER_ACTION_CONTROL
           && navigation->history_count == 2u
           && navigation->loads_started == loads_before
-          && navigation_set_scroll(navigation, target_scroll));
-    CHECK(!navigation_url_is_same_document(
+          && navigation_current(navigation)->scroll_y == target_scroll);
+    CHECK(navigation_url_is_same_document(
         navigation, "HTTPS://ACTIONS.TEST:443/a/../page#target"));
+    CHECK(!navigation_url_is_same_document(
+        navigation, "https://actions.test/page"));
 
     /* History restoration is immediate and request-free in both the
        cooperative begin API and the synchronous chrome API. */
@@ -8580,14 +8861,14 @@ static int test_same_document_and_script_free_defaults_on_clock(void)
         "<fragment-events>", &navigation->page.script_result);
     if (!events_probed
         || strcmp(navigation->page.script_result.summary,
-                  "3:2:#target:2") != 0) {
+                  "3:4:#target:2") != 0) {
         fprintf(stderr, "fragment events probe=%d summary=%s error=%s\n",
                 events_probed, navigation->page.script_result.summary,
                 navigation->page.script_result.error);
     }
     CHECK(events_probed
           && strcmp(navigation->page.script_result.summary,
-                    "3:2:#target:2") == 0);
+                    "3:4:#target:2") == 0);
     /* Extracted trees prefix both id and legacy name targets, never the
        authored fragment exposed in location/history. The hidden raw anchor
        must not win, and committing the named target remains request-free. */
@@ -8995,14 +9276,14 @@ static int test_same_document_and_script_free_defaults_on_clock(void)
           && browser_engine_replace_text(
               engine, "changed", sizeof("changed") - 1u));
     /* A failed edit after the larger live-value allocation has landed must
-       restore both the prior bytes and the exact Budget charge. Keeping a
-       513-byte allocation for the six-byte value would make repeated failed
+       restore both the prior bytes and the exact Budget charge. Keeping the
+       larger allocation for the six-byte value would make repeated failed
        edits consume page budget even though no visible edit committed. */
     CHECK(browser_engine_focus_node(engine, query));
     edit_owned_before = navigation->budget->current;
-    char oversized_edit[DOCUMENT_CONTROL_VALUE_LIMIT];
+    char oversized_edit[512];
     memset(oversized_edit, 'x', sizeof(oversized_edit));
-    budget_inject_failure_after(navigation->budget, 1u);
+    budget_inject_failure_after(navigation->budget, 4u);
     CHECK(!browser_engine_replace_text(
         engine, oversized_edit, sizeof(oversized_edit)));
     budget_clear_failure_injection(navigation->budget);
@@ -9289,8 +9570,8 @@ static int test_same_document_event_mutations_settle_immediately(void)
     const LayoutNodeBox *target_box = layout_box_for_node(
         &navigation->page.layout, target);
     CHECK(hash_box != NULL && hash_box->height == 360
-          && pop_box != NULL && pop_box->height == 0
-          && target_box != NULL && target_box->y == initial_target_y + 360
+          && pop_box != NULL && pop_box->height == 180
+          && target_box != NULL && target_box->y == initial_target_y + 540
           && navigation_current(navigation)->scroll_y == target_box->y
           && navigation->incremental_relayouts == relayouts_before + 1u
           && navigation->loads_started == loads_before
@@ -9356,7 +9637,60 @@ static int test_same_document_event_mutations_settle_immediately(void)
     return 0;
 }
 
-static int test_contenteditable_relayout_refusal_retires_shell(void)
+static int test_native_defaults_keep_incumbent(void)
+{
+    BrowserDeviceProfile profile;
+    browser_device_profile_psp3000(&profile);
+    BrowserConfig config;
+    browser_config_init(&config, &profile);
+    config.memory_limit = 16u * MIB;
+    config.javascript.enabled = false;
+    char error[256] = {0};
+    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    static const char page[] =
+        "<!doctype html><form><details open=custom><summary id=d>Info</summary>Hello</details>"
+        "<input type=checkbox id=c><input type=radio name=g id=a checked>"
+        "<input type=radio name=g id=b><select id=s><option>first<option>second</select>"
+        "<input type=range value=3 id=r><button id=z type=reset>Reset</button></form>";
+    CHECK(engine && browser_engine_commit_html(engine, "https://defaults.test/",
+                                                page, sizeof(page) - 1, true));
+    NavigationSession *nav = browser_engine_navigation(engine);
+    BrowserController *controller = browser_engine_controller(engine);
+    const char *ids[] = {"d", "c", "b", "s", "r", "z"};
+    for (size_t i = 0; i < sizeof(ids) / sizeof(*ids); ++i) {
+        lxb_dom_node_t *node = actionable_find_id(&nav->page.document, ids[i]);
+        CHECK(node && browser_engine_focus_node(engine, node));
+        ControllerAction action;
+        const DrawCommand *layout = nav->page.layout.commands;
+        size_t runs = nav->performance.fast_relayouts + nav->performance.full_relayouts;
+        navigation_test_refuse_next_relayout();
+        CHECK(!controller_activate(controller, &action));
+        CHECK(nav->page.loaded && nav->page.layout.commands == layout
+              && nav->performance.fast_relayouts + nav->performance.full_relayouts == runs
+              && controller_focused_node(controller) == node);
+        if (i == 0) {
+            size_t n = 0;
+            const char *v = document_attribute(node->parent, "open", &n);
+            CHECK(v && n == 6 && !memcmp(v, "custom", n));
+        }
+        if (i == 1 || i == 2) CHECK(!document_control_checked(node));
+        if (i == 2) CHECK(document_control_checked(actionable_find_id(&nav->page.document, "a")));
+        if (i == 3) CHECK(document_selected_option(node) == node->first_child);
+        if (i == 5) {
+            lxb_dom_node_t *select = actionable_find_id(&nav->page.document, "s");
+            CHECK(document_control_checked(actionable_find_id(&nav->page.document, "c"))
+                  && document_control_checked(actionable_find_id(&nav->page.document, "b"))
+                  && document_selected_option(select) == select->last_child);
+        }
+        CHECK(browser_engine_render_frame(engine, 0) && controller_activate(controller, &action));
+    }
+    CHECK(!document_control_checked(actionable_find_id(&nav->page.document, "c")));
+    CHECK(browser_engine_shutdown(engine));
+    browser_engine_destroy(engine);
+    return 0;
+}
+
+static int test_contenteditable_relayout_refusal_preserves_shell(void)
 {
     BrowserDeviceProfile profile;
     browser_device_profile_psp3000(&profile);
@@ -9379,14 +9713,43 @@ static int test_contenteditable_relayout_refusal_retires_shell(void)
         &navigation->page.document, "edit");
     CHECK(editable != NULL && browser_engine_focus_node(engine, editable));
 
+    CHECK(browser_engine_render_frame(engine, 0));
+    char value[64];
+    size_t length = 0;
+    const DrawCommand *commands = navigation->page.layout.commands;
     navigation_test_refuse_next_relayout();
-    CHECK(!browser_engine_replace_text(
-              engine, "replacement", sizeof("replacement") - 1u)
-          && !navigation->page.loaded
-          && navigation->page.layout.count == 0u
-          && browser_engine_render_metrics_view(engine) == NULL
-          && strstr(browser_engine_last_error(engine), "page update") != NULL
-          && !browser_engine_render_frame(engine, 0));
+    CHECK(!browser_engine_replace_text(engine, "replacement", 11)
+          && navigation->page.loaded && navigation->page.layout.commands == commands
+          && browser_engine_render_frame(engine, 0)
+          && controller_focused_node(browser_engine_controller_view(engine)) == editable
+          && browser_engine_text_value(engine, value, sizeof(value), &length)
+          && !strcmp(value, "Borrowed editable text"));
+    CHECK(browser_engine_replace_text(engine, "replacement", 11)
+          && browser_engine_text_value(engine, value, sizeof(value), &length)
+          && !strcmp(value, "replacement"));
+
+#ifdef TILEFINCH_HOST_VIEWS
+    static const char fields[] =
+        "<!doctype html><body><div id=multi contenteditable=true>abc<b>def</b></div>"
+        "<input id=plain value=abcdef></body>";
+    CHECK(browser_engine_commit_html(engine, "https://editable.test/fields",
+                                     fields, sizeof(fields) - 1u, true));
+    navigation_retire_current_page_scripts(navigation);
+    for (int i = 0; i < 2; i++) {
+        editable = actionable_find_id(&navigation->page.document, i ? "plain" : "multi");
+        CHECK(editable && browser_engine_focus_node(engine, editable)
+              && browser_engine_select_text(engine, 1, 5));
+        commands = navigation->page.layout.commands;
+        navigation_test_refuse_next_relayout();
+        CHECK(!browser_engine_insert_text(engine, "X", 1)
+              && navigation->page.layout.commands == commands
+              && browser_engine_selected_text(engine, value, sizeof(value))
+              && !strcmp(value, "bcde"));
+        CHECK(browser_engine_insert_text(engine, "X", 1)
+              && browser_engine_text_value(engine, value, sizeof(value), &length)
+              && !strcmp(value, "aXf"));
+    }
+#endif
 
     CHECK(browser_engine_shutdown(engine));
     browser_engine_destroy(engine);

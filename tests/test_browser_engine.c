@@ -1,4 +1,6 @@
 #include "browser_engine_test_support.h"
+#include "tilefinch/page_find.h"
+#include "tilefinch/browser_turn.h"
 #include "tilefinch/app_provider.h"
 #include "bootstrap_resident_probe.h"
 #include "../src/tilefinch_test_faults.h"
@@ -341,6 +343,7 @@ static bool capture_provisional_present(
 #include "suites/browser_engine_lifecycle.inc"
 #include "suites/browser_engine_navigation.inc"
 #include "suites/browser_engine_layout_jump.inc"
+#include "suites/browser_engine_page_behaviour.inc"
 #include "suites/browser_engine_adapters.inc"
 #include "suites/youtube_provider_costs.inc"
 #include "suites/youtube_login_journey.inc"
@@ -350,6 +353,8 @@ static bool capture_provisional_present(
 #include "suites/youtube_watch_next.inc"
 #include "suites/browser_engine_teardown.inc"
 #include "suites/browser_engine_dynamic_map.inc"
+#include "suites/browser_engine_focus.inc"
+#include "suites/browser_engine_hover.inc"
 
 static int test_event_completion(void)
 {
@@ -382,7 +387,7 @@ static int test_event_completion(void)
     CHECK(input && form && button && navigation_complete_layout_sync(nav));
     CHECK(viewport_max_scroll_css(&nav->viewport, nav->page.layout.height) > 1300);
     CHECK(navigation_dispatch_node_input_event(
-        nav, input, "beforeinput", "x", "insertText", ""));
+        nav, input, "beforeinput", "x", "insertText", "", -1));
     CHECK(nav->page.script_result.last_event_cancelled);
     int maximum = viewport_max_scroll_css(&nav->viewport, nav->page.layout.height);
     int pending = 0;
@@ -547,7 +552,7 @@ static int test_tab_picker(void)
     bool local = false;
     CHECK(browser_engine_history_pick(engine, 0, url, sizeof(url), &local) == -2
           && local && !strcmp(first, url));
-    CHECK(!browser_engine_history_pick(engine, 0, url, 2, NULL));
+    CHECK(!browser_engine_history_pick(engine, 0, url, 2, &local) && !local);
     CHECK(!browser_engine_history_pick(engine, 3, url, sizeof(url), NULL));
     CHECK(browser_engine_begin_history_by(engine, -2, 524288, 5000));
     CHECK(nav->history_index == 0 && navigation_current(nav)->scroll_y == 310);
@@ -630,10 +635,14 @@ int main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "--dynamic-map-only") == 0)
         return test_dynamic_map_surface() || test_pointer_transparent_map_layer()
             || test_hidden_layer_passes_presses();
+    if (argc == 2 && strcmp(argv[1], "--hover-only") == 0)
+        return test_hover();
     if (argc == 2 && strcmp(argv[1], "--scroll-after-growth-only") == 0)
         return test_scroll_after_document_growth();
     if (argc == 2 && strcmp(argv[1], "--layout-jump-only") == 0)
         return test_layout_jump();
+    if (argc == 2 && strcmp(argv[1], "--page-behaviour-only") == 0)
+        return test_page_behaviour();
     if (argc == 2 && strcmp(argv[1], "--page-work-only") == 0) {
         CHECK(test_scheduled_page_paint() == 0);
         return test_deferred_script_navigation();
@@ -857,7 +866,7 @@ int main(int argc, char **argv)
             || test_painted_size_svg_masks_fit_the_decoded_quota()
             || test_svg_decode_limit_waits_for_decoded_bytes();
     if (argc == 2 && strcmp(argv[1], "--geometry-records-only") == 0)
-        return test_computed_style_geometry_records();
+        return test_text_highlight_geometry() || test_computed_style_geometry_records();
     if (argc == 2 && strcmp(argv[1], "--computed-style-values-only") == 0)
         return test_computed_style_resolved_values();
     if (argc == 2 && strcmp(argv[1], "--container-style-only") == 0)
@@ -899,6 +908,9 @@ int main(int argc, char **argv)
         failed |= test_easing_validation_agreement();
         failed |= test_animate_default_easing();
         failed |= test_long_linear_easing();
+        failed |= test_animation_cascade();
+        failed |= test_animation_events();
+        failed |= test_animation_counts();
         return failed != 0;
     }
     if (argc == 2 && strcmp(argv[1], "--transition-watch-profile") == 0)
@@ -993,6 +1005,10 @@ int main(int argc, char **argv)
     CHECK(test_hidden_layer_passes_presses() == 0);
     CHECK(test_text_content_does_not_retain_scratch() == 0);
     CHECK(test_script_focus_adoption() == 0);
+    CHECK(test_page_focus() == 0);
+    CHECK(test_hover() == 0);
+    CHECK(test_fragment_target() == 0);
+    CHECK(test_field_value_repaint() == 0);
     CHECK(test_late_script_text_focus_adoption() == 0);
     CHECK(test_boot_window_check_backs_off() == 0);
     CHECK(test_idle_page_drains_wrapper_cleanups() == 0);
@@ -1043,7 +1059,8 @@ int main(int argc, char **argv)
     CHECK(test_same_document_and_script_free_defaults() == 0);
     CHECK(test_failed_dispatch_in_kept_realm_fails_closed() == 0);
     CHECK(test_same_document_event_mutations_settle_immediately() == 0);
-    CHECK(test_contenteditable_relayout_refusal_retires_shell() == 0);
+    CHECK(test_contenteditable_relayout_refusal_preserves_shell() == 0);
+    CHECK(test_native_defaults_keep_incumbent() == 0);
     CHECK(test_author_relayout_refusal_retires_shell() == 0);
     CHECK(test_history_restores_bounded_form_state() == 0);
     CHECK(test_history_disclosures_leave_room_for_form_state() == 0);
@@ -1099,6 +1116,7 @@ int main(int argc, char **argv)
     CHECK(test_css_transition_lifecycle() == 0);
     CHECK(test_transition_snapshot_refusal_releases_arrays() == 0);
     CHECK(test_transition_timer_exhaustion() == 0);
+    CHECK(test_transition_first_change() == 0);
     CHECK(test_animation_lifecycle_clock() == 0);
     CHECK(test_transition_document_listener() == 0);
     CHECK(test_transition_handler_replacement() == 0);
@@ -1111,8 +1129,12 @@ int main(int argc, char **argv)
     CHECK(test_easing_validation_agreement() == 0);
     CHECK(test_animate_default_easing() == 0);
     CHECK(test_long_linear_easing() == 0);
+    CHECK(test_animation_cascade() == 0);
+    CHECK(test_animation_events() == 0);
+    CHECK(test_animation_counts() == 0);
     CHECK(test_author_error_text_is_not_fatal() == 0);
     CHECK(test_emergency_break_uses_pair_kerning() == 0);
+    CHECK(test_text_highlight_geometry() == 0);
     CHECK(test_managed_challenge_script_heap() == 0);
     CHECK(test_streamed_inline_script_refused_while_streaming() == 0);
     CHECK(test_streamed_inline_script_rewrites_itself() == 0);
@@ -1198,6 +1220,7 @@ int main(int argc, char **argv)
     CHECK(test_focus_page_media() == 0);
     CHECK(test_basic_view_admission_and_presentation() == 0);
     CHECK(test_basic_view_recovery_memory_limited_with_navigation() == 0);
+    CHECK(test_image_button_submits_place() == 0);
     CHECK(test_basic_view_recovery_live_realm_oom() == 0);
     CHECK(test_basic_view_recovery_compile_refusal() == 0);
     CHECK(test_basic_view_recovery_large_and_hidden_pages() == 0);

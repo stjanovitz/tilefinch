@@ -3,10 +3,12 @@
 
 from pathlib import Path
 import runpy
+import sys
 import tempfile
 import unittest
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 gate = runpy.run_path(str(Path(__file__).resolve().parents[1]
                           / "scripts/run-psplink-basic-view.py"))
 JourneyError = gate["JourneyError"]
@@ -30,6 +32,8 @@ def receipt(mark, generation, scroll, url, focus=None, index=1):
 
 class BasicDeviceGateTests(unittest.TestCase):
     def test_psplink_module_list_must_not_contain_live_tilefinch(self):
+        with self.assertRaisesRegex(JourneyError, "No PSPLink"):
+            gate["require_retired"]("")
         gate["require_retired"]("UID: 0x12345678 Attr: 0000 - Name: psplink\r\n")
         with self.assertRaisesRegex(JourneyError, "still running"):
             gate["require_retired"]("UID: 0x12345678 Attr: 0000 - Name: Tilefinch\r\n")

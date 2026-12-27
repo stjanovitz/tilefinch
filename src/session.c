@@ -31,7 +31,9 @@
 /* Room for multiple signed-in hosts (each host can carry a
    dozen or more credential cookies of up to a few hundred bytes), on top of
    ordinary browsing. Values are allocated only when set. */
-#define DEFAULT_COOKIE_BYTES (16u * 1024u)
+/* Bytes of cookie values the jar holds. Names, paths and slots are bounded by
+   their own limits and paid for only as cookies arrive. */
+#define DEFAULT_COOKIE_BYTES (128u * 1024u)
 
 static BrowserCacheEntry *cache_find_key(BrowserSession *session,
                                          const char *key);
@@ -59,8 +61,9 @@ static void offline_deferred_release_bytecode(BrowserSession *session);
 static uint64_t session_cookie_fingerprint(const BrowserSession *session)
 {
     uint64_t hash = UINT64_C(1469598103934665603);
-    for (size_t i = 0; i < BROWSER_COOKIE_ENTRIES; i++) {
+    for (size_t i = 0; i < session->cookie_capacity; i++) {
         const BrowserCookieEntry *cookie = &session->cookies[i];
+        if (cookie->value == NULL) continue;
         hash = session_hash_bytes(hash, &i, sizeof(i));
         hash = session_hash_bytes(
             hash, cookie->domain, strlen(cookie->domain) + 1u);
@@ -71,10 +74,8 @@ static uint64_t session_cookie_fingerprint(const BrowserSession *session)
             hash, cookie->name, strlen(cookie->name) + 1u);
         hash = session_hash_bytes(
             hash, &cookie->value_length, sizeof(cookie->value_length));
-        if (cookie->value != NULL) {
-            hash = session_hash_bytes(
-                hash, cookie->value, cookie->value_length);
-        }
+        hash = session_hash_bytes(
+            hash, cookie->value, cookie->value_length);
         hash = session_hash_bytes(
             hash, &cookie->expires_at, sizeof(cookie->expires_at));
         hash = session_hash_bytes(
@@ -114,8 +115,7 @@ bool browser_session_init(BrowserSession *session, Budget *budget,
     session->maximum_lazy_bundle_record_bytes =
         BROWSER_LAZY_BUNDLE_RECORD_DEFAULT_BYTES;
     session->site_data_allowed = true;
-    session->accounting_bytes = sizeof(session->cookies)
-                                + sizeof(session->cache)
+    session->accounting_bytes = sizeof(session->cache)
                                 + sizeof(session->site_adapter_state)
                                 + sizeof(session->site_adapter_document_cache)
                                 + sizeof(session->client_hints);
@@ -864,14 +864,10 @@ const BrowserCacheEntry *browser_session_cache_lookup(
     return NULL;
 }
 
-BrowserCacheStatus browser_session_cache_match_http(
-    BrowserSession *session, const char *url, uint64_t now_ns,
-    const BrowserCacheEntry **matched)
+static BrowserCacheStatus cache_freshness(
+    BrowserSession *session, const BrowserCacheEntry *entry,
+    uint64_t now_ns, const BrowserCacheEntry **matched)
 {
-    if (matched != NULL) *matched = NULL;
-    const BrowserCacheEntry *entry = browser_session_cache_lookup(session,
-                                                                  url);
-    if (entry == NULL) return BROWSER_CACHE_MISS;
     if (matched != NULL) *matched = entry;
     bool fresh = !entry->no_cache
                  && (entry->immutable || now_ns < entry->fresh_until_ns);
@@ -881,6 +877,30 @@ BrowserCacheStatus browser_session_cache_match_http(
     }
     session->cache_stale_hits++;
     return BROWSER_CACHE_STALE;
+}
+
+static BrowserCacheStatus cache_match_result(
+    BrowserSession *session, BrowserCacheEntry *entry,
+    uint64_t now_ns, const BrowserCacheEntry **matched)
+{
+    if (entry == NULL) {
+        session->cache_misses++;
+        return BROWSER_CACHE_MISS;
+    }
+    entry->stamp = ++session->clock;
+    session->cache_hits++;
+    return cache_freshness(session, entry, now_ns, matched);
+}
+
+BrowserCacheStatus browser_session_cache_match_http(
+    BrowserSession *session, const char *url, uint64_t now_ns,
+    const BrowserCacheEntry **matched)
+{
+    if (matched != NULL) *matched = NULL;
+    const BrowserCacheEntry *entry = browser_session_cache_lookup(session,
+                                                                  url);
+    if (entry == NULL) return BROWSER_CACHE_MISS;
+    return cache_freshness(session, entry, now_ns, matched);
 }
 
 BrowserCacheStatus browser_session_cache_match_classic_script(
@@ -925,21 +945,7 @@ BrowserCacheStatus browser_session_cache_match_resource(
             entry = cache_find_resource_key(session, key, context);
         }
     }
-    if (entry == NULL) {
-        session->cache_misses++;
-        return BROWSER_CACHE_MISS;
-    }
-    entry->stamp = ++session->clock;
-    session->cache_hits++;
-    if (matched != NULL) *matched = entry;
-    bool fresh = !entry->no_cache
-        && (entry->immutable || now_ns < entry->fresh_until_ns);
-    if (fresh) {
-        session->cache_fresh_hits++;
-        return BROWSER_CACHE_FRESH;
-    }
-    session->cache_stale_hits++;
-    return BROWSER_CACHE_STALE;
+    return cache_match_result(session, entry, now_ns, matched);
 }
 
 static bool cache_module_provenance_matches(
@@ -1001,21 +1007,7 @@ BrowserCacheStatus browser_session_cache_match_module(
             break;
         }
     }
-    if (entry == NULL) {
-        session->cache_misses++;
-        return BROWSER_CACHE_MISS;
-    }
-    entry->stamp = ++session->clock;
-    session->cache_hits++;
-    if (matched != NULL) *matched = entry;
-    bool fresh = !entry->no_cache
-        && (entry->immutable || now_ns < entry->fresh_until_ns);
-    if (fresh) {
-        session->cache_fresh_hits++;
-        return BROWSER_CACHE_FRESH;
-    }
-    session->cache_stale_hits++;
-    return BROWSER_CACHE_STALE;
+    return cache_match_result(session, entry, now_ns, matched);
 }
 
 bool browser_session_cache_put(BrowserSession *session, const char *url,
@@ -1163,16 +1155,9 @@ static bool vary_supported_module(const char *vary)
     return true;
 }
 
-static bool cache_referrer_policy_normalized(const char *policy)
-{
-    return policy != NULL
-        && tilefinch_referrer_policy_code(policy, strlen(policy), false)
-               != TILEFINCH_REFERRER_POLICY_UNKNOWN;
-}
-
 static bool cache_module_referrer_policy_valid(const char *policy)
 {
-    return policy == NULL || cache_referrer_policy_normalized(policy);
+    return policy == NULL || tilefinch_referrer_policy_valid(policy);
 }
 
 static bool cache_module_referrer_provenance_valid(
@@ -2315,7 +2300,8 @@ bool browser_session_decoded_image_acquire(
         .source_height = entry->decoded_image_source_height,
         .width = entry->decoded_image_width,
         .height = entry->decoded_image_height,
-        .no_natural_size = entry->decoded_image_no_natural_size
+        .no_natural_size = entry->decoded_image_no_natural_size,
+        .keeps_ratio = entry->decoded_image_keeps_ratio
     };
     entry->stamp = ++session->clock;
     return true;
@@ -2335,6 +2321,7 @@ static void cache_decoded_image_invalidate_entry(
     entry->decoded_image_width = 0;
     entry->decoded_image_height = 0;
     entry->decoded_image_no_natural_size = false;
+    entry->decoded_image_keeps_ratio = false;
 }
 
 void browser_session_decoded_image_forget(BrowserSession *session,
@@ -2382,7 +2369,7 @@ bool browser_session_decoded_image_put(
     const TilefinchRequestContext *request_context,
     const unsigned char *source, size_t source_length,
     BrowserSharedBody *pixels, int source_width, int source_height,
-    int width, int height, bool no_natural_size)
+    int width, int height, bool no_natural_size, bool keeps_ratio)
 {
     if (session == NULL || pixels == NULL || pixels->data == NULL
         || pixels->length == 0 || pixels->budget != session->budget
@@ -2418,6 +2405,7 @@ bool browser_session_decoded_image_put(
     entry->decoded_image_width = width;
     entry->decoded_image_height = height;
     entry->decoded_image_no_natural_size = no_natural_size;
+    entry->decoded_image_keeps_ratio = keeps_ratio;
     entry->stamp = ++session->clock;
     session->cache_bytes += pixels->length;
     return true;
@@ -2514,7 +2502,7 @@ bool browser_session_cache_set_response_provenance(
     if (normalized_referrer_policy == NULL
         || strlen(normalized_referrer_policy)
                >= sizeof(entry->response_referrer_policy)
-        || !cache_referrer_policy_normalized(normalized_referrer_policy)
+        || !tilefinch_referrer_policy_valid(normalized_referrer_policy)
         || !cache_replace_response_url(session, entry, final_url)) {
         cache_clear_response_provenance_entry(session, entry);
         return false;
@@ -2544,7 +2532,7 @@ bool browser_session_cache_set_resource_response_provenance(
     if (entry == NULL || normalized_referrer_policy == NULL
         || strlen(normalized_referrer_policy)
                >= sizeof(entry->response_referrer_policy)
-        || !cache_referrer_policy_normalized(normalized_referrer_policy)
+        || !tilefinch_referrer_policy_valid(normalized_referrer_policy)
         || !cache_replace_response_url(session, entry, final_url)) {
         if (entry != NULL) {
             cache_clear_response_provenance_entry(session, entry);
@@ -3945,7 +3933,8 @@ static bool offline_deferred_materialize_origin(BrowserSession *session,
 
 struct BrowserCaptivePortalStash {
     struct BrowserSiteStore *site_store;
-    BrowserCookieEntry cookies[BROWSER_COOKIE_ENTRIES];
+    BrowserCookieEntry *cookies;
+    size_t cookie_capacity;
     size_t cookie_bytes;
     size_t cookie_long_path_bytes;
     size_t cookie_clock;
@@ -4039,7 +4028,8 @@ bool browser_session_captive_portal_begin(
         session->budget, 1, sizeof(*stash));
     if (stash == NULL) return false;
     stash->site_store = site_storage_detach(session);
-    memcpy(stash->cookies, session->cookies, sizeof(stash->cookies));
+    stash->cookies = session->cookies;
+    stash->cookie_capacity = session->cookie_capacity;
     stash->cookie_bytes = session->cookie_bytes;
     stash->cookie_long_path_bytes = session->cookie_long_path_bytes;
     stash->cookie_clock = session->cookie_clock;
@@ -4058,7 +4048,8 @@ bool browser_session_captive_portal_begin(
     memcpy(stash->hsts, session->hsts, sizeof(stash->hsts));
     stash->hsts_clock = session->hsts_clock;
 
-    memset(session->cookies, 0, sizeof(session->cookies));
+    session->cookies = NULL;
+    session->cookie_capacity = 0;
     session->cookie_bytes = 0;
     session->cookie_long_path_bytes = 0;
     session->cookie_clock = 0;
@@ -4084,11 +4075,9 @@ void browser_session_captive_portal_end(BrowserSession *session)
         || session->captive_portal_stash == NULL) return;
     struct BrowserCaptivePortalStash *stash = session->captive_portal_stash;
     site_storage_attach(session, stash->site_store);
-    for (size_t at = 0; at < BROWSER_COOKIE_ENTRIES; at++) {
-        budget_free(session->budget, session->cookies[at].value);
-        budget_free(session->budget, session->cookies[at].long_path);
-    }
-    memcpy(session->cookies, stash->cookies, sizeof(session->cookies));
+    session_cookies_release(session);
+    session->cookies = stash->cookies;
+    session->cookie_capacity = stash->cookie_capacity;
     session->cookie_bytes = stash->cookie_bytes;
     session->cookie_long_path_bytes = stash->cookie_long_path_bytes;
     session->cookie_clock = stash->cookie_clock;
@@ -4115,10 +4104,7 @@ void browser_session_destroy(BrowserSession *session)
     if (session == NULL || session->budget == NULL) return;
     browser_session_captive_portal_end(session);
     site_storage_destroy(session);
-    for (size_t i = 0; i < BROWSER_COOKIE_ENTRIES; i++) {
-        budget_free(session->budget, session->cookies[i].value);
-        budget_free(session->budget, session->cookies[i].long_path);
-    }
+    session_cookies_release(session);
     for (size_t i = 0; i < BROWSER_CACHE_ENTRIES; i++) {
         cache_remove(session, &session->cache[i]);
     }

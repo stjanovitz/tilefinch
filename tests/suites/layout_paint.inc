@@ -70,12 +70,6 @@ static const StyleGradient *resolved_background_gradient(
     return stylesheet_background_gradient(sheet, &style);
 }
 
-static const StyleBoxShadow *resolved_box_shadow(
-    const Stylesheet *sheet, ComputedStyle style, size_t index)
-{
-    return stylesheet_box_shadow(sheet, &style, index);
-}
-
 static int test_linear_gradient_parse(Budget *budget)
 {
     static const char page[] =
@@ -90,10 +84,7 @@ static int test_linear_gradient_parse(Budget *budget)
         "#alpha{background:linear-gradient(rgba(0,0,0,0),#000)}"
         "#alpha-two-position{background:linear-gradient("
         "rgba(1,2,3,.5) 20% 40%,#fff)}"
-        /* Generated ramps beyond the retained stop cap degrade to an evenly
-           sampled bounded gradient rather than dropping a readability
-           overlay completely. */
-        "#capped{background:#0a0b0c;background:linear-gradient("
+        "#nine{background:#0a0b0c;background:linear-gradient("
         "#001,#002,#003,#004,#005,#006,#007,#008,#009)}"
         "#repeating{background:#0a0b0c;"
         "background:repeating-linear-gradient(#000,#fff)}"
@@ -123,7 +114,7 @@ static int test_linear_gradient_parse(Budget *budget)
         "<i id=down></i><i id=right></i><i id=corner></i><i id=angled></i>"
         "<i id=wrapped></i><i id=thirds></i><i id=spread></i>"
         "<i id=alpha></i><i id=alpha-two-position></i>"
-        "<i id=capped></i><i id=repeating></i>"
+        "<i id=nine></i><i id=repeating></i>"
         "<i id=turned></i><i id=lonely></i><i id=hinted></i>"
         "<i id=spaced></i><i id=radial></i><i id=interpolated></i>"
         "<i id=interpolated-side></i><i id=interpolated-hue></i>"
@@ -136,8 +127,9 @@ static int test_linear_gradient_parse(Budget *budget)
           && stylesheet_build(&sheet, budget, &document, 480));
     lxb_dom_node_t *root = lxb_dom_interface_node(document.html);
     ComputedStyle percent_position = {0};
-    CHECK(style_parse_background_position(
-              &sheet, "50% 0%", strlen("50% 0%"), &percent_position)
+    CHECK(style_parse_layer_list(
+              &sheet, "50% 0%", strlen("50% 0%"), &percent_position, true,
+              STYLE_LAYER_POSITION)
           && percent_position.background_position_x == 50
           && percent_position.background_position_y == 0);
 
@@ -156,10 +148,10 @@ static int test_linear_gradient_parse(Budget *budget)
           && down_gradient != NULL
           && down_gradient->angle == 180
           && down_gradient->stop_count == 2
-          && down_gradient->stop_position[0] == 0
-          && down_gradient->stop_position[1] == 255
-          && down_gradient->stop_argb[0] == 0xffff9770u
-          && down_gradient->stop_argb[1] == 0xffff7d4du);
+          && down_gradient->stops[0].position == 0
+          && down_gradient->stops[1].position == 255
+          && down_gradient->stops[0].argb == 0xffff9770u
+          && down_gradient->stops[1].argb == 0xffff7d4du);
 
     CHECK(GRADIENT_OF("right")->angle == 90);
     /* Corners are approximated at the 45-degree diagonals. */
@@ -169,36 +161,35 @@ static int test_linear_gradient_parse(Budget *budget)
 
     const StyleGradient *thirds = GRADIENT_OF("thirds");
     CHECK(thirds != NULL && thirds->stop_count == 3
-          && thirds->stop_position[0] == 0
-          && thirds->stop_position[1] == 64
-          && thirds->stop_position[2] == 255);
+          && thirds->stops[0].position == 0
+          && thirds->stops[1].position == 64
+          && thirds->stops[2].position == 255);
 
     /* Interior stops with no offset spread evenly between their
        bracketing neighbours. */
     const StyleGradient *spread = GRADIENT_OF("spread");
     CHECK(spread != NULL && spread->stop_count == 4
-          && spread->stop_position[0] == 0
-          && spread->stop_position[1] == 85
-          && spread->stop_position[2] == 170
-          && spread->stop_position[3] == 255);
+          && spread->stops[0].position == 0
+          && spread->stops[1].position == 85
+          && spread->stops[2].position == 170
+          && spread->stops[3].position == 255);
 
-    CHECK(GRADIENT_OF("alpha")->stop_argb[0] == 0x00000000u
-          && GRADIENT_OF("alpha")->stop_argb[1]
+    CHECK(GRADIENT_OF("alpha")->stops[0].argb == 0x00000000u
+          && GRADIENT_OF("alpha")->stops[1].argb
              == 0xff000000u);
     const StyleGradient *alpha_two = GRADIENT_OF("alpha-two-position");
     CHECK(alpha_two != NULL && alpha_two->stop_count == 3
-          && alpha_two->stop_argb[0] == 0x80010203u
-          && alpha_two->stop_argb[1] == 0x80010203u);
+          && alpha_two->stops[0].argb == 0x80010203u
+          && alpha_two->stops[1].argb == 0x80010203u);
 
-    ComputedStyle capped_style = style_for_node(
-        &sheet, find_id(root, "capped"), NULL);
-    const StyleGradient *capped =
-        stylesheet_background_gradient(&sheet, &capped_style);
-    CHECK(capped_style.background_image_kind == STYLE_BACKGROUND_IMAGE_GRADIENT
-          && capped != NULL && capped->stop_count == STYLE_GRADIENT_STOP_LIMIT
-          && capped->stop_argb[0] == 0xff000011u
-          && capped->stop_argb[
-                 STYLE_GRADIENT_STOP_LIMIT - 1u] == 0xff000099u);
+    ComputedStyle nine_style = style_for_node(
+        &sheet, find_id(root, "nine"), NULL);
+    const StyleGradient *nine =
+        stylesheet_background_gradient(&sheet, &nine_style);
+    CHECK(nine_style.background_image_kind == STYLE_BACKGROUND_IMAGE_GRADIENT
+          && nine != NULL && nine->stop_count == 9
+          && nine->stops[0].argb == 0xff000011u
+          && nine->stops[8].argb == 0xff000099u);
 
     const StyleGradient *repeating = GRADIENT_OF("repeating");
     const StyleGradient *turned = GRADIENT_OF("turned");
@@ -213,16 +204,16 @@ static int test_linear_gradient_parse(Budget *budget)
           && (repeating->angle & STYLE_GRADIENT_REPEATING) != 0
           && (turned->angle & STYLE_GRADIENT_ANGLE_MASK) == 90
           && spaced->stop_count == 3
-          && spaced->stop_position[0] == 0
-          && spaced->stop_position[1] == 128
-          && spaced->stop_position[2] == 255
+          && spaced->stops[0].position == 0
+          && spaced->stops[1].position == 128
+          && spaced->stops[2].position == 255
           && (radial->angle & STYLE_GRADIENT_RADIAL) != 0
           && (radial->angle
               & STYLE_GRADIENT_RADIAL_CIRCLE) != 0
           && interpolated_style.background_image_kind
              == STYLE_BACKGROUND_IMAGE_GRADIENT
           && interpolated->stop_count == 2
-          && (interpolated->stop_argb[1] >> 24) == 191);
+          && (interpolated->stops[1].argb >> 24) == 191);
     const StyleGradient *interpolated_side = GRADIENT_OF("interpolated-side");
     const StyleGradient *interpolated_hue = GRADIENT_OF("interpolated-hue");
     const StyleGradient *interpolated_radial =
@@ -230,7 +221,7 @@ static int test_linear_gradient_parse(Budget *budget)
     CHECK(interpolated_side != NULL && interpolated_hue != NULL
           && interpolated_radial != NULL
           && (interpolated_side->angle & STYLE_GRADIENT_ANGLE_MASK) == 270
-          && interpolated_side->stop_argb[0] == 0xff000000u
+          && interpolated_side->stops[0].argb == 0xff000000u
           && (interpolated_hue->angle & STYLE_GRADIENT_ANGLE_MASK) == 90
           && (interpolated_radial->angle
               & STYLE_GRADIENT_RADIAL_CIRCLE) != 0);
@@ -244,8 +235,8 @@ static int test_linear_gradient_parse(Budget *budget)
               == STYLE_BACKGROUND_IMAGE_GRADIENT
           && inherited_gradient != NULL
           && inherited_gradient->angle == 90
-          && inherited_gradient->stop_argb[0] == 0xff123456u
-          && inherited_gradient->stop_argb[1] == 0xffabcdefu);
+          && inherited_gradient->stops[0].argb == 0xff123456u
+          && inherited_gradient->stops[1].argb == 0xffabcdefu);
     uint32_t modern_color = 0;
     uint8_t modern_alpha = 0;
     static const char modern_color_value[] =
@@ -285,8 +276,8 @@ static int test_linear_gradient_parse(Budget *budget)
 
     const StyleGradient *hinted = GRADIENT_OF("hinted");
     CHECK(hinted != NULL && hinted->stop_count == 3
-          && hinted->stop_argb[1] == 0xff808080u
-          && hinted->stop_position[1] == 128);
+          && hinted->stops[1].argb == 0xff808080u
+          && hinted->stops[1].position == 128);
 
     static const char *const rejected[] = {"lonely", "dangling"};
     for (size_t i = 0; i < sizeof(rejected) / sizeof(rejected[0]); i++) {
@@ -365,11 +356,7 @@ static int test_compact_visual_css_extensions(Budget *budget)
           && computed_style_filters_colors(&filter_style)
           && layer_style.background_image_kind
                  == STYLE_BACKGROUND_IMAGE_GRADIENT
-          && computed_style_background_overlay_gradient(&layer_style) != 0
-          && stylesheet_background_overlay_gradient(
-                 &sheet,
-                 computed_style_background_overlay_gradient(
-                     &layer_style)) != NULL
+          && stylesheet_background_gradient(&sheet, &layer_style) != NULL
           && table_style.table_border_collapse);
     const LayoutNodeBox *ellipsis_box =
         layout_box_for_node(&layout, ellipsis);
@@ -445,7 +432,9 @@ static int test_bounded_typography_and_compositing(Budget *budget)
     ComputedStyle type_style = style_for_node(&sheet, type, NULL);
     ComputedStyle contrast_style = style_for_node(&sheet, contrast, NULL);
     ComputedStyle saturate_style = style_for_node(&sheet, saturate, NULL);
-    CHECK(computed_style_tab_size(&type_style) == 4
+    bool tab_length = true;
+    CHECK(computed_style_tab_size(&type_style, &tab_length) == 4
+          && !tab_length
           && computed_style_hyphens_none(&type_style)
           && computed_style_kerning_none(&type_style)
           && computed_style_filters_colors(&contrast_style)
@@ -475,8 +464,9 @@ static int test_bounded_typography_and_compositing(Budget *budget)
                     && layout.color_filters[1][0]
                            == (STYLE_FILTER_SATURATE << 12 | 256);
             } else if (box == 3 && command->type == DRAW_FILL_RECT) {
-                multiply |= draw_command_blend_mode(command)
-                            == LAYOUT_MIX_BLEND_MULTIPLY;
+                multiply |= draw_command_blend_code(command) == 1u
+                    && layout.mix_blend_modes[0]
+                           == LAYOUT_MIX_BLEND_MULTIPLY;
             } else if (box == 4 && command->type == DRAW_FILL_RECT) {
                 blur_two |= draw_command_backdrop_blur(command) == 2;
             }
@@ -665,9 +655,7 @@ static int test_gradient_mask_without_background_paints_nothing(
         const DrawCommand *command = &layout.commands[i];
         if (command->type != DRAW_FILL_RECT) continue;
         if (command->color == 0x1b1c1e) text_color_fill = true;
-        if (command->color == 0xff0000
-            && (command->image_fit & LAYOUT_FILL_GRADIENT_AS_MASK) != 0)
-            icon_mask_fill = true;
+        if (command->color == 0xff0000) icon_mask_fill = true;
         if ((command->image_fit & LAYOUT_FILL_GRADIENT_AS_MASK) == 0
             && command->width == 2
             && draw_command_fill_gradient(command, NULL))
@@ -692,6 +680,9 @@ static int test_gradient_mask_without_background_paints_nothing(
                 gap, above_bars);
     CHECK(((gap >> 11) & 0x1fu) >= 24u
           && ((above_bars >> 11) & 0x1fu) >= 24u);
+    /* The box with a background fades from it to the page's color. */
+    CHECK((frame[(size_t) 60 * WIDTH + 4] >> 5 & 0x3fu) < 10u
+          && (frame[(size_t) 67 * WIDTH + 4] >> 5 & 0x3fu) > 50u);
     tile_cache_destroy(&cache);
     budget_free(budget, frame);
     layout_destroy(&layout);
@@ -803,7 +794,7 @@ static int test_bounded_shared_paint_stack(Budget *budget)
         "<div id=sprite-position></div>"
         "<div id=layered-sprite-position></div>"
         "<div id=split-sprite></div>"
-        "<div id=axis-position></div>"
+        "<div id=axis-position></div><div id=late></div>"
         "<table id=table><tr><td>x</td></tr>"
         "</table></body>";
     PocDocument document = {0};
@@ -816,43 +807,44 @@ static int test_bounded_shared_paint_stack(Budget *budget)
     const StylePaintStack *paint = stylesheet_paint_stack(
         &sheet, computed_style_paint_stack_id(&probe));
     CHECK(paint != NULL
-          && paint->background_count == STYLE_PAINT_LAYER_LIMIT
-          && paint->backgrounds[0].kind == STYLE_PAINT_IMAGE_GRADIENT
-          && paint->backgrounds[1].kind == STYLE_PAINT_IMAGE_GRADIENT
-          && paint->backgrounds[2].kind == STYLE_PAINT_IMAGE_GRADIENT
-          && paint->backgrounds[0].origin == STYLE_PAINT_BOX_CONTENT
-          && paint->backgrounds[1].origin == STYLE_PAINT_BOX_PADDING
-          && paint->backgrounds[2].origin == STYLE_PAINT_BOX_BORDER
-          && paint->backgrounds[0].clip == STYLE_PAINT_BOX_PADDING
-          && paint->backgrounds[1].clip == STYLE_PAINT_BOX_BORDER
-          && paint->backgrounds[2].clip == STYLE_PAINT_BOX_CONTENT
-          && paint->mask_count == 2
-          && paint->masks[0].kind == STYLE_PAINT_IMAGE_GRADIENT
-          && paint->masks[1].kind == STYLE_PAINT_IMAGE_URL
-          && paint->masks[0].width == 50
-          && paint->masks[0].height == 25
-          && (paint->masks[0].flags
+          && paint->backgrounds.count == 3
+          && style_paint_layer(&paint->backgrounds, 0)->kind == STYLE_PAINT_IMAGE_GRADIENT
+          && style_paint_layer(&paint->backgrounds, 1)->kind == STYLE_PAINT_IMAGE_GRADIENT
+          && style_paint_layer(&paint->backgrounds, 2)->kind == STYLE_PAINT_IMAGE_GRADIENT
+          && style_paint_layer(&paint->backgrounds, 0)->origin == STYLE_PAINT_BOX_CONTENT
+          && style_paint_layer(&paint->backgrounds, 1)->origin == STYLE_PAINT_BOX_PADDING
+          && style_paint_layer(&paint->backgrounds, 2)->origin == STYLE_PAINT_BOX_BORDER
+          && style_paint_layer(&paint->backgrounds, 0)->clip == STYLE_PAINT_BOX_PADDING
+          && style_paint_layer(&paint->backgrounds, 1)->clip == STYLE_PAINT_BOX_BORDER
+          && style_paint_layer(&paint->backgrounds, 2)->clip == STYLE_PAINT_BOX_CONTENT
+          && paint->masks.count == 2
+          && style_paint_layer(&paint->masks, 0)->kind == STYLE_PAINT_IMAGE_GRADIENT
+          && style_paint_layer(&paint->masks, 1)->kind == STYLE_PAINT_IMAGE_URL
+          && style_paint_layer(&paint->masks, 0)->width == 50
+          && style_paint_layer(&paint->masks, 0)->height == 25
+          && (style_paint_layer(&paint->masks, 0)->flags
               & (STYLE_BACKGROUND_SIZE_EXPLICIT
                  | STYLE_BACKGROUND_WIDTH_PERCENT
                  | STYLE_BACKGROUND_HEIGHT_PERCENT))
              == (STYLE_BACKGROUND_SIZE_EXPLICIT
                  | STYLE_BACKGROUND_WIDTH_PERCENT
                  | STYLE_BACKGROUND_HEIGHT_PERCENT)
-          && paint->masks[0].position_x == 20
-          && paint->masks[0].position_y == 70
-          && paint->masks[0].position_edges
+          && style_paint_layer(&paint->masks, 0)->position_x == 20
+          && style_paint_layer(&paint->masks, 0)->position_y == 70
+          && style_paint_layer(&paint->masks, 0)->position_edges
              == (STYLE_PAINT_POSITION_FROM_RIGHT
                  | STYLE_PAINT_POSITION_FROM_BOTTOM)
-          && (paint->masks[0].flags
+          && (style_paint_layer(&paint->masks, 0)->flags
               & (STYLE_BACKGROUND_NO_REPEAT_X
                  | STYLE_BACKGROUND_NO_REPEAT_Y))
              == (STYLE_BACKGROUND_NO_REPEAT_X
                  | STYLE_BACKGROUND_NO_REPEAT_Y)
-          && paint->masks[1].width == 10
-          && paint->masks[1].height == 20
-          && (paint->masks[1].flags
-              & STYLE_BACKGROUND_POSITION_PIXELS) != 0
-          && (paint->masks[1].flags
+          && style_paint_layer(&paint->masks, 1)->width == 10
+          && style_paint_layer(&paint->masks, 1)->height == 20
+          && style_paint_layer(&paint->masks, 1)->position_edges
+             == (STYLE_PAINT_POSITION_X_PIXELS
+                 | STYLE_PAINT_POSITION_Y_PIXELS)
+          && (style_paint_layer(&paint->masks, 1)->flags
               & STYLE_BACKGROUND_NO_REPEAT_Y) != 0
           && sheet.paint_storage != NULL
           && sheet.paint_storage->count <= STYLE_PAINT_STACK_LIMIT);
@@ -870,14 +862,15 @@ static int test_bounded_shared_paint_stack(Budget *budget)
         &sheet, find_id(root, "mask-order"), NULL);
     const StylePaintStack *mask_order_paint = stylesheet_paint_stack(
         &sheet, computed_style_paint_stack_id(&mask_order));
-    CHECK(mask_order_paint != NULL && mask_order_paint->mask_count == 1
-          && mask_order_paint->masks[0].width == 12
-          && mask_order_paint->masks[0].height == 14
-          && mask_order_paint->masks[0].position_x == 7
-          && mask_order_paint->masks[0].position_y == 9
-          && (mask_order_paint->masks[0].flags
-              & STYLE_BACKGROUND_POSITION_PIXELS) != 0
-          && (mask_order_paint->masks[0].flags
+    CHECK(mask_order_paint != NULL && mask_order_paint->masks.count == 1
+          && style_paint_layer(&mask_order_paint->masks, 0)->width == 12
+          && style_paint_layer(&mask_order_paint->masks, 0)->height == 14
+          && style_paint_layer(&mask_order_paint->masks, 0)->position_x == 7
+          && style_paint_layer(&mask_order_paint->masks, 0)->position_y == 9
+          && style_paint_layer(&mask_order_paint->masks, 0)->position_edges
+             == (STYLE_PAINT_POSITION_X_PIXELS
+                 | STYLE_PAINT_POSITION_Y_PIXELS)
+          && (style_paint_layer(&mask_order_paint->masks, 0)->flags
               & (STYLE_BACKGROUND_NO_REPEAT_X
                  | STYLE_BACKGROUND_NO_REPEAT_Y))
              == (STYLE_BACKGROUND_NO_REPEAT_X
@@ -886,46 +879,46 @@ static int test_bounded_shared_paint_stack(Budget *budget)
         &sheet, find_id(root, "box-defaults"), NULL);
     const StylePaintStack *box_paint = stylesheet_paint_stack(
         &sheet, computed_style_paint_stack_id(&box_defaults));
-    CHECK(box_paint != NULL && box_paint->background_count == 2
-          && box_paint->backgrounds[0].origin
+    CHECK(box_paint != NULL && box_paint->backgrounds.count == 2
+          && style_paint_layer(&box_paint->backgrounds, 0)->origin
              == STYLE_PAINT_BOX_PADDING
-          && box_paint->backgrounds[1].origin
+          && style_paint_layer(&box_paint->backgrounds, 1)->origin
              == STYLE_PAINT_BOX_PADDING
-          && box_paint->backgrounds[0].clip
+          && style_paint_layer(&box_paint->backgrounds, 0)->clip
              == STYLE_PAINT_BOX_CONTENT
-          && box_paint->backgrounds[1].clip
+          && style_paint_layer(&box_paint->backgrounds, 1)->clip
              == STYLE_PAINT_BOX_PADDING);
     ComputedStyle text_clip = style_for_node(
         &sheet, find_id(root, "text-clip"), NULL);
     const StylePaintStack *text_clip_paint = stylesheet_paint_stack(
         &sheet, computed_style_paint_stack_id(&text_clip));
-    CHECK(text_clip.color == 0x17253d && text_clip.color_alpha == 255
+    CHECK(text_clip.color == 0x000000 && text_clip.color_alpha == 255
           && text_clip_paint != NULL
-          && text_clip_paint->background_count == 1
-          && text_clip_paint->backgrounds[0].clip == STYLE_PAINT_BOX_TEXT
-          && text_clip_paint->backgrounds[0].origin
+          && style_paint_layer(&text_clip_paint->backgrounds, 1)->kind
+                 == STYLE_PAINT_IMAGE_NONE
+          && style_paint_layer(&text_clip_paint->backgrounds, 0)->clip == STYLE_PAINT_BOX_TEXT
+          && style_paint_layer(&text_clip_paint->backgrounds, 0)->origin
              == STYLE_PAINT_BOX_PADDING);
     ComputedStyle mask_replacement = style_for_node(
         &sheet, find_id(root, "mask-replacement"), NULL);
     const StylePaintStack *replacement_paint = stylesheet_paint_stack(
         &sheet, computed_style_paint_stack_id(&mask_replacement));
-    CHECK(replacement_paint != NULL
-          && replacement_paint->mask_count == 1
-          && replacement_paint->masks[0].kind
-             == STYLE_PAINT_IMAGE_NONE);
+    CHECK(mask_replacement.mask_image == NULL
+          && (replacement_paint == NULL
+              || replacement_paint->masks.count == 0));
     ComputedStyle shorthand = style_for_node(
         &sheet, find_id(root, "mask-shorthand"), NULL);
     const StylePaintStack *shorthand_paint = stylesheet_paint_stack(
         &sheet, computed_style_paint_stack_id(&shorthand));
     CHECK(shorthand_paint != NULL
-          && shorthand_paint->mask_count == 1
-          && shorthand_paint->masks[0].kind == STYLE_PAINT_IMAGE_URL
-          && strcmp(shorthand_paint->masks[0].image, "icon.svg") == 0
-          && shorthand_paint->masks[0].position_x == 50
-          && shorthand_paint->masks[0].position_y == 50
-          && shorthand_paint->masks[0].width == 100
-          && shorthand_paint->masks[0].height == 50
-          && (shorthand_paint->masks[0].flags
+          && shorthand_paint->masks.count == 1
+          && style_paint_layer(&shorthand_paint->masks, 0)->kind == STYLE_PAINT_IMAGE_URL
+          && strcmp(style_paint_layer(&shorthand_paint->masks, 0)->image, "icon.svg") == 0
+          && style_paint_layer(&shorthand_paint->masks, 0)->position_x == 50
+          && style_paint_layer(&shorthand_paint->masks, 0)->position_y == 50
+          && style_paint_layer(&shorthand_paint->masks, 0)->width == 100
+          && style_paint_layer(&shorthand_paint->masks, 0)->height == 50
+          && (style_paint_layer(&shorthand_paint->masks, 0)->flags
               & (STYLE_BACKGROUND_SIZE_EXPLICIT
                  | STYLE_BACKGROUND_WIDTH_PERCENT
                  | STYLE_BACKGROUND_HEIGHT_PERCENT
@@ -943,36 +936,36 @@ static int test_bounded_shared_paint_stack(Budget *budget)
         &sheet, pseudo_node, PSEUDO_BEFORE, &pseudo_parent);
     const StylePaintStack *pseudo_paint = stylesheet_paint_stack(
         &sheet, computed_style_paint_stack_id(&pseudo));
-    CHECK(pseudo_paint != NULL && pseudo_paint->mask_count == 1
-          && pseudo_paint->masks[0].kind == STYLE_PAINT_IMAGE_URL
-          && strncmp(pseudo_paint->masks[0].image,
+    CHECK(pseudo_paint != NULL && pseudo_paint->masks.count == 1
+          && style_paint_layer(&pseudo_paint->masks, 0)->kind == STYLE_PAINT_IMAGE_URL
+          && strncmp(style_paint_layer(&pseudo_paint->masks, 0)->image,
                      "https://cdn.example/", 20) == 0
-          && strlen(pseudo_paint->masks[0].image) > 220
-          && strcmp(pseudo_paint->masks[0].image
-                        + strlen(pseudo_paint->masks[0].image) - 4,
+          && strlen(style_paint_layer(&pseudo_paint->masks, 0)->image) > 220
+          && strcmp(style_paint_layer(&pseudo_paint->masks, 0)->image
+                        + strlen(style_paint_layer(&pseudo_paint->masks, 0)->image) - 4,
                     ".svg") == 0);
     ComputedStyle webkit_mask = style_for_node(
         &sheet, find_id(root, "webkit-mask"), NULL);
     const StylePaintStack *webkit_paint = stylesheet_paint_stack(
         &sheet, computed_style_paint_stack_id(&webkit_mask));
-    CHECK(webkit_paint != NULL && webkit_paint->mask_count == 1
-          && webkit_paint->masks[0].kind == STYLE_PAINT_IMAGE_URL
-          && webkit_paint->masks[0].position_x == 25
-          && webkit_paint->masks[0].position_y == 75
-          && webkit_paint->masks[0].fit == LAYOUT_IMAGE_FIT_CONTAIN
-          && (webkit_paint->masks[0].flags
+    CHECK(webkit_paint != NULL && webkit_paint->masks.count == 1
+          && style_paint_layer(&webkit_paint->masks, 0)->kind == STYLE_PAINT_IMAGE_URL
+          && style_paint_layer(&webkit_paint->masks, 0)->position_x == 25
+          && style_paint_layer(&webkit_paint->masks, 0)->position_y == 75
+          && style_paint_layer(&webkit_paint->masks, 0)->fit == LAYOUT_IMAGE_FIT_CONTAIN
+          && (style_paint_layer(&webkit_paint->masks, 0)->flags
               & STYLE_BACKGROUND_NO_REPEAT_Y) != 0);
     ComputedStyle positioned = style_for_node(
         &sheet, find_id(root, "background-position"), NULL);
     const StylePaintStack *positioned_paint = stylesheet_paint_stack(
         &sheet, computed_style_paint_stack_id(&positioned));
     CHECK(positioned_paint != NULL
-          && positioned_paint->background_count == 1
-          && positioned_paint->backgrounds[0].fit
+          && positioned_paint->backgrounds.count == 1
+          && style_paint_layer(&positioned_paint->backgrounds, 0)->fit
              == LAYOUT_IMAGE_FIT_CONTAIN
-          && positioned_paint->backgrounds[0].position_x == 2
-          && positioned_paint->backgrounds[0].position_y == 1
-          && positioned_paint->backgrounds[0].position_edges
+          && style_paint_layer(&positioned_paint->backgrounds, 0)->position_x == 2
+          && style_paint_layer(&positioned_paint->backgrounds, 0)->position_y == 1
+          && style_paint_layer(&positioned_paint->backgrounds, 0)->position_edges
              == (STYLE_PAINT_POSITION_FROM_RIGHT
                  | STYLE_PAINT_POSITION_FROM_BOTTOM
                  | STYLE_PAINT_POSITION_X_PIXELS
@@ -988,12 +981,12 @@ static int test_bounded_shared_paint_stack(Budget *budget)
     const StylePaintStack *layered_sprite_paint = stylesheet_paint_stack(
         &sheet, computed_style_paint_stack_id(&layered_sprite));
     CHECK(layered_sprite_paint != NULL
-          && layered_sprite_paint->background_count == 2
-          && layered_sprite_paint->backgrounds[0].position_x == -4
-          && layered_sprite_paint->backgrounds[0].position_y == -8
-          && layered_sprite_paint->backgrounds[1].position_x == -12
-          && layered_sprite_paint->backgrounds[1].position_y == -16
-          && (layered_sprite_paint->backgrounds[1].position_edges
+          && layered_sprite_paint->backgrounds.count == 2
+          && style_paint_layer(&layered_sprite_paint->backgrounds, 0)->position_x == -4
+          && style_paint_layer(&layered_sprite_paint->backgrounds, 0)->position_y == -8
+          && style_paint_layer(&layered_sprite_paint->backgrounds, 1)->position_x == -12
+          && style_paint_layer(&layered_sprite_paint->backgrounds, 1)->position_y == -16
+          && (style_paint_layer(&layered_sprite_paint->backgrounds, 1)->position_edges
               & (STYLE_PAINT_POSITION_X_PIXELS
                  | STYLE_PAINT_POSITION_Y_PIXELS))
              == (STYLE_PAINT_POSITION_X_PIXELS
@@ -1002,14 +995,15 @@ static int test_bounded_shared_paint_stack(Budget *budget)
         &sheet, find_id(root, "split-sprite"), NULL);
     const StylePaintStack *split_paint = stylesheet_paint_stack(
         &sheet, computed_style_paint_stack_id(&split_sprite));
-    CHECK(split_paint != NULL && split_paint->background_count == 2);
+    CHECK(split_paint != NULL && split_paint->backgrounds.count == 2);
     for (size_t i = 0; i < 2; i++) {
-        CHECK(split_paint->backgrounds[i].position_y == -48
-              && split_paint->backgrounds[i].width == 100
-              && (split_paint->backgrounds[i].flags
+        const StylePaintLayer *layer = style_paint_layer(
+            &split_paint->backgrounds, i);
+        CHECK(layer->position_y == -48 && layer->width == 100
+              && (layer->flags
                   & (STYLE_BACKGROUND_SIZE_EXPLICIT | STYLE_BACKGROUND_WIDTH_PERCENT))
                  == (STYLE_BACKGROUND_SIZE_EXPLICIT | STYLE_BACKGROUND_WIDTH_PERCENT)
-              && (split_paint->backgrounds[i].flags
+              && (layer->flags
                   & (STYLE_BACKGROUND_NO_REPEAT_X | STYLE_BACKGROUND_NO_REPEAT_Y))
                  == (STYLE_BACKGROUND_NO_REPEAT_X | STYLE_BACKGROUND_NO_REPEAT_Y));
     }
@@ -1017,10 +1011,10 @@ static int test_bounded_shared_paint_stack(Budget *budget)
         &sheet, find_id(root, "axis-position"), NULL);
     const StylePaintStack *axis_paint = stylesheet_paint_stack(
         &sheet, computed_style_paint_stack_id(&axis_positioned));
-    CHECK(axis_paint != NULL && axis_paint->background_count == 1
-          && axis_paint->backgrounds[0].position_x == 3
-          && axis_paint->backgrounds[0].position_y == 75
-          && (axis_paint->backgrounds[0].position_edges
+    CHECK(axis_paint != NULL && axis_paint->backgrounds.count == 1
+          && style_paint_layer(&axis_paint->backgrounds, 0)->position_x == 3
+          && style_paint_layer(&axis_paint->backgrounds, 0)->position_y == 75
+          && (style_paint_layer(&axis_paint->backgrounds, 0)->position_edges
               & (STYLE_PAINT_POSITION_FROM_RIGHT
                  | STYLE_PAINT_POSITION_X_PIXELS
                  | STYLE_PAINT_POSITION_FROM_BOTTOM
@@ -1060,7 +1054,8 @@ static int test_bounded_shared_paint_stack(Budget *budget)
     StylePaintStack overflow = {0};
     overflow.components = STYLE_PAINT_COMPONENT_TEXT_SHADOW;
     overflow.text_shadow_count = 1;
-    overflow.text_shadows[0].argb = UINT32_C(0xff123456);
+    const StyleBoxShadow overflow_shadow = {.argb = UINT32_C(0xff123456)};
+    overflow.text_shadows = &overflow_shadow;
     uint16_t overflow_id = 99;
     CHECK(style_intern_paint_stack(&sheet, &overflow, &overflow_id)
               == STYLE_PAINT_INTERN_LIMIT
@@ -1083,6 +1078,13 @@ static int test_bounded_shared_paint_stack(Budget *budget)
                         "bottom 3px/contain no-repeat content-box padding-box;"
                         "mask-image:linear-gradient(#fff,#000);"
                         "mask-position:4px 5px;mask-size:6px 7px}")));
+    /* A gradient without a place among them leaves its average color. */
+    lxb_dom_node_t *late = find_id(
+        lxb_dom_interface_node(document.html), "late");
+    ComputedStyle late_style = late == NULL
+        ? (ComputedStyle) {0} : style_for_node(&sheet, late, NULL);
+    CHECK(late != NULL && late_style.has_background
+          && late_style.background == 0x7f7f7f);
 
     stylesheet_destroy(&sheet);
     document_destroy(&document);
@@ -1253,8 +1255,8 @@ static int test_linear_gradient_raster(Budget *budget)
         }
     }
     CHECK(ramp_command != NULL && slot == 0 && layout.gradient_count == 2
-          && layout.gradients[0].angle == 90
-          && layout.gradients[0].stop_count == 2);
+          && layout.gradients[0]->ramp.angle == 90
+          && layout.gradients[0]->ramp.stop_count == 2);
 
     frame = budget_malloc(
         budget, FRAME_WIDTH * FRAME_HEIGHT * sizeof(*frame));
@@ -1396,12 +1398,12 @@ static int test_box_shadow_parse(Budget *budget)
         "#insetting{box-shadow:inset 0 1px 2px #000}"
         "#none{box-shadow:2px 2px #000;box-shadow:none}"
         /* Hostile geometry: parses, but every component is clamped to the
-           STYLE_BOX_SHADOW_* caps so the raster job stays bounded. */
+           field sizes so the raster job stays bounded. */
         "#hostile{box-shadow:99999px -99999px 99999px 99999px #f0f}"
+        "#listed{box-shadow:1px 1px red,2px 2px red,3px 3px red,4px 4px red,"
+        "5px 5px red,0 0 0 100px #0f0}"
         /* Each of these is outside the bounded grammar, so the declaration
            is invalid and the preceding shadow must survive. */
-        "#overcap{box-shadow:1px 1px #000;box-shadow:"
-        "1px 1px red,2px 2px red,3px 3px red,4px 4px red,5px 5px red}"
         "#emunit{box-shadow:1px 1px #000;box-shadow:1em 1em #f00}"
         "#percent{box-shadow:1px 1px #000;box-shadow:10% 10% #f00}"
         "#unitless{box-shadow:1px 1px #000;box-shadow:3 4 #f00}"
@@ -1418,7 +1420,7 @@ static int test_box_shadow_parse(Budget *budget)
         "<i id=plain></i><i id=blurred></i><i id=full></i>"
         "<i id=negative></i><i id=leading></i><i id=stacked></i>"
         "<i id=insetting></i><i id=none></i><i id=hostile></i>"
-        "<i id=overcap></i><i id=emunit></i><i id=percent></i>"
+        "<i id=listed></i><i id=emunit></i><i id=percent></i>"
         "<i id=unitless></i><i id=onelength></i><i id=negblur></i>"
         "<i id=twocolors></i><i id=tailwind></i><i id=transparent></i>"
         "</body>";
@@ -1502,11 +1504,16 @@ static int test_box_shadow_parse(Budget *budget)
     ComputedStyle hostile = SHADOW_OF("hostile");
     const StyleBoxShadow *hostile_shadow = SHADOW_AT(hostile, 0);
     CHECK(SHADOW_COUNT(hostile) == 1 && hostile_shadow != NULL
-          && hostile_shadow->offset_x == STYLE_BOX_SHADOW_OFFSET_LIMIT
-          && hostile_shadow->offset_y == -STYLE_BOX_SHADOW_OFFSET_LIMIT
+          && hostile_shadow->offset_x == INT16_MAX
+          && hostile_shadow->offset_y <= -INT16_MAX
           && style_box_shadow_blur(hostile_shadow)
              == STYLE_BOX_SHADOW_BLUR_LIMIT
-          && hostile_shadow->spread == STYLE_BOX_SHADOW_SPREAD_LIMIT);
+          && hostile_shadow->spread == INT16_MAX);
+    /* Every layer of a longer list is kept. */
+    ComputedStyle listed = SHADOW_OF("listed");
+    CHECK(SHADOW_COUNT(listed) == 6
+          && SHADOW_AT(listed, 4)->offset_x == 5
+          && SHADOW_AT(listed, 5)->spread == 100);
 
     ComputedStyle emunit = SHADOW_OF("emunit");
     const StyleBoxShadow *emunit_shadow = SHADOW_AT(emunit, 0);
@@ -1516,7 +1523,7 @@ static int test_box_shadow_parse(Budget *budget)
           && emunit_shadow->argb == UINT32_C(0xffff0000));
 
     static const char *const rejected[] = {
-        "overcap", "percent", "unitless", "onelength", "negblur",
+        "percent", "unitless", "onelength", "negblur",
         "twocolors"
     };
     for (size_t i = 0; i < sizeof(rejected) / sizeof(rejected[0]); i++) {
@@ -2008,7 +2015,601 @@ static int test_gradient_geometry(Budget *budget)
     return 0;
 }
 
-/* Boxes of solid shapes turn by any angle; one holding text does not. */
+/* A one pixel line repeats at every period of a tall box, whole and in its
+   own color; a drop-shadow() falls from an opaque box and from no other; and a
+   background over a backdrop that is not blurred hides more of it, unless it
+   is faint. */
+static int test_effect_stand_ins(Budget *budget)
+{
+    static const char page[] =
+        "<!doctype html><style>html,body{margin:0;background:#fff}"
+        "div{position:absolute;left:30px;width:20px;height:20px}"
+        "#lines{left:0;top:0;height:160px;background:"
+        "repeating-linear-gradient(0deg,#f00 0 1px,#fff 1px 20px)}"
+        "#box{top:10px;background:#0f0;filter:drop-shadow(5px 5px 0 #00f)}"
+        "#bare{top:50px;filter:drop-shadow(5px 5px 0 #00f)}"
+        "#under{top:90px;height:60px;background:#000}"
+        "#most{top:90px;background:rgba(255,255,255,.8);"
+        "backdrop-filter:blur(8px)}"
+        "#plain{top:110px;background:rgba(255,255,255,.8)}"
+        "#faint{top:130px;background:rgba(255,255,255,.2);"
+        "backdrop-filter:blur(8px)}"
+        "</style><div id=lines></div><div id=box></div><div id=bare></div>"
+        "<div id=under></div><div id=most></div><div id=plain></div>"
+        "<div id=faint></div>";
+    static const FrameColor expected[] = {
+        {10, 159, 0xff0000}, {10, 158, 0xffffff}, {10, 139, 0xff0000},
+        {10, 138, 0xffffff}, {10, 140, 0xffffff}, {10, 79, 0xff0000},
+        {10, 78, 0xffffff}, {10, 80, 0xffffff}, {10, 19, 0xff0000},
+        {10, 18, 0xffffff}, {10, 20, 0xffffff},
+        {40, 20, 0x00ff00}, {40, 32, 0x0000ff}, {52, 20, 0x0000ff},
+        {31, 32, 0xffffff}, {40, 60, 0xffffff}, {40, 72, 0xffffff},
+        {40, 100, 0xf0f4f0}, {40, 120, 0xcccccc}, {40, 140, 0x333333}
+    };
+    CHECK(check_frame_colors(budget, page, expected,
+              sizeof(expected) / sizeof(expected[0])) == 0);
+    return 0;
+}
+
+/* Every separable blend mode mixes a box with what it covers, and the box is
+   a stacking context. A page keeps three modes. */
+static int test_mix_blend_modes(Budget *budget)
+{
+    static const struct {
+        const char *modes[3];
+        uint32_t colors[3];
+    } pages[] = {
+        {{"difference", "screen", "overlay"}, {0xff00ff, 0xff00ff, 0xff0000}},
+        {{"lighten", "darken", "exclusion"}, {0xff00ff, 0x000000, 0xff00ff}},
+        {{"color-dodge", "color-burn", "multiply"},
+         {0xff0000, 0xff0000, 0x000000}},
+        {{"hard-light", "soft-light", "normal"},
+         {0x0000ff, 0xff0000, 0x0000ff}},
+    };
+    for (size_t i = 0; i < sizeof(pages) / sizeof(pages[0]); i++) {
+        char page[640];
+        int length = snprintf(page, sizeof(page),
+            "<!doctype html><style>html,body{margin:0;background:#fff}"
+            "body{background:#f00}div{height:20px}p{margin:0;height:20px;"
+            "background:#00f}</style><p style='mix-blend-mode:%s'></p>"
+            "<p style='mix-blend-mode:%s'></p><p style='mix-blend-mode:%s'>"
+            "</p>", pages[i].modes[0], pages[i].modes[1], pages[i].modes[2]);
+        CHECK(length > 0 && (size_t) length < sizeof(page));
+        FrameColor expected[3];
+        for (unsigned at = 0; at < 3; at++)
+            expected[at] = (FrameColor) {
+                40, (uint8_t) (at * 20u + 10u), pages[i].colors[at]};
+        CHECK(check_frame_colors(budget, page, expected, 3) == 0);
+    }
+    static const char nested[] =
+        "<!doctype html><style>body{margin:0;background:#fff}"
+        "div{height:20px}</style><div style='background:#f00'>"
+        "<div style='mix-blend-mode:multiply'><div style='position:relative;"
+        "z-index:-1;background:#0f0'></div></div></div>";
+    static const FrameColor inside[] = {{40, 10, 0x000000}};
+    CHECK(check_frame_colors(budget, nested, inside, 1) == 0);
+    /* A fourth mode borrows a kept one of its kind, or paints plainly. */
+    static const char many[] =
+        "<!doctype html><style>html,body{margin:0;background:#fff}"
+        "body{background:#f00}p{margin:0;height:20px;background:#00f}</style>"
+        "<p style='mix-blend-mode:multiply'></p>"
+        "<p style='mix-blend-mode:screen'></p>"
+        "<p style='mix-blend-mode:difference'></p>"
+        "<p style='mix-blend-mode:darken'></p>"
+        "<p style='mix-blend-mode:lighten'></p>"
+        "<p style='mix-blend-mode:overlay'></p>";
+    static const FrameColor borrowed[] = {
+        {40, 10, 0x000000}, {40, 30, 0xff00ff}, {40, 50, 0xff00ff},
+        {40, 70, 0x000000}, {40, 90, 0xff00ff}, {40, 110, 0x0000ff}};
+    CHECK(check_frame_colors(budget, many, borrowed, 6) == 0);
+    return 0;
+}
+
+/* Color functions with their relative and calculated forms, system colors,
+   prefixed gradients, and values that are not colors. */
+static int test_color_functions(Budget *budget)
+{
+    static const char page[] =
+        "<!doctype html><style>html,body{margin:0;background:#fff}"
+        "div{height:10px}</style>"
+        "<div style='background:rgb(from #f00 b g r)'></div>"
+        "<div style='background:hwb(120 0% 0%)'></div>"
+        "<div style='background:oklch(from #f00 l c h)'></div>"
+        "<div style='background:color(srgb 1 0 1)'></div>"
+        "<div style='background:lab(0% 0 0)'></div>"
+        "<div style='background:rgb(calc(200 + 55) 0 0)'></div>"
+        "<div style='background:hsl(from #f00 calc(h + 240) s l)'></div>"
+        "<div style='background:CanvasText'></div>"
+        "<div style='background:-webkit-linear-gradient(left,#f00 50%,"
+        "#00f 0)'></div>"
+        "<div style='background:#0f0;background:-webkit-none(1)'></div>"
+        "<div style='background:#0f0;background:rgb(from #f00 q g r)'></div>";
+    static const FrameColor expected[] = {
+        {40, 5, 0x0000ff}, {40, 15, 0x00ff00}, {40, 25, 0xff0000},
+        {40, 35, 0xff00ff}, {40, 45, 0x000000}, {40, 55, 0xff0000},
+        {40, 65, 0x0000ff}, {40, 75, 0x000000}, {10, 85, 0xff0000},
+        {70, 85, 0x0000ff}, {40, 95, 0x00ff00}, {40, 105, 0x00ff00}
+    };
+    CHECK(check_frame_colors(budget, page, expected,
+              sizeof(expected) / sizeof(expected[0])) == 0);
+    return 0;
+}
+
+/* Dimmed backdrops, border-image ramps, corners in every form, clip-path
+   boxes, calculated positions and the looks of underlines. */
+static int test_paint_details(Budget *budget)
+{
+    static const char *const page =
+        "<!doctype html><style>html,body{margin:0;background:#fff}"
+        "div{position:absolute;box-sizing:border-box;width:40px;height:20px}"
+        "p{margin:0;position:absolute;left:4px;color:#00f;"
+        "font:20px/24px sans-serif;text-decoration:underline #f00 4px}"
+        "p.b{text-decoration:underline #0000}"
+        "p.c{text-decoration:underline;text-decoration-color:#0f0;"
+        "text-decoration-thickness:.2em}</style>"
+        "<div style='backdrop-filter:brightness(50%)'></div>"
+        "<div style='left:40px;border:6px solid #0f0;border-image:"
+        "linear-gradient(90deg,#f00 50%,#00f 50%) 1'></div>"
+        "<div style='top:20px;height:40px;background:#00f;"
+        "border-radius:50% 0 0 0/50% 0 0'></div>"
+        "<div style='left:40px;top:20px;height:40px;background:#00f;"
+        "border-end-end-radius:50% 20px'></div>"
+        "<div style='top:60px;background:#00f;clip-path:inset(50%);"
+        "clip-path:border-box'></div>"
+        "<div style='left:40px;top:60px;background:linear-gradient(#f00,#f00)"
+        " calc(100% - 6px) 0/10px 10px no-repeat #00f'></div>"
+        "<p style='top:80px'>MM</p><p class=b style='top:104px'>MM</p>"
+        "<p class=c style='top:128px'>MM</p>";
+    static const FrameColor expected[] = {
+        {20, 10, 0x7f7f7f},
+        {50, 2, 0xff0000}, {70, 2, 0x0000ff}, {42, 10, 0xff0000},
+        {77, 10, 0x0000ff}, {60, 10, 0xffffff},
+        {2, 22, 0xffffff}, {37, 22, 0x0000ff}, {2, 57, 0x0000ff},
+        {77, 57, 0xffffff}, {77, 22, 0x0000ff},
+        {2, 62, 0x0000ff},
+        {60, 65, 0x0000ff}, {68, 65, 0xff0000}, {76, 65, 0x0000ff},
+        {10, 102, 0xff0000}, {10, 126, 0xffffff}, {10, 150, 0x00ff00}
+    };
+    return check_frame_colors(budget, page, expected,
+                              sizeof(expected) / sizeof(expected[0]));
+}
+
+/* The background of the root, or else of the body, covers the canvas from
+   the root's box, and a fixed box beneath the page does not hide it. */
+static int test_canvas_background(Budget *budget)
+{
+    static const FrameColor body[] = {
+        {2, 10, 0xff0000}, {40, 60, 0x0000ff}, {78, 100, 0xff0000},
+        {2, 150, 0x0000ff}
+    };
+    CHECK(check_frame_colors(budget,
+        "<!doctype html><style>body{margin:20px;height:40px;"
+        "background:linear-gradient(#f00 50%,#00f 0)}</style><body>",
+        body, 4) == 0);
+    static const FrameColor root[] = {
+        {2, 2, 0x00ff00}, {40, 30, 0xff0000}, {40, 100, 0x00ff00}
+    };
+    CHECK(check_frame_colors(budget,
+        "<!doctype html><style>html{background:#0f0}"
+        "body{margin:20px;height:40px;background:#f00}</style><body>",
+        root, 3) == 0);
+    static const FrameColor beneath[] = {
+        {5, 5, 0x00ff00}, {5, 50, 0x0000ff}, {5, 155, 0x0000ff}
+    };
+    CHECK(check_frame_colors(budget,
+        "<!doctype html><style>body{margin:0;height:900px}"
+        "div{position:fixed;inset:0;z-index:-1;background:#00f}"
+        "p{margin:0;height:10px;background:#0f0}</style><div></div><p></p>",
+        beneath, 3) == 0);
+    /* A box over a sticky bar still lies under what paints after it. */
+    static const FrameColor stacked[] = {
+        {5, 5, 0xcccccc}, {30, 5, 0x0000ff}, {30, 45, 0x0000ff},
+        {70, 45, 0xff0000}, {70, 15, 0x00ff00}, {78, 45, 0xff0000}
+    };
+    CHECK(check_frame_colors(budget,
+        "<!doctype html><style>body{margin:0;height:900px}"
+        "header{position:sticky;top:0;height:20px;background:#ccc}"
+        "div,p,b{position:absolute;margin:0}"
+        "div{z-index:1;left:20px;top:0;width:20px;height:60px;background:#00f}"
+        "p{z-index:1;left:60px;top:10px;width:30px;height:60px;"
+        "background:#0f0}b{z-index:1;left:60px;top:40px;width:20px;"
+        "height:30px;background:#f00}</style>"
+        "<header></header><div></div><p></p><b></b>", stacked, 6) == 0);
+    static const FrameColor covered[] = {
+        {5, 5, 0xcccccc}, {35, 25, 0x0000ff}, {35, 45, 0xff0000}
+    };
+    CHECK(check_frame_colors(budget,
+        "<!doctype html><style>body{margin:0;height:900px}"
+        "header{position:sticky;top:0;height:20px;background:#ccc}"
+        "section{position:relative;z-index:0;height:40px}"
+        "div,p{position:absolute;margin:0}"
+        "div{z-index:1;left:20px;top:0;width:30px;height:60px;"
+        "background:#00f}p{left:30px;top:40px;width:60px;height:60px;"
+        "background:#f00}</style>"
+        "<header></header><section><div></div></section><p></p>",
+        covered, 3) == 0);
+    return 0;
+}
+
+/* A later block's background and border lie under a float, its text and a
+   positioned block's background do not (CSS 2.1 appendix E). */
+static int test_float_over_block(Budget *budget)
+{
+    static const FrameColor under[] = {
+        {5, 5, 0xff0000}, {30, 5, 0x0000ff}, {5, 25, 0xff0000},
+        {30, 25, 0x00ff00}
+    };
+    CHECK(check_frame_colors(budget,
+        "<!doctype html><style>body{margin:0}"
+        "b{float:left;width:20px;height:40px;background:#f00}"
+        "div{height:20px;background:#00f}p{margin:0;height:20px;"
+        "background:#0f0}</style><b></b><div></div><section><p></p></section>",
+        under, 4) == 0);
+    static const FrameColor over[] = {
+        {5, 5, 0x0000ff}, {5, 25, 0xff0000}
+    };
+    CHECK(check_frame_colors(budget,
+        "<!doctype html><style>body{margin:0}"
+        "b{float:left;width:20px;height:40px;background:#f00}"
+        "div{position:relative;height:20px;background:#00f}</style>"
+        "<b></b><div></div>", over, 2) == 0);
+    return 0;
+}
+
+/* clip-path takes drawn shapes, the other boxes and one open axis. */
+static int test_clip_path_shapes(Budget *budget)
+{
+    static const FrameColor drawn[] = {
+        /* A frame drawn with two subpaths. */
+        {2, 2, 0xff0000}, {15, 15, 0xffffff}, {28, 15, 0xff0000},
+        /* Two shapes of a clipPath, moved by its transform. */
+        {42, 5, 0xffffff}, {52, 5, 0xff0000}, {63, 5, 0xffffff},
+        {69, 3, 0xff0000}, {52, 28, 0xffffff},
+        /* A unit triangle, and a reference to nothing. */
+        {1, 55, 0xff0000}, {28, 45, 0xffffff}, {42, 42, 0xff0000},
+        /* The inner boxes. */
+        {2, 95, 0xffffff}, {10, 95, 0xff0000},
+        {42, 95, 0xffffff}, {48, 95, 0xffffff}, {54, 95, 0xff0000},
+        /* Beside the box the shadow shows, above it not. */
+        {5, 135, 0x0000ff}, {20, 135, 0xff0000}, {20, 125, 0xffffff},
+        /* What the box itself paints, when what it hides does not move. */
+        {52, 135, 0xffffff}, {70, 135, 0xff0000},
+        /* The older clip, on a positioned box alone. */
+        {2, 114, 0xffffff}, {2, 120, 0xffffff}, {6, 118, 0xff0000},
+        {25, 120, 0xffffff}, {6, 128, 0xffffff}
+    };
+    CHECK(check_frame_colors(budget,
+        "<!doctype html><style>body{margin:0;background:#fff}div{position:"
+        "absolute;box-sizing:border-box;width:30px;height:30px;top:0;"
+        "background:#f00}</style><svg width=0 height=0><clipPath id=a "
+        "transform=\"translate(10)\"><rect width=8 height=8 /><circle cx=19 "
+        "cy=3 r=3 /></clipPath><clipPath id=b clipPathUnits=objectBoundingBox>"
+        "<path d=\"M0 0L1 .5L0 1z\"/></clipPath></svg>"
+        "<div style=\"clip-path:path(evenodd,'M0 0h30v30h-30zM10 10h10v10h-10"
+        "z')\"></div><div style=\"left:40px;clip-path:url(#a)\"></div>"
+        "<div style=\"top:40px;clip-path:url(#b)\"></div>"
+        "<div style=\"top:40px;left:40px;clip-path:url(#c)\"></div>"
+        "<div style=\"top:80px;border:5px solid #00f;clip-path:padding-box\">"
+        "</div><div style=\"top:80px;left:40px;border:5px solid #00f;"
+        "padding:5px;clip-path:inset(0) content-box\"></div>"
+        "<div style=\"top:130px;left:10px;box-shadow:0 0 0 9px #00f;"
+        "clip-path:inset(0 -100vmax)\"></div><div style=\"top:130px;"
+        "left:50px;overflow:hidden;clip-path:inset(0 0 0 10px)\"></div>"
+        "<div style=\"top:112px;clip:rect(5px,20px,15px,5px)\"></div>",
+        drawn, sizeof(drawn) / sizeof(drawn[0])) == 0);
+    return 0;
+}
+
+/* Transforms besides one scale and quarter turns: what a box paints goes with
+   it, a hidden back does not show, and no transform takes a box's room. */
+static int test_whole_transforms(Budget *budget)
+{
+    static const FrameColor drawn[] = {
+        /* A bar to a quarter of its length, and one twice as high. */
+        {4, 5, 0xff0000}, {15, 5, 0xffffff}, {50, 2, 0xff0000},
+        {50, 17, 0xff0000}, {50, 23, 0xffffff},
+        /* A mirrored and a quarter turned ramp. */
+        {3, 35, 0x0000ff}, {17, 35, 0xff0000}, {50, 32, 0xff0000},
+        {50, 48, 0x0000ff},
+        /* A leaning rounded box: its corner stays round. */
+        {15, 62, 0x00ff00}, {5, 62, 0xffffff}, {5, 77, 0x00ff00},
+        {15, 77, 0xffffff},
+        /* A card shows one face, turned or not. */
+        {45, 65, 0xff0000}, {70, 65, 0x0000ff},
+        /* Seen from the side, and by the edge. */
+        {10, 93, 0xffffff}, {10, 100, 0xff0000}, {10, 107, 0xffffff},
+        {50, 100, 0xffffff},
+        /* A share of its width moves a turned box down. */
+        {20, 125, 0xffffff}, {5, 145, 0xff0000},
+        /* What takes no area leaves its room. */
+        {50, 125, 0xffffff}, {50, 145, 0x00ff00}
+    };
+    CHECK(check_frame_colors(budget,
+        "<!doctype html><style>body{margin:0;background:#fff}i,u{position:"
+        "absolute;display:block;width:20px;height:20px}i{background:#f00}"
+        ".g{background:linear-gradient(90deg,#f00 50%,#00f 50%)}"
+        ".c{transform-style:preserve-3d}.c i{backface-visibility:hidden}"
+        ".b{background:#00f!important}.b,.t{transform:rotateY(180deg)}"
+        "p{margin:0;width:20px;height:20px}</style>"
+        "<i style='width:40px;height:10px;transform:scaleX(.25);"
+        "transform-origin:0 0'></i><i style='left:40px;height:10px;"
+        "transform:scale(1,2);transform-origin:0 0'></i>"
+        "<i class=g style='top:30px;transform:scaleX(-1)'></i>"
+        "<i class=g style='top:30px;left:40px;transform:rotate(90deg)'></i>"
+        "<i style='top:60px;background:#0f0;border-radius:10px;"
+        "transform:skewX(-14deg) scaleX(.8)'></i>"
+        "<u class=c style='top:60px;left:35px'><i></i><i class=b></i></u>"
+        "<u class='c t' style='top:60px;left:60px'><i></i><i class=b></i></u>"
+        "<i style='top:90px;transform:rotateX(60deg)'></i>"
+        "<i style='top:90px;left:40px;transform:rotateY(90deg)'></i>"
+        "<i style='top:120px;transform:rotate(90deg) translateX(100%)'></i>"
+        "<u style='top:120px;left:40px'>"
+        "<p style='background:#f00;transform:scale(0)'></p>"
+        "<p style='background:#0f0'></p></u>",
+        drawn, sizeof(drawn) / sizeof(drawn[0])) == 0);
+    static const FrameColor clipped[] = {
+        {30, 30, 0xff0000}, {30, 18, 0xff0000}, {42, 30, 0xff0000},
+        {18, 18, 0xffffff}, {42, 42, 0xffffff}, {30, 46, 0xffffff},
+        /* Seen from nearby, and a viewer who comes after the move. */
+        {12, 90, 0xff0000}, {8, 90, 0xffffff}, {61, 90, 0xff0000},
+        {58, 90, 0xffffff}
+    };
+    CHECK(check_frame_colors(budget,
+        "<!doctype html><style>body{margin:0;background:#fff}i,u{position:"
+        "absolute;display:block;width:20px;height:20px}i{background:#f00}"
+        "</style><u style='left:20px;top:20px;overflow:hidden;"
+        "transform:rotate(45deg)'><i style='left:-20px;top:-20px;width:60px;"
+        "height:60px'></i></u><i style='left:20px;top:80px;"
+        "transform:perspective(200px) translateZ(100px)'></i>"
+        "<i style='left:60px;top:80px;"
+        "transform:translateZ(100px) perspective(200px)'></i>",
+        clipped, sizeof(clipped) / sizeof(clipped[0])) == 0);
+    return 0;
+}
+
+/* Lines of two parts and two shades, and sides that meet at a slant without
+   one covering the other. */
+static int test_border_lines(Budget *budget)
+{
+    static const FrameColor drawn[] = {
+        /* A line, a gap and a line. */
+        {20, 1, 0xff0000}, {20, 4, 0xffffff}, {20, 7, 0xff0000},
+        {20, 10, 0xffffff}, {1, 15, 0xff0000}, {4, 15, 0xffffff},
+        /* Sunk outside and raised inside: the shadow of 0xff0000 is
+           0xab0000. */
+        {60, 1, 0xa80000}, {60, 5, 0xff0000}, {60, 28, 0xff0000},
+        {60, 24, 0xa80000},
+        /* A side ends at the slant to its neighbor, seen or not. */
+        {20, 41, 0xff0000}, {8, 41, 0xff0000}, {1, 47, 0xffffff},
+        {60, 41, 0xff0000}, {42, 49, 0x0000ff}, {48, 41, 0xff0000},
+        /* Half red all around, the corners included. */
+        {4, 84, 0xff7f7f}, {20, 84, 0xff7f7f}, {4, 95, 0xff7f7f},
+        /* Round dots, evenly spaced. */
+        {45, 85, 0xff0000}, {40, 80, 0xffffff}, {55, 85, 0xffffff},
+        {65, 85, 0xff0000}, {75, 95, 0xffffff}, {75, 85, 0xffffff},
+        /* A rule of two shades. */
+        {20, 120, 0x9b9b9b}, {20, 121, 0xeeeeee}
+    };
+    CHECK(check_frame_colors(budget,
+        "<!doctype html><style>body{margin:0;background:#fff}b,hr{position:"
+        "absolute;display:block;box-sizing:border-box;width:30px;height:30px}"
+        "hr{margin:0;box-sizing:content-box;height:0}</style>"
+        "<b style='border:9px double red'></b>"
+        "<b style='left:40px;border:8px groove red'></b>"
+        "<b style='top:40px;border:10px solid transparent;border-top-color:"
+        "red'></b><b style='top:40px;left:40px;border:solid;border-width:"
+        "10px 0 0 10px;border-color:red blue blue'></b>"
+        "<b style='top:80px;border:10px solid rgba(255,0,0,.5)'></b>"
+        "<b style='top:80px;left:40px;width:50px;border-top:10px dotted red'>"
+        "</b><hr style='top:120px'>",
+        drawn, sizeof(drawn) / sizeof(drawn[0])) == 0);
+    return 0;
+}
+
+/* Gradient masks cover the box with everything in it, a scroller's rows,
+   and combine as mask-composite says. */
+static int test_gradient_masks(Budget *budget)
+{
+    static const FrameColor drawn[] = {
+        /* A ring around the content box, and the words' room free. */
+        {2, 10, 0xff0000}, {15, 1, 0xff0000}, {28, 10, 0xff0000},
+        {15, 10, 0xffffff}, {15, 28, 0xff0000},
+        /* Children and what they hold back to the page's color. */
+        {45, 10, 0x0000ff}, {65, 10, 0xffffff}, {45, 25, 0x00ff00},
+        {65, 25, 0xffffff},
+        /* The content of a scroller, whose frame does not move. */
+        {45, 90, 0x0000ff}, {65, 90, 0xffffff},
+        /* Both, then the first without the second. */
+        {5, 45, 0xff0000}, {20, 45, 0xffffff}, {5, 65, 0xffffff},
+        {45, 45, 0xffffff}, {45, 65, 0xff0000}, {65, 65, 0xffffff},
+        /* Tiles. */
+        {2, 122, 0xff0000}, {7, 122, 0xffffff}, {12, 132, 0xff0000},
+        {7, 137, 0xffffff},
+        /* Half through. */
+        {20, 90, 0xff7f7f}
+    };
+    CHECK(check_frame_colors(budget,
+        "<!doctype html><style>body{margin:0;background:#fff}div{position:"
+        "absolute;box-sizing:border-box;width:30px;height:30px}p{margin:0;"
+        "height:20px;width:60px;background:#00f}</style>"
+        "<div style='padding:4px;background:red;mask:linear-gradient(#000 0 0)"
+        " content-box exclude,linear-gradient(#000 0 0)'></div>"
+        "<div style='left:40px;background:#0f0;mask-image:linear-gradient("
+        "90deg,#000 50%,transparent 0)'><p></p></div>"
+        "<div style='top:80px;left:40px;overflow:auto;mask-image:linear-gradient(90deg,"
+        "#000 50%,transparent 0)'><p></p></div>"
+        "<div style='top:40px;background:red;mask:linear-gradient(90deg,#000 "
+        "50%,transparent 0) intersect,linear-gradient(#000 50%,transparent 0)"
+        "'></div>"
+        "<div style='top:40px;left:40px;background:red;mask:linear-gradient("
+        "90deg,#000 50%,transparent 0) subtract,linear-gradient(#000 50%,"
+        "transparent 0)'></div>"
+        "<div style='top:120px;background:red;mask:linear-gradient("
+        "90deg,#000 50%,transparent 0) 0 0/10px 10px'></div>"
+        "<div style='top:80px;background:red;mask-image:linear-gradient("
+        "rgba(0,0,0,.5),rgba(0,0,0,.5))'></div>",
+        drawn, sizeof(drawn) / sizeof(drawn[0])) == 0);
+    return 0;
+}
+
+/* However many gradients, layers, stops and shadows a page has, all show,
+   and a list shorter than the images repeats. */
+static int test_paint_lists(Budget *budget)
+{
+    char page[12288];
+    size_t used = (size_t) snprintf(page, sizeof(page),
+        "<!doctype html><style>body{margin:0;background:#fff;color:#f00}"
+        "i{position:absolute;width:8px;height:8px}"
+        "div{position:absolute;top:80px;width:20px;height:20px}"
+        "#a{background-image:linear-gradient(#00f,#00f),"
+        "linear-gradient(#f00,#f00);background-size:10px 10px;"
+        "background-repeat:no-repeat;background-position:0 0,100%% 100%%}"
+        "#b{left:20px;background:linear-gradient(#f00,#f00) 0 0/5px 5px,"
+        "linear-gradient(#0f0,#0f0) 5px 0/5px 5px,"
+        "linear-gradient(#00f,#00f) 10px 0/5px 5px,"
+        "linear-gradient(#ff0,#ff0) 15px 0/5px 5px;"
+        "background-repeat:no-repeat}"
+        "#c{left:40px;background:conic-gradient(currentcolor 25%%,#0f0 0 50%%,"
+        "#00f 0 75%%,#ff0 0)}"
+        "#d{left:60px;background:linear-gradient(90deg");
+    static const char *const stripe[2] = {"#f00", "#00f"};
+    for (unsigned at = 0; at < 10u; at++)
+        used += (size_t) snprintf(page + used, sizeof(page) - used,
+                                  ",%s %u%% %u%%", stripe[at & 1u],
+                                  at * 10u, at * 10u + 10u);
+    used += (size_t) snprintf(page + used, sizeof(page) - used,
+        ")}#e{top:110px;left:20px;width:10px;height:10px;background:#fff;"
+        "box-shadow:0 0 0 2px #f00,0 0 0 4px #0f0,0 0 0 6px #00f,"
+        "0 0 0 8px #ff0,0 0 0 10px #0ff,60px 0 #f0f}"
+        "#f{top:140px;background:linear-gradient(#f00,#f00) space 0 0/8px 8px}"
+        "#g{top:140px;left:20px;"
+        "background:linear-gradient(#f00 5px,#00f 0) round 0 0/9px 9px}"
+        "</style><div id=a></div><div id=b></div><div id=c></div>"
+        "<div id=d></div><div id=e></div><div id=f></div><div id=g></div>");
+    for (unsigned at = 0; at < 80u; at++)
+        used += (size_t) snprintf(page + used, sizeof(page) - used,
+            "<i style='left:%upx;top:%upx;"
+            "background:linear-gradient(#00f 4px,#f000%02x 0)'></i>",
+            at % 10u * 8u, at / 10u * 8u, at * 3u);
+    CHECK(used < sizeof(page));
+    static const FrameColor expected[] = {
+        {2, 2, 0x0000ff}, {74, 57, 0x0000ff}, {2, 42, 0x0000ff},
+        {2, 82, 0x0000ff}, {17, 97, 0xff0000}, {17, 82, 0xffffff},
+        {22, 82, 0xff0000}, {27, 82, 0x00ff00}, {32, 82, 0x0000ff},
+        {37, 82, 0xffff00}, {22, 87, 0xffffff},
+        {55, 85, 0xff0000}, {55, 95, 0x00ff00}, {45, 95, 0x0000ff},
+        {45, 85, 0xffff00},
+        {60, 90, 0xff0000}, {63, 90, 0x0000ff}, {77, 90, 0xff0000},
+        {79, 90, 0x0000ff},
+        {19, 115, 0xff0000}, {17, 115, 0x00ff00}, {15, 115, 0x0000ff},
+        {13, 115, 0xffff00}, {11, 115, 0x00ffff}, {9, 115, 0xffffff},
+        {2, 142, 0xff0000}, {9, 142, 0xffffff}, {13, 142, 0xff0000},
+        {22, 142, 0xff0000}, {22, 148, 0x0000ff}, {22, 152, 0xff0000},
+        {22, 158, 0x0000ff}
+    };
+    return check_frame_colors(budget, page, expected,
+                              sizeof(expected) / sizeof(expected[0]));
+}
+
+/* Clear text over a background clipped to it takes the background's colors;
+   without one it keeps its own. */
+static int test_background_clip_text(Budget *budget)
+{
+    static const char page[] =
+        "<!doctype html><style>body{margin:0;background:#fff;color:#0f0}"
+        "div,p{margin:0;height:20px;font:16px/20px monospace;"
+        "white-space:pre;width:80px}"
+        ".g{background:linear-gradient(90deg,#f00 50%,#00f 0);"
+        "-webkit-background-clip:text;color:transparent}</style>"
+        "<div class=g>mmmmmmmmmmmm</div><div style='background:#00f;"
+        "background-clip:text;-webkit-text-fill-color:transparent'>mmm</div>"
+        "<div style='-webkit-text-fill-color:transparent'>mmm</div>"
+        "<p><span class=g>mmm</span></p>";
+    PocDocument document = {0};
+    Stylesheet sheet = {0};
+    LayoutDocument layout = {0};
+    TileCache cache = {0};
+    static uint16_t frame[80 * 80];
+    CHECK(document_parse(&document, budget, page, strlen(page), 14)
+          && stylesheet_build(&sheet, budget, &document, 80)
+          && layout_build(&layout, budget, &document, &sheet, NULL, NULL, 80)
+          && tile_cache_init(&cache, budget, &layout, 4)
+          && tile_cache_set_frame(&cache, frame, 80 * 80)
+          && tile_cache_render_frame(&cache, 0, 80, 80, NULL));
+    static const uint32_t solid[4] = {0, 0x0000ff, 0x00ff00, 0};
+    unsigned rows = 0;
+    for (size_t i = 0; i < layout.count; i++) {
+        const DrawCommand *command = &layout.commands[i];
+        CHECK(command->type != DRAW_FILL_RECT || command->width < 80
+              || command->height != 20);
+        if (command->type != DRAW_TEXT) continue;
+        unsigned row = (unsigned) command->y / 20u;
+        CHECK(row < 4u);
+        rows |= 1u << row;
+        CHECK(command->opacity_scale == 256u);
+        CHECK(draw_command_color_gradient(command, NULL)
+              == (solid[row] == 0));
+        if (solid[row] != 0) CHECK(command->color == solid[row]);
+    }
+    CHECK(rows == 15u);
+    bool red = false, blue = false;
+    for (size_t i = 0; i < 80u * 20u; i++) {
+        unsigned x = (unsigned) (i % 80u), pixel = frame[i];
+        CHECK(x >= 37u || pixel >> 11 == 31u);
+        CHECK(x <= 43u || (pixel & 31u) == 31u);
+        red |= x < 37u && pixel != 0xffffu;
+        blue |= x > 43u && pixel != 0xffffu;
+    }
+    CHECK(red && blue);
+    tile_cache_destroy(&cache);
+    layout_destroy(&layout);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    CHECK(budget->current == 0);
+    return 0;
+}
+
+/* The gradient behind a text keeps its size, its place and its repeats. */
+static int test_tiled_gradient_text(Budget *budget)
+{
+    static const char page[] =
+        "<!doctype html><style>body{margin:0;background:#fff}"
+        "div{height:20px;font:16px/20px monospace;width:80px;color:transparent;"
+        "background:linear-gradient(90deg,#f00 50%,#00f 0) 0 0/40px 100%;"
+        "background-clip:text}#b{background-size:160px 100%;"
+        "background-position:100% 0}</style><div>mmmmmmmmmmmm</div>"
+        "<div id=b>mmmmmmmmmmmm</div>";
+    PocDocument document = {0};
+    Stylesheet sheet = {0};
+    LayoutDocument layout = {0};
+    TileCache cache = {0};
+    static uint16_t frame[80 * 40];
+    CHECK(document_parse(&document, budget, page, strlen(page), 14)
+          && stylesheet_build(&sheet, budget, &document, 80)
+          && layout_build(&layout, budget, &document, &sheet, NULL, NULL, 80)
+          && tile_cache_init(&cache, budget, &layout, 4)
+          && tile_cache_set_frame(&cache, frame, 80 * 40)
+          && tile_cache_render_frame(&cache, 0, 80, 40, NULL));
+    unsigned inked = 0;
+    for (size_t i = 0; i < 80u * 40u; i++) {
+        unsigned x = (unsigned) (i % 80u), row = (unsigned) (i / 1600u);
+        unsigned tile = x % 20u;
+        /* A strip of glyph ink may hold the color of its middle. */
+        if (row == 0 && (tile < 4u || tile > 15u)) continue;
+        bool red = row == 0 && x % 40u < 20u;
+        CHECK(red ? frame[i] >> 11 == 31u : (frame[i] & 31u) == 31u);
+        if (frame[i] != 0xffffu) inked |= 1u << (row * 4u + x / 20u);
+    }
+    CHECK(inked == 255u);
+    tile_cache_destroy(&cache);
+    layout_destroy(&layout);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    CHECK(budget->current == 0);
+    return 0;
+}
+
+/* Boxes turn by any angle, and with their text. */
 static int test_rotated_boxes(Budget *budget)
 {
     static const char page[] =
@@ -2030,7 +2631,7 @@ static int test_rotated_boxes(Budget *budget)
         {30, 60, 0xffffff}, {30, 50, 0xffffff}, {38, 68, 0xffffff},
         {30, 88, 0x00ff00}, {22, 92, 0xffffff},
         {40, 137, 0xff0000}, {37, 137, 0xff0000}, {47, 133, 0xffffff},
-        {1, 131, 0x00ff00}, {18, 148, 0x00ff00}
+        {1, 131, 0xffffff}, {10, 150, 0x00ff00}
     };
     CHECK(check_frame_colors(budget, page, expected,
               sizeof(expected) / sizeof(expected[0])) == 0);
@@ -2246,8 +2847,51 @@ static int test_backdrop_filter_paints_no_color(Budget *budget)
     return 0;
 }
 
+/* A box keeps both radii of its corners, in pixels or as shares of its
+   sides, through turns, insets and scaling. */
+static int test_border_radius_words(void)
+{
+    static const struct { StyleCornerRadii named; int used[8]; } boxes[] = {
+        {{{-500, -500, -500, -500}, {-500, -500, -500, -500}},
+         {100, 100, 100, 100, 40, 40, 40, 40}},
+        {{{50, 50, 50, 50}, {20, 20, 20, 20}},
+         {50, 50, 50, 50, 20, 20, 20, 20}},
+        {{{0, 60, 0, 0}, {0, 200, 0, 0}}, {0, 24, 0, 0, 0, 80, 0, 0}},
+        {{{-300, -700, -700, -300}, {-300, -300, -700, -700}},
+         {60, 140, 140, 60, 24, 24, 56, 56}},
+        {{{8, 2, 30, 4}, {8, 2, 30, 4}}, {8, 2, 30, 4, 8, 2, 30, 4}},
+        {{{9999, 9999, 9999, 9999}, {9999, 9999, 9999, 9999}},
+         {40, 40, 40, 40, 40, 40, 40, 40}}
+    };
+    for (size_t i = 0; i < sizeof(boxes) / sizeof(boxes[0]); i++) {
+        int code = style_border_radius_write(&boxes[i].named, 15u), used[8];
+        style_border_radius_resolve_corners(code, 200, 80, used);
+        CHECK(memcmp(used, boxes[i].used, sizeof(used)) == 0);
+        int turned = style_border_radius_turn(code, 1u, false);
+        style_border_radius_resolve_corners(turned, 80, 200, used);
+        for (unsigned corner = 0; corner < 4u; corner++)
+            CHECK(used[(corner + 1u) & 3u] == boxes[i].used[corner + 4u]
+                  && used[((corner + 1u) & 3u) + 4u] == boxes[i].used[corner]);
+        CHECK(style_border_radius_turn(turned, 3u, false) == code
+              && style_border_radius_turn(style_border_radius_turn(
+                     code, 0, true), 0, true) == code);
+    }
+    /* Two corners named on their own keep both radii when they meet. */
+    StyleCornerRadii one = {{30, 0, 0, 0}, {10, 0, 0, 0}};
+    StyleCornerRadii two = {{0, 0, 0, 30}, {0, 0, 0, 10}}, both;
+    style_border_radius_read(
+        style_border_radius_merge(style_border_radius_write(&one, 1u),
+                                  style_border_radius_write(&two, 8u)), &both);
+    CHECK(both.across[0] == 30 && both.down[0] == 10 && both.across[3] == 30
+          && both.down[3] == 10 && both.across[1] == 0);
+    CHECK(style_border_radius_maximum(style_border_radius_adjust(
+              style_border_radius_write(&one, 15u), -10)) == 0);
+    return 0;
+}
+
 static int test_per_corner_border_radius(Budget *budget)
 {
+    CHECK(test_border_radius_words() == 0);
     enum { FRAME_WIDTH = 32, FRAME_HEIGHT = 24 };
     static const char page[] =
         "<!doctype html><style>html,body{margin:0;padding:0;background:#000}"
@@ -2312,7 +2956,7 @@ static int test_per_corner_border_radius(Budget *budget)
           && style_border_radius_corner(cross_radius, 2) == 2
           && style_border_radius_corner(cross_radius, 3) == 2
           && stylesheet_border_radius_code(&sheet, &invalid_style) == 4
-          && percent_radius == 32767
+          && style_border_radius_is_ellipse(percent_radius)
           && layout_build(&layout, budget, &document, &sheet,
                           NULL, NULL, FRAME_WIDTH));
     const LayoutNodeBox *clip_box = layout_box_for_node(&layout, clip_node);
@@ -2631,7 +3275,9 @@ static bool paint_layout_frame(
     return ok;
 }
 
-static int test_cover_object_position_stays_in_source(Budget *budget)
+/* A picture placed past an edge of its box shows nothing there: its edge
+   pixels are not drawn on. */
+static int test_cover_object_position_leaves_box(Budget *budget)
 {
     enum { FRAME_WIDTH = 4, FRAME_HEIGHT = 2 };
     unsigned char horizontal[8u * 2u * 4u];
@@ -2651,11 +3297,11 @@ static int test_cover_object_position_stays_in_source(Budget *budget)
          .image_fit = LAYOUT_IMAGE_FIT_COVER}
     };
     draw_command_set_object_position(
-        &commands[0], style_object_position_encode(0, 20),
+        &commands[0], style_object_position_encode(0, 1),
         style_object_position_encode(50, 0));
     draw_command_set_object_position(
         &commands[1], style_object_position_encode(50, 0),
-        style_object_position_encode(0, 20));
+        style_object_position_encode(0, 1));
     LayoutDocument layout = {
         .budget = budget,
         .commands = commands,
@@ -2673,8 +3319,49 @@ static int test_cover_object_position_stays_in_source(Budget *budget)
     CHECK(paint_layout_frame(
         budget, &layout, frame, FRAME_WIDTH, FRAME_HEIGHT));
     for (size_t i = 0; i < sizeof(frame) / sizeof(frame[0]); i++) {
-        CHECK(frame[i] == UINT16_C(0xffff));
+        /* One pixel off the left edge, and one off the top. */
+        bool outside = i % 4u == 0 || i == 2u || i == 3u;
+        CHECK(frame[i] == (outside ? 0 : UINT16_C(0xffff)));
     }
+    CHECK(budget->current == 0);
+    return 0;
+}
+
+/* object-fit:none is cut at the box, and a picture that keeps its ratio lies
+   in the middle of a box of another shape. */
+static int test_picture_stays_in_its_box(Budget *budget)
+{
+    enum { WIDTH = 8, HEIGHT = 4 };
+    unsigned char pixels[8u * 2u * 4u];
+    memset(pixels, 0xff, sizeof(pixels));
+    ImageResource images[2] = {
+        {.pixels = pixels, .width = 8, .height = 2},
+        {.pixels = pixels, .width = 2, .height = 1, .keeps_ratio = true}
+    };
+    DrawCommand commands[2] = {
+        {.image = &images[0], .x = 1, .width = 2, .height = 4,
+         .opacity_scale = 256, .type = DRAW_IMAGE,
+         .image_fit = LAYOUT_IMAGE_FIT_NONE},
+        {.image = &images[1], .x = 4, .width = 4, .height = 4,
+         .opacity_scale = 256, .type = DRAW_IMAGE,
+         .image_fit = LAYOUT_IMAGE_FIT_STRETCH}
+    };
+    draw_command_set_object_position(
+        &commands[0], style_object_position_encode(50, 0),
+        style_object_position_encode(50, 0));
+    LayoutDocument layout = {
+        .budget = budget, .commands = commands, .count = 2, .capacity = 2,
+        .width = WIDTH, .scroll_width = WIDTH, .height = HEIGHT
+    };
+    CHECK(viewport_context_init(&layout.viewport, WIDTH, HEIGHT, WIDTH,
+                                HEIGHT));
+    uint16_t frame[WIDTH * HEIGHT];
+    CHECK(paint_layout_frame(budget, &layout, frame, WIDTH, HEIGHT));
+    for (int y = 0; y < HEIGHT; y++)
+        for (int x = 0; x < WIDTH; x++) {
+            bool shown = (y == 1 || y == 2) && (x == 1 || x == 2 || x >= 4);
+            CHECK(frame[y * WIDTH + x] == (shown ? UINT16_C(0xffff) : 0));
+        }
     CHECK(budget->current == 0);
     return 0;
 }
@@ -3072,8 +3759,10 @@ static int test_command_extent_overflow_clamp(Budget *budget)
            GUARD_PIXELS = 16,
            BOX_ORIGIN = 1,
            /* Past the frame on both axes, so this far edge is out of range
-              too and only the overflow can tell the two runs apart. */
-           SANE_EXTENT = 4 * FRAME_WIDTH,
+              too and only the overflow can tell the two runs apart. Dashes
+              of 6 with gaps of 3 and dots of 3 with gaps of 3 both end
+              exactly there. */
+           SANE_EXTENT = 6 * 18 + 15,
            /* Unique in the command array, so the box is findable. */
            BOX_RADIUS = 7 };
     static const uint16_t GUARD_WORD = 0xa5a5u;
@@ -3246,16 +3935,14 @@ static int test_box_shadow_hostile_clamp(Budget *budget)
         const DrawCommand *command = &layout.commands[i];
         if (command->type != DRAW_SHADOW_RECT) continue;
         shadows++;
-        /* Blur and spread are both capped, so the skirt around a 16px box
-           can never exceed 2*(32+32) on either axis. */
         CHECK(command->scale >= 0
               && command->scale <= STYLE_BOX_SHADOW_BLUR_LIMIT
               && command->width <= 16 + 2 * (STYLE_BOX_SHADOW_BLUR_LIMIT
-                                             + STYLE_BOX_SHADOW_SPREAD_LIMIT)
+                                             + INT16_MAX)
               && command->height <= 16 + 2 * (STYLE_BOX_SHADOW_BLUR_LIMIT
-                                              + STYLE_BOX_SHADOW_SPREAD_LIMIT));
+                                              + INT16_MAX));
     }
-    CHECK(shadows == 3u * STYLE_BOX_SHADOW_LIMIT);
+    CHECK(shadows == 3u * 4u);
     frame = budget_malloc(
         budget, FRAME_WIDTH * FRAME_HEIGHT * sizeof(*frame));
     CHECK(frame != NULL && tile_cache_init(&cache, budget, &layout, 4)

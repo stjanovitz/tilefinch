@@ -1104,14 +1104,40 @@ function installReplayEnvironment(configuration) {
 
   /* QuickJS enters deterministic replay through the browser's deliberately
      bounded Intl compatibility layer.  Installing only deterministic default
-     dates over Chromium's host ICU would make the two engines observably
-     different (and would allow host ICU/CLDR revisions to perturb captures).
+     dates over Chromium's host ICU would let the two engines disagree on
+     which locales exist and on what the layer leaves out.
      Keep this implementation in behavioral lockstep with
      browser_bootstrap_compat and browser_deterministic_replay_surface_bootstrap.
      Function proxies preserve browser-native source shape while the bounded
      classes own the deterministic semantics. */
   const localeTag = (value) => String(value === undefined ? "en-US" : value)
     .replace(/_/g, "-");
+  /* The locales the engine formats, by the name of the data that serves them
+     (localeRow in src/bootstrap/intl.js); any other resolves to en-US. The
+     engine's text for them is the reference browser's own, so everything but
+     English numbers comes from the native formatters. */
+  const nativeIntl = globalThis.Intl;
+  const engineLocale = (tag) => {
+    const base = String(new BoundedLocale(tag)), language = base.split("-")[0];
+    if (/^zh-(?:Hant|TW|HK|MO)/.test(base)) return null;
+    if (/^(?:en-(?:GB|IE|AU|NZ|IN|CA)|es-MX|pt-PT)$/.test(base)) return base;
+    if (base === "es-US" || base === "es-419") return "es-MX";
+    if (/^en-(?!US|PH|PR|GU|VI|AS|MP|UM)[A-Z]{2}/.test(base)) return "en-GB";
+    if (/^pt-(?!BR)[A-Z]{2}/.test(base)) return "pt-PT";
+    return /^(?:en|sv|de|fr|es|it|pt|nl|ja|zh|ko)$/.test(language) ? language : null;
+  };
+  /* [the locale to report, the locale to format in] */
+  const resolveLocale = (locales) => {
+    for (const tag of Array.isArray(locales) ? locales : [locales]) {
+      if (tag === undefined) continue;
+      const data = engineLocale(tag);
+      if (data) return [String(new BoundedLocale(tag)), data === "en" ? "en-US" : data];
+    }
+    return ["en-US", "en-US"];
+  };
+  const engineLocales = (locales) => (Array.isArray(locales) ? locales : [locales])
+    .filter((value) => value !== undefined && engineLocale(value))
+    .map((value) => String(new BoundedLocale(value)));
   const supportedLocales = (locales) => (Array.isArray(locales) ? locales : [locales])
     .filter((value) => value !== undefined).map(localeTag);
   const localeOf = (locales) => localeTag(Array.isArray(locales) ? locales[0] : locales);
@@ -1204,7 +1230,7 @@ function installReplayEnvironment(configuration) {
   /* en-US number formatting (the bounded en-US contract): grouping,
      ECMA-402 fraction-digit defaults, currency symbols and minor units,
      percent, compact and scientific notation, significant digits and
-     sign display. Other locales format as en-US. */
+     sign display, in English. */
   const currencyDigits = (code) =>
       /^(?:BIF|CLP|DJF|GNF|ISK|JPY|KMF|KRW|PYG|RWF|UGX|UYI|VND|VUV|XAF|XOF|XPF)$/
         .test(code) ? 0
@@ -1292,8 +1318,10 @@ function installReplayEnvironment(configuration) {
     };
   class BoundedNumberFormat {
     constructor(locales, options = {}) {
-      this.locale = localeTag(Array.isArray(locales) ? locales[0] : locales);
+      const [locale, data] = resolveLocale(locales);
+      this.locale = locale;
       options = options === undefined ? {} : Object(options);
+      if (data !== "en-US") this._native = new nativeIntl.NumberFormat(data, options);
       const r = (this.resolved = {});
       r.style = choice(options, "style",
         ["decimal", "percent", "currency", "unit"], "decimal");
@@ -1377,6 +1405,7 @@ function installReplayEnvironment(configuration) {
       return plainDecimal(rounded, minimum - rounded[1]);
     }
     formatToParts(value) {
+      if (this._native) return this._native.formatToParts(value);
       const r = this.resolved,
         parts = [],
         add = (type, text) => parts.push({ type, value: text });
@@ -1509,17 +1538,18 @@ function installReplayEnvironment(configuration) {
       return result;
     }
     static supportedLocalesOf(locales) {
-      return (Array.isArray(locales) ? locales : [locales])
-        .filter((value) => value !== undefined)
-        .map(localeTag);
+      return engineLocales(locales);
     }
   }
   class BoundedPluralRules {
     constructor(locales, options = {}) {
-      this.locale = localeOf(locales);
+      const [locale, data] = resolveLocale(locales);
+      this.locale = locale;
       this.options = options || {};
+      if (data !== "en-US") this._native = new nativeIntl.PluralRules(data, this.options);
     }
     select(value) {
+      if (this._native) return this._native.select(value);
       const number = Math.abs(Number(value));
       if (this.options.type === "ordinal") {
         const mod10 = number % 10;
@@ -1534,80 +1564,24 @@ function installReplayEnvironment(configuration) {
     resolvedOptions() {
       return {
         locale: this.locale, type: this.options.type || "cardinal",
-        pluralCategories: this.options.type === "ordinal"
+        pluralCategories: this._native ? this._native.resolvedOptions().pluralCategories
+          : this.options.type === "ordinal"
           ? ["few", "one", "two", "other"] : ["one", "other"],
       };
     }
-    static supportedLocalesOf(locales) { return supportedLocales(locales); }
+    static supportedLocalesOf(locales) { return engineLocales(locales); }
   }
 
   const hostZone = "UTC",
     dateProto = Date.prototype,
     utcTime = dateProto.getTime,
-    weekdayNames = [
-      "Sunday",
-      "Monday",
-      "Tuesday",
-      "Wednesday",
-      "Thursday",
-      "Friday",
-      "Saturday",
-    ],
-    monthNames = [
-      "January",
-      "February",
-      "March",
-      "April",
-      "May",
-      "June",
-      "July",
-      "August",
-      "September",
-      "October",
-      "November",
-      "December",
-    ],
-    utcZones = /^(?:etc\/)?(?:utc|uct|gmt|gmt[+-]?0|universal|zulu|greenwich)$/i,
-    offsetZone = /^([+-])(\d{2})(?::?(\d{2}))?$/,
-    resolveZone = (value) => {
-      if (value === undefined) return hostZone;
-      const text = String(value);
-      if (utcZones.test(text)) return "UTC";
-      const offset = offsetZone.exec(text);
-      if (offset) {
-        if (Number(offset[2]) > 23 || Number(offset[3] || 0) > 59)
-          throw new RangeError("Invalid time zone specified: " + text);
-        return offset[1] + offset[2] + ":" + (offset[3] || "00");
-      }
-      if (text.toLowerCase() === hostZone.toLowerCase()) return hostZone;
-      if (!/^[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+)*$/.test(text))
-        throw new RangeError("Invalid time zone specified: " + text);
-      return text;
-    },
-    /* Minutes east of UTC for this instant in a resolved zone. A named
-       zone other than the host's has no rules here and formats as UTC. */
-    zoneOffset = (zone, time) => {
-      if (zone === hostZone) return 0;
-      const offset = offsetZone.exec(zone);
-      return offset
-        ? (offset[1] === "-" ? -1 : 1) *
-            (Number(offset[2]) * 60 + Number(offset[3]))
-        : 0;
-    },
     dateFields = ["weekday", "year", "month", "day"],
     timeFields = ["hour", "minute", "second"];
-  const boundFormats = new WeakMap(),
-    two = (value) => String(value).padStart(2, "0"),
-    named = (names, index, style) =>
-      style === "long"
-        ? names[index]
-        : style === "narrow"
-          ? names[index][0]
-          : names[index].slice(0, 3),
-    numeric = (value, style) => (style === "2-digit" ? two(value) : value);
+  const boundFormats = new WeakMap();
   class BoundedDateTimeFormat {
     constructor(locales, options = {}) {
-      this.locale = localeOf(Array.isArray(locales) ? locales[0] : locales);
+      const [locale, data] = resolveLocale(locales);
+      this.locale = locale;
       options = options || {};
       const resolved = {};
       for (const key of [
@@ -1624,132 +1598,26 @@ function installReplayEnvironment(configuration) {
         ![...dateFields, ...timeFields].some((key) => resolved[key])
       )
         resolved.year = resolved.month = resolved.day = "numeric";
-      this.hour12 =
-        options.hour12 !== undefined
-          ? !!options.hour12
-          : options.hourCycle === undefined ||
-            options.hourCycle === "h12" ||
-            options.hourCycle === "h11";
-      this.timeZone = resolveZone(options.timeZone);
+      const zone = options.timeZone === undefined ? hostZone : String(options.timeZone);
+      this._native = new nativeIntl.DateTimeFormat(data, {
+        ...resolved, timeZone: zone,
+        ...(options.hour12 === undefined ? {} : { hour12: options.hour12 }),
+        ...(options.hourCycle === undefined ? {} : { hourCycle: options.hourCycle }),
+      });
+      const shown = new nativeIntl.DateTimeFormat(data, {
+        hour: "numeric",
+        ...(options.hour12 === undefined ? {} : { hour12: options.hour12 }),
+        ...(options.hourCycle === undefined ? {} : { hourCycle: options.hourCycle }),
+      }).resolvedOptions();
+      this.hour12 = shown.hour12;
+      this.hourCycle = shown.hourCycle;
+      this.timeZone = this._native.resolvedOptions().timeZone;
       this.options = resolved;
     }
     formatToParts(value) {
-      const time = utcTime.call(
-        value === undefined
-          ? new Date()
-          : value instanceof Date
-            ? value
-            : new Date(Number(value)),
-      );
-      if (!Number.isFinite(time)) throw new RangeError("Invalid time value");
-      const offset = zoneOffset(this.timeZone, time),
-        shifted = new Date(time + offset * 60000),
-        o = this.options,
-        parts = [],
-        add = (type, value) => parts.push({ type, value: String(value) }),
-        list = (fields, separator) =>
-          fields.forEach((field, at) => {
-            if (at) add("literal", separator);
-            add(field[0], field[1]);
-          }),
-        month = shifted.getUTCMonth(),
-        hour = shifted.getUTCHours();
-      let { weekday, month: monthStyle, day, year, hour: hourStyle } = o,
-        { minute, second, timeZoneName } = o,
-        joiner = ", ";
-      if (o.dateStyle) {
-        const style = o.dateStyle;
-        weekday = style === "full" ? "long" : undefined;
-        monthStyle =
-          style === "short" ? "numeric" : style === "medium" ? "short" : "long";
-        day = "numeric";
-        year = style === "short" ? "2-digit" : "numeric";
-        if (style === "full" || style === "long") joiner = " at ";
-      }
-      if (o.timeStyle) {
-        hourStyle = minute = "numeric";
-        second = o.timeStyle === "short" ? undefined : "numeric";
-        timeZoneName =
-          o.timeStyle === "full" || o.timeStyle === "long"
-            ? "short"
-            : undefined;
-      }
-      const weekdayField = weekday && [
-          "weekday",
-          named(weekdayNames, shifted.getUTCDay(), weekday),
-        ],
-        dayField = day && ["day", numeric(shifted.getUTCDate(), day)],
-        yearValue = shifted.getUTCFullYear(),
-        yearField = year && [
-          "year",
-          year === "2-digit" ? two(yearValue % 100) : yearValue,
-        ];
-      if (monthStyle === "numeric" || monthStyle === "2-digit") {
-        /* en-US numeric dates: "Thu, 10/1/2026". */
-        if (weekdayField) list([weekdayField], ""), add("literal", ", ");
-        list(
-          [["month", numeric(month + 1, monthStyle)], dayField, yearField].filter(
-            Boolean,
-          ),
-          "/",
-        );
-      } else if (monthStyle) {
-        /* en-US textual dates: "Thursday, October 1, 2026". */
-        if (weekdayField) list([weekdayField], ""), add("literal", ", ");
-        add("month", named(monthNames, month, monthStyle));
-        if (dayField) add("literal", " "), add(dayField[0], dayField[1]);
-        if (yearField)
-          add("literal", dayField ? ", " : " "), add(yearField[0], yearField[1]);
-      } else list([weekdayField, dayField, yearField].filter(Boolean), " ");
-      if (hourStyle || minute || second) {
-        if (parts.length) add("literal", joiner);
-        const shown = this.hour12 ? hour % 12 || 12 : hour,
-          paired = (style, other) => (other ? "2-digit" : style);
-        list(
-          [
-            hourStyle && [
-              "hour",
-              numeric(
-                shown,
-                !this.hour12 && (minute || second) ? "2-digit" : hourStyle,
-              ),
-            ],
-            minute && [
-              "minute",
-              numeric(
-                shifted.getUTCMinutes(),
-                paired(minute, hourStyle || second),
-              ),
-            ],
-            second && [
-              "second",
-              numeric(
-                shifted.getUTCSeconds(),
-                paired(second, hourStyle || minute),
-              ),
-            ],
-          ].filter(Boolean),
-          ":",
-        );
-        if (hourStyle && this.hour12)
-          add("literal", " "), add("dayPeriod", hour < 12 ? "AM" : "PM");
-      }
-      if (timeZoneName) {
-        if (parts.length) add("literal", " ");
-        const magnitude = Math.abs(offset);
-        add(
-          "timeZoneName",
-          this.timeZone === "UTC"
-            ? "UTC"
-            : "GMT" +
-                (offset === 0
-                  ? ""
-                  : (offset < 0 ? "-" : "+") +
-                    Math.floor(magnitude / 60) +
-                    (magnitude % 60 ? ":" + two(magnitude % 60) : "")),
-        );
-      }
-      return parts;
+      const time = utcTime.call(value === undefined ? new Date()
+        : value instanceof Date ? value : new Date(Number(value)));
+      return this._native.formatToParts(time);
     }
     /* ECMA-402: format is an accessor returning a function bound to this
        formatter, so `dates.map(formatter.format)` works. */
@@ -1773,14 +1641,14 @@ function installReplayEnvironment(configuration) {
         },
         o = this.options;
       if (o.hour !== undefined || o.timeStyle !== undefined) {
-        result.hourCycle = this.hour12 ? "h12" : "h23";
+        result.hourCycle = this.hourCycle;
         result.hour12 = this.hour12;
       }
       for (const key in o) result[key] = o[key];
       return result;
     }
     static supportedLocalesOf(locales) {
-      return BoundedNumberFormat.supportedLocalesOf(locales);
+      return engineLocales(locales);
     }
   }
   class BoundedCollator {
@@ -2050,7 +1918,9 @@ function installReplayEnvironment(configuration) {
     DisplayNames: constructOnly("DisplayNames", BoundedDisplayNames),
     Segmenter: constructOnly("Segmenter", BoundedSegmenter),
     getCanonicalLocales: nativeShape(function getCanonicalLocales(locales) {
-      return supportedLocales(locales);
+      return (Array.isArray(locales) ? locales : [locales])
+        .filter((value) => value !== undefined)
+        .map((value) => String(new BoundedLocale(value)));
     }),
   };
   /* Number and BigInt toLocaleString and Date's toLocale*String with

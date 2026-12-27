@@ -449,19 +449,6 @@ static bool restored_code_heap(const App *app, BrowserSession *session,
     return okay;
 }
 
-static size_t directory_entries(const char *directory)
-{
-    DIR *dir = opendir(directory);
-    if (dir == NULL) return 0;
-    size_t count = 0;
-    struct dirent *entry;
-    while ((entry = readdir(dir)) != NULL)
-        if (strcmp(entry->d_name, ".") != 0 && strcmp(entry->d_name, "..") != 0)
-            count++;
-    closedir(dir);
-    return count;
-}
-
 static const char page_html[] =
     "<!doctype html><title>Big game</title>"
     "<link rel=manifest href=manifest.webmanifest>"

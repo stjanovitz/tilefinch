@@ -220,14 +220,16 @@ bool psp_app_heavy_poll(PspApp *app)
                            PSP_HEAVY_STATUS_FRAMES);
         return true;
     }
-    /* The page's scripts ran out of memory and wiped it; the engine put the
-       server's page back and stopped them. Its realm is gone, so this comes
-       before the heavy state. */
+    /* A readable page can stay in normal view with its scripts stopped,
+       whether or not the engine had to restore the server's body. */
     if (!interactive->heavy_rescue_shown
-        && tilefinch_view_script_event(app->browser->view, TILEFINCH_SCRIPT_RESCUED)) {
+        && (interactive->script_memory_noted
+            || tilefinch_view_script_event(app->browser->view, TILEFINCH_SCRIPT_RESCUED))) {
         interactive->heavy_rescue_shown = true;
-        TF_PROBE(psp_app_heavy_memory_rescue((int) ui->screen));
-        if (ui->screen == PSP_UI_SCREEN_PAGE) {
+        if (tilefinch_view_script_event(app->browser->view, TILEFINCH_SCRIPT_RESCUED)) {
+            TF_PROBE(psp_app_heavy_memory_rescue((int) ui->screen));
+        }
+        if (ui->screen == PSP_UI_SCREEN_PAGE && !ui->basic_mode && !ui->reader_mode) {
             psp_ui_show_status(ui, "PAGE SCRIPTS STOPPED: NOT ENOUGH MEMORY",
                                PSP_HEAVY_STATUS_FRAMES);
             return true;

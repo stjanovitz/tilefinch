@@ -270,13 +270,15 @@
       };
     /* Pages repeat one selector in a row (a loop of matches() calls),
        so the last valid one skips the native check. */
-    let lastValidSelector = "*";
+    let lastValidSelector = "*", lastNormalSelector = "*";
     __tilefinchRealmGlobal.__tilefinchAssertSelector = (value) => {
       value = String(value);
-      if (value === lastValidSelector) return value;
-      if (!selectorSyntaxNative(value, true))
+      if (value === lastValidSelector) return lastNormalSelector;
+      const normal = selectorSyntaxNative(value, true);
+      if (!normal)
         throw new DOMException("Invalid selector", "SyntaxError");
-      return (lastValidSelector = value);
+      lastValidSelector = value;
+      return (lastNormalSelector = normal === true ? value : normal);
     };
     const documentQuery = Document.prototype.querySelector,
       documentQueryAll = Document.prototype.querySelectorAll,
@@ -346,7 +348,7 @@
             String(element.localName || ""),
           )
         )
-          return !element.checkValidity();
+          return element.willValidate && !element.validity.valid;
         if (/^(?:fieldset|form)$/.test(String(element.localName || "")))
           return trustedArrayFrom(element.querySelectorAll("*")).some((control) => {
             const custom =
@@ -362,7 +364,7 @@
                 String(control.localName || ""),
               ) &&
               typeof control.checkValidity === "function" &&
-              !control.checkValidity()
+              control.willValidate && !control.validity.valid
             );
           });
         return false;
@@ -388,11 +390,13 @@
         if (trimmed === ":valid") {
           const internals =
             domShared.elementInternalsFor?.(element);
+          /* A control no constraint applies to is neither. */
           return (
-              !!internals ||
-              /^(?:button|fieldset|form|input|select|textarea)$/.test(
+              internals ? internals.willValidate :
+              /^(?:button|input|select|textarea)$/.test(
                 String(element.localName || ""),
-              )
+              ) ? element.willValidate :
+              /^(?:fieldset|form)$/.test(String(element.localName || ""))
             ) && !invalidElement(element);
         }
         if (trimmed === ":disabled") {
@@ -765,16 +769,19 @@
       },
     }, "sheet"));
   }
-  __tilefinchRealmGlobal.__tilefinchRefreshNamedProperties = () => {
+  const refreshNamedProperties = () => {
     const names = __tilefinchNamedElementIds();
     for (let index = 0; index < names.length; index++)
       __tilefinchRealmGlobal.__tilefinchExposeNamedProperty(names[index]);
     /* Parser-inserted frames: their indices and target names. */
     __tilefinchRealmGlobal.__tilefinchChildNavigablesChanged?.(null);
   };
-  __tilefinchRealmGlobal.__tilefinchRefreshNamedProperties();
-  const urlSearchParamLimit = 8192,
-    /* Web IDL USVString: lone surrogates become U+FFFD, pairs are kept.
+  refreshNamedProperties();
+  __tilefinchRealmGlobal.__tilefinchRefreshNamedProperties = () => {
+    domShared.adoptDeclaredShadows();
+    refreshNamedProperties();
+  };
+  const /* Web IDL USVString: lone surrogates become U+FFFD, pairs are kept.
        The intrinsic scans natively and returns a well-formed (or 8-bit)
        string unchanged. */
     tilefinchUSVString = (value) => trustedStringToWellFormed(String(value)),
@@ -854,11 +861,11 @@
     },
     decodeURLParam = (value) => {
       const text = tilefinchUSVString(value).replace(/\+/g, " ");
-      /* Unescaped ASCII is already its decoded UTF-8 representation. Keep
-         the byte ceiling exact; non-ASCII and percent escapes use the
-         bounded decoder below, including malformed UTF-8 replacement. */
-      if (text.length <= 256 * 1024 && !/[%\x80-\uffff]/.test(text))
-        return text;
+      /* Unescaped ASCII is its own decoding, and well-formed UTF-8 has the
+         language's. What is left keeps a byte bound: it is decoded by
+         hand, with replacement characters. */
+      if (!/[%\x80-\uffff]/.test(text)) return text;
+      try { return decodeURIComponent(text); } catch (_) {}
       const bytes = [];
       for (let index = 0; index < text.length;) {
         const firstHex = text.charCodeAt(index) === 0x25 && index + 2 < text.length
@@ -887,21 +894,28 @@
       }
       return decodeURLParamBytes(bytes);
     },
-    urlParamIterator = (owner, kind) => {
-      let index = 0;
-      return {
-        next() {
-          if (index >= owner.items.length) return { done: true, value: undefined };
-          const pair = owner.items[index++];
-          return {
-            done: false,
-            value: kind === 0 ? [pair[0], pair[1]]
-              : kind === 1 ? pair[0] : pair[1],
-          };
-        },
-        [Symbol.iterator]() { return this; },
-      };
+    URLParamIterator = class {
+      #items;
+      #kind;
+      #index = 0;
+      constructor(owner, kind) {
+        this.#items = owner;
+        this.#kind = kind;
+      }
+      next() {
+        const pair = this.#items.items[this.#index];
+        if (!pair) return { done: true, value: undefined };
+        this.#index++;
+        return { done: false,
+          value: this.#kind === 0 ? [pair[0], pair[1]] : pair[this.#kind - 1] };
+      }
     };
+  delete URLParamIterator.prototype.constructor;
+  Object.setPrototypeOf(URLParamIterator.prototype,
+    Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]())));
+  Object.defineProperty(URLParamIterator.prototype, Symbol.toStringTag, {
+    configurable: true, value: "URLSearchParams Iterator",
+  });
   /* application/x-www-form-urlencoded serialization of one pair. */
   const urlParamEncode = (value) => {
       value = encodeURIComponent(tilefinchUSVString(value));
@@ -916,9 +930,9 @@
      report. */
   const paramSteps = { __proto__: null };
   const TilefinchURLSearchParams = class URLSearchParams {
-    constructor(query = "", changed = null) {
+    constructor(query = "") {
       this.items = [];
-      this.changed = changed;
+      this.changed = null;
       /* The serialized list while it is known (append extends it), so a
          URL's searchParams.append costs one pair, not the whole query. */
       this._text = null;
@@ -959,7 +973,8 @@
       }
     }
     _append(key, value) {
-      if (this.items.length >= urlSearchParamLimit)
+      const count = this.items.length;
+      if (count >= 8192 && !(count & 1023) && !domShared.mayGrow(count))
         throw new RangeError("URLSearchParams entry limit exceeded");
       this.items.push([key, value]);
     }
@@ -1043,13 +1058,13 @@
       }
     }
     entries() {
-      return urlParamIterator(this, 0);
+      return new URLParamIterator(this, 0);
     }
     keys() {
-      return urlParamIterator(this, 1);
+      return new URLParamIterator(this, 1);
     }
     values() {
-      return urlParamIterator(this, 2);
+      return new URLParamIterator(this, 2);
     }
     [Symbol.iterator]() {
       return this.entries();
@@ -1068,363 +1083,109 @@
         .map((pair) => urlParamPair(pair[0], pair[1])).join("&"));
     }
   };
-  /* The URL Standard's first steps: strip leading and trailing C0
-     controls and spaces, and remove every tab and newline. */
-  const tilefinchURLTrim = (value) => {
-      let text = tilefinchUSVString(value), start = 0, end = text.length;
-      while (start < end && text.charCodeAt(start) <= 32) start++;
-      while (end > start && text.charCodeAt(end - 1) <= 32) end--;
-      if (start > 0 || end < text.length) text = text.slice(start, end);
-      return text.indexOf("\t") < 0 && text.indexOf("\n") < 0 &&
-        text.indexOf("\r") < 0 ? text : text.replace(/[\t\n\r]/g, "");
-    },
-    tilefinchURLEncode = (value, pattern) =>
-      value.replace(pattern, (char) => encodeURIComponent(char)),
-    tilefinchURLInput = (value) =>
-      tilefinchURLEncode(tilefinchURLTrim(value), /[^\x21-\x7e]/gu),
-    /* ws and wss resolve as http and https, and a backslash before the
-       query is a slash, as in every special URL. */
-    tilefinchURLAsHTTP = (text) => {
-      if ((text.charCodeAt(0) | 32) === 119)
-        text = text.replace(/^ws(s?):/i, "http$1:");
-      return text.indexOf("\\") < 0 ? text :
-        text.replace(/^[^?#]*/, (head) => head.replace(/\\/g, "/"));
-    },
-    tilefinchURLScheme = (text) => {
-      const match = /^([A-Za-z][A-Za-z0-9+.-]*):/.exec(text);
-      return match ? match[1].toLowerCase() : "";
-    },
-    /* Schemes the URL Standard calls special; ws and wss resolve as http
-       and https, whose host and default port rules they share. ftp and
-       file are not represented here. */
-    tilefinchURLSpecial = Object.assign(Object.create(null), {
-      http: "80", https: "443", ws: "80", wss: "443", ftp: "21", file: "",
-    });
-  const tilefinchURLPath = (value) => {
-    value = tilefinchUSVString(value);
-    if (!value.startsWith("/")) value = "/" + value;
-    return value.replace(/[^\x21-\x7e]|[?#]/gu,
-      (char) => encodeURIComponent(char));
-  },
-    tilefinchURLHash = (value) => {
-      value = tilefinchUSVString(value);
-      if (!value) return "";
-      if (value[0] === "#") value = value.slice(1);
-      return "#" + value.replace(/[^\x21-\x7e]/gu,
-        (char) => encodeURIComponent(char));
-    };
-  const tilefinchURLSearch = (value) => {
-    value = tilefinchUSVString(value);
-    if (!value) return "";
-    if (value[0] === "?") value = value.slice(1);
-    return "?" + value.replace(
-      /[^\x21-\x7e]|[ #]/gu, (char) => encodeURIComponent(char));
-  };
-  const urlSteps = { __proto__: null };
+  /* __tilefinchParseURL(input, base) runs the URL Standard's parser: null,
+     or the serialization and the offsets its parts end at, as URL below
+     names them. With a part's number it replaces that part of a URL. */
+  const parseURLText = __tilefinchRealmGlobal.__tilefinchParseURL,
+    urlSteps = { __proto__: null };
   const TilefinchURL = class URL {
     /* Defined, not assigned, so an author setter on Object.prototype
        cannot capture a URL's parts; the browser reads location, origins
        and referrers from these fields, never the replaceable getters. */
     _href = "";
     _protocol = "";
-    _host = "";
-    _hostname = "";
-    _port = "";
-    _pathname = "";
-    _search = "";
-    _hash = "";
     _origin = "null";
-    _prefix = "";
-    _opaque = false;
+    _parts = null;
     _searchParams = null;
     constructor(input, base = undefined) {
-      const raw = tilefinchURLTrim(input),
-        scheme = tilefinchURLScheme(raw);
-      /* A base passed by script must itself be an absolute URL. A
-         non-special one (data:, mailto:, about:blank, blob:, x:/) is
-         parsed here; special ones go to the native resolver below. */
-      let baseURL = null, baseRaw = "", baseScheme = "";
-      if (base !== undefined) {
-        baseRaw = tilefinchURLTrim(base);
-        baseScheme = tilefinchURLScheme(baseRaw);
-        if (!baseScheme) throw new TypeError("Invalid URL");
-        if (!(baseScheme in tilefinchURLSpecial))
-          baseURL = new TilefinchURL(baseRaw);
-      }
-      if (scheme === "blob" || (scheme && !(scheme in tilefinchURLSpecial))) {
-        urlSteps.set.call(this, scheme === "blob" ? tilefinchURLInput(raw) : raw);
-        return;
-      }
-      if (baseURL && !scheme) {
-        /* An opaque path takes only a fragment as relative input. */
-        if (raw[0] !== "#" && baseURL._opaque)
-          throw new TypeError("Invalid URL");
-        urlSteps.set.call(this, raw[0] === "#"
-          ? baseURL._prefix + baseURL._pathname + baseURL._search + raw
-          : urlSteps.resolve.call(baseURL, raw));
-        return;
-      }
-      /* http(s), ws(s), and relative input against a special base or the
-         document's own URL, which keeps its fallback (a fixture file path
-         or an about:blank document still resolves relative input). */
-      const own = base === undefined,
-        target = scheme || baseScheme,
-        resolved = target !== "ftp" && target !== "file" &&
-          __tilefinchResolveURL(
-            tilefinchURLAsHTTP(tilefinchURLEncode(raw, /[^\x21-\x7e]/gu)),
-            own
-              ? __tilefinchRealmGlobal.__tilefinchLocationHref ||
-                "https://example.invalid/"
-              : tilefinchURLAsHTTP(
-                  tilefinchURLEncode(baseRaw, /[^\x21-\x7e]/gu)), own);
-      if (!resolved) throw new TypeError("Invalid URL");
-      urlSteps.setSpecial.call(this, target === "ws" || target === "wss"
-        ? target + resolved.slice(resolved.indexOf(":"))
-        : resolved);
+      const parts = parseURLText(tilefinchUSVString(input),
+        base === undefined ? base : tilefinchUSVString(base));
+      if (!parts) throw new TypeError("Invalid URL");
+      urlSteps.set.call(this, parts);
     }
-    _setSearchParams(search) {
-      if (this._searchParams) paramSteps.replace.call(this._searchParams, search);
-      else
-        /* A list change rewrites only the query: its serialization is
-           already percent-encoded, so neither the search setter's encoding
-           nor its re-parse of the list is needed. */
-        this._searchParams = new TilefinchURLSearchParams(search, (value) => {
-          const query = value ? "?" + value : "";
-          this._search = query;
-          if (this._href)
-            this._href = this._prefix + this._pathname + query + this._hash;
-        });
-    }
-    _setBlob(href) {
-      const parsed = String(href).match(/^blob:([^?#]+)(\?[^#]*)?(#.*)?$/i);
-      if (!parsed) throw new TypeError("Invalid URL");
-      const pathname = parsed[1],
-        search = parsed[2] || "",
-        hash = parsed[3] || "";
-      let origin = "null";
-      try {
-        const embedded = new TilefinchURL(pathname);
-        if (embedded._protocol === "http:" || embedded._protocol === "https:")
-          origin = embedded._origin;
-      } catch (_) {}
-      this._protocol = "blob:";
-      this._hostname = "";
-      this._port = "";
-      this._host = "";
-      this._pathname = pathname;
-      this._search = search;
-      this._hash = hash;
-      this._origin = origin;
-      this._prefix = "blob:";
-      this._opaque = true;
-      this._href = "blob:" + pathname + search + hash;
-      urlSteps.setSearchParams.call(this, search);
-    }
-    /* A URL whose scheme is not special, by the URL Standard's rules: an
-       optional //host[:port] (an opaque host; userinfo is refused, as
-       everywhere in Tilefinch), then either a hierarchical path, whose dot
-       segments are removed, or an opaque path such as mailto:'s. */
-    _setNonSpecial(text) {
-      const parsed =
-          /^([A-Za-z][A-Za-z0-9+.-]*:)(?:\/\/([^\/?#]*))?([^?#]*)(\?[^#]*)?(#[\s\S]*)?$/
-            .exec(text),
-        authority = parsed ? parsed[2] : undefined,
-        hostPort = authority === undefined ? null :
-          /^([^\x00\t\n\r #\/:<>?@\[\\\]^|]*)(?::([0-9]*))?$/.exec(authority);
-      if (!parsed || (authority !== undefined &&
-          (!hostPort || Number(hostPort[2]) > 65535)))
-        throw new TypeError("Invalid URL");
-      const encode = (value) => tilefinchURLEncode(value, /[^\x21-\x7e]/gu),
-        hostname = hostPort ? encode(hostPort[1]) : "",
-        port = hostPort && hostPort[2] ? String(Number(hostPort[2])) : "",
-        host = hostname + (port ? ":" + port : ""),
-        search = parsed[4] && parsed[4] !== "?" ? encode(parsed[4]) : "",
-        hash = parsed[5] && parsed[5] !== "#" ? encode(parsed[5]) : "";
-      let path = parsed[3];
-      this._opaque = authority === undefined && path[0] !== "/";
-      if (this._opaque) {
-        /* Spaces stay, except one just before the query or fragment. */
-        if (parsed[4] || parsed[5]) path = path.replace(/ $/, "%20");
-        path = tilefinchURLEncode(path, /[^\x20-\x7e]/gu);
-      } else {
-        const segments = encode(path).split("/"), kept = [];
-        for (let at = 1; at < segments.length; at++) {
-          const segment = segments[at].toLowerCase(),
-            last = at === segments.length - 1;
-          if (/^(?:\.|%2e){2}$/.test(segment)) kept.pop();
-          if (/^(?:\.|%2e){1,2}$/.test(segment)) {
-            if (last) kept.push("");
-          } else kept.push(segments[at]);
-        }
-        path = segments.length > 1 ? "/" + kept.join("/") : "";
-      }
-      this._protocol = parsed[1].toLowerCase();
-      this._hostname = hostname;
-      this._port = port;
-      this._host = host;
-      this._pathname = path;
-      this._search = search;
-      this._hash = hash;
-      this._origin = "null";
-      this._prefix = this._protocol + (authority === undefined ? "" : "//" + host);
-      this._href = this._prefix + path + search + hash;
-      urlSteps.setSearchParams.call(this, search);
-    }
-    /* Relative, non-fragment input against this hierarchical non-special
-       URL, as an absolute URL for _setNonSpecial. */
-    _resolve(input) {
-      if (!input) return this._prefix + this._pathname + this._search;
-      if (input.startsWith("//")) return this._protocol + input;
-      if (input[0] === "?") return this._prefix + this._pathname + input;
-      return this._prefix + (input[0] === "/" ? "" :
-        this._pathname.replace(/[^\/]*$/, "") || "/") + input;
-    }
-    _set(href) {
-      href = String(href);
-      const scheme = tilefinchURLScheme(href);
-      if (scheme === "blob") {
-        urlSteps.setBlob.call(this, href);
-        return;
-      }
-      if (!(scheme in tilefinchURLSpecial)) urlSteps.setNonSpecial.call(this, href);
-      else urlSteps.setSpecial.call(this, href);
-    }
-    _setSpecial(href) {
-      const parsed = href.match(
-        /^([^:]+:)\/\/(\[[^\]\/?#]*\]|[^\/?#:]+)(?::([0-9]+))?([^?#]*)(\?[^#]*)?(#.*)?$/,
-      );
-      if (!parsed) throw new TypeError("Invalid URL");
-      const serialize = (value) =>
-        String(value || "").replace(/[^\x21-\x7e]/gu, (char) =>
-          encodeURIComponent(char),
-        ),
-        protocol = parsed[1],
-        hostname = parsed[2],
-        port = parsed[3] || "",
-        host = hostname + (port ? ":" + port : ""),
-        pathname = serialize(parsed[4]) || "/",
-        search = serialize(parsed[5]),
-        hash = serialize(parsed[6]),
-        origin = protocol + "//" + host;
+    _set(parts) {
+      const href = parts[0], protocol = href.slice(0, parts[1]);
+      /* First, since a list that finds no memory refuses the change. */
+      if (this._searchParams)
+        paramSteps.replace.call(this._searchParams,
+          href.slice(parts[6], parts[7]));
+      this._parts = parts;
+      this._href = href;
       this._protocol = protocol;
-      this._hostname = hostname;
-      this._port = port;
-      this._host = host;
-      this._pathname = pathname;
-      this._search = search;
-      this._hash = hash;
-      this._origin = origin;
-      this._prefix = origin;
-      this._opaque = false;
-      this._href = origin + pathname + search + hash;
-      urlSteps.setSearchParams.call(this, search);
+      this._origin = "null";
+      if (protocol === "blob:") {
+        const inner = parseURLText(href.slice(parts[5], parts[6]));
+        if (inner && /^https?:/.test(inner[0]))
+          this._origin = originOfURL(inner);
+      } else if (parts[8] && protocol !== "file:")
+        this._origin = originOfURL(parts);
     }
-    _setCandidate(value) {
-      try {
-        const next = new TilefinchURL(value, this._href);
-        urlSteps.set.call(this, next._href);
-        return true;
-      } catch (_) {
-        return false;
-      }
+    _replacePart(part, value) {
+      value = tilefinchUSVString(value);
+      if (part !== 1 && part !== 2) value = value.replace(/[\t\n\r]+/g, "");
+      const parts = parseURLText(this._href, value, part);
+      if (parts) urlSteps.set.call(this, parts);
     }
-    get href() {
-      return this._href;
-    }
+    get href() { return this._href; }
     set href(value) {
-      const input = tilefinchURLTrim(value);
-      if (!tilefinchURLScheme(input)) throw new TypeError("Invalid URL");
-      const next = new TilefinchURL(input);
-      urlSteps.set.call(this, next._href);
+      const parts = parseURLText(tilefinchUSVString(value));
+      if (!parts) throw new TypeError("Invalid URL");
+      urlSteps.set.call(this, parts);
     }
     get protocol() { return this._protocol; }
-    set protocol(value) {
-      if (this._protocol === "blob:") return;
-      const scheme = tilefinchURLScheme(tilefinchUSVString(value) + ":");
-      /* A URL never changes between a special and a non-special scheme. */
-      if (scheme && (scheme in tilefinchURLSpecial) ===
-          (this._protocol.slice(0, -1) in tilefinchURLSpecial))
-        urlSteps.setCandidate.call(this, 
-          scheme + ":" + this._href.slice(this._protocol.length));
+    set protocol(value) { urlSteps.replacePart.call(this, 0, value); }
+    get username() { return urlPart(this, 1, 2).slice(2); }
+    set username(value) { urlSteps.replacePart.call(this, 1, value); }
+    get password() { return urlPart(this, 2, 3).slice(1, -1); }
+    set password(value) { urlSteps.replacePart.call(this, 2, value); }
+    get host() { return hostOfURL(this._parts); }
+    set host(value) { urlSteps.replacePart.call(this, 3, value); }
+    get hostname() { return urlPart(this, 3, 4); }
+    set hostname(value) { urlSteps.replacePart.call(this, 4, value); }
+    get port() { return hostOfURL(this._parts).slice(urlPart(this, 3, 4).length + 1); }
+    set port(value) { urlSteps.replacePart.call(this, 5, value); }
+    get pathname() { return urlPart(this, 5, 6); }
+    set pathname(value) { urlSteps.replacePart.call(this, 6, value); }
+    get search() {
+      const search = urlPart(this, 6, 7);
+      return search === "?" ? "" : search;
     }
-    get hostname() { return this._hostname; }
-    set hostname(value) {
-      if (this._opaque) return;
-      value = tilefinchUSVString(value);
-      if (!value || /[\s\/?#@]/.test(value)) return;
-      urlSteps.setCandidate.call(this, this._protocol + "//" + value +
-        (this._port ? ":" + this._port : "") + this._pathname +
-        this._search + this._hash);
+    set search(value) { urlSteps.replacePart.call(this, 7, value); }
+    get hash() {
+      const hash = this._href.slice(this._parts[7]);
+      return hash === "#" ? "" : hash;
     }
-    get port() { return this._port; }
-    set port(value) {
-      if (this._opaque) return;
-      value = tilefinchUSVString(value);
-      if (value && (!/^[0-9]+$/.test(value) || Number(value) > 65535)) return;
-      if (value === tilefinchURLSpecial[this._protocol.slice(0, -1)])
-        value = "";
-      urlSteps.setCandidate.call(this, this._protocol + "//" + this._hostname +
-        (value ? ":" + value : "") + this._pathname +
-        this._search + this._hash);
-    }
-    get host() { return this._host; }
-    set host(value) {
-      if (this._opaque) return;
-      value = tilefinchUSVString(value);
-      if (!value || /[\s\/?#@]/.test(value)) return;
-      const colon = value.indexOf(":", value.startsWith("[")
-        ? value.indexOf("]") + 1 : 0);
-      if (colon === value.length - 1) value = value.slice(0, -1);
-      if ((colon < 0 || colon === value.length) && this._port)
-        value += ":" + this._port;
-      urlSteps.setCandidate.call(this, this._protocol + "//" + value + this._pathname +
-        this._search + this._hash);
-    }
-    get pathname() { return this._pathname; }
-    set pathname(value) {
-      if (this._opaque) return;
-      urlSteps.setCandidate.call(this, this._prefix + tilefinchURLPath(value) +
-        this._search + this._hash);
-    }
-    get hash() { return this._hash || ""; }
-    set hash(value) {
-      const hash = tilefinchURLHash(value);
-      this._hash = hash;
-      if (this._href)
-        this._href = this._prefix + this._pathname + this._search + hash;
-    }
+    set hash(value) { urlSteps.replacePart.call(this, 8, value); }
     get origin() { return this._origin; }
-    /* Tilefinch's URL layer refuses userinfo outright (src/url.c), so no URL
-       it represents carries credentials: both read as empty and, as for a
-       URL that cannot have credentials, setting them changes nothing. */
-    get username() { return ""; }
-    set username(value) { tilefinchUSVString(value); }
-    get password() { return ""; }
-    set password(value) { tilefinchUSVString(value); }
     get searchParams() {
+      if (!this._searchParams) {
+        const list = this._searchParams =
+          new TilefinchURLSearchParams(urlPart(this, 6, 7));
+        /* A list change rewrites only the query: its serialization is
+           already percent-encoded. */
+        list.changed = (value) => {
+          const parts = this._parts, href = this._href, at = parts[6],
+            query = value ? "?" + value : "";
+          this._href = parts[0] = href.slice(0, at) + query +
+            href.slice(parts[7]);
+          parts[7] = at + query.length;
+        };
+      }
       return this._searchParams;
     }
-    get search() {
-      return this._search || "";
-    }
-    set search(value) {
-      const search = tilefinchURLSearch(value);
-      if (this._searchParams) paramSteps.replace.call(this._searchParams, search);
-      this._search = search;
-      if (this._href)
-        this._href = this._prefix + this._pathname + search + this._hash;
-    }
-    toString() {
-      return this._href;
-    }
-    toJSON() {
-      return this._href;
-    }
+    toString() { return this._href; }
+    toJSON() { return this._href; }
   };
+  const urlPart = (url, from, to) =>
+      url._href.slice(url._parts[from], url._parts[to]),
+    /* host:port. A path that starts "//" and has no host follows "/.". */
+    hostOfURL = (parts) => parts[4] > parts[1]
+      ? parts[0].slice(parts[3], parts[5]) : "",
+    originOfURL = (parts) =>
+      parts[0].slice(0, parts[1]) + "//" + hostOfURL(parts);
   /* The parser's own steps are not members of the interface: they leave
      the page-visible prototype for this private table. */
-  for (const name of ["setSearchParams", "resolve", "setCandidate",
-      "setSpecial", "setBlob", "setNonSpecial", "set"]) {
+  for (const name of ["set", "replacePart"]) {
     urlSteps[name] = TilefinchURL.prototype["_" + name];
     delete TilefinchURL.prototype["_" + name];
   }
@@ -1433,19 +1194,7 @@
       TilefinchURLSearchParams.prototype[name];
     delete TilefinchURLSearchParams.prototype[name];
   }
-  for (const key of Reflect.ownKeys(TilefinchURL.prototype))
-    if (typeof key === "string" && key[0] === "_")
-      Object.defineProperty(TilefinchURL.prototype, key, {
-        configurable: false, enumerable: false, writable: false,
-      });
-  /* URL.parse and URL.canParse follow the URL Standard: without a base, a
-     relative input fails. (The constructor still resolves such input
-     against the document URL, as it always has here.) */
   const parseURL = (url, base) => {
-    if (base === undefined) {
-      const text = tilefinchUSVString(url).replace(/^[\x00-\x20]+/, "");
-      if (!/^[A-Za-z][A-Za-z0-9+.-]*:/.test(text)) return null;
-    } else if (parseURL(base) === null) return null;
     try {
       return new TilefinchURL(url, base);
     } catch (_) {
@@ -1541,10 +1290,9 @@
       }
     };
   if (__tilefinchRealmGlobal.TextDecoder === undefined) {
-    /* Matches js_rt_utf8_decode_valid() and the buffered fetch/XHR response
-       ceiling. Keeping one bound lets admitted complete responses use the
-       native validation/string-construction path instead of an O(n) series
-       of interpreted string appends. */
+    /* Bounds the legacy encodings and malformed UTF-8, which is decoded
+       here one byte at a time. js_rt_utf8_decode_valid() bounds the rest by
+       what fetch() admits. */
     const textDecoderMaximumBytes = 1024 * 1024;
     /* Length of a trailing UTF-8 sequence that is a valid prefix still
        missing bytes (0 when the input ends on a boundary or the tail is
@@ -1607,17 +1355,15 @@
         }
         const hadPending = this._pending.length !== 0;
         if (hadPending) {
-          if (this._pending.length + bytes.length > textDecoderMaximumBytes)
-            throw new RangeError("decoded input exceeds bounded size");
           const joined = new Uint8Array(this._pending.length + bytes.length);
           joined.set(this._pending);
           joined.set(bytes, this._pending.length);
           bytes = joined;
         }
         this._pending = new Uint8Array();
-        if (bytes.length > textDecoderMaximumBytes)
-          throw new RangeError("decoded input exceeds bounded size");
         if (this._encodingKind > 1) {
+          if (bytes.length > textDecoderMaximumBytes)
+            throw new RangeError("decoded input exceeds bounded size");
           /* UTF-16: strip a leading BOM here, carry an odd byte or a final
              high surrogate while streaming, and decode the rest natively. */
           const big = this._encodingKind === 3;
@@ -1673,6 +1419,8 @@
             return decoded;
           }
         }
+        if (!this.fatal && bytes.length > textDecoderMaximumBytes)
+          throw new RangeError("decoded input exceeds bounded size");
         let out = "",
           i = 0;
         const invalid = () => {
@@ -2154,9 +1902,10 @@
       for (const child of document.querySelectorAll(selector))
         if (!form.contains(child) && parserFormOwner(child) === form)
           outside = append(child) || outside;
-    if (!fieldsetOwner && form.id)
+    const formId = fieldsetOwner ? "" : form.getAttribute("id");
+    if (formId)
       for (const child of document.querySelectorAll("[form]"))
-        if (!form.contains(child) && child.getAttribute("form") === form.id)
+        if (!form.contains(child) && child.getAttribute("form") === formId)
           outside = append(child) || outside;
     if (outside)
       values.sort((left, right) => {
@@ -2220,10 +1969,9 @@
   });
   /* DOM0 form access (form.user.value, form[0]): a named-properties object
      between HTMLFormElement.prototype and HTMLElement.prototype, like a
-     browser's. It answers only keys nothing above it defines, so a control
-     named "action" or "submit" never hides the form's own member from the
-     page or from the browser's code (a browser lets it). Lookups of members
-     further down pay one trap. */
+     browser's. It answers only keys nothing above it defines: a control
+     hides the few members listed below, and one named "submit" never hides
+     the method. Lookups of members further down pay one trap. */
   {
     const below = Object.getPrototypeOf(HTMLFormElement.prototype),
       target = Object.create(below);
@@ -2245,6 +1993,15 @@
         }
       },
     }));
+    /* A select's options are its numbered members. */
+    const selectBelow = Object.getPrototypeOf(HTMLSelectElement.prototype);
+    Object.setPrototypeOf(HTMLSelectElement.prototype,
+      new Proxy(Object.create(selectBelow), {
+        get: (object, key, receiver) =>
+          typeof key === "string" && key >= "0" && key < ":" && /^\d+$/.test(key) &&
+          receiver instanceof HTMLSelectElement
+            ? receiver.options[key] : Reflect.get(object, key, receiver),
+      }));
   }
   /* The form owner's scope for an inline event handler of one of its
      controls (dom.js): HTMLFormElement's named properties (listed controls by
@@ -2273,11 +2030,14 @@
       set: (target, key, value) => Reflect.set(target, key, value, target),
     });
   };
+  HTMLFormElement.prototype[Symbol.iterator] = function values() {
+    return this.elements[Symbol.iterator]();
+  };
   Object.defineProperties(HTMLFieldSetElement.prototype, {
     elements: {
       configurable: true,
       get() {
-        return cachedFormControls(this);
+        return formCollections().publishedFormControls(this);
       },
     },
     form: {
@@ -2481,7 +2241,16 @@
       for (const peer of selectionOf(select).options)
         if (peer !== option && rawOptionSelected(peer)) markOptionSelected(peer, false);
     markOptionSelected(option, selected);
-    if (select instanceof HTMLSelectElement) syncSelectedContent(select);
+    if (!(select instanceof HTMLSelectElement)) return;
+    /* A drop-down always shows one of its enabled options. */
+    if (!selected && !select.multiple &&
+        !(parseInt(select.getAttribute("size"), 10) > 1)) {
+      const { options } = selectionOf(select);
+      const first = options.some(rawOptionSelected) ? null
+        : options.find((peer) => !optionDisabledForSelection(peer));
+      if (first) markOptionSelected(first, true);
+    }
+    syncSelectedContent(select);
   };
   __tilefinchRealmGlobal.__tilefinchSelectValue = (select) => {
     const option = selectedOptionSet(select)[0];
@@ -2511,38 +2280,8 @@
     liveSelectedOptions = (select) => {
       let collection = selectedCollections.get(select);
       if (collection) return collection;
-      const values = () => selectedOptionSet(select),
-        target = {
-          item(index) {
-            return values()[Number(index)] ?? null;
-          },
-          namedItem(name) {
-            name = String(name);
-            if (!name) return null;
-            return (
-              values().find(
-                (option) => option.id === name || option.name === name,
-              ) ?? null
-            );
-          },
-          [Symbol.iterator]() {
-            return values()[Symbol.iterator]();
-          },
-        };
-      collection = new Proxy(target, {
-        get(object, key) {
-          if (key === "length") return values().length;
-          if (typeof key === "string" && /^\d+$/.test(key))
-            return values()[Number(key)];
-          return object[key];
-        },
-        has(object, key) {
-          if (key === "length") return true;
-          if (typeof key === "string" && /^\d+$/.test(key))
-            return Number(key) < values().length;
-          return key in object;
-        },
-      });
+      collection = __tilefinchRealmGlobal.__tilefinchLiveHTMLCollection(
+        () => selectedOptionSet(select));
       selectedCollections.set(select, collection);
       return collection;
     };
@@ -2571,7 +2310,7 @@
       /* Installed after this module; read when used, as above. */
       controlType: (control) => __tilefinchControlType(control),
       createPrivateSlot,
-      collectionPrototype: HTMLCollection.prototype,
+      liveCollection: __tilefinchRealmGlobal.__tilefinchLiveHTMLCollection,
       doc: document,
       Node,
       HTMLInputElement,
@@ -2594,6 +2333,7 @@
     ensureFormsBootstrap();
     const create = __tilefinchRealmGlobal.__tilefinchCreateFormCollections;
     delete __tilefinchRealmGlobal.__tilefinchCreateFormCollections;
+    formCollectionInputs.collectionPrototypes = domShared.formCollectionPrototypes;
     return (formCollectionMembers = create(formCollectionInputs));
   };
   domShared.formCollections = formCollections;
@@ -2657,6 +2397,13 @@
     formCollections().addOption(this, option, before);
   };
   Object.defineProperties(HTMLOptionElement.prototype, {
+    form: {
+      configurable: true,
+      get() {
+        const select = optionOwner(this);
+        return select && nativeFormOwner(select);
+      },
+    },
     index: {
       configurable: true,
       get() {
@@ -2714,9 +2461,18 @@
       controlStateGet(textareaValues, textarea) ??
         textareaDefaultValue(textarea),
     );
+  /* A new value leaves the caret after it; the same one leaves it be. */
+  const caretToEnd = (control, old, text) => {
+    /* What a script stores is committed: only later typing changes it. */
+    if (domShared.editing?.target === control) domShared.editing.value = text;
+    if (old === text) return;
+    control.__selectionStart = control.__selectionEnd = text.length;
+    control.__selectionDirection = "none";
+  };
   __tilefinchRealmGlobal.__tilefinchSetTextAreaValue = (textarea, value) => {
-    const text = value === null ? "" : String(value);
-    controlStateDelete(userEditedValues, textarea);
+    const text = value === null ? "" : normalizeLineBreaks(value);
+    caretToEnd(textarea, __tilefinchTextAreaValue(textarea), text);
+    clearEdited(textarea);
     controlStateSet(textareaValues, textarea, text);
     __tilefinchSetControlValue(textarea.__handle, text);
   };
@@ -2766,7 +2522,7 @@
       month: /^\d{4,}-\d{2}$/,
       week: /^\d{4,}-W\d{2}$/,
       time: /^\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/,
-      "datetime-local": /^\d{4,}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/,
+      "datetime-local": /^\d{4,}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/,
     };
   const floatingPointInput = /^-?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/,
     trimInputSpace = (value) => value.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, ""),
@@ -2797,6 +2553,12 @@
         return type === "email" && input.multiple
           ? value.split(",").map(trimInputSpace).join(",") : trimInputSpace(value);
       }
+      if (type === "datetime-local") {
+        /* Kept in its shortest form. */
+        const number = constraintNumber(type, value);
+        return Number.isFinite(number)
+          ? formCollections().dateInputString(type, number) : "";
+      }
       if (dateValuePatterns[type])
         return dateValuePatterns[type].test(value) &&
           (type === "date" ? isCalendarDate(value) :
@@ -2826,7 +2588,28 @@
       return ["submit", "reset", "button"].includes(raw) ? raw : "submit";
     return inputType(raw);
   };
-  const inputValues = controlStateTable(), userEditedValues = controlStateTable();
+  /* userEditedValues: true for typed text, 2 for text the control's type
+     cannot read. Native selectors learn of that, of a refused pattern and
+     of a script's message as one flag, and of the user's touch as another. */
+  const inputValues = controlStateTable(), userEditedValues = controlStateTable(),
+    setNativeValue = __tilefinchSetControlValue,
+    noteValidity = (control, touched, on) => {
+      if (control.__handle !== undefined)
+        setNativeValue(control.__handle, "", touched, on);
+    },
+    markInvalid = (control) => noteValidity(control, false,
+      !!control.__customValidity ||
+        controlStateGet(userEditedValues, control) === 2 ||
+        (control.hasAttribute("pattern") &&
+          controlValidity(control, "patternMismatch").patternMismatch)),
+    clearEdited = (control) => {
+      const remark = controlStateGet(userEditedValues, control) === 2 ||
+        control.hasAttribute("pattern");
+      controlStateDelete(userEditedValues, control);
+      if (remark) markInvalid(control);
+    };
+  domShared.userTouched = (control, on = true) =>
+    noteValidity(control, true, on);
   __tilefinchRealmGlobal.__tilefinchInputValue = (input) => {
     const type = __tilefinchControlType(input),
       attribute = input.getAttribute("value");
@@ -2852,15 +2635,19 @@
         "File input values may only be cleared", "InvalidStateError");
     }
     const text = sanitizeInputValue(input, type, value === null ? "" : String(value));
-    controlStateDelete(userEditedValues, input);
+    caretToEnd(input, __tilefinchInputValue(input), text);
+    clearEdited(input);
     controlStateSet(inputValues, input, text);
     __tilefinchSetControlValue(input.__handle, text);
   };
   const resetInputValue = (input) => {
     if (__tilefinchControlType(input) === "file") inputFileLists.delete(input);
-    controlStateDelete(userEditedValues, input);
+    clearEdited(input);
     controlStateDelete(inputValues, input);
-    __tilefinchSetControlValue(input.__handle, __tilefinchInputValue(input));
+    /* Native code reads the attribute itself unless the type refuses it. */
+    const value = __tilefinchInputValue(input);
+    __tilefinchSetControlValue(input.__handle,
+      value === (input.getAttribute("value") ?? "") ? null : value);
   };
   domShared.inputAttributeChanged = (input, name, oldValue, value) => {
     if (oldValue === value) return;
@@ -2894,14 +2681,16 @@
   };
   __tilefinchRealmGlobal.__tilefinchSyncNativeControlValue = (control, value) => {
     const tag = String(control?.localName || control?.tagName).toLowerCase();
-    if (tag === "input")
-      controlStateSet(inputValues, control, String(value ?? ""));
-    else if (tag === "textarea")
-      controlStateSet(textareaValues, control, String(value ?? ""));
-    if (tag === "input" || tag === "textarea") {
-      controlStateSet(userEditedValues, control, true);
-      __tilefinchSetControlValue(control.__handle, String(value ?? ""));
-    }
+    if (tag !== "input" && tag !== "textarea") return;
+    value = String(value ?? "");
+    /* Typed text its type cannot read (half a date) has no value, but
+       stays in the field for the user to finish. */
+    const read = tag === "input"
+      ? sanitizeInputValue(control, __tilefinchControlType(control), value) : value;
+    controlStateSet(tag === "input" ? inputValues : textareaValues, control, read);
+    controlStateSet(userEditedValues, control, value && !read ? 2 : true);
+    markInvalid(control);
+    __tilefinchSetControlValue(control.__handle, read || value);
   };
   /* A page fullscreen state is deliberately singular and presentation-only.
      Native code owns the viewport/chrome transition; JavaScript retains the
@@ -3148,9 +2937,11 @@
   const apply = Reflect.apply, readAttribute = Element.prototype.getAttribute,
     queryOne = Element.prototype.querySelector,
     queryAll = Element.prototype.querySelectorAll,
-    GROUPED = "input[name][type=radio i],details[open][name]";
+    GROUPED = "input[name][type=radio i],details[open]";
   domShared.radioGroupChanged = (input) => {
-    if (inputType(apply(readAttribute, input, ["type"])) === "radio" && isChecked(input))
+    /* Buttons outside both the document and a form have no group. */
+    if (inputType(apply(readAttribute, input, ["type"])) === "radio" &&
+        isChecked(input) && (input.isConnected || nativeFormOwner(input)))
       setChecked(input, true, false, true);
   };
   /* A script insertion's node and descendants join their radio groups and
@@ -3158,15 +2949,21 @@
      handles). It runs between the insertion and its mutation records: the
      bootstrap's own queries, one native match to skip a subtree with
      neither (no list built), and nothing thrown into the insertion. */
-  domShared.groupsInserted = (node) => {
+  domShared.groupsInserted = (node, parsed = false) => {
     try {
       if (node instanceof HTMLInputElement) domShared.radioGroupChanged(node);
       else if (node instanceof Element && apply(queryOne, node, [GROUPED]) !== null) {
-        const items = apply(queryAll, node, [GROUPED]);
+        const items = apply(queryAll, node, [GROUPED]), radios = [];
         for (let index = 0; index < items.length; index++)
           if (items[index] instanceof HTMLInputElement)
-            domShared.radioGroupChanged(items[index]);
-          else domShared.enforceDetailsGroup(items[index], false);
+            radios[radios.length] = items[index];
+          else {
+            if (parsed) domShared.detailsOpenChanged?.(items[index], true);
+            domShared.enforceDetailsGroup(items[index], false);
+          }
+        /* The last checked button of a group in tree order wins. */
+        for (let index = radios.length; index--;)
+          domShared.radioGroupChanged(radios[index]);
       }
     } catch (_) {}
   };
@@ -3259,8 +3056,8 @@
     delete __tilefinchRealmGlobal.__tilefinchCreateConstraintValidation;
     return (validation = create({
       String, Number, HTMLTextAreaElement, textValueTypes, numberValueTypes,
-      inputNumber, constraintNumber, controlStateHas, userEditedValues,
-      isChecked, radioPeers, URL: TilefinchURL,
+      inputNumber, constraintNumber, controlStateGet, userEditedValues,
+      controlWillValidate, isChecked, radioPeers, URL: TilefinchURL,
       RegExp: ownerWorkerCloneIntrinsics.RegExp,
     }));
   };
@@ -3268,16 +3065,20 @@
       configurable: true,
       get() {
         const value = this.getAttribute(name);
-        return value === null ? fallback : Number.parseInt(value, 10);
+        const number = value === null ? NaN : Number.parseInt(value, 10);
+        return number >= 0 ? number : fallback;
       },
       set(value) {
-        this.setAttribute(name, String(Number(value)));
+        value = Number(value) | 0;
+        if (value < 0)
+          throw new DOMException("The length is negative", "IndexSizeError");
+        this.setAttribute(name, String(value));
       },
     }),
     controlWillValidate = (control) => {
-      if (control.disabled || control.readOnly) return false;
-      const type = String(control.type || "text").toLowerCase();
-      return !["hidden", "button", "reset", "submit", "image"].includes(type);
+      if (domShared.isDisabled(control) || control.readOnly) return false;
+      return !["hidden", "button", "reset", "image", "fieldset", "output"]
+        .includes(String(control.type));
     },
     /* One ValidityState flag computes only its own check (`only`); valid
        and the form methods compute them all. */
@@ -3347,51 +3148,50 @@
         },
       },
     };
+  const { willValidate, validity, validationMessage } = validationDescriptors;
+  /* The first control whose `invalid` event the page left alone takes the
+     focus when validity is reported, as for a submission. */
+  let unhandledInvalid = null;
+  const reportInvalid = domShared.reportInvalid = (check) => {
+    unhandledInvalid = null;
+    const valid = check(), first = unhandledInvalid;
+    unhandledInvalid = null;
+    if (!valid && first) apply(HTMLElement.prototype.focus, first, []);
+    return valid;
+  };
   for (const prototype of [
     HTMLInputElement.prototype,
     HTMLTextAreaElement.prototype,
     HTMLSelectElement.prototype,
+    HTMLButtonElement.prototype,
+    HTMLFieldSetElement.prototype,
+    HTMLOutputElement.prototype,
   ]) {
-    Object.defineProperties(prototype, validationDescriptors);
+    Object.defineProperties(prototype,
+      prototype === HTMLButtonElement.prototype ||
+        prototype === HTMLFieldSetElement.prototype ||
+        prototype === HTMLOutputElement.prototype
+        ? { willValidate, validity, validationMessage }
+        : validationDescriptors);
     prototype.setCustomValidity = function setCustomValidity(message) {
       this.__customValidity = String(message);
+      markInvalid(this);
     };
     prototype.checkValidity = function checkValidity() {
       if (!this.willValidate || controlValidity(this).valid) return true;
-      browserDispatch(this,
-        trustedEvent(newEvent("invalid", { cancelable: true })));
+      if (browserDispatch(this,
+          trustedEvent(newEvent("invalid", { cancelable: true }))))
+        unhandledInvalid ||= this;
       return false;
     };
-    prototype.reportValidity = prototype.checkValidity;
+    prototype.reportValidity = function reportValidity() {
+      return reportInvalid(() => this.checkValidity());
+    };
   }
-  Object.defineProperties(HTMLFieldSetElement.prototype, {
-    validity: {
-      configurable: true,
-      get: liveValidity,
-    },
-    validationMessage: validationDescriptors.validationMessage,
-    willValidate: {
-      configurable: true,
-      get() {
-        return false;
-      },
-    },
-  });
-  HTMLFieldSetElement.prototype.setCustomValidity = function setCustomValidity(message) {
-    this.__customValidity = String(message);
-  };
-  HTMLFieldSetElement.prototype.checkValidity = function checkValidity() {
-    return true;
-  };
-  HTMLFieldSetElement.prototype.reportValidity =
-    HTMLFieldSetElement.prototype.checkValidity;
   const labelableControl = (element) => {
-    if (
-      /^(?:button|input|meter|output|progress|select|textarea)$/.test(
-        String(element?.localName || "").toLowerCase(),
-      )
-    )
-      return true;
+    const tag = String(element?.localName || "").toLowerCase();
+    if (/^(?:button|input|meter|output|progress|select|textarea)$/.test(tag))
+      return tag !== "input" || __tilefinchControlType(element) !== "hidden";
     const internals =
       domShared.elementInternalsFor?.(element);
     if (
@@ -3420,7 +3220,7 @@
     control: {
       configurable: true,
       get() {
-        const target = this.htmlFor
+        const target = this.hasAttribute("for")
           ? this.ownerDocument?.getElementById(this.htmlFor)
           : trustedArrayFrom(this.querySelectorAll("*")).find(labelableControl);
         return labelableControl(target) ? target : null;
@@ -3441,29 +3241,27 @@
       },
     },
   });
-  /* `labels` is a NodeList (HTML, "labelable elements"). */
-  const labelsForControl = (control) => {
-    const labels = Object.create(NodeList.prototype),
-      id = String(control.id || "");
-    let count = 0;
-    for (const label of document.querySelectorAll("label")) {
-      if (!(label instanceof HTMLLabelElement)) continue;
-      if (label.control === control || (id && label.htmlFor === id))
-        Object.defineProperty(labels, count++, {
-          configurable: true, enumerable: true, value: label,
-        });
-    }
-    Object.defineProperty(labels, "length", {
-      configurable: true, value: count,
-    });
-    return labels;
-  };
+  /* `labels` is one live NodeList per control (HTML, "labelable
+     elements"), and null for a hidden input. */
+  const labelLists = createPrivateSlot(),
+    labelsOf = (control) => trustedArrayFrom(
+      control.getRootNode().querySelectorAll?.("label") || []).filter(
+        (label) => label.control === control),
+    labelsForControl = (control) => {
+      if (!labelableControl(control)) return null;
+      let labels = labelLists.get(control);
+      if (!labels) labelLists.set(control, labels = domShared.liveChildNodes(null,
+        () => domShared.memoList(control, labelsOf)));
+      return labels;
+    };
   for (const prototype of [
     HTMLInputElement.prototype,
     HTMLTextAreaElement.prototype,
     HTMLSelectElement.prototype,
     HTMLButtonElement.prototype,
     HTMLOutputElement.prototype,
+    __tilefinchRealmGlobal.HTMLMeterElement.prototype,
+    __tilefinchRealmGlobal.HTMLProgressElement.prototype,
   ])
     Object.defineProperty(prototype, "labels", {
       configurable: true,
@@ -3471,7 +3269,8 @@
         return labelsForControl(this);
       },
     });
-  const outputValues = new WeakMap();
+  /* The default value, once a script gives the output another one. */
+  const outputDefaults = new WeakMap();
   Object.defineProperties(HTMLOutputElement.prototype, {
     form: {
       configurable: true,
@@ -3482,22 +3281,21 @@
     defaultValue: {
       configurable: true,
       get() {
-        return this.textContent;
+        return outputDefaults.get(this) ?? this.textContent;
       },
       set(value) {
-        this.textContent = String(value);
-        if (!outputValues.has(this)) outputValues.set(this, String(value));
+        if (outputDefaults.has(this)) outputDefaults.set(this, String(value));
+        else this.textContent = String(value);
       },
     },
     value: {
       configurable: true,
       get() {
-        return outputValues.has(this)
-          ? outputValues.get(this)
-          : this.textContent;
+        return this.textContent;
       },
       set(value) {
-        outputValues.set(this, String(value));
+        outputDefaults.set(this, this.defaultValue);
+        this.textContent = String(value);
       },
     },
     willValidate: {
@@ -3572,7 +3370,7 @@
     },
   });
   const stepInput = (input, count) =>
-    formCollections().stepInput(input, __tilefinchControlType(input), count, inputNumber);
+    formCollections().stepInput(input, __tilefinchControlType(input), count, constraintNumber);
   HTMLInputElement.prototype.stepUp = function stepUp(count = 1) {
     stepInput(this, count);
   };
@@ -3594,6 +3392,36 @@
     enctype: formEnctype,
     encoding: formEnctype,
   });
+  /* A control of one of these names stands in for the form's member. */
+  const formMembers = ["name", "id", "title", "action", "method", "target", "length"],
+    formMemberTaken = (form, key) => {
+      const entry = formControlEntry(form);
+      if (!entry) return false;
+      if (!entry.taken) {
+        entry.taken = new Set();
+        for (const control of entry.values)
+          for (const name of [control.getAttribute("name"), control.getAttribute("id")])
+            if (formMembers.includes(name)) entry.taken.add(name);
+      }
+      return entry.taken.has(key);
+    };
+  (domShared.coverFormMembers = (prototype, inherited = false) => {
+    for (const key of formMembers) {
+      let owner = prototype, own;
+      while (!(own = Object.getOwnPropertyDescriptor(owner, key)) && inherited && owner)
+        owner = Object.getPrototypeOf(owner);
+      if (own) Object.defineProperty(prototype, key, {
+        ...Object.getOwnPropertyDescriptor({
+          get [key]() {
+            return this instanceof HTMLFormElement && formMemberTaken(this, key)
+              ? formCollections().formNamedProperty(this, key)
+              : apply(own.get, this, []);
+          },
+        }, key),
+        set: own.set,
+      });
+    }
+  })(HTMLFormElement.prototype, true);
   HTMLFormElement.prototype.checkValidity = function checkValidity() {
     return withRadioBatch(this, () => {
       let valid = true;
@@ -3610,8 +3438,14 @@
       return valid;
     });
   };
-  HTMLFormElement.prototype.reportValidity =
-    HTMLFormElement.prototype.checkValidity;
+  HTMLFormElement.prototype.reportValidity = function reportValidity() {
+    return reportInvalid(() => this.checkValidity());
+  };
+  /* A submission's own check: from here on every field counts as touched. */
+  domShared.submissionValid = (form) => {
+    for (const control of formControls(form)) domShared.userTouched(control);
+    return reportInvalid(() => form.checkValidity());
+  };
   const performFormReset = (form, deferCustomCallbacks) => {
     const event = trustedEvent(
       newEvent("reset", { bubbles: true, cancelable: true }),
@@ -3619,6 +3453,7 @@
     if (!browserDispatch(form, event)) return false;
     const resetCallbacks = [];
     for (const control of formControls(form)) {
+      domShared.userTouched(control, false);
       if (control instanceof HTMLInputElement) {
         resetInputValue(control);
         if (["checkbox", "radio"].includes(control.type))
@@ -3632,7 +3467,8 @@
           markOptionSelected(option, multiple ? option.hasAttribute("selected") : option === chosen);
         syncSelectedContent(control);
       } else if (control instanceof HTMLOutputElement) {
-        control.value = control.defaultValue;
+        control.textContent = control.defaultValue;
+        outputDefaults.delete(control);
       } else {
         const definition = control.__tilefinchCustomElementDefinition,
           callback = definition?.callbacks?.formResetCallback;
@@ -3740,7 +3576,7 @@
           const name = String(
             control.name || control.getAttribute?.("name") || "",
           );
-          if (control.disabled || control.hasAttribute?.("disabled")) continue;
+          if (domShared.isDisabled(control)) continue;
           if (control === imageSubmitter) {
             const prefix = name ? name + "." : "";
             this.append(prefix + "x", "0");
@@ -3797,7 +3633,15 @@
         }
     }
     #appendControl(name, control, tag, type) {
-      const value = control.value;
+      /* A submit button without a value sends its label, as browsers do; a
+         hidden _charset_ sends the encoding, which is always UTF-8 here. */
+      const value = type === "submit" && tag === "input"
+          && !control.hasAttribute("value") ? "Submit"
+        : type === "hidden" && asciiLower(name) === "_charset_" ? "UTF-8"
+        : tag === "textarea"
+          && asciiLower(control.getAttribute("wrap") || "") === "hard"
+          ? domShared.formCollections().hardWrap(control.value, control.cols)
+        : control.value;
       this.append(name, value);
       const dirname = control.getAttribute("dirname");
       if (dirname && (tag === "textarea" ||
@@ -3819,7 +3663,8 @@
         { type: blob.type, lastModified: file?.lastModified });
     }
     #append(name, value) {
-      if (this.#items.length >= 256)
+      if (this.#items.length >= 4096 && !(this.#items.length & 255)
+          && !domShared.mayGrow(this.#items.length))
         throw new RangeError("FormData entry limit exceeded");
       this.#items.push([name, value]);
     }
@@ -3889,9 +3734,10 @@
     formCollections().submissionBody(form, submitter, FormData, URLSearchParams,
       fileStates, trustedWeakMapGet, String, domShared.multipartSubmission,
       domShared.submitDialog);
-  __tilefinchRealmGlobal.__tilefinchQueueFormSubmission = (form, submitter, body) =>
+  __tilefinchRealmGlobal.__tilefinchQueueFormSubmission = (form, submitter, body, user) =>
     formCollections().queueFormSubmission(form, submitter, body, String, document,
-      location, HTMLFormElement, HTMLIFrameElement, TilefinchURL);
+      location, HTMLFormElement, domShared.navigateTarget, TilefinchURL,
+      Uint8Array, navigationHooks, !!user);
   /* Web IDL static operations are non-constructible built-in functions and
      do not expose an own `prototype`. Concise methods have that shape; plain
      function expressions do not. */
@@ -3900,7 +3746,7 @@
       if (arguments.length === 0) throw new TypeError("Blob required");
       const state = trustedWeakMapGet(blobStates, blob);
       if (!state) throw new TypeError("Blob required");
-      const url = "blob:" + location.origin + "/" + blobURLIdentifier();
+      const url = "blob:" + domShared.documentOrigin() + "/" + blobURLIdentifier();
       trustedMapSet(blobURLs, url, blob);
       return url;
     },
@@ -3917,6 +3763,11 @@
   __tilefinchRealmGlobal.__tilefinchTrustedString = (value) => trustedString(value);
   __tilefinchRealmGlobal.__tilefinchBlobForURL = (url) =>
     typeof url === "string" ? trustedMapGet(blobURLs, url) || null : null;
+  /* For native image loading, which copies the bytes. */
+  __tilefinchRealmGlobal.__tilefinchPictureBlob = (url) => {
+    const state = trustedWeakMapGet(blobStates, trustedMapGet(blobURLs, url));
+    return state && { bytes: state.bytes, type: state.type };
+  };
   const workerSourceForBlob = (blob) => {
     /* Private immutable bytes need no copy. The shared decoder handles valid
        text natively and malformed sequences with the Encoding rules, rather
@@ -4054,7 +3905,7 @@
       seen = trustedMapGet(memory, value);
     if (seen !== undefined) return seen;
     if (depth > 64) throw cloneError("worker message nesting limit");
-    if (trustedMapSize(memory) >= 16384)
+    if (trustedMapSize(memory) >= 65536)
       throw cloneError("worker message object limit");
     const remember = (copy) => {
       trustedMapSet(memory, value, copy);
@@ -4154,11 +4005,11 @@
       mapSize = trustedMapSize(value);
     } catch (_) {}
     if (mapSize !== undefined) {
-      if (mapSize > 1024) throw cloneError("worker message item limit");
+      if (mapSize > 65536) throw cloneError("worker message item limit");
       const copy = remember(new intrinsics.Map());
       let count = 0;
       trustedMapForEach(value, (item, key) => {
-        if (++count > 1024) throw cloneError("worker message item limit");
+        if (++count > 65536) throw cloneError("worker message item limit");
         trustedMapSet(copy, clone(key), clone(item));
       });
       return copy;
@@ -4168,23 +4019,23 @@
       setSize = trustedSetSize(value);
     } catch (_) {}
     if (setSize !== undefined) {
-      if (setSize > 1024) throw cloneError("worker message item limit");
+      if (setSize > 65536) throw cloneError("worker message item limit");
       const copy = remember(new intrinsics.Set());
       let count = 0;
       trustedSetForEach(value, (item) => {
-        if (++count > 1024) throw cloneError("worker message item limit");
+        if (++count > 65536) throw cloneError("worker message item limit");
         trustedSetAdd(copy, clone(item));
       });
       return copy;
     }
     if (trustedArrayIsArray(value)) {
-      if (value.length > 1024) throw cloneError("worker message item limit");
+      if (value.length > 65536) throw cloneError("worker message item limit");
       const copy = remember(new intrinsics.Array(value.length));
       /* Structured serialization visits enumerable own properties.  Using
          `index in value` both admitted inherited indexes and discarded named
          properties carried by framework message arrays. */
       const keys = trustedObjectKeys(value);
-      if (keys.length > 1152)
+      if (keys.length > 65536)
         throw cloneError("worker message item limit");
       for (let at = 0; at < keys.length; at++) {
         const key = keys[at];
@@ -4224,7 +4075,7 @@
     if (prototypeKind !== 0) {
       const copy = remember(new intrinsics.Object());
       const keys = trustedObjectKeys(value);
-      if (keys.length > 128) throw cloneError("worker message key limit");
+      if (keys.length > 65536) throw cloneError("worker message key limit");
       /* Structured serialization creates ordinary own data properties. An
          assignment here would invoke an inherited setter in the receiving
          realm and gives __proto__ its legacy mutation semantics, allowing a
@@ -4346,10 +4197,11 @@
       __tilefinchRealmGlobal.__tilefinchCurrentDocumentURL,
     tilefinchDocumentURLRevision =
       __tilefinchRealmGlobal.__tilefinchDocumentURLRevision,
-    /* The document's URL as script sees it; Location reads through it. */
-    locationURL = new TilefinchURL(
-      String(__tilefinchRealmGlobal.__tilefinchLocationHref || "https://example.invalid/"),
-    ),
+    /* The document's URL as script sees it; Location reads through it. A
+       document opened from a file's path has no URL of its own. */
+    documentURLParts = (href) => parseURLText(href) ||
+      parseURLText(href, "https://fixture.invalid/"),
+    locationURL = new TilefinchURL("https://example.invalid/"),
     locationPartNames = [
       "protocol",
       "host",
@@ -4359,6 +4211,10 @@
       "search",
       "hash",
     ];
+  const userActivationState = __tilefinchRealmGlobal.__tilefinchUserActivationState;
+  if (__tilefinchRealmGlobal.__tilefinchLocationHref)
+    urlSteps.set.call(locationURL, documentURLParts(
+      String(__tilefinchRealmGlobal.__tilefinchLocationHref)));
   let locationRevision = tilefinchDocumentURLRevision() >>> 0,
     locationSynchronizing = false;
   const synchronizeLocation = () => {
@@ -4368,7 +4224,8 @@
       const href = tilefinchCurrentDocumentURL();
       locationSynchronizing = true;
       try {
-        urlSteps.set.call(locationURL, trustedString(href));
+        urlSteps.set.call(locationURL,
+          documentURLParts(trustedString(href)));
         locationRevision = revision;
       } finally {
         locationSynchronizing = false;
@@ -4377,7 +4234,8 @@
     setSynchronizedLocation = (href) => {
       locationSynchronizing = true;
       try {
-        urlSteps.set.call(locationURL, trustedString(href));
+        urlSteps.set.call(locationURL,
+          documentURLParts(trustedString(href)));
         locationRevision = tilefinchDocumentURLRevision() >>> 0;
       } finally {
         locationSynchronizing = false;
@@ -4388,23 +4246,34 @@
       return at < 0 ? href : href.slice(0, at);
     },
     /* HTML "navigate" from Location: a fragment navigation (same URL apart
-       from a fragment) changes the document's URL synchronously and the
-       host commits the history entry and hashchange. Any other navigation
+       from a fragment) stays in this realm. Any other navigation
        leaves this document, and its location, at the old URL until the new
        document replaces it. */
-    navigateLocation = (href, replace) => {
+    navigateLocation = (href, replace, link = false) => {
       synchronizeLocation();
+      /* Before the page has loaded, a script's own change adds an entry only
+         for a user's press; a link always does. */
+      if (!replace) replace = href === locationURL._href ||
+        (!link && !documentLoaded && !(userActivationState() & 1));
       if (navigationHooks)
         return navigationHooks.location(href, replace, false);
-      if (
-        href.includes("#") &&
-        withoutFragment(href) === withoutFragment(locationURL._href)
-      )
-        urlSteps.set.call(locationURL, href);
-      __tilefinchRequestNavigation(href, replace);
+      if (trustedStringIndexOf(href, "#") >= 0 &&
+          withoutFragment(href) === withoutFragment(locationURL._href))
+        domShared.navigateFragment(href, replace);
+      else __tilefinchRequestNavigation(href, replace);
     },
     resolveLocationURL = (value) =>
-      new TilefinchURL(value, locationURL._href)._href;
+      new TilefinchURL(value, document.baseURI)._href,
+    /* The document's origin. Location's differs for a frame's document made
+       in memory, whose address (about:srcdoc) has none. */
+    memoryDocument = !/^https?:/i.test(locationURL._href),
+    documentURL = () => {
+      const url = tilefinchCurrentDocumentURL();
+      return /^https?:/i.test(url) ? url : location.href;
+    },
+    documentOrigin = domShared.documentOrigin = () => locationOpaqueOrigin
+      ? "null" : memoryDocument
+        ? new TilefinchURL(documentURL())._origin : locationURL._origin;
   /* A sandboxed (opaque-origin) frame realm reports origin "null"; its
      host setup flips this once (js_runtime_event_loop.c), since the
      unforgeable members cannot be redefined. */
@@ -4452,7 +4321,7 @@
         synchronizeLocation();
         if (navigationHooks)
           return navigationHooks.location(locationURL._href, true, true);
-        __tilefinchRequestNavigation(locationURL._href, true);
+        __tilefinchRequestNavigation(locationURL._href, true, true);
       },
       toString() {
         synchronizeLocation();
@@ -4469,9 +4338,14 @@
       set [name](value) {
         synchronizeLocation();
         const next = new TilefinchURL(locationURL._href);
+        if (name === "hash" && (value = String(value) || "#") === "#" &&
+            locationURL._href.length === locationURL._parts[7]) return;
         part.set.call(next, value);
-        if (next._href !== locationURL._href)
-          navigateLocation(next._href, false);
+        let href = next._href;
+        const old = locationURL._href;
+        /* An emptied fragment is still one: "#" stays in the address. */
+        if (name === "hash" && href !== old && !href.includes("#")) href += "#";
+        if (href !== old) navigateLocation(href, false);
       },
     }, name));
   }
@@ -5380,49 +5254,29 @@
     },
   }, "location"));
   Object.defineProperty(document, "location", { configurable: false });
-  const imagesCollections = new WeakMap();
-  Object.defineProperty(Document.prototype, "images", Object.getOwnPropertyDescriptor({
-    get images() {
-      let collection = imagesCollections.get(this);
-      if (!collection) {
-        collection = __tilefinchRealmGlobal.__tilefinchLiveHTMLCollection(() =>
-          trustedArrayFrom(this.querySelectorAll("img")),
-          /* The document's own list is native; a detached shim's is not. */
-          this === document);
-        imagesCollections.set(this, collection);
-      }
-      return collection;
-    },
-  }, "images"));
-  /* document.links (a and area with href) and document.anchors (a with
-     name) are live collections, cached per document like images. */
-  const linksCollections = new WeakMap(),
-    anchorsCollections = new WeakMap();
+  /* A document's own lists: live collections, made once per document.
+     document.links is a and area with href, document.anchors a with name. */
+  const documentList = (name, selector) => {
+    const collections = new WeakMap();
+    Object.defineProperty(Document.prototype, name, Object.getOwnPropertyDescriptor({
+      get [name]() {
+        let collection = collections.get(this);
+        if (!collection) {
+          collection = __tilefinchRealmGlobal.__tilefinchLiveHTMLCollection(() =>
+            trustedArrayFrom(this.querySelectorAll(selector)),
+            /* The document's own list is native; a detached shim's is not. */
+            this === document);
+          collections.set(this, collection);
+        }
+        return collection;
+      },
+    }, name));
+  };
+  documentList("images", "img");
+  documentList("links", "a[href],area[href]");
+  documentList("anchors", "a[name]");
+  documentList("embeds", "embed");
   Object.defineProperties(Document.prototype, {
-    links: Object.getOwnPropertyDescriptor({
-      get links() {
-        let collection = linksCollections.get(this);
-        if (!collection) {
-          collection = __tilefinchRealmGlobal.__tilefinchLiveHTMLCollection(() =>
-            trustedArrayFrom(this.querySelectorAll("a[href],area[href]")),
-            this === document);
-          linksCollections.set(this, collection);
-        }
-        return collection;
-      },
-    }, "links"),
-    anchors: Object.getOwnPropertyDescriptor({
-      get anchors() {
-        let collection = anchorsCollections.get(this);
-        if (!collection) {
-          collection = __tilefinchRealmGlobal.__tilefinchLiveHTMLCollection(() =>
-            trustedArrayFrom(this.querySelectorAll("a[name]")),
-            this === document);
-          anchorsCollections.set(this, collection);
-        }
-        return collection;
-      },
-    }, "anchors"),
     /* CSSOM View: the root element in no-quirks mode, else the body. */
     scrollingElement: Object.getOwnPropertyDescriptor({
       get scrollingElement() {
@@ -5454,7 +5308,8 @@
         /* A document without a network URL (a fixture file path) has no
            base of its own; its location's fallback URL serves as one. */
         const base = __tilefinchDocumentBaseURI();
-        return /^[A-Za-z][A-Za-z0-9+.-]*:/.test(base) ? base : location.href;
+        return /^[A-Za-z][A-Za-z0-9+.-]*:/.test(base)
+          ? base : documentURL();
       },
     },
     domain: {
@@ -5497,7 +5352,11 @@
       const control = __tilefinchRealmGlobal.__tilefinchSelectedControl,
         start = control?.selectionStart ?? control?.__selectionStart,
         end = control?.selectionEnd ?? control?.__selectionEnd;
-      if (start == null || end == null) return false;
+      if (start == null || end == null) {
+        const text = command === "copy" && domShared.selectionText();
+        if (text) write(text);
+        return !!text;
+      }
       const value = String(control.value);
       write(value.slice(start, end));
       if (command === "cut") control.value = value.slice(0, start) + value.slice(end);
@@ -5534,7 +5393,7 @@
     },
   });
   /* readyState is read-only to pages; the loader advances it here. */
-  let documentReadyState = "loading";
+  let documentReadyState = "loading", documentLoaded = false;
   Object.defineProperty(document, "readyState", {
     configurable: true,
     enumerable: true,
@@ -5679,7 +5538,7 @@
     configurable: true,
     enumerable: true,
     get() {
-      const active = __tilefinchRealmGlobal.__tilefinchActiveElement || document.body;
+      const active = domShared.focused();
       return (
         __tilefinchRealmGlobal.__tilefinchRetargetShadowEvent?.(active, document) ||
         active
@@ -5687,125 +5546,8 @@
     },
   });
   document.hasFocus = { hasFocus: () => true }.hasFocus;
-  let selectionBackward = false, selection = null;
-  const Selection = __tilefinchRealmGlobal.Selection = function Selection() {
-    throw new TypeError("Illegal constructor");
-  };
-  Object.defineProperty(Selection.prototype, Symbol.toStringTag, {
-    configurable: true, value: "Selection",
-  });
-  const setSelection = (range, backward = false) => {
-    selection._range = range;
-    selectionBackward = backward;
-    selectionChanged();
-  };
-  const currentSelection = () => selection ||= {
-    __proto__: Selection.prototype,
-    _range: null,
-    get rangeCount() {
-      return this._range ? 1 : 0;
-    },
-    get anchorNode() {
-      return (selectionBackward ? this._range?.endContainer
-                                : this._range?.startContainer) || null;
-    },
-    get anchorOffset() {
-      return (selectionBackward ? this._range?.endOffset
-                                : this._range?.startOffset) || 0;
-    },
-    get focusNode() {
-      return (selectionBackward ? this._range?.startContainer
-                                : this._range?.endContainer) || null;
-    },
-    get focusOffset() {
-      return (selectionBackward ? this._range?.startOffset
-                                : this._range?.endOffset) || 0;
-    },
-    get isCollapsed() {
-      return !this._range || this._range.collapsed;
-    },
-    get type() {
-      return this._range ? (this._range.collapsed ? "Caret" : "Range") : "None";
-    },
-    addRange(range) {
-      if (!(range instanceof domShared.Range)) throw new TypeError("Range required");
-      if (!this._range && range.startContainer.getRootNode() === document)
-        setSelection(range);
-    },
-    getRangeAt(index) {
-      if (Number(index) !== 0 || !this._range)
-        throw new DOMException("No range", "IndexSizeError");
-      return this._range;
-    },
-    removeAllRanges() {
-      if (this._range) setSelection(null);
-    },
-    empty() {
-      this.removeAllRanges();
-    },
-    collapse(node, offset = 0) {
-      if (node === null) return this.removeAllRanges();
-      const range = new domShared.Range();
-      range.setStart(node, offset);
-      if (node.getRootNode({ composed: true }) !== document) return;
-      range.collapse(true);
-      setSelection(range);
-    },
-    setPosition(node, offset = 0) {
-      this.collapse(node, offset);
-    },
-    selectAllChildren(node) {
-      const range = new domShared.Range();
-      range.selectNodeContents(node);
-      setSelection(range);
-    },
-    setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset) {
-      if (!(anchorNode instanceof Node) || !(focusNode instanceof Node) ||
-          arguments.length < 4)
-        throw new TypeError("Two selection boundary points are required");
-      const anchorRoot = anchorNode.getRootNode();
-      if (anchorRoot !== focusNode.getRootNode() ||
-          anchorNode.getRootNode({ composed: true }) !== document)
-        return;
-      anchorOffset = Number(anchorOffset) >>> 0;
-      focusOffset = Number(focusOffset) >>> 0;
-      const range = new domShared.Range();
-      range.setStart(anchorNode, anchorOffset);
-      range.setEnd(focusNode, focusOffset);
-      const backward = range.startContainer !== anchorNode ||
-        range.startOffset !== anchorOffset;
-      if (backward) range.setEnd(anchorNode, anchorOffset);
-      setSelection(range, backward);
-    },
-    extend(node, offset = 0) {
-      if (!this._range)
-        throw new DOMException("No selection to extend", "InvalidStateError");
-      this.setBaseAndExtent(this.anchorNode, this.anchorOffset, node, offset);
-    },
-    containsNode(node, allowPartial = false) {
-      if (!(node instanceof Node)) throw new TypeError("Node required");
-      const range = this._range;
-      if (!range || node.getRootNode() !== range.startContainer.getRootNode())
-        return false;
-      if (allowPartial) return range.intersectsNode(node);
-      const length = node instanceof CharacterData ? node.length : node.childNodes.length;
-      return range.comparePoint(node, 0) === 0 &&
-        range.comparePoint(node, length) === 0;
-    },
-    toString() {
-      return this._range?.toString() || "";
-    },
-  };
-  /* The browser's own event (isTrusted), whoever moved the selection: at
-     the document, or bubbling from a text control whose selection moved. */
-  const selectionChanged = (control) =>
-    browserDispatch(control || document, trustedEvent(
-      newEvent("selectionchange", { bubbles: !!control })));
-  __tilefinchRealmGlobal.__tilefinchSelectionChanged = selectionChanged;
-  const createRange = () => new domShared.Range();
-  document.createRange = createRange;
-  /* A singleton the bootstrap keeps as a plain object (the selection,
-     history, performance.timing) gets its interface: a constructor that
+  /* A singleton the bootstrap keeps as a plain object (history,
+     performance.timing) gets its interface: a constructor that
      throws, whose prototype the object inherits, so it has the interface's
      class string and `instanceof` holds. Its members stay its own. */
   const exposeInterface = (name, object) => {
@@ -5815,9 +5557,6 @@
     Object.setPrototypeOf(object, constructor.prototype);
     __tilefinchRealmGlobal[name] = constructor;
   };
-  /* Window and Document each expose their own getSelection function. */
-  __tilefinchRealmGlobal.getSelection = { getSelection: () => currentSelection() }.getSelection;
-  document.getSelection = { getSelection: () => currentSelection() }.getSelection;
   Object.setPrototypeOf(document, HTMLDocument.prototype);
   document.createElement = (tag) => {
     tag = String(tag);
@@ -5943,6 +5682,7 @@
        play() method. The runtime captures and removes this bootstrap bridge
        before author code runs, so native state delivery can still obtain the
        same WeakMap record without trusting a mutable Window property. */
+    domShared.mediaState = stateFor;
     __tilefinchRealmGlobal.__tilefinchMediaStateFor = (node) => {
       if (!(node instanceof HTMLMediaElement)) return null;
       return stateFor(node);
@@ -5958,13 +5698,12 @@
         get() {
           const value = selectedSource(this);
           try {
-            return value ? new URL(value, location.href).href : "";
+            return value ? new URL(value, document.baseURI).href : "";
           } catch {
             return value;
           }
         },
       },
-      preload: reflectString("preload"),
       autoplay: reflectBoolean("autoplay"),
       loop: reflectBoolean("loop"),
       controls: reflectBoolean("controls"),
@@ -6555,15 +6294,17 @@
     capture,
     errorObserver = null,
   ) => {
-    const list = trustedMapGet(map, trustedString(event.type)) || [];
+    const es = domShared.eventState(event), type = trustedString(event.type),
+      list = trustedMapGet(map, type) || domShared.legacyListeners(map, es) || [];
     /* A snapshot, copied and walked by index: no page-patchable iterator. */
-    const items = copyList(list), es = domShared.eventState(event);
+    const items = copyList(list);
     for (let index = 0; index < items.length; index++) {
       const item = items[index];
       if (!item.active || item.capture !== capture) continue;
       invokeListenerItem(map, list, target, event, item, errorObserver);
       if (es.immediateStopped) break;
     }
+    es.type = type;
   };
   __tilefinchRealmGlobal.__tilefinchPrepareEvent = (event, target, path, author) => {
     if (!isEvent(event)) throw new TypeError("Event required");
@@ -7021,113 +6762,7 @@
   headWrapper = wrap(__tilefinchQuery("head"));
   document.getElementById = __tilefinchDocumentGetElementById;
   {
-    /* While the parser runs a script of this document, write() feeds the
-       parser at its insertion point (written scripts run, in HTML's order);
-       the native reports false when there is no insertion point. Without
-       one, as in Chromium: an external script's write (an async, deferred
-       or inserted src script; ad loaders) is ignored, and any other write
-       (timer, event, callback) once the document is parsed first opens it,
-       which replaces the page (see open()). A document already opened takes
-       every write until close(). While the main document is still parsing,
-       such a write is added at the end of the body instead: Chromium would
-       abort the parse and blank the page. */
-    const parserWrite = __tilefinchRealmGlobal.__tilefinchParserWrite;
-    delete __tilefinchRealmGlobal.__tilefinchParserWrite;
-    const documentWriteStates = new WeakMap(),
-      stateFor = (receiver) => {
-        if (!(receiver instanceof Document))
-          throw new TypeError("Illegal invocation");
-        let state = documentWriteStates.get(receiver);
-        if (!state) {
-          state = { buffer: "", pending: false, opened: false };
-          documentWriteStates.set(receiver, state);
-        }
-        return state;
-      },
-      flush = (receiver, state) => {
-        state.pending = false;
-        if (!state.buffer) return;
-        const source = state.buffer;
-        state.buffer = "";
-        const container = receiver.createElement("div");
-        container.innerHTML = source;
-        const target = receiver.body || receiver.documentElement;
-        if (!target) return;
-        while (container.firstChild) target.appendChild(container.firstChild);
-      },
-      reopen = (receiver, state) => {
-        if (receiver === document && receiver.readyState === "loading") return;
-        state.buffer = "";
-        state.opened = true;
-        receiver.body?.replaceChildren();
-      };
     Object.defineProperties(Document.prototype, {
-      write: {
-        configurable: true,
-        writable: true,
-        value: function write(...parts) {
-          const state = stateFor(this),
-            addition = parts.map(String).join("");
-          const written = this === document && parserWrite(addition);
-          if (written === true) return;
-          if (!state.opened) {
-            if (written === 0) return;
-            reopen(this, state);
-          }
-          if (state.buffer.length + addition.length > 256 * 1024)
-            throw new RangeError("document.write buffer exceeds bounded size");
-          state.buffer += addition;
-          if (!state.pending) {
-            state.pending = true;
-            queueMicrotask(() => flush(this, state));
-          }
-        },
-      },
-      writeln: {
-        configurable: true,
-        writable: true,
-        value: function writeln(...parts) {
-          this.write(...parts, "\n");
-        },
-      },
-      close: {
-        configurable: true,
-        writable: true,
-        value: function close() {
-          const state = stateFor(this);
-          if (state.pending) flush(this, state);
-          state.opened = false;
-        },
-      },
-      /* Outside a parser-run script (no insertion point) Tilefinch's
-         write() appends markup to the body rather than opening a new
-         parser, so open() is shaped to match: the three-argument form is
-         window.open; while the main document is still being parsed HTML
-         ignores open() (its active-parser case) and so does this; an XML
-         document throws; otherwise the reopened document starts empty:
-         queued writes are dropped and the body's children removed, so the
-         write()/close() that follow replace the page as they would in a
-         browser. The head (and its styles) and listeners are kept, and a
-         <script> written this way does not run (Chromium runs it as a
-         parser-inserted script; inserting it from here would make it a
-         script-inserted one, which a CSP's 'strict-dynamic' trusts). */
-      open: {
-        configurable: true,
-        writable: true,
-        value: function open(...args) {
-          if (args.length >= 3)
-            return __tilefinchRealmGlobal.open(args[0], args[1], args[2]);
-          const state = stateFor(this);
-          if (this instanceof XMLDocument ||
-              (this.contentType && this.contentType !== "text/html"))
-            throw new DOMException(
-              "open() is not supported on XML documents",
-              "InvalidStateError",
-            );
-          reopen(this, state);
-          return this;
-        },
-      },
       prerendering: {
         configurable: true,
         enumerable: true,
@@ -7164,14 +6799,11 @@
       )
         return cachedDocumentStyleSheets;
       const nodes = document.querySelectorAll("style,link"),
-        sheets = [];
+        sheets = new domShared.StyleSheetList();
       for (let index = 0; index < nodes.length; index++) {
         const sheet = nodes[index].sheet;
         if (sheet) sheets.push(sheet);
       }
-      Object.defineProperty(sheets, "item", {
-        value(index) { return this[index] || null; },
-      });
       cachedDocumentStyleSheets = sheets;
       cachedDocumentStyleSheetsGeneration = generation;
       return cachedDocumentStyleSheets;
@@ -7200,26 +6832,10 @@
     },
   });
   Object.defineProperty(__tilefinchRealmGlobal, "opener", {
-    configurable: false,
+    configurable: true,
     enumerable: true,
-    writable: false,
+    writable: true,
     value: null,
-  });
-  /* A host may open the URL independently. Never expose an opener or a
-     partial WindowProxy; still pass the URL through the popunder guard. */
-  const noteNewWindow = __tilefinchRealmGlobal.__tilefinchNoteNewWindow;
-  Object.defineProperty(__tilefinchRealmGlobal, "open", {
-    configurable: false,
-    enumerable: false,
-    writable: false,
-    value: {
-      open: (url = undefined, target = undefined) => {
-        const href = url === undefined ? "" : String(url);
-        if (noteNewWindow) noteNewWindow(href, target == null ||
-          !/^_(self|top|parent)$/i.test(String(target)));
-        return null;
-      },
-    }.open,
   });
   Object.defineProperty(__tilefinchRealmGlobal, "location", Object.getOwnPropertyDescriptor({
     get location() {
@@ -7234,7 +6850,7 @@
   /* [Replaceable] window.origin: the origin of the document's location. */
   Object.defineProperty(__tilefinchRealmGlobal, "origin", Object.getOwnPropertyDescriptor({
     get origin() {
-      return location.origin;
+      return documentOrigin();
     },
     set origin(value) {
       Object.defineProperty(__tilefinchRealmGlobal, "origin", {
@@ -7452,7 +7068,7 @@
         throw new DOMException("Invalid target origin", "SyntaxError");
       let parsed;
       try {
-        parsed = new TilefinchURL(text, location.href);
+        parsed = new TilefinchURL(text, document.baseURI);
       } catch (_) {
         throw new DOMException("Invalid target origin", "SyntaxError");
       }
@@ -7466,11 +7082,11 @@
   __tilefinchRealmGlobal.__tilefinchPostParentMessage = (
     data, targetOrigin = "/", count,
   ) => postNativeFrameMessage(0, data,
-    normalizePostMessageTarget(targetOrigin, location.origin, count));
+    normalizePostMessageTarget(targetOrigin, documentOrigin(), count));
   __tilefinchRealmGlobal.__tilefinchPostTopMessage = (
     data, targetOrigin = "/", count,
   ) => postNativeFrameMessage(-1, data,
-    normalizePostMessageTarget(targetOrigin, location.origin, count));
+    normalizePostMessageTarget(targetOrigin, documentOrigin(), count));
   /* The nested-frame WindowProxy subsystem lives in frames.js. It is a
      first-use-free eager module installed here with this module's private
      helpers; the installer is removed so no privileged bridge remains on
@@ -7504,12 +7120,21 @@
   // pristine snapshots, indexed by position (equal URLs are commonplace).
   // Before publication, pending edits are still private to this realm.
   let navigationHooks, navigationFactory,
-    restoration = "auto", current = {__proto__:null,url:location.href, data:null, position:0},
+    visitKind = 0, restoration = "auto", current = {__proto__:null,url:location.href, data:null, position:0},
     historyState = null, stateReady = true;
   const snapshots = {__proto__:null, 0:current};
-  const readState = () => {
+  const dataOf = item => {
+      // What an earlier realm of this entry left is read when it is asked for.
+      const wire = item.wire;
+      if (wire) {
+        item.wire = null;
+        try { item.data = decodeFrameMessage(wire); } catch (_) {}
+      }
+      return item.data;
+    },
+    readState = () => {
       if (!stateReady) {
-        historyState = copyState(current.data);
+        historyState = copyState(dataOf(current));
         stateReady = true;
       }
       return historyState;
@@ -7541,7 +7166,9 @@
         if (operation) navigationHooks.fail(operation, error);
         throw error;
       }
-      if (push && old?.position === position) {
+      // A restored realm can have holes: go(-2) need not have visited
+      // the intervening slot, even if navigation has never been read.
+      if (push && (old?.position === position || visitKind)) {
         for (let i = 1; i < 64; i++) {
           const next = (position + i) >>> 0;
           if (snapshots[next & 63]?.position === next) {
@@ -7568,7 +7195,12 @@
       const from = current;
       const saved = snapshots[position & 63];
       current = saved?.position === position && saved.url === url
-        ? saved : (snapshots[position & 63] = {__proto__:null,position, url, data:null});
+        ? saved : (snapshots[position & 63] = {__proto__:null,position, url, data:null,
+            pendingState:true});
+      if (current.pendingState) {
+        current.wire = historyTarget(0, true);
+        current.pendingState = false;
+      }
       const restored = current;
       stateReady = false;
       historyState = null;
@@ -7594,6 +7226,8 @@
         }
         const target = historyTarget(delta);
         if (target === null) return navigationHooks?.unavailable(request);
+        if (target === true) return request
+          ? navigationHooks.unavailable(request) : requestNavigation(delta);
         const position = target ? target[1] : (current.position + delta) >>> 0,
           staged = snapshots[position & 63];
         if ((!target && staged?.position !== position) ||
@@ -7608,6 +7242,7 @@
             new DOMException("History entry unavailable", "InvalidStateError"));
           return;
         }
+        domShared.markFragment(url);
         if (restoreHistory(url, oldURL, position, operation))
           domShared.applyHistoryScroll(top);
       });
@@ -7625,7 +7260,8 @@
     get scrollRestoration() { return restoration; },
     set scrollRestoration(value) {
       value = String(value);
-      if (value === "auto" || value === "manual") restoration = value;
+      if (value === "auto" || value === "manual")
+        setHistoryURL((restoration = value) === "manual");
     },
     replaceState(state, title, url = undefined) { writeHistory(state, url, false); },
     pushState(state, title, url = undefined) { writeHistory(state, url, true); },
@@ -7633,10 +7269,29 @@
     forward() { goHistory(1); },
     go(delta = 0) { goHistory(delta); },
   };
-  exposeInterface("History", __tilefinchRealmGlobal.history);
-  __tilefinchRealmGlobal.__tilefinchCommitSameDocument = (url, oldURL) => {
-    writeHistory(null, url, true, true);
-    notifyHash(oldURL, url);
+  /* The members are the interface's: a page wraps them there. */
+  {
+    const members = __tilefinchRealmGlobal.history;
+    exposeInterface("History", __tilefinchRealmGlobal.history = {});
+    Object.defineProperties(History.prototype, Object.getOwnPropertyDescriptors(members));
+  }
+  /* The host: with one argument, the state of an entry as text (undefined
+     when it has that text already); else how this visit began. */
+  __tilefinchRealmGlobal.__tilefinchEntryState = (position, visit, wire) => {
+    const item = snapshots[position & 63];
+    if (visit === undefined) {
+      if (item?.position !== position || item.pendingState || item.wire) return undefined;
+      if (item.data === null) return null;
+      try {
+        const text = encodeFrameMessage(item.data);
+        return typeof text === "string" ? text : null;
+      } catch (_) { return null; }
+    }
+    snapshots[0] = null;
+    snapshots[position & 63] = current =
+      {__proto__:null, url:location.href, data:null, wire, position};
+    stateReady = false;
+    startedBy(visit);
   };
   __tilefinchRealmGlobal.__tilefinchRestoreSameDocument = restoreHistory;
   /* The Navigation API projects the same ring. Do not copy URLs, allocate
@@ -7644,9 +7299,15 @@
   const ensureNavigation = __tilefinchRealmGlobal.__tilefinchEnsureNavigationBootstrap,
     requestNavigation = __tilefinchRealmGlobal.__tilefinchRequestNavigation,
     getBaseURL = __tilefinchRealmGlobal.__tilefinchDocumentBaseURI,
-    findId = document.getElementById, scrollToElement = Element.prototype.scrollIntoView,
-    decodeFragment = decodeURIComponent,
     navAttribute = Function.call.bind(Element.prototype.getAttribute);
+  /* For scheduler.js, which follows links and fragments. */
+  domShared.navigationSupport = {
+    writeHistory, notifyHash, dispatchWindowEvent:event => dispatchWindowEvent(event),
+    navigateLocation, location, navAttribute, asciiLower, trustedFunctionApply,
+    indexOf:trustedStringIndexOf, slice:trustedStringSlice,
+    resolveLink:href => new TilefinchURL(href, getBaseURL())._href,
+    data:() => dataOf(current), hooks:() => navigationHooks,
+  };
   __tilefinchRealmGlobal.__tilefinchSetNavigationFactory = create => {
     navigationFactory = create;
   };
@@ -7657,68 +7318,21 @@
       get() {
         if (!navigationHooks) ensureNavigation(() => {
           navigationHooks = navigationFactory({
-            current:()=>current, snapshots, copyState, writeHistory, goHistory,
-            requestNavigation, notifyHash, browserDispatch, trustedEvent, newEvent,
+            current:()=>current, snapshots, historyTarget, copyState, writeHistory, goHistory,
+            requestNavigation, settleFragment:domShared.settleFragment, browserDispatch, trustedEvent, newEvent,
             getBaseURL, navAttribute, asciiLower, eventHandlerAttribute:domShared.eventHandlerAttribute,
             indexOf:trustedStringIndexOf, slice:trustedStringSlice,
             webString:trustedWebIDLString, opaque:()=>locationOpaqueOrigin,
-            scroll(fragment) {
-              if (!fragment) return domShared.applyHistoryScroll(0);
-              try { fragment = decodeFragment(fragment); } catch (_) {}
-              const target = trustedFunctionApply(findId, document, [fragment]);
-              if (target) trustedFunctionApply(scrollToElement, target, []);
-              else if (asciiLower(fragment) === "top") domShared.applyHistoryScroll(0);
-            },
           });
-          domShared.navigateLink = navigationHooks.link;
           navigationFactory = null;
         });
         return navigationHooks.interfaces[name];
       },
     });
   }
-  /* Handler attributes register through the bootstrap's own listener
-     methods, never a page's replacement of them. */
-  const trustedAddEventListener = Function.call.bind(
-      trustedEventTargetPrototype.addEventListener),
-    trustedRemoveEventListener = Function.call.bind(
-      trustedEventTargetPrototype.removeEventListener),
-    windowMessageHandlers = new TrustedMap(),
-    setWindowMessageHandler = (type, value) => {
-      let slot = trustedMapGet(windowMessageHandlers, type);
-      if (!slot) {
-        slot = { value: null, wrapper: null };
-        trustedMapSet(windowMessageHandlers, type, slot);
-      }
-      const callback = typeof value === "function" ? value : null;
-      if (callback === slot.value) return;
-      slot.value = callback;
-      if (callback !== null && slot.wrapper === null) {
-        /* Event-handler attributes occupy one stable position in the shared
-           listener list. Replacing a handler preserves that position; a
-           null/re-add pair registers a new position at the end. */
-        slot.wrapper = function (event) {
-          const current = slot.value;
-          if (typeof current === "function")
-            return trustedFunctionApply(current, this, [event]);
-        };
-        trustedAddEventListener(
-          __tilefinchRealmGlobal, type, slot.wrapper, false);
-      } else if (callback === null && slot.wrapper !== null) {
-        trustedRemoveEventListener(
-          __tilefinchRealmGlobal, type, slot.wrapper, false);
-        slot.wrapper = null;
-      }
-    };
-  for (const type of ["message", "messageerror", "resize"])
-    Object.defineProperty(__tilefinchRealmGlobal, "on" + type, {
-      configurable: true,
-      enumerable: true,
-      get() { return trustedMapGet(windowMessageHandlers, type)?.value || null; },
-      set(value) { setWindowMessageHandler(type, value); },
-    });
   __tilefinchRealmGlobal.__tilefinchInvokeWindowEvent = (event, capture) => {
     const es = domShared.eventState(event);
+    if (capture) domShared.prepareWindowHandler(event.type);
     es.currentTarget = __tilefinchRealmGlobal;
     es.eventPhase = __tilefinchRealmGlobal === es.target ? 2 : capture ? 1 : 3;
     __tilefinchRealmGlobal.__tilefinchInvokeEventTarget(
@@ -7736,7 +7350,6 @@
       path = [__tilefinchRealmGlobal];
     __tilefinchRealmGlobal.__tilefinchPrepareEvent(
       value, __tilefinchRealmGlobal, path, author);
-    domShared.prepareWindowHandler(value.type);
     if (!es.stopped) {
       __tilefinchRealmGlobal.__tilefinchInvokeWindowEvent(value, true);
       if (!es.stopped)
@@ -7760,13 +7373,14 @@
     const value = event,
       path = [__tilefinchRealmGlobal];
     __tilefinchRealmGlobal.__tilefinchPrepareEvent(value, __tilefinchRealmGlobal, path);
+    domShared.prepareWindowHandler(value.type);
     const finish = () => {
         __tilefinchRealmGlobal.__tilefinchFinishEventDispatch(value);
         __tilefinchRecordEvent();
       },
       invokeHandler = () => {
-        if (value.type === "error" || value.type === "load") return;
-        if (trustedMapHas(windowMessageHandlers, trustedString(value.type))) return;
+        /* Its handler attributes are among the listeners already. */
+        if (("on" + value.type) in Window.prototype) return;
         const handler = __tilefinchRealmGlobal["on" + value.type];
         if (typeof handler !== "function") return;
         const es = domShared.eventState(value);
@@ -8013,6 +7627,10 @@
         return values.userAgent.startsWith("Mozilla/")
           ? values.userAgent.slice(8)
           : "";
+      }
+      get doNotTrack() {
+        if (!platformNavigatorBrand(this)) throw new TypeError("Illegal invocation");
+        return null;
       }
       get language() {
         if (!platformNavigatorBrand(this)) throw new TypeError("Illegal invocation");
@@ -8547,72 +8165,10 @@
   class DOMRect extends DOMRectReadOnly {}
   __tilefinchRealmGlobal.DOMRectReadOnly = DOMRectReadOnly;
   __tilefinchRealmGlobal.DOMRect = DOMRect;
-  const
-    /* The element's font size, read only for a value that has an em term
-       to resolve: the read costs a cascade the value itself did not. */
-    computedFontSize = (node) =>
-      parseFloat(
-        __tilefinchComputedStyleGet(node.__handle, "font-size", ""),
-      ) || 16,
-    computedSparseValue = (node, name, value) => {
-      if (name === "flex-basis") {
-        const text = String(value).trim();
-        let match = text.match(
-          /^calc\(\s*(-?(?:\d+(?:\.\d*)?|\.\d+))px\s*([+-])\s*((?:\d+(?:\.\d*)?|\.\d+))em\s*\)$/i,
-        );
-        if (match) {
-          const fontSize = computedFontSize(node);
-          const result = Math.max(
-            0,
-            Number(match[1]) +
-              (match[2] === "-" ? -1 : 1) * Number(match[3]) * fontSize,
-          );
-          return String(Math.round(result * 1000) / 1000) + "px";
-        }
-        match = text.match(
-          /^calc\(\s*(-?(?:\d+(?:\.\d*)?|\.\d+))%\s*\)$/i,
-        );
-        if (match) return String(Number(match[1])) + "%";
-        match = text.match(
-          /^calc\(\s*(-?(?:\d+(?:\.\d*)?|\.\d+))%\s*\+\s*0px\s*\)$/i,
-        );
-        if (match) return String(Number(match[1])) + "%";
-        return value;
-      }
-      if (
-        !name.startsWith("scroll-margin") &&
-        !name.startsWith("scroll-padding")
-      )
-        return value;
-      const padding = name.startsWith("scroll-padding");
-      let fontSize = 0;
-      return String(value).replace(
-        /calc\(\s*(-?(?:\d+(?:\.\d*)?|\.\d+))px\s*([+-])\s*((?:\d+(?:\.\d*)?|\.\d+))em\s*\)/gi,
-        (_match, pixels, operator, ems) => {
-          if (fontSize === 0) fontSize = computedFontSize(node);
-          let result =
-            Number(pixels) +
-            (operator === "-" ? -1 : 1) * Number(ems) * fontSize;
-          if (padding && result < 0) result = 0;
-          return String(Math.round(result * 1000) / 1000) + "px";
-        },
-      );
-    };
   let computedStyleLonghandList = null;
-  const computedStyleToken = {},
+  const styleValues = globalThis.__tilefinchStyleValues,
+    computedStyleToken = {},
     csSym = Symbol(),
-    computedStyleFallbacks = {
-      display: "block",
-      visibility: "visible",
-      opacity: "1",
-      contentVisibility: "visible",
-      position: "static",
-      transform: "none",
-      perspective: "none",
-      filter: "none",
-      contain: "none",
-      overflow: "visible",
-    },
     computedStyleState = (v) => {
       const s = v && typeof v === "object" ? v[csSym] : undefined;
       if (!s) throw new TypeError("Illegal invocation");
@@ -8652,25 +8208,18 @@
       name = __tilefinchCssName(name);
       /* A disconnected element's declaration block is empty. */
       if (!computedStyleRendered(state)) return "";
+      const read = Number.isInteger(handle) && handle > 0
+        ? (own) => __tilefinchComputedStyleGet(handle, own, state.pseudo)
+        : () => "";
       /* The host resolves the cascade, inheritance, var() substitution and
-         custom properties. An empty custom property is meaningful
-         (guaranteed-invalid). */
-      const computed = Number.isInteger(handle) && handle > 0
-        ? __tilefinchComputedStyleGet(handle, name, state.pseudo)
-        : "";
-      if (computed !== "" || name.startsWith("--"))
-        return computedSparseValue(node, name, computed);
-      /* A miss means the host had nothing to resolve with: the property is
-         one it does not support, the node is virtual, or no stylesheet is
-         attached yet. With a cascade present a supported property never
-         resolves to "", so authored inline text cannot displace a resolved
-         value -- it may say `inherit`, use var() or relative units, or lose
-         to an !important rule. It is a best effort for this case only, and
-         is read here rather than before every lookup. */
-      return computedSparseValue(
-        node, name,
-        node.style.getPropertyValue(name) ||
-          computedStyleFallbacks[name] || "");
+         custom properties; an empty custom property is meaningful
+         (guaranteed-invalid). Shorthands, logical names and spelling are
+         cssom-values.js. Without a cascade only the element's own
+         declarations have a value. */
+      return name.startsWith("--") ? read(name)
+        : __tilefinchComputedStyleSupport(name) && read("display") === ""
+          ? node.style?.getPropertyValue(name) ?? ""
+        : styleValues().computed(name, read, node.style);
     },
     computedStyleReadonly = () => {
       throw new DOMException(
@@ -8692,7 +8241,7 @@
         ? computedStyleLonghands()[index] : "";
     }
     getPropertyValue(name) {
-      return computedStyleRead(computedStyleState(this), name);
+      return computedStyleRead(computedStyleState(this), String(name)) ?? "";
     }
     getPropertyPriority(_name) { computedStyleState(this); return ""; }
     [Symbol.iterator]() {
@@ -8723,7 +8272,7 @@
       return name in object
         ? Reflect.get(object, name, receiver)
         : typeof name === "string"
-          ? object.getPropertyValue(name) : undefined;
+          ? computedStyleRead(object[csSym], name) : undefined;
     },
     set() { computedStyleReadonly(); },
     deleteProperty() { computedStyleReadonly(); },
@@ -8737,7 +8286,8 @@
       return (
         name in object ||
         (typeof name === "string" &&
-          __tilefinchComputedStyleSupport(__tilefinchCssName(name)))
+          (__tilefinchComputedStyleSupport(name = __tilefinchCssName(name)) ||
+            styleValues().implements(name)))
       );
     },
     ownKeys(object) {
@@ -8832,7 +8382,8 @@
               .replace(/\s+/g, " ")
               .replace(/\(\s*/g, "(")
               .replace(/\s*\)/g, ")")
-              .replace(/\s*:\s*/g, ": ");
+              .replace(/\s*:\s*/g, ": ")
+              .replace(/\s*([<>]=?|[=\/])\s*/g, " $1 ");
             /* A media type, a condition, or both joined by "and": anything
                else is an invalid query (Media Queries 4, 3.2). */
             return /^(?:(?:(?:not|only) )?(?!(?:\d|(?:and|or|not|only|layer)(?![\w-])))(?:[\w-]|[^\0-\x7f]|\\.)+(?: and (?:not )?[\w-]*\(.*\))?|(?:not )?[\w-]*\(.*\))$/.test(
@@ -9334,8 +8885,6 @@
     Date.now = { now: () => __tilefinchDateNow(0) }.now;
   const performanceObserverState = createPrivateSlot(),
     performanceObservers = new Set(),
-    performanceObserverLimit = 16,
-    performanceObserverRecordLimit = 64,
     supportedPerformanceEntryTypes = Object.freeze([
       "mark",
       "measure",
@@ -9373,7 +8922,7 @@
       trustedSetForEach(performanceObservers, (observer) => {
         const state = performanceObserverState.get(observer);
         if (!state || !state.types.has(entry.entryType)) return;
-        if (state.records.length >= performanceObserverRecordLimit) {
+        if (!performanceEntryRoom(state.records.length)) {
           state.records.shift();
           state.dropped++;
         }
@@ -9383,15 +8932,31 @@
     },
     navigationPerformanceEntry =
       new PerformanceNavigationTiming(location.href),
-    /* One bounded buffer per entry type: each type drops its own oldest
-       entry, so resource timings recorded between performance.mark() and
-       performance.measure() never evict the mark. */
-    performanceBufferLimits = {
-      __proto__: null,
-      mark: 256,
-      measure: 64,
-      resource: 128,
-      "visibility-state": 50,
+    startedBy = visit => {
+      visitKind = visit;
+      requirePerformanceEntryState(navigationPerformanceEntry).navigation.type =
+        visit === 1 ? "reload" : "back_forward";
+    },
+    /* One buffer per entry type. Marks and measures stay until cleared
+       while memory lasts, then the oldest go. */
+    performanceEntryRoom = (count) => (count & 255) || !count
+      || (count < 8192 && domShared.mayGrow(count)),
+    /* Resource Timing's buffer: the page sets its size and is told when it
+       is full; entries past it wait for the task that tells. */
+    resourceBuffer = { size: 250, waiting: null, onfull: null },
+    resourceBufferTask = () => {
+      const buffer = performanceBuffers.resource,
+        { waiting } = resourceBuffer;
+      try {
+        for (let before; (before = waiting.length) > 0;) {
+          if (buffer.length >= resourceBuffer.size)
+            domShared.browserDispatch(performanceValue,
+              trustedEvent(newEvent("resourcetimingbufferfull")));
+          while (waiting.length && buffer.length < resourceBuffer.size)
+            buffer.push(waiting.shift());
+          if (waiting.length >= before) break;
+        }
+      } finally { resourceBuffer.waiting = null; }
     },
     performanceBuffers = {
       __proto__: null,
@@ -9411,10 +8976,22 @@
     },
     appendPerformanceEntry = (entry) => {
       const type = entry.entryType, buffer = performanceBuffer(type);
-      if (type !== "navigation" &&
-          buffer.length >= (performanceBufferLimits[type] ?? 32))
-        buffer.shift();
-      buffer.push(entry);
+      if (type === "resource"
+          && (resourceBuffer.waiting || buffer.length >= resourceBuffer.size)) {
+        if (!resourceBuffer.waiting
+            && __tilefinchRealmGlobal.__tilefinchScheduleTask(
+              resourceBufferTask, 0))
+          resourceBuffer.waiting = [];
+        if (resourceBuffer.waiting?.length < 256)
+          resourceBuffer.waiting.push(entry);
+      } else {
+        if (type === "mark" || type === "measure"
+            ? !performanceEntryRoom(buffer.length)
+            : type !== "resource" && type !== "navigation"
+              && buffer.length >= 50)
+          buffer.shift();
+        buffer.push(entry);
+      }
       notifyPerformanceObservers(entry);
       return entry;
     },
@@ -9438,7 +9015,8 @@
       );
     },
     performanceTimestamp = (value) =>
-      typeof value === "string" ? performanceMarkTime(value) : Number(value);
+      typeof value === "string" ? performanceMarkTime(value)
+        : Number(value) < 0 ? NaN : Number(value);
   __tilefinchRealmGlobal.__tilefinchRecordResourceTiming = (
     name,
     initiatorType,
@@ -9663,7 +9241,8 @@
     });
   exposeInterface("PerformanceTiming", performanceTiming);
   Object.freeze(performanceTiming);
-  const performanceNavigation = Object.freeze({ type: 0, redirectCount: 0 });
+  const performanceNavigation = Object.freeze({
+    get type() { return visitKind; }, redirectCount: 0 });
   Object.defineProperties(Performance.prototype, {
     timeOrigin: {
       configurable: true,
@@ -9679,6 +9258,18 @@
       configurable: true,
       enumerable: true,
       get() { requirePerformanceValue(this); return performanceNavigation; },
+    },
+    onresourcetimingbufferfull: {
+      configurable: true,
+      enumerable: true,
+      get() { requirePerformanceValue(this); return resourceBuffer.onfull; },
+      set(value) {
+        requirePerformanceValue(this);
+        if (resourceBuffer.onfull)
+          this.removeEventListener("resourcetimingbufferfull", resourceBuffer.onfull);
+        resourceBuffer.onfull = typeof value === "function" ? value : null;
+        if (value) this.addEventListener("resourcetimingbufferfull", resourceBuffer.onfull);
+      },
     },
   });
   /* Removes the named entries, or every entry without a name, in place. */
@@ -9711,8 +9302,8 @@
         start = hasStart ? performanceTimestamp(startOrOptions.start) : 0;
         end = hasEnd ? performanceTimestamp(startOrOptions.end) : undefined;
         const duration = hasDuration ? Number(startOrOptions.duration) : NaN;
-        if (hasDuration && (!Number.isFinite(duration) || duration < 0))
-          throw new TypeError("duration must be finite and nonnegative");
+        if (hasDuration && !Number.isFinite(duration))
+          throw new TypeError("duration must be finite");
         if (!hasStart && hasDuration) start = end - duration;
         else if (!hasEnd)
           end = hasDuration ? start + duration : __tilefinchPerformanceNow(5);
@@ -9728,9 +9319,8 @@
             ? performanceTimestamp(endMark)
             : __tilefinchPerformanceNow(5);
       }
-      if (!Number.isFinite(start) || !Number.isFinite(end)
-          || start < 0 || end < start)
-        throw new TypeError("measure timestamps must be ordered and nonnegative");
+      if (!Number.isFinite(start) || !Number.isFinite(end))
+        throw new TypeError("measure timestamps must be finite");
       const entry = new PerformanceMeasure(
         performanceMeasureToken, String(name), start, end - start, detail,
       );
@@ -9764,7 +9354,11 @@
       requirePerformanceValue(this);
       performanceBuffers.resource.length = 0;
     },
-    setResourceTimingBufferSize() { requirePerformanceValue(this); },
+    setResourceTimingBufferSize(size) {
+      requirePerformanceValue(this);
+      /* At most what observers and marks may hold. */
+      resourceBuffer.size = Math.min(size >>> 0, 8192);
+    },
       toJSON() {
         return { timeOrigin: requirePerformanceValue(this).timeOrigin };
       },
@@ -9873,8 +9467,8 @@
             supportedPerformanceEntryTypes.includes(type),
           ),
         );
-      if (performanceObservers.size >= performanceObserverLimit &&
-          !performanceObservers.has(this))
+      if (!performanceObservers.has(this)
+          && !performanceEntryRoom(performanceObservers.size << 6))
         throw new RangeError("PerformanceObserver quota exceeded");
       if (hasType) {
         for (const type of types) state.types.add(type);
@@ -9886,7 +9480,7 @@
       };
       if (hasType && options.buffered && types.has(requested[0])) {
         for (const entry of performanceBuffers[requested[0]] || []) {
-          if (state.records.length >= performanceObserverRecordLimit) {
+          if (!performanceEntryRoom(state.records.length)) {
             state.records.shift();
             state.dropped++;
           }
@@ -9936,7 +9530,9 @@
       complete();
       return;
     }
-    const value = trustedEvent(newEvent(type, { bubbles })),
+    const value = trustedEvent(type === "pageshow"
+        ? newEvent(type, { bubbles, cancelable: true }, "PageTransitionEvent")
+        : newEvent(type, { bubbles })),
       path = onWindow ? [win] : [document, win],
       invoke = win.__tilefinchInvokeEventTargetCheckpointed,
       finish = () => {
@@ -9955,35 +9551,53 @@
       });
     }, true);
   };
-  let lifecycleStarted = false;
-  __tilefinchRealmGlobal.__tilefinchDispatchDOMContentLoaded = () => {
-    if (lifecycleStarted) return;
-    lifecycleStarted = true;
-    const nav = requirePerformanceEntryState(navigationPerformanceEntry),
-      timing = nav.navigation;
-    const mark = name => {
+  let lifecycleStarted = false, loadWaits = false, contentLoaded = false;
+  const navigationEntryState = () =>
+      requirePerformanceEntryState(navigationPerformanceEntry),
+    mark = name => {
       const value = __tilefinchPerformanceNow(3);
-      timing[name] = value;
+      navigationEntryState().navigation[name] = value;
       performanceTimingState[name] = performanceTimeOrigin + value;
       return value;
+    },
+    finishLoad = () => {
+      documentReadyState = "complete";
+      mark("domComplete");
+      dispatchLifecycle("readystatechange", false, false, () => {
+        mark("loadEventStart");
+        dispatchLifecycle("load", false, true, () => {
+          documentLoaded = true;
+          navigationEntryState().base[3] = Math.max(
+            0, mark("loadEventEnd") - navigationPerformanceEntry.startTime);
+          notifyPerformanceObservers(navigationPerformanceEntry);
+          dispatchLifecycle("pageshow", true, true, () => {});
+        });
+      });
     };
+  /* The page's owner ends the wait for images, frames and scripts. */
+  __tilefinchRealmGlobal.__tilefinchDispatchLoad = () => {
+    loadWaits = false;
+    if (contentLoaded) finishLoad();
+  };
+  /* The parser is done: the state deferred and module scripts run in. */
+  const becomeInteractive = (complete) => {
+    if (documentReadyState !== "loading") return complete();
     documentReadyState = "interactive";
     mark("domInteractive");
-    dispatchLifecycle("readystatechange", false, false, () => {
+    dispatchLifecycle("readystatechange", false, false, complete);
+  };
+  /* `waits` null: deferred scripts come first. */
+  __tilefinchRealmGlobal.__tilefinchDispatchDOMContentLoaded = (waits) => {
+    if (waits === null) return becomeInteractive(() => {});
+    if (lifecycleStarted) return;
+    lifecycleStarted = true;
+    loadWaits = waits === true;
+    becomeInteractive(() => {
       mark("domContentLoadedEventStart");
       dispatchLifecycle("DOMContentLoaded", true, false, () => {
-        __tilefinchRealmGlobal.__tilefinchMaybeStartMotion?.(true);
         mark("domContentLoadedEventEnd");
-        documentReadyState = "complete";
-        mark("domComplete");
-        dispatchLifecycle("readystatechange", false, false, () => {
-          mark("loadEventStart");
-          dispatchLifecycle("load", false, true, () => {
-            nav.base[3] = Math.max(
-              0, mark("loadEventEnd") - navigationPerformanceEntry.startTime);
-            notifyPerformanceObservers(navigationPerformanceEntry);
-          });
-        });
+        contentLoaded = true;
+        if (!loadWaits) finishLoad();
       });
     });
   };

@@ -798,6 +798,7 @@ static int test_web_runtime(void)
     if (test_overflow_cache_long_clipped_page(&budget) != 0) return 1;
     puts("test: fixed and sticky passes visit only their own commands");
     if (test_overlay_passes_skip_unrelated_commands(&budget) != 0) return 1;
+    if (test_faded_layer_raises_nothing(&budget) != 0) return 1;
     puts("test: a stuck sticky header clips its overflow from the cache");
     if (test_stuck_sticky_overflow_uses_cache(&budget) != 0) return 1;
     puts("test: a long text run stops past the tile it paints");
@@ -2318,7 +2319,8 @@ static int test_web_runtime(void)
           && legacy_body_style.background == 0xf6f6ef
           && legacy_body_style.color == 0x010203
           && legacy_center_style.display == DISPLAY_BLOCK
-          && legacy_center_style.text_align == TEXT_ALIGN_CENTER
+          && legacy_center_style.text_align
+                 == (TEXT_ALIGN_CENTER | TEXT_ALIGN_BLOCKS)
           && legacy_table_style.has_background
           && legacy_table_style.background == 0xff6600
           && legacy_table_style.has_width
@@ -2330,7 +2332,8 @@ static int test_web_runtime(void)
           && legacy_cell_style.padding.right == 2
           && legacy_cell_style.padding.bottom == 2
           && legacy_cell_style.padding.left == 2
-          && legacy_cell_style.text_align == TEXT_ALIGN_RIGHT
+          && legacy_cell_style.text_align
+                 == (TEXT_ALIGN_RIGHT | TEXT_ALIGN_BLOCKS)
           && layout_build(&legacy_layout, &budget, &legacy_document,
                           &legacy_sheet, NULL, NULL, 480)
           && legacy_layout.page_background == 0xf6f6ef);
@@ -2779,10 +2782,9 @@ static int test_web_runtime(void)
     excess_layout.node_box_count++;
     CHECK(layout_positioned_command_escapes_clip_indexed(
         &excess_layout, 0, sibling_clip_box, &clip_index));
-    /* When the fixed index fills, skip ordinary boxes in its bitmap prefix
-       but still examine every box beyond that prefix. The winning owner is
-       deliberately in the exhaustive tail. */
-    const size_t tail_count = 2600u;
+    /* The last partial group must be covered without walking hundreds of
+       ordinary boxes in the gap. Compare both outcomes to a full scan. */
+    const size_t tail_count = 2601u;
     LayoutNodeBox *tail_boxes = budget_calloc(&budget, tail_count, sizeof(*tail_boxes));
     CHECK(tail_boxes != NULL);
     for (size_t i = 0; i < LAYOUT_POSITIONED_CLIP_INDEX_LIMIT + 1u; i++) {
@@ -2792,15 +2794,16 @@ static int test_web_runtime(void)
     tail_boxes[tail_count - 1u] = excess_positioned[LAYOUT_POSITIONED_CLIP_INDEX_LIMIT];
     LayoutDocument tail_layout = {.node_boxes = tail_boxes, .node_box_count = tail_count};
     layout_positioned_clip_index_prepare(&tail_layout, &clip_index);
-    CHECK(!clip_index.complete && clip_index.bitmap_prefix
+    CHECK(!clip_index.complete && clip_index.group_shift == 1u
         && layout_positioned_command_escapes_clip_indexed(
             &tail_layout, 0, sibling_clip_box, &clip_index)
-        && clip_index.candidates_visited == LAYOUT_POSITIONED_CLIP_INDEX_LIMIT + 1u
-            + tail_count - LAYOUT_POSITIONED_CLIP_INDEX_LIMIT * 32u);
+        && layout_positioned_command_escapes_clip(&tail_layout, 0, sibling_clip_box)
+        && clip_index.candidates_visited <= LAYOUT_POSITIONED_CLIP_INDEX_LIMIT + 3u);
     tail_boxes[tail_count - 1u].positioned_ancestor_distance = 0;
     layout_positioned_clip_index_prepare(&tail_layout, &clip_index);
     CHECK(!layout_positioned_command_escapes_clip_indexed(
-        &tail_layout, 0, sibling_clip_box, &clip_index));
+        &tail_layout, 0, sibling_clip_box, &clip_index)
+        && !layout_positioned_command_escapes_clip(&tail_layout, 0, sibling_clip_box));
     budget_free(&budget, tail_boxes);
     CHECK(shell_box != NULL && second_box != NULL
           && shell_box->width == 248 && shell_box->height >= 90

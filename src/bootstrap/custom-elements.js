@@ -417,7 +417,8 @@
           "A custom element definition is already running",
           "NotSupportedError",
         );
-      if (activeDefinitions.size >= 512)
+      if (activeDefinitions.size >= 1024
+          && !__tilefinchMayGrow(activeDefinitions.size))
         throw new DOMException(
           "Custom element registry limit reached",
           "QuotaExceededError",
@@ -523,7 +524,8 @@
       if (found) return Promise.resolve(found);
       let waiter = activeWaiting.get(name);
       if (!waiter) {
-        if (activeWaiting.size >= 512)
+        if (activeWaiting.size >= 1024
+            && !__tilefinchMayGrow(activeWaiting.size))
           return Promise.reject(
             new DOMException(
               "Custom element waiter limit reached",
@@ -570,7 +572,7 @@
   );
   {
     const internalsByElement = new WeakMap(),
-      customStateLimit = 32,
+      customStateLimit = 1024,
       /* platform.js's, which its ValidityState reads too. */
       validityKeys = domShared.validityKeys,
       definitionForInternals = (element) => {
@@ -646,16 +648,20 @@
             "QuotaExceededError",
           );
         this.__state.names.add(value);
+        this.__state.changed();
         return this;
       }
       delete(value) {
-        return this.__state.names.delete(String(value));
+        const held = this.__state.names.delete(String(value));
+        if (held) this.__state.changed();
+        return held;
       }
       has(value) {
         return this.__state.names.has(String(value));
       }
       clear() {
         this.__state.names.clear();
+        this.__state.changed();
       }
       entries() {
         return this.__state.names.entries();
@@ -690,9 +696,21 @@
         this.__validity = Object.create(null);
         this.__anchor = null;
         this.__aria = Object.create(null);
+        const names = new Set();
         this.__states = new CustomStateSet(internalsByElement, {
-          names: new Set(),
+          names,
+          /* The list :state() reads. */
+          changed: () => {
+            if (!(target.__handle > 0)) return;
+            let list = "";
+            names.forEach((name) => { list += (list && " ") + name; });
+            if (list) __tilefinchSetAttribute(target.__handle, "data-tilefinch-state", list);
+            else __tilefinchRemoveAttribute(target.__handle, "data-tilefinch-state");
+          },
         });
+        /* A clone starts without the states of its source. */
+        if (target.hasAttribute("data-tilefinch-state"))
+          this.__states.clear();
         this.__validityState = domShared.validityState((name) => {
           if (name !== "valid") return !!this.__validity[name];
           for (const key of validityKeys)
@@ -902,17 +920,33 @@
     globalThis.ElementInternals = ElementInternals;
     globalThis.CustomStateSet = CustomStateSet;
   }
+  let sheetTextRefusedUntil = 0;
   const constructedImportRule = (rule) =>
     /^@import(?:\s|url|\()/i.test(
       String(rule)
         .replace(/\/\*[\s\S]*?\*\//g, "")
         .trimStart(),
     ),
-    /* A constructed sheet keeps at most this many characters of rule text
-       (its rules joined by newlines): a memory bound, not a rule count.
-       Text past it is not applied; the complete rules before it are, as
-       for an oversized <link> sheet (stylesheet_complete_rules_prefix). */
-    constructedSheetTextLimit = 256 * 1024,
+    /* How many characters of rule text (its rules joined by newlines) a
+       sheet that needs `length` of them, and holds `held`, may keep: a
+       memory bound, not a rule count. Past the first bound the sheet needs
+       heap for its new rules, the joined text and the native copy; past the second (the native store's
+       own) none is taken. Text past it is not applied; the complete rules
+       before it are, as for an oversized <link> sheet
+       (stylesheet_complete_rules_prefix). A refusal holds for a while: a
+       page inserting rules one by one must not have the heap collected for
+       each. */
+    sheetTextLimit = (length, held = 0) => {
+      const small = 256 * 1024, large = 1024 * 1024;
+      if (length <= small) return small;
+      const now = globalThis.__tilefinchSchedulerTime();
+      if (now < sheetTextRefusedUntil) return small;
+      if (length > large) length = large;
+      if (domShared.memoryFits(length * 4 - (held < length ? held : length) * 3))
+        return large;
+      sheetTextRefusedUntil = now + 1000;
+      return small;
+    },
     /* Splits CSS text into its top-level statements with the native
        tokenizer that bounds <link> sheets (stylesheet_next_statement in
        src/resources.c).  CSS has no fatal syntax errors, so this never
@@ -933,7 +967,9 @@
           ? text.slice(start, end).trim() + closing
           : text.slice(start, end).trim();
         start = end;
-        if (!rule || constructedImportRule(rule)) return true;
+        /* What is no rule at all is not listed. */
+        const at = /^(?:@([-\w]+)|\})/.exec(rule);
+        if (!rule || (at && !knownAtRule.test(at[1]))) return true;
         const cost = rule.length + (rules.length ? 1 : 0);
         if (cost > limit - used) return false;
         used += cost;
@@ -949,7 +985,7 @@
            token. This bounds the native offsets array and UTF-8 conversion
            without changing the joined-rule quota. */
         const base = start,
-          scanLimit = constructedSheetTextLimit + 1,
+          scanLimit = limit + 1,
           scanSize = Math.min(scanLimit, scanWindow),
           scanEnd = Math.min(text.length, base + scanSize),
           ends = nativeStatementEnds(text.slice(base, scanEnd)),
@@ -991,33 +1027,51 @@
      the first time a page reads cssRules or names a rule interface, so pages
      that never inspect rules pay nothing at startup. */
   const makeTextStyle = globalThis.__tilefinchMakeTextStyle,
+    styleValues = globalThis.__tilefinchStyleValues,
     ensureRuleBootstrap = __tilefinchRealmGlobal.__tilefinchEnsureRuleBootstrap,
     assertSelector = __tilefinchRealmGlobal.__tilefinchAssertSelector;
   delete globalThis.__tilefinchMakeTextStyle;
+  delete globalThis.__tilefinchStyleValues;
   const ruleToken = {},
     ruleInterfaces = [
       "CSSRule", "CSSStyleRule", "CSSGroupingRule", "CSSConditionRule",
       "CSSMediaRule", "CSSSupportsRule", "CSSImportRule", "CSSFontFaceRule",
-      "CSSKeyframesRule", "CSSKeyframeRule",
+      "CSSKeyframesRule", "CSSKeyframeRule", "CSSContainerRule",
+      "CSSLayerBlockRule", "CSSLayerStatementRule", "CSSScopeRule",
+      "CSSStartingStyleRule", "CSSNamespaceRule", "CSSPageRule",
+      "CSSPropertyRule", "CSSCounterStyleRule", "CSSNestedDeclarations",
+      "CSSRuleList", "MediaList",
     ];
   let ruleModel = null;
-  const ruleList = (rules) =>
-      Object.defineProperty(rules, "item", {
+  const ruleList = (rules) => {
+      if (ruleModel)
+        Object.setPrototypeOf(rules, ruleModel.model.CSSRuleList.prototype);
+      return Object.defineProperty(rules, "item", {
         configurable: true,
         value: (index) => rules[Number(index) >>> 0] ?? null,
-      }),
+      });
+    },
     /* One rule: a block whose braces balance, or an at-rule statement. */
+    knownAtRule = /^(?:media|supports|import|font-face|(?:-webkit-)?keyframes|container|layer|scope|starting-style|page|property|counter-style|namespace|font-feature-values|font-palette-values|position-try|view-transition)$/i,
     validRuleText = (rule) => {
       const text = rule.trim(), open = text.indexOf("{"),
         close = text.lastIndexOf("}");
+      const at = /^@([-\w]+)/.exec(text);
+      if (at && !knownAtRule.test(at[1])) return false;
       if (open < 0) return text[0] === "@" && text.endsWith(";");
       if (open === 0 && text[0] !== "@" || close < open) return false;
-      let depth = 0;
-      for (const char of text) {
-        if (char === "{") depth++;
-        else if (char === "}" && --depth < 0) return false;
+      if (text[0] !== "@") assertSelector(text.slice(0, open));
+      let depth = 0, next = open, end = text.indexOf("}");
+      while (end >= 0) {
+        if (next >= 0 && next < end) {
+          depth++;
+          next = text.indexOf("{", next + 1);
+        } else {
+          if (--depth < 0) return false;
+          end = text.indexOf("}", end + 1);
+        }
       }
-      return depth === 0;
+      return depth === 0 && next < 0;
     },
     rules = () => {
       if (ruleModel) return ruleModel;
@@ -1026,7 +1080,8 @@
         const create = globalThis.__tilefinchCreateRuleModel;
         delete globalThis.__tilefinchCreateRuleModel;
         ruleModel = create(ruleToken, makeTextStyle, splitConstructedRules,
-          constructedSheetTextLimit, ruleList, validRuleText, assertSelector);
+          sheetTextLimit, ruleList, validRuleText, assertSelector,
+          styleValues);
         for (const name of ruleInterfaces)
           Object.defineProperty(globalThis, name, {
             configurable: true,
@@ -1052,28 +1107,38 @@
         });
       },
     });
-  class CSSStyleSheet {
+  class StyleSheet {}
+  class StyleSheetList extends Array {
+    item(index) { return this[Number(index) >>> 0] ?? null; }
+  }
+  domShared.StyleSheetList = StyleSheetList;
+  globalThis.StyleSheet = StyleSheet;
+  globalThis.StyleSheetList = StyleSheetList;
+  class CSSStyleSheet extends StyleSheet {
     constructor(options) {
+      super();
       this.__rules = [];
       this.__textLength = 0;
+      /* The ones that can animate, once CSS motion has asked. */
       this.__cssRules = ruleList([]);
       this.__constructed = true;
       /* The native sheet element, once adopted. */
       this.__node = null;
       this.ownerNode = null;
       this.__disabled = !!options?.disabled;
-      this.media = {
-        mediaText: "",
-        length: 0,
-        matches: false,
-        item() {
-          return null;
-        },
-        [Symbol.iterator]() {
-          return [][Symbol.iterator]();
-        },
-      };
+      this.__mediaText = options?.media === undefined ? ""
+        : String(options.media.mediaText ?? options.media);
     }
+    get media() {
+      return this.__media ||= rules().mediaList(
+        () => this.ownerNode ? this.ownerNode.getAttribute("media") || ""
+          : this.__mediaText,
+        (text) => {
+          if (this.ownerNode) this.ownerNode.setAttribute("media", text);
+          else this.__mediaText = text;
+        });
+    }
+    set media(value) { this.media.mediaText = value; }
     /* Kept natively, where the cascade reads it; a constructed sheet no
        list has adopted yet keeps its own. */
     get disabled() {
@@ -1093,8 +1158,8 @@
     get __text() {
       return this.__rules.join("\n");
     }
-    /* Makes `rules` the sheet's rules. The native copy is replaced first,
-       so a refusal leaves the sheet exactly as it was. */
+    /* Makes `rules` the sheet's rules. The native copy is replaced first, so a refusal leaves the
+       sheet exactly as it was. */
     __commit(rules, keepRuleObjects = false) {
       const text = rules.join("\n");
       const nativeOwner = this.__constructed ? this.__node
@@ -1106,8 +1171,9 @@
           text, this.__constructed)
       )
         throw sheetQuotaError();
-      if (!this.__constructed && nativeOwner)
-        this.__authorRevision = nativeSheetRevision(nativeOwner.__handle);
+      if (nativeOwner) {
+        this.__noteRevision(nativeOwner);
+      }
       this.__rules = rules;
       this.__textLength = text.length;
       /* Rule objects are built once a page reads cssRules, not for every
@@ -1127,12 +1193,40 @@
           this.ownerNode.textContent = text;
       }
     }
+    __noteRevision(node) {
+      this[this.__constructed ? "__nativeRevision" : "__authorRevision"] =
+        nativeSheetRevision(node.__handle);
+    }
+    /* Adds one rule without writing the others again: a framework inserts
+       thousands one by one. False when the native copy wants the whole. */
+    __insertText(rule, index, length, live) {
+      const rules = this.__rules, node = this.__constructed ? this.__node
+        : this.ownerNode instanceof HTMLStyleElement ? this.ownerNode : null;
+      if (!rules.length || !node && !this.__constructed) return false;
+      if (node) {
+        const last = index === rules.length;
+        let tail = last ? 0 : rules.length - 1 - index;
+        for (let at = index; at < rules.length; at++) tail += rules[at].length;
+        if (!nativeSheetText(node.__handle, last ? "\n" + rule : rule + "\n",
+            this.__constructed, this.__constructed ? this.__nativeRevision
+              : this.__authorRevision, tail)) return false;
+        this.__noteRevision(node);
+      }
+      rules.splice(index, 0, rule);
+      this.__textLength = length;
+      if (!live) {
+        this.__cssRulesStale = true;
+        if (this.__cssRulesRead) this.cssRules;
+      }
+      return true;
+    }
     /* The native element for adoption, made on first use. */
     __adoptionNode() {
       if (!this.__node) {
         const node = document.createElement("style");
         if (!nativeSheetText(node.__handle, this.__text))
           throw sheetQuotaError();
+        this.__noteRevision(node);
         if (this.__disabled) nativeSheetDisabled(node.__handle, true, true);
         this.__node = node;
       }
@@ -1144,10 +1238,8 @@
           "Can't call replaceSync on non-constructed CSSStyleSheets",
           "NotAllowedError",
         );
-      const split = splitConstructedRules(
-        String(text),
-        constructedSheetTextLimit,
-      );
+      text = String(text);
+      const split = splitConstructedRules(text, sheetTextLimit(text.length));
       this.__commit(split.rules.filter((rule) => !constructedImportRule(rule)));
       this.__truncated = split.truncated;
     }
@@ -1166,6 +1258,7 @@
         this.__cssRules.length = 0;
         for (const cssText of this.__rules)
           this.__cssRules.push(parseRule(cssText, this, null));
+        if (this.__rules.length) ruleList(this.__cssRules);
       }
       return this.__cssRules;
     }
@@ -1215,21 +1308,27 @@
     }
     insertRule(rule, index = 0) {
       this.__assertWholeAuthorSheet();
-      rule = String(rule);
+      rule = String(rule).trim();
+      if (rule[0] === "@" && !/[{;]/.test(rule)) rule += ";";
       index = Number(index);
       if (!Number.isInteger(index) || index < 0 || index > this.__rules.length)
         throw new DOMException("Invalid rule index", "IndexSizeError");
-      if (
-        !rule.trim() ||
-        (!rule.includes("{") && !rule.trim().endsWith(";"))
-      )
+      if (!rule || (!rule.includes("{") && !rule.endsWith(";")))
         throw new DOMException("Invalid CSS rule", "SyntaxError");
-      if (constructedImportRule(rule))
-        throw new DOMException(
-          "@import is not allowed in constructed stylesheets",
-          "SyntaxError",
-        );
-      const split = splitConstructedRules(rule, constructedSheetTextLimit);
+      if (constructedImportRule(rule)) {
+        if (this.__constructed)
+          throw new DOMException(
+            "@import is not allowed in constructed stylesheets",
+            "SyntaxError",
+          );
+        if (this.__rules.slice(0, index).some((before) =>
+            !/^@(?:import|layer[^{]*$)/i.test(before)))
+          throw new DOMException(
+            "An @import rule stands before the other rules",
+            "HierarchyRequestError",
+          );
+      }
+      const split = splitConstructedRules(rule, sheetTextLimit(rule.length));
       if (split.truncated) throw sheetQuotaError();
       const parsed = split.rules;
       if (parsed.length !== 1)
@@ -1242,19 +1341,19 @@
       /* The text bound is the one replaceSync applies a prefix under. One
          rule has no prefix to apply: refuse it whole so cssRules always
          lists exactly the rules the cascade holds. */
-      if (
-        parsed[0].length + (this.__rules.length ? 1 : 0) >
-        constructedSheetTextLimit - this.__textLength
-      )
-        throw sheetQuotaError();
-      const rules = this.__rules.slice();
-      rules.splice(index, 0, parsed[0]);
+      const length = this.__textLength + parsed[0].length +
+        (this.__rules.length ? 1 : 0);
+      if (length > sheetTextLimit(length, this.__textLength)) throw sheetQuotaError();
       /* A list the page has read gains the one new rule object; the
          others keep their identity (rebuilding every object made each
          insert cost the whole sheet). */
       const live = this.__cssRulesRead && !this.__cssRulesStale,
         inserted = live ? parseRule(parsed[0], this, null) : null;
-      this.__commit(rules, live);
+      if (!this.__insertText(parsed[0], index, length, live)) {
+        const rules = this.__rules.slice();
+        rules.splice(index, 0, parsed[0]);
+        this.__commit(rules, live);
+      }
       if (live) this.__cssRules.splice(index, 0, inserted);
       return index;
     }
@@ -1300,10 +1399,8 @@
           const override = nativeSheetText(node.__handle);
           sheet.__constructed = true;
           try {
-            const split = splitConstructedRules(
-              String(typeof override === "string" ? override : source),
-              constructedSheetTextLimit,
-            );
+            const text = typeof override === "string" ? override : source,
+              split = splitConstructedRules(text, sheetTextLimit(text.length));
             sheet.__commit(split.rules);
             sheet.__truncated = split.truncated;
           } finally {
@@ -1350,10 +1447,13 @@
     }, "sheet"));
   }
   {
-    const adoptedByTarget = new WeakMap(),
-      setAdopted = (target, value) => {
+    const adoptedByTarget = new WeakMap();
+    /* The rules of the faces script added to document.fonts. It comes before
+       what the document adopts and is in no list a page reads. */
+    let fontSheet = null;
+    const setAdopted = (target, value) => {
         const next = __tilefinchArrayFrom(value);
-        if (next.length > 16)
+        if (next.length > 64)
           throw new DOMException(
             "Adopted stylesheet limit reached",
             "QuotaExceededError",
@@ -1383,6 +1483,8 @@
               seen.add(next[at]);
               handles.unshift(next[at].__adoptionNode().__handle);
             }
+          if (rootHandle === 0 && fontSheet)
+            handles.unshift(fontSheet.__adoptionNode().__handle);
           if (!nativeSetAdopted(rootHandle, handles))
             throw new DOMException(
               "Adopted stylesheet limit reached",
@@ -1447,6 +1549,12 @@
         adoptedByTarget.set(target, list);
         return list;
       };
+    globalThis.__tilefinchSetFontRules = (text) => {
+      const first = !fontSheet;
+      fontSheet ??= new CSSStyleSheet();
+      fontSheet.replaceSync(text);
+      if (first) setAdopted(document, adoptedList(document).sheets.slice());
+    };
     for (const prototype of [Document.prototype, ShadowRoot.prototype])
       Object.defineProperty(prototype, "adoptedStyleSheets", {
         configurable: true,
@@ -1625,7 +1733,7 @@
           synchronizeDisabled(candidate, candidateDefinition);
         }
     }
-    if (oldValue === newValue || node.__tilefinchCustomElementState !== "custom")
+    if (node.__tilefinchCustomElementState !== "custom")
       return;
     const pendingAdoption = pendingAdoptions.get(node);
     if (pendingAdoption) {

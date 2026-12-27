@@ -1562,9 +1562,8 @@ static void me_audio_service(void)
 }
 
 /* CPU side */
-int swdec_me_audio_setup(void *arena_unused)
+int swdec_me_audio_setup(void)
 {
-    (void) arena_unused;
     if (me_dead) return -1;
     if (me_audio) {
         *(void (**)(void)) UNC(&swdec_me_aux) = me_audio_service;

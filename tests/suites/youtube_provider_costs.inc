@@ -90,21 +90,6 @@ static bool write_youtube_records_replay(
     return write_youtube_records_replay_delayed(directory, records, count, NULL, NULL);
 }
 
-static void remove_youtube_records_replay(const char *directory,
-                                          size_t count)
-{
-    char path[256];
-    for (size_t i = 0; i < count; i++) {
-        snprintf(path, sizeof(path), "%s/%04zu.body", directory, i);
-        (void) unlink(path);
-        snprintf(path, sizeof(path), "%s/%04zu.meta", directory, i);
-        (void) unlink(path);
-    }
-    snprintf(path, sizeof(path), "%s/trace.meta", directory);
-    (void) unlink(path);
-    (void) rmdir(directory);
-}
-
 static YoutubeReplayRecord youtube_fixture_record(
     const char *method, const char *url, const char *content_type,
     const char *file, char **owned)
@@ -284,7 +269,7 @@ static int test_youtube_resolver_reuses_provider_identity(void)
           && youtube_resolve_job_take(streamed, &unpublished) && unpublished.itag == 18);
     youtube_resolve_job_destroy(streamed);
     fetch_trace_end();
-    remove_youtube_records_replay(bulk_directory, 1);
+    remove_records_replay(bulk_directory, 1);
     free(bulk);
     /* Cookies the identity does not depend on keep it; a new visitor
        drops it. */
@@ -303,7 +288,7 @@ static int test_youtube_resolver_reuses_provider_identity(void)
     tilefinch_platform_set_services(NULL);
     youtube_lite_document_destroy(&document);
     browser_session_destroy(&session);
-    remove_youtube_records_replay(directory, 3);
+    remove_records_replay(directory, 3);
     free(page);
     free(next);
     CHECK(budget.current == 0 && budget.external_reserved == 0);
@@ -606,7 +591,7 @@ static int test_youtube_resolver_start_and_watch_work(void)
         youtube_resolve_job_destroy(job);
         fetch_trace_end();
         browser_session_destroy(&session);
-        remove_youtube_records_replay(directory, 3);
+        remove_records_replay(directory, 3);
     }
     free(complete);
     free(partial);
@@ -699,7 +684,7 @@ static int test_youtube_rating_reuses_cached_identity(void)
     }
     browser_session_destroy(&session);
     fetch_trace_end();
-    remove_google_identity_replay(fixture, RECORDS);
+    remove_records_replay(fixture, RECORDS);
     CHECK(budget.current == 0 && budget.external_reserved == 0);
     return 0;
 }

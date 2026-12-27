@@ -450,7 +450,9 @@ typedef struct {
 bool tilefinch_view_dispatch_input(TilefinchView *view, const TilefinchPageInput *input,
                                    bool *activate, bool *changed);
 bool tilefinch_view_input(TilefinchView *view, const TilefinchPageInput *input);
-/* Coordinates are relative to the content area, excluding native chrome. */
+/* Coordinates are relative to the content area, excluding native chrome.
+   Send every MOVE: a pointer that rests while the view is stepped opens the
+   menus the page shows under :hover. */
 bool tilefinch_view_pointer(TilefinchView *view, TilefinchPointer phase, int x, int y);
 /* One primary contact in content pixels; a vertical drag cancels the tap. */
 bool tilefinch_view_touch(TilefinchView *view, TilefinchPointer phase, int x, int y);
@@ -468,10 +470,12 @@ typedef enum {
     TILEFINCH_KEY_SELECT_ALL, TILEFINCH_KEY_ESCAPE
 } TilefinchKey;
 bool tilefinch_view_key(TilefinchView *view, TilefinchKey key, bool shift);
-/* Standalone SDK editing limit, including the existing value, excluding NUL. */
-#define TILEFINCH_FIELD_BYTE_LIMIT 4096u
-/* Selection in the focused field, UTF-8 byte offsets. The host owns
-   clipboard I/O. Copy refuses sensitive fields; paste via insert_text. */
+/* The longest text a field can hold, excluding NUL. The page's memory may
+   allow less. Too long for an array on the stack. */
+#define TILEFINCH_FIELD_BYTE_LIMIT 1048576u
+/* Selection in the focused field, UTF-8 byte offsets; the page's scripts
+   read and set the same one. The host owns clipboard I/O. Copy refuses
+   sensitive fields and a buffer too small; paste via insert_text. */
 bool tilefinch_view_select(TilefinchView *view, size_t anchor, size_t caret);
 bool tilefinch_view_copy_selection(TilefinchView *view, char *output, size_t capacity);
 /* Host shows preedit; commit targets only the original field. */

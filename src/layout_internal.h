@@ -95,21 +95,24 @@ static inline bool layout_ratio_image_slot(lxb_dom_node_t *node,
 
 typedef struct {
     lxb_dom_node_t *cell;
-    uint8_t column;
-    uint8_t column_span;
-    uint8_t row_span;
+    uint16_t column;
+    uint16_t column_span;
+    uint16_t row_span;
     /* The span the cell's own row gives it, before an auto-layout table
        cuts it at the last column a cell starts in (column_span). */
-    uint8_t row_column_span;
+    uint16_t row_column_span;
 } TableCellPlacement;
 
 typedef struct {
     lxb_dom_node_t *table;
     int available_width;
     size_t count;
-    int widths[16];
+    /* `count` column widths and the cells in document order, both owned. */
+    int *widths;
     TableCellPlacement *placements;
     size_t placement_count;
+    /* Where the last lookup found its cell: the next one is mostly there. */
+    size_t placement_hint;
     lxb_dom_node_t *first_row;
     int collapsed_left_gutter;
     int collapsed_right_gutter;
@@ -119,9 +122,8 @@ typedef struct {
     uint8_t spacing_y;
     bool border_collapse;
     bool has_row_spans;
-    /* The table was narrower than its columns' specified widths, so the
-       fixed tracks end below them (table_distribute). */
-    bool squeezed;
+    /* The first column is at the right edge. */
+    bool rtl;
     /* LayoutContext.table_track_clock at the last lookup that found it. */
     uint32_t last_use;
 } TableTracks;
@@ -138,10 +140,12 @@ typedef struct {
 typedef struct {
     lxb_dom_node_t *node;
     uint32_t style_signature;
-    int top;
-    int bottom;
+    /* The largest positive and the smallest negative margin that meet. */
+    int top[2];
+    int bottom[2];
     uint64_t stamp;
     uint8_t valid_mask;
+    bool through;       /* with `top`: its margins collapse through it */
 } LayoutMarginCacheEntry;
 
 /* Layout repeatedly asks for the same node's style while measuring intrinsic
@@ -297,6 +301,16 @@ static inline int layout_scale_dimension(int value, int numerator, int denominat
 
 typedef struct LayoutBlockScratch LayoutBlockScratch;
 
+/* -webkit-line-clamp of one box, counted by the lines of every block that
+   shares its formatting context. The ranges are those of the last line
+   allowed, for the marker. */
+typedef struct {
+    size_t command_start, command_end, link_start, link_end;
+    int right;
+    uint8_t limit, lines;
+    bool pending, ended;
+} LayoutLineClamp;
+
 enum {
     LAYOUT_NODE_LINK_START,
     LAYOUT_NODE_LINK_END,
@@ -334,6 +348,7 @@ typedef struct {
    units of their own (CSS 2.1 E.2 step 8); a z-index: auto box is no
    stacking context, so only these ranges say what is its own content. */
 typedef struct {
+    lxb_dom_node_t *node;   /* NULL for a generated box */
     uint32_t start;
     uint32_t end;
 } LayoutPositionedRange;
@@ -350,6 +365,39 @@ typedef struct {
 } LayoutDeferredPaint;
 
 #define LAYOUT_DEFERRED_PAINT_LIMIT 1024u
+
+/* A box placed from the bottom of a block whose height was still open. */
+typedef struct {
+    lxb_dom_node_t *node;
+    lxb_dom_node_t *containing_node;
+    int assumed_bottom;
+} LayoutBottomFixup;
+
+#define LAYOUT_BOTTOM_FIXUP_LIMIT 4096u
+
+/* A box that waits for the height of its containing block. */
+typedef struct {
+    lxb_dom_node_t *node, *containing_node, *link_container;
+    int x, y, width;
+    size_t paint_anchor;
+    uint32_t sequence;
+    /* `node`'s generated box of this kind, or PSEUDO_NONE for itself. */
+    PseudoElement pseudo;
+    /* The containing node is an inline box: its fragments are the
+       containing block, once the block they are in is finished. */
+    bool inline_host;
+    /* The command at `paint_anchor` moved with the line and holds the
+       automatic horizontal position. */
+    bool marked;
+} LayoutPositionedHeightJob;
+
+/* A block in the flow beside or under an earlier float: its background and
+   border paint before the float (CSS 2.1 E.2 steps 4 and 5). Recorded in
+   post-order. */
+typedef struct {
+    const lxb_dom_node_t *block;
+    const lxb_dom_node_t *over;
+} LayoutFloatCover;
 
 /* visibility participates in layout and is inherited, but a descendant may
    explicitly become visible again.  Retain only visibility boundaries while
@@ -479,12 +527,15 @@ typedef struct {
    over `span` columns from `column`. The table takes off the spacing
    between the columns once it knows them (table_measure_rows). */
 #define LAYOUT_TABLE_ROW_SPAN_CELLS 8u
+/* A row with more columns or spanning cells than an entry holds is measured
+   again instead. */
+#define LAYOUT_REUSE_TABLE_COLUMNS 16u
 typedef struct {
     int minimum;
     int maximum;
     uint16_t points;
-    uint8_t column;
-    uint8_t span;
+    uint16_t column;
+    uint16_t span;
 } TableSpanCell;
 
 /* A viewport preview measures only a bounded prefix of an auto-layout table.
@@ -500,27 +551,32 @@ typedef struct {
        raw percentage in hundredths of a percent, and masks of the columns
        a cell covers, constrains with a fixed width, or sizes by a
        percentage. */
-    int preferred[16];
-    int minimum[16];
-    uint16_t percent[16];
+    int preferred[LAYOUT_REUSE_TABLE_COLUMNS];
+    int minimum[LAYOUT_REUSE_TABLE_COLUMNS];
+    uint16_t percent[LAYOUT_REUSE_TABLE_COLUMNS];
     uint16_t seen;
     uint16_t constrained;
     uint16_t percent_columns;
-    /* The row's first eight spanning cells, distributed over their
-       columns once every row's single-column cells are merged
-       (layout_table.c); any more split evenly. */
+    /* The row's spanning cells, distributed over their columns once every
+       row's single-column cells are merged (layout_table.c). */
     uint8_t span_count;
     bool reads_counters; /* as LayoutIntrinsicCacheEntry.reads_counters */
     TableSpanCell spans[LAYOUT_TABLE_ROW_SPAN_CELLS];
     uint64_t stamp;
 } LayoutReuseTableRowEntry;
 
-/* Only operations and DOM depth, not a second computed-style table. The
-   optional index is transferred to/from one build; cursors are never reused. */
-#define LAYOUT_COUNTER_NODE_LIMIT 4096u
+/* Only counter marks and DOM depth, not a second computed-style table. The
+   optional index is transferred to/from one build; cursors are never reused.
+   Memory bounds it before the node limit does. */
+#define LAYOUT_COUNTER_NODE_LIMIT 65536u
+/* Boxes nested deeper than this count for nothing. */
+#define LAYOUT_COUNTER_DEPTH 254u
 typedef struct {
     lxb_dom_node_t *node;
-    uint8_t reset_id, set_id, increment_id, depth;
+    uint16_t marks_id;
+    uint8_t depth;
+    /* A PseudoElement, and whether an element is a list item. */
+    uint8_t kind;
 } LayoutCounterEntry;
 
 /* One retained run measurement (layout_text_cache.c): every input of
@@ -556,8 +612,8 @@ _Static_assert((LAYOUT_TEXT_MEASURE_INITIAL_CAPACITY
                && LAYOUT_TEXT_MEASURE_INITIAL_CAPACITY
                   >= LAYOUT_TEXT_MEASURE_WAYS,
     "run measurement sets must be a power of two");
-_Static_assert(sizeof(LayoutCounterEntry) * LAYOUT_COUNTER_NODE_LIMIT <= 65536u,
-    "counter prefix must remain at most 64 KiB (32 KiB on the PSP)");
+_Static_assert(sizeof(LayoutCounterEntry) <= 2u * sizeof(void *),
+    "an element of the counter index is two words");
 
 typedef struct LayoutReuseParserFrontier LayoutReuseParserFrontier;
 
@@ -599,6 +655,7 @@ struct LayoutReuseCache {
     uint16_t style_payload_free; /* index + 1, zero means no free payload */
     bool style_payload_refused;
     bool style_pressure_trimmed;
+    bool style_growth_blocked;
     size_t style_mask;
     size_t style_shortfall;
     bool font_publication_active;
@@ -628,6 +685,7 @@ struct LayoutReuseCache {
     size_t counter_count, counter_capacity;
     bool counter_bounded_out;
     bool selector_has_has;
+    uint8_t style_dependencies;
     /* Class and id tokens the sheet's selectors read on elements other
        than their subject (sorted by identity hash, with the key that
        rule's subject carries, 0 for none, and whether it reaches the
@@ -684,6 +742,11 @@ struct LayoutReuseCache {
     uint32_t state_rules[LAYOUT_REUSE_STATE_RULE_LIMIT];
     size_t state_rule_count;
     bool state_rules_bounded;
+    /* What those rules read of a control's value: whether it is empty, or
+       all of it. */
+#define LAYOUT_VALUE_STATE_EMPTY UINT8_C(1)
+#define LAYOUT_VALUE_STATE_ANY   UINT8_C(2)
+    uint8_t value_state;
     bool selector_focus_has_sibling;
     bool selector_has_structure;
     /* :empty or :blank outside a :has() argument, with a sibling
@@ -882,7 +945,12 @@ typedef struct {
     int completed_natural_height;
     const ImageResources *images;
     LayoutCounterEntry *counter_entries;
-    struct LayoutCounterCursor *counter_cursor;
+    struct LayoutCounterCursor *counter_cursors;
+    /* The entry of the element a counter was last printed for. */
+    size_t counter_lookup;
+    /* Generated text in the making. */
+    char *generated_scratch;
+    size_t generated_scratch_capacity;
     size_t counter_entry_count;
     size_t counter_entry_capacity;
     bool counter_entries_bounded_out;
@@ -927,6 +995,12 @@ typedef struct {
     /* The containing width for the percentage margins of the boxes a margin
        collapse walk looks into, set by the block that starts the walk. */
     int margin_collapse_basis;
+    /* Whether the margins of the block last asked for its top margin
+       (layout_block_collapsed_block_top_margin) collapse through it. */
+    bool margin_collapses_through;
+    /* The margins that met at the edge last asked for: a sum of them says
+       too little where more meet them. */
+    int margin_edge[2];
     uint64_t margin_cache_hits;
     uint64_t margin_cache_misses;
     uint64_t margin_cache_clock;
@@ -949,6 +1023,8 @@ typedef struct {
     /* Prevent an intrinsic min/max constraint from recursively applying
        itself while its content contribution is being measured. */
     lxb_dom_node_t *intrinsic_constraint_node;
+    /* Pictures count as empty in a measurement of overflowing content. */
+    bool intrinsic_without_pictures;
     LayoutStyleCacheEntry style_cache[LAYOUT_STYLE_CACHE_CAPACITY];
     /* The generated boxes styled last: planning, measuring and placing an
        icon ask for the same one in turn. */
@@ -960,11 +1036,13 @@ typedef struct {
     TableTracks table_tracks[LAYOUT_TABLE_TRACK_SLOTS];
     /* Borrowed for the row being placed, including its cell descendants. */
     const lxb_dom_node_t *placing_table_row;
-    const TableTracks *placing_row_tracks;
+    TableTracks *placing_row_tracks;
     size_t table_track_count;
     uint32_t table_track_clock;
     LayoutStackingContext *stacking_contexts;
     size_t stacking_context_count;
+    /* The element whose background is the canvas (layout_begin_canvas). */
+    const lxb_dom_node_t *canvas_node;
     size_t stacking_context_capacity;
     LayoutVisibilityRange *visibility_ranges;
     size_t visibility_range_count;
@@ -1040,6 +1118,9 @@ typedef struct {
     lxb_dom_node_t *assigned_flex_node;
     int assigned_flex_height;
     bool assigned_flex_minimum;
+    /* With the minimum: the item's declared height, past which its content
+       does not make it taller; 0 for none. */
+    int assigned_flex_limit;
     uint32_t unresolved_height_count;
     /* Floats and inline-blocks are laid out at their own (shrink-to-fit or
        declared) width, but their percentage margins, padding and
@@ -1050,33 +1131,33 @@ typedef struct {
     int percentage_basis_width;
     /* Bottom-anchored absolutely positioned boxes placed while their
        containing block's height was still auto (layout_block): moved to
-       the block's final padding-box bottom once it is known. Bounded; an
-       overflowing record keeps the old placement. */
-#define LAYOUT_BOTTOM_FIXUP_LIMIT 16u
-    struct {
-        lxb_dom_node_t *node;
-        lxb_dom_node_t *containing_node;
-        int assumed_bottom;
-    } bottom_fixups[LAYOUT_BOTTOM_FIXUP_LIMIT];
+       the block's final padding-box bottom once it is known. A box past
+       the limit keeps its placement. */
+    LayoutBottomFixup *bottom_fixups;
     size_t bottom_fixup_count;
+    size_t bottom_fixup_capacity;
     /* Absolute descendants whose height or vertical position depends on an
        auto-height containing block (percentage heights or vertical insets,
        or both vertical insets with an auto height or auto margins) wait
        for its used padding box. No second layout or raster. `paint_anchor`
        is the command index they would have started at; command insertion
        keeps it current. */
-    struct {
-        lxb_dom_node_t *node, *containing_node, *link_container;
-        int x, y, width;
-        size_t paint_anchor;
-        uint32_t sequence;
-        /* `node`'s generated box of this kind, or PSEUDO_NONE for itself. */
-        PseudoElement pseudo;
-    } positioned_height_jobs[LAYOUT_BOTTOM_FIXUP_LIMIT];
+    LayoutPositionedHeightJob *positioned_height_jobs;
     size_t positioned_height_job_count;
+    size_t positioned_height_job_capacity;
+    /* The active floats of the blocks being laid out, outermost first. */
+    struct FloatExclusion *float_pool;
+    size_t float_pool_count, float_pool_capacity;
+    /* Where the justified lines being laid out may be spread: the ends in
+       26.6 pixels of what stands before their spaces, outermost first. */
+    int *line_gaps;
+    size_t line_gap_count, line_gap_capacity;
     LayoutDeferredPaint *deferred_paint;
     size_t deferred_paint_count;
     size_t deferred_paint_capacity;
+    LayoutFloatCover *float_covers;
+    size_t float_cover_count;
+    size_t float_cover_capacity;
     /* The last deferred box left in place: its anchor and command end. */
     size_t deferred_in_place_anchor;
     size_t deferred_in_place_end;
@@ -1099,6 +1180,9 @@ typedef struct {
        reached through an inline or display:contents <a href> between it and
        this container belongs to that link (see layout_container_link). */
     lxb_dom_node_t *link_container;
+    /* The line clamp of the formatting context being laid out, or NULL.
+       Command insertion keeps its range current. */
+    LayoutLineClamp *line_clamp;
     /* Per-command blur is separately bounded by radius and raster area.
        This counter bounds their aggregate per-frame work; overflow disables
        the cosmetic effect for the whole layout so fixed chrome can return to
@@ -1143,6 +1227,11 @@ typedef struct {
         int count;
         bool counted;
     } list_markers[LAYOUT_LIST_MARKER_MEMO];
+    /* The text of a disc, circle or square, once made: every item's. */
+    struct {
+        const char *text;
+        size_t length;
+    } bullets[3];
 #if !defined(TILEFINCH_NO_TRACE) || defined(TILEFINCH_PROFILE_LAYOUT_FLOW)
     size_t pseudo_resolutions, pseudo_generated, pseudo_absence_hits;
 #endif
@@ -1239,8 +1328,7 @@ void layout_size_mask_visual(LayoutContext *context,
 /* The first stop records the traversal prefix (LayoutDocument
    preview_cut_*): everything recorded before it is laid out exactly as the
    complete build lays it out. */
-static inline void layout_note_preview_cut(LayoutContext *context,
-                                           bool inexact)
+inline void layout_note_preview_cut(LayoutContext *context, bool inexact)
 {
     LayoutDocument *layout = context->layout;
     if (!context->preview_truncated && layout != NULL) {
@@ -1295,9 +1383,10 @@ static inline bool layout_preview_limit_reached(LayoutContext *context,
     return true;
 }
 
-#define ACTIVE_FLOAT_LIMIT 8
+/* A stop for runaway pages; neighbouring floats of one row share an entry. */
+#define LAYOUT_FLOAT_LIMIT 8192u
 
-typedef struct {
+typedef struct FloatExclusion {
     int x;
     int right;
     int top;
@@ -1305,6 +1394,8 @@ typedef struct {
     uint8_t side; /* a FloatMode */
     /* What is left of the rounded percentages up to this edge. */
     int8_t fraction;
+    /* The (first) floating element, or NULL for a generated box. */
+    const lxb_dom_node_t *node;
 } FloatExclusion;
 
 typedef struct {
@@ -1327,17 +1418,52 @@ typedef struct {
     int fixed_y;
     int fixed_width;
     int fixed_height;
-    const FloatExclusion *float_exclusions;
-    size_t float_count;
+    /* The active floats around the box, in LayoutContext.float_pool. */
+    uint32_t float_base, float_count;
+    /* The relatively positioned inline box that is the containing block
+       instead of `node`: its rectangle is known once its lines are placed.
+       The other fields are those of the block around it. */
+    lxb_dom_node_t *inline_host;
 } PositionedBox;
 
-/* A block container's line-height in 26.6 pixels, or its face's normal
-   height; zero for an authored zero. */
+/* Whether `height` is the block's, rather than not known yet. A finished
+   or declared height of 0 is one. */
+static inline bool positioned_box_height_known(const PositionedBox *box)
+{
+    return box->height > 0
+        || (box->height == 0 && box->node != NULL && !box->height_provisional);
+}
+
 struct ClipShapePolygon;
-/* Keeps an outline in the layout's bounded table and gives its clip code, or
+/* Clips a box to a polygon, which the layout takes over, in `clip_box`. */
+bool layout_set_box_clip_polygon(LayoutDocument *layout, size_t index,
+                                 struct ClipShapePolygon *polygon,
+                                 StyleOverflowClipBox clip_box);
+/* Gives the box of `node`, just recorded, the gradients of its mask, which
+   cover its commands from `command_start` on. Where only the content can
+   take it, the fill at `background` gets a ramp of its own; -1 for none. */
+void layout_apply_mask(LayoutContext *context, lxb_dom_node_t *node,
+                       const ComputedStyle *style, size_t command_start,
+                       size_t background);
+/* What a box clips, as it is turned with it; `turned` holds the bounds it is
+   about to get. Upright when the memory is refused. */
+void layout_turn_box_clip(LayoutDocument *layout, size_t index,
+                          const LayoutNodeBox *turned, float x, float y,
+                          const float turn[4]);
+/* Moves an outline into the layout's table and gives its clip code, or
    CLIP_SHAPE_CODE_NONE without room for it. */
 int layout_store_clip_polygon(LayoutDocument *layout,
-                              const struct ClipShapePolygon *polygon);
+                              struct ClipShapePolygon *polygon);
+/* Records the box of an inline picture whose commands start at
+   `command_start`, `image_command` its picture's when `has_image`, and clips
+   it to its clip-path. */
+bool layout_add_picture_box(LayoutContext *context, lxb_dom_node_t *node,
+                            const ComputedStyle *style, int x, int y,
+                            int width, int height, size_t command_start,
+                            size_t image_command, bool has_image,
+                            size_t link_start, size_t control_start);
+/* A block container's line-height in 26.6 pixels, or its face's normal
+   height; zero for an authored zero. */
 int layout_inline_style_line_height_fixed(
     LayoutContext *context, const ComputedStyle *style);
 
@@ -1350,11 +1476,8 @@ static inline bool layout_style_establishes_fixed_containing_block(
             || style->will_change_transform);
 }
 
-/* During line construction, the high URL-length bit tags z_index as a
-   one-based negative draw-command mapping. Line flush clears both before the
-   retained LinkRegion becomes visible to hit testing or paint ordering. */
-#define LAYOUT_LINK_TRANSIENT_COMMAND UINT32_C(0x80000000)
-#define LAYOUT_LINK_URL_LENGTH_MASK UINT32_C(0x7fffffff)
+/* LinkRegion.url_length's largest value. */
+#define LAYOUT_LINK_URL_LENGTH_LIMIT ((UINT32_C(1) << 29) - 1u)
 
 /* The largest command index a node box holds; a command insertion at or
    after it changes nothing in the box. */
@@ -1423,6 +1546,12 @@ typedef struct {
        boxes on lines without text (CSS 2.1 10.8.1). Zero in quirks-mode
        documents, whose image-only lines have no strut. */
     int strut_baseline;
+    /* The same of the inline boxes with content on the line, above and below
+       the baseline, where one has a line height of its own. */
+    int16_t inline_ascent, inline_descent;
+    /* What the open boxes that repeat their edges on every line take of its
+       room: in `start_x`, and in `right`. */
+    int16_t clone_start, clone_end;
     int first_baseline;
     int last_baseline;
     bool has_baseline;
@@ -1436,8 +1565,9 @@ typedef struct {
     bool find_block_start;
     bool has_text_character;
     bool previous_atomic;
+    /* The line ends with a space of preserved white space. */
+    bool preserved_space;
     /* Tracking stays in signed 26.6 pixels across inline boundaries. */
-    int16_t letter_boundary_spacing;
     int16_t pending_space_letter_spacing;
     /* The collapsed space's own width: it keeps the font of the text it was
        authored in, not of the text after it. */
@@ -1450,20 +1580,43 @@ typedef struct {
     int8_t start_fraction;
     int8_t right_fraction;
     uint32_t text_generation;
+    /* The text_generation at which a zero-width space or a soft hyphen came
+       last: the line may break there. */
+    uint32_t break_generation;
     struct InlineCssomOpenBox *cssom_open;
-    /* The document text about to be flowed, for what markup joins to it. */
+    /* The document text about to be flowed, for what markup joins to it. For
+       the text of a ::before or ::after, the element it belongs to, the
+       element's style and the pseudo's own edges after the text. */
     lxb_dom_node_t *text_node;
+    const ComputedStyle *text_host_style;
+    int text_host_edges;
+    PseudoElement text_pseudo;
+    /* The width a balanced paragraph of several texts wraps at: 0 before its
+       first text, below 0 where it has none. */
+    int balance_width;
     /* The first and last block-level boxes laid out inside the inline
        element now open: they interrupt its background. */
     const lxb_dom_node_t *split_first;
     const lxb_dom_node_t *split_last;
     uint16_t cssom_line;
+    /* The baseline of the reported boxes where no content gives the line
+       one. */
+    int fragment_baseline;
     LayoutDocument *layout;
     size_t command_start;
     size_t link_start;
     size_t control_start;
     size_t node_box_start;
     TextAlign text_align;
+    /* The side of a line that text did not wrap, or 0 for the same one;
+       TEXT_ALIGN_JUSTIFY spreads such lines too. */
+    TextAlign text_align_last;
+    /* text-align: justify, and whether text wrapped the line. */
+    bool justify, wrapped;
+    /* The block's own text never wraps, so its lines have no place to go on
+       below a float. */
+    bool never_wraps;
+    size_t gap_base;
     bool direction_rtl;
     /* The commands [start, end) of the list marker on this line, and the
        room an inside one takes before the text. An outside one stays by the
@@ -1481,18 +1634,18 @@ typedef struct {
        collapses with; blocks inside inline elements share it. NULL where
        margins do not collapse. */
     CollapsedMargin *block_margin;
-    bool text_overflow_ended;
     bool inline_overflow_ellipsis;
-    uint8_t clamp_limit;
-    uint8_t clamp_lines;
-    bool clamp_pending;
-    size_t clamp_command_start;
-    size_t clamp_command_end;
-    size_t clamp_link_start;
-    size_t clamp_link_end;
-    int clamp_right;
-    size_t float_count;
-    FloatExclusion floats[ACTIVE_FLOAT_LIMIT];
+    /* How far the content of any line reaches past the block's end edge,
+       in pixels. */
+    int line_overflow;
+    /* The line clamp this line counts for, or NULL. */
+    LayoutLineClamp *clamp;
+    /* The line's floats in LayoutContext.float_pool, whose last ones they
+       are while no block inside is laid out. The first float_inherited are
+       of the blocks around it, which share them. */
+    uint32_t float_base, float_count, float_inherited;
+    /* The finished block leaves its floats to the line it stood in. */
+    bool floats_shared;
     /* Unset for a line that holds only text. */
     LayoutContext *context;
     LayoutBidiFlow *bidi_flow;
@@ -1510,8 +1663,38 @@ typedef struct {
 } LineState;
 
 bool layout_line_clamp_overflow(LineState *line);
+
+/* The last line allowed is full: anything more ends in its marker. */
+static inline bool line_clamp_pending(const LineState *line)
+{
+    return line->clamp != NULL && line->clamp->pending;
+}
+
+/* The marker is there and nothing more is laid out. */
+static inline bool line_clamp_ended(const LineState *line)
+{
+    return line->clamp != NULL && line->clamp->ended;
+}
+
+/* How far a tab at `position` from the start of its line moves, where a
+   space is `space` wide with its word spacing; all 26.6. */
+int layout_tab_advance(const ComputedStyle *style, int space, int position);
+bool layout_control_text_fit(LayoutContext *context, lxb_dom_node_t *node,
+                             const ComputedStyle *style, size_t start,
+                             int x, int width);
+/* An <rt> in the <ruby> it annotates, and the width of the base before it. */
+static inline bool layout_node_is_ruby_text(const lxb_dom_node_t *node)
+{
+    return document_node_is_tag(node, LXB_TAG_RT)
+        && document_node_is_tag(node->parent, LXB_TAG_RUBY);
+}
+int layout_ruby_base_width(LayoutContext *context, lxb_dom_node_t *text,
+                           const ComputedStyle *ruby, int limit);
 LineInsetRange layout_line_inset_begin(const LayoutDocument *layout);
-void layout_line_static_position(const LineState *line,
+void layout_line_static_position(LayoutContext *context,
+                                 lxb_dom_node_t *node,
+                                 const ComputedStyle *parent,
+                                 const LineState *line,
                                  const ComputedStyle *style, int *x, int *y);
 void layout_line_inset_end(LineState *line, const ComputedStyle *style,
                            LineInsetRange range);
@@ -1595,12 +1778,11 @@ typedef struct {
 
 typedef struct {
     Budget *budget;
+    /* The distinct `order` values, one walk each, when `active`. */
     int *values;
     size_t count;
-    size_t capacity;
     bool active;
     bool no_generated_items;
-    int inline_values[4];
     LayoutNodeBox *generated_boxes;
     LayoutNodeBox inline_generated_boxes[2];
     FlexBaseline *baselines;
@@ -1608,8 +1790,11 @@ typedef struct {
     FlexMainItem *main_items;
     /* A measured column's items: completed_natural_height plus one, or 0. */
     int *natural_heights;
+    /* Items in flow. */
     size_t item_count;
+    /* Or every item, those out of flow too, in the order they go in. */
     lxb_dom_node_t **ordered_nodes;
+    size_t ordered_count;
     uint8_t *line_starts;
 } FlexOrderPlan;
 
@@ -1621,6 +1806,7 @@ typedef struct {
 } FlexItemIterator;
 
 #define FLEX_ORDER_VALUE_LIMIT 32u
+#define FLEX_ORDER_ITEM_LIMIT 65536u
 #define GRID_TRACK_LIMIT GRID_TRACK_REPEAT_LIMIT
 /* Rows of the occupancy window, and of the explicit/fixed-size row tables
    kept on the stack. */
@@ -1693,26 +1879,34 @@ typedef struct {
     uint16_t row;
 } GridItemPlacement;
 
+/* A block whose box begins above its content's: `box_y` is where the box
+   starts and `border_y` its top border, which a legend interrupts from
+   `gap_left` to `gap_right`. */
+typedef struct {
+    int box_y;
+    int border_y;
+    int gap_left;
+    int gap_right;
+    bool active;
+} LayoutOutsideParts;
+
 /* Iterators retain two complete ComputedStyle values.  Keeping the active
    iterator and item in an explicitly bounded heap arena removes the largest
    objects from every recursive layout_block frame.  The union is safe because
    flat/grid and flex passes do not overlap within one block invocation. */
 struct LayoutBlockScratch {
+    LayoutLineClamp line_clamp;
     ComputedStyle style;
     /* The content's own height in a single-line row or column, which may lay
        it out taller; -1 when unknown. */
     int natural_content;
     LineState line;
+    LayoutOutsideParts outside;
     PositionedBox descendant_positioned_box;
     /* Queued anchor-positioned boxes when the block began: those whose
        containing block it is come later (layout_anchor_finish_host). */
     size_t anchor_job_mark;
-    /* Row-flex ordering and ordinary-block float propagation are disjoint
-       passes. Keep child output separate from its inherited float input. */
-    union {
-        FlexOrderPlan row_order;
-        FloatExclusion child_float_output[ACTIVE_FLOAT_LIMIT];
-    };
+    FlexOrderPlan row_order;
     FlexOrderPlan column_order;
     LayoutBidiFlow *bidi_flow;
     union {
@@ -1745,10 +1939,6 @@ struct LayoutBlockScratch {
     } traversal;
 };
 
-_Static_assert(sizeof(FloatExclusion) * ACTIVE_FLOAT_LIMIT
-                   <= sizeof(FlexOrderPlan),
-               "float propagation must not enlarge block scratch");
-
 typedef struct {
     size_t count;
     size_t auto_main_margins;
@@ -1756,6 +1946,13 @@ typedef struct {
     int basis;
     int grow;
 } FlexLineMetrics;
+
+/* Growth factors are thousandths of a share, not lengths: their sum passes
+   the largest coordinate on an ordinary row. */
+static inline int flex_add_grow(int total, int grow)
+{
+    return total > INT_MAX - grow ? INT_MAX : total + grow;
+}
 
 struct LayoutNodeIndexEntry {
     lxb_dom_node_t *node;
@@ -1824,17 +2021,19 @@ void layout_box_stretched(LayoutDocument *layout, const LayoutNodeBox *box,
                           int delta);
 void layout_record_box_transform(LayoutDocument *layout, LayoutNodeBox *box,
                                  int x, int y);
-enum { INLINE_FRAGMENT_LIMIT = 2048, INLINE_FRAGMENT_BUCKETS = 256 };
+/* Memory ends the table long before what `next` can hold. */
+enum {
+    INLINE_FRAGMENT_LIMIT = (1 << 20) - 1, INLINE_FRAGMENT_LINES = (1 << 12) - 1,
+    INLINE_FRAGMENT_BUCKETS = 256
+};
 struct LayoutInlineFragments {
-    uint16_t heads[INLINE_FRAGMENT_BUCKETS];
-    uint16_t count, capacity, line;
-    /* The table filled: elements laid out after that have no fragments. */
-    bool truncated;
+    uint32_t heads[INLINE_FRAGMENT_BUCKETS];
+    uint32_t count, capacity, line;
     LayoutInlineFragment entries[];
 };
 void layout_add_inline_fragment(LineState *line, lxb_dom_node_t *node,
                                 int x, int y, int width, int height);
-void layout_align_inline_fragments(LineState *line, int offset,
+void layout_align_inline_fragments(LineState *line, int offset, int drop,
                                   bool mirror, int right);
 void layout_move_inline_fragments(LayoutDocument *layout,
     const lxb_dom_node_t *source, size_t start, int dx, int dy);
@@ -1909,6 +2108,14 @@ bool layout_bidi_fitting_shaped_prefix(
     TextTransformMode transform, bool kerning, int available_fixed,
     size_t *prefix);
 bool layout_bidi_resolve_line(LineState *line);
+/* The fragment just added covers the commands from `start` on. */
+void layout_bidi_note_fragment(LineState *line, size_t start);
+/* Moves the line's fragments to where its reordered text went. */
+void layout_bidi_place_fragments(LineState *line, bool resolved);
+/* Keeps only the glyphs of a resolved command inside [low, high) and fits its
+   box to them; false when it has none left. */
+bool layout_bidi_clip_command(LayoutDocument *layout, size_t command_index,
+                              int low_fixed, int high_fixed);
 void layout_bidi_control_text(LayoutContext *context, lxb_dom_node_t *node,
                               const ComputedStyle *style, size_t command_start);
 const LayoutBidiCommand *layout_bidi_command_for_index(
@@ -1931,14 +2138,25 @@ bool layout_add_text_shadow_commands(
 bool layout_insert_text_shadow_commands(
     LayoutContext *context, const ComputedStyle *style,
     const DrawCommand *text, size_t index, size_t *inserted);
-bool layout_intern_gradient(LayoutDocument *layout, const StyleGradient *gradient, size_t *slot);
-bool layout_intern_gradient_tile(LayoutDocument *layout, const StyleGradient *gradient, LayoutGradientTile tile, size_t *slot);
+/* The slot of `gradient` over `tile`; false when memory refuses one. */
+bool layout_intern_gradient(LayoutDocument *layout, const StyleGradient *gradient, LayoutGradientTile tile, size_t *slot);
+/* Gives a fill, a text or a mask the colors of `gradient`, or else their
+   average. `current` is the color of the element. */
+void layout_set_command_gradient(LayoutDocument *layout, DrawCommand *command, const StyleGradient *gradient, LayoutGradientTile tile, uint32_t current);
+void layout_truncate_gradients(LayoutDocument *layout, size_t count);
+/* Copies `gradient` with `tile` to the end of the table. */
+bool layout_append_gradient(LayoutDocument *layout, const StyleGradient *gradient, LayoutGradientTile tile);
 FlexLineMetrics flex_line_metrics(LayoutContext *context, FlexItemIterator *iterator, FlatItem *item, int content_width, int content_height, int gap, FlexMainItem *sizes, size_t capacity);
 GeneratedPseudoFlow generated_pseudo_flow( LayoutContext *context, lxb_dom_node_t *node, const ComputedStyle *parent, PseudoElement pseudo, int width, int containing_height);
 bool add_fixed_range(LayoutDocument *layout, size_t start, size_t end, size_t link_start, size_t link_end, size_t control_start, size_t control_end, int origin_y, int height, int inset, bool from_bottom);
+/* The boxes of `node`'s subtree start at `box_start`; its style says which
+   axes its insets (or an anchor) place. */
+void layout_fixed_range_set_generated(LayoutDocument *layout, size_t command_start, lxb_dom_node_t *node, const ComputedStyle *style, int x, int width);
+void layout_fixed_range_set_owner(LayoutDocument *layout, size_t command_start, lxb_dom_node_t *node, size_t box_start, bool placed_x, bool placed_y);
 /* Lays out a fixed stack covering most of the viewport as scrolling with
    the page (layout_scroll.c). state carries the page's last decision for
    hysteresis (NULL: none) and receives this one. */
+void layout_unpin_backdrops(LayoutDocument *layout);
 void layout_unpin_tall_fixed_stacks(LayoutDocument *layout,
                                     int viewport_height, uint8_t *state);
 void layout_record_grid_columns(LayoutDocument *layout,
@@ -1948,19 +2166,11 @@ void layout_record_grid_columns(LayoutDocument *layout,
    No-op unless container geometry is being collected. */
 void layout_note_contained_height(LayoutDocument *layout,
                                   const lxb_dom_node_t *node, int height);
-/* Whether presses pass through a box, and whether that uncovers layers whose
-   paint order the hit test must know. */
-typedef enum {
-    LAYOUT_POINTER_PASS_NONE,
-    LAYOUT_POINTER_PASS_HIDDEN,
-    LAYOUT_POINTER_PASS_LAYER
-} LayoutPointerPass;
-
-static inline LayoutPointerPass layout_pointer_pass(const ComputedStyle *style)
+/* Whether presses pass through a box. */
+static inline bool layout_pointer_transparent(const ComputedStyle *style)
 {
-    return style->pointer_events_none ? LAYOUT_POINTER_PASS_LAYER
-        : style->visibility_hidden ? LAYOUT_POINTER_PASS_HIDDEN
-        : LAYOUT_POINTER_PASS_NONE;
+    return style->pointer_events_none || style->visibility_hidden
+        || computed_style_inert(style) || style->transform_hides;
 }
 
 bool add_node_box(LayoutDocument *layout, lxb_dom_node_t *node, int x, int y,
@@ -1972,23 +2182,36 @@ bool add_node_box(LayoutDocument *layout, lxb_dom_node_t *node, int x, int y,
                   int clip_inset_top, bool clip_only_x, bool clip_only_y,
                   uint8_t positioned_ancestor_distance,
                   bool cssom_geometry_authoritative,
-                  LayoutPointerPass pointer_pass,
+                  bool pointer_transparent,
                   size_t command_start, size_t command_end,
                   size_t scroll_command_start, size_t scroll_command_end,
                   size_t link_start, size_t link_end,
                   size_t control_start, size_t control_end);
 LayoutNodeBox *layout_box_for_node_mutable(
     LayoutDocument *layout, const lxb_dom_node_t *node);
-bool add_sticky_range(LayoutDocument *layout, size_t start, size_t end,
-                      const lxb_dom_node_t *node, int origin_y, int bottom_y,
-                      int top, int bottom_inset);
-void layout_bound_sticky_ranges(LayoutDocument *layout, size_t start,
-                                size_t end, int containing_top, int containing_bottom);
+bool layout_add_sticky_range(LayoutDocument *layout, const StickyRange *range);
+/* Sets the limits of the ranges since command `start`, which `box` holds. */
+/* Gives the insets of `range` that are percentages their size in a scrollport
+   of this size. */
+void layout_resolve_sticky_insets(StickyRange *range, const Stylesheet *sheet,
+                                  int width, int height);
+void layout_bound_sticky_ranges(LayoutContext *context, size_t start,
+                                const LayoutNodeBox *box,
+                                const ComputedStyle *style);
+void layout_sticky_row_groups(LayoutContext *context, lxb_dom_node_t *table,
+                              const ComputedStyle *style);
 bool attribute_is(lxb_dom_node_t *node, const char *name, const char *wanted);
 bool layout_node_is_hidden_input(lxb_dom_node_t *node);
 bool build_paint_order(LayoutDocument *layout, LayoutContext *context);
 bool build_spatial_index(LayoutDocument *layout, LayoutContext *context);
 bool flat_iterator_next(FlatItemIterator *iterator, FlatItem *item);
+bool text_has_content(lxb_dom_node_t *node);
+/* The captions of a table and the legend of a fieldset, which are no part of
+   the content: they are laid out beside it. */
+bool layout_child_is_outside(const lxb_dom_node_t *container,
+                             const ComputedStyle *container_style,
+                             lxb_dom_node_t *child,
+                             const ComputedStyle *style);
 bool flex_iterator_next(FlexItemIterator *iterator, FlatItem *item);
 bool flex_order_plan_build(FlexOrderPlan *plan, LayoutContext *context, lxb_dom_node_t *container, const ComputedStyle *style);
 bool flow_inline(LayoutContext *context, lxb_dom_node_t *node, const ComputedStyle *parent, LineState *line, const char *link_url, size_t link_url_length, lxb_dom_node_t *link_node);
@@ -2005,10 +2228,9 @@ int layout_inline_strut_baseline(LayoutContext *context,
                                  lxb_dom_node_t *node);
 int layout_list_symbol_offset(const LayoutContext *context,
                               const ComputedStyle *style, int *size);
-int layout_style_space_width(LayoutContext *context,
-                             const ComputedStyle *style);
-bool layout_list_marker_style(LayoutContext *context, lxb_dom_node_t *node,
-                              ComputedStyle *marker);
+int layout_style_text_width(LayoutContext *context,
+                            const ComputedStyle *style,
+                            const char *text, size_t length);
 /* The room a disclosure triangle takes before its label, and its size. */
 int layout_disclosure_offset(const ComputedStyle *style, int *size);
 bool layout_disclosure_marker(LayoutContext *context, lxb_dom_node_t *node,
@@ -2021,28 +2243,59 @@ void layout_line_marker(LineState *line, size_t start, bool outside,
                         int room);
 /* Mirrors the marker between the line's start and `right`. */
 void layout_line_marker_mirror(LineState *line, int right);
-size_t list_marker_text(ListStyleType type, int position,
-                        char *output, size_t capacity);
+/* Generated text and counters (layout_counters.c). What they return is kept
+   for the life of the layout; NULL stands for none. */
+void layout_resolve_generated_text(LayoutContext *context,
+                                   lxb_dom_node_t *node, PseudoElement pseudo,
+                                   ComputedStyle *style);
+/* The marker of a list item whose own style `marker` holds and which takes
+   the marker's: its text and in *TYPE none, a disclosure triangle, a bullet
+   or, for text that brings its own gap, LIST_STYLE_NAMED. */
+const char *layout_list_marker(LayoutContext *context, lxb_dom_node_t *node,
+                               ComputedStyle *marker, ListStyleType *type,
+                               size_t *length,
+                               const ImageResource **picture);
+/* Between a list item's picture marker and its text. */
+#define LAYOUT_MARKER_PICTURE_GAP 7
+bool flow_marker_picture(LayoutContext *context, LineState *line,
+                         const ComputedStyle *style,
+                         const ImageResource *picture);
+/* The room an inside marker takes before the text of its item. */
+int layout_inside_marker_width(LayoutContext *context, lxb_dom_node_t *node,
+                               const ComputedStyle *style);
+bool layout_node_is_list(const lxb_dom_node_t *node);
+int layout_list_item_ordinal(LayoutContext *context,
+                             const lxb_dom_node_t *node);
+void layout_generated_texts_release(LayoutDocument *layout);
 const char *layout_retain_generated_text(
     LayoutDocument *layout, const char *text, size_t length);
 bool is_block_display(DisplayMode display);
-bool layout_add_control(LayoutDocument *layout, int x, int y, int width, int height, ControlType type, lxb_dom_node_t *node);
+bool layout_add_control(LayoutDocument *layout, int x, int y, int width, int height, ControlType type, lxb_dom_node_t *node, bool pointer_transparent);
 ControlType layout_input_control_type(lxb_dom_node_t *node);
 /* The border-box width a control has without an authored one, or zero. */
-int layout_control_default_width(lxb_dom_node_t *node,
+int layout_control_default_width(LayoutContext *context, lxb_dom_node_t *node,
                                  const ComputedStyle *style);
 /* The height of a single-line field's text: its line height, but never less
    than `normal`, which is the control face's and not a web font's. */
 int layout_control_line_height(LayoutContext *context,
+                               const lxb_dom_node_t *node,
                                const ComputedStyle *style);
+bool layout_paint_input_parts(
+    LayoutContext *context, lxb_dom_node_t *node, const ComputedStyle *style,
+    int x, int y, int width, int height, int flags, bool *handled);
 bool layout_control_text_style(LayoutContext *context, lxb_dom_node_t *node,
     const ComputedStyle *style, bool placeholder, DrawCommand *text);
 int layout_control_default_height(lxb_dom_node_t *node);
 /* A textarea's content height: its rows (two by default) of its used
-   line-height, as HTML sizes it whatever its appearance. Zero for any other
-   element. */
+   line-height, as HTML sizes it whatever its appearance, or the least its
+   content takes with `field-sizing: content`. Zero for any other element. */
 int layout_textarea_rows_content_height(
     LayoutContext *context, lxb_dom_node_t *node, const ComputedStyle *style);
+/* The most text of a textarea's value that layout flows. */
+#define LAYOUT_TEXTAREA_TEXT_LIMIT 32768u
+void layout_textarea_used_style(lxb_dom_node_t *node, ComputedStyle *style);
+bool layout_textarea_flow(LayoutContext *context, lxb_dom_node_t *node,
+                          const ComputedStyle *style, LineState *line);
 bool layout_paint_special_input(
     LayoutContext *context, lxb_dom_node_t *node,
     const ComputedStyle *style, int x, int y, int width, int height,
@@ -2057,6 +2310,7 @@ void layout_place_backdrop(LayoutContext *context, lxb_dom_node_t *node,
 bool layout_paint_audio_control(
     LayoutContext *context, const ComputedStyle *style,
     int x, int y, int width, int height);
+bool layout_video_opens_player(lxb_dom_node_t *node);
 bool layout_paint_video_control(
     LayoutContext *context, lxb_dom_node_t *node,
     int x, int y, int width, int height);
@@ -2104,9 +2358,12 @@ static inline bool layout_block_may_paint_control(
 }
 bool layout_add_link(LayoutDocument *layout, const DrawCommand *command,
                      size_t command_index, const char *url,
-                     size_t url_length, lxb_dom_node_t *node);
+                     size_t url_length, lxb_dom_node_t *node,
+                     bool pointer_transparent);
 bool layout_anonymous_text(LayoutContext *context, const FlatItem *item, lxb_dom_node_t *container, int x, int y, int width, int *bottom);
 bool layout_generated_flex_item(LayoutContext *context, const FlatItem *item, int x, int y, int width, int percentage_basis, int containing_height, int *bottom);
+int layout_generated_text_offset(const ComputedStyle *style, int free,
+                                 bool block_axis);
 int layout_generated_flex_width(LayoutContext *context, const FlatItem *item, bool minimum);
 /* Remembers a generated item's box (LayoutGeneratedBox). */
 void layout_note_generated_box(LayoutContext *context, const LayoutNodeBox *box, PseudoElement pseudo);
@@ -2137,6 +2394,11 @@ bool layout_index_poll(LayoutContext *context, size_t work_units);
 bool layout_text_cooperate(LayoutContext *context, size_t work_units);
 bool layout_block(LayoutContext *context, lxb_dom_node_t *node, const ComputedStyle *parent, int x, int y, int width, int containing_height, bool assigned_width, const PositionedBox *positioned_box, int *bottom);
 void layout_line_leave_painted(LineState *line);
+/* The width shrink-to-fit cannot go below: `available`, or what the content
+   needs if that is more. Both count the margins. */
+int layout_shrink_to_fit_limit(LayoutContext *context, lxb_dom_node_t *node,
+                               const ComputedStyle *parent,
+                               const ComputedStyle *style, int available);
 bool layout_place_float(LayoutContext *context, lxb_dom_node_t *node,
                         const ComputedStyle *parent,
                         const ComputedStyle *style, LineState *line,
@@ -2164,6 +2426,18 @@ static inline uint32_t layout_deferred_sequence(LayoutContext *context)
 /* Record a deferred positioned box's commands [start, end) to paint at
    `anchor` (LayoutDeferredPaint); `sequence` is the number the box was
    queued with. False only when out of memory. */
+void layout_note_float_cover(LayoutContext *context,
+                             const lxb_dom_node_t *node,
+                             const FloatExclusion *floats, size_t count,
+                             int x, int y, int width, int height);
+/* The content size of a box that contain (or skipped content) sizes as if it
+   were empty, or -1: the inline or the block axis. */
+int layout_contained_size(const LayoutContext *context, lxb_dom_node_t *node,
+                          const ComputedStyle *style, bool block_axis);
+/* Room for one more record in a list from the budget that holds `count`;
+   `list` is the address of its pointer. */
+bool layout_list_reserve(LayoutContext *context, void *list, size_t *capacity,
+                         size_t count, size_t size);
 bool layout_record_deferred_paint(LayoutContext *context, size_t anchor,
                                   size_t start, size_t end,
                                   uint32_t sequence);
@@ -2178,6 +2452,14 @@ typedef struct {
     /* Those siblings' first commands rise in tree order. */
     bool ordered;
 } LayoutPositionedPaintScan;
+typedef enum {
+    LAYOUT_POSITIONED_IN_PLACE,
+    LAYOUT_POSITIONED_DEFERRED,
+    LAYOUT_POSITIONED_DEFER_FAILED
+} LayoutPositionedDefer;
+LayoutPositionedDefer layout_defer_positioned_item(LayoutContext *context,
+    LayoutPositionedPaintScan *scan, const FlatItem *item,
+    const PositionedBox *box, int x, int y, int width, bool heights);
 bool layout_record_positioned_item_paint(LayoutContext *context,
     LayoutPositionedPaintScan *scan, const FlatItem *item, size_t start);
 bool layout_insert_command(LayoutContext *context, size_t index,
@@ -2212,13 +2494,14 @@ bool style_uses_bold_face(const ComputedStyle *style);
 bool style_uses_synthetic_weight(const FontSet *fonts, const WebFontSet *web_fonts, const ComputedStyle *style, const FontFace *face);
 bool table_cell_uses_collapsed_geometry(
     const LayoutContext *context, const lxb_dom_node_t *cell);
-const TableTracks *table_tracks_for_rows(
+TableTracks *table_tracks_for_rows(
     LayoutContext *context, lxb_dom_node_t *node, const ComputedStyle *style,
     int available_width);
-const TableTracks *table_tracks_for_table( LayoutContext *context, lxb_dom_node_t *table, const ComputedStyle *table_style, int available_width);
+TableTracks *table_tracks_for_table(LayoutContext *context, lxb_dom_node_t *table, const ComputedStyle *table_style, int available_width);
+/* The min-content or max-content width of a table, at most what there is. */
 int table_intrinsic_width(LayoutContext *context, lxb_dom_node_t *table,
                           const ComputedStyle *table_style,
-                          int available_width);
+                          int available_width, bool minimum);
 const char *first_text_data(lxb_dom_node_t *node, size_t *length);
 /* A text node's data as layout sees it: empty for a shadow host's light
    text the flat tree leaves out (document_shadow_text_rendered). */
@@ -2254,6 +2537,9 @@ bool layout_replaced_sized(LayoutContext *context, lxb_dom_node_t *node,
 int layout_ratio_only_item_width(LayoutContext *context, lxb_dom_node_t *node,
                                  const ComputedStyle *parent,
                                  const ComputedStyle *style, int available);
+int layout_ratio_outer_width(LayoutContext *context, lxb_dom_node_t *node,
+                             const ComputedStyle *parent,
+                             const ComputedStyle *style, int limit, int height);
 int intrinsic_min_text_width_ignoring_own_width(
     LayoutContext *context, lxb_dom_node_t *node,
     const ComputedStyle *parent, int limit);
@@ -2273,6 +2559,9 @@ bool intrinsic_grid_subgrid_column_requirements(
     int minimums[GRID_TRACK_LIMIT], int maximums[GRID_TRACK_LIMIT]);
 bool layout_indent_negative(const LayoutContext *context, const ComputedStyle *style);
 int intrinsic_text_width(LayoutContext *context, lxb_dom_node_t *node, const ComputedStyle *parent, int limit);
+/* The width of an inline box up to the first line that ends in it, or -1. */
+int layout_intrinsic_first_line(LayoutContext *context, lxb_dom_node_t *node,
+                                const ComputedStyle *style, int limit);
 int intrinsic_positioned_width(LayoutContext *context, lxb_dom_node_t *node,
                                const ComputedStyle *parent, int limit);
 bool layout_reuse_intrinsic_ensure(LayoutReuseCache *cache);
@@ -2357,6 +2646,8 @@ typedef struct LayoutReplacedInfo {
        measured from content. */
     bool ratio_only;
 } LayoutReplacedInfo;
+/* A number of pixels in an attribute, -1 without one. */
+int html_dimension_attribute(lxb_dom_node_t *node, const char *name);
 static inline bool layout_replaced_element_tag(const lxb_dom_node_t *node)
 {
     switch (node->local_name) {
@@ -2370,9 +2661,19 @@ static inline bool layout_replaced_element_tag(const lxb_dom_node_t *node)
 void layout_replaced_info(LayoutContext *context, lxb_dom_node_t *node,
                           const ComputedStyle *style,
                           LayoutReplacedInfo *info);
+/* Whether an input shows its picture rather than its label. */
+bool layout_image_button_drawn(LayoutContext *context, lxb_dom_node_t *node,
+                               const ComputedStyle *style);
 /* Queues the missing image of an unavailable CSS replacement or <img src>
    for priority loading. Flow paths call it; intrinsic measurement does
    not. */
+/* Whether the picture keeps a width its container has no room for. */
+bool layout_replaced_overflows(const lxb_dom_node_t *node,
+                               const ComputedStyle *style,
+                               const LayoutReplacedInfo *info);
+/* Fits an inline SVG's DRAW_IMAGE to its box (ImageResource.svg_box). */
+void layout_place_inline_svg(DrawCommand *command,
+                             const ComputedStyle *style);
 void layout_replaced_note_unresolved(LayoutContext *context,
                                      lxb_dom_node_t *node,
                                      const ComputedStyle *style,
@@ -2385,7 +2686,8 @@ bool layout_add_replaced_alt_text(
    ratio: CSS aspect-ratio, else the ratio HTML maps from positive width and
    height attributes. Returns that ratio as a stand-in intrinsic size, or
    false when the element must fall back to inline alt text. */
-bool layout_unloaded_image_ratio(lxb_dom_node_t *node,
+bool layout_unloaded_image_ratio(const Stylesheet *sheet,
+                                 lxb_dom_node_t *node,
                                  const ComputedStyle *style,
                                  int *ratio_width, int *ratio_height);
 /* Inline alt text for an <img> without a box flows as ordinary text; an
@@ -2421,34 +2723,76 @@ size_t table_cell_span(lxb_dom_node_t *cell);
 size_t table_cell_row_span(lxb_dom_node_t *cell);
 bool table_cell_row_span_placed(const LayoutContext *context,
                                 lxb_dom_node_t *cell);
+/* The width of a table's box once its columns are known. */
+int table_used_width(LayoutContext *context, lxb_dom_node_t *table,
+                     const ComputedStyle *style, int outer_width);
+/* Whether a cell that spans rows leaves its row's height alone. */
+static inline bool table_cell_leaves_row(const LayoutContext *context,
+                                         lxb_dom_node_t *cell)
+{
+    return table_cell_row_span(cell) > 1
+        && table_cell_row_span_placed(context, cell);
+}
+int table_settle_row_spans(LayoutContext *context, lxb_dom_node_t *table,
+                           TableTracks *tracks,
+                           const ComputedStyle *table_style);
+bool table_record_groups(LayoutContext *context, lxb_dom_node_t *table,
+                         const ComputedStyle *table_style);
 void table_expand_row_spans(LayoutContext *context, const TableTracks *tracks,
                             const ComputedStyle *table_style);
-/* Shares `extra` height of a table taller than its rows among them; returns
-   the height of its captions, which its declared height leaves out. */
-int table_share_height(LayoutContext *context, lxb_dom_node_t *table,
+/* Shares `extra` height of a table taller than its rows among them. */
+void table_share_height(LayoutContext *context, lxb_dom_node_t *table,
                        const ComputedStyle *table_style, int extra);
 void table_collapse_outer_edges(LayoutContext *context, lxb_dom_node_t *table,
                                 ComputedStyle *style);
 void layout_expand_table_cell(LayoutContext *context, lxb_dom_node_t *cell,
                               const ComputedStyle *style, int height);
-bool table_cell_placement(const TableTracks *tracks, lxb_dom_node_t *cell,
-                          size_t *column, size_t *column_span,
-                          size_t *row_span);
+bool table_cell_placement(TableTracks *tracks, lxb_dom_node_t *cell,
+                          size_t *column, size_t *column_span);
 size_t utf8_character_length(const char *text, size_t available);
 size_t utf8_codepoints(const char *text, size_t length);
 size_t utf8_line_segment_length(const char *text, size_t available,
                                 bool keep_cjk_together, bool hyphens_none,
                                 bool *discard);
 uint16_t alpha_opacity_scale(uint8_t alpha);
-void layout_place_gradient_fill(LayoutContext *context, DrawCommand *command,
-                                const StylePaintLayer *layer, int origin_x,
-                                int origin_y, int origin_width,
-                                int origin_height);
+/* Whether the retained paint acts on all a box painted: a blend mode, or a
+   background clipped to the text. */
+static inline bool layout_paint_spans_box(const LayoutContext *context,
+                                          const ComputedStyle *style)
+{
+    unsigned id = computed_style_paint_stack_id(style);
+    const StylePaintStack *paint = id == 0
+        ? NULL : stylesheet_paint_stack(context->sheet, id);
+    return paint != NULL
+        && ((paint->reserved & STYLE_PAINT_MIX_BLEND_MASK) != 0
+            || style_paint_fills_text(paint));
+}
+void layout_paint_text_gradient(
+    LayoutContext *context, lxb_dom_node_t *node, const ComputedStyle *style,
+    size_t start, size_t end);
+/* The background layers of `style`; `scratch` holds a lone picture. */
+const StylePaintLayers *layout_background_layers(const Stylesheet *sheet,
+                                                 const ComputedStyle *style,
+                                                 StylePaintLayers *scratch);
+/* Turns `command`, whose box is the area to paint and whose radius rounds
+   it, into the picture `image` or the gradient of `layer`, placed in the
+   positioning area `origin` (x, y, width, height). False when nothing
+   shows. */
+bool layout_place_layer(LayoutDocument *layout, DrawCommand *command,
+                        const StylePaintLayer *layer,
+                        const ImageResource *image, const int origin[4],
+                        uint32_t current);
+/* The `color` of `style` as 0xAARRGGBB. */
+static inline uint32_t layout_current_color(const ComputedStyle *style)
+{
+    return (uint32_t) style->color_alpha << 24
+        | (style->color & UINT32_C(0x00ffffff));
+}
 /* Leaves a generated box whose place depends on the final height of
    `containing` to that box's completion; false when it cannot wait. */
 bool layout_defer_positioned_pseudo(LayoutContext *context,
                                     lxb_dom_node_t *node, PseudoElement pseudo,
-                                    lxb_dom_node_t *containing, int x, int y,
+                                    const PositionedBox *box, int x, int y,
                                     int width);
 bool layout_defer_positioned_element(LayoutContext *context,
                                      lxb_dom_node_t *node,
@@ -2458,15 +2802,28 @@ bool layout_defer_positioned_element(LayoutContext *context,
 uint32_t blend_color_over(uint32_t foreground, uint8_t alpha, uint32_t background);
 uint8_t draw_font_weight_code_for_style(const ComputedStyle *style);
 uint8_t text_decoration_bits(const ComputedStyle *style);
+void layout_style_text_lines(LayoutContext *context,
+                             const ComputedStyle *style, DrawCommand *text);
 void align_flex_row_items(LayoutContext *context, lxb_dom_node_t *container, const ComputedStyle *style, const FlexOrderPlan *order_plan, int width, int declared, bool definite, int stretch_free, size_t stretch_lines);
 void layout_border_triangle(DrawCommand *command, const StyleEdges *borders,
                             unsigned side, int x, int y, int width, int height);
+/* The strokes, at most LAYOUT_BORDER_STROKES, of a border whose sides meet
+   at a slant: rounded ones that differ in width or color, and square ones
+   that differ in color, show what is behind or have more than one shade.
+   `box` is the border box with its radius. None (zero) when four rectangles
+   do, or for a dashed or dotted side. */
+enum { LAYOUT_BORDER_STROKES = 8 };
+size_t layout_border_strokes(const Stylesheet *sheet,
+                             const ComputedStyle *style,
+                             const DrawCommand *box, DrawCommand *strokes);
 void layout_border_broken_line(DrawCommand *side, unsigned line, int thickness);
 void layout_mask_background_gradient(LayoutContext *context,
                                       const ComputedStyle *style,
                                       DrawCommand *command);
 void layout_stretch_grid_item(LayoutContext *context, const FlatItem *item,
                               int target_height);
+void layout_shrink_grid_item(LayoutContext *context, const FlatItem *item,
+                             int target_height);
 void layout_shrink_grid_scroller(LayoutContext *context, const FlatItem *item,
                                  int target_height, bool percent_of_area);
 /* Grows, and with `shrink` shrinks, the `count` in-flow items of a laid out
@@ -2477,6 +2834,13 @@ int layout_distribute_column(LayoutContext *context, lxb_dom_node_t *node,
     int height, int extent, size_t count, bool definite, bool shrink);
 bool layout_simple_column_basis(LayoutContext *context, const FlatItem *item,
                                 int width, int *basis);
+/* Where a block-like box (not a table cell) taller than its content puts it:
+   JUSTIFY_START, JUSTIFY_CENTER or JUSTIFY_END. */
+JustifyContent layout_block_content_position(const lxb_dom_node_t *node,
+                                             const ComputedStyle *style);
+/* An element's opacity (0 to 255) over the commands [start, end). */
+void layout_fade_commands(LayoutDocument *layout, size_t start, size_t end,
+                          unsigned opacity);
 bool apply_visual_range(LayoutContext *context, lxb_dom_node_t *node,
                         size_t command_start, size_t link_start,
                         size_t control_start, const ComputedStyle *style,
@@ -2551,17 +2915,28 @@ void layout_transform_origin_twice(
     const Stylesheet *sheet, const ComputedStyle *style,
     int box_x, int box_y, int box_width, int box_height,
     int *origin_x_twice, int *origin_y_twice);
-bool layout_skew_solid_command_span(LayoutDocument *layout, size_t start,
-                                     size_t end, int origin_y_twice,
-                                     int16_t shear_q10);
-bool layout_rotate_solid_command_span(LayoutDocument *layout, size_t start,
-    size_t end, int origin_x_twice, int origin_y_twice, int16_t rotation_q6);
+/* A stop for runaway pages; the page budget decides before it. */
+#define LAYOUT_TURNED_LIMIT 65536u
+/* Shows the commands of a span through a matrix (StylePaintStack.turn)
+   about a point. */
+void layout_turn_command_span(LayoutDocument *layout, size_t start,
+                              size_t end, int origin_x_twice,
+                              int origin_y_twice, const float matrix[4]);
+void layout_truncate_turned(LayoutDocument *layout, size_t count);
 void layout_transform_command_span(
     LayoutDocument *layout, size_t command_start, size_t command_end,
     int origin_x_twice, int origin_y_twice, uint16_t scale_q14,
-    uint8_t rotate_quadrants, bool mirrored, int dx, int dy);
+    uint8_t rotate_quadrants, bool mirrored, const float *turn, int dx, int dy);
 void layout_style_for_node_into(LayoutContext *context, lxb_dom_node_t *node, const ComputedStyle *parent, ComputedStyle *result);
 bool layout_ancestor_style(LayoutContext *context, lxb_dom_node_t *node, ComputedStyle *result);
+typedef enum {
+    LAYOUT_FIXED_SPAN_COMMANDS,
+    LAYOUT_FIXED_SPAN_LINKS,
+    LAYOUT_FIXED_SPAN_CONTROLS,
+    LAYOUT_FIXED_SPAN_BOXES
+} LayoutFixedSpan;
+unsigned layout_fixed_range_keeps(const LayoutDocument *layout, size_t start,
+                                  LayoutFixedSpan span, size_t i);
 void layout_translate_range(LayoutDocument *layout, size_t command_start, size_t link_start, size_t control_start, size_t node_box_start, int dx, int dy, const char *phase, lxb_dom_node_t *source);
 void layout_tree_leave(LayoutContext *context);
 void layout_tree_note_fallback(LayoutContext *context, lxb_dom_node_t *node, const char *phase);
@@ -2570,8 +2945,19 @@ int layout_single_text_advance_fixed(
     LayoutContext *context, lxb_dom_node_t *node,
     const ComputedStyle *style, int used_width);
 void line_finish_vertical(LineState *line);
-void make_float_slot(LineState *line);
+/* Adds a float beside the lines from `flow_y` on. Where memory ends the flow
+   goes on below it instead. */
+void layout_line_take_floats(LineState *line, int flow_y);
+void layout_line_add_float(LineState *line, int flow_y, FloatExclusion added);
+static inline const FloatExclusion *line_floats(const LineState *line)
+{
+    return line->float_count == 0 ? NULL
+        : line->context->float_pool + line->float_base;
+}
 void resolve_padding(const Stylesheet *sheet, ComputedStyle *style, int containing_inline_width);
+/* Aligns a child placed by finish_positioned_heights in its flex container,
+   as layout_align_positioned_flex_item does for the others. */
+void layout_realign_deferred_flex_child(LayoutContext *context, lxb_dom_node_t *child, const ComputedStyle *container);
 void reverse_flex_column_items(LayoutContext *context, lxb_dom_node_t *container, const ComputedStyle *style, const FlexOrderPlan *order_plan, int content_width, int content_top, int content_height);
 bool place_wrapped_flex_columns(LayoutContext *context, lxb_dom_node_t *container, const ComputedStyle *style, const FlexOrderPlan *order_plan, int content_x, int content_width, int content_top, int content_height, size_t item_count);
 void reverse_flex_cross_items(LayoutContext *context, lxb_dom_node_t *container, const ComputedStyle *style, const FlexOrderPlan *order_plan, int content_width, int content_top, int content_height);
@@ -2579,7 +2965,7 @@ void reverse_flex_row_items(LayoutContext *context, lxb_dom_node_t *container, c
 void trace_flex_sizing(LayoutContext *context, const char *phase, lxb_dom_node_t *container, lxb_dom_node_t *item_node, const ComputedStyle *item_style, int content_width, int total_basis, int remaining, int cursor_x, int basis, int used_width);
 void trace_flex_translation(LayoutContext *context, const char *phase, lxb_dom_node_t *container, lxb_dom_node_t *item, int alignment, int content_x, int content_width, int box_x, int box_width, int target_x, int dx);
 void translate_node_subtree(LayoutDocument *layout, lxb_dom_node_t *node, int dx, int dy);
-void translate_table_cell_contents(LayoutDocument *layout, lxb_dom_node_t *node, int dy);
+void layout_translate_box_contents(LayoutDocument *layout, lxb_dom_node_t *node, int dy);
 void update_float_bounds(LineState *line);
 void update_float_band(LineState *line);
 /* Moves what the open line holds so far. */
@@ -2609,12 +2995,13 @@ bool layout_boxes_overflow_placement(LayoutBoxLookup lookup,
    link, control and node-box lists and the side tables keyed by them. */
 typedef struct {
     size_t commands, links, controls, node_boxes, fixed, sticky;
-    size_t bidi_glyphs, bidi_commands, generated_text, gradients;
+    size_t bidi_glyphs, bidi_commands, gradients;
     size_t inline_fragments, grid_columns, visual_priority;
-    size_t stacking_contexts, visibility_ranges, deferred_paint;
+    size_t stacking_contexts, visibility_ranges, deferred_paint, turned;
+    size_t float_covers;
     size_t positioned_ranges;
     size_t generated_boxes;
-    size_t bottom_fixups, positioned_height_jobs, counter_entries;
+    size_t bottom_fixups, positioned_height_jobs;
     size_t grid_rows, inset_anchored, inset_anchored_dropped;
     uint32_t unresolved_heights;
     uint8_t backdrop_filters, focus_inset_slots, focus_inset_offscreen,
@@ -2681,6 +3068,11 @@ void layout_anchor_hold_paint_anchors(LayoutContext *context, size_t first,
                                       size_t end);
 void layout_anchor_register_node(LayoutContext *context, lxb_dom_node_t *node,
                                  bool fixed_subtree);
+bool layout_anchor_pseudo_uses(const LayoutContext *context,
+                               const ComputedStyle *style);
+void layout_anchor_resolve_pseudo(
+    LayoutContext *context, lxb_dom_node_t *node, PseudoElement pseudo,
+    const PositionedBox *containing, ComputedStyle *style);
 bool layout_anchor_should_defer(LayoutContext *context, lxb_dom_node_t *node,
                                 const ComputedStyle *style);
 /* Places an anchor-positioned box: queued until its containing block is
@@ -2692,6 +3084,7 @@ bool layout_anchor_defer(LayoutContext *context, lxb_dom_node_t *node,
                          const PositionedBox *positioned_box, int x, int y);
 /* The number of queued boxes, for layout_anchor_finish_host's `first`. */
 size_t layout_anchor_job_count(const LayoutContext *context);
+void layout_anchor_place_last_job(LayoutContext *context, size_t at);
 /* Runs the queued boxes whose containing block is `host`, now that its
    padding box (`box`, `padding_height`) is final. They were queued while
    it was laid out, at or after `first`. */

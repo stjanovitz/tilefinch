@@ -121,7 +121,7 @@ static int test_level_run_matches_paragraph(Budget *budget)
 int main(void)
 {
     Budget budget;
-    budget_init(&budget, 128u * 1024u);
+    budget_init(&budget, 4u * 1024u * 1024u);
     TextBidiStatus status = TEXT_BIDI_MALFORMED;
 
     static const char latin[] = "Wikipedia (2026)";
@@ -168,13 +168,21 @@ int main(void)
     CHECK(order[0] == 3 && order[1] == 4 && order[2] == 5);
     text_bidi_paragraph_destroy(paragraph);
     CHECK(budget.current == 0);
-    char excess_paragraphs[33u * 3u];
-    for (size_t i = 0; i < 33u; i++)
-        memcpy(excess_paragraphs + i * 3u, "\xd7\x90\n", 3u);
-    CHECK(text_bidi_paragraph_create(
-        &budget, excess_paragraphs, sizeof(excess_paragraphs),
-        TEXT_BIDI_BASE_AUTO_LTR, &status) == NULL);
-    CHECK(status == TEXT_BIDI_LIMIT_EXCEEDED && budget.current == 0);
+    /* The number of paragraphs has no bound of its own, and each keeps its
+       own base level. */
+    char many_paragraphs[300u * 5u];
+    for (size_t i = 0; i < 300u; i++)
+        memcpy(many_paragraphs + i * 5u, "\xd7\x90\nA\n", 5u);
+    paragraph = text_bidi_paragraph_create(
+        &budget, many_paragraphs, sizeof(many_paragraphs),
+        TEXT_BIDI_BASE_AUTO_LTR, &status);
+    CHECK(paragraph != NULL && text_bidi_paragraph_count(paragraph) == 1200);
+    CHECK(text_bidi_level_at(paragraph, 1192) == 1
+          && text_bidi_level_at(paragraph, 1194) == 0
+          && text_bidi_level_at(paragraph, 1196) == 1);
+    CHECK(text_bidi_line_visual_order(paragraph, 1196, 2, order, 2, &runs));
+    text_bidi_paragraph_destroy(paragraph);
+    CHECK(budget.current == 0);
 
     /* Excess explicit-depth controls are malformed author input, not a reason
        to escape the bounded UAX #9 implementation. The algorithm ignores
@@ -384,7 +392,7 @@ int main(void)
               TEXT_BIDI_BASE_AUTO_LTR, &status) == NULL);
     CHECK(status == TEXT_BIDI_LIMIT_EXCEEDED);
 
-    /* The largest admitted paragraph fits the fixed scratch arena. A hostile
+    /* The largest admitted paragraph resolves. A hostile
        alternating-direction paragraph may exceed the retained run ceiling;
        line reordering then fails cleanly without corrupting paragraph state. */
     char maximum[TEXT_BIDI_CODEPOINT_LIMIT * 2u];

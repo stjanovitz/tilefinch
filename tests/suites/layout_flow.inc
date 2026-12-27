@@ -512,15 +512,15 @@ static int test_scroll_scene_coordinate_containment(Budget *budget)
                                   bounded_sticky_frame, 480u * 272u)
           && tile_cache_render_frame(&bounded_sticky_cache, 0,
                                      480, 272, NULL)
-          && bounded_sticky_frame[70u * 480u + 10u]
+          && bounded_sticky_frame[10u * 480u + 10u]
                  == test_rgb565(0xcc3300)
           && tile_cache_render_frame(&bounded_sticky_cache, 350,
                                      480, 272, NULL)
-          && bounded_sticky_frame[70u * 480u + 10u]
+          && bounded_sticky_frame[10u * 480u + 10u]
                  == test_rgb565(0xcc3300)
           && tile_cache_render_frame(&bounded_sticky_cache, 420,
                                      480, 272, NULL)
-          && bounded_sticky_frame[70u * 480u + 10u]
+          && bounded_sticky_frame[10u * 480u + 10u]
                  == test_rgb565(0x224466));
     tile_cache_destroy(&bounded_sticky_cache);
     budget_free(budget, bounded_sticky_frame);
@@ -719,8 +719,9 @@ static int test_inline_replaced_box_model(Budget *budget)
         const DrawCommand *command = &layout.commands[i];
         if (command->type == DRAW_FILL_RECT
                    && command->color == 0x112233) {
-            background = command->x == 5 && command->y == 2 + dy
-                         && command->width == 6 && command->height == 4;
+            /* It lies under the border too. */
+            background = command->x == 3 && command->y == dy
+                         && command->width == 10 && command->height == 8;
         } else if (command->type == DRAW_FILL_RECT
                    && command->color == 0xaabbcc) {
             top |= command->x == 3 && command->y == dy
@@ -2500,10 +2501,10 @@ static int test_generated_counter_analysis_is_shared(Budget *budget)
     CHECK(document_parse(&document, budget, page, used, 19)
           && stylesheet_build(&sheet, budget, &document, 480)
           && layout_build(&layout, budget, &document, &sheet, NULL, NULL, 480));
-    /* Alternating names cannot share state; pseudo increments must not
-       persist into either the next measurement or the next sibling. */
+    /* Alternating names cannot share state. What a ::before adds counts once,
+       however often it is measured, and stays for the next sibling. */
     CHECK(text_command(&layout, "11:101") != NULL
-          && text_command(&layout, "12:102") != NULL);
+          && text_command(&layout, "22:102") != NULL);
     layout_destroy(&layout);
     stylesheet_destroy(&sheet);
     document_destroy(&document);
@@ -2527,6 +2528,86 @@ static int test_generated_counter_analysis_is_shared(Budget *budget)
     stylesheet_destroy(&sheet);
     document_destroy(&document);
     CHECK(budget->current == 0);
+    return 0;
+}
+
+/* One generated text per element with an id, read in document order. */
+static int check_generated_texts(Budget *budget, const char *page,
+                                 const char *const *texts)
+{
+    PocDocument document = {0};
+    Stylesheet sheet = {0};
+    LayoutDocument layout = {0};
+    CHECK(document_parse(&document, budget, page, strlen(page), 19)
+          && stylesheet_build(&sheet, budget, &document, 480)
+          && layout_build(&layout, budget, &document, &sheet, NULL, NULL,
+                          480));
+    size_t at = 0;
+    for (; *texts != NULL; texts++) {
+        size_t length = strlen(*texts);
+        while (at < layout.count
+               && (layout.commands[at].type != DRAW_TEXT
+                   || layout.commands[at].text_length != length
+                   || memcmp(layout.commands[at].text, *texts, length) != 0))
+            at++;
+        if (at == layout.count) {
+            fprintf(stderr, "no text '%s'\n", *texts);
+            for (size_t i = 0; i < layout.count; i++)
+                if (layout.commands[i].type == DRAW_TEXT)
+                    fprintf(stderr, "  '%.*s'\n",
+                            (int) layout.commands[i].text_length,
+                            layout.commands[i].text);
+        }
+        CHECK(at++ < layout.count);
+    }
+    layout_destroy(&layout);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    CHECK(budget->current == 0);
+    return 0;
+}
+
+static int test_counter_scopes_and_styles(Budget *budget)
+{
+    /* A counter lasts to the end of the parent of what made it, unless one
+       of its name stands around it; ::before and ::after count in their
+       places, and set comes after increment. */
+    static const char *const scopes[] = {
+        "1.1", "1.2", "2.1", "2.2", "o1", "o1.6", "o2", "4of4", "11", NULL
+    };
+    CHECK(check_generated_texts(budget,
+        "<!doctype html><style>h2{counter-increment:a;counter-reset:b}"
+        "h3{counter-increment:b}h3::before{content:counter(a)'.'counter(b)}"
+        ".r{counter-reset:s}.five{counter-reset:s 5}"
+        "p::before{counter-increment:s;content:'o'counters(s,'.')}"
+        "ol::after{content:counter(n)'of'counter(n)}ol{counter-reset:n}"
+        "li{counter-increment:n 2;list-style:none}"
+        "i::before{counter-set:z 11;counter-increment:z;content:counter(z)}"
+        "</style><h2>A</h2><h3>a</h3><h3>b</h3><h2>B</h2><h3>c</h3><h3>d</h3>"
+        "<div class=r><p>x</p><div class=five><p>y</p></div><p>z</p></div>"
+        "<ol><li>1</li><li>2</li></ol><i></i>", scopes) == 0);
+    /* Written with every built-in system, and by the page's own rules. */
+    static const char *const styles[] = {
+        "a.", "aa.", "IV.", "09.", "\xce\xb2.", "\xd7\x90.",
+        "\xe5\x8d\x81", "\xe4\xba\x8c\xe3\x80\x81", "\xd9\xa1\xd9\xa2.",
+        "-", "<2>", "A", "B", "3", "4000.", "-1.", NULL
+    };
+    CHECK(check_generated_texts(budget,
+        "<!doctype html><style>"
+        "@counter-style angle{system:extends decimal;prefix:'<';suffix:'> '}"
+        "@counter-style two{system:fixed;symbols:A B}"
+        "s{counter-increment:t}s::before{content:counter(t,two)}</style>"
+        "<ol type=a><li>x<li value=27>x</ol><ol type=I start=4><li>x</ol>"
+        "<ol style='list-style-type:decimal-leading-zero' start=9><li>x</ol>"
+        "<ol style='list-style-type:lower-greek' start=2><li>x</ol>"
+        "<ol style='list-style-type:hebrew'><li>x</ol>"
+        "<ol style='list-style-type:cjk-ideographic' start=12><li>x</ol>"
+        "<ol style='list-style-type:arabic-indic' start=12><li>x</ol>"
+        "<ol style=\"list-style-type:'- '\"><li>x</ol>"
+        "<ol style='list-style-type:angle' start=2><li>x</ol>"
+        "<div><s></s><br><s></s><br><s></s></div>"
+        "<ol type=i start=4000><li>x</ol><ol type=a start=-1><li>x</ol>",
+        styles) == 0);
     return 0;
 }
 
@@ -2890,7 +2971,8 @@ static int test_root_font_size_cascade_keywords(Budget *budget)
           && inherit_style.font_size == 20
           && unset_style.font_size == 20
           && initial_style.font_size == 16
-          && revert_style.font_size == 16);
+          /* The browser's own rules set none on a span. */
+          && revert_style.font_size == 20);
     stylesheet_destroy(&sheet);
     document_destroy(&document);
     CHECK(budget->current == 0);

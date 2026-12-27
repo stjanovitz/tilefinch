@@ -47,6 +47,18 @@ case "$build_dir" in
     *) build_dir="$root/$build_dir" ;;
 esac
 
+case "$label" in
+    .|..|*[!a-zA-Z0-9_.-]*) printf 'invalid result label: %s\n' "$label" >&2; exit 2 ;;
+esac
+result_root="$build_dir/ppsspp-crypto-selftest-latest"
+check_result_root() {
+    if [ -L "$result_root" ]; then
+        printf 'Refusing a symbolic link as result directory: %s\n' "$result_root" >&2
+        exit 2
+    fi
+}
+check_result_root
+
 eboot="$build_dir/crypto-selftest/EBOOT.PBP"
 [ -f "$eboot" ] || {
     printf '%s\n' \
@@ -64,92 +76,18 @@ fi
         "PPSSPPSDL was not found. Set PPSSPP=/absolute/path/to/PPSSPPSDL." >&2
     exit 2
 }
-ppsspp_launchservices=0
-ppsspp_bundle=
-ppsspp_bundle_source=
-is_darwin=0
-[ "$(uname -s)" = Darwin ] && is_darwin=1
+. "$root/scripts/ppsspp-harness.sh"
+ppsspp_detect_bundle
 # PPSSPP's OpenGL backend no longer initializes on current macOS; the EBOOT
 # then never starts and the run looks like a hang. Nothing measured here
 # depends on the host renderer.
 graphics_backend="0 (OPENGL)"
 [ "$is_darwin" -eq 0 ] || graphics_backend="3 (VULKAN)"
-if [ "$is_darwin" -eq 1 ] && [ "${PPSSPP_LAUNCHSERVICES:-1}" = 0 ]; then
-    printf '%s\n' \
-        "Direct PPSSPP launch is unsafe on macOS." \
-        "Remove PPSSPP_LAUNCHSERVICES=0 and allow LaunchServices instead." >&2
-    exit 2
-fi
-if [ "$is_darwin" -eq 1 ]; then
-    ppsspp_real=$(realpath "$ppsspp" 2>/dev/null || printf '%s' "$ppsspp")
-    case "$ppsspp_real" in
-        *.app/Contents/MacOS/*)
-            ppsspp_bundle=${ppsspp_real%%.app/Contents/MacOS/*}.app ;;
-        *)
-            ppsspp_candidate=$(
-                CDPATH= cd -- "$(dirname -- "$ppsspp_real")/.." 2>/dev/null \
-                    && pwd
-            )/PPSSPPSDL.app
-            [ -d "$ppsspp_candidate" ] && ppsspp_bundle=$ppsspp_candidate ;;
-    esac
-    if [ -n "$ppsspp_bundle" ] && [ -d "$ppsspp_bundle" ]; then
-        ppsspp_bundle_source=$ppsspp_bundle
-        if codesign --verify --deep --strict "$ppsspp_bundle" >/dev/null 2>&1
-        then
-            ppsspp_launchservices=1
-        else
-            ppsspp_bundle=
-        fi
-    fi
-fi
 
 run_base=${TMPDIR:-/tmp}
 run_dir=$(mktemp -d "${run_base%/}/tilefinch-ppsspp-crypto.XXXXXX")
 
-# Homebrew's bundle seal can be invalid (a relocated MoltenVK symlink, or a
-# resource-less signature). Repair a disposable copy for this run; never
-# mutate the installed emulator.
-if [ "$is_darwin" -eq 1 ] \
-    && [ "$ppsspp_launchservices" -eq 0 ] \
-    && [ -n "$ppsspp_bundle_source" ]; then
-    fixed_bundle="$run_dir/PPSSPPSDL.app"
-    ditto "$ppsspp_bundle_source" "$fixed_bundle"
-    fixed_molten="$fixed_bundle/Contents/Frameworks/libMoltenVK.dylib"
-    molten_prefix=$(brew --prefix molten-vk 2>/dev/null || true)
-    molten_dylib="$molten_prefix/lib/libMoltenVK.dylib"
-    if [ -L "$fixed_molten" ] && [ ! -e "$fixed_molten" ] \
-        && [ -f "$molten_dylib" ]; then
-        unlink "$fixed_molten"
-        cp "$molten_dylib" "$fixed_molten"
-        chmod u+w "$fixed_molten"
-    fi
-    for key in CFBundleVersion CFBundleShortVersionString \
-            CFBundleLongVersionString; do
-        plutil -replace "$key" -string 1.20.4 \
-            "$fixed_bundle/Contents/Info.plist" >/dev/null 2>&1 || true
-    done
-    plutil -replace CFBundleIdentifier \
-        -string "org.tilefinch.ppsspp.crypto.$$" \
-        "$fixed_bundle/Contents/Info.plist" >/dev/null 2>&1 || true
-    xattr -cr "$fixed_bundle"
-    if codesign --force --deep --sign - "$fixed_bundle" >/dev/null 2>&1 \
-        && codesign --verify --deep --strict "$fixed_bundle" \
-            >/dev/null 2>&1; then
-        ppsspp_bundle=$fixed_bundle
-        ppsspp_launchservices=1
-    else
-        printf '%s\n' \
-            "PPSSPP's macOS app bundle is invalid and could not be repaired." >&2
-        exit 2
-    fi
-fi
-if [ "$is_darwin" -eq 1 ] \
-    && [ "$ppsspp_launchservices" -ne 1 ]; then
-    printf '%s\n' \
-        "No safe LaunchServices PPSSPP bundle is available." \
-        "Reinstall PPSSPP rather than invoking PPSSPPSDL directly." >&2
-    exit 2
-fi
+ppsspp_prepare_bundle "$run_dir" crypto
 
 home_dir="$run_dir/home"
 app_dir="$home_dir/.config/ppsspp/PSP/GAME/TILEFINCH"
@@ -176,29 +114,6 @@ cp "$eboot" "$app_dir/EBOOT.PBP"
 cp "$run_dir/selftest.ini" \
     "$home_dir/.config/ppsspp/PSP/SYSTEM/ppsspp.ini"
 
-stop_emulator() {
-    if [ -n "${emulator_pid:-}" ] && kill -0 "$emulator_pid" 2>/dev/null; then
-        if [ "$ppsspp_launchservices" -eq 1 ]; then
-            # LaunchServices detaches the app, so `open`'s pid is not its
-            # parent; this run's unique --log path is the ownership token.
-            ppsspp_pids=$(pgrep -f -- "--log=$emulator_log" 2>/dev/null || true)
-            [ -n "$ppsspp_pids" ] && kill $ppsspp_pids 2>/dev/null || true
-            # An emulator sitting in its "graphics backend failed" dialog
-            # ignores SIGTERM, and the wait below would then never return.
-            grace=0
-            while [ "$grace" -lt 5 ] \
-                && pgrep -f -- "--log=$emulator_log" >/dev/null 2>&1; do
-                sleep 1
-                grace=$((grace + 1))
-            done
-            ppsspp_pids=$(pgrep -f -- "--log=$emulator_log" 2>/dev/null || true)
-            [ -n "$ppsspp_pids" ] && kill -9 $ppsspp_pids 2>/dev/null || true
-        else
-            kill "$emulator_pid" 2>/dev/null || true
-        fi
-        wait "$emulator_pid" 2>/dev/null || true
-    fi
-}
 cleanup() { stop_emulator; }
 trap cleanup EXIT HUP INT TERM
 
@@ -254,9 +169,13 @@ core=$(sed -n 's/.*tilefinch-crypto: boot core=\([a-z0-9-]*\).*/\1/p' \
 [ -n "$core" ] || core=unknown
 [ -n "$label" ] || label=$core
 
-result_dir="$build_dir/ppsspp-crypto-selftest-latest/$label"
-rm -rf "$result_dir"
-mkdir -p "$result_dir"
+check_result_root
+mkdir -p "$result_root"
+# A repeated label is not permission to erase an earlier run.
+result_dir="$result_root/$label"
+if ! mkdir "$result_dir" 2>/dev/null; then
+    result_dir=$(mktemp -d "$result_dir.XXXXXX")
+fi
 sh "$root/scripts/retain-emulator-logs.sh" "$result_dir" \
     "$emulator_log" "$emulator_console" "$emulator_stdout" "$emulator_stderr"
 # The EBOOT's own lines, in order, with PPSSPP's log prefix stripped.

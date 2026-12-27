@@ -62,19 +62,6 @@ bool navigation_token_contains(const char *value, size_t length,
     return false;
 }
 
-static bool navigation_stylesheet_mime_matches(const char *content_type)
-{
-    if (content_type == NULL) return false;
-    while (isspace((unsigned char) *content_type)) content_type++;
-    static const char expected[] = "text/css";
-    if (strncasecmp(content_type, expected, sizeof(expected) - 1u) != 0) {
-        return false;
-    }
-    char after = content_type[sizeof(expected) - 1u];
-    return after == '\0' || after == ';'
-        || isspace((unsigned char) after);
-}
-
 static bool navigation_stream_preload_seen(
     const NavigationDocumentStream *stream, const lxb_dom_node_t *node)
 {
@@ -426,10 +413,8 @@ void navigation_stream_hand_preloads_to_realm(
         if (scheduler == NULL || scheduler != stream->scheduler) continue;
         if (runtime != NULL && navigation_preload_hand_to_realm(
                 stream, runtime, scheduler, request_id, preload)) continue;
-        (void) fetch_scheduler_cancel(
-            scheduler, request_id,
+        fetch_scheduler_release_request(scheduler, &request_id,
             "speculative preload ended at navigation commit");
-        (void) fetch_scheduler_discard(scheduler, request_id);
         session->preloads_deferred++;
     }
 }
@@ -1058,8 +1043,8 @@ static bool navigation_stream_cache_preload(
         TilefinchResourceGrant revalidated = {0};
         bool mime_valid = result->content_type[0] == '\0'
             ? cached != NULL
-              && navigation_stylesheet_mime_matches(cached->content_type)
-            : navigation_stylesheet_mime_matches(result->content_type);
+              && stylesheet_mime_matches(cached->content_type)
+            : stylesheet_mime_matches(result->content_type);
         bool cache_revalidated = cached != NULL
             && cached->resource_grant_valid
             && fetch_resource_grant_revalidate_304(
@@ -1096,7 +1081,7 @@ static bool navigation_stream_cache_preload(
                result, &request_context, false,
                preload->script
                    ? script_module_mime_type_allowed(result->content_type)
-                   : navigation_stylesheet_mime_matches(
+                   : stylesheet_mime_matches(
                          result->content_type),
                false, &resource_grant, NULL)) return false;
     BrowserModuleCacheProvenance provenance = {
@@ -1225,13 +1210,20 @@ static void navigation_stream_finish_preload(
             .csp_grant = preload->csp_grant
         };
         TilefinchResourceGrant style_grant = {0};
+        /* Another declared type is left to the link's own request, which
+           knows whether quirks mode takes it. */
+        bool wrong_type = result->content_type[0] != '\0'
+            && !stylesheet_mime_matches(result->content_type);
         bool style_grant_valid = fetch_resource_grant_create(
             result, &style_request, preload->cors,
-            navigation_stylesheet_mime_matches(result->content_type),
+            stylesheet_mime_matches(result->content_type),
             false, &style_grant, NULL);
         const char *response_url = result->effective_url[0] == '\0'
             ? preload->url : result->effective_url;
-        if (!fetch_response_referrer_policy(
+        if (wrong_type) {
+            success = false;
+            failure_stage = 3;
+        } else if (!fetch_response_referrer_policy(
                 result, &header_present, response_policy)) {
             success = false;
             failure_stage = 4;
@@ -1363,12 +1355,8 @@ void navigation_stream_progress_preloads(
                     }
                 }
             }
-            (void) fetch_scheduler_cancel(stream->scheduler,
-                                          preload->request_id,
-                                          "preload stage deadline exceeded");
-            (void) fetch_scheduler_discard(stream->scheduler,
-                                           preload->request_id);
-            preload->request_id = 0;
+            fetch_scheduler_release_request(stream->scheduler, &preload->request_id,
+                "preload stage deadline exceeded");
             preload->complete = true;
             session->preloads_deferred++;
         }
@@ -1399,11 +1387,8 @@ static void navigation_stream_cancel_style_preloads(
                     .stylesheet_preload_timeout_responses++;
             }
         }
-        (void) fetch_scheduler_cancel(
-            stream->scheduler, preload->request_id,
+        fetch_scheduler_release_request(stream->scheduler, &preload->request_id,
             "stylesheet speculation deadline exceeded");
-        (void) fetch_scheduler_discard(stream->scheduler, preload->request_id);
-        preload->request_id = 0;
         preload->complete = true;
         stream->session->preloads_deferred++;
     }
@@ -1494,16 +1479,12 @@ void navigation_stream_settle_script_preload(
                 stream->scheduler, target->request_id, &progress)
             && progress.transport_waiting;
         if (navigation_deadline || parser_deadline || no_transport) {
-            (void) fetch_scheduler_cancel(
-                stream->scheduler, target->request_id,
+            fetch_scheduler_release_request(stream->scheduler, &target->request_id,
                 parser_deadline
                     ? "parser script stage deadline exceeded"
                     : no_transport
                     ? "parser-blocking script preload has no transport"
                     : "parser-blocking script preload deadline exceeded");
-            (void) fetch_scheduler_discard(stream->scheduler,
-                                           target->request_id);
-            target->request_id = 0;
             target->complete = true;
             stream->session->preloads_deferred++;
             return;

@@ -493,9 +493,9 @@ class ResourceTests(unittest.TestCase):
             "X PLAY  TRI TRACKS", "X PAUSE  TRI MENU  L/R SEEK",
             "X PLAY  TRI MENU  L/R SEEK", "STICK/L/R SEEK  X PAUSE",
             "STICK/L/R SEEK  X PLAY", "X GO   O CANCEL",
-            "L/R  X SELECT  O BACK", "Queue", "Play all", "Play from here",
+            "L/R TAB  X SELECT  O BACK", "Queue", "Play all", "Play from here",
             "Automatic next: On", "Automatic next: Off", "Retry queue",
-            "R Skip   Triangle Queue", "X PAUSE  TRI QUEUE  L/R VIDEO",
+            "R Skip   TRI Queue", "X PAUSE  TRI QUEUE  L/R VIDEO",
             "X PLAY  TRI QUEUE  L/R VIDEO", "Loading playlist...",
             "Playlist could not load"}, keys)
         header = (ROOT / "internal/include/tilefinch/ui_language.h").read_text()

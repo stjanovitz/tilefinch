@@ -8,8 +8,6 @@
 #include "tilefinch/media_discovery.h"
 #include "tilefinch/request_context.h"
 
-#define CONTROLLER_EDIT_LIMIT DOCUMENT_CONTROL_VALUE_LIMIT
-
 typedef enum {
     CONTROLLER_FOCUS_NONE,
     CONTROLLER_FOCUS_LINK,
@@ -52,6 +50,11 @@ typedef struct {
     uint32_t focus_serial;
     size_t activations;
     size_t text_edits;
+    /* The focused field's selection where no page script keeps one, in
+       bytes, valid while edit_serial is focus_serial. */
+    size_t edit_anchor;
+    size_t edit_caret;
+    uint32_t edit_serial;
     /* Always present: TILEFINCH_NO_TRACE is private to tilefinch_core, so a
        field it removed would shift every later field for the frontends that
        read this struct. Without tracing it simply stays zero. Public struct
@@ -64,11 +67,19 @@ typedef struct {
     long focus_handle;
     char focus_link_url[NAVIGATION_URL_LIMIT];
     size_t focus_link_url_length;
-    lxb_dom_node_t *pointer_node;
     lxb_dom_node_t *pointer_hover_node;
     lxb_dom_node_t *pointer_down_node;
     long pointer_hover_handle;
     long pointer_down_handle;
+    /* The innermost elements a press started on and its click goes to: the
+       icon in a button, where the focus is the button. */
+    long pointer_down_target;
+    long pointer_click_target;
+    /* The last shape a press found in an <svg>, which its release asks for
+       again: valid for that point and content generation. */
+    lxb_dom_node_t *shape_svg, *shape_node;
+    int shape_x, shape_y;
+    uint64_t shape_generation;
     int pointer_x;
     int pointer_y;
     int pointer_width;
@@ -77,6 +88,11 @@ typedef struct {
     int pointer_click_y;
     int pointer_click_offset_x;
     int pointer_click_offset_y;
+    /* Page time until the element under the pointer takes :hover (it rests)
+       or :active (a press is held), 0 when neither is due, and the device
+       point it rests at. */
+    uint16_t pointer_state_ms;
+    int pointer_rest_x, pointer_rest_y;
     bool pointer_down_active;
     bool pointer_click_pending;
 #ifdef TILEFINCH_MULTITOUCH
@@ -95,6 +111,12 @@ typedef struct {
     int pointer_resize_start_width;
     int pointer_resize_start_height;
     bool has_authored_focus_outline;
+    /* The page moved or dropped the document's focus in a way that shows no
+       indicator (:focus-visible). The next move still starts here. */
+    bool focus_indicator_hidden;
+    /* The last press was the cursor's, so script focus shows no indicator
+       except in a text field. */
+    bool pointer_modality;
     ControllerFocusOutline authored_focus_outline;
     uint64_t authored_focus_stylesheet_generation;
     size_t authored_focus_relayout_generation;
@@ -133,6 +155,12 @@ size_t controller_image_target(const BrowserController *controller,
                                bool pointing, int device_x, int device_y);
 const ImageResource *controller_inspectable_image(const DrawCommand *draw);
 bool controller_focus_at(BrowserController *controller, int x, int y);
+lxb_dom_node_t *controller_pointer_target(const BrowserController *controller);
+/* Follow the document's focus after the page moved it to NODE (NULL: it
+   dropped it), without events; REVEAL scrolls it into view as focus() does.
+   Returns whether anything on screen may differ. */
+bool controller_follow_page_focus(BrowserController *controller,
+                                  lxb_dom_node_t *node, bool reveal);
 ControllerFocusKind controller_inspect_at(const BrowserController *controller,
                                           int x, int y, size_t *index);
 bool controller_link_url_at(const BrowserController *controller, size_t index,
@@ -156,6 +184,11 @@ bool controller_contact(BrowserController *controller, unsigned id, ControllerPo
 bool controller_pointer_event(BrowserController *controller,
                               ControllerPointerPhase phase,
                               int x, int y, bool *activate);
+/* Page time passes: a pointer that has rested, or a press that is held, gives
+   the element under it :hover or :active. Costs nothing while neither is
+   due (pointer_state_ms). */
+bool controller_advance_pointer(BrowserController *controller,
+                                unsigned elapsed_ms);
 /* Dispatch the click synthesized by a completed pointer down/up pair without
    applying keyboard/controller default actions such as form submission. */
 bool controller_commit_pointer_click(BrowserController *controller);
@@ -218,6 +251,9 @@ uint64_t controller_select_history_order(lxb_dom_node_t *select);
 size_t controller_select_restore_choice(lxb_dom_node_t *select, uint64_t choice);
 /* The same current owning form used for native submission. */
 lxb_dom_node_t *controller_control_form_owner(lxb_dom_node_t *node);
+/* Once, when parsing ends: of the radio buttons of a group that markup
+   checks, only the last stays checked. */
+void controller_settle_parsed_radios(PocDocument *document);
 
 /* User-activated playback for a page-level explicit declaration. This is the
    same resolution/CSP/probe-bound action as a src-less <video>, but carries
@@ -236,11 +272,30 @@ bool controller_build_form_action(
     BrowserController *controller, lxb_dom_node_t *form,
     lxb_dom_node_t *submitter, bool dispatch_submit_event,
     ControllerAction *action);
+/* Edits of the focused field at its caret, over its selection. */
 bool controller_insert_text(BrowserController *controller,
                             const char *utf8, size_t length);
+bool controller_backspace(BrowserController *controller);
 #ifdef TILEFINCH_HOST_VIEWS
-bool controller_edit_text(BrowserController *, const char *value, size_t length,
-                          const char *data, size_t bytes, bool composition);
+/* For hosts with a physical keyboard or an IME. Offsets are UTF-8 bytes of
+   the field's text; ANCHOR is where the selection began. */
+typedef enum {
+    CONTROLLER_CARET_LEFT,
+    CONTROLLER_CARET_RIGHT,
+    CONTROLLER_CARET_START,
+    CONTROLLER_CARET_END,
+    CONTROLLER_CARET_ALL /* selects the whole text */
+} ControllerCaretMove;
+bool controller_insert_composed(BrowserController *controller,
+                                const char *utf8, size_t length);
+bool controller_delete_forward(BrowserController *controller);
+bool controller_select_text(BrowserController *controller, size_t anchor,
+                            size_t caret);
+bool controller_move_caret(BrowserController *controller,
+                           ControllerCaretMove move, bool extend);
+/* False, with an empty OUTPUT, when nothing is selected or it does not fit. */
+bool controller_selected_text(BrowserController *controller, char *output,
+                              size_t capacity);
 #endif
 bool controller_replace_text(BrowserController *controller,
                              const char *utf8, size_t length);
@@ -255,7 +310,6 @@ bool controller_text_input_info(
    fields Done only commits the text. Walks the form, so it is asked once,
    after Done, not on every refresh. */
 bool controller_keyboard_done_submits(const BrowserController *controller);
-bool controller_backspace(BrowserController *controller);
 bool controller_reveal_focus(BrowserController *controller);
 bool controller_scroll_by(BrowserController *controller, int delta_y,
                           int viewport_height);

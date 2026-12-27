@@ -5890,10 +5890,134 @@ static bool inline_svg_resource_is(const ImageResources *images,
     return true;
 }
 
+/* What the page's rules and other <svg> elements give an inline SVG. The
+   colors are those of the 16x16 picture near its left and right edge. */
+static bool test_inline_svg_uses_and_rules(Budget *budget)
+{
+    static const char page[] =
+        "<!doctype html><style>.g{fill:#0f0}.b{fill:#00f}.no{display:none}"
+        ".hid{visibility:hidden}.vis{visibility:visible}"
+        ".half{clip-path:url(#half)}.stop{stop-color:#0f0}"
+        ".turn{transform:rotate(180deg);transform-origin:50%% 50%%}"
+        ".fade{opacity:50%%}</style><body>"
+        "<svg style='display:none'><symbol id=sheet viewBox='0 0 16 16'>"
+        "<rect class=g width=16 height=16 /></symbol><g id=plain>"
+        "<rect width=8 height=16 /></g><clipPath id=half>"
+        "<rect width=8 height=16 /></clipPath><linearGradient id=fade>"
+        "<stop class=stop /></linearGradient></svg>"
+        "<svg id=t width=16 height=16 viewBox='0 0 16 16'%s</svg></body>";
+    static const struct {
+        const char *markup;
+        uint8_t left[4], right[4];
+    } cases[] = {
+        /* A name nothing has, and a circle, leave out that <use> alone. */
+        {"><rect width=16 height=16 fill='#f00'/><use href='#none'/>",
+         {255, 0, 0, 255}, {255, 0, 0, 255}},
+        {"><g id=a><use href='#b'/><rect width=8 height=16 fill='#0f0'/></g>"
+         "<g id=b><use href='#a'/><rect x=8 width=8 height=16 fill='#00f'/>"
+         "</g>", {0, 255, 0, 255}, {0, 0, 255, 255}},
+        /* A rule of the page reaches the sprite; the paint of the <use>
+           goes under it, and over that of the <svg>. */
+        {" fill=none><use href='#sheet' fill='#f00'/>",
+         {0, 255, 0, 255}, {0, 255, 0, 255}},
+        {" fill=none><use href='#plain' fill='#f00'/>",
+         {255, 0, 0, 255}, {0, 0, 0, 0}},
+        /* The place of a <use> is inside its transform. */
+        {"><use href='#plain' x=4 transform='scale(2 1)'/>",
+         {0, 0, 0, 0}, {0, 0, 0, 255}},
+        /* A <use> of a <use>, and of an element between spaces. */
+        {"><use id=c href=' #plain ' class=b /><use href='#c' x=8 />",
+         {0, 0, 255, 255}, {0, 0, 255, 255}},
+        {"><rect class=no width=8 height=16 /><g class=hid>"
+         "<rect class=vis x=8 width=8 height=16 /><rect width=8 height=16 />"
+         "</g>", {0, 0, 0, 0}, {0, 0, 0, 255}},
+        {"><rect class='half g' width=16 height=16 />",
+         {0, 255, 0, 255}, {0, 0, 0, 0}},
+        {"><rect class=turn width=8 height=16 fill='url(#fade)'/>",
+         {0, 0, 0, 0}, {0, 255, 0, 255}},
+        {"><rect class='fade b' width=16 height=16 />",
+         {0, 0, 255, 128}, {0, 0, 255, 128}},
+        {"><style>rect{fill:#0f0}</style><rect width=16 height=16 />",
+         {0, 255, 0, 255}, {0, 255, 0, 255}},
+    };
+    bool all = true;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char html[2048];
+        int length = snprintf(html, sizeof(html), page, cases[i].markup);
+        PocDocument document = {0};
+        Stylesheet stylesheet = {0};
+        ImageResources images = {0};
+        bool ok = length > 0 && (size_t) length < sizeof(html)
+            && document_parse(&document, budget, html, (size_t) length, 17)
+            && stylesheet_build(&stylesheet, budget, &document, 480)
+            && images_load_external(
+                &document, &stylesheet, &images, budget,
+                "https://inline-svg-rules.test/",
+                "https://inline-svg-rules.test/",
+                NULL, 8, 64 * 1024, 32 * 1024, 128 * 1024, 1000, NULL, NULL);
+        const ImageResource *drawn = !ok ? NULL : images_find_node(
+            &images, find_id(lxb_dom_interface_node(document.html), "t"));
+        ok = ok && drawn != NULL && image_resource_available(drawn)
+            && drawn->width == 16 && drawn->height == 16
+            && drawn->lacks_definition == (i == 0);
+        for (unsigned side = 0; ok && side < 2u; side++) {
+            const uint8_t *pixel = drawn->pixels
+                + (8u * 16u + (side == 0 ? 2u : 13u)) * 4u;
+            const uint8_t *want = side == 0 ? cases[i].left : cases[i].right;
+            for (unsigned c = 0; c < 4u; c++)
+                ok = ok && abs(pixel[c] - want[c]) <= 3;
+            if (!ok)
+                fprintf(stderr, "inline svg case %zu side %u: %u,%u,%u,%u\n",
+                        i, side, pixel[0], pixel[1], pixel[2], pixel[3]);
+        }
+        if (!ok) fprintf(stderr, "inline svg case %zu failed\n", i);
+        all = all && ok;
+        images_destroy(&images);
+        stylesheet_destroy(&stylesheet);
+        document_destroy(&document);
+        all = all && budget->current == 0;
+    }
+
+    /* As many uses as the page has, drawn where they are put. */
+    enum { USES = 300 };
+    size_t capacity = 512u + USES * 48u;
+    char *many = budget_malloc(budget, capacity);
+    if (many == NULL) return false;
+    size_t used = (size_t) snprintf(many, capacity,
+        "<!doctype html><body><svg id=t width=300 height=8><defs>"
+        "<rect id=u width=1 height=8 fill='#0f0'/></defs>");
+    for (int i = 0; i < USES; i++)
+        used += (size_t) snprintf(many + used, capacity - used,
+                                  "<use href='#u' x=%d />", i);
+    used += (size_t) snprintf(many + used, capacity - used, "</svg></body>");
+    PocDocument document = {0};
+    Stylesheet stylesheet = {0};
+    ImageResources images = {0};
+    bool ok = document_parse(&document, budget, many, used, 17)
+        && stylesheet_build(&stylesheet, budget, &document, 480)
+        && images_load_external(
+            &document, &stylesheet, &images, budget,
+            "https://inline-svg-many.test/", "https://inline-svg-many.test/",
+            NULL, 8, 64 * 1024, 32 * 1024, 128 * 1024, 1000, NULL, NULL);
+    budget_free(budget, many);
+    const ImageResource *drawn = !ok ? NULL : images_find_node(
+        &images, find_id(lxb_dom_interface_node(document.html), "t"));
+    ok = ok && drawn != NULL && image_resource_available(drawn)
+        && drawn->width == 300;
+    for (size_t x = 0; ok && x < 300u; x++)
+        ok = drawn->pixels[(4u * 300u + x) * 4u + 1u] > 240
+            && drawn->pixels[(4u * 300u + x) * 4u + 3u] > 240;
+    if (!ok) fprintf(stderr, "inline svg: %d uses\n", (int) USES);
+    images_destroy(&images);
+    stylesheet_destroy(&stylesheet);
+    document_destroy(&document);
+    return all && ok && budget->current == 0;
+}
+
 /* RS-09 and RS-11: a <use> resolves its id once per inline <svg>, by
-   Lexbor's id pointer, preferring the svg's own elements; validation and
-   expansion follow the same target, and a target holding its own <use>
-   is refused instead of copied into itself round after round. */
+   Lexbor's id pointer, preferring the svg's own elements, and a target
+   holding its own <use> leaves that out instead of copying itself round
+   after round. */
 static bool test_inline_svg_use_ids_resolve_once(Budget *budget)
 {
     enum { FILLER = 2000, ICONS = 6 };
@@ -5971,7 +6095,7 @@ static bool test_inline_svg_use_ids_resolve_once(Budget *budget)
     document_destroy(&document);
     if (!ok || budget->current != 0) return false;
 
-    /* The validated decoy is empty; the drawn #a holds a <use href=#a>. */
+    /* The page's first #a is empty; the drawn one holds a <use href=#a>. */
     static const char feeding[] =
         "<!doctype html><body><svg width=0 height=0><symbol id=a></symbol>"
         "</svg><svg id=feed width=16 height=16 viewBox='0 0 16 16'><g id=a>"
@@ -6000,11 +6124,12 @@ static bool test_inline_svg_use_ids_resolve_once(Budget *budget)
         NULL, 8, 64 * 1024, 32 * 1024, 128 * 1024, 1000, NULL, NULL);
     lxb_dom_node_t *feed = parsed
         ? find_id(lxb_dom_interface_node(feed_document.html), "feed") : NULL;
-    bool refused = loaded && feed != NULL
-        && images_find_node(&feed_images, feed) == NULL
-        && feed_images.stats.unsupported >= 1
+    const ImageResource *fed = !loaded || feed == NULL ? NULL
+        : images_find_node(&feed_images, feed);
+    bool drawn = fed != NULL && image_resource_available(fed)
+        && fed->pixels[(1u * 16u + 5u) * 4u + 3u] > 240
         && local_budget.failure_count == failures;
-    if (!refused) {
+    if (!drawn) {
         fprintf(stderr, "self-feeding use: loaded=%d unsupported=%zu "
                 "budget failures %zu -> %zu, peak %zu\n", loaded,
                 feed_images.stats.unsupported, failures,
@@ -6014,7 +6139,7 @@ static bool test_inline_svg_use_ids_resolve_once(Budget *budget)
     stylesheet_destroy(&feed_sheet);
     document_destroy(&feed_document);
     budget_install_lexbor(budget);
-    return parsed && refused && local_budget.current == 0;
+    return parsed && drawn && local_budget.current == 0;
 }
 
 static bool test_compact_adopted_sheet_indices(Budget *budget)
@@ -6344,6 +6469,19 @@ static bool test_external_svg_sprite_indexed_once(Budget *budget)
         && last->width == 16 && last->pixels[1] >= 0xa8 && last->pixels[3] > 240
         && colored->pixels[0] >= 0xca && colored->pixels[0] <= 0xd0
         && images.stats.loaded == ICONS
+        && fetch_trace_replay_stats(&replay) && replay.request_count == 1;
+    /* Another color redraws an icon from the markup it kept. */
+    lxb_dom_node_t *icon = ok ? find_id(root, "i299") : NULL;
+    ok = ok && lxb_dom_element_set_attribute(
+            lxb_dom_interface_element(icon), (const lxb_char_t *) "style", 5,
+            (const lxb_char_t *) "color:#0000ff", 13) != NULL
+        && images_refresh_external_nodes(
+            &document, &stylesheet, &images, &icon, 1, budget,
+            "https://svg-sprite-index.test/", "https://svg-sprite-index.test/",
+            NULL, 64, 64 * 1024, 32 * 1024, 256 * 1024, 1000, NULL, NULL)
+        && (first = images_find_node(&images, icon)) != NULL
+        && image_resource_available(first) && first->pixels[2] >= 0xf0
+        && first->pixels[1] <= 8
         && fetch_trace_replay_stats(&replay) && replay.request_count == 1;
     if (!ok || scanned > 3u * SPRITE_BYTES) {
         fprintf(stderr, "external SVG sprite index: ok=%d loaded=%zu "
@@ -7008,53 +7146,40 @@ static bool test_generated_literal_storage_bounds(Budget *budget)
         && sheet.generated_text_count == 97 && retained[0] == '+';
     stylesheet_destroy(&sheet);
 
-    /* Long strings exhaust the unchanged 4096-byte payload before entries. */
+    /* Many texts and long ones all stay, up to the length of one. */
     if (!ok) goto done;
     ok = ok && stylesheet_build(&sheet, budget, &document, 480);
     if (!ok) goto done;
-    char long_text[64];
-    memset(long_text, 'a', 63);
-    long_text[63] = '\0';
-    for (unsigned i = 0; ok && i < 64; i++) {
-        long_text[0] = (char) ('A' + i / 26u);
-        long_text[1] = (char) ('A' + i % 26u);
+    for (unsigned i = 0; ok && i < 2000u; i++) {
         int count = snprintf(css, sizeof(css),
-            ".long%u:before{content:'%s'}", i, long_text);
+            ".literal%u:before{content:'%04x'}", i, i);
         ok = count > 0 && stylesheet_add_css(&sheet, css, (size_t) count);
     }
-    ok = ok && sheet.generated_text_count == 64
-        && sheet.generated_text_bytes == 4096u
-        && stylesheet_add_css(&sheet, plus, sizeof(plus) - 1);
-    parent = style_for_node(&sheet, target, NULL);
-    pseudo = style_for_pseudo(&sheet, target, PSEUDO_BEFORE, &parent);
-    ok = ok && pseudo.generated_text == NULL
-        && sheet.generated_text_bytes == 4096u;
-    stylesheet_destroy(&sheet);
-
-    /* Distinct three-byte strings exhaust the finite entry quota first.
-       Deduplication remains usable even after either quota is full. */
-    if (!ok) goto done;
-    ok = ok && stylesheet_build(&sheet, budget, &document, 480);
-    if (!ok) goto done;
-    for (unsigned i = 0; ok && i < STYLE_GENERATED_TEXT_LIMIT; i++) {
-        int count = snprintf(css, sizeof(css),
-            ".literal%u:before{content:'%03x'}", i, i);
-        ok = count > 0 && stylesheet_add_css(&sheet, css, (size_t) count);
+    ok = ok && sheet.generated_text_count == 2000u;
+    static char long_css[STYLE_GENERATED_TEXT_LENGTH_LIMIT + 64u];
+    static const char opening[] = "#target:before{content:'";
+    static const size_t lengths[] = {
+        63u, 64u, 300u, 5000u, STYLE_GENERATED_TEXT_LENGTH_LIMIT + 20u
+    };
+    for (size_t i = 0; ok && i < sizeof(lengths) / sizeof(lengths[0]); i++) {
+        size_t length = sizeof(opening) - 1u;
+        memcpy(long_css, opening, length);
+        memset(long_css + length, 'a' + (int) i, lengths[i]);
+        length += lengths[i];
+        long_css[length++] = '\'';
+        long_css[length++] = '}';
+        size_t kept = lengths[i] < STYLE_GENERATED_TEXT_LENGTH_LIMIT
+            ? lengths[i] : STYLE_GENERATED_TEXT_LENGTH_LIMIT;
+        ok = stylesheet_add_css(&sheet, long_css, length);
+        parent = style_for_node(&sheet, target, NULL);
+        pseudo = style_for_pseudo(&sheet, target, PSEUDO_BEFORE, &parent);
+        if (!ok || pseudo.generated_text_length != kept)
+            fprintf(stderr, "generated text of %zu bytes: %u\n", lengths[i],
+                    (unsigned) pseudo.generated_text_length);
+        ok = ok && pseudo.generated_text_length == kept
+            && pseudo.generated_text != NULL
+            && pseudo.generated_text[kept - 1u] == (char) ('a' + i);
     }
-    ok = ok && sheet.generated_text_count == STYLE_GENERATED_TEXT_LIMIT
-        && sheet.generated_text_bytes == STYLE_GENERATED_TEXT_LIMIT * 4u
-        && stylesheet_add_css(&sheet, plus, sizeof(plus) - 1);
-    parent = style_for_node(&sheet, target, NULL);
-    pseudo = style_for_pseudo(&sheet, target, PSEUDO_BEFORE, &parent);
-    ok = ok && pseudo.generated_text == NULL;
-    static const char first[] = "#target:before{content:'000'}";
-    ok = ok && stylesheet_add_css(&sheet, first, sizeof(first) - 1);
-    parent = style_for_node(&sheet, target, NULL);
-    pseudo = style_for_pseudo(&sheet, target, PSEUDO_BEFORE, &parent);
-    ok = ok && pseudo.generated_text_length == 3
-        && pseudo.generated_text != NULL
-        && memcmp(pseudo.generated_text, "000", 3) == 0
-        && sheet.generated_text_count == STYLE_GENERATED_TEXT_LIMIT;
     stylesheet_destroy(&sheet);
 
     if (!ok) goto done;
@@ -7246,7 +7371,7 @@ static bool test_decoded_image_cache_partition_and_lifetime(Budget *budget)
         && cached != NULL
         && browser_session_decoded_image_put(
             &session, image_url, &context, cached->data, cached->length,
-            pixels, 8, 8, 2, 2, false);
+            pixels, 8, 8, 2, 2, false, false);
     if (pixels != NULL) browser_shared_body_release(pixels);
 
     BrowserDecodedImage decoded = {0};
@@ -7508,7 +7633,7 @@ static bool constructed_sheet_open(NavigationSession *navigation,
 {
     constructed_sheet_clock = (TestCountingClock) {.step_ns = UINT64_C(1000)};
     tilefinch_platform_set_services(&constructed_sheet_clock_services);
-    char html[8192];
+    char html[16384];
     int used = snprintf(html, sizeof(html),
         "<!doctype html><style>p{color:#000000}x-host{display:block}"
         "</style><body>%s", body);
@@ -7533,18 +7658,46 @@ static bool test_user_css_transaction_drops_inline_memo(Budget *budget)
         "<p style='color:#00ff00'>INLINE</p>");
     ok = ok && navigation.page.stylesheet.inline_scans != NULL;
     static const char css[] = "body{color:#123456}";
+    const int owed[] = {11, 12, 17, 18};
+    memcpy(navigation.owed_damage, owed, sizeof(owed));
+    navigation.owed_layout_damage = false;
+    size_t generation = navigation.incremental_relayouts;
     NavigationUserCssTransaction *transaction = ok
         ? navigation_apply_user_css_begin(&navigation, css, sizeof(css) - 1u)
         : NULL;
     ok = ok && transaction != NULL;
-    if (transaction != NULL)
+    if (transaction != NULL) {
+        bool unpublished = navigation.incremental_relayouts == generation;
+        /* A second candidate cannot take ownership of the first while
+           the host is still deciding whether it can display that one. */
+        NavigationUserCssTransaction *nested = navigation_apply_basic_presentation_begin(
+            &navigation, css, sizeof(css) - 1u, false, false);
+        if (nested) {
+            fprintf(stderr, "Basic accepted during pending presentation\n");
+            navigation_apply_user_css_rollback(&navigation, nested);
+            ok = false;
+        }
         ok = navigation_apply_user_css_rollback(&navigation, transaction) && ok;
+        if (!unpublished || navigation.incremental_relayouts != generation
+            || navigation.owed_layout_damage
+            || memcmp(navigation.owed_damage, owed, sizeof(owed))) {
+            fprintf(stderr, "rejected presentation published damage\n");
+            ok = false;
+        }
+    }
     if (ok && navigation.page.stylesheet.inline_scans != NULL) {
         fprintf(stderr, "rolled-back sheet kept its inline memo\n");
         ok = false;
     }
     ok = ok && late_init_text_color(&navigation.page.layout, "INLINE")
         == 0x00ff00;
+    if (ok) {
+        transaction = navigation_apply_basic_presentation_begin(
+            &navigation, css, sizeof(css) - 1u, false, false);
+        ok = transaction && navigation_apply_user_css_rollback(&navigation, transaction)
+            && !navigation.page.basic_presentation
+            && late_init_text_color(&navigation.page.layout, "INLINE") == 0x00ff00;
+    }
     constructed_sheet_close(&navigation);
     return ok && budget->current == baseline;
 }
@@ -7727,6 +7880,88 @@ static bool test_cssom_author_bounds(Budget *budget)
     return ok && budget->current == baseline;
 }
 
+/* One rule goes into a sheet's text without the rest being written again,
+   counted from the end in script's units, and never into other text. */
+static bool test_cssom_text_insertion(Budget *budget)
+{
+    size_t baseline = budget->current;
+    static const char html[] = "<style id=a>x</style>";
+    static const char initial[] = "a{}\n.e::after{content:'\xe2\x80\xa2"
+        "\xf0\x9f\x8e\x84'}\nz{}";
+    static const char expected[] = "a{}\nm{}\n.e::after{content:'\xe2\x80\xa2"
+        "\xf0\x9f\x8e\x84'}\nz{}\nl{}";
+    PocDocument document = {0};
+    bool ok = document_parse(&document, budget, html, sizeof(html) - 1u, 17);
+    lxb_dom_node_t *node = ok
+        ? find_id(lxb_dom_interface_node(document.html), "a") : NULL;
+    bool active = false;
+    ok = ok && !document_cssom_sheet_insert_text(&document, node, 0, 0, "m{}",
+                                                 3, false, &active)
+        && document_cssom_sheet_set_text(&document, node, initial,
+               sizeof(initial) - 1u, false, &active);
+    size_t held = budget->current;
+    uint32_t revision = document_cssom_sheet_revision(node);
+    /* "l{}" at the end, then "m{}" before the 26 units after "a{}\n". */
+    ok = ok && document_cssom_sheet_insert_text(&document, node, revision, 0,
+                                                "\nl{}", 4, false, &active)
+        && active && document_cssom_sheet_revision(node) == revision + 1u
+        && document_cssom_sheet_insert_text(&document, node, revision + 1u,
+               sizeof(".e::after{content:'...'}\nz{}\nl{}") - 1u, "m{}\n", 4,
+               false, &active)
+        && budget->current == held;
+    size_t length = 0;
+    const char *text = document_cssom_sheet_text(node, &length);
+    ok = ok && text != NULL && length == sizeof(expected) - 1u
+        && memcmp(text, expected, sizeof(expected)) == 0;
+    /* A stale revision, a place outside the text or inside a character, and
+       more than there is room for change nothing. */
+    char large[256];
+    memset(large, ' ', sizeof(large));
+    revision = document_cssom_sheet_revision(node);
+    ok = ok && !document_cssom_sheet_insert_text(&document, node,
+                   revision - 1u, 0, "n{}", 3, false, &active)
+        && !document_cssom_sheet_insert_text(&document, node, revision, 1000,
+               "n{}", 3, false, &active)
+        && !document_cssom_sheet_insert_text(&document, node, revision,
+               sizeof("'}\nz{}\nl{}"), "n{}", 3, false, &active)
+        && !document_cssom_sheet_insert_text(&document, node, revision, 0,
+               large, sizeof(large), false, &active)
+        && document_cssom_sheet_revision(node) == revision
+        && memcmp(document_cssom_sheet_text(node, NULL), expected,
+                  sizeof(expected)) == 0;
+    document_destroy(&document);
+    return ok && budget->current == baseline;
+}
+
+/* Rules added one by one at the end, the front and between, beyond ASCII
+   too: the cascade reads what cssRules lists. */
+static bool test_inserted_rules_keep_their_places(Budget *budget)
+{
+    size_t baseline = budget->current;
+    static NavigationSession navigation;
+    bool ok = constructed_sheet_open(&navigation, budget,
+        "<style id=own>.u{top:1px}</style>"
+        "<p id=u class=u style='position:relative'>U</p>");
+    ok = ok && constructed_sheet_step(&navigation,
+        "(()=>{const made=new CSSStyleSheet();made.replaceSync('b{top:0}');"
+        "const own=document.getElementById('own').sheet,out=[],"
+        "left=()=>getComputedStyle(document.getElementById('u')).left;"
+        "for(const sheet of [made,own]){"
+        "document.adoptedStyleSheets=sheet===made?[made]:[];"
+        "for(let i=0;i<60;i++)"
+        "sheet.insertRule('.n'+i+'::after{content:\"\u2022\"}',1);"
+        "const put=(px,at)=>{sheet.insertRule('.u{left:'+px+'px}',at);"
+        "out.push(parseInt(left()))};"
+        "put(3,sheet.cssRules.length);put(5,0);put(7,sheet.cssRules.length);"
+        "put(9,sheet.cssRules.length-1);"
+        "sheet.deleteRule(sheet.cssRules.length-1);out.push(parseInt(left()));"
+        "out.push(sheet.cssRules.length,sheet.cssRules[62].cssText.length>0)}"
+        "globalThis.pocSummary=out.join()})()",
+        "3,3,7,7,9,64,true,3,3,7,7,9,64,true");
+    constructed_sheet_close(&navigation);
+    return ok && budget->current == baseline;
+}
+
 static bool test_cssom_override_refusal(Budget *budget)
 {
     size_t baseline = budget->current;
@@ -7830,18 +8065,18 @@ static bool test_constructed_sheet_text_bound_prefix(Budget *budget)
     ok = ok && constructed_sheet_step(&navigation,
         "(()=>{const pad='x'.repeat(90);"
         "let css='.first{color:#0000ff}';"
-        "for(let i=0;i<3000;i++)css+='.f'+i+'{--pad:'+pad+'}';"
+        "for(let i=0;i<12000;i++)css+='.f'+i+'{--pad:'+pad+'}';"
         "css+='.last{color:#0000ff}';"
         "const sheet=new CSSStyleSheet();let threw=false;"
         "try{sheet.replaceSync(css)}catch(error){threw=error.name}"
         "document.adoptedStyleSheets=[sheet];"
         "const rules=sheet.cssRules,count=rules.length,"
-        "text=Array.from(rules,rule=>rule.cssText).join('\\n'),"
-        "prefix=!threw&&count>1&&count<3002"
+        "text=sheet.__rules.join('\\n'),"
+        "prefix=!threw&&count>1&&count<12002"
         "&&rules[0].selectorText==='.first'"
         "&&rules[count-1].cssText.endsWith('}')"
         "&&rules[count-1].cssText.startsWith('.f')"
-        "&&text.length<=262144&&css.length>262144;"
+        "&&text.length<=1048576&&css.length>1048576;"
         "let refused=false;"
         "try{sheet.insertRule('.over{--pad:'+pad+pad+pad+'}',count)}"
         "catch(error){refused=error.name==='QuotaExceededError'}"
@@ -7861,7 +8096,7 @@ static bool test_constructed_sheet_text_bound_prefix(Budget *budget)
     }
     constructed_sheet_close(&navigation);
     ok = ok && tilefinch_test_faults()->css_statement_max_source_bytes
-        <= 256u * 1024u + 1u;
+        <= 1024u * 1024u + 1u;
     return ok && budget->current == baseline;
 }
 
@@ -7882,17 +8117,17 @@ static bool test_constructed_sheet_scan_chunks(Budget *budget)
         "sheet.replaceSync('@import url(a);'.repeat(20000)+'.after{}');"
         "const imports=sheet.cssRules.length===1"
         "&&sheet.cssRules[0].selectorText==='.after';"
-        "sheet.replaceSync('.first{}'+'.partial{--pad:'+'x'.repeat(300000)+'}');"
+        "sheet.replaceSync('.first{}'+'.partial{--pad:'+'x'.repeat(1100000)+'}');"
         "const partial=sheet.cssRules.length===1"
-        "&&sheet.cssRules[0].cssText==='.first{}';"
+        "&&sheet.cssRules[0].cssText==='.first { }';"
         "sheet.replaceSync('.eof{color:red');"
         "const eof=sheet.cssRules.length===1"
-        "&&sheet.cssRules[0].cssText==='.eof{color:red}';"
+        "&&sheet.cssRules[0].cssText==='.eof { color: red; }';"
         "sheet.replaceSync('a{}'.repeat(12000));"
         "const dense=sheet.__rules.length===12000;"
         "sheet.replaceSync('.unicode{--x:😀é}.last{}');"
         "const unicode=sheet.cssRules.length===2"
-        "&&sheet.cssRules[1].cssText==='.last{}';"
+        "&&sheet.cssRules[1].cssText==='.last { }';"
         "let authorTails=true;for(const tail of [' '.repeat(512),"
         "'/* ignored */'.repeat(128),'bare-fragment '.repeat(100)]){"
         "const node=document.createElement('style');"
@@ -7901,7 +8136,7 @@ static bool test_constructed_sheet_scan_chunks(Budget *budget)
         "author.deleteRule(0);author.insertRule('.after{}',0);"
         "authorTails=authorTails&&author.cssRules.length===1}"
         "catch(e){authorTails=false}node.remove()}"
-        "let refused=false;try{sheet.insertRule('.big{--x:'+'x'.repeat(300000)+'}')}"
+        "let refused=false;try{sheet.insertRule('.big{--x:'+'x'.repeat(1100000)+'}')}"
         "catch(e){refused=e.name==='QuotaExceededError'}"
         "document.adoptedStyleSheets=[sheet];"
         "globalThis.pocSummary=whitespace&&imports&&partial&&eof&&dense&&unicode"
@@ -7909,7 +8144,7 @@ static bool test_constructed_sheet_scan_chunks(Budget *budget)
         "'CHUNKS-FAILED:'+JSON.stringify({whitespace,imports,partial,eof,dense,"
         "unicode,authorTails,refused})})()", "CHUNKS-OK");
     ok = ok && tilefinch_test_faults()->css_statement_max_source_bytes
-        <= 256u * 1024u + 1u;
+        <= 1024u * 1024u + 1u;
     constructed_sheet_close(&navigation);
     return ok && budget->current == baseline;
 }
@@ -8618,7 +8853,7 @@ static bool test_retained_gate_matches_full_scan(Budget *budget)
         "(()=>{const r=document.getElementById('host')"
         ".attachShadow({mode:'open'});"
         "r.innerHTML='<p id=part class=part>PART</p><b id=q data-q=1>Q</b>';"
-        "const s=new CSSStyleSheet();s.replaceSync('.part{user-select:contain}"
+        "const s=new CSSStyleSheet();s.replaceSync('.part{user-select:text}"
         ":host{touch-action:pinch-zoom}[data-q]{resize:horizontal}');"
         "r.adoptedStyleSheets=[s];globalThis.pocSummary='GATE-SHADOW'})()",
         "GATE-SHADOW");
@@ -8638,7 +8873,7 @@ static bool test_retained_gate_matches_full_scan(Budget *budget)
         && retained_gate_value_is(&navigation, "child", "touch-action", "none")
         && retained_gate_value_is(&navigation, "nested", "user-select", "all")
         && retained_gate_value_is(&navigation, "part", "user-select",
-                                  "contain")
+                                  "text")
         && retained_gate_value_is(&navigation, "host", "touch-action",
                                   "pinch-zoom")
         && retained_gate_value_is(&navigation, "q", "resize", "horizontal")
@@ -8968,7 +9203,7 @@ static bool test_constructed_sheet_source_bound_keeps_confinement(Budget *budget
     bool ok = true;
     for (size_t sources = STYLE_SOURCE_NODE_LIMIT - 2u;
          ok && sources <= STYLE_SOURCE_NODE_LIMIT + 1u; sources++) {
-        char body[4096];
+        char body[12288];
         size_t used = 0;
         for (size_t i = 0; i < sources; i++)
             used += (size_t) snprintf(body + used, sizeof(body) - used,
@@ -9667,13 +9902,49 @@ static int test_overlay_passes_skip_unrelated_commands(Budget *budget)
     return 0;
 }
 
+/* A header above its menu's fixed backdrop is painted over it in every
+   frame. A closed menu leaves the backdrop there, faded to nothing: it is
+   under nobody. */
+static int test_faded_layer_raises_nothing(Budget *budget)
+{
+    for (int faded = 0; faded < 2; faded++) {
+        char html[1024];
+        int used = snprintf(html, sizeof(html),
+            "<!doctype html><style>body{margin:0}"
+            "#h{position:sticky;top:0;height:40px;z-index:4;background:#fff;"
+            "box-shadow:0 1px 9px #000}"
+            "#b{position:fixed;inset:0;background:#0008;opacity:%d}"
+            "p{height:3000px}</style><body><div id=h>Head<div id=b></div>"
+            "<div style='position:relative;z-index:2'>Menu</div></div>"
+            "<p>text</p>", !faded);
+        CHECK(used > 0 && (size_t) used < sizeof(html));
+        PocDocument document = {0};
+        Stylesheet stylesheet = {0};
+        LayoutDocument layout = {0};
+        CHECK(document_parse(&document, budget, html, (size_t) used, 23)
+              && stylesheet_build(&stylesheet, budget, &document, 480)
+              && layout_build(&layout, budget, &document, &stylesheet,
+                              NULL, NULL, 480));
+        CHECK(layout.fixed_count == 1 && layout.command_flags != NULL);
+        size_t raised = 0;
+        for (size_t i = 0; i < layout.count; i++)
+            raised += (layout.command_flags[i] & LAYOUT_COMMAND_RAISED) != 0;
+        CHECK((raised == 0) == (faded != 0));
+        layout_destroy(&layout);
+        stylesheet_destroy(&stylesheet);
+        document_destroy(&document);
+    }
+    return 0;
+}
+
 /* A stuck sticky header whose child clips its overflow dropped the cached
    overflow geometry: each of its clipped commands walked every node box
    (twice, for its clips and their origins), so a frame cost 174 us over
    1,000 rows and 1.26 ms over 8,000 on the host. The cached clip boxes are
    now moved instead, so the boxes examined per frame do not depend on the
    page's length, and the frames match the uncached walk. The third page
-   has more clipped boxes in the header than the per-frame list holds. */
+   has more clipped boxes in the header than the per-frame list holds. A
+   blended box keeps the header from being drawn once and copied. */
 static int test_stuck_sticky_overflow_uses_cache(Budget *budget)
 {
     uint64_t per_frame[3] = {0, 0, 0};
@@ -9689,6 +9960,7 @@ static int test_stuck_sticky_overflow_uses_cache(Budget *budget)
             ".in div{float:left;width:8px;height:60px;background:#0f0;"
             "margin:1px}"
             ".t{overflow:hidden;white-space:nowrap;width:60px;color:#fff}"
+            ".b{height:1px;background:#ff0;mix-blend-mode:multiply}"
             ".r{height:10px;background:#eee;margin:2px}</style><body>"
             "<div class=r></div><header><div class=in>");
         for (int i = 0; i < 40; i++)
@@ -9699,7 +9971,7 @@ static int test_stuck_sticky_overflow_uses_cache(Budget *budget)
             used += (size_t) snprintf(html + used, sizeof(html) - used,
                 "<div class=t>a long clipped header title %d</div>", i);
         used += (size_t) snprintf(html + used, sizeof(html) - used,
-                                  "</header>");
+                                  "<div class=b></div></header>");
         for (int i = 0; i < rows; i++)
             used += (size_t) snprintf(html + used, sizeof(html) - used,
                                       "<div class=r></div>");
@@ -9923,8 +10195,11 @@ static int test_stroke_interior_work(void)
     /* Oracle captured from the original per-pixel implementation, covering
        clipped boxes, per-corner radii, dashes, dots and a filled thick border;
        recaptured when solid colors began rounding to the nearest code and
-       when dashes took other browsers' lengths. */
-    CHECK(fingerprint == UINT64_C(4151369672144451651));
+       when dashes and dots took other browsers' lengths, gaps and shape. */
+    if (fingerprint != UINT64_C(6307438862710192931))
+        fprintf(stderr, "stroke fingerprint %llu\n",
+                (unsigned long long) fingerprint);
+    CHECK(fingerprint == UINT64_C(6307438862710192931));
     DrawCommand command = {
         .x = -1, .y = -1, .width = 482, .height = 274,
         .color = 0xb32165u, .opacity_scale = 26,

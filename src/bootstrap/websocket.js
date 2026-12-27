@@ -23,7 +23,7 @@
         throw new TypeError("WebSocket requires a URL");
       const raw = String(url),
         mapped = raw.replace(/^ws:/i, "http:").replace(/^wss:/i, "https:"),
-        parsed = new URL(mapped, location.href),
+        parsed = new URL(mapped, document.baseURI),
         requestedWebSocketScheme = /^wss?:/i.test(raw);
       if (
         (!requestedWebSocketScheme &&

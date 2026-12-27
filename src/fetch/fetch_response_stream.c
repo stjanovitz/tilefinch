@@ -25,10 +25,16 @@ static void stream_charge_pump_quota(WriteContext *context, size_t length)
     if (callbacks != NULL && *callbacks != 0) (*callbacks)--;
 }
 
-/* What the stream consumer can take now (FetchStreamOptions.on_capacity);
-   SIZE_MAX for a buffered response or a consumer without the callback. */
+/* What the stream consumer can take now (FetchStreamOptions.on_capacity), or
+   what a body taken as it arrives may still hold unread; SIZE_MAX for any
+   other buffered response or a consumer without the callback. */
 size_t fetch_stream_consumer_capacity(const WriteContext *context)
 {
+    if (context->consumer_paced) {
+        size_t window = context->maximum_bytes / 2u;
+        return context->result->length < window
+            ? window - context->result->length : 0;
+    }
     const FetchStreamOptions *stream = context->stream;
     if (stream == NULL || stream->on_body == NULL
         || stream->on_capacity == NULL) return SIZE_MAX;
@@ -469,6 +475,18 @@ void fetch_copy_header_value(char *output, size_t capacity,
     output[length] = '\0';
 }
 
+/* `line` is a status line from its status on. */
+void fetch_copy_status_text(char *output, size_t capacity, const char *line,
+                            size_t length)
+{
+    const char *space = memchr(line, ' ', length);
+    output[0] = '\0';
+    if (space == NULL) return;
+    length -= (size_t) (space - line);
+    if (length > capacity + 2u) return;
+    fetch_copy_header_value(output, capacity, space, length);
+}
+
 bool fetch_append_header_list_value(char *output, size_t capacity,
                                      const char *value, size_t length)
 {
@@ -505,6 +523,7 @@ void fetch_reset_response_metadata(FetchResult *result)
     result->content_type[0] = '\0';
     result->etag[0] = '\0';
     result->last_modified[0] = '\0';
+    result->status_text[0] = '\0';
     result->cf_mitigated[0] = '\0';
     result->accept_ch[0] = '\0';
     result->critical_ch[0] = '\0';
@@ -1177,6 +1196,10 @@ size_t fetch_receive_header(char *data, size_t size, size_t count,
             const char *space = memchr(data, ' ', length);
             if (space != NULL) {
                 context->result->status_code = strtol(space + 1, NULL, 10);
+                fetch_copy_status_text(
+                    context->result->status_text,
+                    sizeof(context->result->status_text), space + 1,
+                    length - (size_t) (space + 1 - data));
             }
             context->interim_response =
                 context->result->status_code >= 100
@@ -1245,7 +1268,7 @@ size_t fetch_receive_header(char *data, size_t size, size_t count,
                may be, not end on one: nothing past the transport can hold
                it. (The rejection travels as the cookie-limit ones do.) */
             if (!context->redirect_response
-                && fetch_hop_url_is_long(context->hop)) {
+                && fetch_hop_ends_on_long_url(context->hop)) {
                 context->cookie_header_rejected = true;
                 context->result->chain.limit =
                     FETCH_CHAIN_LIMIT_DOCUMENT_LENGTH;
@@ -1525,6 +1548,12 @@ size_t fetch_curl_receive_data(char *data, size_t size, size_t count,
     WriteContext *context = opaque;
     if (size != 0 && count > SIZE_MAX / size) return 0;
     if (context->abort_deferred) return size * count;
+    /* libcurl hands the same bytes over again once it is resumed. */
+    if (context->consumer_paced
+        && fetch_stream_consumer_capacity(context) == 0) {
+        context->receive_paused = true;
+        return CURL_WRITEFUNC_PAUSE;
+    }
     return fetch_defer_abort(context, size * count,
                              fetch_receive_data(data, size, count, opaque));
 }

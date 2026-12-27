@@ -2,15 +2,13 @@
 """Run the offline Basic view release checks on a physical PSP."""
 
 import argparse
-import hashlib
 from html.parser import HTMLParser
-import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
-import time
 from urllib.parse import urljoin, urlsplit
+
+from psplink_journey import JourneyError, require, require_retired, run_cases, write_boot
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,17 +19,6 @@ STORY = "https://history-form.test/story"
 CHOICE = "https://history-form.test/choice"
 CHOICE_RESULT = "https://history-form.test/results?q=morning&area=national"
 DOCUMENT_LIMIT = 4 * 1024 * 1024
-ASSETS = ("psp-browser-script-dev.prx", "tilefinch-wasm.prx",
-          "boot-defaults.cfg", "roots.pem")
-
-
-class JourneyError(Exception):
-    pass
-
-
-def require(condition, message):
-    if not condition:
-        raise JourneyError(message)
 
 
 def fields(path, maximum=64 * 1024):
@@ -157,16 +144,7 @@ def stage_case(stage, name, start, records, epoch, stops):
     (trace / "trace.meta").write_text(
         f"psp-http-trace-clock=1\norigin-ms={epoch}\n"
         f"capture-complete=yes\nrecord-count={len(records)}\n")
-    profile = b"TILEFINCH_PROFILE\t1\nPOLICY\t0\t0\n"
-    checksum = 2166136261
-    for value in profile:
-        checksum = ((checksum ^ value) * 16777619) & 0xFFFFFFFF
-    (stage / "profile.cfg").write_bytes(
-        profile + f"END\t{len(profile)}\t{checksum:08X}\n".encode())
-    (stage / "boot.cfg").write_text(
-        f"url={start}\ntrace={name}\ntrace_keyed=1\nprofile=realistic\n"
-        "ticks=0\ndump_frame=0\nexit_after_report=0\ninput_script=basic-test.txt\n"
-        "exit_to=ms0:/PSP/GAME/PSPLINK/EBOOT.PBP\nvalidation_js_profile=0\n")
+    write_boot(stage, name, start, "basic-test.txt")
     steps = ["wait 30", "tap select", "press 2 down", "tap cross",
              "press 2 down", "tap cross", "wait 25"]
     if name == "headlines":
@@ -270,109 +248,25 @@ def verify(log, name, start, article):
     return "Search: Back restored the Basic view search field; editing and resubmitting worked"
 
 
-def digest(path):
-    sha = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(128 * 1024), b""):
-            sha.update(block)
-    return sha.hexdigest()
-
-
-def require_retired(modules):
-    require(not re.search(r"(?:^|\s)Name: Tilefinch\s*$", modules, re.M),
-            "Tilefinch is still running; exit it normally before retrying")
-
-
 def run(args):
     records, epoch = paired_documents(args.trace, args.headlines_url, args.article_url)
-    require(os.environ.get("PSPDEV"), "Set PSPDEV to the PSP SDK directory")
     require(1 <= args.headline_stops <= 50, "Headline Down presses must be between 1 and 50")
-    for filename in (*ASSETS, "fonts/TilefinchSans-Regular.ttf"):
-        require((args.build_dir / filename).is_file(), f"Missing validation build asset: {filename}")
-    args.out.mkdir(parents=True)
-    stage = args.out / "host0"
-    stage.mkdir()
-    for filename in ASSETS:
-        shutil.copyfile(args.build_dir / filename, stage / filename)
-    shutil.copytree(args.build_dir / "fonts", stage / "fonts")
-    prx = stage / ASSETS[0]
-    prx_hash = digest(prx)
-    require(prx_hash == digest(args.build_dir / ASSETS[0]),
-            "The validation binary changed during staging")
-    (args.out / "prx.sha256").write_text(f"{prx_hash}  {ASSETS[0]}\n")
-    env = dict(os.environ, HOST_ROOT=str(stage))
-    link = ROOT / "scripts/psplink-shell.sh"
+    cases = {
+        "headlines": (args.headlines_url, records),
+        "search": (SEARCH, list(search_records())),
+        "changed": (INDEX, list(changed_records())),
+        "choice": (CHOICE, list(choice_records())),
+    }
 
-    def command(argv, output, timeout, command_env=env):
-        with output.open("wb") as stream:
-            result = subprocess.run(argv, env=command_env, stdout=stream,
-                                    stderr=subprocess.STDOUT, timeout=timeout)
-        require(result.returncode == 0, f"Device command failed; see {output}")
-        return output.read_text(errors="replace")
+    def prepare(stage, name):
+        start, responses = cases[name]
+        stage_case(stage, name, start, responses, epoch, args.headline_stops)
+        return "basic-test.txt"
 
-    # Probe any existing tracked bridge at its original root before the hold
-    # command can replace it. A live browser still needs its open host0 files.
-    state = Path(os.environ.get("PSPLINK_STATE_DIR")
-                 or Path(os.environ.get("TMPDIR") or "/tmp") / "tilefinch-psplink")
-    registered_root = state / ".tilefinch-usbhostfs.root"
-    if registered_root.is_file():
-        old = registered_root.read_text().splitlines()
-        require(old and old[0], "The existing PSPLink root record is empty")
-        old_root = Path(old[0])
-        require(old_root.is_dir(), "The existing PSPLink root is gone; check that bridge first")
-        require_retired(command([link, "exec", "modlist"], args.out / "device-before.txt",
-                                30, dict(env, HOST_ROOT=str(old_root))))
+    def report(name, log):
+        print(verify(log, name, cases[name][0], args.article_url), flush=True)
 
-    bridge_log = args.out / "bridge.log"
-    with bridge_log.open("wb") as stream:
-        hold = subprocess.Popen([link, "hold"], env=env, stdout=stream, stderr=subprocess.STDOUT)
-        try:
-            for _ in range(160):
-                if "PSPLink hold ready;" in bridge_log.read_text(errors="replace"):
-                    break
-                require(hold.poll() is None, f"USB bridge failed; see {bridge_log}")
-                time.sleep(0.25)
-            else:
-                raise JourneyError(f"USB bridge did not become ready; see {bridge_log}")
-
-            for name, start, responses in (
-                ("headlines", args.headlines_url, records),
-                ("search", SEARCH, list(search_records())),
-                ("changed", INDEX, list(changed_records())),
-                ("choice", CHOICE, list(choice_records())),
-            ):
-                if args.case and name not in args.case:
-                    continue
-                result = args.out / name
-                result.mkdir()
-                modules = command([link, "exec", "modlist"], result / "modules-before.txt", 30)
-                require_retired(modules)
-                stage_case(stage, name, start, responses, epoch, args.headline_stops)
-                for filename in ("boot.cfg", "basic-test.txt"):
-                    shutil.copyfile(stage / filename, result / filename)
-                report = stage / "tilefinch-validation.txt"
-                previous_inode = report.stat().st_ino if report.exists() else 0
-                require(hold.poll() is None and digest(prx) == prx_hash,
-                        "The USB bridge or binary changed before launch")
-                launched = command([link, "exec", f"ld host0:/{ASSETS[0]}"],
-                                   result / "launch.txt", 30)
-                require("Failed to Load/Start module" not in launched,
-                        f"PSPLink rejected the module; see {result}")
-                command([ROOT / "scripts/psplink-await-report.sh", report,
-                         str(previous_inode), "110", "1"], result / "wait.txt", 120)
-                shutil.copyfile(report, result / report.name)
-                modules = command([link, "exec", "modlist"], result / "modules-after.txt", 30)
-                require_retired(modules)
-                require(hold.poll() is None and digest(prx) == prx_hash,
-                        "USB continuity or binary integrity could not be verified")
-                print(verify(report.read_text(errors="replace"), name, start, args.article_url),
-                      flush=True)
-        finally:
-            # Stop only the host-side lifetime monitor. Do not unload a PSP
-            # module or remove its files after an incomplete run.
-            if hold.poll() is None:
-                hold.terminate()
-                hold.wait(timeout=5)
+    run_cases(args, [n for n in cases if not args.case or n in args.case], prepare, report)
 
 
 if __name__ == "__main__":

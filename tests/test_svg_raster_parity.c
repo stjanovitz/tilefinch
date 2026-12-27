@@ -446,6 +446,151 @@ static int check_svg_edges_past_border(Budget *budget)
     return 0;
 }
 
+/* What <defs> holds is not drawn and leaves the paint around it alone, and
+   a gradient takes what it lacks from the one it names. Each picture is
+   16x8; the colors are those of its two ends in the middle row. */
+static int check_svg_definitions(Budget *budget)
+{
+#define STOPS "<stop stop-color='#f00'/><stop offset='1' stop-color='#00f'/>"
+    static const struct {
+        const char *markup;
+        unsigned char left[4], right[4];
+    } cases[] = {
+        /* A group's or a gradient's own attributes end with it. */
+        {"<g fill='#0f0'><defs><g fill='#f00' transform='scale(9)'><path "
+         "d='M0 0h1v1z'/></g></defs><path d='M0 0h16v8H0z'/></g>",
+         {0, 255, 0, 255}, {0, 255, 0, 255}},
+        {"<g fill='#0f0'><linearGradient id='a' fill='#f00'>" STOPS
+         "</linearGradient><path d='M0 0h16v8H0z'/></g>",
+         {0, 255, 0, 255}, {0, 255, 0, 255}},
+        /* Text and a marker's shapes in it are not artwork. */
+        {"<path fill='#0f0' d='M0 0h16v8H0z'/><defs><text y='8' "
+         "font-size='30'>MMM</text></defs><marker id='m'>"
+         "<path d='M0 0h16v8H0z'/></marker>",
+         {0, 255, 0, 255}, {0, 255, 0, 255}},
+        /* Stops and coordinates through either spelling of the link. */
+        {"<defs><linearGradient id='a' x1='1' x2='0'>" STOPS
+         "</linearGradient><linearGradient id='b' href='#a'/></defs>"
+         "<path fill='url(#b)' d='M0 0h16v8H0z'/>",
+         {8, 0, 247, 255}, {247, 0, 8, 255}},
+        {"<defs><linearGradient id='a' x1='1' x2='0'>" STOPS
+         "</linearGradient><linearGradient id='b' xlink:href='#a' x1='0' "
+         "x2='1'/></defs><path fill='url(#b)' d='M0 0h16v8H0z'/>",
+         {247, 0, 8, 255}, {8, 0, 247, 255}},
+        /* A loop of links ends. */
+        {"<defs><linearGradient id='a' href='#b'/><linearGradient id='b' "
+         "href='#a'/></defs><path fill='#0f0' d='M0 0h16v8H0z'/>"
+         "<path fill='url(#a)' d='M0 0h16v8H0z'/>",
+         {0, 255, 0, 255}, {0, 255, 0, 255}},
+        /* Shares of a wide box: the circle becomes an ellipse. */
+        {"<defs><radialGradient id='a' cx='0' cy='.5' r='1'>" STOPS
+         "</radialGradient></defs><path fill='url(#a)' d='M0 0h16v8H0z'/>",
+         {247, 0, 8, 255}, {8, 0, 247, 255}},
+        /* The focus of a radial gradient, not its center, has the first
+           stop. */
+        {"<defs><radialGradient id='a' cx='.5' cy='.5' r='1' fx='0'>" STOPS
+         "</radialGradient></defs><path fill='url(#a)' d='M0 0h16v8H0z'/>",
+         {255, 0, 0, 255}, {96, 0, 159, 255}},
+        /* Rules by type, id, class, compound and place, after a comment,
+           before and after the element, in the order of their weight. */
+        {"<style>/* .a{} */ rect{fill:#f00} #b{fill:#00f}</style>"
+         "<rect width='8' height='8'/><rect id='b' x='8' width='8' "
+         "height='8'/>", {255, 0, 0, 255}, {0, 0, 255, 255}},
+        {"<g class='g'><rect class='a b' width='8' height='8'/></g>"
+         "<rect class='a' x='8' width='8' height='8'/>"
+         "<style><![CDATA[.g > rect.a, i{fill:#0f0}.g .b{fill:#f00}"
+         ".a{fill:#00f}]]></style>",
+         {0, 255, 0, 255}, {0, 0, 255, 255}},
+        {"<style>@media (min-width:1px){.a{fill:#0f0}}@media print{.a{fill:"
+         "#f00}}@font-face{src:url(x)}svg{--c:#00f}.b{fill:var(--c,#f00)}"
+         "</style><rect class='a' width='8' height='8'/>"
+         "<rect class='b' x='8' width='8' height='8' fill='#f00'/>",
+         {0, 255, 0, 255}, {0, 0, 255, 255}},
+        /* The element's own declaration wins, an important rule over it,
+           and a circle of variables is no value. */
+        {"<style>.a{fill:#f00}.b{fill:#0f0!important}svg{--a:var(--b);"
+         "--b:var(--a)}</style><rect class='a' style='fill:#0f0' width='8' "
+         "height='8'/><rect class='b' style='fill:#f00' x='8' width='8' "
+         "height='8'/><path d='M0 0h1v1z' fill='var(--a)'/>",
+         {0, 255, 0, 255}, {0, 255, 0, 255}},
+        /* A marker at the end of a line, cut to its size, whose own line
+           names it again; and one turned round at the start. */
+        {"<marker id='m' markerUnits='userSpaceOnUse' markerWidth='8' "
+         "markerHeight='8' refY='4' orient='auto'><path fill='#00f' "
+         "marker-end='url(#m)' d='M-9 0h99v9H-9z'/></marker><path "
+         "d='M0 4h9' stroke='#0f0' stroke-width='8' marker-end='url(#m)'/>",
+         {0, 255, 0, 255}, {0, 0, 255, 255}},
+        {"<style>path{marker-start:url(#m)}</style><marker id='m' "
+         "viewBox='0 0 4 4' markerWidth='1' markerHeight='1' refY='2' "
+         "orient='auto-start-reverse'><rect fill='#00f' width='4' "
+         "height='4'/></marker><path d='M8 4h8' stroke='#0f0' "
+         "stroke-width='8'/>", {0, 0, 255, 255}, {0, 255, 0, 255}},
+        /* Stops and the clip through rules, opacity in percent. */
+        {"<style>.s{stop-color:#0f0}.c{clip-path:url(#c)}</style><defs>"
+         "<linearGradient id='a'><stop class='s'/></linearGradient>"
+         "<clipPath id='c'><path d='M0 0h8v8H0z'/></clipPath></defs>"
+         "<path class='c' fill='url(#a)' d='M0 0h16v8H0z'/>",
+         {0, 255, 0, 255}, {0, 0, 0, 0}},
+        {"<g opacity='.5'><rect width='8' height='8' fill='#f00' "
+         "opacity='50%'/></g><rect x='8' width='8' height='8' fill='#00f' "
+         "fill-opacity='50%'/>", {255, 0, 0, 64}, {0, 0, 255, 128}},
+        /* A transform about a point of the page or of the element. */
+        {"<rect x='4' width='8' height='8' fill='#0f0' transform='scale(2 1)'"
+         " transform-origin='center'/>", {0, 255, 0, 255}, {0, 255, 0, 255}},
+        {"<rect width='4' height='8' fill='#0f0' style='transform:"
+         "translate(12px) scale(-1,1);transform-box:fill-box;"
+         "transform-origin:50% 50%'/>", {0, 0, 0, 0}, {0, 255, 0, 255}},
+    };
+#undef STOPS
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char svg[1024];
+        int length = snprintf(svg, sizeof(svg),
+            "<svg xmlns='http://www.w3.org/2000/svg' width='16' height='8'>"
+            "%s</svg>", cases[i].markup);
+        CHECK(length > 0 && (size_t) length < sizeof(svg));
+        int w = 16, h = 8;
+        unsigned char *px = image_svg_decode(svg, (size_t) length, budget,
+                                             MIB, &w, &h);
+        CHECK(px != NULL && w == 16 && h == 8);
+        const unsigned char *left = px + 4 * 16 * 4, *right = left + 15 * 4;
+        for (int c = 0; c < 4; c++) {
+            if (abs(left[c] - cases[i].left[c]) <= 12
+                && abs(right[c] - cases[i].right[c]) <= 12) continue;
+            fprintf(stderr, "definitions case %zu: %d,%d,%d,%d %d,%d,%d,%d\n",
+                    i, left[0], left[1], left[2], left[3], right[0], right[1],
+                    right[2], right[3]);
+            CHECK(false);
+        }
+        budget_free(budget, px);
+        CHECK(budget->current == 0u);
+    }
+    return 0;
+}
+
+/* A file draws every <use> it has. */
+static int check_svg_many_uses(Budget *budget)
+{
+    enum { USES = 600 };
+    size_t capacity = 256u + USES * 40u, used = 0;
+    char *svg = malloc(capacity);
+    CHECK(svg != NULL);
+    used += (size_t) snprintf(svg, capacity,
+        "<svg xmlns='http://www.w3.org/2000/svg' width='%d' height='2'>"
+        "<defs><path id='p' d='M0 0h1v2H0z'/></defs>", (int) USES);
+    for (int i = 0; i < USES; i++)
+        used += (size_t) snprintf(svg + used, capacity - used,
+                                  "<use href='#p' x='%d'/>", i);
+    used += (size_t) snprintf(svg + used, capacity - used, "</svg>");
+    int w = USES, h = 2;
+    unsigned char *px = image_svg_decode(svg, used, budget, 4u * MIB, &w, &h);
+    free(svg);
+    CHECK(px != NULL && w == USES);
+    for (int x = 0; x < USES; x++) CHECK(px[x * 4 + 3] > 240);
+    budget_free(budget, px);
+    CHECK(budget->current == 0u);
+    return 0;
+}
+
 /* An <image> holding SVG markup is a document of its own: it takes none of
    the paint around it, and nothing it leaves open or closes too often
    changes what follows. */
@@ -599,6 +744,128 @@ static int check_svg_text_tspan_and_order(Budget *budget)
     return 0;
 }
 
+/* The ink of `body` in a 64x64 picture: how much there is and its box. */
+static int svg_ink(Budget *budget, const char *body, int box[4])
+{
+    char svg[1024];
+    int length = snprintf(svg, sizeof(svg),
+        "<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64'>"
+        "%s</svg>", body);
+    int w = 64, h = 64, ink = 0;
+    unsigned char *px = image_svg_decode(svg, (size_t) length, budget, MIB,
+                                         &w, &h);
+    box[0] = box[1] = 64;
+    box[2] = box[3] = -1;
+    for (int i = 0; px != NULL && i < 64 * 64; i++) {
+        if (px[i * 4 + 3] < 64) continue;
+        int x = i % 64, y = i / 64;
+        ink++;
+        if (x < box[0]) box[0] = x;
+        if (y < box[1]) box[1] = y;
+        if (x > box[2]) box[2] = x;
+        if (y > box[3]) box[3] = y;
+    }
+    budget_free(budget, px);
+    return ink;
+}
+
+static int check_svg_painted_text(Budget *budget)
+{
+    static const char face[] = TILEFINCH_TEST_SOURCE_DIR
+        "/fonts/DejaVuSans-Latin.ttf";
+    FontSet fonts = {0};
+    CHECK(font_set_load(&fonts, budget, face, face, face, face, face, face,
+                        face, MIB));
+    font_set_publish(&fonts);
+    size_t held = budget->current;
+    int box[4], ink = svg_ink(budget,
+        "<text x='4' y='40' font-size='16'>WWW</text>", box);
+    int width = box[2] - box[0], height = box[3] - box[1];
+    CHECK(ink > 40 && width > height * 2);
+    /* Turned a quarter, the line runs upwards. */
+    svg_ink(budget, "<text font-size='16' transform='translate(40 60) "
+                    "rotate(-90)'>WWW</text>", box);
+    CHECK(abs(box[3] - box[1] - width) <= 2
+          && abs(box[2] - box[0] - height) <= 2 && box[2] <= 41);
+    /* A stroke alone shows the outline, which reaches past the fill. */
+    ink = svg_ink(budget, "<text x='4' y='40' font-size='16' fill='none' "
+                          "stroke='#f00' stroke-width='2'>WWW</text>", box);
+    CHECK(ink > 40 && box[2] - box[0] >= width);
+    /* Along a path, here one that runs down. */
+    ink = svg_ink(budget, "<path id='p' fill='none' d='M20 4V60'/>"
+                          "<text font-size='16'><textPath href='#p'>WWW"
+                          "</textPath></text>", box);
+    CHECK(ink > 40 && box[3] - box[1] > (box[2] - box[0]) * 2);
+    /* A place for each character, and references to characters. */
+    svg_ink(budget, "<text x='0 40' y='16 60' font-size='16'>&#87;&#x57;"
+                    "</text>", box);
+    CHECK(box[0] < 8 && box[1] < 16 && box[2] > 45 && box[3] > 50);
+    /* As many labels, and as long ones, as the file has. */
+    char many[8192];
+    int used = snprintf(many, sizeof(many),
+        "<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64'>");
+    for (int i = 0; i < 100; i++)
+        used += snprintf(many + used, sizeof(many) - (size_t) used,
+            "<text y='-40' font-size='8'>W</text>");
+    used += snprintf(many + used, sizeof(many) - (size_t) used,
+        "<text x='-600' y='60' font-size='8'>%0*d</text></svg>", 200, 0);
+    int w = 64, h = 64, late = 0;
+    unsigned char *px = image_svg_decode(many, (size_t) used, budget, MIB,
+                                         &w, &h);
+    for (int i = 0; px != NULL && i < 64 * 64; i++) late += px[i * 4 + 3] > 64;
+    budget_free(budget, px);
+    CHECK(late > 40);
+    CHECK(budget->current == held);
+    font_set_destroy(&fonts);
+    CHECK(budget->current == 0u);
+    return 0;
+}
+
+/* Strokes that keep their width, and dashes counted in pathLength. */
+static int check_svg_stroke_measures(Budget *budget)
+{
+    int box[4];
+    svg_ink(budget, "<path d='M0 2h8' stroke='#f00' stroke-width='2' "
+                    "transform='scale(8)' "
+                    "vector-effect='non-scaling-stroke'/>", box);
+    CHECK(box[3] - box[1] == 1);
+    int ink = svg_ink(budget, "<path d='M0 8h64' stroke='#f00' "
+                              "stroke-width='2' pathLength='4' "
+                              "stroke-dasharray='1'/>", box);
+    CHECK(ink == 64 && box[2] == 47);
+    /* Unclosed var() with trailing comma must not underflow size_t. */
+    {
+        static const char unclosed[] =
+            "<svg width='10' height='10' style='a:var(--y,var(--b,'></svg>";
+        int w = 10, h = 10;
+        unsigned char *px = image_svg_decode(unclosed, sizeof(unclosed) - 1u,
+                                             budget, MIB, &w, &h);
+        budget_free(budget, px);
+    }
+    /* Presentation transform + CSS style transform must apply once, not twice. */
+    {
+        int box_once[4];
+        svg_ink(budget,
+                "<rect width='10' height='10' fill='#f00' "
+                "transform='translate(10,0)' style='transform:translate(20px,0)'/>",
+                box_once);
+        CHECK(box_once[0] >= 18 && box_once[0] <= 22);
+    }
+    /* Self-referencing <use> with XML character reference must not UB or loop. */
+    {
+        int cycle_box[4];
+        CHECK(svg_ink(budget, "<use id='a' href='&#35;a'/>", cycle_box) == 0);
+        /* What refers to its own ancestor is not drawn; the rest is. */
+        CHECK(svg_ink(budget, "<g id='a'><rect width='20' height='20' "
+                      "fill='#f00'/><use href='#a' x='30'/></g>",
+                      cycle_box) == 400);
+        CHECK(svg_ink(budget, "<g id='a'><rect width='20' height='20' "
+                      "fill='#f00'/><use href='&#35;a' x='30'/></g>",
+                      cycle_box) == 400);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     Budget budget;
@@ -621,9 +888,13 @@ int main(int argc, char **argv)
     CHECK(argc == 1);
     CHECK(check_repository_fixtures(&budget, false) == 0);
     CHECK(check_svg_embedded_image(&budget) == 0);
+    CHECK(check_svg_many_uses(&budget) == 0);
     CHECK(check_svg_raster_image(&budget) == 0);
     CHECK(check_svg_edges_past_border(&budget) == 0);
     CHECK(check_svg_text_tspan_and_order(&budget) == 0);
+    CHECK(check_svg_definitions(&budget) == 0);
+    CHECK(check_svg_painted_text(&budget) == 0);
+    CHECK(check_svg_stroke_measures(&budget) == 0);
     puts("SVG raster parity passed");
     return 0;
 }

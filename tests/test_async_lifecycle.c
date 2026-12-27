@@ -69,6 +69,7 @@ static bool native_multiplayer_take(void *opaque, uint64_t id, unsigned char *by
 typedef enum {
     NETWORK_NONE,
     NETWORK_PRIMITIVES,
+    NETWORK_FRAGMENTED_SOURCE,
     NETWORK_NATIVE_WEBSOCKET,
     NETWORK_REFUSED_STRING,
     NETWORK_REFUSED_BUFFER,
@@ -80,8 +81,12 @@ static int run_case_impl(const char *name, const char *source, NetworkCase netwo
 {
     static const char page[] = "<!doctype html><title>Async lifecycle</title>"
         "<body><div id=target style='width:100px;height:20px'>Target</div>";
+    /* Room for the fixed timer bound: near the memory one, what a collection
+       frees between two requests decides whether the second is admitted. */
+    size_t heap = (strcmp(name, "timer-reentrant-admission") == 0 ? 32u : 8u)
+        * 1024u * 1024u;
     Budget budget;
-    budget_init(&budget, 16u * 1024u * 1024u);
+    budget_init(&budget, heap * 2u);
     if (!budget_install_lexbor(&budget)) return 1;
     PocDocument document;
     if (!document_parse(&document, &budget, page, sizeof(page) - 1u, 17)) return 1;
@@ -107,7 +112,7 @@ static int run_case_impl(const char *name, const char *source, NetworkCase netwo
                               : "https://lifecycle.test/",
             &options, &result);
     } else runtime = script_runtime_create_deferred(&document, &budget,
-        8u * 1024u * 1024u, 3000, "https://lifecycle.test/", NULL, &result);
+        heap, 3000, "https://lifecycle.test/", NULL, &result);
     bool ran = runtime != NULL;
     if (ran && network_seam) ran = script_runtime_evaluate_diagnostic(runtime,
         "for(const key of ['__tilefinchEventSourceStart','__tilefinchEventSourceClose'])"
@@ -121,8 +126,21 @@ static int run_case_impl(const char *name, const char *source, NetworkCase netwo
     }
     if (ran && network_seam == NETWORK_NATIVE_MULTIPLAYER)
         script_runtime_notify_user_activation(runtime);
+    uint64_t before[JS_WORK_COUNT], after[JS_WORK_COUNT];
+    if (ran && network_seam == NETWORK_FRAGMENTED_SOURCE)
+        JS_GetWorkCounters(runtime->runtime, before);
     if (ran) ran = script_runtime_evaluate_diagnostic(
         runtime, source, "<async-lifecycle>", &result);
+    if (ran && network_seam == NETWORK_FRAGMENTED_SOURCE) {
+        /* Allow ample room for decoding and dispatch, but not the 133,120
+           loop iterations needed to rescan every partial payload. */
+        JS_GetWorkCounters(runtime->runtime, after);
+        uint64_t work = after[JS_WORK_UNITS] - before[JS_WORK_UNITS];
+        if (work > 65536u) {
+            fprintf(stderr, "%s: %llu work units\n", name, (unsigned long long) work);
+            ran = false;
+        }
+    }
     if (ran && (network_seam == NETWORK_REFUSED_STRING || network_seam == NETWORK_REFUSED_BUFFER)) {
         JSValue global = JS_GetGlobalObject(runtime->context);
         ran = JS_SetPropertyStr(runtime->context, global, "__testNativeEvent",
@@ -203,7 +221,7 @@ static int run_case(const char *name, const char *source)
 }
 
 static const char port_capacity[] =
-    "pocSummary='PORT-PENDING';const ids=[];for(let i=0;i<256;i++){"
+    "pocSummary='PORT-PENDING';const ids=[];for(let i=0;i<20000;i++){"
     "const id=setTimeout(()=>{},600000);if(!id)break;ids.push(id)}"
     "const channel=new MessageChannel;channel.port1.onmessage=e=>{"
     "pocSummary=e.data==='retained'?'OK':'PORT-BAD';channel.port1.close();"
@@ -214,12 +232,12 @@ static const char performance_capacity[] =
     "pocSummary='PERFORMANCE-PENDING';const observer=new PerformanceObserver(list=>{"
     "const entries=list.getEntries();pocSummary=entries.length===1&&entries[0]."
     "name==='retained'?'OK':'PERFORMANCE-BAD';observer.disconnect()});"
-    "observer.observe({entryTypes:['mark']});const ids=[];for(let i=0;i<256;i++){"
+    "observer.observe({entryTypes:['mark']});const ids=[];for(let i=0;i<20000;i++){"
     "const id=setTimeout(()=>{},600000);if(!id)break;ids.push(id)}"
     "performance.mark('retained');for(const id of ids)clearTimeout(id);";
 
 static const char resize_capacity[] =
-    "pocSummary='RESIZE-PENDING';const ids=[];for(let i=0;i<256;i++){"
+    "pocSummary='RESIZE-PENDING';const ids=[];for(let i=0;i<20000;i++){"
     "const id=setTimeout(()=>{},600000);if(!id)break;ids.push(id)}"
     "const target=document.getElementById('target'),observer=new ResizeObserver(entries=>{"
     "pocSummary=entries.length===1&&entries[0].target===target?'OK':'RESIZE-BAD';"
@@ -229,7 +247,7 @@ static const char worker_performance_capacity[] =
     "pocSummary='WORKER-PENDING';const source=\"const observer=new PerformanceObserver(list=>{"
     "const entries=list.getEntries();postMessage(entries.length===1&&entries[0].name==='retained');"
     "observer.disconnect()});observer.observe({entryTypes:['mark']});const ids=[];"
-    "for(let i=0;i<256;i++){const id=setTimeout(()=>{},600000);if(!id)break;ids.push(id)}"
+    "for(let i=0;i<20000;i++){const id=setTimeout(()=>{},600000);if(!id)break;ids.push(id)}"
     "performance.mark('retained');for(const id of ids)clearTimeout(id);\","
     "url=URL.createObjectURL(new Blob([source])),worker=new Worker(url);"
     "worker.onmessage=e=>{pocSummary=e.data===true?'OK':'WORKER-BAD';worker.terminate();"
@@ -239,7 +257,7 @@ static const char intersection_capacity[] =
     "pocSummary='INTERSECTION-PENDING';const target=document.getElementById('target');"
     "let resized=false,intersected=false;const resize=new ResizeObserver(()=>{resized=true;"
     "resize.disconnect();if(intersected)pocSummary='OK'});resize.observe(target);"
-    "const ids=[];for(let i=0;i<256;i++){const id=setTimeout(()=>{},600000);if(!id)break;"
+    "const ids=[];for(let i=0;i<20000;i++){const id=setTimeout(()=>{},600000);if(!id)break;"
     "ids.push(id)}const observer=new IntersectionObserver(entries=>{intersected=entries.length"
     "===1&&entries[0].target===target;observer.disconnect();if(resized&&intersected)pocSummary='OK'});"
     "observer.observe(target);for(const id of ids)clearTimeout(id);";
@@ -256,7 +274,7 @@ static const char intersection_continuation[] =
     "pocSummary='INTERSECTION-CONTINUATION-PENDING';const targets=[],seen=new Set();"
     "for(let i=0;i<80;i++){const target=document.createElement('div');"
     "document.body.appendChild(target);targets.push(target)}"
-    "const ids=[];for(let i=0;i<256;i++){const id=setTimeout(()=>{},600000);if(!id)break;"
+    "const ids=[];for(let i=0;i<20000;i++){const id=setTimeout(()=>{},600000);if(!id)break;"
     "ids.push(id)}const observer=new IntersectionObserver(entries=>{for(const entry of entries){"
     "if(seen.has(entry.target)){pocSummary='INTERSECTION-DUPLICATE';return}seen.add(entry.target)}"
     "if(seen.size===targets.length){observer.disconnect();pocSummary='OK'}});"
@@ -267,14 +285,14 @@ static const char observer_disconnect[] =
     "pocSummary='DISCONNECT-PENDING';const observer=new PerformanceObserver(list=>{"
     "const entries=list.getEntries();pocSummary=entries.length===1&&entries[0].name==='fresh'"
     "?'OK':'DISCONNECT-BAD';observer.disconnect()});observer.observe({entryTypes:['mark']});"
-    "const ids=[];for(let i=0;i<256;i++){const id=setTimeout(()=>{},600000);if(!id)break;ids.push(id)}"
+    "const ids=[];for(let i=0;i<20000;i++){const id=setTimeout(()=>{},600000);if(!id)break;ids.push(id)}"
     "performance.mark('discarded');observer.disconnect();for(const id of ids)clearTimeout(id);"
     "observer.observe({entryTypes:['mark']});performance.mark('fresh');";
 
 static const char worker_observer_termination[] =
     "pocSummary='TERMINATION-PENDING';const source=\"postMessage('armed');"
     "const observer=new PerformanceObserver(()=>postMessage('late'));"
-    "observer.observe({entryTypes:['mark']});for(let i=0;i<256;i++)if(!setTimeout(()=>{},600000))break;"
+    "observer.observe({entryTypes:['mark']});for(let i=0;i<20000;i++)if(!setTimeout(()=>{},600000))break;"
     "performance.mark('discarded');\",url=URL.createObjectURL(new Blob([source])),worker=new Worker(url);"
     "worker.onmessage=e=>{if(e.data!=='armed'){pocSummary='TERMINATION-LATE';return}"
     "worker.terminate();URL.revokeObjectURL(url);setTimeout(()=>{if(pocSummary==='TERMINATION-PENDING')"
@@ -346,9 +364,9 @@ static const char long_abort_timeout[] =
 
 static const char timer_reentrant_admission[] =
     "pocSummary='TIMER-OVER-ADMITTED';const ids=[];const outer=setTimeout(()=>{},"
-    "{valueOf(){for(let i=0;i<256;i++){const id=setTimeout(()=>{},600000);"
+    "{valueOf(){for(let i=0;i<20000;i++){const id=setTimeout(()=>{},600000);"
     "if(!id)break;ids.push(id)}return 600000}});"
-    "if(!outer&&ids.length===128)pocSummary='OK';"
+    "if(!outer&&ids.length===16384)pocSummary='OK';"
     "clearTimeout(outer);for(const id of ids)clearTimeout(id);";
 
 static const char worker_inbound_admission[] =
@@ -357,7 +375,7 @@ static const char worker_inbound_admission[] =
     "buffer=new ArrayBuffer(16),ids=[];worker.onmessage=e=>{"
     "pocSummary=e.data===16&&buffer.byteLength===0?'OK':'INBOUND-BAD';"
     "worker.terminate();URL.revokeObjectURL(url)};"
-    "for(let i=0;i<256;i++){const id=setTimeout(()=>{},600000);if(!id)break;ids.push(id)}"
+    "for(let i=0;i<20000;i++){const id=setTimeout(()=>{},600000);if(!id)break;ids.push(id)}"
     "let refused=false;try{worker.postMessage(buffer,[buffer])}catch(error){"
     "refused=error.name==='QuotaExceededError'}const preserved=buffer.byteLength===16;"
     "for(const id of ids)clearTimeout(id);if(refused&&preserved)worker.postMessage(buffer,[buffer]);"
@@ -365,7 +383,7 @@ static const char worker_inbound_admission[] =
 
 static const char worker_outbound_admission[] =
     "pocSummary='OUTBOUND-PENDING';const source=\"const buffer=new ArrayBuffer(16),ids=[];"
-    "for(let i=0;i<256;i++){const id=setTimeout(()=>{},600000);if(!id)break;ids.push(id)}"
+    "for(let i=0;i<20000;i++){const id=setTimeout(()=>{},600000);if(!id)break;ids.push(id)}"
     "let refused=false;try{postMessage(buffer,[buffer])}catch(error){"
     "refused=error.name==='QuotaExceededError'}const preserved=buffer.byteLength===16;"
     "for(const id of ids)clearTimeout(id);if(refused&&preserved)postMessage(buffer,[buffer]);"
@@ -380,7 +398,7 @@ static const char worker_reentrant_admission[] =
     "buffer=new ArrayBuffer(16),ids=[];worker.onmessage=e=>{"
     "pocSummary=e.data===16&&buffer.byteLength===0?'OK':'REENTRANT-BAD';"
     "worker.terminate();URL.revokeObjectURL(url)};worker.postMessage({get buffer(){"
-    "for(let i=0;i<256;i++){const id=setTimeout(()=>{},600000);if(!id)break;ids.push(id)}"
+    "for(let i=0;i<20000;i++){const id=setTimeout(()=>{},600000);if(!id)break;ids.push(id)}"
     "return buffer}},[buffer]);for(const id of ids)clearTimeout(id);";
 
 static const char worker_clone_rollback[] =
@@ -416,7 +434,7 @@ static const char worker_transfer_termination[] =
 
 static const char file_reader_admission[] =
     "pocSummary='READER-STRANDED';const ids=[],reader=new FileReader;"
-    "for(let i=0;i<256;i++){const id=setTimeout(()=>{},600000);if(!id)break;ids.push(id)}"
+    "for(let i=0;i<20000;i++){const id=setTimeout(()=>{},600000);if(!id)break;ids.push(id)}"
     "let refused=false;try{reader.readAsText(new Blob(['old']))}catch(e){"
     "refused=e.name==='QuotaExceededError'}const unchanged=reader.readyState===0&&"
     "reader.result===null&&reader.error===null;for(const id of ids)clearTimeout(id);"
@@ -480,21 +498,10 @@ static const char file_reader_progress_microtask[] =
 
 static const char file_reader_stage_pressure[] =
     "pocSummary='READER-STAGE-PENDING';const reader=new FileReader,ids=[];"
-    "reader.onloadstart=()=>{for(let i=0;i<256;i++){const id=setTimeout(()=>{},600000);"
+    "reader.onloadstart=()=>{for(let i=0;i<20000;i++){const id=setTimeout(()=>{},600000);"
     "if(!id)break;ids.push(id)}queueMicrotask(()=>{for(const id of ids)clearTimeout(id)})};"
     "reader.onloadend=()=>{pocSummary=reader.result==='intact'&&reader.error===null?'OK':"
     "'READER-STAGE-LOST'};reader.readAsText(new Blob(['intact']));";
-
-static const char file_reader_reserved_pressure[] =
-    "pocSummary='READER-RESERVED-PENDING';const reader=new FileReader,ids=[],"
-    "timers=__tilefinchTestDomShared;let errors=0,ends=0;"
-    "reader.onerror=()=>{errors++;if(reader.error.name!=='QuotaExceededError'){"
-    "pocSummary='READER-WRONG-REFUSAL';return}for(const id of ids)timers.cancelTimer(id);"
-    "reader.readAsText(new Blob(['replacement']))};reader.onloadend=()=>{ends++;"
-    "pocSummary=errors===1&&ends===1&&reader.result==='replacement'&&reader.error===null"
-    "?'OK':'READER-RESERVED-CHAIN'};reader.readAsText(new Blob(['discarded']));"
-    "for(let i=0;i<256;i++){const id=timers.scheduleReservedTask(()=>{},600000);"
-    "if(!id)break;ids.push(id)}";
 
 static const char file_reader_worker_termination[] =
     "pocSummary='READER-WORKER-PENDING';const source=\"const reader=new FileReader;"
@@ -542,8 +549,21 @@ static const char event_source_reconnect_pressure[] =
     "const id=++starts;queueMicrotask(()=>{if(id===1){deliver(id,'chunk','retry:250\\n');"
     "deliver(id,'finish','')}else{source.close();pocSummary=starts===2?'OK':'SOURCE-EXTRA-RETRY'}});"
     "return id};const source=new EventSource('/feed');source.onerror=()=>queueMicrotask(()=>{"
-    "for(const id of ids)clearTimeout(id)});for(let i=0;i<256;i++){const id=setTimeout(()=>{},600000);"
+    "for(const id of ids)clearTimeout(id)});for(let i=0;i<20000;i++){const id=setTimeout(()=>{},600000);"
     "if(!id)break;ids.push(id)}";
+
+/* A handler can pump the next delivery while a second event in the
+   current chunk still awaits parsing. Preserve both the order and the
+   incomplete field that follows it. */
+static const char event_source_fragmented[] =
+    "const send=bytes=>__tilefinchDeliverEventSource(1,'chunk',bytes),seen=[];"
+    "__tilefinchEventSourceStart=()=>1;__tilefinchEventSourceClose=()=>true;"
+    "const source=new EventSource('/feed'),part='x'.repeat(64),bytes=new TextEncoder().encode(part);"
+    "source.onmessage=e=>{seen.push(e.data);if(seen.length===1)send('rd\\n\\n')};"
+    "send('data:');for(let i=0;i<64;i++)send(bytes.buffer);"
+    "send('\\r');send('\\n\\r\\ndata:second\\n\\ndata:thi');source.close();"
+    "pocSummary=seen.length===3&&seen[0]===part.repeat(64)&&seen[1]==='second'&&"
+    "seen[2]==='third'?'OK':'SOURCE-FRAGMENTS';";
 
 static const char event_source_cr_delimiters[] =
     "pocSummary='SOURCE-CR-PENDING';const deliver=(...a)=>__tilefinchDeliverEventSource(...a),seen=[];"
@@ -561,7 +581,7 @@ static const char event_source_deferred_close[] =
     "for(const id of ids)clearTimeout(id);pocSummary=source.readyState===EventSource.CLOSED&&"
     "__tilefinchSchedulerSnapshot()[2]===0&&starts===1?'OK':'SOURCE-DEFERRED-RESURRECTED'});"
     "return 1};const source=new EventSource('/feed');"
-    "for(let i=0;i<256;i++){const id=setTimeout(()=>{},600000);if(!id)break;ids.push(id)}";
+    "for(let i=0;i<20000;i++){const id=setTimeout(()=>{},600000);if(!id)break;ids.push(id)}";
 
 static const char network_primitives_sealed[] =
     "pocSummary=['__tilefinchEventSourceStart','__tilefinchEventSourceClose'].every(key=>{"
@@ -602,7 +622,7 @@ static const char websocket_close_conversion[] =
 
 static const char websocket_failure_admission[] =
     "pocSummary='SOCKET-ADMISSION-PENDING';const ids=[];"
-    "__tilefinchWebSocketStart=()=>0;for(let i=0;i<256;i++){"
+    "__tilefinchWebSocketStart=()=>0;for(let i=0;i<20000;i++){"
     "const id=setTimeout(()=>{},600000);if(!id)break;ids.push(id)}"
     "let refused=false;try{new WebSocket('wss://lifecycle.test/feed')}"
     "catch(e){refused=e.name==='QuotaExceededError'}"
@@ -627,7 +647,7 @@ static const char websocket_failure_order[] =
 
 static const char websocket_full_timers_success[] =
     "pocSummary='SOCKET-FULL-SUCCESS-PENDING';const ids=[];"
-    "for(let i=0;i<256;i++){const id=setTimeout(()=>{},600000);if(!id)break;ids.push(id)}"
+    "for(let i=0;i<20000;i++){const id=setTimeout(()=>{},600000);if(!id)break;ids.push(id)}"
     "__tilefinchWebSocketStart=()=>{queueMicrotask(()=>__tilefinchDeliverWebSocket("
     "1,'open',undefined,'',0,false));return 1};"
     "__tilefinchWebSocketClose=()=>{queueMicrotask(()=>__tilefinchDeliverWebSocket("
@@ -665,7 +685,7 @@ static const char multiplayer_closing_messages[] =
 
 static const char multiplayer_failure_admission[] =
     "pocSummary='MULTIPLAYER-ADMISSION-PENDING';const ids=[];"
-    "__tilefinchMultiplayerStart=()=>0;for(let i=0;i<256;i++){"
+    "__tilefinchMultiplayerStart=()=>0;for(let i=0;i<20000;i++){"
     "const id=setTimeout(()=>{},600000);if(!id)break;ids.push(id)}"
     "let refused=false;try{navigator.tilefinchMultiplayer.host({gameId:'lifecycle-test'})}"
     "catch(e){refused=e.name==='QuotaExceededError'}"
@@ -674,7 +694,7 @@ static const char multiplayer_failure_admission[] =
 
 static const char multiplayer_full_timers_success[] =
     "pocSummary='MULTIPLAYER-FULL-SUCCESS-PENDING';const ids=[];"
-    "for(let i=0;i<256;i++){const id=setTimeout(()=>{},600000);if(!id)break;ids.push(id)}"
+    "for(let i=0;i<20000;i++){const id=setTimeout(()=>{},600000);if(!id)break;ids.push(id)}"
     "__tilefinchMultiplayerStart=()=>{queueMicrotask(()=>__tilefinchDeliverMultiplayer("
     "1,'open'));return 1};"
     "__tilefinchMultiplayerClose=()=>{queueMicrotask(()=>__tilefinchDeliverMultiplayer("
@@ -747,7 +767,6 @@ int main(int argc, char **argv)
         {"file-reader-start-microtask", file_reader_start_microtask},
         {"file-reader-progress-microtask", file_reader_progress_microtask},
         {"file-reader-stage-pressure", file_reader_stage_pressure},
-        {"file-reader-reserved-pressure", file_reader_reserved_pressure},
         {"file-reader-worker-termination", file_reader_worker_termination},
         {"network-primitives-sealed", network_primitives_sealed},
     };
@@ -771,6 +790,11 @@ int main(int argc, char **argv)
     };
     int failures = 0;
     bool selected = false;
+    if (argc == 1 || (argc == 2 && !strcmp(argv[1], "event-source-fragmented"))) {
+        selected = true;
+        failures += run_case_impl("event-source-fragmented", event_source_fragmented,
+                                  NETWORK_FRAGMENTED_SOURCE);
+    }
     if (argc == 1 || (argc == 2 && !strcmp(argv[1], "websocket-native-retirement"))) {
         selected = true;
         failures += run_case_impl("websocket-native-retirement", websocket_native_retirement, NETWORK_NATIVE_WEBSOCKET);

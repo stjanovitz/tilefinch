@@ -623,7 +623,7 @@ static bool test_player_language(const PspUiState *ui,
                     const char *expected = hint;
                     if (presentation.queue_next)
                         expected = media_triangle_hint(
-                            ui_text_or_legacy("R Skip   TRI Queue", "R Skip   Triangle Queue"), hint);
+                            tilefinch_ui_text("R Skip   TRI Queue"), hint);
                     else
                         snprintf(hint, sizeof(hint), ui_rtl()
                                  ? "□ 240p   %s " UI_TRIANGLE_SYMBOL
@@ -643,8 +643,7 @@ static bool test_player_language(const PspUiState *ui,
                         && player_has_text("Chapters")))
                         && player_has_text(lane == 15 ? "Connection timed out"
                             : lane == 16 ? "Loading..."
-                            : ui_text_or_legacy("L/R TAB  X SELECT  O BACK",
-                                                "L/R  X SELECT  O BACK")));
+                            : "L/R TAB  X SELECT  O BACK"));
                     if (lane >= 19)
                         CHECK(player_has_text("Queue") && player_has_text("X PLAY")
                             && player_has_text("O Back")
@@ -2984,7 +2983,7 @@ static bool test_long_host_keeps_its_end(void)
         CHECK(!strcmp(tabs.domains[0], ui_lookalike_short));
         ui.tabs = &tabs;
         run_count = 0; run_overflow = false;
-        draw_tabs(&ui, storage, WIDTH, HEIGHT, STRIDE, 0, 0, 0, 0);
+        draw_tabs(&ui, storage, WIDTH, HEIGHT, STRIDE, 0, 0, 0);
         bool tab_end = false;
         for (size_t at = 0; at < run_count; at++) {
             const char *text = runs[at].text;

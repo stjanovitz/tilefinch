@@ -42,8 +42,8 @@ request-initiator-url=
 request-referrer-source=
 request-referrer-policy=
 status=200
-length=331
-response-body-hash=170ef8d0c7f7cde8
+length=373
+response-body-hash=75f54178ab762e1a
 effective-url=https://noscript-images.test/stopped.html
 content-type=text/html; charset=utf-8
 etag=

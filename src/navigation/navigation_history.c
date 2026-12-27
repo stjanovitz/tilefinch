@@ -8,6 +8,128 @@
 
 #include "navigation/declarative_refresh.inc"
 
+static void navigation_history_pack(NavigationPosition *slot, NavigationEntry *entry,
+                         NavigationPosition *next)
+{
+    *slot = (NavigationPosition) {
+        .next = next, .url = entry->url, .title = entry->title,
+        .effective_url = entry->effective_url,
+        .script_state = entry->script_state,
+        .position = entry->script_history_position, .view = entry->view
+    };
+    entry->url = entry->title = entry->effective_url = NULL;
+    entry->script_state = NULL;
+}
+
+/* Reserve both strings before changing either history stack. */
+static bool history_entry_create(NavigationSession *session, NavigationEntry *entry,
+                                 const char *url, const char *title, uint64_t document_id)
+{
+    *entry = (NavigationEntry) {
+        .history_document_id = document_id,
+        .url = navigation_bounded_copy(session->budget, url, NAVIGATION_URL_LIMIT),
+        .title = navigation_bounded_copy(session->budget, title, NAVIGATION_TITLE_LIMIT)
+    };
+    if (entry->url && entry->title) return true;
+    navigation_entry_destroy(session->budget, entry);
+    return false;
+}
+
+static bool history_push_entry(NavigationSession *session, const char *url,
+                               const char *title, uint64_t document_id, bool live)
+{
+    NavigationEntry entry;
+    if (!history_entry_create(session, &entry, url, title, document_id)) return false;
+    NavigationPage *page = &session->page;
+    if (live && session->history_index + 1 == session->history_capacity
+        && session->history_capacity < 64
+        && navigation_entry_is_same_document(session, session->history)) {
+        /* Retain a full window only when all its entries belong to this
+           realm. Never move a detached redirect owner's private draft. */
+        for (size_t i = 0; i < session->history_count; i++) {
+            if (!navigation_entry_is_same_document(session, &session->history[i])
+                || session->history[i].view_detached) {
+                navigation_entry_destroy(session->budget, &entry);
+                return false;
+            }
+        }
+        NavigationPosition **tail = &page->earlier;
+        size_t count = session->history_count;
+        while (*tail && ++count < 64) tail = &(*tail)->next;
+        NavigationPosition *slot = *tail;
+        if (slot) {
+            *tail = NULL;
+            navigation_position_clear(session->budget, slot);
+        } else {
+            slot = budget_malloc_category(session->budget, BUDGET_CATEGORY_NAVIGATION,
+                                          sizeof(*slot));
+            if (!slot) {
+                navigation_entry_destroy(session->budget, &entry);
+                return false;
+            }
+        }
+        navigation_history_pack(slot, session->history, page->earlier);
+        page->earlier = slot;
+    }
+    if (live) navigation_positions_clear(session->budget, &page->later);
+    /* Allocate the complete candidate before pruning forward history or
+       evicting the oldest entry.  Allocation failure must leave the visible
+       history cursor and every existing entry untouched. */
+    if (session->history_count != 0
+        && session->history_index + 1 < session->history_count) {
+        for (size_t i = session->history_index + 1;
+             i < session->history_count; i++) {
+            navigation_entry_destroy(session->budget, &session->history[i]);
+            session->history_pruned++;
+        }
+        session->history_count = session->history_index + 1;
+    }
+    if (session->history_count == session->history_capacity) {
+        navigation_entry_destroy(session->budget, &session->history[0]);
+        memmove(session->history, session->history + 1,
+                (session->history_capacity - 1) * sizeof(*session->history));
+        memset(&session->history[session->history_capacity - 1], 0,
+               sizeof(*session->history));
+        session->history_count--;
+        if (session->history_index > 0) session->history_index--;
+        session->history_pruned++;
+    }
+    session->history[session->history_count] = entry;
+    session->history_index = session->history_count;
+    session->history_count++;
+    return true;
+}
+
+bool navigation_history_push(NavigationSession *session, const char *url,
+                         const char *title, uint64_t document_id)
+{
+    return history_push_entry(session, url, title, document_id, false);
+}
+
+static bool navigation_history_push_live(NavigationSession *session, const char *url)
+{
+    return history_push_entry(session, url, session->page.document.title,
+                              session->page.history_document_id,
+                              session->page.runtime != NULL);
+}
+
+/* historyHandling "replace": the current entry becomes url/title (a fresh
+   entry: no scroll, focus or form state). Allocates first, so a refusal
+   leaves history untouched. */
+bool navigation_history_replace_current(NavigationSession *session,
+                                    const char *url, const char *title,
+                                    uint64_t document_id)
+{
+    if (session->history_count == 0
+        || session->history_index >= session->history_count)
+        return navigation_history_push(session, url, title, document_id);
+    NavigationEntry entry;
+    if (!history_entry_create(session, &entry, url, title, document_id)) return false;
+    navigation_entry_destroy(session->budget, &session->history[session->history_index]);
+    session->history[session->history_index] = entry;
+    return true;
+}
+
 /* Session history: back/forward, same-document URL commits and restores,
    fragment targets and scrolling, and scroll clamping. The host-only
    refusal hooks at the top serve navigation_relayout.c. */
@@ -43,14 +165,36 @@ bool navigation_test_consume_same_document_relayout_refusal(void)
 }
 #endif
 
+/* Single-step movement may recycle a spilled position. Larger browser
+   jumps only address the resident window. Script-local positions have
+   their own identity-based lookup, including during parsing. */
+static const char *history_destination(const NavigationSession *session,
+                                       int delta, int *index, bool *local)
+{
+    if (!delta || delta < -63 || delta > 63 || !navigation_current(session))
+        return NULL;
+    *index = (int)session->history_index + delta;
+    if (*index >= 0 && (size_t)*index < session->history_count) {
+        const NavigationEntry *entry = &session->history[*index];
+        if (local) *local = navigation_entry_is_same_document(session, entry);
+        return entry->url;
+    }
+    const NavigationPosition *next = delta == 1 ? session->page.later
+        : delta == -1 ? session->page.earlier : NULL;
+    if (local) *local = next != NULL;
+    return next ? next->url : NULL;
+}
+
+const char *navigation_history_destination(const NavigationSession *session,
+                                           int delta, bool *same_document)
+{
+    int index;
+    return history_destination(session, delta, &index, same_document);
+}
+
 const char *navigation_neighbor_url(const NavigationSession *session, bool forward)
 {
-    if (!navigation_current(session)) return NULL;
-    size_t index = session->history_index;
-    if (forward ? index + 1 < session->history_count : index > 0)
-        return session->history[forward ? index + 1 : index - 1].url;
-    const NavigationPosition *next = forward ? session->page.later : session->page.earlier;
-    return next ? next->url : NULL;
+    return navigation_history_destination(session, forward ? 1 : -1, NULL);
 }
 
 /* Move the full window by one slot. Recycle the incoming record on
@@ -73,21 +217,32 @@ static void history_shift(NavigationSession *session, bool forward)
     entry->url = saved.url;
     entry->title = saved.title;
     entry->effective_url = saved.effective_url;
+    entry->script_state = saved.script_state;
     entry->script_history_position = saved.position;
     entry->view = saved.view;
+}
+
+const NavigationEntry *navigation_move_history(NavigationSession *session, int delta)
+{
+    int index;
+    if (!history_destination(session, delta, &index, NULL)) return NULL;
+    if (index < 0 || (size_t)index >= session->history_count)
+        history_shift(session, delta > 0);
+    else session->history_index = (size_t)index;
+    return &session->history[session->history_index];
+}
+
+void navigation_restore_history_index(NavigationSession *session, size_t index)
+{
+    if (session && index < session->history_count) session->history_index = index;
 }
 
 static bool history_step(NavigationSession *session, bool forward,
                          const NavigationEntry **entry)
 {
-    if (!navigation_neighbor_url(session, forward)) return false;
-    if (forward ? session->history_index + 1 == session->history_count
-                : session->history_index == 0)
-        history_shift(session, forward);
-    else if (forward) session->history_index++;
-    else session->history_index--;
-    if (entry) *entry = &session->history[session->history_index];
-    return true;
+    const NavigationEntry *moved = navigation_move_history(session, forward ? 1 : -1);
+    if (moved && entry) *entry = moved;
+    return moved != NULL;
 }
 
 bool navigation_back(NavigationSession *session, const NavigationEntry **entry)
@@ -206,6 +361,13 @@ void navigation_claim_detached_view(NavigationSession *session, NavigationEntry 
     entry->control_count = 0;
 }
 
+void navigation_note_reload(NavigationSession *session)
+{
+    if (session->history_count != 0)
+        session->history[session->history_index].scroll_manual =
+            script_runtime_scroll_manual(session->page.runtime);
+}
+
 /* Confirm the complete target before moving: a refused traversal must
    not publish even an intermediate URL or scroll position. */
 static bool history_seek(NavigationSession *session, uint32_t position,
@@ -273,34 +435,70 @@ static bool navigation_script_history(void *opaque, ScriptHistoryAction action,
     return true;
 }
 
+/* A revisited page can inspect its own neighbours before publication.
+   Never consult the outgoing page's overflow lists or expose another
+   document's address. The live cursor uses the same ownership test. */
+unsigned navigation_restored_target(void *opaque, int delta, ScriptHistoryTarget *target)
+{
+    const NavigationSession *session = opaque;
+    const NavigationEntry *owner = navigation_current(session);
+    /* During parsing a staged push discards everything after this entry. */
+    if (!target) return owner ? (unsigned) session->history_index + 1 : 0;
+    int index = (int)session->history_index + delta;
+    if (!owner || !owner->history_document_id ||
+        index < 0 || index >= (int)session->history_count) return 0;
+    const NavigationEntry *entry = &session->history[index];
+    if (entry->history_document_id != owner->history_document_id)
+        return SCRIPT_HISTORY_OTHER_DOCUMENT;
+    target->position = entry->script_history_position;
+    target->url = navigation_entry_effective_url(entry);
+    target->state = entry->script_state;
+    return 1;
+}
+
 static unsigned history_lookup(void *opaque, int delta, ScriptHistoryTarget *target)
 {
     const NavigationSession *session = opaque;
     if (!navigation_entry_is_same_document(session, navigation_current(session))) return 0;
     if (!target) {
-        unsigned count = 0;
-        for (size_t i = 0; i < session->history_count; i++)
-            count += navigation_entry_is_same_document(session, &session->history[i]);
+        unsigned count = (unsigned) session->history_count;
         for (NavigationPosition *p = session->page.earlier; p; p = p->next) count++;
         for (NavigationPosition *p = session->page.later; p; p = p->next) count++;
         return count;
     }
     int index = (int)session->history_index + delta;
     int count = (int)session->history_count;
-    if (index >= 0 && index < count) {
-        const NavigationEntry *entry = &session->history[index];
-        if (!navigation_entry_is_same_document(session, entry)) return 0;
-        target->position = entry->script_history_position;
-        target->url = navigation_entry_effective_url(entry);
-    } else {
-        NavigationPosition *p = index < 0 ? session->page.earlier : session->page.later;
-        int skip = index < 0 ? -index - 1 : index - count;
-        while (p && skip-- > 0) p = p->next;
-        if (!p) return 0;
-        target->position = p->position;
-        target->url = p->effective_url ? p->effective_url : p->url;
-    }
+    if (index >= 0 && index < count)
+        return navigation_restored_target(opaque, delta, target);
+    NavigationPosition *p = index < 0 ? session->page.earlier : session->page.later;
+    int skip = index < 0 ? -index - 1 : index - count;
+    while (p && skip-- > 0) p = p->next;
+    if (!p) return 0;
+    target->position = p->position;
+    target->state = p->script_state;
+    target->url = p->effective_url ? p->effective_url : p->url;
     return 1;
+}
+
+const char *navigation_traversal_url(const NavigationSession *session, int delta)
+{
+    bool local = false;
+    const char *url = navigation_history_destination(session, delta, &local);
+    return local ? NULL : url;
+}
+
+void navigation_keep_history_states(NavigationSession *session)
+{
+    if (session->page.runtime == NULL) return;
+    for (size_t i = 0; i < session->history_count; i++) {
+        NavigationEntry *entry = &session->history[i];
+        char *state = NULL;
+        if (!navigation_entry_is_same_document(session, entry)
+            || !script_runtime_history_state(session->page.runtime,
+                   entry->script_history_position, &state)) continue;
+        budget_free(session->budget, entry->script_state);
+        entry->script_state = state;
+    }
 }
 
 void navigation_attach_history(NavigationSession *session)
@@ -329,6 +527,12 @@ void navigation_bind_history_document(NavigationSession *session)
         }
         return;
     }
+    /* As in navigation_seed_history, only the exact prior owner can
+       inherit script state. Do this even if copying the redirect fails:
+       a later reload must not relabel the old snapshot as the new page's. */
+    budget_free(session->budget, entry->script_state);
+    entry->script_state = NULL;
+    entry->script_history_position = 0;
     bool alias = strcmp(entry->url, page->document_url) != 0;
     char *effective = alias
         ? navigation_bounded_copy(session->budget, page->document_url, NAVIGATION_URL_LIMIT) : NULL;
@@ -367,7 +571,8 @@ static bool navigation_urls_are_fragment_traversal(const char *left, const char 
     return left != NULL && right != NULL
         && tilefinch_url_normalize(left, current_url, sizeof(current_url))
         && tilefinch_url_normalize(right, target_url, sizeof(target_url))
-        && strcmp(current_url, target_url) != 0
+        && (strcmp(current_url, target_url) != 0
+            || strchr(target_url, '#') != NULL)
         && navigation_urls_share_document(current_url, target_url);
 }
 
@@ -375,7 +580,7 @@ bool navigation_url_is_same_document(
     const NavigationSession *session, const char *url)
 {
     const char *current_url = navigation_active_document_url(session);
-    return current_url != NULL && url != NULL
+    return current_url != NULL && url != NULL && strchr(url, '#') != NULL
         && navigation_urls_are_fragment_traversal(current_url, url);
 }
 
@@ -479,12 +684,25 @@ bool navigation_commit_same_document_url(NavigationSession *session,
     /* Allocate and publish native history first. A broken page realm cannot
        turn a fragment link into a network request or dead control; URL
        reflection/hashchange is advisory after the native commit. */
-    uint32_t position = current->script_history_position + 1;
-    if (!navigation_history_push_live(session, url)) return false;
-    session->history[session->history_index].script_history_position = position;
+    char committed[NAVIGATION_URL_LIMIT];
+    if (!tilefinch_url_normalize(old_url, committed, sizeof(committed)))
+        return false;
+    char requested[NAVIGATION_URL_LIMIT];
+    if (!tilefinch_url_normalize(url, requested, sizeof(requested)))
+        return false;
+    if (strcmp(committed, requested) == 0) {
+        /* The same fragment again: its entry stays the current one. */
+        url = old_url;
+    } else {
+        uint32_t position = current->script_history_position + 1;
+        if (!navigation_history_push_live(session, url)) return false;
+        session->history[session->history_index].script_history_position =
+            position;
+    }
     session->page.url_revision++;
     /* Another URL of this document: forget the kept declarations. */
     media_declared_video_cache_destroy(&session->page.document);
+    navigation_mark_fragment_target(session, url);
     if (session->page.runtime != NULL) {
         (void) script_runtime_commit_same_document(
             session->page.runtime, url, old_url,
@@ -530,6 +748,7 @@ bool navigation_restore_same_document_url(NavigationSession *session,
     session->page.url_revision++;
     media_declared_video_cache_destroy(&session->page.document);
     snprintf(session->page.document_url, sizeof(session->page.document_url), "%s", url);
+    navigation_mark_fragment_target(session, url);
     if (session->page.runtime != NULL) {
         /* The history callback can itself navigate. */
         (void) script_runtime_restore_same_document(
@@ -601,6 +820,107 @@ static bool navigation_fragment_decode(const TilefinchUrl *parsed,
     output[used] = '\0';
     if (length != NULL) *length = used;
     return true;
+}
+
+/* Whether something around TARGET is closed: a <details> without `open`
+   that does not show it, or hidden=until-found. OPEN opens it all. */
+static bool navigation_target_closed(lxb_dom_node_t *target, bool open)
+{
+    bool closed = false;
+    for (lxb_dom_node_t *at = target; at != NULL && at->parent != NULL
+         && (open || !closed); at = at->parent) {
+        size_t length = 0;
+        const char *hidden = document_attribute(at, "hidden", &length);
+        if (hidden != NULL && length == 11
+            && strncasecmp(hidden, "until-found", 11) == 0) {
+            closed = true;
+            if (open)
+                (void) lxb_dom_element_remove_attribute(
+                    lxb_dom_interface_element(at),
+                    (const lxb_char_t *) "hidden", 6);
+        }
+        if (document_node_is_tag(at->parent, LXB_TAG_DETAILS)
+            && !lxb_dom_element_has_attribute(
+                   lxb_dom_interface_element(at->parent),
+                   (const lxb_char_t *) "open", 4)
+            && document_details_summary(at->parent) != at) {
+            closed = true;
+            if (open)
+                (void) lxb_dom_element_set_attribute(
+                    lxb_dom_interface_element(at->parent),
+                    (const lxb_char_t *) "open", 4,
+                    (const lxb_char_t *) "", 0);
+        }
+    }
+    return closed;
+}
+
+/* Moves the :target marker to the element the fragment of `url` names: the
+   first with that id, else the first such <a name>. The page is laid out
+   again only when a rule asks, or when the element was in closed content.
+   A page with scripts opens that itself; true says that it has to. */
+bool navigation_mark_fragment_target(NavigationSession *session,
+                                     const char *url)
+{
+    TilefinchUrl parsed;
+    char identifier[NAVIGATION_URL_LIMIT];
+    size_t length = 0;
+    if (session == NULL || url == NULL || !session->page.loaded
+        || session->page.document.html == NULL
+        || !tilefinch_url_parse(url, &parsed)) return false;
+    if (parsed.has_fragment
+        && !navigation_fragment_decode(&parsed, identifier,
+                                       sizeof(identifier), &length))
+        return false;
+    lxb_dom_node_t *root = lxb_dom_interface_node(session->page.document.html);
+    lxb_dom_node_t *marked = NULL, *target = NULL, *named = NULL;
+    lxb_dom_node_t *node = root;
+    for (size_t visited = 0; node != NULL
+         && visited < NAVIGATION_DOM_TRAVERSAL_NODE_LIMIT; visited++) {
+        if (node->type == LXB_DOM_NODE_TYPE_ELEMENT) {
+            size_t size = 0;
+            const char *value;
+            if (marked == NULL && document_attribute(
+                    node, NAVIGATION_TARGET_MARKER, NULL) != NULL)
+                marked = node;
+            if (length != 0 && target == NULL
+                && (value = document_attribute(node, "id", &size)) != NULL
+                && size == length && memcmp(value, identifier, length) == 0)
+                target = node;
+            else if (length != 0 && named == NULL
+                     && node->local_name == LXB_TAG_A
+                     && (value = document_attribute(node, "name", &size))
+                            != NULL
+                     && size == length
+                     && memcmp(value, identifier, length) == 0) named = node;
+        }
+        if (node->first_child != NULL
+            && !document_node_is_shadow_carrier(node)) {
+            node = node->first_child;
+            continue;
+        }
+        while (node != root && node->next == NULL) node = node->parent;
+        node = node == root ? NULL : node->next;
+    }
+    if (target == NULL) target = named;
+    bool scripted = session->page.runtime != NULL;
+    bool closed = navigation_target_closed(target, !scripted);
+    if (target == marked && (scripted || !closed)) return closed;
+    static const lxb_char_t name[] = NAVIGATION_TARGET_MARKER;
+    if (marked != NULL)
+        (void) lxb_dom_element_remove_attribute(
+            lxb_dom_interface_element(marked), name, sizeof(name) - 1u);
+    if (target != NULL)
+        (void) lxb_dom_element_set_attribute(
+            lxb_dom_interface_element(target), name, sizeof(name) - 1u,
+            (const lxb_char_t *) "", 0);
+    document_style_changed();
+    if ((scripted || !closed)
+        && !stylesheet_selectors_contain(&session->page.stylesheet, ":target"))
+        return closed;
+    layout_reuse_cache_reset(session->page.layout_reuse);
+    (void) navigation_relayout(session);
+    return closed && scripted;
 }
 
 static lxb_dom_node_t *navigation_fragment_target(
@@ -787,19 +1107,28 @@ bool navigation_set_scroll(NavigationSession *session, int scroll_y)
 
 void navigation_clamp_scroll_to_layout(NavigationSession *session)
 {
+    navigation_shift_scroll_to_layout(session, 0);
+}
+
+void navigation_shift_scroll_to_layout(NavigationSession *session, int shift)
+{
     NavigationEntry *entry = session != NULL && session->history_count != 0
         ? &session->history[session->history_index] : NULL;
     if (entry == NULL) return;
     int maximum = viewport_max_scroll_css(
         &session->viewport, session->page.layout.height);
-    if (entry->scroll_y <= maximum) return;
-    /* A relayout may shrink the document under an existing scroll position.
+    int64_t scroll = (int64_t) entry->scroll_y + shift;
+    if (scroll < 0) scroll = 0;
+    if (scroll > maximum) scroll = maximum;
+    if (scroll == entry->scroll_y) return;
+    /* A relayout may shrink the document under an existing scroll position,
+       or move what the reader looks at.
        Update native geometry now, but never invoke an author viewport setter
        from the publication tail: it could delete the newly laid-out text. */
     if (session->page.runtime != NULL) {
         session->committed_scroll_reflection_pending = true;
     }
-    entry->scroll_y = maximum;
+    entry->scroll_y = (int) scroll;
 }
 
 #include "navigation/runtime_advance.inc"

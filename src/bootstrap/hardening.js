@@ -31,7 +31,8 @@
   for (const name of ["Shadow", "Documents", "Forms", "Traversal", "Rule",
     "FrameClone", "Geometry", "Validation", "DetachedDocuments",
     "DOMAttributes", "SubtleCrypto", "Multiplayer", "GPU", "EventSource",
-    "FileReader", "Navigation", "WebSocket", "Range"])
+    "FileReader", "Navigation", "WebSocket", "Range", "FrameContent",
+    "StyleValues"])
     deleteProperty(globalThis, "__tilefinchEnsure" + name + "Bootstrap");
   /* Every bootstrap module captured the trusted-event share (dom.js); the
      lazy modules get its event creator, brand check and interfaces from
@@ -200,6 +201,9 @@
   const controllerPrototype = globalThis.AbortController.prototype;
   captured.abortController = Function.call.bind(controllerPrototype.abort);
   captured.fetch = globalThis.fetch;
+  captured.setTimeout = globalThis.setTimeout;
+  captured.setFontRules = globalThis.__tilefinchSetFontRules;
+  deleteProperty(globalThis, "__tilefinchSetFontRules");
   const createElement = document.createElement;
   const nativeWebglRender = globalThis.__tilefinchWebGLRender;
   const nativeWebglPremultiply = globalThis.__tilefinchWebGLPremultiplyUpload;
@@ -263,8 +267,8 @@
         [0, "CanvasAttributeChanged", "CanvasConnected", "CanvasDimension",
           "CanvasReadbackState", "CanvasUploads", "FlushCanvasSurfaces", "SetCanvasDimension"],
         [1, "AbortIndexedDBForWorker", "IndexedDBKeySizeReader"],
-        [2, "BeginMotionObservation", "MotionRecheck", "MotionTreeChanged",
-          "TransitionsDirty", "WatchTransitions"],
+        [2, "MotionRecheck", "TransitionSettled", "TransitionsDirty",
+          "WatchTransitions"],
         [5, "CreateWebGLContext", "FlushWebGLSurfaces", "WebGLConnected",
           "WebGLMethods", "WebGLReadback", "WebGLResize"],
         [7, "CloneWasmModule"],

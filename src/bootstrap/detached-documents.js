@@ -77,12 +77,217 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
         }
         return first ? null : results;
       },
+      /* Selectors, for nodes the native engine does not hold. A selector
+         is a list of complex ones; each is its compounds from left to
+         right, a compound being the combinator before it and its tests.
+         A test takes the node and the :scope and :has() anchor in force. */
+      caseless = (node) => node.namespaceURI === htmlNamespace &&
+        node.ownerDocument?.contentType === "text/html",
+      idle = " hover active focus focus-within focus-visible target visited link enabled " +
+        "disabled checked indeterminate default required optional valid invalid read-only " +
+        "read-write placeholder-shown in-range out-of-range autofill open modal defined " +
+        "fullscreen before after first-line first-letter ",
+      parseSelector = (text) => {
+        let at = 0;
+        const bad = () => {
+            throw new DOMException("'" + text + "' is not a valid selector", "SyntaxError");
+          },
+          take = (pattern) => {
+            pattern.lastIndex = at;
+            const found = pattern.exec(text);
+            if (found) at = pattern.lastIndex;
+            return found;
+          },
+          space = () => take(/[ \t\r\n\f]+/y),
+          name = (digits = false) => {
+            const found = take(
+              /(?:[A-Za-z0-9_\u0080-\uffff-]|\\[0-9a-fA-F]{1,6}[ \t\r\n\f]?|\\[^0-9a-fA-F\r\n\f])+/y);
+            if (!found || (!digits && /^(?:-?[0-9]|-$)/.test(found[0]))) bad();
+            return unescape(found[0]);
+          },
+          unescape = (value) => value.replace(
+            /\\(?:([0-9a-fA-F]{1,6})[ \t\r\n\f]?|([^]))/g, (all, hex, char) =>
+              char ?? String.fromCodePoint(Number.parseInt(hex, 16) || 0xfffd)),
+          expect = (char) => { if (text[at++] !== char) bad(); },
+          inner = (relative) => {
+            const parsed = list(relative, ")");
+            expect(")");
+            return parsed;
+          },
+          attribute = () => {
+            space();
+            const anyNamespace = !!take(/\*\|/y);
+            if (!anyNamespace) take(/\|/y);
+            const key = name(), lower = asciiLower(key);
+            space();
+            const operator = take(/[~|^$*]?=/y)?.[0];
+            let wanted = "", flag;
+            if (operator) {
+              space();
+              const quoted = take(/"((?:[^"\\]|\\[^])*)"|'((?:[^'\\]|\\[^])*)'/y);
+              wanted = quoted ? unescape(quoted[1] ?? quoted[2]) : name();
+              space();
+              flag = take(/[iIsS]/y)?.[0].toLowerCase();
+              space();
+            }
+            expect("]");
+            if (flag === "i") wanted = asciiLower(wanted);
+            return (node) => {
+              const looked = caseless(node) ? lower : key,
+                found = listOfAttributes(node, (item) => item.localName === looked &&
+                  (anyNamespace || item.namespaceURI === null));
+              if (!found || !operator) return !!found;
+              const value = flag === "i" ? asciiLower(found.value) : found.value;
+              switch (operator[0]) {
+                case "=": return value === wanted;
+                case "~": return wanted !== "" && !/[ \t\r\n\f]/.test(wanted) &&
+                  value.split(/[ \t\r\n\f]+/).includes(wanted);
+                case "|": return value === wanted || value.startsWith(wanted + "-");
+                case "^": return wanted !== "" && value.startsWith(wanted);
+                case "$": return wanted !== "" && value.endsWith(wanted);
+                default: return wanted !== "" && value.includes(wanted);
+              }
+            };
+          },
+          /* A step to a sibling, over all or over those of one name. */
+          numbered = (step, ofType, a, b) => (node) => {
+            if (!node.parentNode) return false;
+            let index = 1;
+            for (let other = node[step]; other; other = other[step])
+              if (!ofType || (other.localName === node.localName &&
+                  other.namespaceURI === node.namespaceURI)) index++;
+            return a === 0 ? index === b : (index - b) % a === 0 && (index - b) / a >= 0;
+          },
+          BEFORE = "previousElementSibling", AFTER = "nextElementSibling",
+          pseudo = () => {
+            const element = !!take(/:/y), called = asciiLower(name());
+            if (!take(/\(/y)) {
+              const place = /^(first|last|only)-(child|of-type)$/.exec(called);
+              if (place && !element) {
+                const ofType = place[2] === "of-type",
+                  first = numbered(BEFORE, ofType, 0, 1), last = numbered(AFTER, ofType, 0, 1);
+                return place[1] === "first" ? first : place[1] === "last" ? last
+                  : (node) => first(node) && last(node);
+              }
+              if (called === "root")
+                return (node) => node.parentNode?.nodeType === Node.DOCUMENT_NODE;
+              if (called === "scope") return (node, scope) => node === scope;
+              if (called === "empty")
+                return (node) => !node.__detachedChildren.some((child) =>
+                  child.nodeType === Node.ELEMENT_NODE ||
+                  (child.data && child.nodeType !== Node.COMMENT_NODE &&
+                   child.nodeType !== Node.PROCESSING_INSTRUCTION_NODE));
+              if (called === "any-link")
+                return (node) => node.namespaceURI === htmlNamespace &&
+                  /^(?:a|area)$/.test(node.localName) && node.hasAttribute("href");
+              if (!element && !idle.includes(" " + called + " ")) bad();
+              return () => false;
+            }
+            if (called === "not" || called === "is" || called === "where") {
+              const among = inner(false);
+              return (node, scope, anchor) =>
+                anyMatch(node, among, scope, anchor) !== (called === "not");
+            }
+            if (called === "has") {
+              const among = inner(true);
+              return (node, scope) => among.some((complex) => below(
+                /[+~]/.test(complex[1].combinator) ? node.parentNode ?? node : node,
+                (inside) => complexMatch(inside, complex, complex.length - 1, scope, node),
+                true));
+            }
+            const nth = /^nth-(last-)?(child|of-type)$/.exec(called),
+              formula = nth && take(
+                /[ \t]*(?:(even|odd)|([-+]?[0-9]*)n(?:[ \t]*([-+])[ \t]*([0-9]+))?|([-+]?[0-9]+))[ \t]*\)/iy);
+            if (!formula) bad();
+            const [, word, step, sign, shift, only] = formula,
+              a = word ? 2 : only !== undefined ? 0
+                : /[0-9]/.test(step) ? Number(step) : step === "-" ? -1 : 1,
+              b = word ? Number(asciiLower(word) === "odd") : only !== undefined ? Number(only)
+                : Number((sign ?? "") + (shift ?? 0));
+            return numbered(nth[1] ? AFTER : BEFORE, nth[2] === "of-type", a, b);
+          },
+          compound = () => {
+            const tests = [], prefix = take(/\*?\|(?!=)/y)?.[0];
+            if (prefix === "|") tests[0] = (node) => node.namespaceURI === null;
+            if (!take(/\*/y) && (prefix || /[^#.[:)\],>+~ \t\r\n\f]/.test(text[at] ?? ")"))) {
+              const tag = name(), lower = asciiLower(tag);
+              if (text[at] === "|") bad();
+              tests[tests.length] = (node) =>
+                node.localName === (caseless(node) ? lower : tag);
+            } else if (text[at - 1] === "*" || prefix) tests[tests.length] = () => true;
+            for (;;) {
+              const mark = text[at];
+              let test;
+              if (mark === "#") {
+                at++;
+                const id = name(true);
+                test = (node) => node.getAttribute("id") === id;
+              } else if (mark === ".") {
+                at++;
+                const item = name();
+                test = (node) => (node.getAttribute("class") ?? "")
+                  .split(/[ \t\r\n\f]+/).includes(item);
+              } else if (mark === "[") {
+                at++;
+                test = attribute();
+              } else if (mark === ":") {
+                at++;
+                test = pseudo();
+              } else break;
+              tests[tests.length] = test;
+            }
+            if (!tests.length) bad();
+            return tests;
+          },
+          list = (relative, end) => {
+            const complexes = [];
+            do {
+              const complex = relative
+                ? [{ combinator: "", tests: [(node, scope, anchor) => node === anchor] }] : [];
+              space();
+              let combinator = relative ? take(/[>+~]/y)?.[0] ?? " " : "";
+              do {
+                space();
+                complex[complex.length] = { combinator, tests: compound() };
+                const gap = space();
+                combinator = take(/[>+~]/y)?.[0] ??
+                  (gap && at < text.length && text[at] !== "," && text[at] !== end ? " " : "");
+              } while (combinator);
+              complexes[complexes.length] = complex;
+            } while (take(/,/y));
+            return complexes;
+          },
+          parsed = list(false, "");
+        if (at < text.length) bad();
+        return parsed;
+      },
+      listOfAttributes = (node, match) => {
+        const items = node.attributes;
+        for (let index = 0; index < items.length; index++)
+          if (match(items[index])) return items[index];
+        return null;
+      },
+      /* Whether `complex` up to its compound `last` ends at `node`. */
+      complexMatch = (node, complex, last, scope, anchor) => {
+        const { combinator, tests } = complex[last];
+        for (let index = 0; index < tests.length; index++)
+          if (!tests[index](node, scope, anchor)) return false;
+        if (!combinator) return true;
+        const up = combinator === " " || combinator === ">",
+          again = combinator === " " || combinator === "~";
+        for (let other = node; ;) {
+          other = up ? other.parentElement : other.previousElementSibling;
+          if (!other) return false;
+          if (complexMatch(other, complex, last - 1, scope, anchor)) return true;
+          if (!again) return false;
+        }
+      },
+      anyMatch = (node, complexes, scope, anchor) => complexes.some((complex) =>
+        complexMatch(node, complex, complex.length - 1, scope, anchor)),
       select = (root, input, first) => {
-        const selector = String(input),
-          match = selector[0] === "#" ? (node) => node.getAttribute("id") === selector.slice(1)
-            : selector[0] === "." ? (node) => node.classList.contains(selector.slice(1))
-            : (node) => byTag(node, selector);
-        return below(root, match, first);
+        const complexes = parseSelector(String(input)),
+          scope = root.nodeType === Node.DOCUMENT_NODE ? root.documentElement : root;
+        return below(root, (node) => anyMatch(node, complexes, scope), first);
       },
       byTagCollection = (root, input) => {
         const name = String(input);
@@ -149,6 +354,15 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
             });
             detachedDescriptors.querySelectorAll = queryDescriptor(function querySelectorAll(selector) {
               return select(this, selector, false);
+            });
+            detachedDescriptors.matches = queryDescriptor(function matches(selector) {
+              return anyMatch(this, parseSelector(String(selector)), this);
+            });
+            detachedDescriptors.closest = queryDescriptor(function closest(selector) {
+              const complexes = parseSelector(String(selector));
+              for (let at = this; at; at = at.parentElement)
+                if (anyMatch(at, complexes, this)) return at;
+              return null;
             });
             detachedDescriptors.getElementsByTagName = queryDescriptor(function getElementsByTagName(tag) {
               return byTagCollection(this, tag);

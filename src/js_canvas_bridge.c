@@ -12,7 +12,12 @@
 #define CANVAS_OP_MASK 15
 #define CANVAS_OP_OPAQUE 16
 #define CANVAS_OP_FULL_CLIP 32
-#define CANVAS_AUTHOR_FONT_LIMIT 4u
+/* Above this, source-over with a LAYOUT_MIX_BLEND mode or, past those, one
+   of the modes that mix all three channels: hue, saturation, color and
+   luminosity. */
+#define CANVAS_OP_BLEND_SHIFT 6
+#define CANVAS_OP_BLEND_LAST 15
+#define CANVAS_LINE_WIDTH_LIMIT 4096.0
 #define CANVAS_AUTHOR_FONT_BYTES (256u * 1024u)
 
 #ifdef TILEFINCH_CANVAS_METRICS
@@ -103,9 +108,77 @@ static uint8_t canvas_byte(double value)
 
 static bool canvas_operation_valid(int op, int minimum)
 {
-    return op >= 0 && op < 64
+    int blend = op >> CANVAS_OP_BLEND_SHIFT;
+    return op >= 0 && blend <= CANVAS_OP_BLEND_LAST
         && (op & CANVAS_OP_MASK) >= minimum
-        && (op & CANVAS_OP_MASK) <= 11;
+        && (op & CANVAS_OP_MASK) <= (blend != 0 ? 1 : 11);
+}
+
+/* The Porter-Duff operator, or -1 for a blend mode. */
+static int canvas_plain_operation(int op)
+{
+    return op >> CANVAS_OP_BLEND_SHIFT ? -1 : op & CANVAS_OP_MASK;
+}
+
+static int canvas_luminosity(const int color[3])
+{
+    return (77 * color[0] + 151 * color[1] + 28 * color[2] + 128) >> 8;
+}
+
+static int canvas_color_range(const int color[3], int *low)
+{
+    int high = color[0];
+    *low = color[0];
+    for (int c = 1; c < 3; c++) {
+        if (color[c] < *low) *low = color[c];
+        if (color[c] > high) high = color[c];
+    }
+    return high - *low;
+}
+
+/* `over` blended onto an opaque `under` (Compositing and Blending). */
+static void canvas_mix_color(const int under[3], int over[3], int mode)
+{
+    if (mode <= LAYOUT_MIX_BLEND_EXCLUSION) {
+        for (int c = 0; c < 3; c++)
+            over[c] = (int) layout_mix_blend_channel(
+                (unsigned) under[c], (unsigned) over[c], (unsigned) mode);
+        return;
+    }
+    /* Hue and color keep the backdrop's luminosity, hue and saturation take
+       one of the two saturations. */
+    int kind = mode - LAYOUT_MIX_BLEND_EXCLUSION, low;
+    int target = canvas_luminosity(kind == 4 ? over : under);
+    int saturation = canvas_color_range(kind == 1 ? under : over, &low);
+    int color[3];
+    memcpy(color, kind == 1 || kind == 3 ? over : under, sizeof(color));
+    if (kind <= 2) {
+        int range = canvas_color_range(color, &low);
+        for (int c = 0; c < 3; c++)
+            color[c] = range == 0 ? 0 : (color[c] - low) * saturation / range;
+    }
+    int lift = target - canvas_luminosity(color);
+    for (int c = 0; c < 3; c++) color[c] += lift;
+    int range = canvas_color_range(color, &low), high = low + range;
+    for (int c = 0; c < 3; c++) {
+        if (low < 0)
+            color[c] = target + (color[c] - target) * target / (target - low);
+        else if (high > 255)
+            color[c] = target
+                + (color[c] - target) * (255 - target) / (high - target);
+        over[c] = color[c] < 0 ? 0 : color[c] > 255 ? 255 : color[c];
+    }
+}
+
+/* The source color of a blend mode over a pixel that may be translucent. */
+static __attribute__((noinline)) void canvas_mix_source(
+    const uint8_t *pixel, int mode, int color[3])
+{
+    int under[3] = {pixel[0], pixel[1], pixel[2]};
+    int mixed[3] = {color[0], color[1], color[2]};
+    canvas_mix_color(under, mixed, mode);
+    for (int c = 0; c < 3; c++)
+        color[c] += (mixed[c] - color[c]) * pixel[3] / 255;
 }
 
 static void canvas_zero_pixel(uint8_t *pixel, int op)
@@ -120,6 +193,14 @@ static void canvas_blend_pixel(uint8_t *pixels, size_t at,
                                double coverage)
 {
     bool opaque_surface = (operation & CANVAS_OP_OPAQUE) != 0;
+    if (operation >> CANVAS_OP_BLEND_SHIFT) {
+        int color[3] = {red, green, blue};
+        canvas_mix_source(pixels + at, operation >> CANVAS_OP_BLEND_SHIFT,
+                          color);
+        red = color[0];
+        green = color[1];
+        blue = color[2];
+    }
     operation &= CANVAS_OP_MASK;
     /* Opaque source-over and copy produce exactly the source color at full
        alpha; skip the (soft-float on the PSP) blend. */
@@ -270,9 +351,12 @@ static bool canvas_source_dimensions(JSContext *context, int32_t width,
     return canvas_dimensions(limit, width, height, required);
 }
 
-typedef struct {
+typedef struct CanvasAuthorFont {
     FontFace face;
     DomBridge *owner;
+    struct CanvasAuthorFont *next;
+    /* Never used again, so a rule that names it cannot mean another. */
+    uint32_t number;
 } CanvasAuthorFont;
 
 static JSClassID canvas_author_font_class;
@@ -283,7 +367,9 @@ static void canvas_author_font_finalize(JSRuntime *runtime, JSValue value)
     CanvasAuthorFont *font = JS_GetOpaque(value, canvas_author_font_class);
     if (font == NULL) return;
     DomBridge *owner = font->owner;
-    if (owner->canvas_author_font_count != 0) owner->canvas_author_font_count--;
+    CanvasAuthorFont **at = &owner->canvas_author_fonts;
+    while (*at != NULL && *at != font) at = &(*at)->next;
+    if (*at == font) *at = font->next;
     font_face_destroy(&font->face);
     budget_free(owner->budget, font);
 }
@@ -292,16 +378,27 @@ static void canvas_author_font_finalize(JSRuntime *runtime, JSValue value)
    applies CORS and connect-src, and the caller refuses HTTP redirects. */
 static bool canvas_author_fonts_enabled(const DomBridge *bridge)
 {
-    return bridge->canvas_author_fonts_allowed == NULL
-        || bridge->canvas_author_fonts_allowed(bridge->canvas_author_fonts_opaque);
+    return bridge->author_fonts == NULL
+        || bridge->author_fonts(bridge->author_fonts_opaque, NULL);
 }
 
-void script_runtime_set_canvas_author_font_policy(
-    ScriptRuntime *runtime, bool (*allowed)(const void *), const void *opaque)
+void script_runtime_set_author_fonts(ScriptRuntime *runtime,
+                                     ScriptAuthorFontsCallback fonts,
+                                     void *opaque)
 {
     if (runtime == NULL) return;
-    runtime->bridge.canvas_author_fonts_allowed = allowed;
-    runtime->bridge.canvas_author_fonts_opaque = opaque;
+    runtime->bridge.author_fonts = fonts;
+    runtime->bridge.author_fonts_opaque = opaque;
+}
+
+const FontFace *script_runtime_author_font(const ScriptRuntime *runtime,
+                                           uint32_t number)
+{
+    if (runtime == NULL) return NULL;
+    for (const CanvasAuthorFont *font = runtime->bridge.canvas_author_fonts;
+         font != NULL; font = font->next)
+        if (font->number == number) return &font->face;
+    return NULL;
 }
 
 JSValue js_canvas_author_font(JSContext *context, JSValueConst this_value,
@@ -312,6 +409,9 @@ JSValue js_canvas_author_font(JSContext *context, JSValueConst this_value,
     if (bridge == NULL || bridge->budget == NULL) return JS_NULL;
     bool enabled = canvas_author_fonts_enabled(bridge);
     if (argc == 0) return JS_NewBool(context, enabled);
+    const CanvasAuthorFont *known = canvas_author_font_class != 0
+        ? JS_GetOpaque(argv[0], canvas_author_font_class) : NULL;
+    if (known != NULL) return JS_NewUint32(context, known->number);
     if (!enabled) return JS_NULL;
     if (JS_IsString(argv[0])) {
         const char *url = JS_ToCString(context, argv[0]);
@@ -321,8 +421,7 @@ JSValue js_canvas_author_font(JSContext *context, JSValueConst this_value,
         JS_FreeCString(context, url);
         return JS_NewBool(context, allowed);
     }
-    if (bridge->canvas_author_font_count >= CANVAS_AUTHOR_FONT_LIMIT
-        || canvas_expansion_allowance(bridge) < CANVAS_AUTHOR_FONT_BYTES)
+    if (canvas_expansion_allowance(bridge) < CANVAS_AUTHOR_FONT_BYTES)
         return JS_NULL;
     size_t length = 0;
     const uint8_t *encoded = JS_GetArrayBuffer(context, &length, argv[0]);
@@ -349,8 +448,11 @@ JSValue js_canvas_author_font(JSContext *context, JSValueConst this_value,
         budget_free(bridge->budget, font);
         return result;
     }
+    static uint32_t numbers;
     font->owner = bridge;
-    bridge->canvas_author_font_count++;
+    font->number = ++numbers;
+    font->next = bridge->canvas_author_fonts;
+    bridge->canvas_author_fonts = font;
     JS_SetOpaque(result, font);
     return result;
 }
@@ -370,10 +472,8 @@ static const FontFace *canvas_font_face(const DomBridge *bridge,
                                         int family, bool italic, bool bold)
 {
     if (bridge == NULL || bridge->fonts == NULL) return NULL;
-    FontFamily selected = FONT_SANS;
-    if (family == 1) selected = FONT_SERIF;
-    else if (family == 2) selected = FONT_MONOSPACE;
-    return font_set_face_variant(bridge->fonts, selected, italic, bold);
+    return font_set_face_variant(bridge->fonts, (FontFamily) family, italic,
+                                 bold);
 }
 
 static bool canvas_path_inside(const uint8_t *points, size_t point_count,
@@ -1155,7 +1255,7 @@ JSValue js_canvas_raster_rect(JSContext *context,
     }
 
     double source_alpha = ((double) alpha / 255.0) * global_alpha;
-    const int base_op = operation & CANVAS_OP_MASK;
+    const int base_op = canvas_plain_operation(operation);
     if (base_op == 1 && source_alpha <= 0.0) {
         JS_FreeValue(context, clip_path_buffer);
         JS_FreeValue(context, buffer);
@@ -1197,76 +1297,11 @@ JSValue js_canvas_raster_rect(JSContext *context,
         JS_FreeValue(context, buffer);
         return JS_TRUE;
     }
-    for (int32_t y = top; y < bottom; y++) {
-        for (int32_t x = left; x < right; x++) {
-            size_t at = ((size_t) y * (size_t) width + (size_t) x) * 4u;
-            double destination_alpha = (double) pixels[at + 3u] / 255.0;
-            double source_factor = 1.0;
-            double destination_factor = 1.0 - source_alpha;
-            switch (base_op) {
-                case 2: /* copy */
-                    destination_factor = 0.0;
-                    break;
-                case 3: /* destination-over */
-                    source_factor = 1.0 - destination_alpha;
-                    destination_factor = 1.0;
-                    break;
-                case 4: /* source-in */
-                    source_factor = destination_alpha;
-                    destination_factor = 0.0;
-                    break;
-                case 5: /* source-out */
-                    source_factor = 1.0 - destination_alpha;
-                    destination_factor = 0.0;
-                    break;
-                case 6: /* source-atop */
-                    source_factor = destination_alpha;
-                    destination_factor = 1.0 - source_alpha;
-                    break;
-                case 7: /* destination-in */
-                    source_factor = 0.0;
-                    destination_factor = source_alpha;
-                    break;
-                case 8: /* destination-out */
-                    source_factor = 0.0;
-                    destination_factor = 1.0 - source_alpha;
-                    break;
-                case 9: /* destination-atop */
-                    source_factor = 1.0 - destination_alpha;
-                    destination_factor = source_alpha;
-                    break;
-                case 10: /* xor */
-                    source_factor = 1.0 - destination_alpha;
-                    destination_factor = 1.0 - source_alpha;
-                    break;
-                case 11: /* lighter */
-                    destination_factor = 1.0;
-                    break;
-                default: /* source-over */
-                    break;
-            }
-            double output_alpha = source_alpha * source_factor
-                + destination_alpha * destination_factor;
-            if (output_alpha > 1.0) output_alpha = 1.0;
-            if (output_alpha <= 0.0) {
-                memset(pixels + at, 0, 4u);
-                continue;
-            }
-            pixels[at] = canvas_byte(
-                ((double) red * source_alpha * source_factor
-                 + (double) pixels[at] * destination_alpha
-                       * destination_factor) / output_alpha);
-            pixels[at + 1u] = canvas_byte(
-                ((double) green * source_alpha * source_factor
-                 + (double) pixels[at + 1u] * destination_alpha
-                       * destination_factor) / output_alpha);
-            pixels[at + 2u] = canvas_byte(
-                ((double) blue * source_alpha * source_factor
-                 + (double) pixels[at + 2u] * destination_alpha
-                       * destination_factor) / output_alpha);
-            pixels[at + 3u] = canvas_byte(output_alpha * 255.0);
-        }
-    }
+    for (int32_t y = top; y < bottom; y++)
+        for (int32_t x = left; x < right; x++)
+            canvas_blend_pixel(
+                pixels, ((size_t) y * (size_t) width + (size_t) x) * 4u,
+                red, green, blue, alpha, global_alpha, operation, 1.0);
     JS_FreeValue(context, buffer);
     return JS_TRUE;
 }
@@ -1353,7 +1388,7 @@ JSValue js_canvas_raster_rect_batch(JSContext *context,
             work_exhausted = true;
             break;
         }
-        int base_op = operation & CANVAS_OP_MASK;
+        int base_op = canvas_plain_operation(operation);
         bool opaque = (base_op == 1 || base_op == 2) && alpha == 255
             && global_alpha == 1.0;
         for (int y = top; y < bottom; y++) {
@@ -1379,6 +1414,50 @@ JSValue js_canvas_raster_rect_batch(JSContext *context,
     return JS_NewInt32(context, work_exhausted ? 2 : 1);
 }
 
+/* [left, top, right, bottom] of the ink of `text` around its origin. */
+static JSValue canvas_text_ink(JSContext *context, const FontFace *face,
+                               const char *text, size_t length,
+                               int pixel_height, bool bold)
+{
+    int box[4] = {INT_MAX, INT_MAX, INT_MIN, INT_MIN};
+    int pen = 0;
+    unsigned previous = 0;
+    for (size_t offset = 0; offset < length;) {
+        unsigned codepoint = 0;
+        size_t used = font_utf8_next(text + offset, length - offset,
+                                     &codepoint);
+        if (used == 0u) break;
+        offset += used;
+        if (previous != 0u)
+            pen += font_kerning(face, previous, codepoint, pixel_height);
+        previous = codepoint;
+        FontGlyph glyph;
+        if (!font_glyph_load(face, codepoint, pixel_height, bold, &glyph))
+            continue;
+        if (glyph.width > 0 && glyph.height > 0) {
+            int left = pen + glyph.x_offset;
+            if (left < box[0]) box[0] = left;
+            if (glyph.y_offset < box[1]) box[1] = glyph.y_offset;
+            if (left + glyph.width > box[2]) box[2] = left + glyph.width;
+            if (glyph.y_offset + glyph.height > box[3])
+                box[3] = glyph.y_offset + glyph.height;
+        }
+        pen += glyph.advance;
+        font_glyph_destroy(face, &glyph);
+    }
+    JSValue result = JS_NewArray(context);
+    for (uint32_t i = 0; i < 4u && !JS_IsException(result); i++) {
+        if (JS_SetPropertyUint32(
+                context, result, i,
+                JS_NewInt32(context, box[0] == INT_MAX ? 0 : box[i])) < 0) {
+            JS_FreeValue(context, result);
+            return JS_EXCEPTION;
+        }
+    }
+    return result;
+}
+
+/* A sixth true argument asks for the ink box instead of the metrics. */
 JSValue js_canvas_measure_text(JSContext *context,
                                JSValueConst this_value,
                                int argc, JSValueConst *argv)
@@ -1393,7 +1472,7 @@ JSValue js_canvas_measure_text(JSContext *context,
     bool bold = script_face == NULL && JS_ToBool(context, argv[3]) > 0;
     bool italic = JS_ToBool(context, argv[4]) > 0;
     if (pixel_height < 1 || pixel_height > TILEFINCH_FONT_RASTER_PIXEL_LIMIT
-        || family < 0 || family > 2) return JS_NULL;
+        || family < 0 || family > FONT_METRIC_SERIF) return JS_NULL;
     size_t length = 0;
     const char *text = JS_ToCStringLen(context, &length, argv[0]);
     if (text == NULL) return JS_EXCEPTION;
@@ -1403,6 +1482,12 @@ JSValue js_canvas_measure_text(JSContext *context,
     if (face == NULL) {
         JS_FreeCString(context, text);
         return JS_NULL;
+    }
+    if (argc > 5 && JS_ToBool(context, argv[5]) > 0) {
+        JSValue ink = canvas_text_ink(context, face, text, length,
+                                      pixel_height, bold);
+        JS_FreeCString(context, text);
+        return ink;
     }
     int width_fixed = font_text_width_fixed(
         face, text, length, pixel_height, bold);
@@ -1433,6 +1518,7 @@ static bool canvas_read_transform_clip(JSContext *context,
                                        JSValueConst transform_value,
                                        JSValueConst clip_value,
                                        double transform[6],
+                                       double spacing[3],
                                        int clip[4], int width, int height,
                                        JSValue *transform_buffer,
                                        JSValue *clip_buffer)
@@ -1453,6 +1539,11 @@ static bool canvas_read_transform_clip(JSContext *context,
             *transform_buffer = JS_UNDEFINED;
             return false;
         }
+    }
+    /* Text adds its letter and word spacing and whether kerning is off. */
+    for (size_t i = 0; spacing != NULL && i < 3u; i++) {
+        spacing[i] = count > 6u + i ? canvas_double_at(bytes, 6u + i) : 0.0;
+        if (!isfinite(spacing[i])) spacing[i] = 0.0;
     }
     bytes = NULL;
     count = 0;
@@ -1484,18 +1575,19 @@ static bool canvas_read_transform_clip(JSContext *context,
     return clip[2] > clip[0] && clip[3] > clip[1];
 }
 
-/* A CanvasPattern's pixels as a raster native reads them. canvas.js samples
-   an origin-clean pattern itself; one that is not origin-clean (or any
-   pattern painted into a tainted canvas) is sampled here. */
+/* A CanvasPattern's pixels as a raster native reads them. */
 typedef struct {
     CanvasSource source;
     uint8_t *copy;
-    double e, f;
+    double matrix[6];
     bool repeat_x, repeat_y;
 } CanvasPatternSource;
 
-/* `params` is a Float64Array [e, f, repeatX, repeatY, sourceWidth,
-   sourceHeight, ...]; values past those six go to `extra`. A null source is
+enum { CANVAS_PATTERN_VALUES = 10 };
+
+/* `params` is a Float64Array: the six values of the matrix from surface to
+   source pixels, repeatX, repeatY, sourceWidth, sourceHeight, ...; values
+   past those go to `extra`. A null source is
    a pattern without pixels (transparent). A source named by a number may
    fill a native target only. Runs no script. */
 static bool canvas_pattern_open(JSContext *context, JSValueConst source_value,
@@ -1511,24 +1603,23 @@ static bool canvas_pattern_open(JSContext *context, JSValueConst source_value,
     JSValue params_buffer = JS_UNDEFINED;
     if (!canvas_typed_bytes(context, params_value, sizeof(double), &bytes,
                             &count, &params_buffer)
-        || count < 6u + extra_count) {
+        || count < CANVAS_PATTERN_VALUES + extra_count) {
         JS_FreeValue(context, params_buffer);
         return false;
     }
-    double values[6];
-    for (size_t i = 0; i < 6u; i++) values[i] = canvas_double_at(bytes, i);
+    double values[CANVAS_PATTERN_VALUES];
+    for (size_t i = 0; i < CANVAS_PATTERN_VALUES; i++)
+        values[i] = canvas_double_at(bytes, i);
     for (size_t i = 0; i < extra_count; i++)
-        extra[i] = canvas_double_at(bytes, 6u + i);
+        extra[i] = canvas_double_at(bytes, CANVAS_PATTERN_VALUES + i);
     JS_FreeValue(context, params_buffer);
     int source_width = 0, source_height = 0;
-    if (!isfinite(values[0]) || !isfinite(values[1])
-        || !canvas_integer(values[4], CANVAS_INTEGER_TRUNCATE, &source_width)
-        || !canvas_integer(values[5], CANVAS_INTEGER_TRUNCATE,
+    if (!canvas_integer(values[8], CANVAS_INTEGER_TRUNCATE, &source_width)
+        || !canvas_integer(values[9], CANVAS_INTEGER_TRUNCATE,
                            &source_height)) return false;
-    pattern->e = values[0];
-    pattern->f = values[1];
-    pattern->repeat_x = values[2] != 0.0;
-    pattern->repeat_y = values[3] != 0.0;
+    memcpy(pattern->matrix, values, sizeof(pattern->matrix));
+    pattern->repeat_x = values[6] != 0.0;
+    pattern->repeat_y = values[7] != 0.0;
     if (JS_IsNull(source_value) || JS_IsUndefined(source_value)) return true;
     if (!canvas_source_pixels(context, source_value, source_width,
                               source_height, &pattern->source)
@@ -1553,8 +1644,16 @@ static void canvas_pattern_close(JSContext *context,
     pattern->copy = NULL;
 }
 
-/* canvas.js's paintColorAt: the source pixel under (x, y) translated by the
-   pattern transform, repeated as asked, else transparent. */
+static void canvas_transform_point(const double transform[6],
+                                   double x, double y,
+                                   double *output_x, double *output_y)
+{
+    *output_x = transform[0] * x + transform[2] * y + transform[4];
+    *output_y = transform[1] * x + transform[3] * y + transform[5];
+}
+
+/* The source pixel under the surface point (x, y), repeated as asked, else
+   transparent. */
 static void canvas_pattern_color(const CanvasPatternSource *pattern,
                                  double x, double y, int output[4])
 {
@@ -1563,7 +1662,10 @@ static void canvas_pattern_color(const CanvasPatternSource *pattern,
     if (source->pixels == NULL || source->width <= 0 || source->height <= 0)
         return;
     double width = source->width, height = source->height;
-    double px = floor(x - pattern->e), py = floor(y - pattern->f);
+    double px, py;
+    canvas_transform_point(pattern->matrix, x, y, &px, &py);
+    px = floor(px);
+    py = floor(py);
     if (!isfinite(px) || !isfinite(py)) return;
     if (!pattern->repeat_x && (px < 0.0 || px >= width)) return;
     if (!pattern->repeat_y && (py < 0.0 || py >= height)) return;
@@ -1572,14 +1674,6 @@ static void canvas_pattern_color(const CanvasPatternSource *pattern,
     if (!(px >= 0.0 && px < width && py >= 0.0 && py < height)) return;
     size_t at = ((size_t) py * (size_t) source->width + (size_t) px) * 4u;
     for (size_t c = 0; c < 4u; c++) output[c] = source->pixels[at + c];
-}
-
-static void canvas_transform_point(const double transform[6],
-                                   double x, double y,
-                                   double *output_x, double *output_y)
-{
-    *output_x = transform[0] * x + transform[2] * y + transform[4];
-    *output_y = transform[1] * x + transform[3] * y + transform[5];
 }
 
 #ifdef TILEFINCH_EXTENDED_CANVAS
@@ -1604,6 +1698,109 @@ static unsigned canvas_mask_sample(const FontGlyph *glyph, double x, double y)
     return (unsigned)((1 - fy) * upper + fy * lower + 0.5);
 }
 #endif
+
+static bool canvas_gradient_color(const uint8_t *gradient,
+                                  size_t gradient_count,
+                                  double x, double y,
+                                  const int fallback[4], int output[4])
+{
+    memcpy(output, fallback, 4u * sizeof(*output));
+    if (gradient == NULL || gradient_count < 8u) return true;
+    int kind = 0, stop_count = 0;
+    if (!canvas_integer(canvas_double_at(gradient, 0),
+                        CANVAS_INTEGER_TRUNCATE, &kind)
+        || !canvas_integer(canvas_double_at(gradient, 7),
+                           CANVAS_INTEGER_TRUNCATE, &stop_count)) return false;
+    if (kind < 1 || kind > 3 || stop_count < 1
+        || stop_count > 64
+        || 8u + (size_t) stop_count * 5u > gradient_count) return false;
+    size_t matrix = 8u + (size_t) stop_count * 5u;
+    if (gradient_count == matrix + 6u) {
+        double source_x = canvas_double_at(gradient, matrix) * x
+            + canvas_double_at(gradient, matrix + 2u) * y
+            + canvas_double_at(gradient, matrix + 4u);
+        y = canvas_double_at(gradient, matrix + 1u) * x
+            + canvas_double_at(gradient, matrix + 3u) * y
+            + canvas_double_at(gradient, matrix + 5u);
+        x = source_x;
+    }
+    double offset = 0.0;
+    if (kind == 1) {
+        double x0 = canvas_double_at(gradient, 1);
+        double y0 = canvas_double_at(gradient, 2);
+        double dx = canvas_double_at(gradient, 3) - x0;
+        double dy = canvas_double_at(gradient, 4) - y0;
+        double denominator = dx * dx + dy * dy;
+        offset = denominator <= 1e-12 ? 0.0
+            : ((x - x0) * dx + (y - y0) * dy) / denominator;
+    } else if (kind == 2) {
+        double r0 = canvas_double_at(gradient, 3);
+        double x1 = canvas_double_at(gradient, 4);
+        double y1 = canvas_double_at(gradient, 5);
+        double r1 = canvas_double_at(gradient, 6);
+        offset = fabs(r1 - r0) <= 1e-12 ? 0.0
+            : (hypot(x - x1, y - y1) - r0) / (r1 - r0);
+    } else {
+        double start = canvas_double_at(gradient, 1);
+        double x0 = canvas_double_at(gradient, 2);
+        double y0 = canvas_double_at(gradient, 3);
+        offset = fmod((atan2(y - y0, x - x0) - start)
+                      / 6.28318530717958647692, 1.0);
+        if (offset < 0.0) offset += 1.0;
+    }
+    if (offset < 0.0) offset = 0.0;
+    if (offset > 1.0) offset = 1.0;
+    size_t first = 8u;
+    size_t left = first, right = first;
+    for (int i = 0; i < stop_count; i++) {
+        size_t at = first + (size_t) i * 5u;
+        if (canvas_double_at(gradient, at) <= offset) left = at;
+        if (canvas_double_at(gradient, at) >= offset) {
+            right = at;
+            break;
+        }
+        right = at;
+    }
+    double left_offset = canvas_double_at(gradient, left);
+    double right_offset = canvas_double_at(gradient, right);
+    double ratio = right_offset > left_offset
+        ? (offset - left_offset) / (right_offset - left_offset) : 0.0;
+    for (size_t channel = 0; channel < 4u; channel++) {
+        double a = canvas_double_at(gradient, left + 1u + channel);
+        double b = canvas_double_at(gradient, right + 1u + channel);
+        if (!canvas_integer(a + (b - a) * ratio,
+                            CANVAS_INTEGER_NEAREST, &output[channel])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* What a path is painted with: a pattern, a gradient or one color. */
+typedef struct {
+    const CanvasPatternSource *pattern;
+    const uint8_t *gradient;
+    size_t gradient_count;
+    int color[4];
+} CanvasPaint;
+
+static bool canvas_paint_color(const CanvasPaint *paint, int x, int y,
+                               int output[4])
+{
+    if (paint->pattern == NULL)
+        return canvas_gradient_color(paint->gradient, paint->gradient_count,
+                                     x + 0.5, y + 0.5, paint->color, output);
+    canvas_pattern_color(paint->pattern, x + 0.5, y + 0.5, output);
+    return true;
+}
+
+static void canvas_text_paint_close(JSContext *context,
+                                    CanvasPatternSource *pattern,
+                                    JSValue gradient_buffer)
+{
+    canvas_pattern_close(context, pattern);
+    JS_FreeValue(context, gradient_buffer);
+}
 
 static JSValue canvas_raster_text_with_work(
     JSContext *context, JSValueConst this_value,
@@ -1637,7 +1834,7 @@ static JSValue canvas_raster_text_with_work(
     size_t required = 0;
     if (!canvas_context_dimensions(context, width, height, &required)
         || pixel_height < 1 || pixel_height > TILEFINCH_FONT_RASTER_PIXEL_LIMIT
-        || family < 0 || family > 2 || !isfinite(x) || !isfinite(baseline)
+        || family < 0 || family > FONT_METRIC_SERIF || !isfinite(x) || !isfinite(baseline)
         || !isfinite(horizontal_scale) || horizontal_scale <= 0.0
         || horizontal_scale > 1.0
         || red < 0 || red > 255 || green < 0 || green > 255
@@ -1666,33 +1863,38 @@ static JSValue canvas_raster_text_with_work(
         if (JS_IsException(pixel_buffer)) return pixel_buffer;
         return JS_FALSE;
     }
-    if (argc >= 24) {
-        /* Text filled with a pattern canvas.js may not sample: the colour is
-           the pattern's pixel at the given point, as canvas.js samples a
-           clean one, read here so it never reaches script. */
-        CanvasPatternSource pattern;
-        double at[2] = {0.0, 0.0};
-        if (!canvas_pattern_open(context, argv[22], argv[23], pixels, native,
-                                 &pattern, at, 2u)) {
+    /* Text painted with a pattern (its pixels and parameters) or, without
+       parameters, a gradient. */
+    CanvasPaint paint = {.color = {red, green, blue, alpha}};
+    CanvasPatternSource pattern = {0};
+    JSValue gradient_buffer = JS_UNDEFINED;
+    const bool painted = argc >= 24;
+    if (painted) {
+        bool read;
+        if (JS_IsNull(argv[23])) {
+            read = canvas_typed_bytes(
+                context, argv[22], sizeof(double), &paint.gradient,
+                &paint.gradient_count, &gradient_buffer);
+        } else {
+            read = canvas_pattern_open(context, argv[22], argv[23], pixels,
+                                       native, &pattern, NULL, 0u);
+            paint.pattern = &pattern;
+        }
+        if (!read) {
             JS_FreeCString(context, text);
+            JS_FreeValue(context, gradient_buffer);
             JS_FreeValue(context, pixel_buffer);
             return JS_FALSE;
         }
-        int color[4];
-        canvas_pattern_color(&pattern, at[0], at[1], color);
-        canvas_pattern_close(context, &pattern);
-        red = color[0];
-        green = color[1];
-        blue = color[2];
-        alpha = color[3];
     }
-    double transform[6];
+    double transform[6], spacing[3];
     int clip[4] = {0};
     JSValue transform_buffer = JS_UNDEFINED, clip_buffer = JS_UNDEFINED;
     if (!canvas_read_transform_clip(
-            context, argv[18], argv[19], transform, clip, width, height,
+            context, argv[18], argv[19], transform, spacing, clip, width, height,
             &transform_buffer, &clip_buffer)) {
         JS_FreeCString(context, text);
+        canvas_text_paint_close(context, &pattern, gradient_buffer);
         JS_FreeValue(context, pixel_buffer);
         if (JS_IsException(transform_buffer)) return transform_buffer;
         if (JS_IsException(clip_buffer)) return clip_buffer;
@@ -1709,6 +1911,7 @@ static JSValue canvas_raster_text_with_work(
         JS_FreeValue(context, clip_path_buffer);
         JS_FreeValue(context, clip_buffer);
         JS_FreeValue(context, transform_buffer);
+        canvas_text_paint_close(context, &pattern, gradient_buffer);
         JS_FreeValue(context, pixel_buffer);
         return JS_FALSE;
     }
@@ -1716,6 +1919,7 @@ static JSValue canvas_raster_text_with_work(
     unsigned previous = 0;
     size_t offset = 0, glyph_count = 0;
     int stroke_radius = 0;
+    /* The neighborhood of every pixel is searched, so text keeps a bound. */
     if (stroke && !canvas_integer(
             fmax(1.0, fmin(16.0, line_width)) / 2.0,
             CANVAS_INTEGER_CEIL, &stroke_radius)) {
@@ -1723,6 +1927,7 @@ static JSValue canvas_raster_text_with_work(
         JS_FreeValue(context, clip_path_buffer);
         JS_FreeValue(context, clip_buffer);
         JS_FreeValue(context, transform_buffer);
+        canvas_text_paint_close(context, &pattern, gradient_buffer);
         JS_FreeValue(context, pixel_buffer);
         return JS_FALSE;
     }
@@ -1737,6 +1942,7 @@ static JSValue canvas_raster_text_with_work(
         JS_FreeValue(context, clip_path_buffer);
         JS_FreeValue(context, clip_buffer);
         JS_FreeValue(context, transform_buffer);
+        canvas_text_paint_close(context, &pattern, gradient_buffer);
         JS_FreeValue(context, pixel_buffer);
         return JS_FALSE;
     }
@@ -1758,7 +1964,7 @@ static JSValue canvas_raster_text_with_work(
         || (clip_path_count == 1u && canvas_double_at(clip_paths, 0u) == 0.0);
     const bool axis_fill = !stroke && no_path_clip
         && transform[1] == 0.0 && transform[2] == 0.0;
-    const bool coverage_alpha = operation == 1 && alpha > 0
+    const bool coverage_alpha = !painted && operation == 1 && alpha > 0
         && global_alpha == 1.0;
     while (offset < text_length && glyph_count++ < 256u) {
         unsigned codepoint = 0;
@@ -1766,7 +1972,7 @@ static JSValue canvas_raster_text_with_work(
                                      &codepoint);
         if (used == 0u) break;
         offset += used;
-        if (previous != 0u)
+        if (previous != 0u && spacing[2] == 0.0)
             pen += font_kerning(face, previous, codepoint, pixel_height);
         FontGlyph glyph;
         if (!font_glyph_load(face, codepoint, pixel_height, bold, &glyph)) {
@@ -1926,12 +2132,16 @@ static JSValue canvas_raster_text_with_work(
                 }
                 if (touched != NULL)
                     touched[at / 32u] |= (uint8_t) (1u << ((at / 4u) & 7u));
-                canvas_blend_pixel(pixels, at, red, green, blue, alpha,
-                                   global_alpha, operation,
+                int color[4] = {red, green, blue, alpha};
+                if (painted && !canvas_paint_color(&paint, px, py, color))
+                    continue;
+                canvas_blend_pixel(pixels, at, color[0], color[1], color[2],
+                                   color[3], global_alpha, operation,
                                    (double) coverage / 255.0);
             }
         }
-        pen += glyph.advance;
+        pen += glyph.advance + spacing[0];
+        if (codepoint == ' ' || codepoint == 0xa0u) pen += spacing[1];
         previous = codepoint;
         font_glyph_destroy(face, &glyph);
     }
@@ -1957,6 +2167,7 @@ canvas_text_finished:
     JS_FreeValue(context, clip_path_buffer);
     JS_FreeValue(context, clip_buffer);
     JS_FreeValue(context, transform_buffer);
+    canvas_text_paint_close(context, &pattern, gradient_buffer);
     JS_FreeValue(context, pixel_buffer);
     /* Work exhaustion is a bounded compatibility degradation, not a signal
        to replay the same expensive command through the JavaScript fallback. */
@@ -2049,83 +2260,6 @@ static bool canvas_point_in_triangle(double x, double y,
         || (ab <= 0.0 && bc <= 0.0 && ca <= 0.0);
 }
 
-static bool canvas_gradient_color(const uint8_t *gradient,
-                                  size_t gradient_count,
-                                  double x, double y,
-                                  const int fallback[4], int output[4])
-{
-    memcpy(output, fallback, 4u * sizeof(*output));
-    if (gradient == NULL || gradient_count < 8u) return true;
-    int kind = 0, stop_count = 0;
-    if (!canvas_integer(canvas_double_at(gradient, 0),
-                        CANVAS_INTEGER_TRUNCATE, &kind)
-        || !canvas_integer(canvas_double_at(gradient, 7),
-                           CANVAS_INTEGER_TRUNCATE, &stop_count)) return false;
-    if (kind < 1 || kind > 3 || stop_count < 1
-        || stop_count > 16
-        || 8u + (size_t) stop_count * 5u > gradient_count) return false;
-    size_t matrix = 8u + (size_t) stop_count * 5u;
-    if (gradient_count == matrix + 6u) {
-        double source_x = canvas_double_at(gradient, matrix) * x
-            + canvas_double_at(gradient, matrix + 2u) * y
-            + canvas_double_at(gradient, matrix + 4u);
-        y = canvas_double_at(gradient, matrix + 1u) * x
-            + canvas_double_at(gradient, matrix + 3u) * y
-            + canvas_double_at(gradient, matrix + 5u);
-        x = source_x;
-    }
-    double offset = 0.0;
-    if (kind == 1) {
-        double x0 = canvas_double_at(gradient, 1);
-        double y0 = canvas_double_at(gradient, 2);
-        double dx = canvas_double_at(gradient, 3) - x0;
-        double dy = canvas_double_at(gradient, 4) - y0;
-        double denominator = dx * dx + dy * dy;
-        offset = denominator <= 1e-12 ? 0.0
-            : ((x - x0) * dx + (y - y0) * dy) / denominator;
-    } else if (kind == 2) {
-        double r0 = canvas_double_at(gradient, 3);
-        double x1 = canvas_double_at(gradient, 4);
-        double y1 = canvas_double_at(gradient, 5);
-        double r1 = canvas_double_at(gradient, 6);
-        offset = fabs(r1 - r0) <= 1e-12 ? 0.0
-            : (hypot(x - x1, y - y1) - r0) / (r1 - r0);
-    } else {
-        double start = canvas_double_at(gradient, 1);
-        double x0 = canvas_double_at(gradient, 2);
-        double y0 = canvas_double_at(gradient, 3);
-        offset = fmod((atan2(y - y0, x - x0) - start)
-                      / 6.28318530717958647692, 1.0);
-        if (offset < 0.0) offset += 1.0;
-    }
-    if (offset < 0.0) offset = 0.0;
-    if (offset > 1.0) offset = 1.0;
-    size_t first = 8u;
-    size_t left = first, right = first;
-    for (int i = 0; i < stop_count; i++) {
-        size_t at = first + (size_t) i * 5u;
-        if (canvas_double_at(gradient, at) <= offset) left = at;
-        if (canvas_double_at(gradient, at) >= offset) {
-            right = at;
-            break;
-        }
-        right = at;
-    }
-    double left_offset = canvas_double_at(gradient, left);
-    double right_offset = canvas_double_at(gradient, right);
-    double ratio = right_offset > left_offset
-        ? (offset - left_offset) / (right_offset - left_offset) : 0.0;
-    for (size_t channel = 0; channel < 4u; channel++) {
-        double a = canvas_double_at(gradient, left + 1u + channel);
-        double b = canvas_double_at(gradient, right + 1u + channel);
-        if (!canvas_integer(a + (b - a) * ratio,
-                            CANVAS_INTEGER_NEAREST, &output[channel])) {
-            return false;
-        }
-    }
-    return true;
-}
-
 typedef struct {
     double x;
     int winding;
@@ -2192,8 +2326,7 @@ static bool canvas_raster_path_fill(
     int left, int top, int right, int bottom,
     const uint8_t *points, size_t point_count, bool even_odd,
     const uint8_t *clip_paths, size_t clip_path_count,
-    const uint8_t *gradient, size_t gradient_count,
-    const int fallback[4], double global_alpha, int operation,
+    const CanvasPaint *paint, double global_alpha, int operation,
     size_t *work_remaining, bool *clipped_out)
 {
     size_t span = (size_t) (right - left);
@@ -2209,13 +2342,11 @@ static bool canvas_raster_path_fill(
     }
     static const double sample[2] = {0.25, 0.75};
     bool valid = true, work_exhausted = false;
-    /* The scan converter walks and sorts edges per scanline, not per
-       pixel. Budget both subrows and up to ten sort levels (1024 points).
-       Keep the small profile's original conservative accounting. */
-    bool expanded = canvas_expanded_paths(context);
-    size_t sample_cost = (expanded ? 0 : point_count) + clip_path_count / 2u + 1u;
+    /* The scan converter walks the edges once per subrow, not per pixel,
+       and sorts the few that cross it. */
+    size_t sample_cost = clip_path_count / 2u + 1u;
     for (int y = top; y < bottom && valid && !work_exhausted; y++) {
-        if (expanded && !canvas_work_take(work_remaining, 24u * point_count)) {
+        if (!canvas_work_take(work_remaining, 2u * point_count)) {
             work_exhausted = true;
             break;
         }
@@ -2226,6 +2357,12 @@ static bool canvas_raster_path_fill(
                 points, point_count, py, crossings, point_count);
             if (count > point_count) {
                 valid = false;
+                break;
+            }
+            size_t levels = 1;
+            while ((count >> levels) != 0) levels++;
+            if (!canvas_work_take(work_remaining, count * levels)) {
+                work_exhausted = true;
                 break;
             }
             size_t crossing = 0;
@@ -2280,9 +2417,7 @@ static bool canvas_raster_path_fill(
                 continue;
             }
             int color[4];
-            if (!canvas_gradient_color(
-                    gradient, gradient_count, x + 0.5, y + 0.5,
-                    fallback, color)) {
+            if (!canvas_paint_color(paint, x, y, color)) {
                 valid = false;
                 break;
             }
@@ -2303,7 +2438,7 @@ typedef struct {
 } CanvasStrokeJoin;
 
 /* The normals and miter tip depend only on the vertex, not on which
-   coverage sample tests it. A rejected join still pays its work quota. */
+   coverage sample tests it. */
 static bool canvas_prepare_join(CanvasStrokeJoin *join, double x0, double y0,
     double px, double py, double x2, double y2,
     double radius, int line_join, double miter_limit)
@@ -2349,7 +2484,7 @@ static bool canvas_raster_path_stroke(
     const uint8_t *dash, size_t dash_count, double dash_offset,
     int line_cap, int line_join, double miter_limit,
     const uint8_t *clip_paths, size_t clip_path_count,
-    const int color[4], double global_alpha, int operation,
+    const CanvasPaint *paint, double global_alpha, int operation,
     size_t *work_remaining, bool *clipped_out)
 {
     size_t span = (size_t) (right - left);
@@ -2476,17 +2611,22 @@ static bool canvas_raster_path_stroke(
             double py = canvas_double_at(points, i * 2u + 1u);
             double x2 = canvas_double_at(points, (i + 1u) * 2u);
             double y2 = canvas_double_at(points, (i + 1u) * 2u + 1u);
-            double extent = radius * (line_join == 0
-                ? miter_limit : 1.0) + 1.0;
+            CanvasStrokeJoin join;
+            if (!canvas_prepare_join(&join, x0, y0, px, py, x2, y2, radius,
+                                     line_join, miter_limit)) continue;
+            /* The join lies within the radius of its corner, except for a
+               miter's tip. */
+            bool tip = line_join == 0 && join.miter;
+            double reach = radius + 1.0;
             int join_left = 0, join_top = 0, join_right = 0, join_bottom = 0;
-            if (!canvas_integer(px - extent, CANVAS_INTEGER_FLOOR,
-                                &join_left)
-                || !canvas_integer(py - extent, CANVAS_INTEGER_FLOOR,
-                                   &join_top)
-                || !canvas_integer(px + extent, CANVAS_INTEGER_CEIL,
-                                   &join_right)
-                || !canvas_integer(py + extent, CANVAS_INTEGER_CEIL,
-                                   &join_bottom)) {
+            if (!canvas_integer(fmin(px - reach, tip ? join.mx - 1.0 : px),
+                                CANVAS_INTEGER_FLOOR, &join_left)
+                || !canvas_integer(fmin(py - reach, tip ? join.my - 1.0 : py),
+                                   CANVAS_INTEGER_FLOOR, &join_top)
+                || !canvas_integer(fmax(px + reach, tip ? join.mx + 1.0 : px),
+                                   CANVAS_INTEGER_CEIL, &join_right)
+                || !canvas_integer(fmax(py + reach, tip ? join.my + 1.0 : py),
+                                   CANVAS_INTEGER_CEIL, &join_bottom)) {
                 js_free(context, coverage);
                 return false;
             }
@@ -2494,9 +2634,6 @@ static bool canvas_raster_path_stroke(
             if (join_top < top) join_top = top;
             if (join_right > right) join_right = right;
             if (join_bottom > bottom) join_bottom = bottom;
-            CanvasStrokeJoin join;
-            bool valid_join = canvas_prepare_join(&join, x0, y0, px, py,
-                                                  x2, y2, radius, line_join, miter_limit);
             for (int y = join_top;
                  y < join_bottom && !work_exhausted; y++) {
                 for (int x = join_left;
@@ -2514,7 +2651,7 @@ static bool canvas_raster_path_stroke(
                             if ((coverage[mask_at] & bit) != 0u) continue;
                             double sample_x = x + sample[sx];
                             double sample_y = y + sample[sy];
-                            if (valid_join && canvas_stroke_join_contains(
+                            if (canvas_stroke_join_contains(
                                     &join, sample_x, sample_y, px, py, radius, line_join)
                                 && canvas_clip_stack_contains(
                                     clip_paths, clip_path_count,
@@ -2546,6 +2683,8 @@ static bool canvas_raster_path_stroke(
                 }
                 continue;
             }
+            int color[4];
+            if (!canvas_paint_color(paint, x, y, color)) continue;
             canvas_blend_pixel(pixels, at, color[0], color[1], color[2],
                                color[3], global_alpha, operation,
                                (double) covered / 4.0);
@@ -2622,7 +2761,7 @@ static JSValue canvas_raster_path_with_work(
             context, argv[20], sizeof(double), &clip_paths,
             &clip_path_count, &clip_path_buffer);
     if (!arrays_ok || coordinate_count < 4u || (coordinate_count & 1u)
-        || coordinate_count > 2048u || dash_count > 32u || clip_count < 4u
+        || coordinate_count > 65536u || dash_count > 32u || clip_count < 4u
         || clip_path_count > 8201u) {
         JS_FreeValue(context, clip_path_buffer);
         JS_FreeValue(context, gradient_buffer);
@@ -2657,7 +2796,8 @@ static JSValue canvas_raster_path_with_work(
     if (clip[1] < 0) clip[1] = 0;
     if (clip[2] > width) clip[2] = width;
     if (clip[3] > height) clip[3] = height;
-    double radius = fill ? 1.0 : fmax(0.5, fmin(16.0, line_width) / 2.0);
+    double radius = fill ? 1.0
+        : fmax(0.5, fmin(CANVAS_LINE_WIDTH_LIMIT, line_width) / 2.0);
     double extent = !fill && line_join == 0
         ? radius * miter_limit : radius;
     int left = 0, top = 0, right = 0, bottom = 0;
@@ -2679,9 +2819,7 @@ static JSValue canvas_raster_path_with_work(
     }
     size_t area = right > left && bottom > top
         ? (size_t) (right - left) * (size_t) (bottom - top) : 0u;
-    if (!bounds_ok || finite_points < 2u || area == 0u
-        || (!canvas_expanded_paths(context) && finite_points > 0u
-            && area > (8u * 1024u * 1024u) / finite_points)) {
+    if (!bounds_ok || finite_points < 2u || area == 0u) {
         JS_FreeValue(context, clip_path_buffer);
         JS_FreeValue(context, gradient_buffer);
         JS_FreeValue(context, clip_buffer);
@@ -2690,30 +2828,30 @@ static JSValue canvas_raster_path_with_work(
         JS_FreeValue(context, pixel_buffer);
         return JS_FALSE;
     }
-    int fallback[4] = {red, green, blue, alpha};
-    if (fill) {
-        bool clipped = false;
-        bool rendered = canvas_raster_path_fill(
-            context, pixels, width, left, top, right, bottom,
-            points, point_count, even_odd, clip_paths, clip_path_count,
-            gradient, gradient_count, fallback, global_alpha, operation,
-            work_remaining, &clipped);
-        JS_FreeValue(context, clip_path_buffer);
-        JS_FreeValue(context, gradient_buffer);
-        JS_FreeValue(context, clip_buffer);
-        JS_FreeValue(context, dash_buffer);
-        JS_FreeValue(context, point_buffer);
-        JS_FreeValue(context, pixel_buffer);
-        if (clipped_out != NULL) *clipped_out = clipped;
-        if (!rendered) return JS_FALSE;
-        return JS_NewInt32(context, clipped ? 2 : 1);
+    CanvasPaint paint = {
+        .gradient = gradient, .gradient_count = gradient_count,
+        .color = {red, green, blue, alpha}
+    };
+    CanvasPatternSource pattern;
+    bool clipped = false, rendered = true;
+    if (argc >= 23) {
+        rendered = canvas_pattern_open(context, argv[21], argv[22], pixels,
+                                       native, &pattern, NULL, 0u);
+        if (rendered) paint.pattern = &pattern;
     }
-    bool clipped = false;
-    bool rendered = canvas_raster_path_stroke(
-        context, pixels, width, left, top, right, bottom,
-        points, point_count, radius, dash, dash_count, dash_offset,
-        line_cap, line_join, miter_limit, clip_paths, clip_path_count,
-        fallback, global_alpha, operation, work_remaining, &clipped);
+    if (rendered)
+        rendered = fill
+            ? canvas_raster_path_fill(
+                  context, pixels, width, left, top, right, bottom,
+                  points, point_count, even_odd, clip_paths, clip_path_count,
+                  &paint, global_alpha, operation, work_remaining, &clipped)
+            : canvas_raster_path_stroke(
+                  context, pixels, width, left, top, right, bottom,
+                  points, point_count, radius, dash, dash_count, dash_offset,
+                  line_cap, line_join, miter_limit, clip_paths,
+                  clip_path_count, &paint, global_alpha, operation,
+                  work_remaining, &clipped);
+    if (paint.pattern != NULL) canvas_pattern_close(context, &pattern);
     JS_FreeValue(context, clip_path_buffer);
     JS_FreeValue(context, gradient_buffer);
     JS_FreeValue(context, clip_buffer);
@@ -2771,10 +2909,11 @@ JSValue js_canvas_raster_paint_batch(JSContext *context,
             return JS_EXCEPTION;
         }
         JS_FreeValue(context, kind_value);
-        /* Kind 2 is text whose colour comes from a pattern (two more
-           payload values: the source and its parameters). */
+        /* Kinds 2 and 3 are text and a path painted with a pattern (two
+           more payload values: the source and its parameters). */
+        const bool path = kind == 0 || kind == 3;
         int payload_count = kind == 0 ? 18 : kind == 1 ? 19
-            : kind == 2 ? 21 : 0;
+            : kind == 2 ? 21 : kind == 3 ? 20 : 0;
         JSValue call_args[24];
         call_args[0] = argv[0];
         call_args[1] = argv[1];
@@ -2789,10 +2928,10 @@ JSValue js_canvas_raster_paint_batch(JSContext *context,
         JSValue result = JS_FALSE;
         bool command_clipped = false;
         if (payload_ok) {
-            result = kind == 0
+            result = path
                 ? canvas_raster_path_with_work(
-                      context, JS_UNDEFINED, 21, call_args, &work_remaining,
-                      &command_clipped)
+                      context, JS_UNDEFINED, payload_count + 3, call_args,
+                      &work_remaining, &command_clipped)
                 : canvas_raster_text_with_work(
                       context, JS_UNDEFINED, payload_count + 3, call_args,
                       &work_remaining, &command_clipped);
@@ -3366,7 +3505,7 @@ static JSValue canvas_raster_image(JSContext *context, int argc,
     JSValue clip_path_buffer = JS_UNDEFINED;
     bool rendered = false, clipped = false;
     if (canvas_read_transform_clip(
-            context, argv[17], argv[18], transform, clip, width, height,
+            context, argv[17], argv[18], transform, NULL, clip, width, height,
             &transform_buffer, &clip_buffer)
         && canvas_typed_bytes(
             context, argv[19], sizeof(double), &clip_paths,
@@ -3591,124 +3730,4 @@ JSValue js_canvas_raster_image_batch(JSContext *context,
     JS_FreeValue(context, target_buffer);
     if (!rendered) return JS_FALSE;
     return JS_NewInt32(context, clipped ? 2 : 1);
-}
-
-/* Bootstrap-only: fill a path with a CanvasPattern into a tainted canvas's
-   native store, pixel for pixel as canvas.js fills a clean canvas (a pixel
-   is painted when its centre is inside the path and the clip, with the
-   pattern pixel under that centre). Arguments: target, width, height,
-   points (Float64Array, NaN between subpaths), evenOdd, globalAlpha,
-   operation, clipRect (Float64Array [left, top, right, bottom]), clip paths
-   (serializedClips), pattern source (script buffer, number, or null) and
-   pattern parameters (see canvas_pattern_open). */
-JSValue js_canvas_raster_pattern(JSContext *context, JSValueConst this_value,
-                                 int argc, JSValueConst *argv)
-{
-    (void) this_value;
-    int32_t width = 0, height = 0, operation = 0;
-    double global_alpha = 0.0;
-    if (argc < 11 || JS_ToInt32(context, &width, argv[1]) < 0
-        || JS_ToInt32(context, &height, argv[2]) < 0
-        || JS_ToFloat64(context, &global_alpha, argv[5]) < 0
-        || JS_ToInt32(context, &operation, argv[6]) < 0) return JS_EXCEPTION;
-    size_t required = 0;
-    if (!canvas_context_dimensions(context, width, height, &required)
-        || global_alpha < 0.0 || global_alpha > 1.0
-        || !canvas_operation_valid(operation, 1)) return JS_FALSE;
-    bool even_odd = JS_ToBool(context, argv[4]) > 0;
-    /* Nothing below runs script. */
-    const uint8_t *points = NULL, *clip_bytes = NULL, *clip_paths = NULL;
-    size_t coordinate_count = 0, clip_count = 0, clip_path_count = 0;
-    JSValue point_buffer = JS_UNDEFINED, clip_buffer = JS_UNDEFINED;
-    JSValue clip_path_buffer = JS_UNDEFINED, pixel_buffer = JS_UNDEFINED;
-    uint8_t *pixels = NULL;
-    bool native = false, opened = false, rendered = false;
-    bool work_exhausted = false;
-    CanvasPatternSource pattern;
-    if (canvas_typed_bytes(context, argv[3], sizeof(double), &points,
-                           &coordinate_count, &point_buffer)
-        && canvas_typed_bytes(context, argv[7], sizeof(double), &clip_bytes,
-                              &clip_count, &clip_buffer)
-        && canvas_typed_bytes(context, argv[8], sizeof(double), &clip_paths,
-                              &clip_path_count, &clip_path_buffer)
-        && coordinate_count >= 4u && (coordinate_count & 1u) == 0u
-        && coordinate_count <= 2048u && clip_count >= 4u
-        && clip_path_count <= 8201u
-        && canvas_mutable_pixels(context, argv[0], width, height, required,
-                                 &pixels, &pixel_buffer, &native)) {
-        opened = canvas_pattern_open(context, argv[9], argv[10], pixels,
-                                     native, &pattern, NULL, 0u);
-    }
-    if (opened) {
-        size_t point_count = coordinate_count / 2u;
-        /* canvas.js's bounds: the floor/ceil extent of the points, within
-           the clip rectangle (and here also the surface). */
-        double left = width, top = height, right = 0.0, bottom = 0.0;
-        for (size_t i = 0; i < point_count; i++) {
-            double x = canvas_double_at(points, i * 2u);
-            double y = canvas_double_at(points, i * 2u + 1u);
-            if (!isfinite(x) || !isfinite(y)) continue;
-            left = fmin(left, floor(x));
-            top = fmin(top, floor(y));
-            right = fmax(right, ceil(x));
-            bottom = fmax(bottom, ceil(y));
-        }
-        double clip_rect[4];
-        for (size_t i = 0; i < 4u; i++)
-            clip_rect[i] = canvas_double_at(clip_bytes, i);
-        left = fmax(fmax(left, clip_rect[0]), 0.0);
-        top = fmax(fmax(top, clip_rect[1]), 0.0);
-        right = fmin(fmin(right, clip_rect[2]), (double) width);
-        bottom = fmin(fmin(bottom, clip_rect[3]), (double) height);
-        const bool full_clip = (operation & CANVAS_OP_FULL_CLIP) != 0;
-        if (full_clip) {
-            left = fmax(clip_rect[0], 0.0);
-            top = fmax(clip_rect[1], 0.0);
-            right = fmin(clip_rect[2], (double) width);
-            bottom = fmin(clip_rect[3], (double) height);
-        }
-        int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-        rendered = !(left < right && top < bottom)
-            || (canvas_integer(left, CANVAS_INTEGER_CEIL, &x0)
-                && canvas_integer(top, CANVAS_INTEGER_CEIL, &y0)
-                && canvas_integer(right, CANVAS_INTEGER_CEIL, &x1)
-                && canvas_integer(bottom, CANVAS_INTEGER_CEIL, &y1));
-        size_t work_remaining = CANVAS_RASTER_WORK_LIMIT;
-        size_t sample_cost = point_count + clip_path_count / 2u + 1u;
-        for (int y = y0; rendered && y < y1 && !work_exhausted; y++) {
-            for (int x = x0; x < x1; x++) {
-                if (!canvas_work_take(&work_remaining, sample_cost)) {
-                    work_exhausted = true;
-                    break;
-                }
-                if (!canvas_clip_stack_contains(
-                        clip_paths, clip_path_count, x + 0.5, y + 0.5))
-                    continue;
-                size_t at = ((size_t) y * (size_t) width + (size_t) x) * 4u;
-                if (!canvas_path_inside(points, point_count, x + 0.5,
-                                        y + 0.5, even_odd)) {
-                    if (full_clip) canvas_zero_pixel(pixels + at, operation);
-                    continue;
-                }
-                int color[4];
-                canvas_pattern_color(&pattern, x + 0.5, y + 0.5, color);
-                /* canvas.js leaves the pixel alone for an invisible
-                   source-over colour. */
-                if (operation == 1
-                    && ((double) color[3] / 255.0) * global_alpha <= 0.0)
-                    continue;
-                canvas_blend_pixel(
-                    pixels, at,
-                    color[0], color[1], color[2], color[3], global_alpha,
-                    operation, 1.0);
-            }
-        }
-        canvas_pattern_close(context, &pattern);
-    }
-    JS_FreeValue(context, pixel_buffer);
-    JS_FreeValue(context, clip_path_buffer);
-    JS_FreeValue(context, clip_buffer);
-    JS_FreeValue(context, point_buffer);
-    if (!rendered) return JS_FALSE;
-    return JS_NewInt32(context, work_exhausted ? 2 : 1);
 }

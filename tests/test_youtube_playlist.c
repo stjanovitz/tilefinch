@@ -88,11 +88,53 @@ static int test_no_progress_queue(Budget *budget, BrowserSession *session,
     return 0;
 }
 
+/* More rows than the synchronous builder's pump budget. The first slice
+   needs one lookahead row, but ownership and title still come from the
+   end of the response. Unavailable entries advance only the row cursor. */
+static int test_long_playlist_first_slice(Budget *budget, const char *url)
+{
+    static const char head[] =
+        "<script>var ytInitialData={\"contents\":{\"playlistVideoListRenderer\":{"
+        "\"playlistId\":\"PLfixture\",\"contents\":["
+        "{\"playlistVideoRenderer\":{\"videoId\":\"PRIVATE0001\",\"isPlayable\":false}}";
+    static const char row[] = ",{\"playlistVideoRenderer\":{\"videoId\":\"TFTEST00001\"}}";
+    static const char tail[] =
+        "],\"isEditable\":true}},\"metadata\":{\"playlistMetadataRenderer\":"
+        "{\"title\":\"Long playlist\"}}};</script>";
+    const size_t repeats = 4096;
+    size_t length = sizeof(head) - 1 + repeats * (sizeof(row) - 1) + sizeof(tail) - 1;
+    size_t before = budget->current;
+    char *source = budget_malloc(budget, length + 1);
+    CHECK(source);
+    char *out = source;
+    memcpy(out, head, sizeof(head) - 1);
+    out += sizeof(head) - 1;
+    for (size_t i = 0; i < repeats; i++) {
+        memcpy(out, row, sizeof(row) - 1);
+        out += sizeof(row) - 1;
+    }
+    memcpy(out, tail, sizeof(tail));
+
+    YoutubeLiteDocument document = {0};
+    char error[128];
+    CHECK(youtube_lite_build_document(budget, url, source, length, &document, error, sizeof(error)));
+    CHECK(document.playlist && document.result_count == 12u && document.playlist->count == 11u);
+    CHECK(!strcmp(document.playlist->entries[0].video_id, "TFTEST00001"));
+    CHECK(strstr(document.html, "<h1>Long playlist</h1>")
+        && strstr(document.html, "data-yt-target=\"PLfixture\" data-yt-video=\"PRIVATE0001\""));
+    CHECK(strstr(document.playlist->next_url, "tilefinch_offset=11&tilefinch_row=12"));
+    youtube_lite_document_destroy(&document);
+    budget_free(budget, source);
+    CHECK(budget->current == before);
+    return 0;
+}
+
 int main(void)
 {
     Budget budget; budget_init(&budget, 8u * 1024u * 1024u);
     BrowserSession session; CHECK(browser_session_init(&session, &budget, 256u * 1024u));
     const char *url = "https://www.youtube.com/playlist?list=PLfixture";
+    CHECK(test_long_playlist_first_slice(&budget, url) == 0);
     CHECK(test_no_progress_queue(&budget, &session, url, true) == 0);
     CHECK(test_no_progress_queue(&budget, &session, url, false) == 0);
     size_t before_queue = budget.current;

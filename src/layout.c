@@ -4,6 +4,7 @@
 #include "tilefinch/work_vector.h"
 
 #include "layout_internal.h"
+#include "layout_block_internal.h"
 #include "layout_probes.h"
 #include "style_cache_internal.h"
 #include "tilefinch_compiler.h"
@@ -15,6 +16,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+
+extern inline void layout_note_preview_cut(LayoutContext *context, bool inexact);
 
 static uint64_t layout_performance_now_us(void)
 {
@@ -125,7 +128,12 @@ static TILEFINCH_OUT_OF_LINE void layout_place_generated_image(
     if (context->reuse != NULL) context->reuse->pictures_as_content = true;
     const ImageResource *image = images_find_background_source(
         context->images, node, source, pseudo);
-    if (!image_resource_available(image)) return;
+    if (!image_resource_available(image)) {
+        /* Without a size there may be nothing to paint that would say so. */
+        layout_note_unresolved_external_visual(
+            context, node, source, IMAGE_PRIORITY_KIND_BACKGROUND, pseudo);
+        return;
+    }
     int width = image_resource_intrinsic_width(image);
     int height = image_resource_intrinsic_height(image);
     if (width <= 0 || height <= 0 || width > UINT16_MAX
@@ -196,7 +204,8 @@ ComputedStyle layout_style_for_pseudo(
     const ComputedStyle *parent)
 {
     context->pseudo_resolutions++;
-    if (!style_pseudo_may_generate(context->sheet, pseudo)) {
+    if (!style_pseudo_may_generate(context->sheet, pseudo)
+        && !style_pseudo_quotes(node, pseudo)) {
         context->pseudo_absence_hits++;
         return (ComputedStyle) {0};
     }
@@ -225,7 +234,8 @@ ComputedStyle layout_style_for_pseudo(
     LayoutContext *context, lxb_dom_node_t *node, PseudoElement pseudo,
     const ComputedStyle *parent)
 {
-    if (!style_pseudo_may_generate(context->sheet, pseudo)
+    if ((!style_pseudo_may_generate(context->sheet, pseudo)
+         && !style_pseudo_quotes(node, pseudo))
         || layout_reuse_pseudo_absent(context->reuse, context->sheet, node,
                                       pseudo, parent))
         return (ComputedStyle) {0};
@@ -289,6 +299,7 @@ static void layout_release_context(LayoutContext *context, Budget *budget)
     layout_bidi_release(context, budget);
     for (size_t i = 0; i < context->table_track_count; i++) {
         budget_free(budget, context->table_tracks[i].placements);
+        budget_free(budget, context->table_tracks[i].widths);
     }
     layout_grid_rows_release(context);
     budget_free(budget, context->inset_anchored);
@@ -297,6 +308,11 @@ static void layout_release_context(LayoutContext *context, Budget *budget)
     budget_free(budget, context->positioned_ranges);
     budget_free(budget, context->generated_boxes);
     budget_free(budget, context->deferred_paint);
+    budget_free(budget, context->bottom_fixups);
+    budget_free(budget, context->positioned_height_jobs);
+    budget_free(budget, context->float_pool);
+    budget_free(budget, context->line_gaps);
+    budget_free(budget, context->float_covers);
     layout_anchor_destroy(budget, context->anchors);
     LayoutReuseCache *reuse = context->reuse;
     if (reuse != NULL && context->counter_entries != NULL
@@ -316,7 +332,8 @@ static void layout_release_context(LayoutContext *context, Budget *budget)
         context->counter_entries = NULL;
     }
     budget_free(budget, context->counter_entries);
-    budget_free(budget, context->counter_cursor);
+    budget_free(budget, context->counter_cursors);
+    budget_free(budget, context->generated_scratch);
     budget_free(budget, context);
 }
 
@@ -424,6 +441,40 @@ uint8_t text_decoration_bits(const ComputedStyle *style)
                           << LAYOUT_TEXT_UNDERLINE_OFFSET_SHIFT);
     }
     return bits;
+}
+
+/* Gives a text command the look of its lines. A page past the table's limit
+   keeps the usual ones. */
+void layout_style_text_lines(LayoutContext *context,
+                             const ComputedStyle *style, DrawCommand *text)
+{
+    unsigned id = computed_style_paint_stack_id(style);
+    if (id == 0 || (text->image_fit & (LAYOUT_TEXT_DECORATION_UNDERLINE
+                                       | LAYOUT_TEXT_DECORATION_STRUCK)) == 0)
+        return;
+    const StylePaintStack *paint = stylesheet_paint_stack(context->sheet, id);
+    if (!style_paint_decorates_text(paint)) return;
+    LayoutTextLine line = {
+        .argb = paint->text_decoration_argb,
+        .width = paint->text_decoration_width > 1u
+            ? (uint8_t) (paint->text_decoration_width - 1u) : 0,
+        .style = paint->text_decoration_style,
+        .colored = paint->text_decoration_color
+            == STYLE_TEXT_STROKE_COLOR_ARGB
+    };
+    if (line.colored && line.argb >> 24 == 0) {
+        text->image_fit = 0;
+        return;
+    }
+    LayoutDocument *layout = context->layout;
+    size_t at = 0;
+    while (at < layout->text_line_count
+           && memcmp(&layout->text_lines[at], &line, sizeof(line)) != 0) at++;
+    if (at == LAYOUT_TEXT_LINE_LIMIT) return;
+    if (at == layout->text_line_count)
+        layout->text_lines[layout->text_line_count++] = line;
+    text->color = (text->color & UINT32_C(0x00ffffff))
+        | (uint32_t) (LAYOUT_TEXT_LINE_CODE + at) << 24;
 }
 
 const FontFace *draw_command_face(const LayoutDocument *layout,
@@ -599,6 +650,28 @@ static void layout_option_label_style(const ComputedStyle *parent,
 }
 
 __attribute__((noinline))
+/* The ratio of `aspect-ratio: auto <ratio>`, which gives way to a picture's
+   own, and of a video's width and height attributes until it has frames. */
+TILEFINCH_OUT_OF_LINE
+static void layout_automatic_ratio(LayoutContext *context,
+                                   lxb_dom_node_t *node, ComputedStyle *style)
+{
+    int width = -style->aspect_width, height = style->aspect_height;
+    if (width == 0) {
+        width = html_dimension_attribute(node, "width");
+        height = html_dimension_attribute(node, "height");
+    }
+    style->aspect_width = style->aspect_height = 0;
+    if (width <= 0 || height <= 0) return;
+    if (layout_replaced_element_tag(node)) {
+        LayoutReplacedInfo info;
+        layout_replaced_info(context, node, style, &info);
+        if (info.available || info.canvas || info.ratio_only) return;
+    }
+    style->aspect_width = width;
+    style->aspect_height = height;
+}
+
 void layout_style_for_node_into(LayoutContext *context,
                                        lxb_dom_node_t *node,
                                        const ComputedStyle *parent,
@@ -662,8 +735,13 @@ void layout_style_for_node_into(LayoutContext *context,
         node, parent, result);
 #endif
     if (parent != NULL && node->local_name == LXB_TAG_OPTION
-        && node->ns == LXB_NS_HTML && result->display != DISPLAY_NONE)
+        && node->ns == LXB_NS_HTML && result->display != DISPLAY_NONE
+        && !style_list_box_row(node))
         layout_option_label_style(parent, result);
+    if (result->aspect_width < 0
+        || (result->aspect_width == 0 && node->local_name == LXB_TAG_VIDEO
+            && node->ns == LXB_NS_HTML))
+        layout_automatic_ratio(context, node, result);
     /* Table rows and row groups have no padding or margin, and a border only
        in a table that collapses them (CSS 2.1 17.5, 17.6.1). */
     if (result->display == DISPLAY_TABLE_ROW
@@ -688,12 +766,12 @@ void layout_style_for_node_into(LayoutContext *context,
 /* The style of an ancestor of a node being laid out, whose own parent's
    style the caller does not have. It is normally still in this build's
    cache; when it has been evicted, it is resolved again from the nearest
-   ancestor that is not. */
+   ancestor that is not, or from the root. */
 TILEFINCH_OUT_OF_LINE
 bool layout_ancestor_style(LayoutContext *context, lxb_dom_node_t *node,
                            ComputedStyle *result)
 {
-    enum { CLIMB_LIMIT = 16 };
+    enum { CLIMB_LIMIT = 64 };
     lxb_dom_node_t *chain[CLIMB_LIMIT];
     size_t depth = 0;
     const size_t mask = LAYOUT_STYLE_CACHE_CAPACITY - 1;
@@ -707,17 +785,19 @@ bool layout_ancestor_style(LayoutContext *context, lxb_dom_node_t *node,
                 &context->style_cache[(home + probe) & mask];
             if (entry->node != at) continue;
             *result = entry->style;
-            while (depth-- != 0) {
-                ComputedStyle parent = *result;
-                layout_style_for_node_into(context, chain[depth], &parent,
-                                           result);
-            }
-            return !context->cancelled;
+            goto found;
         }
         if (depth == CLIMB_LIMIT) return false;
         chain[depth++] = at;
     }
-    return false;
+    if (depth == 0) return false;
+    *result = layout_initial_root_style();
+found:
+    while (depth-- != 0) {
+        ComputedStyle parent = *result;
+        layout_style_for_node_into(context, chain[depth], &parent, result);
+    }
+    return !context->cancelled;
 }
 
 ComputedStyle layout_style_for_node(LayoutContext *context,
@@ -902,7 +982,7 @@ static bool layout_set_node_clip_radius_code(
     LayoutDocument *layout, size_t index, int code)
 {
     if (layout == NULL || index >= layout->node_box_capacity) return false;
-    if (style_border_radius_is_packed(code)
+    if (!style_border_radius_is_plain(code)
         && layout->node_clip_radius_codes == NULL) {
         layout->node_clip_radius_codes = budget_calloc(
             layout->budget, layout->node_box_capacity,
@@ -911,7 +991,7 @@ static bool layout_set_node_clip_radius_code(
     }
     if (layout->node_clip_radius_codes != NULL) {
         layout->node_clip_radius_codes[index] =
-            style_border_radius_is_packed(code) ? code : 0;
+            style_border_radius_is_plain(code) ? 0 : code;
     }
     return true;
 }
@@ -928,30 +1008,100 @@ const ClipShapePolygon *layout_clip_polygon(const LayoutDocument *layout,
 bool layout_clip_polygons_equal(const LayoutDocument *a,
                                 const LayoutDocument *b)
 {
-    return a->clip_polygon_count == b->clip_polygon_count
-        && (a->clip_polygon_count == 0
-            || memcmp(a->clip_polygons, b->clip_polygons,
-                      a->clip_polygon_count * sizeof(*a->clip_polygons)) == 0);
+    if (a->clip_polygon_count != b->clip_polygon_count) return false;
+    for (size_t i = 0; i < a->clip_polygon_count; i++)
+        if (!clip_shape_polygon_equal(&a->clip_polygons[i],
+                                      &b->clip_polygons[i])) return false;
+    return true;
+}
+
+static void layout_free_clip_polygons(LayoutDocument *layout)
+{
+    for (size_t i = 0; i < layout->clip_polygon_count; i++)
+        clip_shape_polygon_free(layout->budget, &layout->clip_polygons[i]);
+    budget_free(layout->budget, layout->clip_polygons);
+    layout->clip_polygons = NULL;
+    layout->clip_polygon_count = 0;
+}
+
+static bool layout_clone_clip_polygons(LayoutDocument *visual,
+                                       const LayoutDocument *source)
+{
+    for (size_t i = 0; i < source->clip_polygon_count; i++) {
+        ClipShapePolygon copy;
+        if (!clip_shape_polygon_copy(source->budget,
+                                     &source->clip_polygons[i], &copy)
+            || layout_store_clip_polygon(visual, &copy)
+                   == CLIP_SHAPE_CODE_NONE) return false;
+    }
+    return true;
 }
 
 int layout_store_clip_polygon(LayoutDocument *layout,
-                              const ClipShapePolygon *polygon)
+                              ClipShapePolygon *polygon)
 {
-    size_t count = layout->clip_polygon_count;
-    for (size_t i = 0; i < count; i++)
-        if (memcmp(&layout->clip_polygons[i], polygon, sizeof(*polygon)) == 0)
-            return clip_shape_polygon_code(i);
-    if (count == CLIP_SHAPE_POLYGON_LIMIT) return CLIP_SHAPE_CODE_NONE;
+    size_t count = layout->clip_polygon_count, same = count;
+    while (same != 0
+           && !clip_shape_polygon_equal(&layout->clip_polygons[same - 1u],
+                                        polygon)) same--;
+    bool full = same == 0 && count == CLIP_SHAPE_POLYGON_LIMIT;
     /* Doubles at each power of two. */
-    if ((count & (count - 1u)) == 0) {
+    if (same == 0 && !full && (count & (count - 1u)) == 0) {
         ClipShapePolygon *grown = budget_realloc(
             layout->budget, layout->clip_polygons,
             (count == 0 ? 1u : count * 2u) * sizeof(*grown));
-        if (grown == NULL) return CLIP_SHAPE_CODE_NONE;
-        layout->clip_polygons = grown;
+        if (grown == NULL) full = true;
+        else layout->clip_polygons = grown;
+    }
+    if (same != 0 || full) {
+        clip_shape_polygon_free(layout->budget, polygon);
+        return full ? CLIP_SHAPE_CODE_NONE
+                    : clip_shape_polygon_code(same - 1u);
     }
     layout->clip_polygons[layout->clip_polygon_count++] = *polygon;
     return clip_shape_polygon_code(count);
+}
+
+bool layout_set_box_clip_polygon(LayoutDocument *layout, size_t index,
+                                 ClipShapePolygon *polygon,
+                                 StyleOverflowClipBox clip_box)
+{
+    int code = layout_store_clip_polygon(layout, polygon);
+    if (code == CLIP_SHAPE_CODE_NONE
+        || !layout_set_node_clip_radius_code(layout, index, code)) return false;
+    layout_node_box_set_clip_geometry(
+        &layout->node_boxes[index],
+        (unsigned) style_border_radius_maximum(code), 0, clip_box);
+    return true;
+}
+
+void layout_turn_box_clip(LayoutDocument *layout, size_t index,
+                          const LayoutNodeBox *turned, float x, float y,
+                          const float turn[4])
+{
+    LayoutNodeBox *box = &layout->node_boxes[index];
+    if (!box->clips_x || !box->clips_y || turned->width <= 0
+        || turned->height <= 0) return;
+    int left, top, right, bottom;
+    layout_node_box_clip_rect(box, box->x, box->y, &left, &top, &right,
+                              &bottom);
+    if (right <= left || bottom <= top) return;
+    int code = layout_node_box_clip_radius_code(layout, box);
+    ClipShapeOutline outline;
+    ClipShapePolygon polygon;
+    clip_shape_outline_begin(&outline, layout->budget, turned->width,
+                             turned->height);
+    float dx = (float) left - x, dy = (float) top - y;
+    outline.origin[0] = x + turn[0] * dx + turn[2] * dy - (float) turned->x;
+    outline.origin[1] = y + turn[1] * dx + turn[3] * dy - (float) turned->y;
+    memcpy(outline.turn, turn, sizeof(outline.turn));
+    if (!clip_shape_outline_code(&outline, code,
+                                 layout_clip_polygon(layout, code),
+                                 right - left, bottom - top)
+        || !clip_shape_outline_end(&outline, &polygon)) return;
+    if (!layout_set_box_clip_polygon(layout, index, &polygon,
+                                     STYLE_OVERFLOW_CLIP_BORDER_BOX)) return;
+    box->clip_inset_left = box->clip_inset_top = 0;
 }
 
 int layout_node_box_clip_radius_code(
@@ -972,8 +1122,10 @@ int layout_node_box_effective_clip_radius_code(
     if (layout == NULL || box == NULL) return 0;
     int code = layout_node_box_clip_radius_code(layout, box);
     StyleOverflowClipBox clip_box = layout_node_box_clip_box(box);
-    /* A border-box clip-path radius already describes the path region. */
-    if (box->clip_path_clip && clip_box == STYLE_OVERFLOW_CLIP_BORDER_BOX) {
+    /* A border-box clip-path radius already describes the path region, and
+       an outline the turned one. */
+    if ((box->clip_path_clip && clip_box == STYLE_OVERFLOW_CLIP_BORDER_BOX)
+        || clip_shape_code_kind(code) == CLIP_SHAPE_CODE_POLYGON) {
         return code;
     }
     int border_inset_x = (box->width - box->client_width) / 2;
@@ -1124,10 +1276,9 @@ static size_t inline_fragment_bucket(const lxb_dom_node_t *node)
 }
 
 static const LayoutInlineFragment *inline_fragment_find(
-    const LayoutInlineFragments *table, const lxb_dom_node_t *node, uint16_t at)
+    const LayoutInlineFragments *table, const lxb_dom_node_t *node, uint32_t at)
 {
-    for (unsigned visited = 0; at != 0 && visited < INLINE_FRAGMENT_LIMIT;
-         visited++) {
+    while (at != 0) {
         const LayoutInlineFragment *fragment = &table->entries[at - 1u];
         if (fragment->node == node) return fragment;
         at = fragment->next;
@@ -1150,21 +1301,6 @@ const LayoutInlineFragment *layout_inline_fragment_next(
                                 fragment->next);
 }
 
-/* Unlinks every fragment of `node`: an element the full table cut short
-   then reports none, so geometry falls back instead of answering with the
-   union of its first lines. */
-static void inline_fragment_unlink(LayoutInlineFragments *table,
-                                   const lxb_dom_node_t *node)
-{
-    uint16_t *link = &table->heads[inline_fragment_bucket(node)];
-    for (unsigned visited = 0; *link != 0 && visited < INLINE_FRAGMENT_LIMIT;
-         visited++) {
-        LayoutInlineFragment *fragment = &table->entries[*link - 1u];
-        if (fragment->node == node) *link = fragment->next;
-        else link = &fragment->next;
-    }
-}
-
 size_t layout_inline_fragment_count(const LayoutDocument *layout)
 {
     return layout == NULL || layout->inline_fragments == NULL
@@ -1180,30 +1316,27 @@ const LayoutInlineFragment *layout_inline_fragment_at(
 
 bool layout_inline_fragments_complete(const LayoutDocument *layout)
 {
-    return layout != NULL && !layout->inline_fragments_disabled
-        && (layout->inline_fragments == NULL
-            || !layout->inline_fragments->truncated);
+    return layout != NULL && !layout->inline_fragments_disabled;
 }
 
 /* Fragments are recorded only for a document a script realm can read
-   (PocDocument.script_realm_bound); the table grows by doubling and is
+   (PocDocument.script_realm_bound), and for the inline boxes positioned
+   children are placed by; the table grows in the page's budget and is
    trimmed when the layout finishes. */
 void layout_add_inline_fragment(LineState *line, lxb_dom_node_t *node,
                                 int x, int y, int width, int height)
 {
     LayoutDocument *layout = line->layout;
     LayoutInlineFragments *table = layout->inline_fragments;
-    if (layout->inline_fragments_disabled) return;
-    if (table != NULL && table->count == INLINE_FRAGMENT_LIMIT) {
-        /* Every element still open loses the fragments it already has. */
-        table->truncated = true;
-        inline_fragment_unlink(table, node);
-        return;
-    }
+    if (layout->inline_fragments_disabled
+        && line->positioned_box.inline_host == NULL) return;
     if (table == NULL || table->count == table->capacity) {
-        unsigned capacity = table == NULL ? 32u : table->capacity * 2u;
-        LayoutInlineFragments *grown = budget_realloc(layout->budget, table,
-            sizeof(*table) + capacity * sizeof(*table->entries));
+        uint32_t capacity = table == NULL ? 32u : table->capacity
+            + (table->capacity < 2048u ? table->capacity
+                                       : table->capacity / 2u);
+        LayoutInlineFragments *grown = capacity > INLINE_FRAGMENT_LIMIT
+            ? NULL : budget_realloc(layout->budget, table,
+                sizeof(*table) + capacity * sizeof(*table->entries));
         if (grown == NULL) {
             /* Partial chains would answer with too-small rects. */
             budget_free(layout->budget, table);
@@ -1212,11 +1345,12 @@ void layout_add_inline_fragment(LineState *line, lxb_dom_node_t *node,
             return;
         }
         if (table == NULL) memset(grown, 0, sizeof(*grown));
-        grown->capacity = (uint16_t) capacity;
+        grown->capacity = capacity;
         layout->inline_fragments = table = grown;
     }
     if (line->cssom_line == 0) {
-        line->cssom_line = ++table->line;
+        table->line = table->line % INLINE_FRAGMENT_LINES + 1u;
+        line->cssom_line = (uint16_t) table->line;
     }
     size_t bucket = inline_fragment_bucket(node);
     layout_clamp_inline_fragment_commands(layout);
@@ -1253,16 +1387,18 @@ void layout_trim_inline_fragments(LayoutDocument *layout)
     layout->inline_fragments = trimmed;
 }
 
-void layout_align_inline_fragments(LineState *line, int offset,
+/* `drop` takes the boxes of the line itself, not those inside its atomic
+   boxes, down to its baseline. */
+void layout_align_inline_fragments(LineState *line, int offset, int drop,
                                    bool mirror, int right)
 {
     LayoutInlineFragments *table = line->layout->inline_fragments;
-    if (table == NULL || (offset == 0 && !mirror)) return;
+    if (table == NULL || (offset == 0 && drop == 0 && !mirror)) return;
     for (size_t i = table->count; i-- != 0;) {
         LayoutInlineFragment *f = &table->entries[i];
         if (f->command < line->command_start) break;
-        if (f->line != line->cssom_line && f->command <= line->command_start)
-            continue;
+        if (f->line == line->cssom_line) f->y += drop;
+        else if (f->command <= line->command_start) continue;
         if (mirror) f->x = line->start_x + right - f->x - f->width;
         f->x += offset;
     }
@@ -1406,19 +1542,19 @@ void layout_attempt_snapshot(const LayoutContext *context,
         .empty_fixed = layout->empty_fixed_count,
         .bidi_glyphs = layout->bidi_glyph_count,
         .bidi_commands = layout->bidi_command_count,
-        .generated_text = layout->generated_text_used,
         .gradients = layout->gradient_count,
+        .turned = layout->turned_count,
         .inline_fragments = layout_inline_fragment_count(layout),
         .grid_columns = layout->grid_column_count,
         .visual_priority = layout->visual_priority_count,
         .stacking_contexts = context->stacking_context_count,
         .visibility_ranges = context->visibility_range_count,
         .deferred_paint = context->deferred_paint_count,
+        .float_covers = context->float_cover_count,
         .positioned_ranges = context->positioned_range_count,
         .generated_boxes = context->generated_box_count,
         .bottom_fixups = context->bottom_fixup_count,
         .positioned_height_jobs = context->positioned_height_job_count,
-        .counter_entries = context->counter_entry_count,
         .unresolved_heights = context->unresolved_height_count,
         .backdrop_filters = context->backdrop_filter_count,
         .focus_inset_slots = context->focus_inset_slot_count,
@@ -1496,10 +1632,8 @@ void layout_attempt_restore(LayoutContext *context,
     while (fragments != NULL && fragments->count > snapshot->inline_fragments) {
         const LayoutInlineFragment *last =
             &fragments->entries[fragments->count - 1u];
-        uint16_t *head = &fragments->heads[inline_fragment_bucket(last->node)];
-        /* Entries are prepended, so the newest of a chain is its head
-           unless the table was cut short and unlinked it. */
-        if (*head == fragments->count) *head = last->next;
+        /* Entries are prepended, so the newest of a chain is its head. */
+        fragments->heads[inline_fragment_bucket(last->node)] = last->next;
         fragments->count--;
     }
     layout->count = snapshot->commands;
@@ -1511,13 +1645,14 @@ void layout_attempt_restore(LayoutContext *context,
     layout->empty_fixed_count = snapshot->empty_fixed;
     layout->bidi_glyph_count = snapshot->bidi_glyphs;
     layout->bidi_command_count = snapshot->bidi_commands;
-    layout->generated_text_used = snapshot->generated_text;
-    layout->gradient_count = snapshot->gradients;
+    layout_truncate_gradients(layout, snapshot->gradients);
+    layout->turned_count = snapshot->turned;
     layout->grid_column_count = snapshot->grid_columns;
     layout->visual_priority_count = snapshot->visual_priority;
     context->stacking_context_count = snapshot->stacking_contexts;
     context->visibility_range_count = snapshot->visibility_ranges;
     context->deferred_paint_count = snapshot->deferred_paint;
+    context->float_cover_count = snapshot->float_covers;
     context->positioned_range_count = snapshot->positioned_ranges;
     if (context->generated_box_count > snapshot->generated_boxes)
         context->generated_box_count = snapshot->generated_boxes;
@@ -1525,7 +1660,6 @@ void layout_attempt_restore(LayoutContext *context,
         context->deferred_in_place_end = 0;
     context->bottom_fixup_count = snapshot->bottom_fixups;
     context->positioned_height_job_count = snapshot->positioned_height_jobs;
-    context->counter_entry_count = snapshot->counter_entries;
     context->unresolved_height_count = snapshot->unresolved_heights;
     context->backdrop_filter_count = snapshot->backdrop_filters;
     context->focus_inset_slot_count = snapshot->focus_inset_slots;
@@ -1541,6 +1675,181 @@ void layout_attempt_restore(LayoutContext *context,
         context->inset_anchored_count = kept;
 }
 
+bool layout_node_has_shapes(const lxb_dom_node_t *node)
+{
+    return node != NULL && node->type == LXB_DOM_NODE_TYPE_ELEMENT
+        && (node->ns == LXB_NS_SVG ? node->local_name == LXB_TAG_SVG
+            : node->local_name == LXB_TAG_IMG
+                && document_attribute((lxb_dom_node_t *) node, "usemap",
+                                      NULL) != NULL);
+}
+
+/* The box around an area's coords, or whether they hold (X, Y). Without
+   coords of its own an area is the whole image: BOX stays as it is. */
+static bool layout_area_shape(lxb_dom_node_t *area, bool test, float x,
+                              float y, float box[4])
+{
+    const char *shape = document_attribute(area, "shape", NULL);
+    const char *at = document_attribute(area, "coords", NULL);
+    int kind = shape == NULL ? 'r' : tolower((unsigned char) *shape);
+    if (kind == 'd' || at == NULL) return kind == 'd';
+    float first[4] = {0}, from[2] = {0}, to[2] = {0}, bounds[4] = {0};
+    bool inside = false;
+    size_t count = 0;
+    for (;; count++) {
+        char *end = NULL;
+        float value = strtof(at, &end);
+        bool more = end != at;
+        if (!(value > -32768 && value < 32768)) value = 0;
+        /* The last edge of a polygon goes back to its first point. */
+        if (!more) {
+            if (count < 3u) return false;
+            value = first[count & 1u];
+            if ((count & 1u) != 0) break;
+        }
+        if (count < 4u) first[count] = value;
+        to[count & 1u] = value;
+        if (more) {
+            unsigned axis = count & 1u;
+            if (count < 2u || value < bounds[axis]) bounds[axis] = value;
+            if (count < 2u || value > bounds[axis + 2u])
+                bounds[axis + 2u] = value;
+        } else to[1] = first[1];
+        if (((count & 1u) != 0 && count > 1u) || !more)
+            if ((from[1] <= y) != (to[1] <= y)
+                && (y - from[1]) * (to[0] - from[0]) / (to[1] - from[1])
+                       > x - from[0]) inside = !inside;
+        if ((count & 1u) != 0) memcpy(from, to, sizeof(from));
+        if (!more) break;
+        for (at = end; *at == ',' || *at == ';' || isspace((unsigned char) *at);)
+            at++;
+    }
+    if (kind == 'c') {
+        float dx = x - first[0], dy = y - first[1], radius = first[2];
+        for (unsigned i = 0; i < 4u; i++)
+            bounds[i] = first[i & 1u] + (i < 2u ? -radius : radius);
+        inside = dx * dx + dy * dy <= radius * radius;
+    } else if (kind != 'p') {
+        if (count < 4u) return false;
+        inside = x >= bounds[0] && x < bounds[2] && y >= bounds[1]
+            && y < bounds[3];
+    }
+    if (!test) memcpy(box, bounds, sizeof(bounds));
+    return test ? inside : true;
+}
+
+static lxb_dom_node_t *layout_next_within(lxb_dom_node_t *root,
+                                          lxb_dom_node_t *at)
+{
+    if (at->first_child != NULL) return at->first_child;
+    while (at != root && at->next == NULL) at = at->parent;
+    return at == root ? NULL : at->next;
+}
+
+/* Puts a link region in the image for each linked area of its map. */
+static TILEFINCH_OUT_OF_LINE bool layout_note_image_map(
+    LayoutDocument *layout, lxb_dom_node_t *image, int x, int y, int width,
+    int height, bool transparent, size_t from, size_t *end)
+{
+    const char *name = document_attribute(image, "usemap", NULL);
+    if (name == NULL || *name++ != '#' || *name == '\0') return true;
+    lxb_dom_node_t *root = lxb_dom_interface_node(image->owner_document);
+    lxb_dom_node_t *map = root;
+    const char *value = NULL;
+    size_t length = 0;
+    while (map != NULL
+           && !(document_node_is_tag(map, LXB_TAG_MAP)
+                && (value = document_attribute(map, "name", NULL)) != NULL
+                && strcmp(value, name) == 0))
+        map = layout_next_within(root, map);
+    if (map == NULL) return true;
+    for (lxb_dom_node_t *at = map; (at = layout_next_within(map, at)) != NULL;) {
+        float box[4] = {0, 0, (float) width, (float) height};
+        if (!document_node_is_tag(at, LXB_TAG_AREA)
+            || (value = document_attribute(at, "href", &length)) == NULL
+            || !layout_area_shape(at, false, 0, 0, box)) continue;
+        DrawCommand region = {
+            .x = x + (int) box[0], .y = y + (int) box[1],
+            .width = (int) (box[2] - box[0]),
+            .height = (int) (box[3] - box[1])};
+        size_t own = from;
+        while (own < layout->link_count && layout->links[own].node != at) own++;
+        if (own < layout->link_count) {
+            layout->links[own].x = region.x;
+            layout->links[own].y = region.y;
+            continue;
+        }
+        bool last = *end == layout->link_count;
+        if (!layout_add_link(layout, &region, SIZE_MAX, value, length, at,
+                             transparent)) return false;
+        if (last) *end = layout->link_count;
+    }
+    return true;
+}
+
+/* The map is found through one of its linked areas, which the layout holds:
+   a map without a link takes no presses. */
+lxb_dom_node_t *layout_map_area_at(const LayoutDocument *layout,
+                                   const lxb_dom_node_t *image, int x, int y)
+{
+    const char *name = document_attribute(
+        (lxb_dom_node_t *) image, "usemap", NULL);
+    const LayoutNodeBox *whole = layout_box_for_node(layout, image);
+    if (name == NULL || *name != '#' || whole == NULL) return NULL;
+    for (size_t i = 0; i < layout->link_count; i++) {
+        const LinkRegion *link = &layout->links[i];
+        /* Two images may share the map. */
+        if (!document_node_is_tag(link->node, LXB_TAG_AREA)
+            || link->x + link->width < whole->x || link->y + link->height < whole->y
+            || link->x > whole->x + whole->width
+            || link->y > whole->y + whole->height) continue;
+        lxb_dom_node_t *map = link->node;
+        while (map != NULL && !document_node_is_tag(map, LXB_TAG_MAP))
+            map = map->parent;
+        const char *own = map == NULL ? NULL
+            : document_attribute(map, "name", NULL);
+        if (own == NULL || strcmp(own, name + 1) != 0) continue;
+        float box[4] = {0};
+        (void) layout_area_shape(link->node, false, 0, 0, box);
+        for (lxb_dom_node_t *at = map; (at = layout_next_within(map, at)) != NULL;)
+            if (document_node_is_tag(at, LXB_TAG_AREA)
+                && layout_area_shape(at, true, (float) (x - link->x) + box[0],
+                                     (float) (y - link->y) + box[1], box))
+                return at;
+        return NULL;
+    }
+    return NULL;
+}
+
+/* tabindex makes any element a stop. Without a region of its own kind (a
+   link, a field) its box becomes one, placed again when the box is. */
+static TILEFINCH_OUT_OF_LINE bool layout_note_tabindex(
+    LayoutDocument *layout, lxb_dom_node_t *node, int tabindex,
+    int x, int y, int width, int height, bool transparent, size_t from,
+    size_t *end)
+{
+    if (tabindex > 0) layout->ordered_tabindex = true;
+    if (tabindex < 0 || transparent
+        || (document_node_is_tag(node, LXB_TAG_A)
+            && document_attribute(node, "href", NULL) != NULL)) return true;
+    for (size_t at = layout->control_count; at-- > from;) {
+        ControlRegion *own = &layout->controls[at];
+        if (own->node != node) continue;
+        if (own->type == CONTROL_BUTTON) {
+            own->x = x;
+            own->y = y;
+            own->width = width;
+            own->height = height;
+        }
+        return true;
+    }
+    bool last = *end == layout->control_count;
+    if (!layout_add_control(layout, x, y, width, height, CONTROL_BUTTON, node,
+                            false)) return false;
+    if (last) *end = layout->control_count;
+    return true;
+}
+
 bool add_node_box(LayoutDocument *layout, lxb_dom_node_t *node,
                          int x, int y, int width, int height,
                          int client_width, int client_height,
@@ -1552,7 +1861,7 @@ bool add_node_box(LayoutDocument *layout, lxb_dom_node_t *node,
                          bool clip_only_x, bool clip_only_y,
                          uint8_t positioned_ancestor_distance,
                          bool cssom_geometry_authoritative,
-                         LayoutPointerPass pointer_pass,
+                         bool pointer_transparent,
                          size_t command_start, size_t command_end,
                          size_t scroll_command_start,
                          size_t scroll_command_end,
@@ -1560,19 +1869,22 @@ bool add_node_box(LayoutDocument *layout, lxb_dom_node_t *node,
                          size_t control_start, size_t control_end)
 {
     if (node == NULL || width < 0 || height < 0) return false;
-    /* A box hidden from sight needs no order of its own: skipping it leaves
-       the first hit as it was. */
-    if (pointer_pass == LAYOUT_POINTER_PASS_LAYER)
-        layout->needs_pointer_order = true;
-#ifdef TILEFINCH_HOST_VIEWS
-    if (node->local_name == LXB_TAG_IFRAME) layout->needs_pointer_order = true;
-#endif
     if (command_start > UINT32_MAX || command_end > UINT32_MAX
         || scroll_command_start > UINT32_MAX
         || scroll_command_end > UINT32_MAX
         || link_start > UINT32_MAX || link_end > UINT32_MAX
         || control_start > UINT32_MAX || control_end > UINT32_MAX
         || link_start > link_end || control_start > control_end) return false;
+    int tabindex = 0;
+    if (document_tabindex(node, &tabindex)
+        && !layout_note_tabindex(layout, node, tabindex, x, y, width, height,
+                                 pointer_transparent, control_start,
+                                 &control_end)) return false;
+    if (node->ns == LXB_NS_HTML && layout_node_has_shapes(node)
+        && !layout_note_image_map(
+               layout, node, x + clip_inset_left + padding_horizontal / 2,
+               y + clip_inset_top + padding_vertical / 2, width, height,
+               pointer_transparent, link_start, &link_end)) return false;
     const LayoutPreviewThrough *through = layout->preview_through;
     for (size_t i = 0; through != NULL && i < through->count; i++) {
         if (through->nodes[i] != node) continue;
@@ -1597,79 +1909,11 @@ bool add_node_box(LayoutDocument *layout, lxb_dom_node_t *node,
                 clip_only_x, clip_only_y, clip_radius,
                 scroll_command_start, scroll_command_end);
     }
-    size_t existing = layout_node_box_index(layout, node);
-    if (existing != SIZE_MAX) {
-        size_t i = existing;
-        if (layout->untransformed_capacity != 0) {
-            LayoutUntransformedBox *saved = untransformed_slot(
-                layout->untransformed_boxes, layout->untransformed_capacity,
-                (uint32_t) i + 1u);
-            if (saved != NULL && saved->key != 0) saved->width = -1;
-        }
-        if (layout->retain_container_padding
-            && layout->node_container_padding_sums != NULL
-            && i < layout->node_container_padding_capacity) {
-            unsigned horizontal = padding_horizontal < 0 ? 0u
-                : (padding_horizontal > UINT16_MAX
-                   ? UINT16_MAX : (unsigned) padding_horizontal);
-            unsigned vertical = padding_vertical < 0 ? 0u
-                : (padding_vertical > UINT16_MAX
-                   ? UINT16_MAX : (unsigned) padding_vertical);
-            layout->node_container_padding_sums[i] =
-                horizontal | (vertical << 16);
-        }
-        uint32_t *interactions = layout->node_interaction_ranges
-            + i * LAYOUT_NODE_INTERACTION_STRIDE;
-        interactions[LAYOUT_NODE_LINK_START] = (uint32_t) link_start;
-        interactions[LAYOUT_NODE_LINK_END] = (uint32_t) link_end;
-        interactions[LAYOUT_NODE_CONTROL_START] = (uint32_t) control_start;
-        interactions[LAYOUT_NODE_CONTROL_END] = (uint32_t) control_end;
-        layout->node_boxes[i] = (LayoutNodeBox) {
-            .node = node, .x = x, .y = y, .width = width, .height = height,
-            .client_width = client_width, .client_height = client_height,
-            .content_width = content_width, .content_height = content_height,
-            .scroll_x = layout->node_boxes[i].scroll_x,
-            .scroll_y = layout->node_boxes[i].scroll_y,
-            .command_start = (uint32_t) command_start,
-            .command_end = (uint32_t) command_end,
-            .scroll_command_start = (uint32_t) scroll_command_start,
-            .scroll_command_end = (uint32_t) scroll_command_end,
-            .clip_radius = (uint16_t) (
-                (style_border_radius_maximum(clip_radius)
-                     > (int) LAYOUT_CLIP_RADIUS_MASK
-                    ? LAYOUT_CLIP_RADIUS_MASK
-                    : style_border_radius_maximum(clip_radius))
-                | ((overflow_clip_margin
-                    & STYLE_OVERFLOW_CLIP_MARGIN_MASK)
-                   << LAYOUT_CLIP_MARGIN_SHIFT)),
-            .clips_x = clips_x, .clips_y = clips_y,
-            .clip_only_x = clip_only_x, .clip_only_y = clip_only_y,
-            .clip_flags_reserved = (uint8_t) (
-                (overflow_clip_margin & STYLE_OVERFLOW_CLIP_BOX_MASK)
-                >> STYLE_OVERFLOW_CLIP_BOX_SHIFT),
-            .positioned_ancestor_distance = positioned_ancestor_distance,
-            .cssom_geometry_authoritative = cssom_geometry_authoritative,
-            .pointer_transparent = pointer_pass != LAYOUT_POINTER_PASS_NONE,
-            .clip_inset_left = (uint8_t) (
-                clip_inset_left > UINT8_MAX ? UINT8_MAX
-                : (clip_inset_left < 0 ? 0 : clip_inset_left)),
-            .clip_inset_top = (uint8_t) (
-                clip_inset_top > UINT8_MAX ? UINT8_MAX
-                : (clip_inset_top < 0 ? 0 : clip_inset_top))
-        };
-        layout_run_bounds_raise(&layout->node_box_command_bounds, i,
-                                layout_node_box_command_max(
-                                    &layout->node_boxes[i]));
-        int retained_clip_radius = clips_x && clips_y
-            ? clip_radius : style_border_radius_maximum(clip_radius);
-        if (!layout_set_node_clip_radius_code(
-                layout, i, retained_clip_radius)) {
+    size_t index = layout_node_box_index(layout, node);
+    bool append = index == SIZE_MAX;
+    if (append && layout->node_box_count == layout->node_box_capacity) {
+        if (layout->node_box_capacity > SIZE_MAX / sizeof(LayoutNodeBox) / 2)
             return false;
-        }
-        layout_node_index_insert(layout, node, i);
-        return true;
-    }
-    if (layout->node_box_count == layout->node_box_capacity) {
         size_t capacity = layout->node_box_capacity == 0
                           ? 64 : layout->node_box_capacity * 2;
         if (capacity > SIZE_MAX
@@ -1721,9 +1965,30 @@ bool add_node_box(LayoutDocument *layout, lxb_dom_node_t *node,
                     layout_node_box_command_max(&layout->node_boxes[i]));
         }
     }
-    size_t index = layout->node_box_count++;
-    if (layout->retain_container_padding) {
-        layout->node_container_contained_heights[index] = -1;
+    if (append) index = layout->node_box_count;
+    /* A non-uniform clip can need side storage even on replacement. Reserve
+       it before publishing a new box or invalidating the previous geometry. */
+    int radius = style_border_radius_maximum(clip_radius);
+    if (!layout_set_node_clip_radius_code(
+            layout, index, clips_x && clips_y ? clip_radius : radius))
+        return false;
+    int scroll_x = 0, scroll_y = 0;
+    if (append) {
+        layout->node_box_count++;
+    } else {
+        scroll_x = layout->node_boxes[index].scroll_x;
+        scroll_y = layout->node_boxes[index].scroll_y;
+        if (layout->untransformed_capacity != 0) {
+            LayoutUntransformedBox *saved = untransformed_slot(
+                layout->untransformed_boxes, layout->untransformed_capacity,
+                (uint32_t) index + 1u);
+            if (saved != NULL && saved->key != 0) saved->width = -1;
+        }
+    }
+    if (layout->retain_container_padding
+        && layout->node_container_padding_sums != NULL
+        && index < layout->node_container_padding_capacity) {
+        if (append) layout->node_container_contained_heights[index] = -1;
         unsigned horizontal = padding_horizontal < 0 ? 0u
             : (padding_horizontal > UINT16_MAX
                ? UINT16_MAX : (unsigned) padding_horizontal);
@@ -1744,15 +2009,15 @@ bool add_node_box(LayoutDocument *layout, lxb_dom_node_t *node,
         .node = node, .x = x, .y = y, .width = width, .height = height,
         .client_width = client_width, .client_height = client_height,
         .content_width = content_width, .content_height = content_height,
+        .scroll_x = scroll_x, .scroll_y = scroll_y,
         .command_start = (uint32_t) command_start,
         .command_end = (uint32_t) command_end,
         .scroll_command_start = (uint32_t) scroll_command_start,
         .scroll_command_end = (uint32_t) scroll_command_end,
         .clip_radius = (uint16_t) (
-            (style_border_radius_maximum(clip_radius)
-                 > (int) LAYOUT_CLIP_RADIUS_MASK
+            (radius > (int) LAYOUT_CLIP_RADIUS_MASK
                 ? LAYOUT_CLIP_RADIUS_MASK
-                : style_border_radius_maximum(clip_radius))
+                : radius)
             | ((overflow_clip_margin
                 & STYLE_OVERFLOW_CLIP_MARGIN_MASK)
                << LAYOUT_CLIP_MARGIN_SHIFT)),
@@ -1763,7 +2028,7 @@ bool add_node_box(LayoutDocument *layout, lxb_dom_node_t *node,
             >> STYLE_OVERFLOW_CLIP_BOX_SHIFT),
         .positioned_ancestor_distance = positioned_ancestor_distance,
         .cssom_geometry_authoritative = cssom_geometry_authoritative,
-        .pointer_transparent = pointer_pass != LAYOUT_POINTER_PASS_NONE,
+        .pointer_transparent = pointer_transparent,
         .clip_inset_left = (uint8_t) (
             clip_inset_left > UINT8_MAX ? UINT8_MAX
             : (clip_inset_left < 0 ? 0 : clip_inset_left)),
@@ -1774,12 +2039,6 @@ bool add_node_box(LayoutDocument *layout, lxb_dom_node_t *node,
     layout_run_bounds_raise(&layout->node_box_command_bounds, index,
                             layout_node_box_command_max(
                                 &layout->node_boxes[index]));
-    int retained_clip_radius = clips_x && clips_y
-        ? clip_radius : style_border_radius_maximum(clip_radius);
-    if (!layout_set_node_clip_radius_code(
-            layout, index, retained_clip_radius)) {
-        return false;
-    }
     layout_node_index_insert(layout, node, index);
     return true;
 }
@@ -1870,9 +2129,7 @@ static void compact_layout_storage(LayoutDocument *layout)
         budget_free(layout->budget, layout->node_clip_radius_codes);
         layout->node_boxes = NULL;
         layout->node_clip_radius_codes = NULL;
-        budget_free(layout->budget, layout->clip_polygons);
-        layout->clip_polygons = NULL;
-        layout->clip_polygon_count = 0;
+        layout_free_clip_polygons(layout);
         layout->node_box_capacity = 0;
     } else if (layout->node_box_count < layout->node_box_capacity) {
         LayoutNodeBox *boxes = budget_realloc(
@@ -2060,6 +2317,8 @@ struct LayoutBuildJob {
     lxb_dom_node_t *body;
     ComputedStyle html_style;
     ComputedStyle body_style;
+    /* The root, not the body, has the background of the canvas. */
+    bool canvas_from_root;
     int viewport_width;
     int viewport_height;
     int html_height;
@@ -2243,19 +2502,26 @@ static bool layout_job_init(LayoutBuildJob *job)
            percentage heights on body and its descendants. */
         job->html_height = 0;
     }
-    if (job->html_style.has_background) {
-        layout->page_background = blend_color_over(
-            job->html_style.background, job->html_style.background_alpha,
-            layout->page_background);
-    }
     if (!layout_cooperate_timed(context)) return false;
     job->body_style = layout_style_for_node(
         context, job->body, &job->html_style);
-    if (job->body_style.has_background) {
+    const ComputedStyle *viewport_overflow =
+        (have_html
+         && (job->html_style.overflow_x_scroll
+             || job->html_style.overflow_y_scroll))
+            ? &job->html_style : &job->body_style;
+    layout->viewport_overflow_hidden = viewport_overflow->overflow_y_hidden
+        || viewport_overflow->overflow_y_clip_only;
+    /* The root's background covers the canvas, or the body's when the root
+       has none. */
+    job->canvas_from_root = have_html
+        && layout_paints_background(context->sheet, &job->html_style);
+    const ComputedStyle *canvas = job->canvas_from_root
+        ? &job->html_style : &job->body_style;
+    if (canvas->has_background)
         layout->page_background = blend_color_over(
-            job->body_style.background, job->body_style.background_alpha,
+            canvas->background, canvas->background_alpha,
             layout->page_background);
-    }
     tilefinch_platform_trace_step("layout-bidi");
     layout_bidi_prepare(context, job->budget);
     return !context->cancelled;
@@ -2314,6 +2580,11 @@ static bool layout_job_flow(LayoutBuildJob *job)
     if (root != NULL && !document_node_is_tag(root, LXB_TAG_HTML)) root = NULL;
     int flow_y = 0;
     bool after_body = false;
+    const ComputedStyle *canvas = job->canvas_from_root
+        ? &job->html_style : &job->body_style;
+    if (!layout_begin_canvas(context, job->canvas_from_root ? root : job->body,
+                             canvas)) return false;
+    size_t canvas_count = layout->count;
     for (lxb_dom_node_t *child = root == NULL ? job->body : root->first_child;
          child != NULL; child = child->next) {
         if (child == job->body) {
@@ -2377,6 +2648,15 @@ static bool layout_job_flow(LayoutBuildJob *job)
     }
     layout->height = document_bottom < job->viewport_height
         ? job->viewport_height : layout_clamp_coordinate(document_bottom);
+    if (canvas_count != 0) {
+        int least = style_content_height(context->sheet, &job->html_style,
+                                         job->viewport_width,
+                                         job->viewport_height);
+        layout_finish_canvas(context, canvas, canvas_count,
+                             job->html_height > 0 ? job->html_height
+                             : job->bottom > least ? job->bottom : least);
+    }
+    layout_unpin_backdrops(layout);
     return true;
 }
 
@@ -2680,6 +2960,7 @@ LayoutBuildStatus layout_build_job_pump(LayoutBuildJob *job)
         }
         break;
     case LAYOUT_JOB_SPATIAL_INDEX:
+        layout_resolve_sticky(&job->layout, job->stylesheet);
         okay = build_spatial_index(&job->layout, job->context);
         if (okay) {
             job->layout.performance.spatial_index_us =
@@ -3203,6 +3484,166 @@ static uint8_t scaled_clip_inset(uint8_t inset, int numerator, int denominator)
     return (uint8_t) (scaled > UINT8_MAX ? UINT8_MAX : scaled);
 }
 
+/* Commands name these entries by slot. The tiles of a picture stay in the
+   coordinates of the source layout, as the picture's own size does. */
+static TILEFINCH_OUT_OF_LINE bool layout_clone_gradients(
+    LayoutDocument *visual, const LayoutDocument *source)
+{
+    int numerator = source->viewport.scale_numerator;
+    int denominator = source->viewport.scale_denominator;
+    for (size_t i = 0; i < source->gradient_count; i++) {
+        const LayoutGradient *entry = source->gradients[i];
+        LayoutGradientTile tile = entry->tile;
+        if (entry->ramp.stop_count != 0 && tile.width != 0) {
+            int right = viewport_scale_ceil(tile.x + tile.width, numerator,
+                                            denominator);
+            int bottom = viewport_scale_ceil(tile.y + tile.height, numerator,
+                                             denominator);
+            tile.x = viewport_scale_floor(tile.x, numerator, denominator);
+            tile.y = viewport_scale_floor(tile.y, numerator, denominator);
+            tile.width = right - tile.x;
+            tile.height = bottom - tile.y;
+            tile.gap_x = viewport_scale_floor(tile.gap_x, numerator,
+                                              denominator);
+            tile.gap_y = viewport_scale_floor(tile.gap_y, numerator,
+                                              denominator);
+        }
+        if (!layout_append_gradient(visual, &entry->ramp, tile)) return false;
+    }
+    return true;
+}
+
+/* The device form of a command laid out in page pixels. */
+static void layout_scale_visual_command(DrawCommand *command,
+                                        const ViewportContext *viewport)
+{
+    int numerator = viewport->scale_numerator;
+    int denominator = viewport->scale_denominator;
+    int text_x_fixed = command->type == DRAW_TEXT
+        ? draw_command_text_x_fixed(command) : 0;
+    int text_font_size_fixed = command->type == DRAW_TEXT
+        ? draw_command_text_font_size_fixed(command) : 0;
+    viewport_css_box_to_device(viewport, &command->x,
+                               &command->width);
+    viewport_css_box_to_device(viewport, &command->y,
+                               &command->height);
+    if (command->type == DRAW_TEXT) {
+        draw_command_set_text_letter_spacing_fixed(command,
+            viewport_scale_floor(draw_command_text_letter_spacing_fixed(command),
+                numerator, denominator));
+    }
+    int underline_offset = 0;
+    if (command->type == DRAW_TEXT
+        && draw_command_text_underline_offset(
+               command, &underline_offset)) {
+        draw_command_set_text_underline_offset(
+            command, viewport_scale_floor(
+                underline_offset, numerator, denominator));
+    }
+    if (command->type == DRAW_TEXT) {
+        text_x_fixed = layout_fixed_scale_floor(
+            text_x_fixed, numerator, denominator);
+        draw_command_set_text_x_fixed(command, text_x_fixed);
+        if (text_font_size_fixed > 0) {
+            int64_t scaled = (int64_t) text_font_size_fixed * numerator;
+            scaled = (scaled + denominator - 1) / denominator;
+            if (scaled < 1) scaled = 1;
+            if (scaled > INT_MAX) scaled = INT_MAX;
+            draw_command_set_text_font_size_fixed(command, (int) scaled);
+        }
+        if (draw_command_is_text_shadow(command)) {
+            draw_command_set_text_shadow_blur(
+                command, viewport_scale_ceil(
+                    draw_command_text_shadow_blur(command),
+                    numerator, denominator));
+        }
+    } else if (command->type == DRAW_IMAGE
+               && command->image_fit >= LAYOUT_IMAGE_FIT_SPRITE
+               && command->image_fit <= LAYOUT_IMAGE_FIT_SPRITE_TILE_XY) {
+        /* A sprite DRAW_IMAGE overloads radius with the background's
+           source-pixel (CSS) offset, which the rasterizer subtracts
+           after converting device deltas back to CSS.  Scaling it here
+           would apply the viewport ratio twice, sliding a downscaled
+           crop with a large negative offset off its art. */
+    } else if (draw_command_has_rotated_basis(command)) {
+        unsigned w = (unsigned) viewport_scale_ceil(
+            (int) draw_command_rotated_width(command),
+            numerator, denominator);
+        unsigned h = (unsigned) viewport_scale_ceil(
+            (int) draw_command_rotated_height(command),
+            numerator, denominator);
+        if (w > 65535u) w = 65535u;
+        if (h > 65535u) h = 65535u;
+        draw_command_set_rotated_extent(command, w, h);
+        command->radius = viewport_scale_floor(
+            command->radius, numerator, denominator);
+        command->scale = viewport_scale_floor(
+            command->scale, numerator, denominator);
+    } else if (command->type == DRAW_BORDER_TRIANGLE) {
+        command->text_length = (uint32_t) viewport_scale_ceil(
+            (int) command->text_length, numerator, denominator);
+        command->font_size = viewport_scale_ceil(
+            command->font_size, numerator, denominator);
+    } else if (command->type == DRAW_IMAGE) {
+        /* Replaced images pack object-position into radius/font_size.
+           Preserve each percentage and scale only its signed CSS-pixel
+           offset. Treating these words as radius codes corrupts both
+           axes in a scaled visual clone. */
+        uint16_t x = (uint16_t) draw_command_image_offset_x(command);
+        uint16_t y = (uint16_t) draw_command_image_offset_y(command);
+        draw_command_set_object_position(
+            command,
+            style_object_position_encode(
+                style_object_position_percent(x),
+                viewport_scale_floor(
+                    style_object_position_offset(x),
+                    numerator, denominator)),
+            style_object_position_encode(
+                style_object_position_percent(y),
+                viewport_scale_floor(
+                    style_object_position_offset(y),
+                    numerator, denominator)));
+    } else {
+        command->radius = style_border_radius_scale(
+            command->radius, numerator, denominator);
+    }
+    if (command->type == DRAW_IMAGE
+        && command->image_fit != LAYOUT_IMAGE_FIT_ROTATED
+        && style_border_radius_maximum(command->scale) > 0) {
+        command->scale = style_border_radius_scale(
+            command->scale, numerator, denominator);
+    }
+    if ((command->type == DRAW_STROKE_RECT
+         || command->type == DRAW_SHADOW_RECT)
+        && command->scale > 0) {
+        command->scale = viewport_scale_ceil(
+            command->scale, numerator, denominator);
+        if (command->scale < 1) command->scale = 1;
+    }
+    if (command->type == DRAW_STROKE_RECT
+        && command->image_fit == LAYOUT_STROKE_SIDES) {
+        unsigned sides[4];
+        for (unsigned side = 0; side < 4; side++) {
+            int width = viewport_scale_ceil(
+                (int) draw_command_stroke_side(command, side),
+                numerator, denominator);
+            sides[side] = width > 65535 ? 65535u : (unsigned) width;
+        }
+        draw_command_set_stroke_sides(command, sides);
+    }
+    if (command->type == DRAW_SHADOW_RECT
+        && (command->image_fit == LAYOUT_SHADOW_OUTSIDE_BOX
+            || command->image_fit == LAYOUT_SHADOW_INSIDE_BOX)) {
+        draw_command_set_shadow_offset(command,
+            viewport_scale_floor((int16_t) command->text_length,
+                                 numerator, denominator),
+            viewport_scale_floor((int16_t) (command->text_length >> 16),
+                                 numerator, denominator));
+        command->font_size = viewport_scale_ceil(
+            command->font_size, numerator, denominator);
+    }
+}
+
 bool layout_clone_visual(LayoutDocument *visual,
                          const LayoutDocument *source)
 {
@@ -3218,15 +3659,18 @@ bool layout_clone_visual(LayoutDocument *visual,
     visual->page_background = source->page_background;
     visual->unresolved_external_visuals =
         source->unresolved_external_visuals;
-    /* The gradient table is referenced by fill commands, so it must travel
-       with the visual clone that the rasterizer consumes. */
-    memcpy(visual->gradients, source->gradients, sizeof(visual->gradients));
-    memcpy(visual->gradient_tiles, source->gradient_tiles,
-           sizeof(visual->gradient_tiles));
-    visual->gradient_count = source->gradient_count;
     memcpy(visual->color_filters, source->color_filters,
            sizeof(visual->color_filters));
     visual->color_filter_count = source->color_filter_count;
+    memcpy(visual->text_lines, source->text_lines,
+           sizeof(visual->text_lines));
+    visual->text_line_count = source->text_line_count;
+    for (size_t i = 0; i < visual->text_line_count; i++)
+        visual->text_lines[i].width = (uint8_t) viewport_scale_ceil(
+            visual->text_lines[i].width, source->viewport.scale_numerator,
+            source->viewport.scale_denominator);
+    memcpy(visual->mix_blend_modes, source->mix_blend_modes,
+           sizeof(visual->mix_blend_modes));
     visual->count = visual->capacity = source->count;
     visual->link_count = visual->link_capacity = source->link_count;
     visual->control_count = visual->control_capacity = source->control_count;
@@ -3264,11 +3708,6 @@ bool layout_clone_visual(LayoutDocument *visual,
         visual->node_clip_radius_codes = clone_array(
             source->budget, source->node_clip_radius_codes,
             source->node_box_count, sizeof(*source->node_clip_radius_codes));
-        visual->clip_polygons = clone_array(
-            source->budget, source->clip_polygons, source->clip_polygon_count,
-            sizeof(*source->clip_polygons));
-        visual->clip_polygon_count = visual->clip_polygons == NULL
-            ? 0 : source->clip_polygon_count;
     }
     /* Viewport scaling changes geometry, never CSS stacking order.  Preserve
        the authoritative order built while transient stacking-context
@@ -3277,6 +3716,11 @@ bool layout_clone_visual(LayoutDocument *visual,
     visual->paint_order = clone_array(
         source->budget, source->paint_order, source->paint_order_count,
         sizeof(*source->paint_order));
+    visual->turned = clone_array(source->budget, source->turned,
+                                 source->turned_count,
+                                 sizeof(*source->turned));
+    visual->turned_count = visual->turned_capacity =
+        visual->turned == NULL ? 0 : source->turned_count;
     if ((source->count != 0 && visual->commands == NULL)
         || (source->bidi_glyph_count != 0 && visual->bidi_glyphs == NULL)
         || (source->bidi_command_count != 0 && visual->bidi_commands == NULL)
@@ -3287,9 +3731,11 @@ bool layout_clone_visual(LayoutDocument *visual,
         || (source->node_box_count != 0 && visual->node_boxes == NULL)
         || (source->node_clip_radius_codes != NULL
             && visual->node_clip_radius_codes == NULL)
-        || visual->clip_polygon_count != source->clip_polygon_count
+        || visual->turned_count != source->turned_count
+        || !layout_clone_clip_polygons(visual, source)
         || (source->paint_order_count != 0
-            && visual->paint_order == NULL)) {
+            && visual->paint_order == NULL)
+        || !layout_clone_gradients(visual, source)) {
         layout_destroy(visual);
         return false;
     }
@@ -3328,138 +3774,14 @@ bool layout_clone_visual(LayoutDocument *visual,
         glyph->advance_fixed = (uint16_t) (
             advance > UINT16_MAX ? UINT16_MAX : advance);
     }
-    for (size_t i = 0; i < visual->count; i++) {
-        DrawCommand *command = &visual->commands[i];
-        int text_x_fixed = command->type == DRAW_TEXT
-            ? draw_command_text_x_fixed(command) : 0;
-        int text_font_size_fixed = command->type == DRAW_TEXT
-            ? draw_command_text_font_size_fixed(command) : 0;
-        viewport_css_box_to_device(&source->viewport, &command->x,
-                                   &command->width);
-        viewport_css_box_to_device(&source->viewport, &command->y,
-                                   &command->height);
-        if (command->type == DRAW_TEXT) {
-            draw_command_set_text_letter_spacing_fixed(command,
-                viewport_scale_floor(draw_command_text_letter_spacing_fixed(command),
-                    numerator, denominator));
-        }
-        int underline_offset = 0;
-        if (command->type == DRAW_TEXT
-            && draw_command_text_underline_offset(
-                   command, &underline_offset)) {
-            draw_command_set_text_underline_offset(
-                command, viewport_scale_floor(
-                    underline_offset, numerator, denominator));
-        }
-        if (command->type == DRAW_TEXT) {
-            text_x_fixed = layout_fixed_scale_floor(
-                text_x_fixed, numerator, denominator);
-            draw_command_set_text_x_fixed(command, text_x_fixed);
-            if (text_font_size_fixed > 0) {
-                int64_t scaled = (int64_t) text_font_size_fixed * numerator;
-                scaled = (scaled + denominator - 1) / denominator;
-                if (scaled < 1) scaled = 1;
-                if (scaled > INT_MAX) scaled = INT_MAX;
-                draw_command_set_text_font_size_fixed(command, (int) scaled);
-            }
-            if (draw_command_is_text_shadow(command)) {
-                draw_command_set_text_shadow_blur(
-                    command, viewport_scale_ceil(
-                        draw_command_text_shadow_blur(command),
-                        numerator, denominator));
-            }
-        } else if (command->type == DRAW_IMAGE
-                   && command->image_fit >= LAYOUT_IMAGE_FIT_SPRITE
-                   && command->image_fit <= LAYOUT_IMAGE_FIT_SPRITE_TILE_XY) {
-            /* A sprite DRAW_IMAGE overloads radius with the background's
-               source-pixel (CSS) offset, which the rasterizer subtracts
-               after converting device deltas back to CSS.  Scaling it here
-               would apply the viewport ratio twice, sliding a downscaled
-               crop with a large negative offset off its art. */
-        } else if (command->type == DRAW_SHEARED_FILL) {
-            command->text_length = (uint32_t) viewport_scale_ceil(
-                (int) command->text_length, numerator, denominator);
-            command->font_size = viewport_scale_ceil(
-                command->font_size, numerator, denominator);
-            command->radius = viewport_scale_floor(
-                command->radius, numerator, denominator);
-        } else if (draw_command_has_rotated_basis(command)) {
-            unsigned w = (unsigned) viewport_scale_ceil(
-                (int) draw_command_rotated_width(command),
-                numerator, denominator);
-            unsigned h = (unsigned) viewport_scale_ceil(
-                (int) draw_command_rotated_height(command),
-                numerator, denominator);
-            if (w > 65535u) w = 65535u;
-            if (h > 65535u) h = 65535u;
-            draw_command_set_rotated_extent(command, w, h);
-            command->radius = viewport_scale_floor(
-                command->radius, numerator, denominator);
-            command->scale = viewport_scale_floor(
-                command->scale, numerator, denominator);
-        } else if (command->type == DRAW_BORDER_TRIANGLE) {
-            command->text_length = (uint32_t) viewport_scale_ceil(
-                (int) command->text_length, numerator, denominator);
-            command->font_size = viewport_scale_ceil(
-                command->font_size, numerator, denominator);
-        } else if (command->type == DRAW_IMAGE) {
-            /* Replaced images pack object-position into radius/font_size.
-               Preserve each percentage and scale only its signed CSS-pixel
-               offset. Treating these words as radius codes corrupts both
-               axes in a scaled visual clone. */
-            uint16_t x = (uint16_t) draw_command_image_offset_x(command);
-            uint16_t y = (uint16_t) draw_command_image_offset_y(command);
-            draw_command_set_object_position(
-                command,
-                style_object_position_encode(
-                    style_object_position_percent(x),
-                    viewport_scale_floor(
-                        style_object_position_offset(x),
-                        numerator, denominator)),
-                style_object_position_encode(
-                    style_object_position_percent(y),
-                    viewport_scale_floor(
-                        style_object_position_offset(y),
-                        numerator, denominator)));
-        } else {
-            command->radius = layout_scale_radius_code(
-                command->radius, numerator, denominator);
-        }
-        if (command->type == DRAW_IMAGE
-            && command->image_fit != LAYOUT_IMAGE_FIT_ROTATED
-            && style_border_radius_maximum(command->scale) > 0) {
-            command->scale = layout_scale_radius_code(
-                command->scale, numerator, denominator);
-        }
-        if ((command->type == DRAW_STROKE_RECT
-             || command->type == DRAW_SHADOW_RECT)
-            && command->scale > 0) {
-            command->scale = viewport_scale_ceil(
-                command->scale, numerator, denominator);
-            if (command->scale < 1) command->scale = 1;
-        }
-        if (command->type == DRAW_STROKE_RECT
-            && command->image_fit == LAYOUT_STROKE_SIDES) {
-            unsigned sides[4];
-            for (unsigned side = 0; side < 4; side++) {
-                int width = viewport_scale_ceil(
-                    (int) draw_command_stroke_side(command, side),
-                    numerator, denominator);
-                sides[side] = width > 65535 ? 65535u : (unsigned) width;
-            }
-            draw_command_set_stroke_sides(command, sides);
-        }
-        if (command->type == DRAW_SHADOW_RECT
-            && (command->image_fit == LAYOUT_SHADOW_OUTSIDE_BOX
-                || command->image_fit == LAYOUT_SHADOW_INSIDE_BOX)) {
-            draw_command_set_shadow_offset(command,
-                viewport_scale_floor((int16_t) command->text_length,
-                                     numerator, denominator),
-                viewport_scale_floor((int16_t) (command->text_length >> 16),
-                                     numerator, denominator));
-            command->font_size = viewport_scale_ceil(
-                command->font_size, numerator, denominator);
-        }
+    for (size_t i = 0; i < visual->count; i++)
+        layout_scale_visual_command(&visual->commands[i], &source->viewport);
+    float ratio = (float) numerator / (float) denominator;
+    for (size_t i = 0; i < visual->turned_count; i++) {
+        layout_scale_visual_command(&visual->turned[i].drawn,
+                                    &source->viewport);
+        visual->turned[i].x *= ratio;
+        visual->turned[i].y *= ratio;
     }
     for (size_t i = 0; i < visual->link_count; i++) {
         viewport_css_box_to_device(&source->viewport, &visual->links[i].x,
@@ -3475,22 +3797,17 @@ bool layout_clone_visual(LayoutDocument *visual,
     }
     for (size_t i = 0; i < visual->sticky_count; i++) {
         StickyRange *range = &visual->sticky_ranges[i];
-        range->origin_y = viewport_scale_floor(
-            range->origin_y, numerator, denominator);
-        if (range->top != INT_MAX)
-            range->top = viewport_scale_floor(range->top, numerator, denominator);
-        if (range->bottom_inset != INT_MAX)
-            range->bottom_inset = viewport_scale_floor(
-                range->bottom_inset, numerator, denominator);
-        range->bottom_y = viewport_scale_floor(
-            range->bottom_y, numerator, denominator);
-        if (range->maximum_offset != INT_MAX) {
-            range->maximum_offset = viewport_scale_floor(
-                range->maximum_offset, numerator, denominator);
-        }
-        if (range->minimum_offset != INT_MIN)
-            range->minimum_offset = viewport_scale_floor(
-                range->minimum_offset, numerator, denominator);
+        int *lengths[] = {
+            &range->origin_y, &range->bottom_y, &range->top,
+            &range->bottom_inset, &range->maximum_offset,
+            &range->minimum_offset, &range->origin_x, &range->right_x,
+            &range->left, &range->right_inset, &range->maximum_x,
+            &range->minimum_x
+        };
+        for (size_t at = 0; at < sizeof(lengths) / sizeof(lengths[0]); at++)
+            if (*lengths[at] != INT_MAX)
+                *lengths[at] = viewport_scale_floor(*lengths[at], numerator,
+                                                    denominator);
     }
     for (size_t i = 0; i < visual->fixed_count; i++) {
         FixedRange *range = &visual->fixed_ranges[i];
@@ -3525,7 +3842,7 @@ bool layout_clone_visual(LayoutDocument *visual,
         clip_radius_code = clip_shape_code_kind(clip_radius_code)
                 != CLIP_SHAPE_CODE_NONE
             ? clip_shape_scale_code(clip_radius_code, numerator, denominator)
-            : layout_scale_radius_code(
+            : style_border_radius_scale(
                 clip_radius_code, numerator, denominator);
         unsigned clip_radius = (unsigned)
             style_border_radius_maximum(clip_radius_code);
@@ -3615,11 +3932,14 @@ void layout_destroy(LayoutDocument *layout)
 {
     if (layout == NULL) return;
     if (layout->budget != NULL) {
+        layout_truncate_gradients(layout, 0);
+        budget_free(layout->budget, layout->gradients);
+        budget_free(layout->budget, layout->turned);
         budget_free(layout->budget, layout->commands);
         budget_free(layout->budget, layout->links);
         budget_free(layout->budget, layout->node_interaction_ranges);
         budget_free(layout->budget, layout->controls);
-        budget_free(layout->budget, layout->generated_text_storage);
+        layout_generated_texts_release(layout);
         budget_free(layout->budget, layout->bidi_glyphs);
         budget_free(layout->budget, layout->bidi_commands);
         budget_free(layout->budget, layout->sticky_ranges);
@@ -3635,7 +3955,7 @@ void layout_destroy(LayoutDocument *layout)
         budget_free(layout->budget, layout->node_container_padding_sums);
         budget_free(layout->budget, layout->node_container_contained_heights);
         budget_free(layout->budget, layout->node_clip_radius_codes);
-        budget_free(layout->budget, layout->clip_polygons);
+        layout_free_clip_polygons(layout);
         budget_free(layout->budget, layout->visual_priority_targets);
         budget_free(layout->budget, layout->node_index);
         budget_free(layout->budget, layout->focus_index);
@@ -3653,39 +3973,6 @@ void layout_destroy(LayoutDocument *layout)
     bool cancelled = layout->performance.cancelled;
     memset(layout, 0, sizeof(*layout));
     layout->performance.cancelled = cancelled;
-}
-
-const char *layout_retain_generated_text(
-    LayoutDocument *layout, const char *text, size_t length)
-{
-    if (layout == NULL || layout->budget == NULL || text == NULL
-        || length == 0 || length + 1 > LAYOUT_GENERATED_TEXT_LIMIT) {
-        return NULL;
-    }
-    /* Repeated bullets and short counter values dominate real lists. Reuse
-       their retained bytes before consuming the fixed PSP arena. */
-    for (size_t at = 0; at < layout->generated_text_used;) {
-        const char *candidate = layout->generated_text_storage + at;
-        size_t candidate_length = strlen(candidate);
-        if (candidate_length == length
-            && memcmp(candidate, text, length) == 0) {
-            return candidate;
-        }
-        at += candidate_length + 1;
-    }
-    if (layout->generated_text_used
-        > LAYOUT_GENERATED_TEXT_LIMIT - length - 1) return NULL;
-    if (layout->generated_text_storage == NULL) {
-        layout->generated_text_storage = budget_malloc(
-            layout->budget, LAYOUT_GENERATED_TEXT_LIMIT);
-        if (layout->generated_text_storage == NULL) return NULL;
-    }
-    char *retained =
-        layout->generated_text_storage + layout->generated_text_used;
-    memcpy(retained, text, length);
-    retained[length] = '\0';
-    layout->generated_text_used += length + 1;
-    return retained;
 }
 
 static bool point_in_box_clip(const LayoutDocument *layout,
@@ -3716,19 +4003,18 @@ static bool point_in_box_clip(const LayoutDocument *layout,
     if (clip_shape_code_kind(radius_code) != CLIP_SHAPE_CODE_NONE)
         return clip_shape_contains(radius_code, width, height,
                                    x - left, y - top);
-    int radii[4];
+    int radii[8];
     style_border_radius_resolve_corners(
         radius_code, width, height, radii);
     /* Already inside the rectangle. Distances from its inclusive edges
-       are nonnegative; test corners in CSS order, with 64-bit squares. */
+       are nonnegative; test corners in CSS order. */
     for (unsigned i = 0; i < 4; i++) {
-        int r = radii[i];
         int u = i == 1 || i == 2 ? right - 1 - x : x - left;
         int v = i >= 2 ? bottom - 1 - y : y - top;
-        if (u >= r || v >= r) continue;
-        uint32_t dx = (uint32_t) (r - 1 - u);
-        uint32_t dy = (uint32_t) (r - 1 - v);
-        return (uint64_t) dx * dx + (uint64_t) dy * dy < (uint64_t) r * r;
+        if (u >= radii[i] || v >= radii[i + 4u]) continue;
+        float dx = (float) (radii[i] - 1 - u) / (float) radii[i];
+        float dy = (float) (radii[i + 4u] - 1 - v) / (float) radii[i + 4u];
+        return dx * dx + dy * dy < 1.0f;
     }
     return true;
 }
@@ -3784,7 +4070,8 @@ const LinkRegion *layout_link_at(const LayoutDocument *layout, int x, int y)
     const LinkRegion *hit = NULL;
     for (size_t i = 0; i < layout->link_count; i++) {
         const LinkRegion *link = &layout->links[i];
-        if ((hit == NULL || link->z_index >= hit->z_index)
+        if (!link->pointer_transparent
+            && (hit == NULL || link->z_index >= hit->z_index)
             && layout_region_hit(layout, link->node, link->x, link->y,
                                  link->width, link->height, x, y, NULL, NULL))
             hit = link;
@@ -3799,7 +4086,8 @@ const ControlRegion *layout_control_at(const LayoutDocument *layout,
     const ControlRegion *hit = NULL;
     for (size_t i = 0; i < layout->control_count; i++) {
         const ControlRegion *control = &layout->controls[i];
-        if ((hit == NULL || control->z_index >= hit->z_index)
+        if (!control->pointer_transparent
+            && (hit == NULL || control->z_index >= hit->z_index)
             && layout_region_hit(layout, control->node, control->x,
                                  control->y, control->width,
                                  control->height, x, y, NULL, NULL))
@@ -4057,8 +4345,8 @@ bool layout_apply_focus_border_paint(
         uint32_t side_color = stylesheet_border_color(
             stylesheet, style, (StyleBorderSide) side, &side_alpha);
         if (side_color != color || side_alpha != alpha
-            || computed_style_border_line(
-                   style, (StyleBorderSide) side) != STYLE_BORDER_SOLID) {
+            || stylesheet_border_line(stylesheet, style,
+                   (StyleBorderSide) side) != STYLE_BORDER_SOLID) {
             return false;
         }
     }
@@ -4345,18 +4633,28 @@ static bool layout_focus_ellipsis_near(const DrawCommand *c,
                bounds[3] - bounds[1]);
 }
 
+static uint16_t layout_normalized_alpha_opacity(uint8_t alpha)
+{
+    return alpha == 0 ? 0 : alpha_opacity_scale(alpha);
+}
+
 /* Whether an owned text command is painted in `style`'s colour (or, when
    `either`, in `other`'s) and casts no text shadow. */
 static bool layout_focus_text_painted(const DrawCommand *c,
                                       const ComputedStyle *style,
                                       const ComputedStyle *other)
 {
-    bool painted = c->color == style->color
-        && c->opacity_scale == alpha_opacity_scale(style->color_alpha);
+    /* A recolor keeps the look of the lines, which both states share. */
+    uint32_t color = draw_command_color_gradient(c, NULL)
+        ? c->color : c->color & UINT32_C(0x00ffffff);
+    bool painted = color == style->color
+        && c->opacity_scale
+            == layout_normalized_alpha_opacity(style->color_alpha);
     return !draw_command_is_text_shadow(c)
-        && (painted || (c->color == other->color
+        && (painted || (color == other->color
                         && c->opacity_scale
-                            == alpha_opacity_scale(other->color_alpha)));
+                            == layout_normalized_alpha_opacity(
+                                   other->color_alpha)));
 }
 
 /* After the display-list scan ruled out painted alt text and unowned
@@ -4398,7 +4696,7 @@ bool layout_apply_focus_color_paint(
         || style->background_alpha != other->background_alpha;
     int bounds[4] = {INT_MAX, INT_MAX, INT_MIN, INT_MIN};
     const LayoutNodeBox *box = layout_box_for_node(layout, node);
-    uint16_t text_opacity = alpha_opacity_scale(style->color_alpha);
+    uint16_t text_opacity = layout_normalized_alpha_opacity(style->color_alpha);
     if (color && !dry_run && runs != NULL && runs->complete) {
         /* The dry run scanned the display list and listed every run it
            owns; since then only colours changed. Re-check those runs'
@@ -4415,7 +4713,7 @@ bool layout_apply_focus_color_paint(
 #endif
         for (size_t k = 0; k < runs->count; k++) {
             DrawCommand *c = &layout->commands[runs->owned[k]];
-            c->color = style->color;
+            c->color = (c->color & UINT32_C(0xff000000)) | style->color;
             c->opacity_scale = text_opacity;
         }
     } else if (color) {
@@ -4523,7 +4821,7 @@ bool layout_apply_focus_color_paint(
             if (listed->complete) {
                 for (size_t k = 0; k < listed->count; k++) {
                     DrawCommand *c = &layout->commands[listed->owned[k]];
-                    c->color = style->color;
+                    c->color = (c->color & UINT32_C(0xff000000)) | style->color;
                     c->opacity_scale = text_opacity;
                 }
             } else {
@@ -4539,7 +4837,7 @@ bool layout_apply_focus_color_paint(
                                                       texts->text_count)
                              : layout_text_borrowed_from(c, &owned_spans)))
                         continue;
-                    c->color = style->color;
+                    c->color = (c->color & UINT32_C(0xff000000)) | style->color;
                     c->opacity_scale = text_opacity;
                 }
             }
@@ -4550,8 +4848,10 @@ bool layout_apply_focus_color_paint(
            border widths of each edge, painted in either state's colour. */
         if (box == NULL || box->command_start > box->command_end
             || box->command_end > layout->count) return false;
-        uint16_t opacity = alpha_opacity_scale(style->background_alpha);
-        uint16_t other_opacity = alpha_opacity_scale(other->background_alpha);
+        uint16_t opacity =
+            layout_normalized_alpha_opacity(style->background_alpha);
+        uint16_t other_opacity =
+            layout_normalized_alpha_opacity(other->background_alpha);
         size_t match = SIZE_MAX;
         for (size_t i = box->command_start; i < box->command_end; i++) {
             const DrawCommand *c = &layout->commands[i];
@@ -4607,14 +4907,11 @@ bool layout_scroll_node(LayoutDocument *layout, lxb_dom_node_t *node,
     size_t index = layout_node_box_index(layout, node);
     if (index != SIZE_MAX) {
         LayoutNodeBox *box = &layout->node_boxes[index];
-        int maximum_x = box->content_width - box->client_width;
-        int maximum_y = box->content_height - box->client_height;
-        if (!box->clips_x || box->clip_only_x || maximum_x < 0) maximum_x = 0;
-        if (!box->clips_y || box->clip_only_y || maximum_y < 0) maximum_y = 0;
-        int minimum_x = box->scroll_rtl ? -maximum_x : 0;
-        if (box->scroll_rtl) maximum_x = 0;
+        int minimum_x, maximum_x, minimum_y, maximum_y;
+        layout_scroll_range(box, &minimum_x, &maximum_x, &minimum_y,
+                            &maximum_y);
         if (scroll_x < minimum_x) scroll_x = minimum_x;
-        if (scroll_y < 0) scroll_y = 0;
+        if (scroll_y < minimum_y) scroll_y = minimum_y;
         if (scroll_x > maximum_x) scroll_x = maximum_x;
         if (scroll_y > maximum_y) scroll_y = maximum_y;
         if (box->scroll_x != scroll_x || box->scroll_y != scroll_y) {

@@ -316,10 +316,13 @@ bool youtube_lite_html_header(YoutubeLiteHtml *html, const char *query,
         ".watch-hero{display:flex;gap:12px;"
         "align-items:flex-start;margin-bottom:4px}.watch-target{display:block;"
         "position:relative;overflow:hidden;background:#222;"
-        "flex:0 0 48%;max-width:230px;border-radius:8px;"
+        /* The link reserves the picture's box even when the image is
+           missing. A positioned child filling that box can paint a late
+           thumbnail without laying out the watch page again. */
+        "flex:0 0 48%;max-width:230px;aspect-ratio:16/9;border-radius:8px;"
         "color:#fff;text-decoration:none}.watch-target:focus{outline:2px solid "
         "#fff;outline-offset:2px}.watch{display:block;width:100%;min-width:0;"
-        "aspect-ratio:16 / 9;object-fit:cover;"
+        "height:100%;position:absolute;left:0;top:0;object-fit:cover;"
         /* The badge is a painted box, not an inline <svg>: an inline SVG only
            reaches the screen through the image pipeline (discovery, NanoSVG
            parse, rasterise, decoded-image budget), so it vanished on any
@@ -1825,14 +1828,17 @@ static void lite_build_video_pump(YoutubeLiteBuildWork *work)
                     lite_build_seek(work, (size_t) (renderer.end - work->decoded));
                     return;
                 }
-                if (!work->playlist_more
-                    && work->video_count < YOUTUBE_LITE_MAXIMUM_RESULTS) {
-                    work->videos[work->video_count++] = parsed;
-                    if (!parsed.unplayable) work->playlist_playable++;
-                } else if (!work->playlist_more) {
+                if (work->video_count >= YOUTUBE_LITE_MAXIMUM_RESULTS) {
+                    /* This row starts the next slice of the same response.
+                       Only its final slice needs the server continuation.
+                       Keep the separate title and ownership scan. */
                     work->playlist_more = true;
                     work->playlist_next_row = row;
+                    lite_build_after_videos(work);
+                    return;
                 }
+                work->videos[work->video_count++] = parsed;
+                if (!parsed.unplayable) work->playlist_playable++;
             }
         }
         lite_build_seek(

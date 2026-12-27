@@ -5,14 +5,15 @@ static bool psp_media_create_playback(PspMediaSession *media,
 {
     unsigned room_stage = 0;
     for (;;) {
+        /* A packet refusal or audio-only open has no video sizing result.
+           Never reclaim against a previous video or a previous attempt. */
+        size_t working = 0;
         if (psp_media_create_playback_once(
-                media, audio_start_us, error, error_size))
+                media, audio_start_us, &working, error, error_size))
             return true;
         if (media->platform.make_room == NULL || room_stage >= 2u
             || !media_failure_playback_memory(error))
             return false;
-        size_t working = media->use_swdec
-            ? media_psp_swdec_backend_last_working_set() : 0;
         /* The playback record and its preallocated packet come after. */
         size_t playback = PSP_MEDIA_MAXIMUM_PACKET_BYTES + 512u * KIB;
         size_t needed = working == 0 ? 0

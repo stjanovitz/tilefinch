@@ -203,13 +203,14 @@ static int page_data_route(const PageDataRoute *route)
 static int test_youtube_page_data_carriers(void)
 {
     /* Markup-significant characters reach a script element's JSON as JSON
-       escapes; its raw text decodes no character references. */
+       escapes; its raw text decodes no character references. The second
+       title also uses quotes inside a JSON string (\x5c\x22 on mobile). */
     static const PageDataRoute routes[] = {
         {"https://www.youtube.com/results?search_query=format",
          "https://m.youtube.com/results?search_query=format",
          "{\"contents\":[" PAGE_DATA_VIDEO("FORMAT00001",
              "Tom \\u0026 Jerry \\u003c/script\\u003e") ","
-         PAGE_DATA_VIDEO("FORMAT00002", "Second 'quoted' result") "]}",
+         PAGE_DATA_VIDEO("FORMAT00002", "Second 'quoted' \\\"result\\\"") "]}",
          NULL, {"FORMAT00001", "Tom &amp; Jerry &lt;/script&gt;", "FORMAT00002"},
          true},
         {"https://www.youtube.com/@formatfixture/videos",

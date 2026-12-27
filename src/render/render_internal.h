@@ -107,6 +107,8 @@ typedef struct {
     const struct RasterColorFilter *color_filter;
     uint8_t forced_dark_role;
     bool forced_dark;
+    /* The masks among the clips are seen to outside. */
+    bool unmasked;
     bool resolved_color_valid;
     uint32_t resolved_color_source;
     uint32_t resolved_color_value;
@@ -193,6 +195,10 @@ bool tile_cache_stage_layout(TileCache *cache,
 void tile_cache_commit_layout(TileCache *cache,
                               const LayoutDocument *layout,
                               LayoutDocument *visual, bool retain_fixed);
+/* Whether a picture that keeps its ratio is stretched over a box of another
+   shape, and so lies in its middle. */
+bool render_image_letterboxed(const DrawCommand *command, int box_width,
+                              int box_height);
 const unsigned char *render_image_pixels_for_command(
     TileCache *cache, const ImageResource *image, const DrawCommand *command,
     int *pixel_width, int *pixel_height,
@@ -255,19 +261,19 @@ void render_paint_cached_fixed_overlays(TileCache *cache, uint16_t *frame,
 void render_paint_sticky_overlays(TileCache *cache, uint16_t *frame,
                                   int scroll_y, int viewport_width,
                                   int viewport_height, size_t first_order);
-void render_paint_fixed_overlays(TileCache *cache, uint16_t *frame,
-                                 int scroll_y, int viewport_width,
-                                 int viewport_height, bool bounded_only);
+void render_paint_layers(TileCache *cache, uint16_t *frame, int scroll_y,
+                         int viewport_width, int viewport_height,
+                         bool fixed_cached);
 bool render_overflow_command_geometry_moved(const LayoutDocument *layout,
                                             size_t index, int *dx, int *dy,
                                             int *clip_left, int *clip_top,
                                             int *clip_right, int *clip_bottom,
                                             OverflowFallback *fallback,
-                                            const StickyRange *sticky, int sticky_dy);
+                                            const StickyMove *sticky);
 size_t render_overflow_rounded_clips_moved(const LayoutDocument *layout,
                                            size_t index, RoundedClip *clips,
                                            size_t capacity, OverflowFallback *fallback,
-                                           const StickyRange *sticky, int sticky_dy);
+                                           const StickyMove *sticky);
 void render_overflow_cache_destroy(TileCache *cache);
 bool render_overflow_cache_prepare(TileCache *cache);
 size_t render_overflow_cached_rounded_clips(const TileCache *cache,
@@ -539,7 +545,7 @@ static inline bool overflow_command_geometry(const LayoutDocument *layout,
                                       OverflowFallback *fallback)
 {
     return render_overflow_command_geometry_moved(layout, index, dx, dy,
-        clip_left, clip_top, clip_right, clip_bottom, fallback, NULL, 0);
+        clip_left, clip_top, clip_right, clip_bottom, fallback, NULL);
 }
 
 static inline size_t overflow_rounded_clips(const LayoutDocument *layout,
@@ -547,7 +553,7 @@ static inline size_t overflow_rounded_clips(const LayoutDocument *layout,
                                      size_t capacity, OverflowFallback *fallback)
 {
     return render_overflow_rounded_clips_moved(layout, index, clips, capacity,
-                                       fallback, NULL, 0);
+                                       fallback, NULL);
 }
 
 static inline void paint_scroll_indicator(const TileCache *cache, uint16_t *frame,

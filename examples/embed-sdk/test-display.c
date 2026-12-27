@@ -1082,9 +1082,7 @@ static int test_useful(void)
     return 0;
 }
 
-/* T7: an incremental compose equals a full one. The reference view
-   reports the whole frame before every step, so every compose copies
-   every tile. */
+/* T7: compare each settled incremental frame to a fresh full compose. */
 static const char events_page[] = PAGE_HEAD CARDS
     "<button id=b style='position:absolute;left:300px;top:300px;font-size:20px'>Count 0</button>"
     "<a href='#x' style='position:absolute;left:300px;top:360px'>Link</a>"
@@ -1110,17 +1108,26 @@ static int settle_pair(TilefinchView *v, TilefinchView *ref, const uint16_t **pv
 {
     /* Settled: both views have a frame and eight steps in a row did no
        paint work and no loading (slow sanitizer builds need the wait). */
-    for (unsigned quiet = 0, i = 0; (quiet < 8 || !*pv || !*pr) && i < 2000; ++i) {
-        CHECK(tilefinch_view_damage_all(ref));
+    unsigned quiet = 0;
+    for (unsigned i = 0; i < 2000; ++i) {
+        /* Forcing a full reference paint on every poll prevents idle.
+           Advance both clocks equally, even for the final comparison. */
+        bool compare = quiet == 8 && *pv && *pr;
+        if (compare) CHECK(tilefinch_view_damage_all(ref));
         TilefinchStep a = tilefinch_view_step(v, 16);
         TilefinchStep b = tilefinch_view_step(ref, 16);
+        CHECK(a.paint != TILEFINCH_PAINT_FAILED && b.paint != TILEFINCH_PAINT_FAILED);
+        CHECK(a.navigation != TILEFINCH_NAV_FAILED && b.navigation != TILEFINCH_NAV_FAILED);
         if (a.paint == TILEFINCH_PAINT_READY) { *fv = a.frame; *pv = a.frame.pixels; }
         if (b.paint == TILEFINCH_PAINT_READY) { *fr = b.frame; *pr = b.frame.pixels; }
-        bool idle = a.paint == TILEFINCH_PAINT_IDLE && b.paint == TILEFINCH_PAINT_IDLE
+        bool idle = a.paint == TILEFINCH_PAINT_IDLE
             && a.navigation != TILEFINCH_NAV_LOADING && b.navigation != TILEFINCH_NAV_LOADING;
-        quiet = idle ? quiet + 1 : 0;
+        if (compare && idle && b.paint == TILEFINCH_PAINT_READY) return 0;
+        quiet = !compare && idle && b.paint == TILEFINCH_PAINT_IDLE && *pv && *pr
+            ? quiet + 1 : 0;
     }
-    return 0;
+    fprintf(stderr, "display: views did not settle for a full reference paint\n");
+    return 1;
 }
 
 static int same_frames(const TilefinchFrame *a, const TilefinchFrame *b, const char *after)
@@ -1196,11 +1203,13 @@ static int test_incremental(void)
             } else if (!strcmp(n, "page scroll back")) {
                 tilefinch_view_scroll(x, -300);
             } else if (!strcmp(n, "navigation")) {
-                tilefinch_view_load_html(x, "https://panel.test/two", second, strlen(second));
-            } else if (!strcmp(n, "back")) {
-                tilefinch_view_history(x, false);
-            } else if (!strcmp(n, "forward")) {
-                tilefinch_view_history(x, true);
+                CHECK(tilefinch_view_load_html(x, "https://panel.test/two", second, strlen(second)));
+            } else if (!strcmp(n, "back") || !strcmp(n, "forward")) {
+                /* These are local documents, not fetchable history entries. */
+                bool forward = !strcmp(n, "forward");
+                const char *html = forward ? second : events_page;
+                const char *url = forward ? "https://panel.test/two" : "https://panel.test/";
+                CHECK(tilefinch_view_history_html(x, forward, url, html, strlen(html)));
             }
         }
         CHECK(!settle_pair(v, ref, &pv, &pr, &fv, &fr));

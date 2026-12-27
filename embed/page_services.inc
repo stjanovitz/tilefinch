@@ -374,7 +374,6 @@ bool tilefinch_view_commit_field(TilefinchView *v, TilefinchField *field,
     if (!active(v) || draft_waiting(v) || v->input.composing || !value ||
         !field_current(v, &ticket) || !browser_engine_replace_text(v->engine, value, length))
         return false;
-    v->input.editing = false;
     /* Input/change handlers may have changed the form or moved focus. */
     if (submit && !ticket.multiline && field_current(v, &ticket))
         *submit = enter || browser_engine_keyboard_done_submits(v->engine);

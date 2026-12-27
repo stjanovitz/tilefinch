@@ -7,7 +7,7 @@
   };
   check("none", read("none") === "none");
   const linear = read("linear-gradient(90deg, rgba(10, 20, 30, 0.5) 0%, blue 100%)");
-  check("linear syntax", /^linear-gradient\(90deg, rgba\(10, 20, 30, 0\.50[12]\) 0%, rgb\(0, 0, 255\) 100%\)$/.test(linear));
+  check("linear syntax", /^linear-gradient\(90deg, rgba\(10, 20, 30, 0\.5\) 0%, rgb\(0, 0, 255\) 100%\)$/.test(linear));
   const radial = read("repeating-radial-gradient(circle, red 0%, blue 75%)");
   check("radial syntax", /^repeating-radial-gradient\(circle,/.test(radial) && !radial.includes("deg"));
   const mixed = read("linear-gradient(45deg, red, blue), url(/sample.svg), none");

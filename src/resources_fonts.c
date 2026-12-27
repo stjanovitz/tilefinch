@@ -88,6 +88,7 @@ bool fonts_external_loader_begin(ExternalFontLoader *loader,
     stats->duplicate_sources = discovery.duplicate_sources;
     stats->skipped_limit = discovery.skipped_family_limit
                            + discovery.skipped_source_limit;
+    stylesheet_web_fonts_restart(sheet);
     loader->started_ms = resource_now_ms();
     loader->deadline_ms = loader->started_ms + (double) timeout_ms;
     loader->active = stats->sources_discovered != 0;
@@ -100,9 +101,8 @@ bool fonts_external_loader_pending(const ExternalFontLoader *loader)
 }
 
 _Static_assert(TILEFINCH_WEB_FONT_FAMILY_LIMIT <= 8
-    && TILEFINCH_WEB_FONT_FAMILY_LIMIT * TILEFINCH_WEB_FONT_WEIGHT_LIMIT <= 64
-    && STYLE_WEB_FONT_TOTAL_SOURCE_LIMIT <= 64,
-    "font continuation masks must cover all sources and faces");
+    && TILEFINCH_WEB_FONT_FAMILY_LIMIT * TILEFINCH_WEB_FONT_WEIGHT_LIMIT <= 64,
+    "font continuation masks must cover all faces");
 
 static bool font_loader_source_required(const ExternalFontLoader *loader,
     const Stylesheet *sheet, const StylesheetWebFontSource *source)
@@ -124,53 +124,45 @@ static bool font_loader_source_required(const ExternalFontLoader *loader,
 /* Of the sources not yet tried for the face `at` belongs to, the one that
    covers most of the text; the first declared of equals. A face's sources
    are consecutive. */
-static size_t font_loader_best_source(const ExternalFontLoader *loader,
-                                      const Stylesheet *sheet, size_t at,
-                                      size_t count)
+static size_t font_loader_best_source(const Stylesheet *sheet, size_t at)
 {
     StylesheetWebFontSource first, other;
     if (!stylesheet_web_font_source(sheet, at, &first)) return at;
     size_t best = at;
     uint8_t priority = first.text_priority;
-    for (size_t i = at + 1u; i < count && i < STYLE_WEB_FONT_TOTAL_SOURCE_LIMIT
-             && stylesheet_web_font_source(sheet, i, &other)
+    for (size_t i = at + 1u; stylesheet_web_font_source(sheet, i, &other)
              && other.family_slot == first.family_slot
              && other.face_slot == first.face_slot; i++) {
-        if ((loader->processed_sources & (UINT64_C(1) << i)) != 0
-            || other.text_priority <= priority) continue;
+        if (other.tried || other.text_priority <= priority) continue;
         best = i;
         priority = other.text_priority;
     }
     return best;
 }
 
-static bool font_loader_next(ExternalFontLoader *loader, const Stylesheet *sheet)
+static bool font_loader_next(ExternalFontLoader *loader, Stylesheet *sheet)
 {
-    size_t count = stylesheet_web_font_source_count(sheet);
-    size_t fallback = SIZE_MAX;
-    for (size_t at = 0; at < count && at < STYLE_WEB_FONT_TOTAL_SOURCE_LIMIT; at++) {
-        StylesheetWebFontSource source = {0};
-        if ((loader->processed_sources & (UINT64_C(1) << at)) == 0
-            && (!loader->usage_filter
-                || (stylesheet_web_font_source(sheet, at, &source)
-                    && font_loader_source_required(loader, sheet, &source)))) {
-            uint64_t bit = UINT64_C(1) << (source.family_slot * TILEFINCH_WEB_FONT_WEIGHT_LIMIT + source.face_slot);
-            if (loader->usage_filter && !(loader->preferred_faces & bit)) {
-                if (fallback == SIZE_MAX) fallback = at;
-                continue;
-            }
-            loader->next_source =
-                font_loader_best_source(loader, sheet, at, count);
-            return true;
+    (void) stylesheet_web_font_refill(sheet);
+    size_t fallback = SIZE_MAX, at = 0;
+    StylesheetWebFontSource source = {0};
+    for (; stylesheet_web_font_source(sheet, at, &source); at++) {
+        if (source.tried
+            || !font_loader_source_required(loader, sheet, &source)) continue;
+        uint64_t bit = UINT64_C(1) << (source.family_slot * TILEFINCH_WEB_FONT_WEIGHT_LIMIT + source.face_slot);
+        if (loader->usage_filter && !(loader->preferred_faces & bit)) {
+            if (fallback == SIZE_MAX) fallback = at;
+            continue;
         }
+        loader->next_source = font_loader_best_source(sheet, at);
+        return true;
     }
-    loader->next_source = fallback == SIZE_MAX ? count
-        : font_loader_best_source(loader, sheet, fallback, count);
+    loader->next_source = fallback == SIZE_MAX ? at
+        : font_loader_best_source(sheet, fallback);
     return fallback != SIZE_MAX;
 }
 
 void fonts_external_loader_prioritize_faces(ExternalFontLoader *loader,
-    const Stylesheet *sheet, uint64_t required_faces, uint64_t preferred_faces)
+    Stylesheet *sheet, uint64_t required_faces, uint64_t preferred_faces)
 {
     preferred_faces &= required_faces;
     if (loader == NULL || sheet == NULL || loader->cancelled
@@ -216,6 +208,12 @@ static void font_loader_expire(ExternalFontLoader *loader,
     fonts_external_loader_cancel(loader, scheduler, stats);
 }
 
+static bool font_loader_script_source(const char *reference)
+{
+    return strncmp(reference, STYLE_SCRIPT_FONT_SCHEME,
+                   sizeof(STYLE_SCRIPT_FONT_SCHEME) - 1u) == 0;
+}
+
 static bool font_loader_resolve_source(
     Stylesheet *sheet, size_t index, const char *document_base_url,
     const char *document_url, const char *referrer_policy,
@@ -234,7 +232,8 @@ static bool font_loader_resolve_source(
     *source_referrer_policy = source->source_referrer_policy != NULL
         ? source->source_referrer_policy : referrer_policy;
     if (source->reference == NULL) return false;
-    if (strncasecmp(source->reference, "data:", 5) == 0) {
+    if (strncasecmp(source->reference, "data:", 5) == 0
+        || font_loader_script_source(source->reference)) {
         resolved[0] = '\0';
         return true;
     }
@@ -243,11 +242,14 @@ static bool font_loader_resolve_source(
 
 static void font_loader_publish_encoded(
     Stylesheet *sheet, FontFace *destination, Budget *budget,
-    const StylesheetWebFontSource *source, const unsigned char *bytes,
+    const StylesheetWebFontSource *source, const FontFace *same,
+    const unsigned char *bytes,
     size_t length, size_t maximum_face_backend_bytes,
     ExternalFontStats *stats, bool *face_loaded)
 {
-    bool shared = false;
+    bool shared = same != NULL
+        && font_face_share_encoded(destination, same, budget, bytes, length,
+                                   maximum_face_backend_bytes);
     const WebFontSet *loaded_fonts = stylesheet_web_font_set(sheet);
     for (size_t family = 0; loaded_fonts != NULL && !shared
          && family < TILEFINCH_WEB_FONT_FAMILY_LIMIT; family++) {
@@ -260,12 +262,125 @@ static void font_loader_publish_encoded(
                                          maximum_face_backend_bytes)) {
         stats->loaded_faces++;
         destination->authored_weight = source->weight;
+        destination->adjust = source->adjust;
         if (!shared) stats->retained_encoded_bytes += destination->data_length;
         *face_loaded = true;
     } else {
         stats->failed++;
         stats->unsupported++;
     }
+}
+
+/* The bytes were fetched and admitted when script loaded the face. */
+static void font_loader_take_script_face(
+    ExternalFontLoader *loader, Stylesheet *sheet, Budget *budget,
+    const StylesheetWebFontSource *source, FontFace *destination,
+    size_t maximum_face_backend_bytes, ExternalFontStats *stats,
+    bool *face_loaded)
+{
+    if (destination->loaded || loader->script_face == NULL) return;
+    const FontFace *face = loader->script_face(
+        loader->script_faces, (uint32_t) strtoul(
+            source->reference + sizeof(STYLE_SCRIPT_FONT_SCHEME) - 1u, NULL,
+            10));
+    if (face != NULL && face->loaded && face->data != NULL)
+        font_loader_publish_encoded(sheet, destination, budget, source, face,
+                                    face->data, face->data_length,
+                                    maximum_face_backend_bytes, stats,
+                                    face_loaded);
+}
+
+bool fonts_external_loader_take_script_faces(
+    ExternalFontLoader *loader, Stylesheet *sheet, Budget *budget,
+    size_t maximum_face_backend_bytes, ExternalFontStats *stats)
+{
+    bool loaded = false;
+    StylesheetWebFontSource source;
+    for (size_t at = 0; stylesheet_web_font_source(sheet, at, &source); at++) {
+        if (!font_loader_script_source(source.reference)) continue;
+        font_loader_take_script_face(
+            loader, sheet, budget, &source,
+            stylesheet_web_font_face_at(sheet, source.family_slot,
+                                        source.face_slot),
+            maximum_face_backend_bytes, stats, &loaded);
+    }
+    return loaded;
+}
+
+/* Takes the answer to the pending request. */
+static __attribute__((noinline)) void font_loader_settle(
+    ExternalFontLoader *loader, Stylesheet *sheet, Budget *budget,
+    const char *document_base_url, const char *document_url,
+    const char *referrer_policy, BrowserSession *session,
+    FetchResult *fetched, bool success, size_t maximum_total_encoded_bytes,
+    size_t maximum_single_encoded_bytes, size_t maximum_face_backend_bytes,
+    ExternalFontStats *stats, bool *face_loaded)
+{
+    StylesheetWebFontSource settled = {0};
+    size_t settled_index = 0;
+    while (stylesheet_web_font_source(sheet, settled_index, &settled)
+           && settled.reference != loader->pending_reference)
+        settled_index++;
+    StylesheetWebFontSource source = {0};
+    FontFace *destination = NULL;
+    const char *referrer_source = NULL;
+    const char *source_referrer_policy = NULL;
+    char resolved[4096];
+    if (!font_loader_resolve_source(
+            sheet, settled_index, document_base_url, document_url,
+            referrer_policy, &source, &destination, &referrer_source,
+            &source_referrer_policy, resolved)) {
+        stats->failed++;
+        return;
+    }
+    size_t source_bytes_charged = font_charge_encoded_bytes(
+        stats, fetched->received_body_bytes,
+        maximum_total_encoded_bytes);
+    if (!success) {
+        if (fetched->timed_out) stats->deadline_exceeded = true;
+        stats->failed++;
+        return;
+    }
+    TilefinchRequestContext request_context = {
+        .target_url = resolved,
+        .initiator_url = document_url,
+        .top_level_url = document_url,
+        .method = "GET",
+        .mode = TILEFINCH_REQUEST_MODE_CORS,
+        .credentials = TILEFINCH_CREDENTIALS_SAME_ORIGIN,
+        .destination = TILEFINCH_DESTINATION_FONT
+    };
+    font_accept_response_cookies(
+        session, &request_context, resolved, fetched);
+    if (fetched->status_code < 200 || fetched->status_code > 299) {
+        stats->failed++;
+        return;
+    }
+    size_t additional_bytes =
+        fetched->length > source_bytes_charged
+            ? fetched->length - source_bytes_charged : 0;
+    size_t request_maximum =
+        maximum_total_encoded_bytes >=
+                stats->encoded_bytes - source_bytes_charged
+            ? maximum_total_encoded_bytes
+                - (stats->encoded_bytes - source_bytes_charged)
+            : 0;
+    if (request_maximum > maximum_single_encoded_bytes) {
+        request_maximum = maximum_single_encoded_bytes;
+    }
+    if (fetched->length > request_maximum
+        || additional_bytes > maximum_total_encoded_bytes
+                               - stats->encoded_bytes) {
+        stats->skipped_limit++;
+        return;
+    }
+    if (additional_bytes != 0) {
+        (void) font_charge_encoded_bytes(
+            stats, additional_bytes, maximum_total_encoded_bytes);
+    }
+    font_loader_publish_encoded(sheet, destination, budget, &source, NULL,
+        (const unsigned char *) fetched->data, fetched->length,
+        maximum_face_backend_bytes, stats, face_loaded);
 }
 
 bool fonts_external_loader_step(
@@ -326,7 +441,6 @@ bool fonts_external_loader_step(
             (void) fetch_scheduler_discard(
                 scheduler, loader->request_id);
             loader->request_id = 0;
-            loader->processed_sources |= UINT64_C(1) << loader->pending_source;
             loader->active = font_loader_next(loader, sheet);
             stats->failed++;
             font_loader_update_elapsed(loader, stats);
@@ -343,79 +457,14 @@ bool fonts_external_loader_step(
             }
             return true;
         }
-        size_t settled_index = loader->pending_source;
         loader->request_id = 0;
-        loader->processed_sources |= UINT64_C(1) << settled_index;
-        loader->active = font_loader_next(loader, sheet);
-        StylesheetWebFontSource source = {0};
-        FontFace *destination = NULL;
-        const char *referrer_source = NULL;
-        const char *source_referrer_policy = NULL;
-        char resolved[4096];
-        if (!font_loader_resolve_source(
-                sheet, settled_index, document_base_url, document_url,
-                referrer_policy, &source, &destination, &referrer_source,
-                &source_referrer_policy, resolved)) {
-            stats->failed++;
-            fetch_result_free(fetched);
-            font_loader_update_elapsed(loader, stats);
-            return true;
-        }
-        size_t source_bytes_charged = font_charge_encoded_bytes(
-            stats, fetched->received_body_bytes,
-            maximum_total_encoded_bytes);
-        if (!success) {
-            if (fetched->timed_out) stats->deadline_exceeded = true;
-            stats->failed++;
-            fetch_result_free(fetched);
-            font_loader_update_elapsed(loader, stats);
-            return true;
-        }
-        TilefinchRequestContext request_context = {
-            .target_url = resolved,
-            .initiator_url = document_url,
-            .top_level_url = document_url,
-            .method = "GET",
-            .mode = TILEFINCH_REQUEST_MODE_CORS,
-            .credentials = TILEFINCH_CREDENTIALS_SAME_ORIGIN,
-            .destination = TILEFINCH_DESTINATION_FONT
-        };
-        font_accept_response_cookies(
-            session, &request_context, resolved, fetched);
-        if (fetched->status_code < 200 || fetched->status_code > 299) {
-            stats->failed++;
-            fetch_result_free(fetched);
-            font_loader_update_elapsed(loader, stats);
-            return true;
-        }
-        size_t additional_bytes =
-            fetched->length > source_bytes_charged
-                ? fetched->length - source_bytes_charged : 0;
-        size_t request_maximum =
-            maximum_total_encoded_bytes >=
-                    stats->encoded_bytes - source_bytes_charged
-                ? maximum_total_encoded_bytes
-                    - (stats->encoded_bytes - source_bytes_charged)
-                : 0;
-        if (request_maximum > maximum_single_encoded_bytes) {
-            request_maximum = maximum_single_encoded_bytes;
-        }
-        if (fetched->length > request_maximum
-            || additional_bytes > maximum_total_encoded_bytes
-                                   - stats->encoded_bytes) {
-            stats->skipped_limit++;
-            fetch_result_free(fetched);
-            font_loader_update_elapsed(loader, stats);
-            return true;
-        }
-        if (additional_bytes != 0) {
-            (void) font_charge_encoded_bytes(
-                stats, additional_bytes, maximum_total_encoded_bytes);
-        }
-        font_loader_publish_encoded(sheet, destination, budget, &source,
-            (const unsigned char *) fetched->data, fetched->length,
-            maximum_face_backend_bytes, stats, face_loaded);
+        font_loader_settle(loader, sheet, budget, document_base_url,
+                           document_url, referrer_policy, session, fetched,
+                           success, maximum_total_encoded_bytes,
+                           maximum_single_encoded_bytes,
+                           maximum_face_backend_bytes, stats, face_loaded);
         fetch_result_free(fetched);
+        loader->active = font_loader_next(loader, sheet);
         font_loader_update_elapsed(loader, stats);
         return true;
     }
@@ -428,17 +477,13 @@ bool fonts_external_loader_step(
             return true;
         }
         size_t index = loader->next_source;
-        if ((loader->processed_sources & (UINT64_C(1) << index)) != 0) {
-            loader->next_source++;
-            continue;
-        }
         StylesheetWebFontSource candidate = {0};
         if (loader->usage_filter && stylesheet_web_font_source(sheet, index, &candidate)
             && !font_loader_source_required(loader, sheet, &candidate)) {
             loader->next_source++;
             continue;
         }
-        loader->processed_sources |= UINT64_C(1) << index;
+        stylesheet_web_font_set_tried(sheet, index, true);
         StylesheetWebFontSource source = {0};
         FontFace *destination = NULL;
         const char *referrer_source = NULL;
@@ -451,6 +496,16 @@ bool fonts_external_loader_step(
             stats->failed++;
             loader->next_source++;
             continue;
+        }
+        if (font_loader_script_source(source.reference)) {
+            font_loader_take_script_face(loader, sheet, budget, &source,
+                                         destination,
+                                         maximum_face_backend_bytes, stats,
+                                         face_loaded);
+            loader->active = font_loader_next(loader, sheet);
+            font_loader_update_elapsed(loader, stats);
+            if (!*face_loaded) continue;
+            return true;
         }
         bool embedded = strncasecmp(source.reference, "data:", 5) == 0;
         if (!tilefinch_csp_allows_request(
@@ -471,8 +526,8 @@ bool fonts_external_loader_step(
             loader->next_source++;
             continue;
         }
-        size_t remaining_bytes = maximum_total_encoded_bytes
-                                 - stats->encoded_bytes;
+        size_t remaining_bytes = resource_room(
+            maximum_total_encoded_bytes, stats->encoded_bytes, 0);
         size_t maximum = maximum_single_encoded_bytes < remaining_bytes
                          ? maximum_single_encoded_bytes : remaining_bytes;
         if (maximum == 0) {
@@ -492,7 +547,7 @@ bool fonts_external_loader_step(
                 (void) font_charge_encoded_bytes(stats, length,
                                                   maximum_total_encoded_bytes);
                 font_loader_publish_encoded(sheet, destination, budget, &source,
-                    bytes, length, maximum_face_backend_bytes, stats, face_loaded);
+                    NULL, bytes, length, maximum_face_backend_bytes, stats, face_loaded);
             } else if (decoded == DATA_URL_TOO_LARGE) {
                 stats->skipped_limit++;
             } else {
@@ -545,7 +600,7 @@ bool fonts_external_loader_step(
         FetchPreparedPageRequest *prepared = budget_malloc_category(
             budget, BUDGET_CATEGORY_RESOURCE, sizeof(*prepared));
         if (prepared == NULL) {
-            loader->processed_sources &= ~(UINT64_C(1) << index);
+            stylesheet_web_font_set_tried(sheet, index, false);
             font_loader_update_elapsed(loader, stats);
             return true;
         }
@@ -558,14 +613,19 @@ bool fonts_external_loader_step(
             continue;
         }
         const FetchRequest *request = fetch_prepared_page_request(prepared);
-        double remaining_ms = loader->deadline_ms - resource_now_ms();
-        long request_timeout = remaining_ms < 1.0
-            ? 1 : (long) remaining_ms;
+        long request_timeout = resource_timeout_ms(
+            loader->deadline_ms, resource_now_ms(), LONG_MAX);
+        if (!request_timeout) {
+            budget_free(budget, prepared);
+            stylesheet_web_font_set_tried(sheet, index, false);
+            font_loader_expire(loader, scheduler, stats);
+            return true;
+        }
         uint64_t request_id = fetch_scheduler_enqueue(
             scheduler, resolved, request, maximum, request_timeout);
         budget_free(budget, prepared);
         if (request_id == 0) {
-            loader->processed_sources &= ~(UINT64_C(1) << index);
+            stylesheet_web_font_set_tried(sheet, index, false);
             /* A shared page scheduler can be temporarily full. Preserve
                source order and retry this source during the next idle slice. */
             font_loader_update_elapsed(loader, stats);
@@ -573,6 +633,7 @@ bool fonts_external_loader_step(
         }
         stats->attempted++;
         loader->pending_source = index;
+        loader->pending_reference = source.reference;
         loader->request_id = request_id;
         font_loader_update_elapsed(loader, stats);
         return true;

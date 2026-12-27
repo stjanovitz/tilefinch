@@ -87,11 +87,19 @@ static bool runtime_dispatch_cancelable(
 #endif
     for (int i = 0; i < argc; i++) JS_FreeValue(context, arguments[i]);
     bool allowed = called && JS_ToBool(context, returned) > 0;
+    if (callback == SCRIPT_HOST_DISPATCH_INPUT_HANDLE) {
+        /* A number is one more than the packed selection. */
+        double selection = 0;
+        if (allowed && JS_IsNumber(returned))
+            (void) JS_ToFloat64(context, &selection, returned);
+        runtime->result.input_selection = selection - 1;
+    }
     JS_FreeValue(context, returned);
 
     uint64_t jobs;
     RuntimeEventCompletion status = js_runtime_complete_event(
-        runtime, called, trace ? &jobs : NULL);
+        runtime, called, callback == SCRIPT_HOST_DISPATCH_HANDLE
+            && trace_event && !strcmp(trace_event, "focus"), trace ? &jobs : NULL);
     if (trace) runtime_trace_dispatch(trace_event, phase, begin, call, jobs,
                                      tilefinch_platform_monotonic_time_us());
 #ifndef TILEFINCH_NO_TRACE
@@ -429,7 +437,7 @@ bool script_runtime_exit_page_fullscreen(ScriptRuntime *runtime)
     js_rt_runtime_arm_watchdog(runtime);
     bool called = js_runtime_call_host(
         runtime, SCRIPT_HOST_EXIT_FULLSCREEN, 0, NULL, NULL);
-    RuntimeEventCompletion status = js_runtime_complete_event(runtime, called, NULL);
+    RuntimeEventCompletion status = js_runtime_complete_event(runtime, called, false, NULL);
     js_rt_runtime_finish_slice_state(runtime);
     return status == EVENT_COMPLETE;
 }
@@ -454,7 +462,7 @@ bool script_runtime_confirm_leave(ScriptRuntime *runtime)
     bool called = js_runtime_call_host(runtime, SCRIPT_HOST_BEFORE_UNLOAD, 0, NULL, &result);
     bool confirm = called && JS_ToBool(runtime->context, result) == 0;
     JS_FreeValue(runtime->context, result);
-    js_runtime_complete_event(runtime, called, NULL);
+    js_runtime_complete_event(runtime, called, false, NULL);
     js_rt_runtime_finish_slice_state(runtime);
     return confirm;
 }
@@ -511,6 +519,7 @@ bool script_runtime_dispatch_input_node(ScriptRuntime *runtime,
                                         const char *data,
                                         const char *input_type,
                                         const char *current_value,
+                                        double selection,
                                         ScriptResult *result)
 {
     if (runtime == NULL || node == NULL || event_type == NULL
@@ -519,16 +528,17 @@ bool script_runtime_dispatch_input_node(ScriptRuntime *runtime,
     int64_t handle = js_rt_bridge_register_node(&runtime->bridge, node);
     if (handle == 0) return false;
     js_rt_runtime_arm_watchdog(runtime);
-    JSValue arguments[5] = {
+    JSValue arguments[6] = {
         JS_NewInt64(runtime->context, handle),
         JS_NewString(runtime->context, event_type),
         data == NULL ? JS_NULL : JS_NewString(runtime->context, data),
         JS_NewString(runtime->context, input_type),
         current_value == NULL
-            ? JS_NULL : JS_NewString(runtime->context, current_value)
+            ? JS_NULL : JS_NewString(runtime->context, current_value),
+        JS_NewFloat64(runtime->context, selection)
     };
     return runtime_dispatch_cancelable(
-        runtime, SCRIPT_HOST_DISPATCH_INPUT_HANDLE, 5, arguments,
+        runtime, SCRIPT_HOST_DISPATCH_INPUT_HANDLE, 6, arguments,
         result, NULL, 0);
 }
 
@@ -635,13 +645,14 @@ bool script_runtime_consume_mutations(ScriptRuntime *runtime,
 
 bool script_runtime_consume_navigation(ScriptRuntime *runtime, char *url,
                                        size_t url_size, bool *replace,
-                                       bool *user_activated)
+                                       bool *reload, bool *user_activated)
 {
     if (runtime == NULL || url == NULL || url_size == 0
         || !runtime->bridge.navigation_requested) return false;
     JS_RT_XHR_COUNT(runtime, navigation_consumed);
     snprintf(url, url_size, "%s", runtime->bridge.navigation_url);
     if (replace != NULL) *replace = runtime->bridge.navigation_replace;
+    if (reload != NULL) *reload = runtime->bridge.navigation_reload;
     if (user_activated != NULL)
         *user_activated = runtime->bridge.navigation_user_activated;
     runtime->bridge.navigation_requested = false;
@@ -649,7 +660,66 @@ bool script_runtime_consume_navigation(ScriptRuntime *runtime, char *url,
     runtime->bridge.navigation_user_activated = false;
     runtime->bridge.navigation_follows_link = false;
     runtime->bridge.navigation_url[0] = '\0';
+    runtime->bridge.navigation_delta = 0;
     return true;
+}
+
+int script_runtime_navigation_delta(const ScriptRuntime *runtime)
+{
+    return runtime != NULL && runtime->bridge.navigation_requested
+        ? runtime->bridge.navigation_delta : 0;
+}
+
+void script_runtime_seed_history(ScriptRuntime *runtime, ScriptVisitKind visit,
+                                 unsigned length, uint32_t position,
+                                 const char *state)
+{
+    if (runtime == NULL) return;
+    runtime->bridge.history_length = length;
+    if (visit == SCRIPT_VISIT_NAVIGATE) return;
+    JSContext *context = runtime->context;
+    JSValue arguments[3] = {
+        JS_NewUint32(context, position), JS_NewUint32(context, visit),
+        state == NULL ? JS_NULL : JS_NewString(context, state)
+    };
+    /* A visit whose state finds no memory goes on without it. */
+    if (JS_IsException(arguments[2])) {
+        JS_FreeValue(context, JS_GetException(context));
+        arguments[2] = JS_NULL;
+    }
+    JSValue ignored = JS_UNDEFINED;
+    if (!js_runtime_call_host(runtime, SCRIPT_HOST_ENTRY_STATE, 3, arguments,
+                              &ignored))
+        JS_FreeValue(context, JS_GetException(context));
+    JS_FreeValue(context, ignored);
+    JS_FreeValue(context, arguments[2]);
+}
+
+bool script_runtime_history_state(ScriptRuntime *runtime, uint32_t position,
+                                  char **state)
+{
+    *state = NULL;
+    if (runtime == NULL || !runtime->bridge.history_edited) return false;
+    JSContext *context = runtime->context;
+    JSValue argument = JS_NewUint32(context, position), value = JS_UNDEFINED;
+    if (!js_runtime_call_host(runtime, SCRIPT_HOST_ENTRY_STATE, 1, &argument,
+                              &value)) {
+        JS_FreeValue(context, JS_GetException(context));
+        return false;
+    }
+    bool known = !JS_IsUndefined(value);
+    size_t length = 0;
+    const char *text = JS_IsString(value)
+        ? JS_ToCStringLen(context, &length, value) : NULL;
+    /* The next document needs the memory more than this entry's state. */
+    Budget *budget = runtime->bridge.budget;
+    if (text != NULL && length < budget_remaining(budget) / 8u)
+        *state = budget_malloc_category(budget, BUDGET_CATEGORY_NAVIGATION,
+                                        length + 1u);
+    if (*state != NULL) memcpy(*state, text, length + 1u);
+    if (text != NULL) JS_FreeCString(context, text);
+    JS_FreeValue(context, value);
+    return known;
 }
 
 void script_runtime_note_link_default(ScriptRuntime *runtime)
@@ -815,9 +885,19 @@ bool script_runtime_update_media_state(
     }
     /* A media report is a task too. Its promises must see this position,
        not the next report's. No telemetry snapshot on the player path. */
-    RuntimeEventCompletion status = js_runtime_complete_event(runtime, called, NULL);
+    RuntimeEventCompletion status = js_runtime_complete_event(runtime, called, false, NULL);
     js_rt_runtime_finish_slice_state(runtime);
     return status == EVENT_COMPLETE;
+}
+
+bool script_runtime_scroll_requested(const ScriptRuntime *runtime)
+{
+    return runtime != NULL && runtime->bridge.scroll_requested;
+}
+
+bool script_runtime_scroll_manual(const ScriptRuntime *runtime)
+{
+    return runtime != NULL && runtime->bridge.scroll_restoration_manual;
 }
 
 bool script_runtime_consume_scroll(ScriptRuntime *runtime, int *scroll_y)
@@ -868,10 +948,12 @@ static void geometry_inputs_restore(ScriptRuntime *runtime)
     runtime->geometry_serial++;
 }
 
-void script_runtime_set_layout(ScriptRuntime *runtime, LayoutDocument *layout,
-                               int viewport_height)
+static void script_runtime_take_layout(ScriptRuntime *runtime,
+                                       LayoutDocument *layout,
+                                       int viewport_height, bool parser)
 {
     if (runtime == NULL) return;
+    runtime->bridge.layout_from_parser = parser;
     if (runtime->geometry_layout != NULL) {
         layout_destroy(runtime->geometry_layout);
         budget_free(runtime->budget, runtime->geometry_layout);
@@ -887,13 +969,23 @@ void script_runtime_set_layout(ScriptRuntime *runtime, LayoutDocument *layout,
     runtime->bridge.viewport_height = viewport_height > 0
                                       ? viewport_height : 272;
     if (layout != NULL) {
-        for (size_t i = 0; i < runtime->bridge.scroll_intent_count; i++) {
-            ElementScrollIntent *intent =
-                &runtime->bridge.scroll_intents[i];
-            (void) layout_scroll_node(layout, intent->node,
-                                      intent->scroll_x, intent->scroll_y);
-        }
+        js_rt_bridge_scroll_intents_apply(
+            &runtime->bridge, layout,
+            parser ? SCROLL_INTENT_SNAPSHOT : SCROLL_INTENT_PAGE);
     }
+}
+
+void script_runtime_set_layout(ScriptRuntime *runtime, LayoutDocument *layout,
+                               int viewport_height)
+{
+    script_runtime_take_layout(runtime, layout, viewport_height, false);
+}
+
+void script_runtime_set_parser_layout(ScriptRuntime *runtime,
+                                      LayoutDocument *layout,
+                                      int viewport_height)
+{
+    script_runtime_take_layout(runtime, layout, viewport_height, true);
 }
 
 static bool geometry_environment_current(const ScriptRuntime *runtime,
@@ -1138,12 +1230,9 @@ static void geometry_snapshot_release(ScriptRuntime *runtime)
     runtime->geometry_paint_stale = false;
     geometry_inputs_restore(runtime);
     /* Element scrolls set meanwhile moved only the snapshot's boxes. */
-    for (size_t i = 0; bridge->layout != NULL
-                       && i < bridge->scroll_intent_count; i++) {
-        ElementScrollIntent *intent = &bridge->scroll_intents[i];
-        (void) layout_scroll_node(bridge->layout, intent->node,
-                                  intent->scroll_x, intent->scroll_y);
-    }
+    if (bridge->layout != NULL)
+        js_rt_bridge_scroll_intents_apply(bridge, bridge->layout,
+                                          SCROLL_INTENT_STALE_LAYOUT);
 }
 
 const LayoutDocument *script_runtime_geometry_reading(
@@ -1312,12 +1401,22 @@ bool script_runtime_flush_geometry_layout_reuse(
 #endif
     layout_transfer_scroll_state(runtime->geometry_incumbent,
                                  runtime->geometry_layout);
-    for (size_t i = 0; i < bridge->scroll_intent_count; i++) {
-        ElementScrollIntent *intent = &bridge->scroll_intents[i];
-        (void) layout_scroll_node(runtime->geometry_layout, intent->node,
-                                  intent->scroll_x, intent->scroll_y);
-    }
+    js_rt_bridge_scroll_intents_apply(bridge, runtime->geometry_layout,
+                                      SCROLL_INTENT_SNAPSHOT);
     bridge->layout = runtime->geometry_layout;
+    /* Content that no longer reaches a position moves the box for good, even
+       when it grows back before the page is laid out again. */
+    const LayoutDocument *was = runtime->geometry_incumbent;
+    for (size_t i = 0; was != NULL && i < was->node_box_count; i++) {
+        const LayoutNodeBox *old = &was->node_boxes[i];
+        const LayoutNodeBox *box = (old->scroll_x == 0 && old->scroll_y == 0)
+            || js_rt_bridge_scroll_intent_wanted(bridge, old->node) != NULL
+            ? NULL : layout_box_for_node(bridge->layout, old->node);
+        if (box != NULL && (box->scroll_x != old->scroll_x
+                            || box->scroll_y != old->scroll_y))
+            (void) js_rt_bridge_scroll_intent_set(
+                bridge, box->node, box->scroll_x, box->scroll_y);
+    }
     return true;
 }
 

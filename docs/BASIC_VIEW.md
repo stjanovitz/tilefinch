@@ -182,7 +182,10 @@ only after the page's own work has settled and the current page's scripts
 have provably failed. The original page must be blank or have no usable
 link or control, unless memory limits prevented the page's scripts from
 starting; in that case, surviving header links do not mean the application
-works. Ordinary widget errors on a useful page leave it alone.
+works. If the script engine has stopped for lack of memory, Tilefinch
+keeps the styled page when it still paints readable text and a content
+link that works without scripts. Basic view remains available manually.
+Ordinary widget errors on a useful page leave it alone.
 
 When Back reloads a long Basic page, Tilefinch can show the saved reading
 position and nearby screens before laying out the rest. If the fresh page
@@ -222,7 +225,8 @@ starting even though navigation links survived. That covers:
   once more if it is then blank or has no usable action. A page that keeps
   its content and links after such a refusal is left alone;
 - script loading refused under memory pressure while the page was being
-  built, or scripts stopped at their memory limit. This uses what the
+  built, or scripts stopped at their memory limit without leaving usable
+  text and a content link. This uses what the
   current page's memory accounting reports, not a site's name or its error
   text, and does not carry over to the next page;
 - a script refused memory after the page was shown, such as an ad script a

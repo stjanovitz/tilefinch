@@ -24,7 +24,9 @@ Generated QuickJS bytecode for pinned-atom modules (`BOOTSTRAP_PINNED_ATOMS`
 in `sources.def`) is stored uncompressed in read-only C arrays and deserialized
 directly with QuickJS's ROM-data mode (`JS_READ_OBJ_ROM_DATA`). Those arrays
 outlive each runtime, so eager startup avoids a per-realm inflate buffer and
-permits QuickJS to reference the serialized data in place. The generator
+permits QuickJS to reference the serialized data in place. An inner function gets its
+heap record when its first closure is made, so code that a page never reaches
+costs it nothing. The generator
 Brotli-compresses each non-pinned lazy module (which already copies function
 code on restore) at quality 9 and keeps the compressed form only when it is
 smaller (`stored_length < bytecode_length`). Each time a realm first loads a
@@ -187,10 +189,11 @@ shape with an empty engine and a Media Source shape that advertises no
 supported byte-stream types; it does not pretend the PSP implements either
 pipeline. Their standards-visible globals and Canvas prototype entries begin
 as configurable accessors; the first read, write, Canvas dimension operation,
-or bounded CSS animation hint synchronously evaluates the corresponding
-bytecode, replaces the accessors with the normal implementation, and continues
-the original operation. This keeps feature detection honest without charging
-every page realm for uncommon stateful APIs or the CSS-keyframe scanner.
+or (for `motion.js`) a layout that found animations, `Element.animate()` or a
+transition listener synchronously evaluates the corresponding bytecode,
+replaces the accessors with the normal implementation, and continues the
+original operation. This keeps feature detection honest without charging every
+page realm for uncommon stateful APIs or the animation clock.
 Window messaging's bounded structured-clone wire (`frame-clone.js`, the
 encoder and decoder every `postMessage()` between windows and frames uses)
 is built the first time a realm posts or receives such a message; it has
@@ -203,11 +206,13 @@ the first such measurement, and so are constraint validation's checks and
 messages (`validation.js`, from `platform.js`), on the first validity read
 or check, and script-side detached documents (`detached-documents.js`, from
 `platform.js`: XML documents, `new Document()`, the template contents
-owner), on the first one a realm makes. Those private natives are deleted
-before page script, and each consumer takes its factory off the global right
+owner), on the first one a realm makes. `frame-content.js`, from
+`frames.js`, holds what the page sees of its frames and writes into them
+(Location, viewport, written documents), built with the first frame window.
+Those private natives are deleted before page script, and each consumer takes its factory off the global right
 after loading it (the rule is in Interface snapshot in
 `docs/engineering/JS_RUNTIME.md`). These modules were moved out of an eager
-module for source headroom, so the generator pins their atoms with the
+module for source or heap headroom, so the generator pins their atoms with the
 eager modules' (`sources.def`): the atoms were resident already, and the
 modules run from ROM when they load.
 
@@ -223,6 +228,15 @@ whose constructor throws, and the first read of `crypto.subtle` loads the
 module through a private native, takes its factory off the global, as the
 frame-clone pattern above does, and lets it add the members before the read
 returns. Its atoms are its own, so they are not pinned.
+
+`cssom-values.js` holds the text rules of the CSSOM: how a value serializes,
+which longhands a shorthand sets and when they read as one again, and the
+computed values that are derived from others (shorthands, flow-relative
+names, properties nothing draws). `cssom.js` answers plain numbers, keywords
+and stored text itself, and `platform.js` answers what the native reader
+serializes, so few pages load it. `cssom.js` hands it to `platform.js` and
+`custom-elements.js` through a private accessor that is gone before page
+script. Its atoms are its own, so they are not pinned.
 
 `event-source.js` (`EventSource`), `file-reader.js` (`FileReader`),
 `gpu.js` (`GPU`, `WGSLLanguageFeatures` and navigator.gpu's object) and
@@ -269,10 +283,13 @@ queued (1 MiB for compression streams), each further step of that size checks
 that the realm keeps that much heap free, and a queue that would not errors
 its stream with a `RangeError`.
 
-`motion.js` is evaluated after the scheduler because stylesheet keyframes,
-inline transitions, and `Element.animate()` deliberately share one bounded
-frame queue. It retains only the common single-animation path; keep new timing
-or composition semantics within its documented PSP caps.
+The engine applies CSS animations in the cascade
+(`src/style_sheet/animations.c`). `motion.js` turns their clock, sends their
+events and watches for stylesheet transitions; it learns an element, an
+animation name and times, never a rule. Inline transitions and
+`Element.animate()` live in `cssom.js` and share one effect clock, which
+draws often for an effect's first seconds, then rarely, and stops drawing
+what nobody can see.
 
 The authored JavaScript was mechanically formatted once with the default
 Prettier 3.6.2 rules. Prettier is not a project dependency or a build step;

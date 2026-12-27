@@ -1,10 +1,12 @@
 """The buffered host lab must stop at the observation used on the device."""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 LAB = Path(sys.argv.pop(1)).resolve()
@@ -23,6 +25,78 @@ document.getElementById('go').onclick = function () {
 
 
 class InteractiveUntilTest(unittest.TestCase):
+    def capture(self, root, respond, path='/'):
+        class Page(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body, headers = respond(self)
+                if body is None:
+                    return
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/html')
+                self.send_header('Content-Length', str(len(body)))
+                for key, value in headers.items():
+                    self.send_header(key, value)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        with ThreadingHTTPServer(('127.0.0.1', 0), Page) as server:
+            thread = threading.Thread(target=server.serve_forever, args=(0.05,))
+            thread.start()
+            try:
+                return subprocess.run([str(LAB), '--fetch-scripts', '--url',
+                    f'http://127.0.0.1:{server.server_port}{path}', '--capture-http', 'trace',
+                    '--ticks', '16', '--tick-ms', '16', '--output', 'capture.ppm'],
+                    cwd=root, capture_output=True, timeout=12, text=True)
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_frame_hint_retry_and_cached_opt_in_stay_same_site(self):
+        hint = 'Sec-CH-UA-Arch'
+        opt_in = {'Accept-CH': hint}
+        def respond(request):
+            if request.path == '/frame':
+                observed.append(request.headers.get(hint))
+                return b'<p>Frame</p>', {**opt_in, 'Critical-CH': hint}
+            host = 'localhost' if request.path == '/cross-site' else '127.0.0.1'
+            url = f'http://{host}:{request.server.server_port}/frame'
+            return (f'<!doctype html><iframe src="{url}"></iframe>'.encode(),
+                    opt_in if request.path == '/cached' else {})
+
+        for path, hints in (('/retry', [None, '"MIPS"']),
+                            ('/cached', ['"MIPS"']), ('/cross-site', [None])):
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as root:
+                observed = []
+                result = self.capture(root, respond, path)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('frames discovered=1 loaded=1 failed=0', result.stdout)
+                self.assertEqual(observed, hints)
+
+    def test_capture_closes_pending_request_and_releases_cookie(self):
+        finished = threading.Event()
+        def respond(request):
+            if request.path == '/pending':
+                finished.wait(15)
+                return None, {}
+            return (b'<!doctype html><title>Capture</title><script>fetch("/pending")</script>',
+                    {'Set-Cookie': 'capture=seen; Path=/'})
+
+        with tempfile.TemporaryDirectory() as directory:
+            try:
+                result = self.capture(directory, respond)
+            finally:
+                finished.set()
+            trace = Path(directory) / 'trace'
+            self.assertIn('capture-complete=yes\nrecord-count=2\n', (trace / 'trace.meta').read_text())
+            pending = (trace / '0001.meta').read_text()
+            self.assertIn('request-cookie-provenance-count=1\n', pending)
+            self.assertIn('external-cancel=1\n', pending)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout[-250:])
+            self.assertRegex(result.stdout, r'interactive teardown=0 active=0 largest=0 .* status=PASS')
+
     def test_script_keeps_checkpoints_not_every_paint_unless_requested(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

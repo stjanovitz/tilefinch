@@ -24,7 +24,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
+#include "tilefinch/validation_controls.h"
+#ifdef TILEFINCH_VALIDATION_CONTROLS
 #define TILEFINCH_FRAME_LITE 1
 
 typedef struct {

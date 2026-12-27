@@ -1,11 +1,12 @@
 /* Intl polyfill: QuickJS has no Intl, so pages that touch it receive this
-   bounded en-US surface (the "bounded-en-us-utc" replay contract; other
-   locales format as en-US, and a named time zone other than the host's
-   formats as UTC). Installed lazily on first access to the Intl global
-   (see lazy_bootstrap_properties), or on the first Number or BigInt
+   bounded surface: dates, numbers and plurals of the locales in localeRows
+   (another locale resolves to en-US, as ECMA-402 does with one it lacks) in
+   the time zones of zoneGroups. Lists, relative times and display names are
+   English. Installed lazily on first access to the Intl global (see
+   lazy_bootstrap_properties), or on the first Number or BigInt
    toLocaleString, or Date toLocale*String with locales or options, which
-   compat.js routes here. benchmarks/capture-reference.js keeps a copy of
-   NumberFormat in lockstep for reference captures. */
+   compat.js routes here. benchmarks/capture-reference.js leaves the same
+   locales and zones to the reference browser. */
 (() => {
   /* Loaded after the page may have replaced these globals: build
      errors, promises and platform objects with the constructors
@@ -18,6 +19,192 @@
   if (globalThis.Intl === undefined) {
     const localeTag = (value) =>
       String(value === undefined ? "en-US" : value).replace(/_/g, "-");
+    /* One row per locale: "parent;<key><value>;...", read on first use. A
+       row inherits every key it leaves out.
+       Patterns name their fields with one character, the rest is literal:
+         1 day, 2 two-digit day, 3 month, 4 two-digit month, 5 short month,
+         6 long month, 7 year, 0 two-digit year, 8 short weekday,
+         9 long weekday, K hour, H two-digit hour, M minute, S second,
+         P day period, Z time zone, * the pattern it wraps.
+       Dates with a numeric month: a day-month-year, b day-month, c
+       month-year, h and i wrap a and b with a weekday, t is a with a
+       two-digit year, r the short style. With a short month name: d, e, f,
+       j, k in the same order; with a long one: l, m, n, o, p (left out
+       where they are the short ones with the long name). q is the medium
+       style, s the full style, g weekday and day, u month, v day, w year, 0 a lone long
+       month, 4 day and month where both are two-digit.
+       Between date and time: x numeric date, y short name, z long name,
+       A full style, B wraps a time with a lone weekday.
+       Times: C hour cycle (after the slash, of hour12: true), D and E the 24-hour hour and hour-minute, F with
+       seconds, G, H, I their 12-hour forms, J the long style, X day
+       periods, ' the time with a zone.
+       Numbers: N decimal, O grouping, Q digits that must precede the only
+       group, R percent, S minus, T compact suffixes by power of ten, U
+       currency symbols (a leading "*": bare codes for the rest), V currency
+       placement (0 before, 1 before with a space, 2 after, 3 before the
+       sign), ( where accounting shows a minus sign, W Indian grouping, L cardinal and ordinal plural rules.
+       Names: _ and $ the long and short months (^ lone short ones), @ and &
+       the weekdays (| lone short ones, ~ narrow ones); without the short
+       list it is the first three letters. # is the offset prefix and ! the
+       zone abbreviations the locale shows (standard/daylight, and what it
+       calls them where that differs). */
+    const localeRows = {
+        __proto__: null,
+        en: ";a3/1/7;b3/1;c3/7;d5 1, 7;e5 1;f5 7;g1 8;h8, *;i8, *;j8, *;k8, *" +
+          ";x, ;y, ;z at ;B8 *;C12;DH;EH:M;GK P;HK:M P;'* Z;XAM,PM" +
+          ";N.;O,;Q1;R%;S-;T3K,6M,9B,12T;V0;L11;#GMT" +
+          ";!EST/EDT CST/CDT MST/MDT PST/PDT AKST/AKDT HST/HDT AST/ADT GMT/" +
+          ";_January,February,March,April,May,June,July,August,September," +
+          "October,November,December" +
+          ";@Sunday,Monday,Tuesday,Wednesday,Thursday,Friday,Saturday",
+        "en-GB": "en;a2/4/7;b2/4;c4/7;d1 5 7;e1 5;g8 1;i8 *;j8 *;r2/4/7;C23" +
+          ";Xam,pm;T3k,6m,9bn,12tn;UUSD=US$,JPY=JP¥" +
+          ";!GMT/BST CET/CEST WET/WEST EET/EEST GST/" +
+          ";$Jan,Feb,Mar,Apr,May,Jun,Jul,Aug,Sept,Oct,Nov,Dec",
+        "en-IE": "en-GB;a1/3/7;b1/3;i8, *;j8, *;k8 *;Xa.m.,p.m." +
+          ";T3K,6M,9B,12T;!GMT/IST",
+        "en-AU": "en-GB;$Jan,Feb,Mar,Apr,May,June,July,Aug,Sept,Oct,Nov,Dec" +
+          ";^Jan,Feb,Mar,Apr,May,Jun,Jul,Aug,Sept,Oct,Nov,Dec;b1/3;i8, *;j8, *;o9 *;p9 *;s9, *;t1/3/0;r1/3/0;C12" +
+          ";T3K,6M,9B,12T;U*AUD=$" +
+          ";!AWST/ ACST/ACDT AEST/AEDT NZST/NZDT GMT/",
+        "en-NZ": "en-GB;a1/4/7;b1/3;h8, 2/4/7;i8, 2/4;j8, *;r2/4/7;C12" +
+          ";T3K,6M,9B,12T;UUSD=US$,JPY=JP¥,NZD=$" +
+          ";!AWST/ ACST/ACDT AEST/AEDT NZST/NZDT GMT/",
+        "en-IN": "en-GB;a1/3/7;i8, *;j8, *;k8, 1 5, 7;p9, 1 6 7;r2/4/0;B8, *" +
+          ";C12;T3K,5L,7Cr,12LCr;W1;UJPY=JP¥;!IST/ GST/ GMT/",
+        "en-CA": "en;a7-4-2;b4-2;c7-4;g8 1;r7-4-2;Xa.m.,p.m." +
+          ";UUSD=US$,JPY=JP¥,CAD=$" +
+          ";!EST/EDT CST/CDT MST/MDT PST/PDT AKST/AKDT HST/HDT AST/ADT " +
+          "NST/NDT GMT/",
+        sv: "en;a7-4-2;b1/3;c7-4;d1 5 7;e1 5;g8 1;i8 *;j8 *;k8 *;r7-4-2" +
+          ";x ;y ;z kl. ;C23;Xfm,em;N,;O\u00a0;R \u00a0%;S\u2212" +
+          ";T3\u00a0tn,6\u00a0mn,9\u00a0md,12\u00a0bn;V2;L12;(-" +
+          ";U*EUR=€,USD=US$,SEK=kr,CAD=CA$,BRL=BR$,MXN=MX$,DKK=Dkr,ILS=₪" +
+          ";!CET/CEST WET/WEST EET/EEST GMT/" +
+          ";_januari,februari,mars,april,maj,juni,juli,augusti,september," +
+          "oktober,november,december" +
+          ";$jan.,feb.,mars,apr.,maj,juni,juli,aug.,sep.,okt.,nov.,dec." +
+          ";@söndag,måndag,tisdag,onsdag,torsdag,fredag,lördag" +
+          ";&sön,mån,tis,ons,tors,fre,lör",
+        de: "en;a1.3.7;b1.3.;d1. 5 7;e1. 5;g8, 1.;q2.4.7;r2.4.0;z um ;B8, *" +
+          ";C23;DH Uhr;N,;O.;R \u00a0%;L10;(-" +
+          ";T6\u00a0Mio.,9\u00a0Mrd.,12\u00a0Bio.;V2;UAUD=AU$" +
+          ";!CET/CEST/MEZ/MESZ WET/WEST/WEZ/WESZ EET/EEST/OEZ/OESZ" +
+          ";_Januar,Februar,März,April,Mai,Juni,Juli,August,September," +
+          "Oktober,November,Dezember" +
+          ";$Jan.,Feb.,März,Apr.,Mai,Juni,Juli,Aug.,Sept.,Okt.,Nov.,Dez." +
+          ";^Jan,Feb,Mär,Apr,Mai,Jun,Jul,Aug,Sep,Okt,Nov,Dez" +
+          ";@Sonntag,Montag,Dienstag,Mittwoch,Donnerstag,Freitag,Samstag" +
+          ";&So.,Mo.,Di.,Mi.,Do.,Fr.,Sa.;|So,Mo,Di,Mi,Do,Fr,Sa",
+        fr: "en;a2/4/7;b2/4;c4/7;d1 5 7;e1 5;g8 1;h8 *;i8 *;j8 *;k8 *;r2/4/7" +
+          ";x ;z à ;C23;DH h;N,;O\u202f;R \u00a0%" +
+          ";T3\u00a0k,6\u00a0M,9\u00a0Md,12\u00a0Bn;V2;L23" +
+          ";U*EUR=€,USD=$US,GBP=£GB,CAD=$CA,INR=₹,AUD=$AU,KRW=₩,BRL=R$," +
+          "MXN=$MX,NZD=$NZ,SGD=$SG,ILS=₪,VND=₫;#UTC;!" +
+          ";_janvier,février,mars,avril,mai,juin,juillet,août,septembre," +
+          "octobre,novembre,décembre" +
+          ";$janv.,févr.,mars,avr.,mai,juin,juil.,août,sept.,oct.,nov.,déc." +
+          ";@dimanche,lundi,mardi,mercredi,jeudi,vendredi,samedi" +
+          ";&dim.,lun.,mar.,mer.,jeu.,ven.,sam.",
+        es: "en;a1/3/7;b1/3;d1 5 7;e1 5;l1 de 6 de 7;m1 de 6;n6 de 7;g8 1;p9, 1 de 6 de 7" +
+          ";41/3;z a las ;A, ;B8, *;C23;DK;EK:M;Xa. m.,p. m.;N,;O.;Q2" +
+          ";R \u00a0%;T3\u00a0mil,6\u00a0M,12\u00a0B;V2;L30;(-;U*EUR=€,USD=US$,VND=₫" +
+          ";!CET/CEST WET/WEST EET/EEST GMT/" +
+          ";_enero,febrero,marzo,abril,mayo,junio,julio,agosto,septiembre," +
+          "octubre,noviembre,diciembre" +
+          ";$ene,feb,mar,abr,may,jun,jul,ago,sept,oct,nov,dic" +
+          ";@domingo,lunes,martes,miércoles,jueves,viernes,sábado" +
+          ";~D,L,M,X,J,V,S",
+        "es-MX": "es;DH;EH:M;r2/4/0;42/4;$ene,feb,mar,abr,may,jun,jul,ago,sep,oct,nov,dic" +
+          ";j8 1 de 5;k8, 1 de 5 de 7;o9, 1 de 6;p9, 1 de 6 de 7" +
+          ";B8 *;C12;Xa.m.,p.m.;N.;O,;Q1;R%;T3\u00a0k,6\u00a0M,12\u00a0B;V0" +
+          ";U*MXN=$;!",
+        it: "en;a2/4/7;b2/4;c4/7;d1 5 7;e1 5;g8 1;h8 *;i8 *;j8 *;k8 *" +
+          ";z alle ore ;C23;DK;N,;O.;Q2;T3K,6\u00a0Mln,9\u00a0Mld,12\u00a0Bln" +
+          ";V2;L34;(-;U*EUR=€,GBP=£,CAD=CA$,AUD=A$,CNY=CN¥,NZD=NZ$,ILS=₪" +
+          ";!CET/CEST WET/WEST EET/EEST" +
+          ";_gennaio,febbraio,marzo,aprile,maggio,giugno,luglio,agosto," +
+          "settembre,ottobre,novembre,dicembre" +
+          ";@domenica,lunedì,martedì,mercoledì,giovedì,venerdì,sabato",
+        pt: "en;a2/4/7;b2/4;c4/7;d1 de 5 de 7;e1 de 5;f5 de 7;g8, 1;r2/4/7" +
+          ";z às ;B8, *;C23;N,;O." +
+          ";T3\u00a0mil,6\u00a0mi,9\u00a0bi,12\u00a0tri;V1;L20;(-" +
+          ";UUSD=US$,JPY=JP¥,AUD=AU$;!BRT/ AMT/" +
+          ";_janeiro,fevereiro,março,abril,maio,junho,julho,agosto,setembro," +
+          "outubro,novembro,dezembro" +
+          ";$jan.,fev.,mar.,abr.,mai.,jun.,jul.,ago.,set.,out.,nov.,dez." +
+          ";@domingo,segunda-feira,terça-feira,quarta-feira,quinta-feira," +
+          "sexta-feira,sábado;&dom.,seg.,ter.,qua.,qui.,sex.,sáb.",
+        "pt-PT": "pt;d1/4/7;q2/4/7;e1/4;f4/7;l1 de 6 de 7;m1 de 6;n6 de 7;r2/4/0" +
+          ";Xa.m.,p.m.;O\u00a0;Q2;T3\u00a0mil,6\u00a0M,9\u00a0mM,12\u00a0Bi" +
+          ";V2;L30;!CET/CEST WET/WEST EET/EEST" +
+          ";&domingo,segunda,terça,quarta,quinta,sexta,sábado",
+        nl: "en;a1-3-7;b1-3;c3-7;d1 5 7;e1 5;g8 1;h8 *;i8 *;j8 *;k8 *" +
+          ";r2-4-7;z om ;C23;Xa.m.,p.m.;N,;O.;L10" +
+          ";T3K,6\u00a0mln.,9\u00a0mld.,12\u00a0bln.;V3" +
+          ";UUSD=US$,JPY=JP¥,CAD=C$,AUD=AU$" +
+          ";!CET/CEST WET/WEST EET/EEST EST/EDT CST/CDT MST/MDT PST/PDT " +
+          "AKST/AKDT HST//HAST AST/ADT GMT/" +
+          ";_januari,februari,maart,april,mei,juni,juli,augustus,september," +
+          "oktober,november,december" +
+          ";$jan,feb,mrt,apr,mei,jun,jul,aug,sep,okt,nov,dec" +
+          ";@zondag,maandag,dinsdag,woensdag,donderdag,vrijdag,zaterdag" +
+          ";&zo,ma,di,wo,do,vr,za",
+        ja: "en;a7/3/1;b3/1;c7/3;d7年3月1日;e3月1日;f7年3月;u3月;v1日;w7年" +
+          ";g1日(8);h*(8);i*(8);j*(8);k*(8);o*9;p*9;q7/4/2;r7/4/2;x ;y ;z " +
+          ";B* (8);C23/11;DK時;EK:M;GPK時;HPK:M;X午前,午後" +
+          ";T4万,8億,12兆,16京;L00;UJPY=￥,CNY=元;!JST/" +
+          ";@日曜日,月曜日,火曜日,水曜日,木曜日,金曜日,土曜日" +
+          ";&日,月,火,水,木,金,土",
+        zh: "en;a7/3/1;b3/1;c7/3;d7年3月1日;e3月1日;f7年3月;u3月;v1日;w7年" +
+          ";g1日8;h*8;i*8;j*8;k*8;r7/3/1;x ;y ;z ;B8*;C23;06;DK时;GPK时;HPK:M" +
+          ";'Z *;X上午,下午;T4万,8亿,12万亿;L00" +
+          ";UUSD=US$,JPY=JP¥,AUD=AU$,CNY=¥;!" +
+          ";_一月,二月,三月,四月,五月,六月,七月,八月,九月,十月,十一月,十二月" +
+          ";@星期日,星期一,星期二,星期三,星期四,星期五,星期六" +
+          ";&周日,周一,周二,周三,周四,周五,周六;~日,一,二,三,四,五,六",
+        ko: "en;a7. 3. 1.;b3. 1.;c7. 3.;d7년 3월 1일;e3월 1일;f7년 3월;u3월" +
+          ";v1일;w7년;g1일 (8);h* (8);i* (8);j* (8);k* (8);o* 9;p* 9" +
+          ";q7. 3. 1.;x ;y ;z ;B(8) *;DK시;GP K시;HP K:M;JP K시 M분 S초" +
+          ";X오전,오후;T3천,4만,8억,12조;L00;UUSD=US$,JPY=JP¥,AUD=AU$;!" +
+          ";@일요일,월요일,화요일,수요일,목요일,금요일,토요일" +
+          ";&일,월,화,수,목,금,토",
+      },
+      parsedRows = { __proto__: null },
+      parsedRow = (name) => {
+        if (parsedRows[name]) return parsedRows[name];
+        const [parent, ...fields] = localeRows[name].split(";"),
+          row = Object.create(parent ? parsedRow(parent) : null);
+        for (const field of fields) row[field[0]] = field.slice(1);
+        return (parsedRows[name] = row);
+      },
+      localeList = (locales) =>
+        (Array.isArray(locales) ? locales : [locales])
+          .filter((value) => value !== undefined)
+          .map((value) => new Locale(value).baseName),
+      /* The row serving a canonical tag: its own, else the nearest of its
+         language. Traditional Chinese is not the zh row's. */
+      localeRow = (tag) => {
+        if (/^zh-(?:Hant|TW|HK|MO)/.test(tag)) return null;
+        if (tag === "es-US" || tag === "es-419") tag = "es-MX";
+        const name = tag in localeRows ? tag
+          : /^en-(?!US|PH|PR|GU|VI|AS|MP|UM)[A-Z]{2}/.test(tag) ? "en-GB"
+          : /^pt-(?!BR)[A-Z]{2}/.test(tag) ? "pt-PT" : tag.split("-")[0];
+        return name in localeRows ? parsedRow(name) : null;
+      },
+      resolveLocale = (locales) => {
+        for (const tag of localeList(locales)) {
+          const row = localeRow(tag);
+          if (row) return [tag, row];
+        }
+        return ["en-US", parsedRow("en")];
+      },
+      currencySymbol = (row, code) => {
+        const own = row.U || "",
+          at = own.indexOf(code + "=");
+        return at >= 0 ? own.slice(at + 4).split(",")[0]
+          : own[0] === "*" ? code : currencySymbols[code] || code;
+      };
     class Locale {
       constructor(tag) {
         const parts = localeTag(tag).split("-");
@@ -46,10 +233,9 @@
         return new Locale(this.baseName);
       }
     }
-    /* en-US number formatting (the bounded en-US contract): grouping,
-       ECMA-402 fraction-digit defaults, currency symbols and minor units,
-       percent, compact and scientific notation, significant digits and
-       sign display. Other locales format as en-US. */
+    /* Number formatting: grouping, ECMA-402 fraction-digit defaults,
+       currency symbols and minor units, percent, compact and scientific
+       notation, significant digits and sign display. */
     const currencyDigits = (code) =>
         /^(?:BIF|CLP|DJF|GNF|ISK|JPY|KMF|KRW|PYG|RWF|UGX|UYI|VND|VUV|XAF|XOF|XPF)$/
           .test(code) ? 0
@@ -62,12 +248,11 @@
       },
       narrowSymbols = {
         __proto__: null,
-        CAD: "$", AUD: "$", MXN: "$", HKD: "$", NZD: "$", TWD: "$",
+        USD: "$", CAD: "$", AUD: "$", MXN: "$", HKD: "$", NZD: "$", TWD: "$",
         CNY: "¥", RUB: "₽", UAH: "₴", TRY: "₺", PLN: "zł", THB: "฿",
         NGN: "₦", KZT: "₸", SEK: "kr", NOK: "kr", DKK: "kr",
       },
-      compactShort = ["", "K", "M", "B", "T"],
-      compactLong = ["", "thousand", "million", "billion", "trillion"],
+      compactLong = "3 thousand,6 million,9 billion,12 trillion",
       /* Short unit labels; "" joins the label to the number. */
       unitLabels = {
         __proto__: null,
@@ -142,8 +327,9 @@
       /* The bound format closes over the formatter: a private field, not a
          WeakMap entry whose value reaches its key, lets the two be freed. */
       #format;
+      #row;
       constructor(locales, options = {}) {
-        this.locale = localeTag(Array.isArray(locales) ? locales[0] : locales);
+        [this.locale, this.#row] = resolveLocale(locales);
         options = options === undefined ? {} : Object(options);
         const r = (this.resolved = {});
         r.style = choice(options, "style",
@@ -229,10 +415,11 @@
       }
       formatToParts(value) {
         const r = this.resolved,
+          row = this.#row,
           parts = [],
           add = (type, text) => parts.push({ type, value: text });
         let number = typeof value === "bigint" ? value : Number(value),
-          negative, digits = null, exponent = 0, scale = 0, decimal = null;
+          negative, digits = null, exponent = 0, suffix = "", decimal = null;
         if (typeof number === "bigint") {
           negative = number < 0n;
           decimal = decimalOf(negative ? -number : number);
@@ -243,12 +430,19 @@
         if (decimal) {
           if (r.style === "percent" && decimal[0]) decimal[1] += 2;
           const shifted = (by) => [decimal[0], decimal[0] ? decimal[1] - by : 1];
-          if (r.notation === "compact" && decimal[0] && decimal[1] >= 4) {
-            scale = Math.min(4, Math.floor((decimal[1] - 1) / 3));
-            digits = this._digits(shifted(scale * 3));
-            if (scale < 4 && digits.length >= 4 && !digits.includes(".")) {
-              scale++;
-              digits = this._digits(shifted(scale * 3));
+          if (r.notation === "compact" && decimal[0]) {
+            /* The largest power of ten the locale names; rounding up to the
+               next one moves on to it. */
+            const steps = (r.compactDisplay === "long" && row.L === "11"
+              ? compactLong : row.T).split(",");
+            let power = 0;
+            digits = this._digits(decimal);
+            for (const step of steps) {
+              const next = parseInt(step);
+              if (power + digits.split(".")[0].length <= next) break;
+              power = next;
+              suffix = step.slice(String(next).length);
+              digits = this._digits(shifted(power));
             }
           } else if ((r.notation === "scientific" ||
                       r.notation === "engineering") && decimal[0]) {
@@ -279,12 +473,21 @@
             : display === "code" ? code
             : display === "name" ? ""
             : (display === "narrowSymbol" && narrowSymbols[code]) ||
-              currencySymbols[code] || code;
+              currencySymbol(row, code),
+          before = symbol && row.V !== "2",
+          signLast = before && row.V === "3" && !suffix,
+          addSign = () => {
+            if (!sign) return;
+            if (sign === "-") add("minusSign", row.S);
+            else add("plusSign", sign);
+          };
         if (accounting) add("literal", "(");
-        else if (sign) add(sign === "-" ? "minusSign" : "plusSign", sign);
-        if (symbol) {
+        else if (!signLast) addSign();
+        if (before) {
           add("currency", symbol);
-          if (/[A-Za-z]$/.test(symbol)) add("literal", " ");
+          if (row.V !== "0" || /\p{L}$/u.test(symbol))
+            add("literal", "\u00a0");
+          if (signLast && !accounting) addSign();
         }
         if (digits === null)
           add(Number.isNaN(number) ? "nan" : "infinity",
@@ -293,27 +496,39 @@
           const point = digits.indexOf("."),
             integer = (point < 0 ? digits : digits.slice(0, point))
               .padStart(r.minimumIntegerDigits, "0"),
-            groups = r.useGrouping === false ||
-              (r.useGrouping === "min2" && integer.length < 5)
-              ? [integer] : integer.replace(/\B(?=(\d{3})+$)/g, ",").split(",");
+            grouped = r.useGrouping !== false && integer.length >
+              (r.useGrouping === "min2" ? 4
+                : r.useGrouping === "always" ? 3 : 2 + Number(row.Q)),
+            groups = grouped
+              ? integer.replace(row.W ? /\B(?=(\d\d)*\d{3}$)/g
+                : /\B(?=(\d{3})+$)/g, ",").split(",")
+              : [integer];
           groups.forEach((group, at) => {
-            if (at) add("group", ",");
+            if (at) add("group", row.O);
             add("integer", group);
           });
           if (point >= 0) {
-            add("decimal", ".");
+            add("decimal", row.N);
             add("fraction", digits.slice(point + 1));
           }
         }
-        if (scale && r.compactDisplay === "long")
-          add("literal", " "), add("compact", compactLong[scale]);
-        else if (scale) add("compact", compactShort[scale]);
+        if (suffix) {
+          const text = suffix.trimStart();
+          if (text !== suffix)
+            add("literal", suffix.slice(0, suffix.length - text.length));
+          add("compact", text);
+        }
         if (r.notation === "scientific" || r.notation === "engineering") {
           add("exponentSeparator", "E");
-          if (exponent < 0) add("exponentMinusSign", "-");
+          if (exponent < 0) add("exponentMinusSign", row.S);
           add("exponentInteger", String(Math.abs(exponent)));
         }
-        if (r.style === "percent") add("percentSign", "%");
+        if (r.style === "percent") {
+          if (row.R !== "%") add("literal", "\u00a0");
+          add("percentSign", "%");
+        }
+        if (symbol && !before)
+          add("literal", "\u00a0"), add("currency", symbol);
         if (r.style === "currency" && display === "name")
           add("literal", " "), add("currency", code);
         if (r.style === "unit") {
@@ -355,29 +570,32 @@
         return result;
       }
       static supportedLocalesOf(locales) {
-        return (Array.isArray(locales) ? locales : [locales])
-          .filter((value) => value !== undefined)
-          .map(localeTag);
+        return localeList(locales).filter((tag) => localeRow(tag) !== null);
       }
     }
     class PluralRules {
+      #rule;
       constructor(locales, options = {}) {
-        this.locale = localeTag(Array.isArray(locales) ? locales[0] : locales);
+        const [locale, row] = resolveLocale(locales);
+        this.locale = locale;
+        this.#rule = row.L;
         this.options = options || {};
       }
       select(value) {
-        const n = Math.abs(Number(value));
+        const n = Math.abs(Number(value)),
+          [cardinal, ordinal] = this.#rule;
         if (this.options.type === "ordinal") {
           const mod10 = n % 10,
-            mod100 = n % 100;
-          return mod10 === 1 && mod100 !== 11
-            ? "one"
-            : mod10 === 2 && mod100 !== 12
-              ? "two"
-              : mod10 === 3 && mod100 !== 13
-                ? "few"
-                : "other";
+            teen = n % 100 - mod10 === 10;
+          if (ordinal === "0" || (teen && ordinal < "3")) return "other";
+          if (ordinal === "3") return n === 1 ? "one" : "other";
+          if (ordinal === "4")
+            return [8, 11, 80, 800].includes(n) ? "many" : "other";
+          return mod10 === 1 || (mod10 === 2 && ordinal === "2") ? "one"
+            : ordinal === "2" ? "other"
+            : mod10 === 2 ? "two" : mod10 === 3 ? "few" : "other";
         }
+        if (cardinal === "0") return "other";
         const minF =
             this.options.minimumFractionDigits === undefined
               ? 0
@@ -392,18 +610,21 @@
         while (fraction.length > minF && fraction.endsWith("0"))
           fraction = fraction.slice(0, -1);
         const visible = fraction.length;
-        return n === Math.trunc(n) && Math.trunc(n) === 1 && visible === 0
-          ? "one"
+        return (cardinal === "2" ? n < 2 : n === 1 && visible === 0) ? "one"
+          : cardinal > "1" && n && visible === 0 && n % 1000000 === 0 ? "many"
           : "other";
       }
       resolvedOptions() {
+        const seen = {},
+          type = this.options.type || "cardinal",
+          rules = new PluralRules(this.locale, { type });
+        for (const sample of [1, 2, 3, 5, 8, 1000000])
+          seen[rules.select(sample)] = true;
         return {
           locale: this.locale,
-          type: this.options.type || "cardinal",
-          pluralCategories:
-            this.options.type === "ordinal"
-              ? ["few", "one", "two", "other"]
-              : ["one", "other"],
+          type,
+          pluralCategories: ["few", "one", "many", "two", "other"]
+            .filter((name) => seen[name]),
         };
       }
       static supportedLocalesOf(locales) {
@@ -421,70 +642,408 @@
       dateProto = Date.prototype,
       localOffset = dateProto.getTimezoneOffset,
       utcTime = dateProto.getTime,
-      weekdayNames = [
-        "Sunday",
-        "Monday",
-        "Tuesday",
-        "Wednesday",
-        "Thursday",
-        "Friday",
-        "Saturday",
-      ],
-      monthNames = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-      ],
-      utcZones = /^(?:etc\/)?(?:utc|uct|gmt|gmt[+-]?0|universal|zulu|greenwich)$/i,
-      offsetZone = /^([+-])(\d{2})(?::?(\d{2}))?$/,
-      resolveZone = (value) => {
-        if (value === undefined) return hostZone;
-        const text = String(value);
-        if (utcZones.test(text)) return "UTC";
-        const offset = offsetZone.exec(text);
-        if (offset) {
-          if (Number(offset[2]) > 23 || Number(offset[3] || 0) > 59)
-            throw new RangeError("Invalid time zone specified: " + text);
-          return offset[1] + offset[2] + ":" + (offset[3] || "00");
-        }
-        if (text.toLowerCase() === hostZone.toLowerCase()) return hostZone;
-        if (!/^[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+)*$/.test(text))
-          throw new RangeError("Invalid time zone specified: " + text);
-        return text;
+      two = (value) => String(value).padStart(2, "0"),
+      /* Daylight time by rule: "first year:start/end", latest era first,
+         each end as month.earliest day.weekday.minutes, the weekday on or
+         after that day and the minutes in standard time ("u": in UTC). An
+         era without ends has no daylight time. */
+      zoneRules = {
+        __proto__: null,
+        U: "2007:2.8.0.120/10.1.0.60;1987:3.1.0.120/9.25.0.60",
+        E: "1996:2.25.0.u60/9.25.0.u60",
+        A: "2008:9.1.0.120/3.1.0.120;2007:9.25.0.120/2.25.0.120" +
+          ";2006:9.25.0.120/3.1.0.120;2001:9.25.0.120/2.25.0.120",
+        N: "2008:8.24.0.120/3.1.0.120;2007:8.24.0.120/2.15.0.120" +
+          ";1990:9.1.0.120/2.15.0.120",
+        C: "2023:8.2.0.0/3.2.0.-60;2022:8.9.0.0/3.2.0.-60" +
+          ";2019:8.2.0.0/3.2.0.-60",
+        M: "2023:;2002:3.1.0.120/9.25.0.60",
+        I: "2013:2.23.5.120/9.25.0.60",
+        G: "2023:3.24.5.0/9.25.4.1380",
+        L: "1993:2.25.0.0/9.25.0.-60",
+        H: "2013:2.8.0.0/10.1.0.0",
       },
-      /* Minutes east of UTC for this instant in a resolved zone. A named
-         zone other than the host's has no rules here and formats as UTC. */
+      /* Zones by shared rules: "name,abbreviations,minutes east of UTC,
+         daylight rule,zones". The name leaves out "Standard Time". */
+      zoneGroups =
+        "Eastern,EST/EDT,-300,U,America/New_York America/Toronto " +
+        "America/Detroit America/Indianapolis America/Louisville " +
+        "America/Nassau America/Port-au-Prince America/Iqaluit;" +
+        "Eastern,EST/,-300,,America/Panama America/Jamaica America/Cancun " +
+        "America/Cayman;" +
+        "Central,CST/CDT,-360,U,America/Chicago America/Winnipeg " +
+        "America/Menominee America/Matamoros;" +
+        "Central,CST/CDT,-360,M,America/Mexico_City America/Monterrey " +
+        "America/Merida;" +
+        "Central,CST/,-360,,America/Regina America/Costa_Rica " +
+        "America/Guatemala America/El_Salvador America/Tegucigalpa " +
+        "America/Managua America/Belize;" +
+        "Mountain,MST/MDT,-420,U,America/Denver America/Edmonton " +
+        "America/Boise America/Ciudad_Juarez;" +
+        "Mountain,MST/,-420,,America/Phoenix;Yukon Time,,-420,,America/Whitehorse;" +
+        "Mexican Pacific,,-420,M,America/Mazatlan;" +
+        "Mexican Pacific,,-420,,America/Hermosillo;" +
+        "Pacific,PST/PDT,-480,U,America/Los_Angeles America/Vancouver " +
+        "America/Tijuana;" +
+        "Alaska,AKST/AKDT,-540,U,America/Anchorage America/Juneau;" +
+        "Hawaii-Aleutian,HST/,-600,,Pacific/Honolulu;" +
+        "Atlantic,AST/ADT,-240,U,America/Halifax America/Moncton " +
+        "Atlantic/Bermuda;" +
+        "Atlantic,AST/,-240,,America/Puerto_Rico America/Santo_Domingo " +
+        "America/Barbados America/Port_of_Spain America/Martinique " +
+        "America/Curacao America/Aruba America/Guadeloupe " +
+        "America/St_Lucia America/Antigua America/Dominica;" +
+        "Newfoundland,NST/NDT,-210,U,America/St_Johns;" +
+        "Cuba,,-300,H,America/Havana;" +
+        "Brasilia,BRT/,-180,,America/Sao_Paulo America/Bahia " +
+        "America/Fortaleza America/Recife America/Belem;" +
+        "Amazon,AMT/,-240,,America/Manaus America/Cuiaba;" +
+        "Argentina,,-180,,America/Buenos_Aires America/Cordoba;" +
+        "Chile,,-240,C,America/Santiago;" +
+        "Colombia,,-300,,America/Bogota;Peru,,-300,,America/Lima;" +
+        "Ecuador Time,,-300,,America/Guayaquil;" +
+        "Venezuela Time,,-240,,America/Caracas;" +
+        "Bolivia Time,,-240,,America/La_Paz;" +
+        "Uruguay,,-180,,America/Montevideo;" +
+        "Paraguay,,-180,,America/Asuncion;" +
+        "Greenland,,-120,E,America/Godthab;" +
+        "Greenwich Mean Time/British Summer Time,GMT/BST,0,E,Europe/London;" +
+        "Greenwich Mean Time/Irish Standard Time,GMT/IST,0,E,Europe/Dublin;" +
+        "Greenwich Mean Time,GMT/,0,,Atlantic/Reykjavik Africa/Abidjan " +
+        "Africa/Accra Africa/Dakar Africa/Bamako Africa/Monrovia;" +
+        "Western European,WET/WEST,0,E,Europe/Lisbon Atlantic/Canary " +
+        "Atlantic/Madeira Atlantic/Faeroe;" +
+        "Azores,,-60,E,Atlantic/Azores;" +
+        "Central European,CET/CEST,60,E,Europe/Paris Europe/Berlin " +
+        "Europe/Madrid Europe/Rome Europe/Amsterdam Europe/Brussels " +
+        "Europe/Vienna Europe/Zurich Europe/Stockholm Europe/Oslo " +
+        "Europe/Copenhagen Europe/Prague Europe/Warsaw Europe/Budapest " +
+        "Europe/Belgrade Europe/Zagreb Europe/Ljubljana Europe/Bratislava " +
+        "Europe/Sarajevo Europe/Skopje Europe/Tirane Europe/Luxembourg " +
+        "Europe/Malta Europe/Monaco Europe/Gibraltar Europe/Andorra " +
+        "Europe/Podgorica Europe/San_Marino Europe/Vaduz " +
+        "Europe/Vatican Arctic/Longyearbyen;" +
+        "Central European,CET/,60,,Africa/Algiers Africa/Tunis;" +
+        "Eastern European,EET/EEST,120,E,Europe/Athens Europe/Helsinki " +
+        "Europe/Kiev Europe/Bucharest Europe/Sofia Europe/Riga " +
+        "Europe/Tallinn Europe/Vilnius Asia/Nicosia;" +
+        "Eastern European,EET/EEST,120,G,Africa/Cairo;" +
+        "Eastern European,EET/EEST,120,L,Asia/Beirut;" +
+        "Eastern European,EET/,120,,Africa/Tripoli Europe/Kaliningrad;" +
+        "Israel,,120,I,Asia/Jerusalem;" +
+        "South Africa,,120,,Africa/Johannesburg;" +
+        "Central Africa Time,,120,,Africa/Harare Africa/Khartoum " +
+        "Africa/Maputo Africa/Lusaka Africa/Kigali Africa/Windhoek " +
+        "Africa/Gaborone;" +
+        "West Africa Time,,60,,Africa/Lagos Africa/Kinshasa Africa/Luanda " +
+        "Africa/Douala Africa/Brazzaville Africa/Libreville " +
+        "Africa/Niamey Africa/Ndjamena Africa/Porto-Novo;" +
+        "East Africa Time,,180,,Africa/Nairobi Africa/Addis_Ababa " +
+        "Africa/Kampala Africa/Dar_es_Salaam Africa/Mogadishu " +
+        "Africa/Djibouti Indian/Antananarivo;" +
+        "Moscow,,180,,Europe/Moscow Europe/Minsk;" +
+        "Türkiye,,180,,Europe/Istanbul;" +
+        "Arabian,,180,,Asia/Riyadh Asia/Baghdad Asia/Kuwait Asia/Qatar " +
+        "Asia/Bahrain Asia/Aden;" +
+        ",,180,,Asia/Amman Asia/Damascus;,,60,,Africa/Casablanca;" +
+        "Iran,,210,,Asia/Tehran;" +
+        "Gulf,GST/,240,,Asia/Dubai Asia/Muscat;" +
+        "Azerbaijan,,240,,Asia/Baku;Georgia,,240,,Asia/Tbilisi;" +
+        "Armenia,,240,,Asia/Yerevan;Mauritius,,240,,Indian/Mauritius;" +
+        "Samara,,240,,Europe/Samara;Afghanistan Time,,270,,Asia/Kabul;" +
+        "Pakistan,,300,,Asia/Karachi;Uzbekistan,,300,,Asia/Tashkent;" +
+        "Kazakhstan Time,,300,,Asia/Almaty;" +
+        "Yekaterinburg,,300,,Asia/Yekaterinburg;" +
+        "Maldives Time,,300,,Indian/Maldives;" +
+        "India,IST/,330,,Asia/Calcutta Asia/Colombo;" +
+        "Nepal Time,,345,,Asia/Katmandu;Bangladesh,,360,,Asia/Dhaka;" +
+        "Omsk,,360,,Asia/Omsk;Myanmar Time,,390,,Asia/Rangoon;" +
+        "Indochina Time,,420,,Asia/Bangkok Asia/Saigon Asia/Phnom_Penh " +
+        "Asia/Vientiane;" +
+        "Western Indonesia Time,,420,,Asia/Jakarta;" +
+        "Krasnoyarsk,,420,,Asia/Krasnoyarsk Asia/Novosibirsk;" +
+        "China,,480,,Asia/Shanghai Asia/Macau;" +
+        "Hong Kong,,480,,Asia/Hong_Kong;Singapore,,480,,Asia/Singapore;" +
+        "Taiwan,,480,,Asia/Taipei;Philippine,,480,,Asia/Manila;" +
+        "Malaysia Time,,480,,Asia/Kuala_Lumpur;" +
+        "Irkutsk,,480,,Asia/Irkutsk;" +
+        "Ulaanbaatar,,480,,Asia/Ulaanbaatar;" +
+        "Australian Western,AWST/,480,,Australia/Perth;" +
+        "Japan,JST/,540,,Asia/Tokyo;Korean,,540,,Asia/Seoul Asia/Pyongyang;" +
+        "Yakutsk,,540,,Asia/Yakutsk;" +
+        "Australian Central,ACST/,570,,Australia/Darwin;" +
+        "Australian Central,ACST/ACDT,570,A,Australia/Adelaide;" +
+        "Australian Eastern,AEST/,600,,Australia/Brisbane;" +
+        "Australian Eastern,AEST/AEDT,600,A,Australia/Sydney " +
+        "Australia/Melbourne Australia/Hobart;" +
+        "Vladivostok,,600,,Asia/Vladivostok;" +
+        "Chamorro,,600,,Pacific/Guam;" +
+        "Papua New Guinea Time,,600,,Pacific/Port_Moresby;" +
+        "New Caledonia,,660,,Pacific/Noumea;" +
+        "New Zealand,NZST/NZDT,720,N,Pacific/Auckland;" +
+        "Kamchatka,,720,,Asia/Kamchatka;Fiji,,720,,Pacific/Fiji;" +
+        "Tonga,,780,,Pacific/Tongatapu;Samoa,,780,,Pacific/Apia;" +
+        "Tahiti Time,,-600,,Pacific/Tahiti;" +
+        "American Samoa,,-660,,Pacific/Pago_Pago",
+      /* Other names of those zones. */
+      zoneAliases =
+        " us/eastern=America/New_York us/central=America/Chicago" +
+        " us/mountain=America/Denver us/arizona=America/Phoenix" +
+        " us/pacific=America/Los_Angeles us/alaska=America/Anchorage" +
+        " us/hawaii=Pacific/Honolulu us/michigan=America/Detroit" +
+        " canada/eastern=America/Toronto canada/central=America/Winnipeg" +
+        " canada/mountain=America/Edmonton canada/pacific=America/Vancouver" +
+        " canada/atlantic=America/Halifax" +
+        " canada/newfoundland=America/St_Johns" +
+        " america/indiana/indianapolis=America/Indianapolis" +
+        " america/kentucky/louisville=America/Louisville" +
+        " america/montreal=America/Toronto" +
+        " america/argentina/buenos_aires=America/Buenos_Aires" +
+        " america/argentina/cordoba=America/Cordoba" +
+        " america/nuuk=America/Godthab brazil/east=America/Sao_Paulo" +
+        " asia/kolkata=Asia/Calcutta asia/kathmandu=Asia/Katmandu" +
+        " asia/ho_chi_minh=Asia/Saigon asia/yangon=Asia/Rangoon" +
+        " asia/tel_aviv=Asia/Jerusalem asia/istanbul=Europe/Istanbul" +
+        " europe/kyiv=Europe/Kiev europe/belfast=Europe/London" +
+        " atlantic/faroe=Atlantic/Faeroe australia/act=Australia/Sydney" +
+        " australia/nsw=Australia/Sydney australia/canberra=Australia/Sydney" +
+        " australia/victoria=Australia/Melbourne" +
+        " australia/queensland=Australia/Brisbane" +
+        " australia/west=Australia/Perth est5edt=America/New_York" +
+        " cst6cdt=America/Chicago mst7mdt=America/Denver" +
+        " pst8pdt=America/Los_Angeles est=America/Panama mst=America/Phoenix" +
+        " hst=Pacific/Honolulu gb=Europe/London eire=Europe/Dublin" +
+        " cet=Europe/Brussels met=Europe/Brussels eet=Europe/Athens" +
+        " wet=Europe/Lisbon poland=Europe/Warsaw portugal=Europe/Lisbon" +
+        " turkey=Europe/Istanbul w-su=Europe/Moscow egypt=Africa/Cairo" +
+        " israel=Asia/Jerusalem iran=Asia/Tehran japan=Asia/Tokyo" +
+        " prc=Asia/Shanghai roc=Asia/Taipei rok=Asia/Seoul" +
+        " hongkong=Asia/Hong_Kong singapore=Asia/Singapore" +
+        " nz=Pacific/Auckland ",
+      utcZones =
+        /^(?:etc\/)?(?:utc|uct|gmt|gmt[+-]?0|universal|zulu|greenwich)$/i,
+      offsetZone = /^([+-])(\d{2})(?::?(\d{2}))?$/,
+      knownZones = { __proto__: null },
+      /* The listed zone of that name, whatever its case, or null. */
+      listedZone = (name) => {
+        const key = name.toLowerCase(),
+          known = knownZones[key];
+        if (known) return known;
+        const alias = zoneAliases.indexOf(" " + key + "=");
+        if (alias >= 0) {
+          const from = alias + key.length + 2;
+          return listedZone(
+            zoneAliases.slice(from, zoneAliases.indexOf(" ", from)));
+        }
+        for (const group of zoneGroups.split(";")) {
+          const fields = group.split(","),
+            at = (" " + fields[4] + " ").toLowerCase()
+              .indexOf(" " + key + " ");
+          if (at < 0) continue;
+          return (knownZones[key] = {
+            id: fields[4].slice(at, at + key.length),
+            name: fields[0],
+            short: fields[1].split("/"),
+            standard: Number(fields[2]),
+            rule: zoneRules[fields[3]],
+            summer: /[UANIH]/.test(fields[3])
+              ? " Daylight Time" : " Summer Time",
+          });
+        }
+        return null;
+      },
+      hostRecord = () => ({
+        ...(utcZones.test(hostZone) ? { standard: 0, utc: true }
+          : listedZone(hostZone)),
+        id: hostZone,
+        host: true,
+      }),
+      resolveZone = (value) => {
+        if (value === undefined) return hostRecord();
+        const text = String(value);
+        if (utcZones.test(text)) return { id: "UTC", standard: 0, utc: true };
+        if (text.toLowerCase() === hostZone.toLowerCase()) return hostRecord();
+        const offset = offsetZone.exec(text);
+        if (offset && Number(offset[2]) < 24 && Number(offset[3] || 0) < 60) {
+          const minutes = Number(offset[2]) * 60 + Number(offset[3] || 0),
+            sign = minutes ? offset[1] : "+";
+          return { id: sign + offset[2] + ":" + (offset[3] || "00"),
+            standard: sign === "-" ? -minutes : minutes };
+        }
+        const listed = listedZone(text);
+        if (listed) return listed;
+        /* Etc/GMT+5 is five hours behind. */
+        const etc = /^etc\/gmt([+-])(\d\d?)$/i.exec(text);
+        if (etc && Number(etc[2]) <= (etc[1] === "-" ? 14 : 12))
+          return { id: "Etc/GMT" + etc[1] + etc[2],
+            standard: Number(etc[2]) * (etc[1] === "-" ? 60 : -60) };
+        /* A name in a real area may be a zone the table lacks: accept it as
+           UTC rather than fail the page. */
+        if (!/^(?:Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Brazil|Canada|Chile|Europe|Indian|Mexico|Pacific|US)(?:\/[A-Za-z0-9_+-]+)+$/i
+            .test(text))
+          throw new RangeError("Invalid time zone specified: " + text);
+        return { id: text, standard: 0 };
+      },
+      dayTime = 86400000,
+      /* When a rule's end falls in `year`, in standard local time. */
+      switchTime = (end, year, standard) => {
+        const [month, first, weekday, minutes] = end.split("."),
+          day = Date.UTC(year, month, first),
+          late = (Number(weekday) + 7 - new Date(day).getUTCDay()) % 7;
+        return day + late * dayTime + 60000 * (minutes[0] === "u"
+          ? Number(minutes.slice(1)) + standard : Number(minutes));
+      },
+      /* Minutes east of UTC for this instant in a resolved zone. A zone
+         keeps the switches of the year it was last asked for. */
       zoneOffset = (zone, time) => {
-        if (zone === hostZone) return -localOffset.call(new Date(time));
-        const offset = offsetZone.exec(zone);
-        return offset
-          ? (offset[1] === "-" ? -1 : 1) *
-              (Number(offset[2]) * 60 + Number(offset[3]))
-          : 0;
+        if (zone.host) return -localOffset.call(new Date(time));
+        if (!zone.rule) return zone.standard;
+        const local = time + zone.standard * 60000,
+          year = new Date(local).getUTCFullYear();
+        if (zone.year !== year) {
+          const era = zone.rule.split(";")
+              .find((entry) => year >= parseInt(entry)),
+            [start, end] = era ? era.slice(5).split("/") : "";
+          zone.year = year;
+          zone.start = end ? switchTime(start, year, zone.standard) : Infinity;
+          zone.end = end ? switchTime(end, year, zone.standard) : Infinity;
+        }
+        const daylight = zone.start <= zone.end
+          ? local >= zone.start && local < zone.end
+          : local >= zone.start || local < zone.end;
+        return zone.standard + (daylight ? 60 : 0);
+      },
+      zoneName = (zone, offset, style, row) => {
+        const magnitude = Math.abs(offset),
+          hours = Math.floor(magnitude / 60),
+          rest = magnitude % 60,
+          sign = offset < 0 ? (row["#"] === "UTC" ? "\u2212" : row.S) : "+",
+          daylight = offset !== zone.standard,
+          observed = zone.rule && zone.start !== Infinity,
+          short = /^short/.test(style);
+        if (zone.utc && (style === "short" || style === "long"))
+          return short || row.L !== "11" ? "UTC" : "Coordinated Universal Time";
+        if (!style.endsWith("Offset")) {
+          if (zone.name && !short && row.L === "11") {
+            if (style === "longGeneric" && observed && !/\//.test(zone.name))
+              return zone.name + " Time";
+            const [first, second] = zone.name.split("/");
+            return daylight
+              ? second || first + zone.summer
+              : / Time$/.test(first) ? first : first + " Standard Time";
+          }
+          if (zone.short && short) {
+            const shown = row["!"].split(" ").map((entry) => entry.split("/"))
+              .find((entry) => entry[0] === zone.short[0]);
+            if (shown && zone.short[0]) {
+              if (style === "shortGeneric" && observed)
+                return shown[0].replace(/S(?=T$)/, "");
+              if (!daylight) return shown[2] || shown[0];
+              if (shown[1] === zone.short[1]) return shown[3] || shown[1];
+            }
+          }
+        }
+        return row["#"] + sign + (short
+          ? hours + (rest ? ":" + two(rest) : "")
+          : two(hours) + ":" + two(rest));
       },
       dateFields = ["weekday", "year", "month", "day"],
-      timeFields = ["hour", "minute", "second"];
-    const two = (value) => String(value).padStart(2, "0"),
-      named = (names, index, style) =>
-        style === "long"
-          ? names[index]
-          : style === "narrow"
-            ? names[index][0]
-            : names[index].slice(0, 3),
-      numeric = (value, style) => (style === "2-digit" ? two(value) : value);
+      timeFields = ["hour", "minute", "second"],
+      longName = (pattern) => pattern.replace("5", "6"),
+      /* The pattern (see localeRows) for one set of options. */
+      datePattern = (row, o) => {
+        const { dateStyle, weekday, year, month, day } = o,
+          wrapped = (wrap, pattern) => wrap.replace("*", () => pattern),
+          long = row.l || longName(row.d),
+          weekdayLast = /^\*/.test(row.p),
+          full = row.p ? wrapped(row.p, long) : wrapped(longName(row.k).replace("8", "9"), long);
+        if (dateStyle)
+          return dateStyle === "full" ? row.s ? wrapped(row.s, long) : full
+            : dateStyle === "long" ? long
+            : dateStyle === "medium" ? row.q || row.d
+            : row.r || row.a.replace("7", "0");
+        let pattern;
+        if (month === "numeric" || month === "2-digit") {
+          pattern = day ? year ? year === "2-digit" && row.t || row.a : row.b
+            : year ? row.c : row.u || "3";
+          if (weekday)
+            pattern = wrapped(weekday === "long" && weekdayLast
+              ? row.p : year ? row.h : row.i, pattern);
+          if (row[4] && !year && day === "2-digit" && month === day)
+            return row[4];
+        } else if (month) {
+          const wide = month === "long";
+          pattern = day ? year ? wide ? long : row.d
+              : wide ? row.m || longName(row.e) : row.e
+            : year ? wide ? row.n || longName(row.f) : row.f
+            : wide ? row[0] || row.u || "6" : row.u || "5";
+          if (weekday) {
+            /* A long name on either side takes the long pattern. */
+            const own = (weekday === "long" || (wide && !weekdayLast)) &&
+              (year ? row.p : row.o);
+            pattern = wrapped(own || (year ? row.k : row.j), pattern);
+            if (wide) pattern = longName(pattern);
+            else pattern = pattern.replace("6", "5");
+            if (weekday !== "long") pattern = pattern.replace("9", "8");
+          }
+        } else if (weekday && day && !year) pattern = row.g;
+        else
+          pattern = [weekday && "8", day && (row.v || "1"),
+            year && (row.w || "7")].filter(Boolean).join(" ");
+        if (weekday === "long") pattern = pattern.replace("8", "9");
+        if (day === "2-digit") pattern = pattern.replace("1", "2");
+        if (month === "2-digit") pattern = pattern.replace("3", "4");
+        if (year === "2-digit") pattern = pattern.replace("7", "0");
+        return pattern;
+      },
+      timePattern = (row, o, twelve) => {
+        const { timeStyle } = o,
+          hour = timeStyle ? "numeric" : o.hour,
+          minute = timeStyle || o.minute,
+          second = timeStyle ? timeStyle !== "short" : o.second,
+          long = timeStyle === "long" || timeStyle === "full";
+        if (!hour)
+          return minute ? second ? "M:S" : "M" : second ? "S" : "";
+        let pattern = !minute ? twelve ? row.G : row.D
+          : twelve ? row.H : row.E;
+        if (second)
+          pattern = long && row.J || (twelve ? row.I : row.F) ||
+            pattern.replace("M", "M:S");
+        /* A bare hour beside two-digit minutes drops the locale's own
+           padding. */
+        return hour === "2-digit" ? pattern.replace("K", "H")
+          : minute === "2-digit" && second !== "numeric" && !o.timeZoneName &&
+              row.C !== "12" && (o.day || o.month || !o.weekday)
+            ? pattern.replace("H", "K") : pattern;
+      },
+      formatPattern = (row, o, twelve) => {
+        const date = datePattern(row, o),
+          time = timePattern(row, o, twelve),
+          { dateStyle, timeStyle, month } = o,
+          zone = o.timeZoneName || timeStyle === "long" || timeStyle === "full";
+        if (!date) return zone && time ? row["'"].replace("*", () => time)
+          : time || (zone ? "Z" : "");
+        const long = dateStyle === "long" || month === "long",
+          full = dateStyle === "full" || (long && o.weekday && o.year);
+        let tail = time;
+        if (zone) tail = time ? row["'"].replace("*", () => time) : "Z";
+        if (!tail) return date;
+        if (time && !dateStyle && !month && o.weekday && !o.day && !o.year)
+          return row.B.replace("*", () => tail)
+            .replace("8", o.weekday === "long" ? "9" : "8");
+        return date + (full && row.A || (full || long ? row.z
+          : dateStyle === "medium" || (month && !/^(?:num|2)/.test(month))
+            ? row.y : row.x)) + tail;
+      };
     class DateTimeFormat {
       #format;
+      #row;
+      #zone;
+      #pattern;
       constructor(locales, options = {}) {
-        this.locale = localeTag(Array.isArray(locales) ? locales[0] : locales);
+        const [locale, row] = resolveLocale(locales);
+        this.locale = locale;
+        this.#row = row;
         options = options || {};
         const resolved = {};
         for (const key of [
@@ -501,13 +1060,19 @@
           ![...dateFields, ...timeFields].some((key) => resolved[key])
         )
           resolved.year = resolved.month = resolved.day = "numeric";
+        const cycle = options.hourCycle;
         this.hour12 =
           options.hour12 !== undefined
             ? !!options.hour12
-            : options.hourCycle === undefined ||
-              options.hourCycle === "h12" ||
-              options.hourCycle === "h11";
-        this.timeZone = resolveZone(options.timeZone);
+            : cycle === undefined
+              ? row.C[0] === "1"
+              : cycle === "h12" || cycle === "h11";
+        const twelve = row.C.split("/")[1];
+        this.hourCycle = options.hour12 === undefined && cycle !== undefined
+          ? String(cycle)
+          : this.hour12 ? "h" + (twelve || "12") : "h23";
+        this.#zone = resolveZone(options.timeZone);
+        this.timeZone = this.#zone.id;
         this.options = resolved;
       }
       formatToParts(value) {
@@ -519,113 +1084,81 @@
               : new Date(Number(value)),
         );
         if (!Number.isFinite(time)) throw new RangeError("Invalid time value");
-        const offset = zoneOffset(this.timeZone, time),
-          shifted = new Date(time + offset * 60000),
+        const row = this.#row,
           o = this.options,
+          offset = zoneOffset(this.#zone, time),
+          shifted = new Date(time + offset * 60000),
+          pattern = this.#pattern ??= formatPattern(row, o, this.hour12),
+          alone = pattern.length === 1,
           parts = [],
-          add = (type, value) => parts.push({ type, value: String(value) }),
-          list = (fields, separator) =>
-            fields.forEach((field, at) => {
-              if (at) add("literal", separator);
-              add(field[0], field[1]);
-            }),
           month = shifted.getUTCMonth(),
-          hour = shifted.getUTCHours();
-        let { weekday, month: monthStyle, day, year, hour: hourStyle } = o,
-          { minute, second, timeZoneName } = o,
-          joiner = ", ";
-        if (o.dateStyle) {
-          const style = o.dateStyle;
-          weekday = style === "full" ? "long" : undefined;
-          monthStyle =
-            style === "short" ? "numeric" : style === "medium" ? "short" : "long";
-          day = "numeric";
-          year = style === "short" ? "2-digit" : "numeric";
-          if (style === "full" || style === "long") joiner = " at ";
+          day = shifted.getUTCDate(),
+          year = shifted.getUTCFullYear(),
+          weekday = shifted.getUTCDay(),
+          hour = shifted.getUTCHours(),
+          minute = shifted.getUTCMinutes(),
+          second = shifted.getUTCSeconds(),
+          cycle = this.hourCycle,
+          shownHour = cycle === "h11" ? hour % 12
+            : cycle === "h12" ? hour % 12 || 12
+            : cycle === "h24" ? hour || 24 : hour,
+          /* A name of its list, cut to three letters where the locale has
+             no short list. */
+          named = (index, long, short, lone, style) => {
+            const list = (alone && row[lone]) || row[short],
+              name = (style === "long" || !list ? row[long] : list)
+                .split(",")[index];
+            return style === "long" ? name
+              : style === "narrow"
+                ? long === "@" && row["~"] ? row["~"].split(",")[index]
+                  : name[0].toUpperCase()
+              : list ? name : name.slice(0, 3);
+          },
+          bare = (code) => pattern === code ||
+            (row.J && /^(?:long|full)$/.test(o.timeStyle) &&
+              pattern.includes(row.J)),
+          field = (code) => {
+            switch (code) {
+            case "1": return ["day", day];
+            case "2": return ["day", two(day)];
+            case "3": return ["month", month + 1];
+            case "4": return ["month", two(month + 1)];
+            case "5":
+              return ["month", named(month, "_", "$", "^",
+                o.month === "narrow" ? "narrow" : "short")];
+            case "6": return ["month", named(month, "_", "$", "^", "long")];
+            case "7": return ["year", year];
+            case "0": return ["year", two(year % 100)];
+            case "8":
+              return ["weekday", named(weekday, "@", "&", "|",
+                o.weekday === "narrow" ? "narrow" : "short")];
+            case "9": return ["weekday", named(weekday, "@", "&", "|", "long")];
+            case "K": return ["hour", shownHour];
+            case "H": return ["hour", two(shownHour)];
+            case "M":
+              return ["minute", bare("M") ? minute : two(minute)];
+            case "S":
+              return ["second", bare("S") ? second : two(second)];
+            case "P": return ["dayPeriod", row.X.split(",")[hour < 12 ? 0 : 1]];
+            case "Z":
+              return ["timeZoneName", zoneName(this.#zone, offset,
+                o.timeZoneName || (o.timeStyle === "full" ? "long" : "short"),
+                row)];
+            }
+            return null;
+          };
+        let literal = "";
+        for (const code of pattern) {
+          const part = field(code);
+          if (!part) {
+            literal += code;
+            continue;
+          }
+          if (literal) parts.push({ type: "literal", value: literal });
+          literal = "";
+          parts.push({ type: part[0], value: String(part[1]) });
         }
-        if (o.timeStyle) {
-          hourStyle = minute = "numeric";
-          second = o.timeStyle === "short" ? undefined : "numeric";
-          timeZoneName =
-            o.timeStyle === "full" || o.timeStyle === "long"
-              ? "short"
-              : undefined;
-        }
-        const weekdayField = weekday && [
-            "weekday",
-            named(weekdayNames, shifted.getUTCDay(), weekday),
-          ],
-          dayField = day && ["day", numeric(shifted.getUTCDate(), day)],
-          yearValue = shifted.getUTCFullYear(),
-          yearField = year && [
-            "year",
-            year === "2-digit" ? two(yearValue % 100) : yearValue,
-          ];
-        if (monthStyle === "numeric" || monthStyle === "2-digit") {
-          /* en-US numeric dates: "Thu, 10/1/2026". */
-          if (weekdayField) list([weekdayField], ""), add("literal", ", ");
-          list(
-            [["month", numeric(month + 1, monthStyle)], dayField, yearField].filter(
-              Boolean,
-            ),
-            "/",
-          );
-        } else if (monthStyle) {
-          /* en-US textual dates: "Thursday, October 1, 2026". */
-          if (weekdayField) list([weekdayField], ""), add("literal", ", ");
-          add("month", named(monthNames, month, monthStyle));
-          if (dayField) add("literal", " "), add(dayField[0], dayField[1]);
-          if (yearField)
-            add("literal", dayField ? ", " : " "), add(yearField[0], yearField[1]);
-        } else list([weekdayField, dayField, yearField].filter(Boolean), " ");
-        if (hourStyle || minute || second) {
-          if (parts.length) add("literal", joiner);
-          const shown = this.hour12 ? hour % 12 || 12 : hour,
-            paired = (style, other) => (other ? "2-digit" : style);
-          list(
-            [
-              hourStyle && [
-                "hour",
-                numeric(
-                  shown,
-                  !this.hour12 && (minute || second) ? "2-digit" : hourStyle,
-                ),
-              ],
-              minute && [
-                "minute",
-                numeric(
-                  shifted.getUTCMinutes(),
-                  paired(minute, hourStyle || second),
-                ),
-              ],
-              second && [
-                "second",
-                numeric(
-                  shifted.getUTCSeconds(),
-                  paired(second, hourStyle || minute),
-                ),
-              ],
-            ].filter(Boolean),
-            ":",
-          );
-          if (hourStyle && this.hour12)
-            add("literal", " "), add("dayPeriod", hour < 12 ? "AM" : "PM");
-        }
-        if (timeZoneName) {
-          if (parts.length) add("literal", " ");
-          const magnitude = Math.abs(offset);
-          add(
-            "timeZoneName",
-            this.timeZone === "UTC"
-              ? "UTC"
-              : "GMT" +
-                  (offset === 0
-                    ? ""
-                    : (offset < 0 ? "-" : "+") +
-                      Math.floor(magnitude / 60) +
-                      (magnitude % 60 ? ":" + two(magnitude % 60) : "")),
-          );
-        }
+        if (literal) parts.push({ type: "literal", value: literal });
         return parts;
       }
       /* ECMA-402: format is an accessor returning a function bound to this
@@ -645,7 +1178,7 @@
           },
           o = this.options;
         if (o.hour !== undefined || o.timeStyle !== undefined) {
-          result.hourCycle = this.hour12 ? "h12" : "h23";
+          result.hourCycle = this.hourCycle;
           result.hour12 = this.hour12;
         }
         for (const key in o) result[key] = o[key];
@@ -669,7 +1202,7 @@
       PluralRules,
       DateTimeFormat: callable(DateTimeFormat),
       getCanonicalLocales(locales) {
-        return NumberFormat.supportedLocalesOf(locales);
+        return localeList(locales);
       },
     };
     /* Number and Date toLocale*String format through these classes, not
@@ -777,14 +1310,13 @@
     globalThis.Intl.Collator = Collator;
   }
   {
-    const canonicalLocale = (value) =>
-        String(value === undefined ? "en-US" : value).replace(/_/g, "-"),
-      supportedLocales = (locales) =>
+    /* These services speak English alone. */
+    const supportedLocales = (locales) =>
         (Array.isArray(locales) ? locales : [locales])
           .filter((value) => value !== undefined)
-          .map(canonicalLocale),
-      localeOf = (locales) =>
-        canonicalLocale(Array.isArray(locales) ? locales[0] : locales);
+          .map((value) => String(value).replace(/_/g, "-"))
+          .filter((tag) => /^en(?:-|$)/i.test(tag)),
+      localeOf = (locales) => supportedLocales(locales)[0] || "en-US";
     if (typeof Intl.RelativeTimeFormat !== "function") {
       const units = {
           second: "second",

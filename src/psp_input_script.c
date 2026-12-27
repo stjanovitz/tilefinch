@@ -422,6 +422,11 @@ bool psp_input_script_parse(
         char *content = line;
         while (*content == ' ' || *content == '\t') content++;
         if (*content == '\0' || *content == '#') continue;
+        if (!script->step_count && !script->no_focus_hashes
+            && strcmp(content, "no-focus-hashes") == 0) {
+            script->no_focus_hashes = true;
+            continue;
+        }
         const char *reason = "malformed line";
         if (!script_parse_line(script, content, &reason)) {
             if (warning != NULL)

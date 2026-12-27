@@ -466,6 +466,56 @@ static bool test_editable_commit(void)
     return close_page();
 }
 
+static uint32_t painted_color(const char *text)
+{
+    const LayoutDocument *layout = &page.navigation.page.layout;
+    for (size_t i = 0; i < layout->count; i++) {
+        const DrawCommand *command = &layout->commands[i];
+        if (command->type == DRAW_TEXT
+            && command->text_length == strlen(text)
+            && memcmp(command->text, text, command->text_length) == 0)
+            return command->color;
+    }
+    return UINT32_MAX;
+}
+
+/* Rules that read a field's value follow the text as it is typed. */
+static bool test_typed_value_restyles(void)
+{
+    static const char html[] =
+        "<!doctype html><style>i,b,u{color:#110000}"
+        "input:placeholder-shown+i{color:#220000}input:valid+b{color:#330000}"
+        "div:has(#a:not(:placeholder-shown)) u{color:#440000}</style><div>"
+        "<input id=a placeholder=find><i>shown</i>"
+        "<input id=b required><b>valid</b><u>parent</u></div>";
+    memset(&page, 0, sizeof(page));
+    budget_init(&page.budget, 16 * MIB);
+    CHECK(budget_install_lexbor(&page.budget));
+    CHECK(navigation_init(&page.navigation, &page.budget, 2));
+    CHECK(navigation_commit_static_html(
+        &page.navigation, navigation_begin(&page.navigation),
+        "https://input.test/page", html, sizeof(html) - 1u, 480, NULL,
+        NULL, true));
+    CHECK(controller_init(&page.controller, &page.navigation));
+    CHECK(controller_configure_viewport(&page.controller, 272, 0));
+    CHECK(painted_color("shown") == 0x220000
+          && painted_color("valid") == 0x110000
+          && painted_color("parent") == 0x110000);
+    CHECK(controller_focus_node(&page.controller, node("b"))
+          && controller_insert_text(&page.controller, "x", 1));
+    CHECK(painted_color("shown") == 0x220000
+          && painted_color("valid") == 0x330000);
+    CHECK(controller_focus_node(&page.controller, node("a"))
+          && controller_insert_text(&page.controller, "x", 1));
+    CHECK(painted_color("shown") == 0x110000
+          && painted_color("parent") == 0x440000);
+    CHECK(controller_backspace(&page.controller));
+    CHECK(painted_color("shown") == 0x220000
+          && painted_color("valid") == 0x330000
+          && painted_color("parent") == 0x110000);
+    return close_page();
+}
+
 /* selectionchange is the browser's own event, also after a script call. */
 static bool test_selectionchange_trusted(void)
 {
@@ -498,6 +548,7 @@ int main(void)
         { "readonly field and a removed link", test_readonly_and_removed },
         { "contenteditable commit", test_editable_commit },
         { "selectionchange is trusted", test_selectionchange_trusted },
+        { "a typed value restyles", test_typed_value_restyles },
     };
     bool all_ok = true;
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {

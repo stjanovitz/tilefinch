@@ -22,7 +22,8 @@ check("document.forms by name", () => document.forms.login === form
 check("DOM0 chain", () => document.forms.login.user.value === "ada");
 check("form named control", () => form.user === form.elements[0] && form.q.value === "query");
 check("form indexed control", () => form[0] === form.elements[0] && form.length === 5);
-check("own members win", () => form.action.endsWith("/session")
+check("a control covers a member", () => form.action === form.elements.action
+  && form.getAttribute("action") === "/session"
   && typeof form.submit === "function");
 check("elements by name", () => form.elements.user === form.elements.namedItem("user")
   && form.elements["q"] === form.q);

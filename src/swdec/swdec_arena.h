@@ -40,7 +40,6 @@ void swdec_arena_debug(int which, unsigned out[4]);   /* diagnostics only */
 extern unsigned swdec_arena_aux_routed_cpu;
 #endif
 size_t swdec_arena_peak(void);
-size_t swdec_arena_in_use(void);
 
 /* The libavutil MALLOC_PREFIX targets. */
 void *swdec_malloc(size_t bytes);

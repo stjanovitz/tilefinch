@@ -26,11 +26,15 @@ enum {
     STYLE_MATH_MAXIMUM,
     STYLE_MATH_CLAMP,
     STYLE_MATH_PUSH_ANCHOR,
-    STYLE_MATH_PUSH_ANCHOR_SIZE
+    STYLE_MATH_PUSH_ANCHOR_SIZE,
+    /* round(), mod(), rem() and abs(), as `reserved` tells. */
+    STYLE_MATH_STEP
 };
 
 #define STYLE_MATH_ALLOW_ANCHOR UINT8_C(1)
 #define STYLE_MATH_ALLOW_ANCHOR_SIZE UINT8_C(2)
+/* Intern a program even for a value that a plain length could hold. */
+#define STYLE_LENGTH_KEEP_PROGRAM UINT8_C(4)
 
 struct StyleMathInstruction {
     int32_t a;
@@ -39,16 +43,26 @@ struct StyleMathInstruction {
     uint8_t reserved[3];
 };
 
-#define STYLE_MATH_NODE_LIMIT 32u
-#define STYLE_MATH_STACK_LIMIT 8u
-#define STYLE_MATH_NESTING_LIMIT 8u
-#define STYLE_MATH_ARGUMENT_LIMIT 8u
-#define STYLE_MATH_PROGRAM_LIMIT 256u
-#define STYLE_MATH_INSTRUCTION_LIMIT 2048u
+/* Terms that percentages or anchors keep from being added up at once; the
+   others take one node however many there are. */
+#define STYLE_MATH_NODE_LIMIT 48u
+#define STYLE_MATH_STACK_LIMIT STYLE_MATH_NODE_LIMIT
+/* Each level is a recursion of the parser. */
+#define STYLE_MATH_NESTING_LIMIT 64u
+/* Different programs of one sheet, whose pool grows in its budget; bounded
+   by the tagged length and by StyleMathProgram.first. */
+#define STYLE_MATH_PROGRAM_LIMIT 16384u
+#define STYLE_MATH_INSTRUCTION_LIMIT 65535u
+#define STYLE_RADIAN_DEGREES 57.29577951308232
 
+/* Percentages are lengths that wait for their basis; asking for the type
+   PERCENT means one alone, for values that take no length. */
 typedef enum {
     STYLE_MATH_TYPE_NUMBER,
-    STYLE_MATH_TYPE_LENGTH
+    STYLE_MATH_TYPE_LENGTH,
+    STYLE_MATH_TYPE_ANGLE,
+    STYLE_MATH_TYPE_TIME,
+    STYLE_MATH_TYPE_PERCENT
 } StyleMathType;
 
 typedef enum {
@@ -60,23 +74,33 @@ typedef enum {
     STYLE_MATH_NODE_MINIMUM,
     STYLE_MATH_NODE_MAXIMUM,
     STYLE_MATH_NODE_CLAMP,
+    STYLE_MATH_NODE_STEP,
     STYLE_MATH_NODE_ANCHOR,
     STYLE_MATH_NODE_ANCHOR_SIZE
 } StyleMathNodeOp;
 
+/* A number, pixels and a percentage, degrees or milliseconds in a and b; or
+   an operation on the nodes `left`, `right` and `third`. An anchor has its
+   fallback in `left` (or STYLE_MATH_NODE_LIMIT), its side or size in `right`
+   and its name in `third`. */
 typedef struct {
-    int64_t a;
-    int64_t b;
+    double a;
+    double b;
     uint8_t op;
     uint8_t type;
     uint8_t left;
     uint8_t right;
     uint8_t third;
-    uint8_t anchor_side;
-    uint8_t anchor_name_id;
-    bool anchor_has_fallback;
-    bool folded;
 } StyleMathNode;
+
+/* What relative units are measured in, pixels. */
+typedef struct {
+    int em;
+    int rem;
+    int ch;
+    int viewport_width;
+    int viewport_height;
+} StyleMathBasis;
 
 typedef struct {
     const Stylesheet *sheet;
@@ -84,15 +108,11 @@ typedef struct {
     size_t length;
     size_t at;
     unsigned nesting;
-    StyleMathNode nodes[STYLE_MATH_NODE_LIMIT];
     size_t node_count;
-    int em_basis;
-    int rem_basis;
-    int ch_basis;
-    int viewport_width;
-    int viewport_height;
+    StyleMathBasis basis;
     uint8_t allow_anchor;
     bool failed;
+    StyleMathNode nodes[STYLE_MATH_NODE_LIMIT];
 } StyleMathParser;
 
 typedef struct {
@@ -103,10 +123,31 @@ typedef struct {
     bool has_anchor;
 } StyleMathCandidate;
 
-bool style_math_candidate(const Stylesheet *sheet, const char *text,
-                          size_t length, StyleMathParser *parser,
-                          StyleMathCandidate *candidate, int *root_output,
-                          int em_basis, int rem_basis, int ch_basis);
+/* Whether a value begins with a math function. */
+bool style_math_function(const char *text, size_t length);
+/* A math function that depends on nothing and is not below zero as the plain
+   length, percentage, angle, time or, with `number`, number it is: the
+   length written to `output`, or 0. */
+size_t style_math_literal(const char *text, size_t length, bool number,
+                          char *output, size_t capacity);
+/* The basis of the element under resolution. */
+StyleMathBasis style_math_basis(const Stylesheet *sheet);
+/* One of a length unit in pixels. */
+bool style_length_unit(const Stylesheet *sheet, const StyleMathBasis *basis,
+                       const char *unit, size_t length, double *pixels);
+/* A number, percentage, angle (degrees) or time (milliseconds), literal or
+   of a math function. */
+bool style_math_scalar(const Stylesheet *sheet, const char *text,
+                       size_t length, StyleMathType type, double *value);
+/* A length known at once, in pixels plus a percentage; without `percent` a
+   percentage is refused. No basis means the one of the element under
+   resolution. */
+bool style_math_length(const Stylesheet *sheet, const char *text,
+                       size_t length, const StyleMathBasis *basis,
+                       double *pixels, double *percent);
+/* A length with its percentages taken of `reference`. */
+bool style_math_used_length(const Stylesheet *sheet, const char *text,
+                            size_t length, int reference, int *pixels);
 
 /* The one set of registration rules @property and CSS.registerProperty()
    share. The cascade computes only <length> as a type; any other valid
@@ -138,10 +179,13 @@ StyleRegistrationSyntax style_registered_property_check(
 bool style_timing_function(const char *text, size_t length,
                            char *output, size_t output_size);
 bool style_parse_font_shorthand(const Stylesheet *sheet, const char *text, size_t length, ComputedStyle *font);
+bool style_inline_font_family(const Stylesheet *sheet, lxb_dom_node_t *node,
+                              char *output, size_t capacity);
 
 /* style_queries.c: sets the container-query length units (cqw, cqh, ...)
-   for `node` from its nearest size container. */
-void style_container_units_for_node(Stylesheet *sheet,
-                                    lxb_dom_node_t *node);
+   for `node` from its nearest size container; for its generated box, that
+   may be `node` itself. */
+void style_container_units_for_node(Stylesheet *sheet, lxb_dom_node_t *node,
+                                    PseudoElement pseudo);
 
 #endif /* TILEFINCH_STYLE_CSSOM_H */

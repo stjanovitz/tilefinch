@@ -37,25 +37,8 @@ while [ "$i" -lt "$cycles" ]; do
 done
 printf 'status\nquit\n' >> "$commands"
 
-python3 fixtures/server.py > "$output_dir/server.log" 2>&1 &
-server_pid=$!
-trap 'kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true' EXIT HUP INT TERM
-
-ready=0
-i=0
-while [ "$i" -lt 50 ]; do
-  if curl --silent --fail http://127.0.0.1:8765/interactive.html \
-      > /dev/null 2>&1; then
-    ready=1
-    break
-  fi
-  sleep 0.1
-  i=$((i + 1))
-done
-if [ "$ready" -ne 1 ]; then
-  printf 'fixture server did not become ready\n' >&2
-  exit 1
-fi
+. benchmarks/fixture-server.sh
+start_fixture "$output_dir" interactive.html
 
 "$interactive" --url http://127.0.0.1:8765/interactive.html \
   --fetch-scripts --commands "$commands" --no-loop-capture \
@@ -64,8 +47,30 @@ fi
 
 grep -q '^loop status=PASS' "$log"
 grep -q 'interactive teardown=0 .* status=PASS' "$log"
-growth=$(sed -n 's/^loop steady=yes .* growth=\([0-9][0-9]*\)$/\1/p' \
-  "$log" | tail -n 1)
+grep -q '^loop steady=yes ' "$log"
+# Only the interactive page owns a script heap. Compare each page with
+# itself and require a complete round trip for every requested cycle.
+growth=$(awk -v cycles="$cycles" '
+  /^loop frame=/ {
+    page = $3
+    if (page == "url=\"http://127.0.0.1:8765/next\"") away = 1
+    else if (page == "url=\"http://127.0.0.1:8765/interactive.html\"") away = 0
+    else exit 1
+    if (away && !last) visits++
+    if (!away && last) returns++
+    last = away
+    for (i = 4; i <= NF && $i !~ /^current=[0-9]+$/; i++) {}
+    if (i > NF) exit 1
+    bytes = substr($i, 9) + 0
+    if (!(page in low) || bytes < low[page]) low[page] = bytes
+    if (bytes > high[page]) high[page] = bytes
+  }
+  END {
+    if (visits != cycles || returns != cycles) exit 1
+    for (page in low)
+      if (high[page] - low[page] > peak) peak = high[page] - low[page]
+    print peak + 0
+  }' "$log")
 if [ -z "$growth" ] || [ "$growth" -gt "$maximum_growth" ]; then
   printf 'session plateau failed: growth=%s limit=%s; see %s\n' \
     "${growth:-missing}" "$maximum_growth" "$log" >&2

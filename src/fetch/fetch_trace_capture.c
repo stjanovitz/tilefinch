@@ -56,7 +56,7 @@ static bool trace_write_cookie_seed(FILE *file,
     int64_t now = (int64_t) time(NULL);
     size_t count = 0;
     if (session != NULL) {
-        for (size_t i = 0; i < BROWSER_COOKIE_ENTRIES; i++) {
+        for (size_t i = 0; i < session->cookie_capacity; i++) {
             const BrowserCookieEntry *entry = &session->cookies[i];
             if (entry->value == NULL
                 || (entry->expires_at != 0 && entry->expires_at <= now)) {
@@ -77,7 +77,7 @@ static bool trace_write_cookie_seed(FILE *file,
                       "cookie-seed-count=%zu\n", count) < 0) return false;
     size_t index = 0;
     if (session == NULL) return true;
-    for (size_t i = 0; i < BROWSER_COOKIE_ENTRIES; i++) {
+    for (size_t i = 0; i < session->cookie_capacity; i++) {
         const BrowserCookieEntry *entry = &session->cookies[i];
         if (entry->value == NULL
             || (entry->expires_at != 0 && entry->expires_at <= now)) {
@@ -503,7 +503,7 @@ typedef struct {
     char request_path[4096];
     char logical_url[TILEFINCH_URL_SERIALIZED_LIMIT];
     char request_key[TILEFINCH_URL_SERIALIZED_LIMIT];
-    char header_value[FETCH_EXTRA_HEADERS_MAX + 16];
+    char header_value[FETCH_TRACE_LINE_MAX + 16];
     TraceCookieProvenanceResult cookie_provenance[
         FETCH_TRACE_COOKIE_PROVENANCE_LIMIT];
 } TraceCaptureScratch;
@@ -856,16 +856,6 @@ bool fetch_trace_source_context_match(const char *recorded,
         && tilefinch_url_same_origin(left, right);
 }
 
-static bool fetch_urls_have_same_request_key(const char *left,
-                                             const char *right)
-{
-    char left_key[TILEFINCH_URL_SERIALIZED_LIMIT];
-    char right_key[TILEFINCH_URL_SERIALIZED_LIMIT];
-    return tilefinch_url_request_key(left, left_key, sizeof(left_key))
-        && tilefinch_url_request_key(right, right_key, sizeof(right_key))
-        && strcmp(left_key, right_key) == 0;
-}
-
 bool fetch_replay_cors_response_allows(
     const FetchRequest *request, const char *initial_url,
     FetchResult *result)
@@ -893,7 +883,7 @@ bool fetch_replay_cors_response_allows(
         request->cors_cached_response_validated
         && result->status_code == 304
         && !result->redirect_origin_tainted
-        && fetch_urls_have_same_request_key(effective, initial_url);
+        && fetch_same_request_key(effective, initial_url);
     if (fetch_cors_response_allows_with_cached_304(
             result, origin, credentials_included,
             cached_response_validated)) return true;

@@ -391,18 +391,50 @@ static void scroll_hidden_verify(const Stylesheet *stylesheet,
 }
 #endif
 
-bool layout_build_scroll_metadata(LayoutDocument *layout,
-                                  const Stylesheet *stylesheet)
+/* Orders the ranges by their end, an inner one before the one around it, and
+   links each to the one around it. They are recorded in that order but for
+   row groups, so that sorting by insertion moves few. */
+static void sticky_ranges_link(LayoutDocument *layout)
 {
-    if (layout == NULL || stylesheet == NULL
-        || layout->node_box_count == 0) return true;
+    StickyRange *ranges = layout->sticky_ranges;
+    size_t count = layout->sticky_count;
+    for (size_t i = 1; i < count; i++) {
+        size_t at = i;
+        StickyRange moved = ranges[i];
+        while (at != 0
+               && (ranges[at - 1u].command_end > moved.command_end
+                   || (ranges[at - 1u].command_end == moved.command_end
+                       && ranges[at - 1u].command_start
+                           < moved.command_start))) {
+            ranges[at] = ranges[at - 1u];
+            at--;
+        }
+        if (at != i) ranges[at] = moved;
+    }
+    for (size_t i = count; i-- > 0;) {
+        size_t outer = i + 1u == count ? 0 : i + 2u;
+        while (outer != 0
+               && ranges[outer - 1u].command_start > ranges[i].command_start)
+            outer = ranges[outer - 1u].outer_plus_one;
+        ranges[i].outer_plus_one = (uint32_t) outer;
+    }
+}
+
+/* Finds what each sticky box sticks to. The page itself does not scroll
+   sideways, so a box that only a side would hold is in flow: it leaves the
+   list before the paint index takes the listed boxes out of the tiles. */
+void layout_resolve_sticky(LayoutDocument *layout, const Stylesheet *sheet)
+{
     for (size_t i = 0; i < layout->sticky_count; i++) {
         StickyRange *range = &layout->sticky_ranges[i];
-        lxb_dom_node_t *node = range->node;
+        layout_resolve_sticky_insets(range, sheet, layout->viewport.css_width,
+                                     layout->viewport.css_height);
+        lxb_dom_node_t *node = (lxb_dom_node_t *) range->node;
         for (unsigned depth = 0; node != NULL && depth < 256u; depth++) {
             node = document_flat_parent(node);
             const LayoutNodeBox *box = layout_box_for_node(layout, node);
-            if (box != NULL && box->clips_y && !box->clip_only_y
+            if (box != NULL && ((box->clips_y && !box->clip_only_y)
+                                || (box->clips_x && !box->clip_only_x))
                 && !document_node_is_tag(node, LXB_TAG_HTML)
                 && !document_node_is_tag(node, LXB_TAG_BODY)) {
                 range->scrollport_box_plus_one =
@@ -411,8 +443,35 @@ bool layout_build_scroll_metadata(LayoutDocument *layout,
             }
         }
     }
+    size_t kept = 0;
+    for (size_t i = 0; i < layout->sticky_count; i++) {
+        const StickyRange *range = &layout->sticky_ranges[i];
+        if (!range->bound) continue;
+        if (range->scrollport_box_plus_one != 0 || range->top != INT_MAX
+            || range->bottom_inset != INT_MAX)
+            layout->sticky_ranges[kept++] = *range;
+    }
+    layout->sticky_count = kept;
+    sticky_ranges_link(layout);
+}
+
+bool layout_build_scroll_metadata(LayoutDocument *layout,
+                                  const Stylesheet *stylesheet)
+{
+    if (layout == NULL) return true;
+    layout->root_scroll_start = 0;
+    if (stylesheet == NULL || layout->node_box_count == 0) return true;
+    uint16_t start = 0;
     for (size_t i = 0; i < layout->node_box_count; i++) {
         const LayoutNodeBox *box = &layout->node_boxes[i];
+        /* Leave unfamiliar names to the case-insensitive name check.
+           Only skip a prefix proven to have no possible root element. */
+        if (i == start && i < UINT16_MAX
+            && (box->node == NULL
+                || (box->node->local_name != LXB_TAG_HTML
+                    && box->node->local_name != LXB_TAG_BODY
+                    && box->node->local_name < LXB_TAG__LAST_ENTRY)))
+            start++;
         bool scrollable_x = box->clips_x && !box->clip_only_x
             && box->content_width > box->client_width;
         bool scrollable_y = box->clips_y && !box->clip_only_y
@@ -450,6 +509,7 @@ bool layout_build_scroll_metadata(LayoutDocument *layout,
             scroll_container_style(stylesheet, box, container);
         }
     }
+    layout->root_scroll_start = start;
     bool snap = false;
     for (size_t i = 0; i < layout->scroll_container_count; i++) {
         if ((layout->scroll_containers[i].flags
@@ -471,61 +531,152 @@ bool layout_build_scroll_metadata(LayoutDocument *layout,
     return true;
 }
 
+bool layout_node_unpinned(const LayoutDocument *layout,
+                          const lxb_dom_node_t *node)
+{
+    for (size_t i = 0; layout != NULL && i < layout->unpinned_count; i++)
+        if (layout_node_within(node, layout->unpinned_nodes[i])) return true;
+    return false;
+}
+
+/* The offset that keeps [start, end) inside the scrollport's [leading,
+   leading + extent) less the insets, within the limits. */
+static int sticky_axis_offset(int leading, int extent, int start, int end,
+                              int start_inset, int end_inset,
+                              int minimum, int maximum)
+{
+    int offset = 0;
+    if (end_inset != INT_MAX) {
+        int limit = layout_subtract_coordinate(
+            layout_add_coordinate(leading, extent), end_inset);
+        int back = layout_subtract_coordinate(limit, end);
+        if (back < offset) offset = back;
+    }
+    if (start_inset != INT_MAX) {
+        int limit = layout_add_coordinate(leading, start_inset);
+        int forth = layout_subtract_coordinate(limit, start);
+        if (forth > offset) offset = forth;
+    }
+    return offset > maximum ? maximum : offset < minimum ? minimum : offset;
+}
+
+static const LayoutNodeBox *sticky_scrollport(const LayoutDocument *layout,
+                                              const StickyRange *range)
+{
+    return range->scrollport_box_plus_one != 0
+        && range->scrollport_box_plus_one <= layout->node_box_count
+        ? &layout->node_boxes[range->scrollport_box_plus_one - 1u] : NULL;
+}
+
 int layout_sticky_offset(const LayoutDocument *layout, const StickyRange *range,
                          int viewport_scroll, int viewport_height)
 {
-    int leading = viewport_scroll, extent = viewport_height;
-    if (range->scrollport_box_plus_one != 0
-        && range->scrollport_box_plus_one <= layout->node_box_count) {
-        const LayoutNodeBox *port = &layout->node_boxes[
-            range->scrollport_box_plus_one - 1u];
-        leading = layout_add_coordinate(
-            layout_add_coordinate(port->y, port->clip_inset_top), port->scroll_y);
-        extent = port->client_height;
+    const LayoutNodeBox *port = sticky_scrollport(layout, range);
+    if (port != NULL) {
+        viewport_scroll = layout_add_coordinate(layout_add_coordinate(
+            port->y, port->clip_inset_top), port->scroll_y);
+        viewport_height = port->client_height;
     }
-    int offset = 0;
-    if (range->bottom_inset != INT_MAX) {
-        int limit = layout_subtract_coordinate(
-            layout_add_coordinate(leading, extent), range->bottom_inset);
-        int up = layout_subtract_coordinate(limit, range->bottom_y);
-        if (up < offset) offset = up;
-    }
-    if (range->top != INT_MAX) {
-        int limit = layout_add_coordinate(leading, range->top);
-        int down = layout_subtract_coordinate(limit, range->origin_y);
-        if (down > offset) offset = down;
-    }
-    if (offset > range->maximum_offset) return range->maximum_offset;
-    if (offset < range->minimum_offset) return range->minimum_offset;
-    return offset;
+    return sticky_axis_offset(viewport_scroll, viewport_height,
+        range->origin_y, range->bottom_y, range->top, range->bottom_inset,
+        range->minimum_offset, range->maximum_offset);
 }
 
-int layout_node_sticky_offset(const LayoutDocument *layout,
-                              const lxb_dom_node_t *node,
+int layout_sticky_offset_x(const LayoutDocument *layout,
+                           const StickyRange *range)
+{
+    const LayoutNodeBox *port = sticky_scrollport(layout, range);
+    if (port == NULL) return 0;
+    return sticky_axis_offset(
+        layout_add_coordinate(layout_add_coordinate(
+            port->x, port->clip_inset_left), port->scroll_x),
+        port->client_width, range->origin_x, range->right_x, range->left,
+        range->right_inset, range->minimum_x, range->maximum_x);
+}
+
+static const StickyRange *sticky_range_around(const LayoutDocument *layout,
+                                              const StickyRange *range)
+{
+    return range->outer_plus_one == 0 ? NULL
+        : &layout->sticky_ranges[range->outer_plus_one - 1u];
+}
+
+const StickyRange *layout_sticky_range_at(const LayoutDocument *layout,
+                                          size_t command)
+{
+    size_t low = 0, high = layout->sticky_count;
+    while (low < high) {
+        size_t middle = low + (high - low) / 2u;
+        if (layout->sticky_ranges[middle].command_end > command)
+            high = middle;
+        else
+            low = middle + 1u;
+    }
+    const StickyRange *range = low == layout->sticky_count
+        ? NULL : &layout->sticky_ranges[low];
+    while (range != NULL && range->command_start > command)
+        range = sticky_range_around(layout, range);
+    return range;
+}
+
+/* A sticky box nested in another moves with it and sticks on its own once
+   that takes it further: the largest offset of the ranges holding it. */
+static void sticky_move_join(const LayoutDocument *layout,
+                             const StickyRange *range, int viewport_scroll,
+                             int viewport_height, StickyMove *move)
+{
+    int dy = layout_sticky_offset(layout, range, viewport_scroll,
+                                  viewport_height);
+    int dx = layout_sticky_offset_x(layout, range);
+    if (dy > move->dy || (move->dy <= 0 && dy < move->dy)) {
+        move->dy = dy;
+        move->range_y = range;
+    }
+    if (dx > move->dx || (move->dx <= 0 && dx < move->dx)) {
+        move->dx = dx;
+        move->range_x = range;
+    }
+}
+
+StickyMove layout_sticky_move(const LayoutDocument *layout, size_t command,
                               int viewport_scroll, int viewport_height)
 {
-    if (layout == NULL || layout->sticky_count == 0 || node == NULL) return 0;
-    int offset = 0;
+    StickyMove move = { NULL, NULL, 0, 0 };
+    for (const StickyRange *range = layout_sticky_range_at(layout, command);
+         range != NULL; range = sticky_range_around(layout, range))
+        sticky_move_join(layout, range, viewport_scroll, viewport_height,
+                         &move);
+    return move;
+}
+
+void layout_apply_node_sticky(const LayoutDocument *layout,
+                              const lxb_dom_node_t *node,
+                              int viewport_scroll, int viewport_height,
+                              int *x, int *y)
+{
+    if (layout == NULL || layout->sticky_count == 0 || node == NULL) return;
     const LayoutNodeBox *box = layout_box_for_node(layout, node);
     if (box != NULL && box->positioned_ancestor_distance == UINT8_MAX)
-        return 0; /* Escapes the ancestor scroll/sticky coordinate space. */
-    for (size_t i = 0; i < layout->sticky_count; i++) {
-        const StickyRange *range = &layout->sticky_ranges[i];
-        if (node != range->node && box != NULL
-            && (box->command_start < range->command_start
-                || box->command_end > range->command_end)) continue;
-        lxb_dom_node_t *at = (lxb_dom_node_t *) node;
-        for (unsigned depth = 0; at != NULL && depth < 256u;
-             depth++, at = document_flat_parent(at)) {
-            if (at != range->node) continue;
-            int candidate = layout_sticky_offset(
-                layout, range, viewport_scroll, viewport_height);
-            if (candidate > offset || (offset <= 0 && candidate < offset))
-                offset = candidate;
-            break;
-        }
+        return; /* Escapes the ancestor scroll/sticky coordinate space. */
+    StickyMove move = { NULL, NULL, 0, 0 };
+    bool painted = box != NULL && box->command_end > box->command_start;
+    size_t next = 0;
+    const StickyRange *range = painted
+        ? layout_sticky_range_at(layout, box->command_end - 1u)
+        : &layout->sticky_ranges[next++];
+    while (range != NULL) {
+        if ((node == range->node || box == NULL
+             || (box->command_start >= range->command_start
+                 && box->command_end <= range->command_end))
+            && layout_node_within(node, range->node))
+            sticky_move_join(layout, range, viewport_scroll, viewport_height,
+                             &move);
+        range = painted ? sticky_range_around(layout, range)
+            : next < layout->sticky_count ? &layout->sticky_ranges[next++]
+                                          : NULL;
     }
-    return offset;
+    *x = layout_add_coordinate(*x, move.dx);
+    *y = layout_add_coordinate(*y, move.dy);
 }
 
 static int scroll_apply_axis(int current, int minimum, int maximum, int delta,
@@ -540,6 +691,22 @@ static int scroll_apply_axis(int current, int minimum, int maximum, int delta,
             : (rest > INT_MAX ? INT_MAX : (int) rest);
     }
     return next;
+}
+
+void layout_scroll_range(const LayoutNodeBox *box, int *minimum_x,
+                         int *maximum_x, int *minimum_y, int *maximum_y)
+{
+    int x = box->clips_x && !box->clip_only_x
+        ? box->content_width - box->client_width : 0;
+    int y = box->clips_y && !box->clip_only_y
+        ? box->content_height - box->client_height : 0;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    *minimum_x = box->scroll_rtl ? -x : 0;
+    *maximum_x = box->scroll_rtl ? 0 : x;
+    bool up = layout_node_box_scrolls_up(box);
+    *minimum_y = up ? -y : 0;
+    *maximum_y = up ? 0 : y;
 }
 
 bool layout_scroll_node_chain(LayoutDocument *layout, lxb_dom_node_t *node,
@@ -565,19 +732,16 @@ bool layout_scroll_node_chain(LayoutDocument *layout, lxb_dom_node_t *node,
         bool user_scroll_y =
             box->clips_y && !box->clip_only_y && !box->scroll_hidden_y;
         int next_rest_x = rest_x, next_rest_y = rest_y;
-        int maximum_x = box->content_width - box->client_width;
-        int maximum_y = box->content_height - box->client_height;
-        if (maximum_x < 0) maximum_x = 0;
+        int minimum_x, maximum_x, minimum_y, maximum_y;
+        layout_scroll_range(box, &minimum_x, &maximum_x, &minimum_y,
+                            &maximum_y);
         int next_x = user_scroll_x
             ? scroll_apply_axis(
-                  box->scroll_x, box->scroll_rtl ? -maximum_x : 0,
-                  box->scroll_rtl ? 0 : maximum_x,
-                  rest_x, &next_rest_x)
+                  box->scroll_x, minimum_x, maximum_x, rest_x, &next_rest_x)
             : box->scroll_x;
         int next_y = user_scroll_y
             ? scroll_apply_axis(
-                  box->scroll_y, 0, maximum_y < 0 ? 0 : maximum_y,
-                  rest_y, &next_rest_y)
+                  box->scroll_y, minimum_y, maximum_y, rest_y, &next_rest_y)
             : box->scroll_y;
         if (next_x != box->scroll_x || next_y != box->scroll_y) {
             layout->scroll_generation++;
@@ -615,19 +779,28 @@ bool layout_scroll_node_chain(LayoutDocument *layout, lxb_dom_node_t *node,
    the viewport width and is no taller than two thirds of the viewport
    (taller ones are dialogs, menus or app shells, left alone, as are modal
    dialogs and popovers of any height), not bound to a scrolling scene or a
-   clip-path ancestor. A top stack starts with a bar
+   clip-path ancestor, and on the screen: a bar its transform holds off it
+   counts for nothing. A top stack starts with a bar
    in the top quarter and grows by bars touching what it covers; the bottom
    stack is its mirror image, as for page steps (controller.c). The top
    stack is unpinned when both stacks together cover more than half the
    viewport height; the bottom stack only when it alone does, since an
-   unpinned footer lands over the first screen's content. Once a stack was
+   unpinned footer lands over the first screen's content, and not on a page
+   that slid a bar in from below: laid out at the end of the first screen,
+   its reader would never see it. Once a stack was
    unpinned on this page, it stays unpinned until it covers 40% or less, so
    a page whose bars change size a little between relayouts does not flip.
+   A box over most of the screen inside a bar (a menu drawer) stays pinned,
+   and a bar over a fixed backdrop is a sheet, which stays too. Script
+   geometry keeps reporting an unpinned bar where it was pinned
+   (layout_node_unpinned).
+
    The decision is made once per layout build, before any index is built
    over the commands, so frames pay nothing for it. */
 enum {
     UNPIN_TOP = 1u,
     UNPIN_BOTTOM = 2u,
+    UNPIN_SLIDES_IN = 4u,
     UNPIN_SPAN_SCAN = 4096u
 };
 
@@ -663,6 +836,36 @@ static bool unpin_range_nested(const LayoutDocument *layout, size_t index)
             return true;
     }
     return false;
+}
+
+static bool unpin_range_within(const FixedRange *inner, const FixedRange *outer)
+{
+    return inner->command_start >= outer->command_start
+        && inner->command_end <= outer->command_end;
+}
+
+/* A box over most of the screen inside an unpinned bar (a menu drawer in a
+   tall header) stays pinned, with what is in it: the first such box around
+   range `index`, itself included, or SIZE_MAX. */
+static size_t unpin_drawer(const LayoutDocument *layout, size_t bar,
+                           size_t index, int viewport_height)
+{
+    const FixedRange *outer = &layout->fixed_ranges[bar];
+    size_t found = SIZE_MAX, span = 0;
+    for (size_t i = 0; i < layout->fixed_count; i++) {
+        const FixedRange *drawer = &layout->fixed_ranges[i];
+        if (i == bar || !drawer->placed_y
+            || drawer->height <= viewport_height - viewport_height / 3
+            || !unpin_range_within(drawer, outer)
+            || !unpin_range_within(&layout->fixed_ranges[index], drawer))
+            continue;
+        if (found == SIZE_MAX
+            || drawer->command_end - drawer->command_start > span) {
+            found = i;
+            span = drawer->command_end - drawer->command_start;
+        }
+    }
+    return found;
 }
 
 /* Moves one fixed range's paint, regions, boxes and fragments by dy: what
@@ -707,6 +910,99 @@ static void unpin_translate(LayoutDocument *layout, const FixedRange *range,
     }
 }
 
+/* Whether another fixed box covers most of the screen beneath this one: a
+   sheet over its dimming backdrop, not a bar over the page. */
+static bool unpin_over_backdrop(const LayoutDocument *layout, size_t index,
+                                int viewport_height)
+{
+    const FixedRange *sheet = &layout->fixed_ranges[index];
+    if (sheet->command_start >= layout->count) return false;
+    int rank = layout->commands[sheet->command_start].z_index;
+    for (size_t i = 0; i < layout->fixed_count; i++) {
+        const FixedRange *range = &layout->fixed_ranges[i];
+        if (i == index || range->command_start >= layout->count
+            || range->scroll_end != INT_MAX
+            || range->height <= viewport_height - viewport_height / 3
+            || (range->command_start >= sheet->command_start
+                && range->command_end <= sheet->command_end)) continue;
+        const DrawCommand *first = &layout->commands[range->command_start];
+        int top = range->from_bottom
+            ? viewport_height - range->inset - range->height : range->inset;
+        if (first->opacity_scale == 0 || top > viewport_height / 3
+            || top <= -range->height / 3
+            || first->z_index > rank
+            || (first->z_index == rank
+                && range->command_start > sheet->command_start)
+            || !unpin_range_spans_width(layout, range, layout->width))
+            continue;
+        return true;
+    }
+    return false;
+}
+
+static bool unpin_is_backdrop(const LayoutDocument *layout,
+                              const FixedRange *range)
+{
+    return range->command_start < layout->count
+        && layout->commands[range->command_start].z_index < 0
+        && range->scroll_end == INT_MAX;
+}
+
+/* A fixed box beneath the page cannot stay behind while tiles of the page
+   scroll over it: it scrolls with them, and what covers the screen goes on
+   down the page. */
+void layout_unpin_backdrops(LayoutDocument *layout)
+{
+    int screen_width = layout->viewport.css_width;
+    int screen_height = layout->viewport.css_height;
+    bool any = false;
+    for (size_t i = 0; i < layout->fixed_count; i++) {
+        const FixedRange range = layout->fixed_ranges[i];
+        if (!unpin_is_backdrop(layout, &range)) continue;
+        any = true;
+        /* What is fixed inside another backdrop moves with it. */
+        if (unpin_range_nested(layout, i)) continue;
+        if (range.node != NULL && !range.generated
+            && layout->unpinned_count < LAYOUT_EMPTY_FIXED_LIMIT)
+            layout->unpinned_nodes[layout->unpinned_count++] = range.node;
+        int top = range.from_bottom
+            ? screen_height - range.inset - range.height : range.inset;
+        unpin_translate(layout, &range,
+                        layout_subtract_coordinate(top, range.origin_y));
+        for (size_t at = range.command_start;
+             at < range.command_end && at < layout->count; at++) {
+            DrawCommand *command = &layout->commands[at];
+            if (command->x > 0 || command->y > 0
+                || command->x + command->width < screen_width
+                || command->y + command->height < screen_height) continue;
+            if (command->type == DRAW_FILL_RECT) {
+                command->height = layout->height - command->y;
+            } else if (command->type == DRAW_IMAGE && command->image != NULL
+                       && !command->image->is_canvas
+                       && !draw_command_image_turned(command)
+                       && command->image_fit == LAYOUT_IMAGE_FIT_COVER) {
+                const int area[4] = {command->x, command->y, command->width,
+                                     command->height};
+                StylePaintLayer layer = {
+                    .fit = LAYOUT_IMAGE_FIT_COVER,
+                    .position_x = 50, .position_y = 50,
+                    .flags = STYLE_BACKGROUND_NO_REPEAT_X};
+                command->height = layout->height - command->y;
+                /* Where layout_place_layer reads the corners from. */
+                command->radius = command->scale;
+                (void) layout_place_layer(layout, command, &layer,
+                                          command->image, area, 0);
+            }
+        }
+    }
+    if (!any) return;
+    size_t kept = 0;
+    for (size_t i = 0; i < layout->fixed_count; i++)
+        if (!unpin_is_backdrop(layout, &layout->fixed_ranges[i]))
+            layout->fixed_ranges[kept++] = layout->fixed_ranges[i];
+    layout->fixed_count = kept;
+}
+
 void layout_unpin_tall_fixed_stacks(LayoutDocument *layout,
                                     int viewport_height, uint8_t *state)
 {
@@ -718,11 +1014,24 @@ void layout_unpin_tall_fixed_stacks(LayoutDocument *layout,
     int tops[LAYOUT_FIXED_RANGE_LIMIT], bottoms[LAYOUT_FIXED_RANGE_LIMIT];
     uint8_t edge[LAYOUT_FIXED_RANGE_LIMIT] = {0};
     bool bar[LAYOUT_FIXED_RANGE_LIMIT] = {0};
+    uint8_t slides_in = previous & UNPIN_SLIDES_IN;
     for (size_t i = 0; i < count && i < LAYOUT_FIXED_RANGE_LIMIT; i++) {
         const FixedRange *range = &layout->fixed_ranges[i];
         tops[i] = range->from_bottom
             ? viewport_height - range->inset - range->height : range->inset;
         bottoms[i] = layout_add_coordinate(tops[i], range->height);
+        const LayoutNodeBox *box = range->generated
+            ? NULL : layout_box_for_node(layout, range->node);
+        int moved = box == NULL ? 0
+            : layout_add_coordinate(box->y, -range->origin_y);
+        if (moved != 0
+            && (layout_add_coordinate(bottoms[i], moved) <= 0
+                || layout_add_coordinate(tops[i], moved)
+                       >= viewport_height)) {
+            if (moved > 0 && range->height > viewport_height / 4)
+                slides_in = UNPIN_SLIDES_IN;
+            continue;
+        }
         bar[i] = range->height > 0
             && range->height <= viewport_height - viewport_height / 3
             && range->scroll_end == INT_MAX && range->clip_node == NULL
@@ -731,7 +1040,8 @@ void layout_unpin_tall_fixed_stacks(LayoutDocument *layout,
                        < STYLE_TOP_LAYER_Z_INDEX)
             && bottoms[i] > 0 && tops[i] < viewport_height
             && !unpin_range_nested(layout, i)
-            && unpin_range_spans_width(layout, range, layout->width);
+            && unpin_range_spans_width(layout, range, layout->width)
+            && !unpin_over_backdrop(layout, i, viewport_height);
     }
     /* Each pass adds at least one bar or stops. */
     int covered_top = 0, covered_from = viewport_height;
@@ -771,14 +1081,21 @@ void layout_unpin_tall_fixed_stacks(LayoutDocument *layout,
     uint8_t unpin = 0u;
     if (covered_top > 0 && covered_top + covered_bottom > top_limit)
         unpin |= UNPIN_TOP;
-    if (covered_bottom > bottom_limit) unpin |= UNPIN_BOTTOM;
-    if (state != NULL) *state = unpin;
+    if (covered_bottom > bottom_limit && slides_in == 0u)
+        unpin |= UNPIN_BOTTOM;
+    if (state != NULL) *state = unpin | slides_in;
     if (unpin == 0u) return;
     for (size_t i = 0; i < count; i++) {
         if ((edge[i] & unpin) == 0) continue;
-        unpin_translate(layout, &layout->fixed_ranges[i],
-                        layout_subtract_coordinate(
-                            tops[i], layout->fixed_ranges[i].origin_y));
+        const FixedRange *range = &layout->fixed_ranges[i];
+        int dy = layout_subtract_coordinate(tops[i], range->origin_y);
+        unpin_translate(layout, range, dy);
+        for (size_t j = 0; j < count; j++)
+            if (j != i && unpin_drawer(layout, i, j, viewport_height) == j)
+                unpin_translate(layout, &layout->fixed_ranges[j], -dy);
+        if (range->node != NULL && !range->generated
+            && layout->unpinned_count < LAYOUT_EMPTY_FIXED_LIMIT)
+            layout->unpinned_nodes[layout->unpinned_count++] = range->node;
     }
     /* Drop the unpinned ranges and those nested in them: their commands
        are ordinary document paint now. */
@@ -789,8 +1106,8 @@ void layout_unpin_tall_fixed_stacks(LayoutDocument *layout,
         for (size_t j = 0; !dropped[i] && j < count; j++) {
             const FixedRange *outer = &layout->fixed_ranges[j];
             dropped[i] = j != i && (edge[j] & unpin) != 0
-                && outer->command_start <= range->command_start
-                && range->command_end <= outer->command_end;
+                && unpin_range_within(range, outer)
+                && unpin_drawer(layout, j, i, viewport_height) == SIZE_MAX;
         }
     }
     size_t kept = 0;
@@ -818,66 +1135,153 @@ static int snap_target_axis(int position, int size, int viewport,
     return 0;
 }
 
-bool layout_scroll_node_settle(LayoutDocument *layout, lxb_dom_node_t *node)
+/* The offsets that rest a container at a candidate, within its range; an axis
+   that does not snap keeps the offset it has. */
+static void snap_candidate_offsets(const LayoutDocument *layout,
+                                   const LayoutScrollContainer *container,
+                                   const LayoutScrollSnapCandidate *candidate,
+                                   int *x, int *y, bool *snaps_x,
+                                   bool *snaps_y)
 {
-    if (layout == NULL || node == NULL) return false;
-    int index = scroll_container_for_node(layout, node);
+    const LayoutNodeBox *scroller =
+        &layout->node_boxes[container->node_box_index];
+    const LayoutNodeBox *box = &layout->node_boxes[candidate->node_box_index];
+    int minimum_x, maximum_x, minimum_y, maximum_y;
+    layout_scroll_range(scroller, &minimum_x, &maximum_x, &minimum_y,
+                        &maximum_y);
+    *x = scroller->scroll_x;
+    *y = scroller->scroll_y;
+    *snaps_x = (container->flags & SCROLL_AXIS_X) && candidate->align_x != 0;
+    *snaps_y = (container->flags & SCROLL_AXIS_Y) && candidate->align_y != 0;
+    if (*snaps_x) {
+        *x = snap_target_axis(
+            box->x - scroller->x - scroller->clip_inset_left, box->width,
+            scroller->client_width, container->padding_left,
+            container->padding_right, candidate->margin_left,
+            candidate->margin_right, candidate->align_x);
+        if (*x < minimum_x) *x = minimum_x;
+        if (*x > maximum_x) *x = maximum_x;
+    }
+    if (*snaps_y) {
+        *y = snap_target_axis(
+            box->y - scroller->y - scroller->clip_inset_top, box->height,
+            scroller->client_height, container->padding_top,
+            container->padding_bottom, candidate->margin_top,
+            candidate->margin_bottom, candidate->align_y);
+        if (*y < minimum_y) *y = minimum_y;
+        if (*y > maximum_y) *y = maximum_y;
+    }
+}
+
+static const LayoutScrollSnapCandidate *snap_candidate_next(
+    const LayoutDocument *layout, int container, size_t *at)
+{
+    while (*at < layout->scroll_snap_candidate_count) {
+        const LayoutScrollSnapCandidate *candidate =
+            &layout->scroll_snap_candidates[(*at)++];
+        if (candidate->container_index == (uint16_t) container
+            && candidate->node_box_index < layout->node_box_count)
+            return candidate;
+    }
+    return NULL;
+}
+
+static bool scroll_container_settle(LayoutDocument *layout, int index)
+{
     if (index < 0) return false;
     LayoutScrollContainer *container = &layout->scroll_containers[index];
     LayoutNodeBox *container_box =
         &layout->node_boxes[container->node_box_index];
-    int best_x = container_box->scroll_x;
-    int best_y = container_box->scroll_y;
+    int old_x = container_box->scroll_x, old_y = container_box->scroll_y;
+    int best_x = old_x, best_y = old_y;
     int distance_x = INT_MAX, distance_y = INT_MAX;
-    for (size_t i = 0; i < layout->scroll_snap_candidate_count; i++) {
-        const LayoutScrollSnapCandidate *candidate =
-            &layout->scroll_snap_candidates[i];
-        if (candidate->container_index != (uint16_t) index
-            || candidate->node_box_index >= layout->node_box_count) continue;
-        const LayoutNodeBox *box =
-            &layout->node_boxes[candidate->node_box_index];
-        if ((container->flags & SCROLL_AXIS_X) && candidate->align_x != 0) {
-            int target = snap_target_axis(
-                box->x - container_box->x, box->width,
-                container_box->client_width,
-                container->padding_left, container->padding_right,
-                candidate->margin_left, candidate->margin_right,
-                candidate->align_x);
-            int distance = target - container_box->scroll_x;
-            if (distance < 0) distance = -distance;
-            if (distance < distance_x) {
-                distance_x = distance;
-                best_x = target;
-            }
+    const LayoutScrollSnapCandidate *candidate;
+    for (size_t at = 0;
+         (candidate = snap_candidate_next(layout, index, &at)) != NULL;) {
+        int x, y;
+        bool snaps_x, snaps_y;
+        snap_candidate_offsets(layout, container, candidate, &x, &y, &snaps_x,
+                               &snaps_y);
+        int distance = x > old_x ? x - old_x : old_x - x;
+        if (snaps_x && distance < distance_x) {
+            distance_x = distance;
+            best_x = x;
         }
-        if ((container->flags & SCROLL_AXIS_Y) && candidate->align_y != 0) {
-            int target = snap_target_axis(
-                box->y - container_box->y, box->height,
-                container_box->client_height,
-                container->padding_top, container->padding_bottom,
-                candidate->margin_top, candidate->margin_bottom,
-                candidate->align_y);
-            int distance = target - container_box->scroll_y;
-            if (distance < 0) distance = -distance;
-            if (distance < distance_y) {
-                distance_y = distance;
-                best_y = target;
-            }
+        distance = y > old_y ? y - old_y : old_y - y;
+        if (snaps_y && distance < distance_y) {
+            distance_y = distance;
+            best_y = y;
         }
     }
     if ((container->flags & SCROLL_MANDATORY) == 0) {
-        if (distance_x > container_box->client_width / 2) {
-            best_x = container_box->scroll_x;
-        }
-        if (distance_y > container_box->client_height / 2) {
-            best_y = container_box->scroll_y;
-        }
+        if (distance_x > container_box->client_width / 3) best_x = old_x;
+        if (distance_y > container_box->client_height / 3) best_y = old_y;
     }
-    int old_x = container_box->scroll_x, old_y = container_box->scroll_y;
     (void) layout_scroll_node(
         layout, container_box->node, best_x, best_y);
     return old_x != container_box->scroll_x
         || old_y != container_box->scroll_y;
+}
+
+bool layout_scroll_node_settle(LayoutDocument *layout, lxb_dom_node_t *node)
+{
+    return layout != NULL && node != NULL
+        && scroll_container_settle(layout,
+                                   scroll_container_for_node(layout, node));
+}
+
+/* The container of a box, when it snaps. */
+static int snap_container_for_box(const LayoutDocument *layout,
+                                  const LayoutNodeBox *box)
+{
+    int index = box == NULL || layout->scroll_snap_candidate_count == 0 ? -1
+        : scroll_container_index_for_box(
+              layout, (size_t) (box - layout->node_boxes));
+    return index >= 0 && (layout->scroll_containers[index].flags
+                          & (SCROLL_AXIS_X | SCROLL_AXIS_Y)) != 0 ? index : -1;
+}
+
+bool layout_scroll_node_snap(LayoutDocument *layout, lxb_dom_node_t *node)
+{
+    return scroll_container_settle(layout, snap_container_for_box(
+        layout, layout_box_for_node(layout, node)));
+}
+
+const LayoutNodeBox *layout_scroll_snapped_box(const LayoutDocument *layout,
+                                               const LayoutNodeBox *scroller)
+{
+    int index = snap_container_for_box(layout, scroller);
+    const LayoutScrollSnapCandidate *candidate;
+    for (size_t at = 0; index >= 0
+         && (candidate = snap_candidate_next(layout, index, &at)) != NULL;) {
+        int x, y;
+        bool snaps_x, snaps_y;
+        snap_candidate_offsets(layout, &layout->scroll_containers[index],
+                               candidate, &x, &y, &snaps_x, &snaps_y);
+        if ((snaps_x || snaps_y) && x == scroller->scroll_x
+            && y == scroller->scroll_y)
+            return &layout->node_boxes[candidate->node_box_index];
+    }
+    return NULL;
+}
+
+void layout_scroll_snap_to(LayoutDocument *layout, lxb_dom_node_t *scroller,
+                           const lxb_dom_node_t *target)
+{
+    int index = snap_container_for_box(layout,
+                                       layout_box_for_node(layout, scroller));
+    const LayoutScrollSnapCandidate *candidate;
+    for (size_t at = 0; index >= 0
+         && (candidate = snap_candidate_next(layout, index, &at)) != NULL;) {
+        if (layout->node_boxes[candidate->node_box_index].node != target)
+            continue;
+        int x, y;
+        bool snaps_x, snaps_y;
+        snap_candidate_offsets(layout, &layout->scroll_containers[index],
+                               candidate, &x, &y, &snaps_x, &snaps_y);
+        (void) layout_scroll_node(layout, scroller, x, y);
+        return;
+    }
 }
 
 /* A box whose scroll offset can move its content: it clips an axis that
@@ -900,7 +1304,7 @@ static unsigned scroll_escape_span(const LayoutNodeBox *box)
     return box->positioned_ancestor_distance - 1u;
 }
 
-enum { SCROLL_ANCESTOR_LIMIT = 256 };
+enum { SCROLL_ANCESTOR_LIMIT = DOCUMENT_ANCESTOR_LIMIT };
 
 static bool scroll_reveal_from(LayoutDocument *layout, lxb_dom_node_t *parent,
                                const LayoutNodeBox *target,
@@ -1251,10 +1655,22 @@ LayoutCursor layout_cursor_for_node(const Stylesheet *stylesheet,
     if (stylesheet == NULL || !stylesheet->has_cursor_rules) {
         return LAYOUT_CURSOR_AUTO;
     }
-    char value[96];
+    struct StyleLongValue *mark = stylesheet->long_values;
     for (lxb_dom_node_t *at = node; at != NULL; at = document_flat_parent(at)) {
-        if (!scroll_retained(
-                stylesheet, at, "cursor", value, sizeof(value))) continue;
+        char small[STYLE_CUSTOM_RESOLVED_CAPACITY], value[24];
+        const char *text = style_retained_property_text(
+            stylesheet, at, "cursor", 6, small);
+        if (text != NULL) {
+            /* The keyword that follows any images. */
+            const char *comma = strrchr(text, ',');
+            if (comma != NULL) text = comma + 1;
+            text += strspn(text, " \t\r\n\f");
+            if (strncasecmp(text, "-webkit-", 8) == 0) text += 8;
+            snprintf(value, sizeof(value), "%.*s",
+                     (int) strcspn(text, " \t\r\n\f"), text);
+        }
+        style_long_values_end(stylesheet, mark);
+        if (text == NULL) continue;
         if (strcasecmp(value, "none") == 0) return LAYOUT_CURSOR_HIDDEN;
         if (strcasecmp(value, "pointer") == 0
             || strcasecmp(value, "grab") == 0
@@ -1309,7 +1725,8 @@ LayoutScrollbarWidth layout_root_scrollbar_width(
     for (unsigned pass = 0; pass < 2; pass++) {
         const char *wanted = pass == 0 ? "html" : "body";
         lxb_dom_node_t *root = NULL;
-        for (size_t i = 0; i < layout->node_box_count; i++) {
+        for (size_t i = layout->root_scroll_start;
+             i < layout->node_box_count; i++) {
             lxb_dom_node_t *node = layout->node_boxes[i].node;
             size_t name_length = 0;
             const char *name = node == NULL ? NULL

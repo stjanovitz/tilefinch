@@ -219,6 +219,35 @@ if(TILEFINCH_PSP_SECTIONED_ZLIB)
         "-DZLIB_LIBRARY=${ZLIB_LIBRARY}")
 endif()
 
+# With TILEFINCH_PSP_TRANSPORT_LTO (the default), curl and nghttp2 compile
+# to fat LTO objects. The compact PSP link (cmake/TilefinchPspCompactLink.cmake)
+# optimizes them in its single LTO partition together with the browser, which
+# keeps the image under the .text limit; a link without LTO uses the regular
+# code the same objects carry. By default Mbed TLS and zlib stay ordinary. OFF
+# builds curl and nghttp2 as ordinary objects too, for a faster relink, but
+# the image then exceeds the limit (CheckPspTextSize.cmake says so): it is
+# for local development trees only (docs/DEVELOPMENT.md, PSP cross-build).
+# The flags are always passed, so switching the option on an existing tree
+# reconfigures and rebuilds the sub-builds with no cache to delete.
+set(_transport_lto_flags "")
+if(TILEFINCH_PSP_TRANSPORT_LTO)
+    set(_transport_lto_flags " -flto -ffat-lto-objects")
+else()
+    message(WARNING "TILEFINCH_PSP_TRANSPORT_LTO is OFF: curl and nghttp2 "
+        "are built without LTO and the browser exceeds the PSP .text limit. "
+        "Local development tree only, never a shipping or baseline build.")
+endif()
+
+option(TILEFINCH_PSP_MBEDTLS_LTO
+    "Experimentally include Mbed TLS in the compact PSP transport link" OFF)
+set(_mbedtls_lto_flags "")
+if(TILEFINCH_PSP_MBEDTLS_LTO)
+    if(NOT TILEFINCH_PSP_TRANSPORT_LTO)
+        message(FATAL_ERROR "Mbed TLS LTO requires TILEFINCH_PSP_TRANSPORT_LTO")
+    endif()
+    set(_mbedtls_lto_flags "${_transport_lto_flags}")
+endif()
+
 ExternalProject_Add(tilefinch_psp_mbedtls
     URL "${_mbedtls_archive}"
     URL_HASH
@@ -247,7 +276,7 @@ ExternalProject_Add(tilefinch_psp_mbedtls
         "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}"
         "-DCMAKE_INSTALL_PREFIX=${_transport_prefix}"
         "-DCMAKE_BUILD_TYPE=MinSizeRel"
-        "-DCMAKE_C_FLAGS=-G0 -D_DEFAULT_SOURCE -ffunction-sections -fdata-sections${_transport_prefix_map_flags}${_mbedtls_bignum_flags}${_mbedtls_everest_flags}"
+        "-DCMAKE_C_FLAGS=-G0 -D_DEFAULT_SOURCE -ffunction-sections -fdata-sections${_mbedtls_lto_flags}${_transport_prefix_map_flags}${_mbedtls_bignum_flags}${_mbedtls_everest_flags}"
         "-DENABLE_PROGRAMS=OFF"
         "-DENABLE_TESTING=OFF"
         "-DMBEDTLS_USER_CONFIG_FILE=${_transport_mbedtls_config}"
@@ -268,25 +297,6 @@ ExternalProject_Add_Step(tilefinch_psp_mbedtls patch-files
         "${TILEFINCH_MBEDTLS_CLIENT_SAFETY_PATCH}"
     DEPENDERS download
     INDEPENDENT TRUE)
-
-# With TILEFINCH_PSP_TRANSPORT_LTO (the default), curl and nghttp2 compile
-# to fat LTO objects. The compact PSP link (cmake/TilefinchPspCompactLink.cmake)
-# optimizes them in its single LTO partition together with the browser, which
-# keeps the image under the .text limit; a link without LTO uses the regular
-# code the same objects carry. Mbed TLS and zlib stay ordinary objects. OFF
-# builds curl and nghttp2 as ordinary objects too, for a faster relink, but
-# the image then exceeds the limit (CheckPspTextSize.cmake says so): it is
-# for local development trees only (docs/DEVELOPMENT.md, PSP cross-build).
-# The flags are always passed, so switching the option on an existing tree
-# reconfigures and rebuilds both sub-builds with no cache to delete.
-set(_transport_lto_flags "")
-if(TILEFINCH_PSP_TRANSPORT_LTO)
-    set(_transport_lto_flags " -flto -ffat-lto-objects")
-else()
-    message(WARNING "TILEFINCH_PSP_TRANSPORT_LTO is OFF: curl and nghttp2 "
-        "are built without LTO and the browser exceeds the PSP .text limit. "
-        "Local development tree only, never a shipping or baseline build.")
-endif()
 
 set(_nghttp2_dependency "")
 set(_nghttp2_library "")

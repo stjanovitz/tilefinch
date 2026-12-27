@@ -2,34 +2,13 @@ static bool parse_sizing_dimension_length(
     Stylesheet *sheet, const char *text, size_t length,
     StyleLength *value, bool *percent, int *em_thousandths);
 
-/* The keywords that give a property that is not inherited its initial value. */
-static bool style_reset_keyword(const char *value, size_t length)
-{
-    return span_case_equal(value, length, "initial")
-        || span_case_equal(value, length, "unset")
-        || span_case_equal(value, length, "revert")
-        || span_case_equal(value, length, "revert-layer");
-}
-
 static bool style_property_grid_template_columns(const StylePropertyParse *parse)
 {
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-        if (style_reset_keyword(value, value_length)) {
-            computed_style_set_grid_column_count(style, 0);
-            computed_style_set_grid_auto_fill(style, false);
-            computed_style_set_grid_subgrid_columns(style, false);
-            computed_style_set_grid_column_template_id(style, 0);
-            style->grid_min_column_width = 0;
-            *mask |= S_GRID_COLUMNS;
-        } else if (style_parse_grid_columns(
-                       sheet, value, value_length, style)) {
-            *mask |= S_GRID_COLUMNS;
-        }
-    
+    bool reset = style_reset_keyword(parse->value, parse->value_length);
+    if (style_parse_grid_tracks(
+            parse->sheet, reset ? "none" : parse->value,
+            reset ? 4u : parse->value_length, false, parse->style))
+        *parse->mask |= S_GRID_COLUMNS;
     return true;
 }
 
@@ -49,27 +28,16 @@ static bool style_property_grid_template_areas(
 
 static bool style_property_writing_mode(const StylePropertyParse *parse)
 {
-    char resolved[STYLE_KEYWORD_RESOLVED_CAPACITY];
-    if (!style_resolve_value(parse->sheet, parse->value,
-                             parse->value_length, resolved,
-                             sizeof(resolved), 0)) {
-        return true;
-    }
-    if (strcmp(resolved, "inherit") == 0
-        || strcmp(resolved, "unset") == 0
-        || strcmp(resolved, "revert") == 0
-        || strcmp(resolved, "revert-layer") == 0) return true;
-    unsigned mode = STYLE_WRITING_HORIZONTAL_TB;
-    if (strcmp(resolved, "vertical-rl") == 0
-        || strcmp(resolved, "sideways-rl") == 0) {
-        mode = STYLE_WRITING_VERTICAL_RL;
-    } else if (strcmp(resolved, "vertical-lr") == 0
-               || strcmp(resolved, "sideways-lr") == 0) {
-        mode = STYLE_WRITING_VERTICAL_LR;
-    } else if (strcmp(resolved, "horizontal-tb") != 0
-               && strcmp(resolved, "initial") != 0) {
-        return true;
-    }
+    if (style_inherited_in_place(parse, S2_WRITING_MODE)
+        || (parse->value_length >= 6u
+            && strncasecmp(parse->value, "revert", 6) == 0)) return true;
+    int keyword = style_declared_keyword(
+        parse, "horizontal-tb|vertical-rl|sideways-rl|vertical-lr"
+               "|sideways-lr");
+    if (keyword < 0) return true;
+    unsigned mode = keyword == 0 ? STYLE_WRITING_HORIZONTAL_TB
+        : keyword <= 2 ? STYLE_WRITING_VERTICAL_RL
+        : STYLE_WRITING_VERTICAL_LR;
     parse->style->filter_code = (uint8_t) (
         (parse->style->filter_code & ~STYLE_WRITING_MODE_MASK)
         | ((mode << STYLE_WRITING_MODE_SHIFT)
@@ -80,59 +48,38 @@ static bool style_property_writing_mode(const StylePropertyParse *parse)
 
 static bool style_property_direction(const StylePropertyParse *parse)
 {
-    char resolved[STYLE_KEYWORD_RESOLVED_CAPACITY];
-    if (!style_resolve_value(parse->sheet, parse->value,
-                             parse->value_length, resolved,
-                             sizeof(resolved), 0)) return true;
-    if (strcmp(resolved, "inherit") == 0
-        || strcmp(resolved, "unset") == 0
-        || strcmp(resolved, "revert") == 0
-        || strcmp(resolved, "revert-layer") == 0) return true;
-    bool rtl = strcmp(resolved, "rtl") == 0;
-    if (rtl) {
-        parse->style->filter_code |= STYLE_DIRECTION_RTL;
-    } else if (strcmp(resolved, "ltr") == 0
-               || strcmp(resolved, "initial") == 0) {
-        parse->style->filter_code &= (uint8_t) ~STYLE_DIRECTION_RTL;
-    } else {
-        return true;
-    }
+    if (style_inherited_in_place(parse, S2_DIRECTION)
+        || (parse->value_length >= 6u
+            && strncasecmp(parse->value, "revert", 6) == 0)) return true;
+    int keyword = style_declared_keyword(parse, "ltr|rtl");
+    if (keyword < 0) return true;
+    parse->style->filter_code = (uint8_t) (
+        (parse->style->filter_code & ~STYLE_DIRECTION_RTL)
+        | (keyword == 1 ? STYLE_DIRECTION_RTL : 0));
     *parse->mask_high |= S2_DIRECTION;
     /* Only an RTL direction can reorder text without RTL codepoints; the
        document's own text scan flags pages that have any. */
-    if (rtl) parse->sheet->has_bidi_declarations = true;
+    if (keyword == 1) parse->sheet->has_bidi_declarations = true;
     return true;
 }
 
 static bool style_property_unicode_bidi(const StylePropertyParse *parse)
 {
-    char resolved[STYLE_KEYWORD_RESOLVED_CAPACITY];
-    if (!style_resolve_value(parse->sheet, parse->value,
-                             parse->value_length, resolved,
-                             sizeof(resolved), 0)) return true;
-    StyleUnicodeBidi value = STYLE_UNICODE_BIDI_NORMAL;
-    if (strcmp(resolved, "embed") == 0) {
-        value = STYLE_UNICODE_BIDI_EMBED;
-    } else if (strcmp(resolved, "isolate") == 0) {
-        value = STYLE_UNICODE_BIDI_ISOLATE;
-    } else if (strcmp(resolved, "bidi-override") == 0) {
-        value = STYLE_UNICODE_BIDI_OVERRIDE;
-    } else if (strcmp(resolved, "isolate-override") == 0) {
-        value = STYLE_UNICODE_BIDI_ISOLATE_OVERRIDE;
-    } else if (strcmp(resolved, "plaintext") == 0) {
-        value = STYLE_UNICODE_BIDI_PLAINTEXT;
-    } else if (strcmp(resolved, "normal") != 0
-               && strcmp(resolved, "initial") != 0
-               && strcmp(resolved, "unset") != 0) {
-        return true;
-    }
-    parse->style->unicode_bidi = value;
+    static const uint8_t values[] = {
+        STYLE_UNICODE_BIDI_NORMAL, STYLE_UNICODE_BIDI_EMBED,
+        STYLE_UNICODE_BIDI_ISOLATE, STYLE_UNICODE_BIDI_OVERRIDE,
+        STYLE_UNICODE_BIDI_ISOLATE_OVERRIDE, STYLE_UNICODE_BIDI_PLAINTEXT
+    };
+    int keyword = style_declared_keyword(
+        parse, "normal|embed|isolate|bidi-override|isolate-override"
+               "|plaintext");
+    if (keyword < 0) return true;
+    parse->style->unicode_bidi = values[keyword];
     *parse->mask_high |= S2_UNICODE_BIDI;
     /* Embedding, isolation and plaintext are no-ops on text without RTL
        codepoints or an RTL direction, both of which are flagged elsewhere.
        Overrides stay flagged conservatively. */
-    if (value == STYLE_UNICODE_BIDI_OVERRIDE
-        || value == STYLE_UNICODE_BIDI_ISOLATE_OVERRIDE)
+    if (keyword == 3 || keyword == 4)
         parse->sheet->has_bidi_declarations = true;
     return true;
 }
@@ -168,102 +115,33 @@ static bool style_property_grid_auto_flow(const StylePropertyParse *parse)
     return true;
 }
 
-static bool style_parse_grid_auto_track_text(
-    const Stylesheet *sheet, const char *text, size_t length,
-    uint16_t *track_value, uint16_t *track_type)
-{
-    if (sheet == NULL || text == NULL
-        || track_value == NULL || track_type == NULL) return false;
-    uint8_t parsed_type = GRID_TRACK_AUTO;
-    unsigned parsed_value = 0;
-    unsigned minimum = 0;
-    if (!style_parse_grid_track(
-            sheet, text, length, &parsed_type, &parsed_value, &minimum)
-        || (minimum != 0
-            && !(parsed_type == GRID_TRACK_FIXED
-                 && minimum == parsed_value))) {
-        return false;
-    }
-    if (parsed_value > UINT16_MAX) parsed_value = UINT16_MAX;
-    *track_type = parsed_type;
-    *track_value = (uint16_t) parsed_value;
-    return true;
-}
-
-/* grid-auto-rows/columns: a <track-size>+ list. ComputedStyle stores two
-   tracks (the second packed into `second` by grid_auto_second_pack(),
-   which implicit tracks alternate with the first). A longer list, a list
-   holding any invalid track, and a second track the packing cannot hold
-   (fit-content(), or a value over 14 bits) are rejected rather than
-   truncated. */
-static bool style_parse_grid_auto_tracks(
-    const StylePropertyParse *parse, uint16_t *track_value,
-    uint16_t *track_type, uint16_t *second)
-{
-    char resolved[STYLE_CUSTOM_RESOLVED_CAPACITY];
-    *second = 0;
-    if (!style_resolve_value(parse->sheet, parse->value,
-                             parse->value_length, resolved,
-                             sizeof(resolved), 0)) {
-        return false;
-    }
-    size_t length = strlen(resolved);
-    size_t cursor = 0, at = 0, end = 0;
-    if (!style_next_top_level_token(resolved, length, &cursor, &at, &end)
-        || !style_parse_grid_auto_track_text(
-               parse->sheet, resolved + at, end - at, track_value,
-               track_type)) return false;
-    if (!style_next_top_level_token(resolved, length, &cursor, &at, &end))
-        return true;
-    uint16_t second_type = 0;
-    uint16_t second_value = 0;
-    if (!style_parse_grid_auto_track_text(
-            parse->sheet, resolved + at, end - at, &second_value,
-            &second_type)
-        || style_next_top_level_token(resolved, length, &cursor, &at, &end))
-        return false;
-    return grid_auto_second_pack((uint8_t) second_type, second_value, second);
-}
-
 static bool style_property_grid_auto_columns(
     const StylePropertyParse *parse)
 {
-    uint16_t type = 0, value = 0, second = 0;
     if (style_parse_grid_auto_tracks(
-            parse, &value, &type, &second)) {
-        parse->style->grid_auto_column_type = type;
-        parse->style->grid_auto_column_value = value;
-        parse->style->grid_auto_column_second = second;
+            parse->sheet, parse->value, parse->value_length,
+            &parse->style->grid_auto_column_template))
         *parse->mask_high |= S2_GRID_AUTO_COLUMNS;
-    }
     return true;
 }
 
 static bool style_property_grid_auto_rows(const StylePropertyParse *parse)
 {
-    uint16_t type = 0, value = 0, second = 0;
     if (style_parse_grid_auto_tracks(
-            parse, &value, &type, &second)) {
-        parse->style->grid_auto_row_type = type;
-        parse->style->grid_auto_row_value = value;
-        parse->style->grid_auto_row_second = second;
+            parse->sheet, parse->value, parse->value_length,
+            &parse->style->grid_auto_row_template))
         *parse->mask_high |= S2_GRID_AUTO_ROWS;
-    }
     return true;
 }
 
 static bool style_property_grid_template_rows(
     const StylePropertyParse *parse)
 {
-    if (style_reset_keyword(parse->value, parse->value_length)) {
-        computed_style_set_grid_subgrid_rows(parse->style, false);
-        computed_style_set_grid_row_template_id(parse->style, 0);
+    bool reset = style_reset_keyword(parse->value, parse->value_length);
+    if (style_parse_grid_tracks(
+            parse->sheet, reset ? "none" : parse->value,
+            reset ? 4u : parse->value_length, true, parse->style))
         *parse->mask_high |= S2_GRID_UNIFORM_ROWS;
-    } else if (style_parse_grid_rows(
-                   parse->sheet, parse->value, parse->value_length,
-                   parse->style)) {
-        *parse->mask_high |= S2_GRID_UNIFORM_ROWS;
-    }
     return true;
 }
 
@@ -342,25 +220,29 @@ static bool grid_parse_template(Stylesheet *sheet, const char *text,
         || memchr(text, '\'', slash) != NULL;
     computed_style_set_grid_template_area_id(style, 0);
     if (span_case_equal(text, length, "none"))
-        return style_parse_grid_rows(sheet, "none", 4, style)
-            && style_parse_grid_columns(sheet, "none", 4, style);
+        return style_parse_grid_tracks(sheet, "none", 4, true, style)
+            && style_parse_grid_tracks(sheet, "none", 4, false, style);
     if (strings) {
-        char areas[STYLE_CUSTOM_RESOLVED_CAPACITY];
-        char rows[STYLE_CUSTOM_RESOLVED_CAPACITY];
-        if (!grid_split_area_rows(text, slash, areas, rows, sizeof(areas))
+        /* Each row adds a separator to one or an "auto" to the other. */
+        size_t room = slash * 4u + 16u;
+        char *areas = style_long_value(sheet, room * 2u);
+        char *rows = areas == NULL ? NULL : areas + room;
+        if (rows == NULL
+            || !grid_split_area_rows(text, slash, areas, rows, room)
             || !style_parse_grid_template_areas(
                    sheet, areas, strlen(areas), style)
-            || !style_parse_grid_rows(sheet, rows, strlen(rows), style))
+            || !style_parse_grid_tracks(sheet, rows, strlen(rows), true,
+                                        style))
             return false;
         return slash == length
-            ? style_parse_grid_columns(sheet, "none", 4, style)
-            : style_parse_grid_columns(sheet, text + slash + 1u,
-                                       length - slash - 1u, style);
+            ? style_parse_grid_tracks(sheet, "none", 4, false, style)
+            : style_parse_grid_tracks(sheet, text + slash + 1u,
+                                      length - slash - 1u, false, style);
     }
     return slash != length
-        && style_parse_grid_rows(sheet, text, slash, style)
-        && style_parse_grid_columns(sheet, text + slash + 1u,
-                                    length - slash - 1u, style);
+        && style_parse_grid_tracks(sheet, text, slash, true, style)
+        && style_parse_grid_tracks(sheet, text + slash + 1u,
+                                   length - slash - 1u, false, style);
 }
 
 static void grid_template_commit(const StylePropertyParse *parse,
@@ -373,9 +255,10 @@ static void grid_template_commit(const StylePropertyParse *parse,
 
 static bool style_property_grid_template(const StylePropertyParse *parse)
 {
-    char resolved[STYLE_CUSTOM_RESOLVED_CAPACITY];
-    if (!style_resolve_value(parse->sheet, parse->value, parse->value_length,
-                             resolved, sizeof(resolved), 0)) return true;
+    char small[STYLE_CUSTOM_RESOLVED_CAPACITY];
+    char *resolved = style_resolve_text(
+        parse->sheet, parse->value, parse->value_length, small);
+    if (resolved == NULL) return true;
     size_t length = strlen(resolved);
     const char *text = resolved;
     trim(&text, &length);
@@ -428,9 +311,10 @@ static bool grid_parse_auto_flow(const StylePropertyParse *parse,
 
 static bool style_property_grid(const StylePropertyParse *parse)
 {
-    char resolved[STYLE_CUSTOM_RESOLVED_CAPACITY];
-    if (!style_resolve_value(parse->sheet, parse->value, parse->value_length,
-                             resolved, sizeof(resolved), 0)) return true;
+    char small[STYLE_CUSTOM_RESOLVED_CAPACITY];
+    char *resolved = style_resolve_text(
+        parse->sheet, parse->value, parse->value_length, small);
+    if (resolved == NULL) return true;
     size_t length = strlen(resolved);
     const char *text = resolved;
     trim(&text, &length);
@@ -440,10 +324,8 @@ static bool style_property_grid(const StylePropertyParse *parse)
     }
     ComputedStyle candidate = *parse->style;
     candidate.containing_block_reserved = 0;
-    candidate.grid_auto_column_type = candidate.grid_auto_row_type =
-        GRID_TRACK_AUTO;
-    candidate.grid_auto_column_value = candidate.grid_auto_row_value = 0;
-    candidate.grid_auto_column_second = candidate.grid_auto_row_second = 0;
+    candidate.grid_auto_column_template = 0;
+    candidate.grid_auto_row_template = 0;
     if (!grid_parse_template(parse->sheet, text, length, &candidate)) {
         size_t slash = grid_shorthand_slash(text, length);
         if (slash == length) return true;
@@ -451,16 +333,18 @@ static bool style_property_grid(const StylePropertyParse *parse)
         size_t after_length = length - slash - 1u;
         computed_style_set_grid_template_area_id(&candidate, 0);
         if (grid_parse_auto_flow(parse, text, slash, false, &candidate)) {
-            if (!style_parse_grid_rows(parse->sheet, "none", 4, &candidate)
-                || !style_parse_grid_columns(parse->sheet, after,
-                                             after_length, &candidate))
+            if (!style_parse_grid_tracks(parse->sheet, "none", 4, true,
+                                         &candidate)
+                || !style_parse_grid_tracks(parse->sheet, after, after_length,
+                                            false, &candidate))
                 return true;
         } else if (!grid_parse_auto_flow(parse, after, after_length, true,
                                          &candidate)
-                   || !style_parse_grid_columns(parse->sheet, "none", 4,
-                                                &candidate)
-                   || !style_parse_grid_rows(parse->sheet, text, slash,
-                                             &candidate)) return true;
+                   || !style_parse_grid_tracks(parse->sheet, "none", 4, false,
+                                               &candidate)
+                   || !style_parse_grid_tracks(parse->sheet, text, slash,
+                                               true, &candidate))
+            return true;
     }
     grid_template_commit(parse, &candidate);
     *parse->mask_high |= S2_GRID_AUTO_FLOW | S2_GRID_AUTO_COLUMNS
@@ -751,20 +635,14 @@ static bool style_property_grid_row_end(const StylePropertyParse *parse)
 
 static bool style_property_flex_direction(const StylePropertyParse *parse)
 {
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-            char resolved[STYLE_KEYWORD_RESOLVED_CAPACITY];
-        if (style_resolve_value(sheet, value, value_length, resolved, sizeof(resolved), 0)) {
-            bool reverse = strstr(resolved, "reverse") != NULL;
-            style->flex_direction = strstr(resolved, "column") != NULL
-                ? (reverse ? FLEX_COLUMN_REVERSE : FLEX_COLUMN)
-                : (reverse ? FLEX_ROW_REVERSE : FLEX_ROW);
-            *mask |= S_FLEX_DIRECTION;
-        }
-    
+    static const uint8_t directions[] = {
+        FLEX_ROW, FLEX_ROW_REVERSE, FLEX_COLUMN, FLEX_COLUMN_REVERSE
+    };
+    int keyword = style_declared_keyword(
+        parse, "row|row-reverse|column|column-reverse");
+    if (keyword < 0) return true;
+    parse->style->flex_direction = directions[keyword];
+    *parse->mask |= S_FLEX_DIRECTION;
     return true;
 }
 
@@ -813,78 +691,72 @@ static bool style_property_flex_flow(const StylePropertyParse *parse)
 
 static bool style_property_flex_wrap(const StylePropertyParse *parse)
 {
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-            char resolved[STYLE_KEYWORD_RESOLVED_CAPACITY];
-        if (style_resolve_value(sheet, value, value_length, resolved,
-                          sizeof(resolved), 0)) {
-            bool nowrap = strcmp(resolved, "nowrap") == 0
-                || style_reset_keyword(resolved, strlen(resolved));
-            bool wrap = strcmp(resolved, "wrap") == 0;
-            bool reverse = strcmp(resolved, "wrap-reverse") == 0;
-            if (nowrap || wrap || reverse) {
-                style->flex_wrap = !nowrap;
-                style->flex_wrap_reverse = reverse;
-                *mask |= S_FLEX_WRAP;
-            }
-        }
-    
+    int keyword = style_declared_keyword(parse, "nowrap|wrap|wrap-reverse");
+    if (keyword < 0) return true;
+    parse->style->flex_wrap = keyword != 0;
+    parse->style->flex_wrap_reverse = keyword == 2;
+    *parse->mask |= S_FLEX_WRAP;
+    return true;
+}
+
+/* Stored in thousandths, summed over a line's items. */
+#define STYLE_FLEX_GROW_MAX 10000.0
+
+/* The value of flex-grow or flex-shrink, or below zero when it is not one.
+   A function's result is brought into the range. */
+static double style_flex_factor(const Stylesheet *sheet, const char *text,
+                                size_t length, double limit)
+{
+    double factor = 0.0;
+    if (!style_math_scalar(sheet, text, length, STYLE_MATH_TYPE_NUMBER,
+                           &factor)) return -1.0;
+    if (factor < 0.0 && memchr(text, '(', length) != NULL) factor = 0.0;
+    return fmin(factor, limit);
+}
+
+static bool style_property_flex_factor(const StylePropertyParse *parse,
+                                       bool grows)
+{
+    char resolved[STYLE_MATH_SOURCE_CAPACITY];
+    if (!style_resolve_value(parse->sheet, parse->value, parse->value_length,
+                             resolved, sizeof(resolved), 0)) return true;
+    size_t length = strlen(resolved);
+    double factor = style_reset_keyword(resolved, length)
+        ? (grows ? 0.0 : 1.0)
+        : style_flex_factor(parse->sheet, resolved, length,
+                            grows ? STYLE_FLEX_GROW_MAX : 100.0);
+    if (factor < 0.0) return true;
+    if (grows) {
+        parse->style->flex_grow = (int) (factor * 1000.0 + 0.5);
+        *parse->mask |= S_FLEX_GROW;
+    } else {
+        parse->style->flex_shrink = (uint16_t) (factor * 512.0 + 0.5);
+        *parse->mask |= S_FLEX_SHRINK;
+    }
     return true;
 }
 
 static bool style_property_flex_grow(const StylePropertyParse *parse)
 {
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-            char resolved[STYLE_MATH_SOURCE_CAPACITY];
-        if (style_resolve_value(sheet, value, value_length, resolved,
-                          sizeof(resolved), 0)) {
-            if (style_reset_keyword(resolved, strlen(resolved)))
-                memcpy(resolved, "0", 2);
-            char *end = NULL;
-            double grow = strtod(resolved, &end);
-            while (end != NULL && isspace((unsigned char) *end)) end++;
-            if (end != resolved && end != NULL && *end == '\0'
-                && isfinite(grow) && grow >= 0.0) {
-                if (grow > 100.0) grow = 100.0;
-                style->flex_grow = (int) (grow * 1000.0 + 0.5);
-                *mask |= S_FLEX_GROW;
-            }
-        }
-    
-    return true;
+    return style_property_flex_factor(parse, true);
 }
 
 static bool style_property_flex_shrink(const StylePropertyParse *parse)
 {
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-            char resolved[STYLE_MATH_SOURCE_CAPACITY];
-        if (style_resolve_value(sheet, value, value_length, resolved,
-                          sizeof(resolved), 0)) {
-            if (style_reset_keyword(resolved, strlen(resolved)))
-                memcpy(resolved, "1", 2);
-            char *end = NULL;
-            double shrink = strtod(resolved, &end);
-            while (end != NULL && isspace((unsigned char) *end)) end++;
-            if (end != resolved && end != NULL && *end == '\0'
-                && isfinite(shrink) && shrink >= 0.0) {
-                if (shrink > 100.0) shrink = 100.0;
-                style->flex_shrink =
-                    (uint16_t) (shrink * 512.0 + 0.5);
-                *mask |= S_FLEX_SHRINK;
-            }
-        }
-    
+    return style_property_flex_factor(parse, false);
+}
+
+/* A length and whether it is a percentage, which 0% stays: it sizes a column
+   of automatic height by its content, as no 0px does. */
+static bool style_parse_flex_basis(Stylesheet *sheet, const char *value,
+                                   size_t length, StyleLength *basis,
+                                   bool *percent)
+{
+    if (!parse_dimension_length(sheet, value, length, basis, percent))
+        return false;
+    while (length != 0 && isspace((unsigned char) value[length - 1u])) length--;
+    if (*basis == 0 && length != 0 && value[length - 1u] == '%')
+        *percent = true;
     return true;
 }
 
@@ -918,7 +790,7 @@ static bool style_property_flex_basis(const StylePropertyParse *parse)
         } else {
             StyleLength parsed = 0;
             bool percent = false;
-            if (parse_dimension_length(sheet, value, value_length,
+            if (style_parse_flex_basis(sheet, value, value_length,
                                        &parsed, &percent)) {
                 style->has_flex_basis = true;
                 style->flex_basis = parsed;
@@ -942,7 +814,6 @@ static bool style_property_flex(const StylePropertyParse *parse)
         if (style_resolve_value(sheet, value, value_length, resolved,
                           sizeof(resolved), 0)) {
             char *cursor = resolved;
-            char *end = NULL;
             while (isspace((unsigned char) *cursor)) cursor++;
             if (strcmp(cursor, "none") == 0
                 || style_reset_keyword(cursor, strlen(cursor))
@@ -959,330 +830,259 @@ static bool style_property_flex(const StylePropertyParse *parse)
             }
             size_t programs = sheet->math_program_count;
             size_t instructions = sheet->math_instruction_count;
-            double grow = strtod(cursor, &end);
-            char *leading_basis = NULL;
-            if (end == cursor
-                || (*end != '\0' && !isspace((unsigned char) *end))) {
-                /* The basis may come first, and alone it means 1 1 basis. */
-                leading_basis = cursor;
-                size_t depth = 0;
-                for (end = cursor; *end != '\0' && (depth != 0
-                         || !isspace((unsigned char) *end)); end++) {
-                    if (*end == '(') depth++;
-                    else if (*end == ')' && depth != 0) depth--;
+            /* Up to two numbers in a row and a basis on either side; without
+               one of them the numbers are 1 and the basis is 0%. */
+            double factors[2] = {1.0, 1.0};
+            size_t numbers = 0, at = 0, start = 0, stop = 0;
+            size_t room = strlen(cursor);
+            bool has_basis = false, open = true, parsed_basis = true;
+            bool basis_percent = true, valid = true;
+            StyleLength basis = 0;
+            while (valid && style_next_top_level_token(cursor, room, &at,
+                                                       &start, &stop)) {
+                const char *token = cursor + start;
+                size_t token_length = stop - start;
+                double factor = style_flex_factor(
+                    sheet, token, token_length,
+                    numbers == 0 ? STYLE_FLEX_GROW_MAX : 100.0);
+                if (factor >= 0.0 && numbers < 2u) {
+                    valid = open;
+                    factors[numbers++] = factor;
+                    continue;
                 }
-                if (*end != '\0') *end++ = '\0';
-                while (isspace((unsigned char) *end)) end++;
-                cursor = end;
-                grow = *cursor == '\0' ? 1.0 : strtod(cursor, &end);
-                if (*leading_basis == '-'
-                    || (*cursor != '\0' && end == cursor)) grow = -1.0;
+                open = numbers == 0;
+                valid = !has_basis && *token != '-';
+                has_basis = true;
+                parsed_basis = true;
+                basis_percent = false;
+                if (span_case_equal(token, token_length, "auto")
+                    || span_case_equal(token, token_length, "content"))
+                    parsed_basis = false;
+                else if (span_case_equal(token, token_length, "min-content"))
+                    basis = STYLE_LENGTH_MIN_CONTENT;
+                else if (span_case_equal(token, token_length, "max-content"))
+                    basis = STYLE_LENGTH_MAX_CONTENT;
+                else if (span_case_equal(token, token_length, "fit-content"))
+                    basis = STYLE_LENGTH_FIT_CONTENT;
+                else if (valid && !style_parse_flex_basis(
+                             sheet, token, token_length,
+                                                 &basis, &basis_percent))
+                    valid = false;
             }
-            if (isfinite(grow) && grow >= 0.0 && grow <= 100.0) {
-                int parsed_grow = (int) (grow * 1000.0 + 0.5);
-                uint16_t parsed_shrink = 512;
-                bool parsed_basis = false;
-                bool basis_percent = false;
-                bool valid_basis = true;
-                StyleLength basis = 0;
-                cursor = end;
-                while (isspace((unsigned char) *cursor)) cursor++;
-                double shrink = strtod(cursor, &end);
-                if (end != cursor && isfinite(shrink)
-                    && shrink >= 0.0 && shrink <= 100.0
-                    && (*end == '\0'
-                        || isspace((unsigned char) *end))) {
-                    parsed_shrink =
-                        (uint16_t) (shrink * 512.0 + 0.5);
-                    cursor = end;
-                }
-                while (isspace((unsigned char) *cursor)) cursor++;
-                if (leading_basis != NULL) {
-                    if (*cursor != '\0') return true;
-                    cursor = leading_basis;
-                }
-                if (*cursor != '\0') {
-                    if (strcmp(cursor, "auto") == 0
-                        || strcmp(cursor, "content") == 0) {
-                        parsed_basis = false;
-                    } else if (strcmp(cursor, "min-content") == 0
-                               || strcmp(cursor, "max-content") == 0
-                               || strcmp(cursor, "fit-content") == 0) {
-                        parsed_basis = true;
-                        basis = strcmp(cursor, "min-content") == 0
-                            ? STYLE_LENGTH_MIN_CONTENT
-                            : (strcmp(cursor, "max-content") == 0
-                               ? STYLE_LENGTH_MAX_CONTENT
-                               : STYLE_LENGTH_FIT_CONTENT);
-                    } else if (!parse_dimension_length(
-                                   sheet, cursor, strlen(cursor),
-                                   &basis, &basis_percent)) {
-                        style_math_restore(sheet, programs,
-                                           instructions);
-                        valid_basis = false;
-                    } else {
-                        parsed_basis = true;
-                    }
-                } else {
-                    /* The omitted flex-basis in the numeric shorthand
-                       computes to 0%, not auto. */
-                    parsed_basis = true;
-                    basis_percent = true;
-                    basis = 0;
-                }
-                if (valid_basis) {
-                    style->flex_grow = parsed_grow;
-                    style->flex_shrink = parsed_shrink;
-                    style->has_flex_basis = parsed_basis;
-                    style->flex_basis = basis;
-                    style->flex_basis_percent = basis_percent;
-                    style->flex_basis_offset = 0;
-                    *mask |= S_FLEX_GROW | S_FLEX_SHRINK
-                             | S_FLEX_BASIS;
-                }
+            if (!valid || (numbers == 0 && !has_basis)) {
+                style_math_restore(sheet, programs, instructions);
+                return true;
             }
+            style->flex_grow = (int) (factors[0] * 1000.0 + 0.5);
+            style->flex_shrink = (uint16_t) (factors[1] * 512.0 + 0.5);
+            style->has_flex_basis = parsed_basis;
+            style->flex_basis = basis;
+            style->flex_basis_percent = basis_percent;
+            style->flex_basis_offset = 0;
+            *mask |= S_FLEX_GROW | S_FLEX_SHRINK | S_FLEX_BASIS;
         }
-    
     return true;
 }
 
 static bool style_property_table_layout(const StylePropertyParse *parse)
 {
-    char resolved[STYLE_KEYWORD_RESOLVED_CAPACITY];
-    if (!style_resolve_value(parse->sheet, parse->value,
-                             parse->value_length, resolved,
-                             sizeof(resolved), 0)) {
-        return true;
-    }
-    if (strcmp(resolved, "fixed") == 0
-        || strcmp(resolved, "auto") == 0
-        || strcmp(resolved, "initial") == 0
-        || strcmp(resolved, "unset") == 0
-        || strcmp(resolved, "revert") == 0
-        || strcmp(resolved, "revert-layer") == 0) {
-        parse->style->table_layout_fixed = strcmp(resolved, "fixed") == 0;
-        *parse->mask_high |= S2_TABLE_LAYOUT;
-    }
+    int keyword = style_declared_keyword(parse, "auto|fixed");
+    if (keyword < 0) return true;
+    parse->style->table_layout_fixed = keyword == 1;
+    *parse->mask_high |= S2_TABLE_LAYOUT;
     return true;
 }
 
 static bool style_property_caption_side(const StylePropertyParse *parse)
 {
-    char resolved[STYLE_KEYWORD_RESOLVED_CAPACITY];
-    if (!style_resolve_value(parse->sheet, parse->value,
-                             parse->value_length, resolved,
-                             sizeof(resolved), 0)) {
+    int keyword = style_declared_keyword(parse, "top|bottom");
+    if (keyword < 0) return true;
+    if (style_inherits_keyword(parse)) {
+        parse->style->caption_side = 0;
         return true;
     }
-    if (strcmp(resolved, "bottom") == 0) {
-        parse->style->order = 200000;
-        *parse->mask_high |= S2_ORDER;
-    } else if (strcmp(resolved, "top") == 0
-               || strcmp(resolved, "initial") == 0
-               || strcmp(resolved, "unset") == 0
-               || strcmp(resolved, "revert") == 0
-               || strcmp(resolved, "revert-layer") == 0) {
-        parse->style->order = -200000;
-        *parse->mask_high |= S2_ORDER;
-    }
+    /* Shares the bit of `order`; INT_MIN is a rule that sets none. */
+    if ((*parse->mask_high & S2_ORDER) == 0) parse->style->order = INT_MIN;
+    parse->style->caption_side = keyword == 1 ? 2u : 1u;
+    *parse->mask_high |= S2_ORDER;
     return true;
+}
+
+/* A value of width, height or one of their limits. */
+typedef struct {
+    StyleLength value;
+    /* `auto`, or `none` for a maximum. */
+    bool automatic;
+    /* One of the STYLE_LENGTH_*_CONTENT words. */
+    bool content;
+    bool percent;
+    int em_thousandths;
+} StyleSizeValue;
+
+/* The six sizing properties take the same words. None of them is inherited,
+   so every CSS-wide keyword gives the initial value; pages unset a limit on
+   narrow screens and must lose it. */
+static bool style_size_value(const StylePropertyParse *parse, bool block_axis,
+                             bool maximum, StyleSizeValue *size)
+{
+    char small[STYLE_CUSTOM_RESOLVED_CAPACITY];
+    *size = (StyleSizeValue) {0};
+    StylePropertyParse word = *parse;
+    word.value = style_resolve_text(parse->sheet, parse->value,
+                                    parse->value_length, small);
+    if (word.value == NULL) return false;
+    word.value_length = strlen(word.value);
+    int keyword = style_declared_keyword(&word,
+        "initial|none|auto|stretch|-webkit-fill-available"
+        "|fit-content|-webkit-fit-content|max-content|-webkit-max-content"
+        "|min-content|-webkit-min-content");
+    if (keyword == (maximum ? 2 : 1)) return false;
+    if (keyword >= 3) {
+        static const StyleLength words[] = {
+            STYLE_LENGTH_STRETCH, STYLE_LENGTH_FIT_CONTENT,
+            STYLE_LENGTH_MAX_CONTENT, STYLE_LENGTH_MIN_CONTENT};
+        size->value = words[(keyword - 3) / 2];
+        size->content = keyword >= 5;
+        return true;
+    }
+    size->automatic = keyword >= 0;
+    if (size->automatic) return true;
+    if (!block_axis)
+        return parse_sizing_dimension_length(
+            parse->sheet, word.value, word.value_length, &size->value,
+            &size->percent, &size->em_thousandths);
+    return parse_dimension_length_flags(
+        parse->sheet, word.value, word.value_length,
+        STYLE_MATH_ALLOW_ANCHOR_SIZE, &size->value, &size->percent);
 }
 
 static bool style_property_width(const StylePropertyParse *parse)
 {
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
     ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-            char resolved[STYLE_MATH_SOURCE_CAPACITY] = {0};
-        if (style_resolve_value(sheet, value, value_length, resolved,
-                          sizeof(resolved), 0)) {
-            bool automatic = strcmp(resolved, "auto") == 0
-                || strcmp(resolved, "initial") == 0
-                || strcmp(resolved, "unset") == 0
-                || strcmp(resolved, "revert") == 0
-                || strcmp(resolved, "revert-layer") == 0
-                || strcmp(resolved, "inherit") == 0;
-            /* All three modes share the intrinsic-layout dispatch bit while
-               retaining distinct sentinels. Minerva, for example, narrows
-               article tables with width:fit-content, whereas max-content is
-               allowed to overflow the containing block. */
-            bool min_content = strcmp(resolved, "min-content") == 0;
-            bool max_content = strcmp(resolved, "max-content") == 0;
-            bool fit_content = strcmp(resolved, "fit-content") == 0;
-            bool intrinsic = min_content || max_content || fit_content;
-            StyleLength parsed = 0;
-            bool percent = false;
-            int em_thousandths = 0;
-            if (automatic || intrinsic
-                || parse_sizing_dimension_length(
-                    sheet, resolved, strlen(resolved), &parsed,
-                    &percent, &em_thousandths)) {
-                style->has_width = !automatic;
-                style->width_max_content = intrinsic;
-                style->width = min_content ? STYLE_LENGTH_MIN_CONTENT
-                    : (max_content ? STYLE_LENGTH_MAX_CONTENT
-                       : (fit_content ? STYLE_LENGTH_FIT_CONTENT
-                          : (automatic ? 0 : parsed)));
-                style->width_percent = !intrinsic && !automatic
-                                       && percent;
-                style->width_offset =
-                    intrinsic || automatic ? 0 : em_thousandths;
-                *mask |= S_WIDTH;
-            }
-        }
-    
+    StyleSizeValue size;
+    if (!style_size_value(parse, false, false, &size)) return true;
+    style->has_width = !size.automatic;
+    style->width_max_content = size.content;
+    style->width = size.value;
+    style->width_percent = size.percent;
+    style->width_offset = size.em_thousandths;
+    *parse->mask |= S_WIDTH;
     return true;
 }
 
 static bool style_property_height(const StylePropertyParse *parse)
 {
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
     ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-            char resolved[STYLE_MATH_SOURCE_CAPACITY] = {0};
-        if (!style_resolve_value(sheet, value, value_length, resolved,
-                                 sizeof(resolved), 0)) {
-            return true;
-        }
-        bool intrinsic = strcmp(resolved, "max-content") == 0
-                         || strcmp(resolved, "min-content") == 0
-                         || strcmp(resolved, "fit-content") == 0;
-        if (style_noninherited_length_is_auto(
-                sheet, resolved, strlen(resolved))) {
-            style->has_height = false;
-            style->height = 0;
-            style->height_percent = false;
-            *mask |= S_HEIGHT;
-        } else if (intrinsic) {
-            /* A retained sentinel distinguishes intrinsic/auto block sizing
-               for grid stretch while the ordinary content-height path still
-               derives the used height from descendants. */
-            style->has_height = true;
-            style->height = STYLE_LENGTH_NONE;
-            style->height_percent = false;
-            *mask |= S_HEIGHT;
-        } else {
-            StyleLength parsed = 0;
-            bool percent = false;
-            if (parse_dimension_length_flags(sheet, resolved, strlen(resolved),
-                                             STYLE_MATH_ALLOW_ANCHOR_SIZE,
-                                             &parsed, &percent)) {
-                style->has_height = true;
-                style->height = parsed;
-                style->height_percent = percent;
-                *mask |= S_HEIGHT;
-            }
-        }
-    
+    StyleSizeValue size;
+    if (!style_size_value(parse, true, false, &size)) return true;
+    style->has_height = !size.automatic;
+    /* Every content word is the content's height; the sentinel tells them
+       from `auto`, which stretches in a grid. */
+    style->height = size.content ? STYLE_LENGTH_NONE : size.value;
+    style->height_percent = size.percent;
+    *parse->mask |= S_HEIGHT;
     return true;
+}
+
+/* A positive number of up to 10000, in thousandths; 0 for anything else. */
+static int style_ratio_term(const char *text, size_t length)
+{
+    trim(&text, &length);
+    double number = 0.0;
+    if (!style_math_scalar(NULL, text, length, STYLE_MATH_TYPE_NUMBER,
+                           &number)) return 0;
+    if (!(number > 0.0 && number <= 10000.0)) return 0;
+    int thousandths = (int) (number * 1000.0 + 0.5);
+    return thousandths < 1 ? 1 : thousandths;
 }
 
 static bool style_property_aspect_ratio(const StylePropertyParse *parse)
 {
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-            char resolved[STYLE_CUSTOM_RESOLVED_CAPACITY];
-        if (style_resolve_value(sheet, value, value_length, resolved,
-                          sizeof(resolved), 0)) {
-            char *start = resolved;
-            while (isspace((unsigned char) *start)) start++;
-            if (strncmp(start, "auto", 4) == 0
-                && isspace((unsigned char) start[4])) {
-                start += 4;
-                while (isspace((unsigned char) *start)) start++;
-            }
-            char *end = NULL;
-            double numerator = strtod(start, &end);
-            while (end != NULL && isspace((unsigned char) *end)) end++;
-            double denominator = 1.0;
-            bool valid = end != start;
-            if (valid && end != NULL && *end == '/') {
-                char *after = NULL;
-                denominator = strtod(end + 1, &after);
-                while (after != NULL
-                       && isspace((unsigned char) *after)) after++;
-                valid = after != end + 1 && after != NULL
-                        && *after == '\0';
-            } else {
-                valid = end != NULL && *end == '\0';
-            }
-            if (valid && numerator > 0.0 && numerator <= 10000.0
-                && denominator > 0.0 && denominator <= 10000.0) {
-                int width = (int) (numerator * 1000.0 + 0.5);
-                int height = (int) (denominator * 1000.0 + 0.5);
-                if (width < 1) width = 1;
-                if (height < 1) height = 1;
-                int first = width, second = height;
-                while (second != 0) {
-                    int remainder = first % second;
-                    first = second;
-                    second = remainder;
-                }
-                style->aspect_width = width / first;
-                style->aspect_height = height / first;
-                *mask |= S_ASPECT_RATIO;
-            }
+    char resolved[STYLE_CUSTOM_RESOLVED_CAPACITY];
+    if (!style_resolve_value(parse->sheet, parse->value, parse->value_length,
+                             resolved, sizeof(resolved), 0)) return true;
+    const char *value = resolved;
+    size_t length = strlen(resolved);
+    trim(&value, &length);
+    /* `auto` stands on either side of a ratio, which then only serves a
+       picture without one of its own: kept as a negative width. */
+    size_t whole = length;
+    if (length >= 4u && strncasecmp(value, "auto", 4) == 0
+        && (length == 4u || isspace((unsigned char) value[4]))) {
+        value += 4;
+        length -= 4u;
+    } else if (length > 4u
+               && strncasecmp(value + length - 4u, "auto", 4) == 0
+               && isspace((unsigned char) value[length - 5u])) {
+        length -= 4u;
+    }
+    trim(&value, &length);
+    bool automatic = length != whole;
+    int width = 0, height = 0;
+    if (length != 0) {
+        /* A slash inside calc() divides there. */
+        size_t slash = 0;
+        for (int depth = 0; slash < length; slash++) {
+            if (value[slash] == '(') depth++;
+            else if (value[slash] == ')') depth--;
+            else if (value[slash] == '/' && depth == 0) break;
         }
-    
+        width = style_ratio_term(value, slash);
+        height = slash == length ? 1000
+            : style_ratio_term(value + slash + 1u, length - slash - 1u);
+        if (width == 0 || height == 0) return true;
+        int first = width, second = height;
+        while (second != 0) {
+            int remainder = first % second;
+            first = second;
+            second = remainder;
+        }
+        width /= automatic ? -first : first;
+        height /= first;
+    }
+    parse->style->aspect_width = width;
+    parse->style->aspect_height = height;
+    *parse->mask |= S_ASPECT_RATIO;
     return true;
 }
 
+/* One or two values of `overflow`, as places in this list. */
+static const char style_overflow_words[] =
+    "visible|hidden|clip|scroll|auto|overlay";
+
 static bool style_property_overflow(const StylePropertyParse *parse)
 {
-    Stylesheet *sheet = parse->sheet;
-    const char *name = parse->name;
-    size_t name_length = parse->name_length;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
     ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
     char resolved[STYLE_KEYWORD_RESOLVED_CAPACITY];
-    if (style_resolve_value(sheet, value, value_length, resolved,
-                            sizeof(resolved), 0)) {
-        const char *p = resolved;
-        while (*p != '\0' && isspace((unsigned char) *p)) p++;
-        const char *tok1 = p;
-        while (*p != '\0' && !isspace((unsigned char) *p)) p++;
-        size_t len1 = (size_t) (p - tok1);
-        while (*p != '\0' && isspace((unsigned char) *p)) p++;
-        const char *tok2 = p;
-        while (*p != '\0' && !isspace((unsigned char) *p)) p++;
-        size_t len2 = (size_t) (p - tok2);
-        if (len2 == 0) {
-            tok2 = tok1;
-            len2 = len1;
-        }
-        bool x_clip_only = len1 == 4 && memcmp(tok1, "clip", 4) == 0;
-        bool x_hidden = len1 == 6 && memcmp(tok1, "hidden", 6) == 0;
-        bool x_scroll = x_clip_only || x_hidden
-                        || (len1 == 4 && memcmp(tok1, "auto", 4) == 0)
-                        || (len1 == 6 && memcmp(tok1, "scroll", 6) == 0);
-        bool y_clip_only = len2 == 4 && memcmp(tok2, "clip", 4) == 0;
-        bool y_hidden = len2 == 6 && memcmp(tok2, "hidden", 6) == 0;
-        bool y_scroll = y_clip_only || y_hidden
-                        || (len2 == 4 && memcmp(tok2, "auto", 4) == 0)
-                        || (len2 == 6 && memcmp(tok2, "scroll", 6) == 0);
-        if (!span_equal(name, name_length, "overflow-y")) {
-            style->overflow_x_scroll = x_scroll;
-            style->overflow_x_clip_only = x_clip_only;
-            style->filter_code = (uint8_t) (
-                (style->filter_code & ~STYLE_OVERFLOW_X_HIDDEN)
-                | (x_hidden ? STYLE_OVERFLOW_X_HIDDEN : 0));
-            *mask |= S_OVERFLOW_X;
-        }
-        if (!span_equal(name, name_length, "overflow-x")) {
-            style->overflow_y_scroll = y_scroll;
-            style->overflow_y_clip_only = y_clip_only;
-            style->overflow_y_hidden = y_hidden;
-            *mask |= S_OVERFLOW_Y;
-        }
+    if (!style_resolve_value(parse->sheet, parse->value, parse->value_length,
+                             resolved, sizeof(resolved), 0)) return true;
+    StylePropertyParse word = *parse;
+    size_t cursor = 0, start = 0, end = 0;
+    int axes[2] = {-1, -1};
+    unsigned count = 0;
+    while (style_next_top_level_token(resolved, strlen(resolved), &cursor,
+                                      &start, &end)) {
+        if (count == 2) return true;
+        word.value = resolved + start;
+        word.value_length = end - start;
+        axes[count] = style_declared_keyword(&word, style_overflow_words);
+        if (axes[count++] < 0) return true;
+    }
+    if (count == 0) return true;
+    if (count == 1) axes[1] = axes[0];
+    if (!span_equal(parse->name, parse->name_length, "overflow-y")) {
+        style->overflow_x_scroll = axes[0] != 0;
+        style->overflow_x_clip_only = axes[0] == 2;
+        style->filter_code = (uint8_t) (
+            (style->filter_code & ~STYLE_OVERFLOW_X_HIDDEN)
+            | (axes[0] == 1 ? STYLE_OVERFLOW_X_HIDDEN : 0));
+        *parse->mask |= S_OVERFLOW_X;
+    }
+    if (!span_equal(parse->name, parse->name_length, "overflow-x")) {
+        style->overflow_y_scroll = axes[1] != 0;
+        style->overflow_y_clip_only = axes[1] == 2;
+        style->overflow_y_hidden = axes[1] == 1;
+        *parse->mask |= S_OVERFLOW_Y;
     }
     return true;
 }
@@ -1311,22 +1111,10 @@ static bool style_property_scrollbar_gutter(
 
 static bool style_property_border_collapse(const StylePropertyParse *parse)
 {
-    char resolved[STYLE_KEYWORD_RESOLVED_CAPACITY];
-    if (!style_resolve_value(parse->sheet, parse->value,
-                             parse->value_length, resolved,
-                             sizeof(resolved), 0)) {
-        return true;
-    }
-    if (strcmp(resolved, "collapse") != 0
-        && strcmp(resolved, "separate") != 0
-        && strcmp(resolved, "initial") != 0
-        && strcmp(resolved, "unset") != 0
-        && strcmp(resolved, "revert") != 0
-        && strcmp(resolved, "revert-layer") != 0) {
-        return true;
-    }
-    parse->style->table_border_collapse =
-        strcmp(resolved, "collapse") == 0;
+    if (style_inherited_in_place(parse, S2_BORDER_COLLAPSE)) return true;
+    int keyword = style_declared_keyword(parse, "separate|collapse");
+    if (keyword < 0) return true;
+    parse->style->table_border_collapse = keyword == 1;
     *parse->mask_high |= S2_BORDER_COLLAPSE;
     return true;
 }
@@ -1386,13 +1174,11 @@ static bool parse_sizing_dimension_length(
     Stylesheet *sheet, const char *text, size_t length,
     StyleLength *value, bool *percent, int *em_thousandths)
 {
-    char resolved[STYLE_MATH_SOURCE_CAPACITY];
+    char small[STYLE_CUSTOM_RESOLVED_CAPACITY];
+    const char *resolved = style_resolve_text(sheet, text, length, small);
     if (value == NULL || percent == NULL || em_thousandths == NULL
-        || !style_resolve_value(
-            sheet, text, length, resolved, sizeof(resolved), 0)) {
-        return false;
-    }
-    char *start = resolved;
+        || resolved == NULL) return false;
+    const char *start = resolved;
     while (isspace((unsigned char) *start)) start++;
     char *end = NULL;
     double number = strtod(start, &end);
@@ -1417,167 +1203,53 @@ static bool parse_sizing_dimension_length(
         value, percent);
 }
 
-/* min-/max-width and -height are not inherited, so the CSS-wide keywords
-   initial/unset/revert yield their initial value (auto, or none for the
-   maxima); MDN unsets its desktop sidebar's `max-height: calc(100vh - …)`
-   on narrow screens and the kept cap clipped its table of contents. */
 static bool style_property_min_width(const StylePropertyParse *parse)
 {
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
     ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-            if (style_noninherited_length_is_auto(sheet, value, value_length)) {
-            style->min_width_auto = true;
-            style->min_width = 0;
-            style->min_width_percent = false;
-            style->min_width_offset = 0;
-            *mask |= S_MIN_WIDTH;
-        } else if (style_keyword(sheet, value, value_length,
-                                 "min-content")
-                   || style_keyword(sheet, value, value_length,
-                                    "max-content")
-                   || style_keyword(sheet, value, value_length,
-                                    "fit-content")) {
-            style->min_width_auto = false;
-            style->min_width = style_keyword(
-                sheet, value, value_length, "min-content")
-                ? STYLE_LENGTH_MIN_CONTENT
-                : (style_keyword(sheet, value, value_length, "max-content")
-                   ? STYLE_LENGTH_MAX_CONTENT : STYLE_LENGTH_FIT_CONTENT);
-            style->min_width_percent = false;
-            style->min_width_offset = 0;
-            *mask |= S_MIN_WIDTH;
-        } else {
-            StyleLength parsed = 0;
-            bool percent = false;
-            int em_thousandths = 0;
-            if (parse_sizing_dimension_length(
-                    sheet, value, value_length, &parsed, &percent,
-                    &em_thousandths)) {
-                style->min_width_auto = false;
-                style->min_width = parsed;
-                style->min_width_percent = percent;
-                style->min_width_offset = em_thousandths;
-                *mask |= S_MIN_WIDTH;
-            }
-        }
-    
+    StyleSizeValue size;
+    if (!style_size_value(parse, false, false, &size)) return true;
+    style->min_width_auto = size.automatic;
+    style->min_width = size.value;
+    style->min_width_percent = size.percent;
+    style->min_width_offset = size.em_thousandths;
+    *parse->mask |= S_MIN_WIDTH;
     return true;
 }
 
 static bool style_property_min_height(const StylePropertyParse *parse)
 {
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
     ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-            if (style_noninherited_length_is_auto(sheet, value, value_length)) {
-            style->min_height = 0;
-            style->min_height_auto = true;
-            style->min_height_percent = false;
-            *mask |= S_MIN_HEIGHT;
-        } else {
-            StyleLength parsed = 0;
-            bool percent = false;
-            if (parse_dimension_length_flags(sheet, value, value_length,
-                                             STYLE_MATH_ALLOW_ANCHOR_SIZE,
-                                             &parsed, &percent)) {
-                style->min_height = parsed;
-                style->min_height_auto = false;
-                style->min_height_percent = percent;
-                *mask |= S_MIN_HEIGHT;
-            }
-        }
-    
+    StyleSizeValue size;
+    if (!style_size_value(parse, true, false, &size)) return true;
+    style->min_height_auto = size.automatic;
+    /* The content words mean the same height. */
+    style->min_height = size.content ? STYLE_LENGTH_MIN_CONTENT : size.value;
+    style->min_height_percent = size.percent;
+    *parse->mask |= S_MIN_HEIGHT;
     return true;
 }
 
 static bool style_property_max_width(const StylePropertyParse *parse)
 {
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
     ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-            bool unbounded = style_noninherited_length_is_auto(sheet, value, value_length)
-                         || style_keyword(sheet, value, value_length,
-                                          "none");
-        bool min_content = style_keyword(
-            sheet, value, value_length, "min-content");
-        bool max_content = style_keyword(
-            sheet, value, value_length, "max-content");
-        bool fit_content = style_keyword(
-            sheet, value, value_length, "fit-content");
-        if (unbounded) {
-            style->max_width = STYLE_LENGTH_NONE;
-            style->max_width_percent = false;
-            style->max_width_offset = 0;
-            *mask |= S_MAX_WIDTH;
-        } else if (min_content) {
-            /* This sentinel occupies otherwise-invalid StyleLength space, so
-               the intrinsic constraint costs no retained per-node bytes. */
-            style->max_width = STYLE_LENGTH_MIN_CONTENT;
-            style->max_width_percent = false;
-            style->max_width_offset = 0;
-            *mask |= S_MAX_WIDTH;
-        } else if (max_content || fit_content) {
-            style->max_width = max_content ? STYLE_LENGTH_MAX_CONTENT
-                                           : STYLE_LENGTH_FIT_CONTENT;
-            style->max_width_percent = false;
-            style->max_width_offset = 0;
-            *mask |= S_MAX_WIDTH;
-        } else {
-            StyleLength parsed = 0;
-            bool percent = false;
-            int em_thousandths = 0;
-            if (parse_sizing_dimension_length(
-                    sheet, value, value_length, &parsed, &percent,
-                    &em_thousandths)) {
-                style->max_width = parsed;
-                style->max_width_percent = percent;
-                style->max_width_offset = em_thousandths;
-                *mask |= S_MAX_WIDTH;
-            }
-        }
-    
+    StyleSizeValue size;
+    if (!style_size_value(parse, false, true, &size)) return true;
+    style->max_width = size.automatic ? STYLE_LENGTH_NONE : size.value;
+    style->max_width_percent = size.percent;
+    style->max_width_offset = size.em_thousandths;
+    *parse->mask |= S_MAX_WIDTH;
     return true;
 }
 
 static bool style_property_max_height(const StylePropertyParse *parse)
 {
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
     ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-        bool unbounded = style_noninherited_length_is_auto(sheet, value, value_length)
-                         || style_keyword(sheet, value, value_length,
-                                          "none");
-        bool min_content = style_keyword(
-            sheet, value, value_length, "min-content");
-        if (unbounded) {
-            style->max_height = STYLE_LENGTH_NONE;
-            style->max_height_percent = false;
-            *mask |= S_MAX_HEIGHT;
-        } else if (min_content) {
-            style->max_height = STYLE_LENGTH_MIN_CONTENT;
-            style->max_height_percent = false;
-            *mask |= S_MAX_HEIGHT;
-        } else {
-            StyleLength parsed = 0;
-            bool percent = false;
-            if (parse_dimension_length_flags(sheet, value, value_length,
-                                             STYLE_MATH_ALLOW_ANCHOR_SIZE,
-                                             &parsed, &percent)) {
-                style->max_height = parsed;
-                style->max_height_percent = percent;
-                *mask |= S_MAX_HEIGHT;
-            }
-        }
-    
+    StyleSizeValue size;
+    if (!style_size_value(parse, true, true, &size)) return true;
+    style->max_height = size.automatic ? STYLE_LENGTH_NONE
+        : size.content ? STYLE_LENGTH_MIN_CONTENT : size.value;
+    style->max_height_percent = size.percent;
+    *parse->mask |= S_MAX_HEIGHT;
     return true;
 }
 
@@ -1686,6 +1358,24 @@ static bool style_property_box_sizing(const StylePropertyParse *parse)
     return true;
 }
 
+/* A resolved <integer>. A math function rounds to one. */
+static bool style_integer_value(const char *text, int *integer)
+{
+    double number = 0.0;
+    if (style_number_function_parse(text, strlen(text), &number)) {
+        number = floor(number + 0.5);
+    } else {
+        char *end = NULL;
+        long value = strtol(text, &end, 10);
+        while (isspace((unsigned char) *end)) end++;
+        if (end == text || *end != '\0') return false;
+        number = (double) value;
+    }
+    *integer = number < INT_MIN ? INT_MIN : number > INT_MAX ? INT_MAX
+        : (int) number;
+    return true;
+}
+
 static bool style_property_z_index(const StylePropertyParse *parse)
 {
     if (span_case_equal(parse->value, parse->value_length, "inherit")) {
@@ -1701,11 +1391,15 @@ static bool style_property_z_index(const StylePropertyParse *parse)
             char resolved[STYLE_MATH_SOURCE_CAPACITY];
         if (style_resolve_value(sheet, value, value_length, resolved,
                           sizeof(resolved), 0)) {
-            style->has_z_index = strcmp(resolved, "auto") != 0;
-            style->z_index = style->has_z_index
-                             ? (int) strtol(resolved, NULL, 10) : 0;
-            if (style->z_index < -32768) style->z_index = -32768;
-            if (style->z_index > 32767) style->z_index = 32767;
+            int z_index = 0;
+            bool number = style_integer_value(resolved, &z_index);
+            if (!number && strcmp(resolved, "auto") != 0
+                && !style_reset_keyword(resolved, strlen(resolved)))
+                return true;
+            if (z_index > STYLE_Z_INDEX_LIMIT)
+                z_index -= STYLE_Z_INDEX_RESERVED;
+            style->has_z_index = number;
+            style->z_index = z_index;
             *mask |= S_Z_INDEX;
         }
     
@@ -1732,31 +1426,10 @@ static bool style_property_opacity(const StylePropertyParse *parse)
             char resolved[STYLE_CUSTOM_RESOLVED_CAPACITY];
         if (style_resolve_value(sheet, value, value_length, resolved,
                           sizeof(resolved), 0)) {
-            char *end = NULL;
-            double opacity = strtod(resolved, &end);
-            if (end == resolved) {
-                /* calc()/min()/max()/clamp() over numbers, commonly around
-                   a custom property ("calc(1 - var(--progress))"). Values
-                   outside [0, 1] clamp, as for a plain number. */
-                int thousandths = 0;
-                if (!style_math_resolve_number_thousandths_in(
-                        sheet, resolved, strlen(resolved), -10000, 10000,
-                        &thousandths)) return true;
-                if (thousandths < 0) thousandths = 0;
-                if (thousandths > 1000) thousandths = 1000;
-                style->opacity = (uint8_t) ((thousandths * 255 + 500) / 1000);
-                *mask |= S_OPACITY;
-                return true;
-            }
-            while (isspace((unsigned char) *end)) end++;
-            if (*end == '%') {
-                opacity /= 100.0;
-                end++;
-                while (isspace((unsigned char) *end)) end++;
-            }
-            if (*end != '\0' || !isfinite(opacity)) return true;
-            if (opacity < 0.0) opacity = 0.0;
-            if (opacity > 1.0) opacity = 1.0;
+            double opacity = 0.0;
+            if (!style_parse_number_or_percent(resolved, strlen(resolved),
+                                               &opacity)) return true;
+            opacity = fmax(0.0, fmin(1.0, opacity));
             style->opacity = (uint8_t) (opacity * 255.0 + 0.5);
             *mask |= S_OPACITY;
         }
@@ -1766,21 +1439,21 @@ static bool style_property_opacity(const StylePropertyParse *parse)
 
 static bool style_property_transform(const StylePropertyParse *parse)
 {
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-            style_parse_transform_translation(sheet, value, value_length,
-                                    style);
-        *mask |= S_TRANSFORM;
-    
+    char resolved[STYLE_CUSTOM_RESOLVED_CAPACITY];
+    if (style_declared_keyword(parse, "none") < 0
+        && (!style_resolve_value(parse->sheet, parse->value,
+                                 parse->value_length, resolved,
+                                 sizeof(resolved), 0)
+            || !style_transform_valid(parse->sheet, resolved))) return true;
+    style_parse_transform_translation(parse->sheet, parse->value,
+                                      parse->value_length, parse->style);
+    *parse->mask |= S_TRANSFORM;
     return true;
 }
 
 /* A filter list (`text`, NUL-terminated) as operations. False for a value
    that is no filter list, which leaves the property as it was. */
-static TILEFINCH_OUT_OF_LINE bool style_parse_filter_ops(
+TILEFINCH_OUT_OF_LINE bool style_parse_filter_ops(
     const char *text, uint16_t ops[STYLE_FILTER_OP_LIMIT])
 {
     static const char *const names[] = {
@@ -1793,7 +1466,7 @@ static TILEFINCH_OUT_OF_LINE bool style_parse_filter_ops(
             at++;
             continue;
         }
-        size_t open = at;
+        size_t open = at, name = at;
         while (open < length && text[open] != '('
                && !isspace((unsigned char) text[open])) open++;
         if (open == length || text[open] != '(') return false;
@@ -1810,6 +1483,11 @@ static TILEFINCH_OUT_OF_LINE bool style_parse_filter_ops(
         size_t argument_length = end - open - 1;
         trim(&argument, &argument_length);
         at = end + 1;
+        if (kind > STYLE_FILTER_OPACITY
+            && !span_case_equal(text + name, open - name, "blur")
+            && !span_case_equal(text + name, open - name, "drop-shadow")
+            && !span_case_equal(text + name, open - name, "url"))
+            return false;
         if (kind > STYLE_FILTER_OPACITY || count == STYLE_FILTER_OP_LIMIT)
             continue;
         unsigned amount = STYLE_FILTER_OP_ONE;
@@ -1836,6 +1514,38 @@ static TILEFINCH_OUT_OF_LINE bool style_parse_filter_ops(
             | (amount & STYLE_FILTER_OP_AMOUNT_MASK));
     }
     return true;
+}
+
+/* The drop-shadow() of a filter list with the largest blur, as the box shadow
+   an opaque box casts the same way: its blur names a standard deviation, half
+   of what a box shadow's does. */
+static TILEFINCH_OUT_OF_LINE StyleBoxShadow style_filter_drop_shadow(
+    Stylesheet *sheet, const char *text)
+{
+    StyleBoxShadow softest = {0};
+    static const char name[] = "drop-shadow(";
+    for (const char *at = text; *at != '\0'; at++) {
+        if (strncasecmp(at, name, sizeof(name) - 1u) != 0) continue;
+        at += sizeof(name) - 1u;
+        size_t length = 0;
+        for (int depth = 1; at[length] != '\0'; length++) {
+            if (at[length] == '(') depth++;
+            else if (at[length] == ')' && --depth == 0) break;
+        }
+        const StyleBoxShadow *shadows = NULL;
+        uint8_t count = 0;
+        if (!style_parse_box_shadow(sheet, at, length, true, &shadows, &count)
+            || count != 1) continue;
+        StyleBoxShadow shadow = shadows[0];
+        int blur = 2 * style_box_shadow_blur(&shadow);
+        if (blur > STYLE_BOX_SHADOW_BLUR_LIMIT)
+            blur = STYLE_BOX_SHADOW_BLUR_LIMIT;
+        shadow.blur = (uint8_t) (
+            (shadow.blur & ~STYLE_BOX_SHADOW_BLUR_MASK) | (unsigned) blur);
+        if (softest.argb == 0
+            || blur > style_box_shadow_blur(&softest)) softest = shadow;
+    }
+    return softest;
 }
 
 static bool style_property_fixed_containing_block(
@@ -1871,20 +1581,43 @@ static bool style_property_fixed_containing_block(
         }
         StylePaintStack paint = style_paint_stack_copy(
             parse->sheet, parse->style);
-        if (memcmp(paint.filter_ops, ops, sizeof(ops)) != 0) {
+        StyleBoxShadow shadow = style_filter_drop_shadow(parse->sheet,
+                                                         resolved);
+        if (memcmp(paint.filter_ops, ops, sizeof(ops)) != 0
+            || memcmp(&paint.drop_shadow, &shadow, sizeof(shadow)) != 0) {
             memcpy(paint.filter_ops, ops, sizeof(ops));
+            paint.drop_shadow = shadow;
             (void) style_apply_paint_stack(
                 parse->sheet, parse->style, &paint, NULL);
         }
         *parse->mask_high |= S2_FILTER;
     } else if (span_equal(parse->name, parse->name_length, "contain")) {
-        parse->style->has_layout_containment =
-            active && (strstr(resolved, "layout") != NULL
-                       || strstr(resolved, "paint") != NULL
-                       || strcmp(resolved, "strict") == 0
-                       || strcmp(resolved, "content") == 0);
+        unsigned kinds = !active ? 1u : style_word_set(
+            resolved, strlen(resolved),
+            "none|strict|content|size|inline-size|layout|style|paint");
+        if (kinds == 0 || ((kinds & 7u) != 0 && (kinds & (kinds - 1u)) != 0)
+            || (kinds & 0x18u) == 0x18u) return true;
+        ComputedStyle *style = parse->style;
+        style->contain_size = (kinds & 0xau) != 0;
+        style->contain_inline_size = (kinds & 0x10u) != 0;
+        style->has_layout_containment = (kinds & 0xa6u) != 0;
+        style->contain_words = (kinds & 0xe6u) == 0xe0u ? 0
+            : (kinds & 0xa0u) == 0 ? (kinds & 0x40u) != 0
+            : ((kinds & 0x20u) != 0) | ((kinds & 0x80u) != 0) << 1;
         *parse->mask_high |= S2_CONTAIN;
     } else {
+        size_t length = strlen(resolved), cursor = 0, start = 0, end = 0;
+        if (!active && style_word_set(resolved, length, "none|normal") != 0)
+            return true;
+        while (active && style_next_top_level(resolved, length, ',', &cursor,
+                                              &start, &end)) {
+            const char *item = resolved + start;
+            size_t size = end - start;
+            trim(&item, &size);
+            if (!style_is_identifier(item, size)
+                || style_word_set(item, size, "auto|none|will-change") != 0)
+                return true;
+        }
         parse->style->will_change_transform =
             active && (strstr(resolved, "transform") != NULL
                        || strstr(resolved, "perspective") != NULL
@@ -1896,15 +1629,15 @@ static bool style_property_fixed_containing_block(
 
 static bool style_property_pointer_events(const StylePropertyParse *parse)
 {
-    char resolved[STYLE_KEYWORD_RESOLVED_CAPACITY];
-    if (!style_resolve_value(parse->sheet, parse->value,
-                             parse->value_length, resolved,
-                             sizeof(resolved), 0)) {
-        return true;
-    }
-    parse->style->pointer_events_none = strcasecmp(resolved, "none") == 0;
-    parse->style->pointer_events_inherit = strcasecmp(resolved, "inherit") == 0
-        || strcasecmp(resolved, "unset") == 0;
+    bool inherits = span_case_equal(parse->value, parse->value_length,
+                                    "inherit")
+        || span_case_equal(parse->value, parse->value_length, "unset");
+    int keyword = style_declared_keyword(
+        parse, "auto|none|all|visible|fill|stroke|painted|visiblepainted"
+               "|visiblefill|visiblestroke|bounding-box");
+    if (keyword < 0) return true;
+    parse->style->pointer_events_none = keyword == 1;
+    parse->style->pointer_events_inherit = inherits;
     *parse->mask_high |= S2_POINTER_EVENTS;
     return true;
 }
@@ -2189,13 +1922,9 @@ static bool style_property_order(const StylePropertyParse *parse)
                           sizeof(resolved), 0)) {
             if (style_reset_keyword(resolved, strlen(resolved)))
                 memcpy(resolved, "0", 2);
-            char *end = NULL;
-            long order = strtol(resolved, &end, 10);
-            while (end != NULL && isspace((unsigned char) *end)) end++;
-            if (end != resolved && end != NULL && *end == '\0') {
-                if (order < INT_MIN) order = INT_MIN;
-                if (order > INT_MAX) order = INT_MAX;
-                style->order = (int) order;
+            int order = 0;
+            if (style_integer_value(resolved, &order)) {
+                style->order = order;
                 *mask_high |= S2_ORDER;
             }
         }
@@ -2396,55 +2125,13 @@ static bool style_property_place_content(const StylePropertyParse *parse)
     return true;
 }
 
-static bool style_property_mask_image(const StylePropertyParse *parse)
-{
-    if (style_parse_mask_image_layers(
-            parse->sheet, parse->value, parse->value_length,
-            parse->style)) {
-        *parse->mask |= S_MASK_IMAGE;
-    }
-    return true;
-}
-
 static bool style_property_mask(const StylePropertyParse *parse)
 {
-    bool parsed = style_parse_mask_shorthand(
-            parse->sheet, parse->value, parse->value_length,
-            parse->style);
-    if (parsed) {
+    if (style_parse_mask_shorthand(
+            parse->sheet, parse->value, parse->value_length, parse->style)) {
         *parse->mask |= S_MASK_IMAGE;
         *parse->mask_high |= S2_MASK_SIZE | S2_MASK_POSITION
-                             | S2_MASK_REPEAT;
-    }
-    return true;
-}
-
-static bool style_property_mask_size(const StylePropertyParse *parse)
-{
-    if (style_parse_mask_layer_size(
-            parse->sheet, parse->value, parse->value_length,
-            parse->style)) {
-        *parse->mask_high |= S2_MASK_SIZE;
-    }
-    return true;
-}
-
-static bool style_property_mask_position(const StylePropertyParse *parse)
-{
-    if (style_parse_mask_layer_position(
-            parse->sheet, parse->value, parse->value_length,
-            parse->style)) {
-        *parse->mask_high |= S2_MASK_POSITION;
-    }
-    return true;
-}
-
-static bool style_property_mask_repeat(const StylePropertyParse *parse)
-{
-    if (style_parse_mask_layer_repeat(
-            parse->sheet, parse->value, parse->value_length,
-            parse->style)) {
-        *parse->mask_high |= S2_MASK_REPEAT;
+            | S2_MASK_REPEAT | S2_BACKGROUND_BOX;
     }
     return true;
 }
@@ -2455,31 +2142,21 @@ static bool style_property_border_spacing(const StylePropertyParse *parse)
     if (!style_resolve_value(parse->sheet, parse->value,
                              parse->value_length, resolved,
                              sizeof(resolved), 0)) return true;
-    char *at = resolved;
-    while (isspace((unsigned char) *at)) at++;
-    char *end = NULL;
-    double first = strtod(at, &end);
-    if (end == at || first < 0.0 || !isfinite(first)) return true;
-    if (strncasecmp(end, "px", 2) == 0) end += 2;
-    else if (first != 0.0) return true;
-    while (isspace((unsigned char) *end)) end++;
-    double second = first;
-    if (*end != '\0') {
-        char *second_end = NULL;
-        second = strtod(end, &second_end);
-        if (second_end == end || second < 0.0 || !isfinite(second)) {
-            return true;
+    double sides[2] = {0.0, 0.0};
+    size_t length = strlen(resolved), cursor = 0, at = 0, end = 0, count = 0;
+    while (style_next_top_level_token(resolved, length, &cursor, &at, &end)) {
+        double *side = &sides[count];
+        if (count++ == 2u
+            || !style_math_length(parse->sheet, resolved + at, end - at, NULL,
+                                  side, NULL)) return true;
+        if (*side < 0.0) {
+            if (resolved[end - 1u] != ')') return true;
+            *side = 0.0;
         }
-        if (strncasecmp(second_end, "px", 2) == 0) second_end += 2;
-        else if (second != 0.0) return true;
-        while (isspace((unsigned char) *second_end)) second_end++;
-        if (*second_end != '\0') return true;
     }
-    StylePaintStack stack = {0};
-    uint16_t old_id = computed_style_paint_stack_id(parse->style);
-    const StylePaintStack *old = stylesheet_paint_stack(
-        parse->sheet, old_id);
-    if (old != NULL) stack = *old;
+    if (count == 0) return true;
+    double first = sides[0], second = sides[count - 1u];
+    StylePaintStack stack = style_paint_stack_copy(parse->sheet, parse->style);
     if (first > 255.0) first = 255.0;
     if (second > 255.0) second = 255.0;
     unsigned x = (unsigned) (first + 0.5);
@@ -2498,147 +2175,195 @@ static bool style_property_border_spacing(const StylePropertyParse *parse)
         || result == STYLE_PAINT_INTERN_LIMIT;
 }
 
+/* A list-style-type value: a ListStyleType, or -1 for a word that names
+   none. */
+static int style_list_style_type(const StylePropertyParse *word)
+{
+    static const uint8_t types[] = {
+        LIST_STYLE_DISC, LIST_STYLE_NONE, LIST_STYLE_DECIMAL,
+        LIST_STYLE_DECIMAL_LEADING_ZERO, LIST_STYLE_LOWER_ALPHA,
+        LIST_STYLE_LOWER_ALPHA, LIST_STYLE_UPPER_ALPHA,
+        LIST_STYLE_UPPER_ALPHA, LIST_STYLE_LOWER_ROMAN,
+        LIST_STYLE_UPPER_ROMAN, LIST_STYLE_CIRCLE, LIST_STYLE_SQUARE,
+        LIST_STYLE_DISCLOSURE_CLOSED, LIST_STYLE_DISCLOSURE_OPEN
+    };
+    /* `revert` is the element's own default marker. */
+    if (word->value_length >= 6u
+        && strncasecmp(word->value, "revert", 6) == 0) return LIST_STYLE_AUTO;
+    int keyword = style_declared_keyword(
+        word, "disc|none|decimal|decimal-leading-zero|lower-alpha"
+              "|lower-latin|upper-alpha|upper-latin|lower-roman|upper-roman"
+              "|circle|square|disclosure-closed|disclosure-open");
+    if (keyword >= 0) return types[keyword];
+    unsigned char first = (unsigned char) word->value[0];
+    return first == '"' || first == '\''
+        || style_is_identifier(word->value, word->value_length)
+        ? LIST_STYLE_NAMED : -1;
+}
+
+/* The STYLE_MARK_LIST_TYPE of a counter style's name or a marker string. */
+static const char *style_list_type_mark(Stylesheet *sheet, const char *text,
+                                        size_t length)
+{
+    if (text[0] != '"' && text[0] != '\'')
+        return style_store_generated_text(sheet, text, length);
+    char small[STYLE_GENERATED_TEXT_CAPACITY];
+    size_t room = length * 2u + 2u;
+    char *mark = room <= sizeof(small) ? small : style_long_value(sheet, room);
+    if (mark == NULL) return NULL;
+    mark[0] = '"';
+    return style_store_generated_text(
+        sheet, mark,
+        1u + style_decode_generated_text(text, mark + 1, room - 1u));
+}
+
 static bool style_property_list_style(const StylePropertyParse *parse)
 {
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-            char resolved[STYLE_CUSTOM_RESOLVED_CAPACITY];
-        if (style_resolve_value(sheet, value, value_length, resolved,
-                          sizeof(resolved), 0)) {
-            bool shorthand = parse->name_length == 10;
-            bool position_only = parse->name_length == 19;
-            if (shorthand || position_only) {
-                if (strstr(resolved, "inside") != NULL) {
-                    style->list_style_inside = true;
-                } else if (strstr(resolved, "outside") != NULL
-                           || position_only) {
-                    style->list_style_inside = false;
-                }
-                *parse->mask_high |= S2_LIST_STYLE_POSITION;
-            }
-            if (!position_only) {
-                ListStyleType type = LIST_STYLE_AUTO;
-                if (strstr(resolved, "none") != NULL) {
-                    type = LIST_STYLE_NONE;
-                } else if (strstr(resolved, "decimal-leading-zero") != NULL) {
-                    type = LIST_STYLE_DECIMAL_LEADING_ZERO;
-                } else if (strstr(resolved, "lower-alpha") != NULL
-                           || strstr(resolved, "lower-latin") != NULL) {
-                    type = LIST_STYLE_LOWER_ALPHA;
-                } else if (strstr(resolved, "upper-alpha") != NULL
-                           || strstr(resolved, "upper-latin") != NULL) {
-                    type = LIST_STYLE_UPPER_ALPHA;
-                } else if (strstr(resolved, "lower-roman") != NULL) {
-                    type = LIST_STYLE_LOWER_ROMAN;
-                } else if (strstr(resolved, "upper-roman") != NULL) {
-                    type = LIST_STYLE_UPPER_ROMAN;
-                } else if (strstr(resolved, "decimal") != NULL) {
-                    type = LIST_STYLE_DECIMAL;
-                } else if (strstr(resolved, "circle") != NULL) {
-                    type = LIST_STYLE_CIRCLE;
-                } else if (strstr(resolved, "square") != NULL) {
-                    type = LIST_STYLE_SQUARE;
-                } else if (strstr(resolved, "disclosure-closed") != NULL) {
-                    type = LIST_STYLE_DISCLOSURE_CLOSED;
-                } else if (strstr(resolved, "disclosure-open") != NULL) {
-                    type = LIST_STYLE_DISCLOSURE_OPEN;
-                } else if (strstr(resolved, "disc") != NULL) {
-                    type = LIST_STYLE_DISC;
-                }
-                style->list_style_type = (uint8_t) type;
-                style->list_style_none = type == LIST_STYLE_NONE;
-                *mask |= S_LIST_STYLE;
-                *parse->mask_high |= S2_LIST_STYLE_TYPE;
-            }
-        }
-    
-    return true;
-}
-
-static bool parse_counter_operations(
-    Stylesheet *sheet, const char *value, size_t value_length,
-    int default_value, uint8_t *operation_id)
-{
-    char resolved[STYLE_CUSTOM_RESOLVED_CAPACITY];
-    if (!style_resolve_value(sheet, value, value_length, resolved,
-                             sizeof(resolved), 0)) return true;
-    const char *at = resolved;
-    while (isspace((unsigned char) *at)) at++;
-    if (strcmp(at, "none") == 0 || strcmp(at, "initial") == 0
-        || strcmp(at, "unset") == 0 || strcmp(at, "revert") == 0
-        || strcmp(at, "revert-layer") == 0) {
-        *operation_id = 0;
+    bool shorthand = parse->name_length == 10;
+    bool position_only = parse->name_length == 19;
+    bool image_only = parse->name_length == 16;
+    bool typed = !position_only && !image_only;
+    if (style_inherited_in_place(
+            parse, (shorthand || position_only ? S2_LIST_STYLE_POSITION : 0)
+                | (shorthand || image_only ? S2_LIST_STYLE_IMAGE : 0))) {
+        if (typed) *parse->inherit_mask |= S_LIST_STYLE;
         return true;
     }
-    StyleCounterOperations operations = {0};
-    while (*at != '\0'
-           && operations.count < STYLE_COUNTER_OPERATION_LIMIT) {
-        while (isspace((unsigned char) *at)) at++;
-        const char *name = at;
-        while (isalnum((unsigned char) *at) || *at == '-'
-               || *at == '_') at++;
-        size_t name_length = (size_t) (at - name);
-        if (name_length == 0 || name_length >= 32
-            || (name_length == 4 && memcmp(name, "none", 4) == 0)) {
-            return true;
+    char small[STYLE_CUSTOM_RESOLVED_CAPACITY];
+    char *resolved = style_resolve_text(parse->sheet, parse->value,
+                                        parse->value_length, small);
+    if (resolved == NULL) return true;
+    int type = LIST_STYLE_DISC, inside = -1;
+    unsigned positions = 0, types = 0, images = 0, none = 0;
+    const char *image = NULL, *mark = NULL;
+    StylePropertyParse word = *parse;
+    size_t cursor = 0, start = 0, end = 0;
+    while (style_next_top_level_token(resolved, strlen(resolved), &cursor,
+                                      &start, &end)) {
+        word.value = resolved + start;
+        word.value_length = end - start;
+        int position = position_only || shorthand
+            ? style_declared_keyword(&word, "outside|inside") : -1;
+        if (position >= 0) inside = position;
+        else if (position_only) return true;
+        if (position >= 0
+            && !style_reset_keyword(word.value, word.value_length)) {
+            positions++;
+            continue;
         }
-        const char *stored = style_store_generated_text(
-            sheet, name, name_length);
-        if (stored == NULL) return false;
-        while (isspace((unsigned char) *at)) at++;
-        int parsed_value = default_value;
-        if (*at == '+' || *at == '-' || isdigit((unsigned char) *at)) {
-            char *end = NULL;
-            long number = strtol(at, &end, 10);
-            if (end != at) {
-                if (number > INT_MAX) number = INT_MAX;
-                if (number < INT_MIN) number = INT_MIN;
-                parsed_value = (int) number;
-                at = end;
+        if (!typed || shorthand) {
+            if (style_names_image_function(word.value, word.value_length)) {
+                images++;
+                /* A gradient stays a marker without a picture. */
+                (void) style_parse_image_url(parse->sheet, word.value,
+                                             word.value_length, &image);
+                continue;
             }
+            if (image_only && style_declared_keyword(&word, "none") < 0)
+                return true;
         }
-        operations.operations[operations.count++] =
-            (StyleCounterOperation) {
-                .name = stored,
-                .value = parsed_value
-            };
+        int parsed = image_only ? LIST_STYLE_NONE
+            : style_list_style_type(&word);
+        if (parsed < 0) return true;
+        /* `none` beside a type names the image. */
+        if (parsed == LIST_STYLE_NONE) none++;
+        else types++;
+        if (types == 0 || parsed != LIST_STYLE_NONE) type = parsed;
+        if (parsed == LIST_STYLE_NAMED) {
+            mark = style_list_type_mark(parse->sheet, word.value,
+                                        word.value_length);
+            if (mark == NULL) return true;
+        }
     }
-    if (*at != '\0') {
-        while (isspace((unsigned char) *at)) at++;
-        if (*at != '\0') return true;
+    if (positions > 1u || types > 1u || images > 1u
+        || none + types + images > 1u + shorthand) return true;
+    if (shorthand || position_only) {
+        parse->style->list_style_inside = inside == 1;
+        *parse->mask_high |= S2_LIST_STYLE_POSITION;
     }
-    uint8_t id = style_store_counter_operations(sheet, &operations);
-    if (operations.count != 0 && id == 0) return false;
-    *operation_id = id;
+    if (shorthand || image_only) {
+        if (!style_set_mark(parse->sheet, parse->style, STYLE_MARK_LIST_IMAGE,
+                            image)) return false;
+        *parse->mask_high |= S2_LIST_STYLE_IMAGE;
+    }
+    if (typed) {
+        if (!style_set_mark(parse->sheet, parse->style, STYLE_MARK_LIST_TYPE,
+                            mark)) return false;
+        parse->style->list_style_type = (uint8_t) type;
+        *parse->mask |= S_LIST_STYLE;
+        *parse->inherit_mask &= ~S_LIST_STYLE;
+    }
     return true;
 }
 
-static bool style_property_counter_reset(const StylePropertyParse *parse)
+/* Whether quote marks are made at all; the pairs a page names are not kept. */
+static bool style_property_quotes(const StylePropertyParse *parse)
 {
-    if (!parse_counter_operations(
-            parse->sheet, parse->value, parse->value_length, 0,
-            &parse->style->counter_reset_id)) return false;
-    *parse->mask_high |= S2_COUNTER_RESET;
+    if (style_inherited_in_place(parse, S2_QUOTES)) return true;
+    int keyword = style_declared_keyword(parse, "auto|none");
+    if (keyword < 0
+        && memchr(parse->value, '"', parse->value_length) == NULL
+        && memchr(parse->value, '\'', parse->value_length) == NULL
+        && memchr(parse->value, '(', parse->value_length) == NULL) return true;
+    parse->style->quotes_none = keyword == 1;
+    *parse->mask_high |= S2_QUOTES;
     return true;
 }
 
-static bool style_property_counter_increment(const StylePropertyParse *parse)
+/* Keeps a counter property as "name value name value". False only when memory
+   refuses; an invalid value sets nothing. */
+static bool style_property_counters(const StylePropertyParse *parse)
 {
-    if (!parse_counter_operations(
-            parse->sheet, parse->value, parse->value_length, 1,
-            &parse->style->counter_increment_id)) return false;
-    *parse->mask_high |= S2_COUNTER_INCREMENT;
-    return true;
-}
-
-static bool style_property_counter_set(const StylePropertyParse *parse)
-{
-    if (!parse_counter_operations(
-            parse->sheet, parse->value, parse->value_length, 0,
-            &parse->style->counter_set_id)) return false;
-    *parse->mask_high |= S2_COUNTER_SET;
+    static const char spaces[] = " \t\r\n\f";
+    /* counter-set, counter-reset, counter-increment */
+    bool increment = parse->name_length == 17;
+    unsigned mark = increment ? STYLE_MARK_COUNTER_INCREMENT
+        : parse->name_length == 11 ? STYLE_MARK_COUNTER_SET
+        : STYLE_MARK_COUNTER_RESET;
+    char small[STYLE_CUSTOM_RESOLVED_CAPACITY];
+    char *at = style_resolve_text(parse->sheet, parse->value,
+                                  parse->value_length, small);
+    if (at == NULL) return true;
+    at += strspn(at, spaces);
+    const char *stored = NULL;
+    size_t length = strlen(at);
+    if (!span_case_equal(at, length, "none")
+        && !style_reset_keyword(at, length)) {
+        /* Each name may take a value of eleven characters. */
+        size_t names = 1u, written = 0;
+        for (const char *c = at; *c != '\0'; c++)
+            names += strchr(spaces, *c) != NULL;
+        size_t room = length + names * 13u + 1u;
+        char *text = style_long_value(parse->sheet, room);
+        if (text == NULL) return false;
+        while (*at != '\0') {
+            size_t name = strcspn(at, spaces);
+            if (!style_is_identifier(at, name)
+                || span_case_equal(at, name, "none")) return true;
+            const char *spelled = at;
+            at += name;
+            at += strspn(at, spaces);
+            int value = increment;
+            char *end = at;
+            long number = strtol(at, &end, 10);
+            if (end != at && (*end == '\0' || strchr(spaces, *end) != NULL)) {
+                value = number > INT_MAX ? INT_MAX
+                    : number < INT_MIN ? INT_MIN : (int) number;
+                at = end + strspn(end, spaces);
+            }
+            int wrote = snprintf(text + written, room - written, "%s%.*s %d",
+                                 written == 0 ? "" : " ", (int) name, spelled,
+                                 value);
+            if (wrote < 0 || (size_t) wrote >= room - written) return true;
+            written += (size_t) wrote;
+        }
+        if (written == 0) return true;
+        stored = style_store_generated_text(parse->sheet, text, written);
+        if (stored == NULL) return false;
+    }
+    if (!style_set_mark(parse->sheet, parse->style, mark, stored))
+        return false;
+    *parse->mask_high |= S2_COUNTER_RESET
+        << (mark - STYLE_MARK_COUNTER_RESET);
     return true;
 }

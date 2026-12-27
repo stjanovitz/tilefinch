@@ -8,6 +8,7 @@
 #include "tilefinch/style.h"
 #include "tilefinch/user_agent.h"
 #include "../src/style_internal.h"
+#include "../src/resources_internal.h"
 
 #include <stdbool.h>
 #include <stdio.h>
@@ -531,7 +532,20 @@ static void remove_stylesheet_replay(const char *directory, size_t count)
     (void) rmdir(directory);
 }
 
-static bool test_motion_source_origin_case(bool cross_origin)
+#define MOTION_ORIGIN_BODY \
+    "<p id=protected-selector>a<p id=imported-selector>b"
+static bool motion_origin_animates(PocDocument *document, Stylesheet *sheet)
+{
+    lxb_dom_node_t *root = lxb_dom_interface_node(document->html);
+    lxb_dom_node_t *own = find_element_id(root, "protected-selector");
+    lxb_dom_node_t *imported = find_element_id(root, "imported-selector");
+    return sheet->has_motion_keyframes && own != NULL && imported != NULL
+        && style_for_node(sheet, own, NULL).opacity == 128
+        && style_for_node(sheet, imported, NULL).opacity == 128;
+}
+
+/* A sheet the page may not read animates it like any other. */
+static bool test_motion_origin_case(bool cross_origin)
 {
     static const char document_url[] = "https://document.example/page";
     const char *sheet_url = cross_origin
@@ -542,12 +556,14 @@ static bool test_motion_source_origin_case(bool cross_origin)
         : "https://document.example/imported.css";
     const char *html = cross_origin
         ? "<!doctype html><link rel=stylesheet href=https://assets.example/motion.css>"
-        : "<!doctype html><link rel=stylesheet href=https://document.example/motion.css>";
+          MOTION_ORIGIN_BODY
+        : "<!doctype html><link rel=stylesheet href=https://document.example/motion.css>"
+          MOTION_ORIGIN_BODY;
     const StylesheetReplayRecord replay[] = {
         {
             .url = sheet_url,
             .body = "@import 'imported.css';"
-                    "@keyframes hidden-motion{from{opacity:0}to{opacity:1}}"
+                    "@keyframes hidden-motion{from{opacity:0}to{opacity:.5}}"
                     "#protected-selector{animation:hidden-motion .2s;color:#123456}",
             .effective_url = sheet_url,
             .request_sec_fetch_site = cross_origin ? "cross-site" : "same-origin",
@@ -560,7 +576,7 @@ static bool test_motion_source_origin_case(bool cross_origin)
         },
         {
             .url = import_url,
-            .body = "@keyframes imported-motion{from{opacity:0}to{opacity:1}}"
+            .body = "@keyframes imported-motion{from{opacity:0}to{opacity:.5}}"
                     "#imported-selector{animation:imported-motion .2s}",
             .effective_url = import_url,
             .request_sec_fetch_site = cross_origin ? "cross-site" : "same-origin",
@@ -593,22 +609,11 @@ static bool test_motion_source_origin_case(bool cross_origin)
             &resources, &stats);
     }
     ok = ok && stats.loaded == 2 && stats.imports_loaded == 1
-        && sheet.has_motion_keyframes
-        && ((sheet.motion_css_keyframes == 0) == cross_origin)
-        && ((sheet.motion_css == NULL) == cross_origin);
+        && motion_origin_animates(&document, &sheet);
     if (!ok) fprintf(stderr,
-        "motion origin cross=%d loaded=%zu failed=%zu keyframes=%d source=%s\n",
+        "motion origin cross=%d loaded=%zu failed=%zu keyframes=%d\n",
         cross_origin, stats.loaded, stats.failed,
-        sheet.has_motion_keyframes, sheet.motion_css == NULL ? "null" : "present");
-    if (cross_origin && ok) {
-        static const char inline_css[] =
-            "#inline-motion{animation:safe-motion .2s}";
-        ok = stylesheet_add_css(&sheet, inline_css, sizeof(inline_css) - 1u)
-            && sheet.motion_css != NULL
-            && strstr(sheet.motion_css, "#inline-motion") != NULL
-            && strstr(sheet.motion_css, "protected-selector") == NULL
-            && strstr(sheet.motion_css, "imported-selector") == NULL;
-    }
+        sheet.has_motion_keyframes);
     if (replaying) fetch_trace_end();
     stylesheet_destroy(&sheet);
     memset(&stats, 0, sizeof(stats));
@@ -620,10 +625,7 @@ static bool test_motion_source_origin_case(bool cross_origin)
                 &resources, &stats)
             && stats.retained_body_hits == 2
             && stats.imports_loaded == 1
-            && ((sheet.motion_css_keyframes == 0) == cross_origin)
-            && ((sheet.motion_css == NULL) == cross_origin);
-        if (ok && !cross_origin)
-            ok = strstr(sheet.motion_css, "imported-selector") != NULL;
+            && motion_origin_animates(&document, &sheet);
     }
     stylesheet_document_resources_destroy(&resources);
     stylesheet_destroy(&sheet);
@@ -632,6 +634,68 @@ static bool test_motion_source_origin_case(bool cross_origin)
     if (installed) clean = budget_uninstall_lexbor(&budget) && clean;
     if (written) remove_stylesheet_replay(directory, 2);
     return ok && clean;
+}
+
+/* A sheet served as another type is not applied, except from the page's own
+   origin in quirks mode; an empty address asks for nothing. */
+static bool test_sheet_type_and_empty_address_case(bool quirks)
+{
+    static const char document_url[] = "https://document.example/page";
+    static const char sheet_url[] = "https://document.example/site.css";
+    static const char standards_html[] =
+        "<!doctype html><link rel=stylesheet href=''>"
+        "<link rel=stylesheet href=site.css>";
+    const char *html = quirks ? standards_html + 15 : standards_html;
+    const StylesheetReplayRecord replay = {
+        .url = sheet_url, .body = "#wrong-type{color:#123456}",
+        .effective_url = sheet_url, .content_type = "text/html",
+        .request_sec_fetch_site = "same-origin",
+        .request_credential_origin = document_url,
+        .request_initiator_url = document_url,
+        .request_referrer_source = document_url,
+        .request_referrer_policy = "no-referrer", .status = 200
+    };
+    char directory[128] = {0};
+    bool written = write_stylesheet_replay(directory, &replay, 1);
+    Budget budget;
+    budget_init(&budget, 8u * MIB);
+    bool installed = budget_install_lexbor(&budget);
+    PocDocument document = {0};
+    Stylesheet sheet = {0};
+    StylesheetDocumentResources resources = {0};
+    ExternalStylesheetStats stats = {0};
+    bool replaying = false;
+    bool ok = written && installed
+        && document_parse(&document, &budget, html, strlen(html), 17)
+        && stylesheet_build(&sheet, &budget, &document, 480);
+    size_t rules = sheet.count;
+    if (ok) {
+        char error[256] = {0};
+        replaying = fetch_trace_replay_begin(directory, error, sizeof(error));
+        ok = replaying && stylesheets_load_external_tracked_with_context(
+            &document, &sheet, &budget, document_url, document_url,
+            "no-referrer", 4, 4096, 4096, 1000, NULL, NULL,
+            &resources, &stats);
+    }
+    ok = ok && stats.attempted == 1 && stats.loaded == (quirks ? 1u : 0u)
+        && sheet.count == rules + (quirks ? 1u : 0u);
+    if (!ok) fprintf(stderr,
+        "sheet type quirks=%d attempted=%zu loaded=%zu rules=%zu/%zu\n",
+        quirks, stats.attempted, stats.loaded, rules, sheet.count);
+    if (replaying) fetch_trace_end();
+    stylesheet_document_resources_destroy(&resources);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    bool clean = budget.current == 0;
+    if (installed) clean = budget_uninstall_lexbor(&budget) && clean;
+    if (written) remove_stylesheet_replay(directory, 1);
+    return ok && clean;
+}
+
+static bool test_sheet_type_and_empty_address(void)
+{
+    return test_sheet_type_and_empty_address_case(false)
+        && test_sheet_type_and_empty_address_case(true);
 }
 
 static bool test_integrity_rechecks_cross_origin_redirect(void)
@@ -926,7 +990,11 @@ static bool test_inline_import_precedes_its_local_rules(void)
         "https://document.example/article/imported.css";
     static const char html[] =
         "<!doctype html><style>"
-        "@import 'imported.css';"
+        /* A stray at sign can precede the real, mixed-case import. */
+        "/* Styles by editor@example.test. This preamble is long enough "
+        "to exercise import discovery on a sheet with sparse at signs. "
+        "The local rule should override the imported one. */"
+        "@ImPoRt 'imported.css';"
         ".target{color:#003300}"
         "</style><body><div id=target class=target>ordered</div></body>";
     static const StylesheetReplayRecord replay[] = {{
@@ -1202,11 +1270,8 @@ static bool test_absent_response_policy_uses_default_for_import(void)
     return ok && clean;
 }
 
-static bool test_stale_304_merges_response_policy(void)
+static bool stale_304_case(const char *html)
 {
-    static const char html[] =
-        "<!doctype html><link rel=stylesheet "
-        "href='https://document.example/site.css'><body>304</body>";
     static const char document_url[] = "https://document.example/page";
     static const char stylesheet_url[] =
         "https://document.example/site.css";
@@ -1288,7 +1353,7 @@ static bool test_stale_304_merges_response_policy(void)
         && browser_session_cache_set_resource_response_provenance(
             &session, stylesheet_url, &cached_context, stylesheet_url,
             "origin")
-        && document_parse(&document, &budget, html, sizeof(html) - 1u, 17)
+        && document_parse(&document, &budget, html, strlen(html), 17)
         && stylesheet_build(&first, &budget, &document, 480);
     browser_shared_body_release(cached_body);
     if (ok) {
@@ -1334,6 +1399,28 @@ static bool test_stale_304_merges_response_policy(void)
     if (replay_written) remove_stylesheet_replay(
         replay_directory, sizeof(replay) / sizeof(replay[0]));
     return ok && clean;
+}
+
+static bool test_stale_304_merges_response_policy(void)
+{
+    return stale_304_case("<!doctype html><link rel=stylesheet "
+                          "href='https://document.example/site.css'><body>304</body>")
+        && stale_304_case("<!doctype html><style>@import 'site.css';</style>"
+                          "<body>304</body>");
+}
+
+static bool test_image_admission_matches_loader_cap(void)
+{
+    Budget budget;
+    budget_init(&budget, 32u * MIB);
+    ImageResources images = {.budget = &budget};
+    images.stats.count_exempt = 3;
+    images.stats.attempted = image_attempt_limit(&budget) + 2;
+    if (images_admission_scarce(&images, SIZE_MAX, SIZE_MAX, SIZE_MAX)) return false;
+    images.stats.attempted++;
+    if (!images_admission_scarce(&images, SIZE_MAX, SIZE_MAX, SIZE_MAX)) return false;
+    budget_init(&budget, 128u * MIB);
+    return !images_admission_scarce(&images, SIZE_MAX, SIZE_MAX, SIZE_MAX);
 }
 
 static bool test_unknown_cache_provenance_is_bypassed(void)
@@ -2876,6 +2963,35 @@ static bool add_shared_surface(ImageResources *images, Budget *budget,
     return true;
 }
 
+/* A pixel-only alias must inherit the lease, not just the free bit. */
+static bool test_refresh_pixel_lease(void)
+{
+    Budget budget;
+    budget_init(&budget, MIB);
+    ImageResources images = {.budget = &budget};
+    if (!images_reserve_capacity(&images, &budget, 2u)) return false;
+    lxb_dom_node_t owner = {0}, alias = {0};
+    bool ok = true;
+    for (unsigned i = 0; i < 2 && ok; ++i) {
+        if (!add_shared_surface(&images, &budget, 0, i == 0)) return false;
+        images.count = 2;
+        images.items[i].node = &owner;
+        images.items[1 - i].node = &alias;
+        BrowserSharedBody *body = images.items[i].pixel_body;
+        lxb_dom_node_t *removed = &owner;
+        images_discard_nodes(&images, &removed, 1, 0);
+        ok = images.count == 1 && images.items[0].owns_pixels
+            && images.items[0].pixel_body == body && body->references == 1
+            && images.stats.decoded_bytes == 16;
+        if (!ok && images.count == 1) images.items[0].pixel_body = body;
+        removed = &alias;
+        images_discard_nodes(&images, &removed, 1, 0);
+        ok = ok && !images.count && !images.stats.decoded_bytes;
+    }
+    images_destroy(&images);
+    return ok && budget.current == 0;
+}
+
 /* Neither entry of a shared surface frees it alone, and none is needed for
    slots here: the surface goes whole, as far away as its nearest entry, and
    stays while anything must keep showing it. */
@@ -3043,19 +3159,19 @@ static bool test_css_paint_layers_keep_distinct_resources(void)
         : style_for_node(&stylesheet, node, NULL);
     const StylePaintStack *paint = stylesheet_paint_stack(
         &stylesheet, computed_style_paint_stack_id(&style));
-    ok = ok && paint != NULL && paint->background_count == 2
-        && paint->mask_count == 2 && images.count == 4
+    ok = ok && paint != NULL && paint->backgrounds.count == 2
+        && paint->masks.count == 2 && images.count == 4
         && images.stats.backgrounds_loaded == 2
         && images.stats.masks_loaded == 2;
     if (ok) {
         const ImageResource *bg0 = images_find_background_source(
-            &images, node, paint->backgrounds[0].image, PSEUDO_NONE);
+            &images, node, style_paint_layer(&paint->backgrounds, 0)->image, PSEUDO_NONE);
         const ImageResource *bg1 = images_find_background_source(
-            &images, node, paint->backgrounds[1].image, PSEUDO_NONE);
+            &images, node, style_paint_layer(&paint->backgrounds, 1)->image, PSEUDO_NONE);
         const ImageResource *mask0 = images_find_mask_source(
-            &images, node, paint->masks[0].image, PSEUDO_NONE);
+            &images, node, style_paint_layer(&paint->masks, 0)->image, PSEUDO_NONE);
         const ImageResource *mask1 = images_find_mask_source(
-            &images, node, paint->masks[1].image, PSEUDO_NONE);
+            &images, node, style_paint_layer(&paint->masks, 1)->image, PSEUDO_NONE);
         ok = bg0 != NULL && bg1 != NULL && mask0 != NULL && mask1 != NULL
             && bg0 != bg1 && mask0 != mask1
             && bg0->source_width == 1 && bg1->source_width == 2
@@ -3067,8 +3183,8 @@ static bool test_css_paint_layers_keep_distinct_resources(void)
                 "loaded=%zu backgrounds=%zu masks=%zu failed=%zu "
                 "unsupported=%zu\n",
                 (void *) paint,
-                paint == NULL ? 0u : (unsigned) paint->background_count,
-                paint == NULL ? 0u : (unsigned) paint->mask_count,
+                paint == NULL ? 0u : (unsigned) paint->backgrounds.count,
+                paint == NULL ? 0u : (unsigned) paint->masks.count,
                 images.count, images.stats.loaded,
                 images.stats.backgrounds_loaded, images.stats.masks_loaded,
                 images.stats.failed, images.stats.unsupported);
@@ -4641,27 +4757,80 @@ static bool test_dynamic_selector_census_is_bounded_and_retained(void)
         lxb_dom_interface_node(document.html), "late") : NULL;
     size_t owned = budget.current;
     okay = okay && root != NULL
-        && !stylesheet_document_resources_note_dynamic_tokens(&resources, root);
+        && !stylesheet_document_resources_note_dynamic_tokens(&resources, root, true);
     resources.sampled_large_source = true;
     okay = okay && stylesheet_document_resources_note_dynamic_tokens(
-        &resources, root)
+        &resources, root, true)
         && resources.dynamic_selector_resamples == 1u
-        && !stylesheet_document_resources_note_dynamic_tokens(&resources, root)
+        && !stylesheet_document_resources_note_dynamic_tokens(&resources, root, true)
         && budget.current == owned;
     for (unsigned i = 1; okay && i < 8u; i++) {
         memset(resources.sampled_selector_tokens, 0,
                sizeof(resources.sampled_selector_tokens));
-        okay = stylesheet_document_resources_note_dynamic_tokens(&resources, root)
+        okay = stylesheet_document_resources_note_dynamic_tokens(&resources, root, true)
             && resources.dynamic_selector_resamples == i + 1u;
     }
     memset(resources.sampled_selector_tokens, 0,
            sizeof(resources.sampled_selector_tokens));
     okay = okay && !stylesheet_document_resources_note_dynamic_tokens(
-        &resources, root) && budget.current == owned;
+        &resources, root, true) && budget.current == owned;
     StylesheetDocumentResources copy = {0};
     okay = okay && stylesheet_document_resources_copy_for_rebuild(&copy, &resources)
         && copy.sampled_large_source && copy.dynamic_selector_resamples == 8u;
     stylesheet_document_resources_destroy(&copy);
+    document_destroy(&document);
+    okay = okay && budget.current == 0u;
+    if (installed) okay = budget_uninstall_lexbor(&budget) && okay;
+    return okay;
+}
+
+/* A utility sheet leaves out rules for thousands of classes. A class none of
+   them names must not have it read again. */
+static bool test_left_out_filter_tells_classes_apart(void)
+{
+    Budget budget;
+    budget_init(&budget, 4u * MIB);
+    bool installed = budget_install_lexbor(&budget);
+    PocDocument document = {0};
+    static StylesheetDocumentResources resources;
+    memset(&resources, 0, sizeof(resources));
+    char html[4096];
+    int used = snprintf(html, sizeof(html), "<!doctype html><body>"
+                        "<i id=known class=utility-77></i><p id=new>");
+    for (int i = 0; i < 100; i++)
+        used += snprintf(html + used, sizeof(html) - (size_t) used,
+                         "<b class=bait-%d></b>", i);
+    bool okay = installed && document_parse(&document, &budget, html,
+                                            (size_t) used, 17);
+    /* Filled as the rule parser fills it. */
+    uint32_t *dropped = resources.dropped_large_source_tokens;
+    size_t bits = sizeof(resources.dropped_large_source_tokens) * 8u;
+    for (int i = 0; okay && i < 2500; i++) {
+        char token[32];
+        int length = snprintf(token, sizeof(token), "utility-%d", i);
+        uint32_t hash = UINT32_C(2166136261) ^ '.';
+        for (int c = 0; c < length; c++)
+            hash = (hash ^ (unsigned char) token[c]) * UINT32_C(16777619);
+        uint32_t turned = ((hash << 13) | (hash >> 19)) ^ UINT32_C(0x9e3779b9);
+        dropped[(hash & (bits - 1u)) / 32u] |= UINT32_C(1) << (hash & 31u);
+        dropped[(turned & (bits - 1u)) / 32u] |= UINT32_C(1) << (turned & 31u);
+    }
+    resources.sampled_large_source = true;
+    resources.dropped_large_source_tracked = true;
+    unsigned wrong = 0;
+    lxb_dom_node_t *fresh = okay ? find_element_id(
+        lxb_dom_interface_node(document.html), "new") : NULL;
+    for (lxb_dom_node_t *node = fresh == NULL ? NULL : fresh->first_child;
+         node != NULL; node = node->next) {
+        wrong += stylesheet_document_resources_note_dynamic_tokens(
+            &resources, node, false);
+        resources.dynamic_selector_resamples = 0;
+    }
+    okay = okay && fresh != NULL && wrong < 20u
+        && stylesheet_document_resources_note_dynamic_tokens(
+               &resources, find_element_id(
+                   lxb_dom_interface_node(document.html), "known"), false);
+    if (!okay) fprintf(stderr, "left-out filter: %u of 100 wrong\n", wrong);
     document_destroy(&document);
     okay = okay && budget.current == 0u;
     if (installed) okay = budget_uninstall_lexbor(&budget) && okay;
@@ -4711,9 +4880,10 @@ static bool test_dynamic_selector_sample_counts_nodes(void)
     lxb_dom_node_t *near_list = okay ? find_element_id(
         lxb_dom_interface_node(near_document.html), "list") : NULL;
     okay = okay && far_list != NULL && near_list != NULL
-        && stylesheet_document_resources_note_dynamic_tokens(&far, far_list)
         && stylesheet_document_resources_note_dynamic_tokens(
-            &near, near_list);
+            &far, far_list, true)
+        && stylesheet_document_resources_note_dynamic_tokens(
+            &near, near_list, true);
     /* The late class sets bits in the near sample; the far sample, which
        stopped before it, must lack at least one of them. */
     bool far_missed = false;
@@ -4994,7 +5164,7 @@ static bool test_large_sheet_admitted_by_memory(void)
                 && style_for_node(&stylesheet, target, NULL).display
                     != DISPLAY_NONE
                 && stylesheet_document_resources_note_dynamic_tokens(
-                    &resources, target)
+                    &resources, target, true)
                 && stylesheet_document_resources_copy_for_rebuild(
                     &retained, &resources)
                 && stylesheet_build(&next, &budget, &document, 480)
@@ -5131,7 +5301,7 @@ static bool large_sheet_priority_case(
     bool styled = target != NULL
         && style_for_node(&stylesheet, target, NULL).color == 0x0a0b0c;
     bool reset = target != NULL
-        && style_for_node(&stylesheet, target, NULL).word_spacing == 3;
+        && style_for_node(&stylesheet, target, NULL).word_spacing == 3 * 64;
     ok = ok && styled == expect_styled && reset && stats.loaded == 1u;
     if (replaying) fetch_trace_end();
     stylesheet_document_resources_destroy(&resources);
@@ -6113,6 +6283,23 @@ static bool test_compressed_stylesheet_replaced_by_same_length_cache_entry(void)
         && resources.items[0].body == NULL
         && resources.items[0].compressed_body != NULL;
 
+    /* A replay decodes only a temporary lease. Keep the compressed source
+       for the next rebuild instead of pinning both representations. */
+    if (ok) {
+        const BrowserSharedBody *source = resources.items[0].compressed_body;
+        size_t hits = resources.retained_body_hits;
+        stylesheet_destroy(&sheet1);
+        memset(&stats, 0, sizeof(stats));
+        ok = stylesheet_build(&sheet1, &budget, &doc1, 480)
+            && stylesheets_load_external_tracked_with_context(
+                &doc1, &sheet1, &budget, doc_url, doc_url,
+                "strict-origin-when-cross-origin", 4, 8192, 8192, 1000, NULL,
+                &session, &resources, &stats)
+            && resources.retained_body_hits == hits + 1u
+            && resources.items[0].compressed_body == source
+            && resources.items[0].body == NULL;
+    }
+
     /* Seed the HTTP session cache for the same URL (CORS use-credentials) with
        css_b, which has the EXACT SAME byte length as css_a. */
     memset(&stats, 0, sizeof(stats));
@@ -6256,6 +6443,20 @@ static bool test_data_url_stylesheets(void)
     return ok && clean;
 }
 
+static bool test_resource_admission(void)
+{
+    return resource_timeout_ms(100.0, 50.25, 100) == 49
+        && resource_timeout_ms(100.0, 99.75, 100) == 1
+        && resource_timeout_ms(100.0, 100.0, 100) == 0
+        && resource_timeout_ms(100.0, 101.0, 100) == 0
+        && resource_timeout_ms(100.0, 10.0, 20) == 20
+        && resource_timeout_ms((double)LONG_MAX, 0, LONG_MAX) == LONG_MAX
+        && resource_room(1024, 100, 500) == 424
+        && resource_room(1024, 100, 924) == 0
+        && resource_room(1024, 1025, 0) == 0
+        && resource_room(SIZE_MAX, SIZE_MAX - 5, 6) == 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--lease-owners-only") == 0)
@@ -6280,6 +6481,7 @@ int main(int argc, char **argv)
         return 1;                                                            \
     }                                                                        \
 } while (0)
+    RUN_TEST(test_resource_admission);
     RUN_TEST(test_data_url_stylesheets);
     RUN_TEST(test_nonmatching_media_settles_without_applying);
     RUN_TEST(test_sliced_parse_matches_whole_parse);
@@ -6296,9 +6498,10 @@ int main(int argc, char **argv)
     RUN_TEST(test_integrity_mismatch_rejects_stylesheet);
     RUN_TEST(test_integrity_is_scoped_to_each_link_element);
     RUN_TEST(test_integrity_rechecks_cross_origin_redirect);
-    if (!test_motion_source_origin_case(true)
-        || !test_motion_source_origin_case(false)) {
-        fprintf(stderr, "stylesheet resource test failed: motion source origin\n");
+    RUN_TEST(test_sheet_type_and_empty_address);
+    if (!test_motion_origin_case(true)
+        || !test_motion_origin_case(false)) {
+        fprintf(stderr, "stylesheet resource test failed: motion origin\n");
         return 1;
     }
     RUN_TEST(test_matching_duplicate_promotes_queued_response);
@@ -6310,6 +6513,7 @@ int main(int argc, char **argv)
     RUN_TEST(test_redirected_stylesheet_base_survives_retention);
     RUN_TEST(test_absent_response_policy_uses_default_for_import);
     RUN_TEST(test_stale_304_merges_response_policy);
+    RUN_TEST(test_image_admission_matches_loader_cap);
     RUN_TEST(test_unknown_cache_provenance_is_bypassed);
     RUN_TEST(test_css_images_keep_declaring_source_context);
     RUN_TEST(test_css_data_svg_mask_uses_bounded_image_pipeline);
@@ -6342,6 +6546,7 @@ int main(int argc, char **argv)
     RUN_TEST(test_uncacheable_retained_css_skips_ir_capture);
     RUN_TEST(test_complete_selector_census_reopens_retained_sources_once);
     RUN_TEST(test_dynamic_selector_census_is_bounded_and_retained);
+    RUN_TEST(test_left_out_filter_tells_classes_apart);
     RUN_TEST(test_complete_rules_prefix_scanner);
     RUN_TEST(test_truncated_sheet_applies_only_complete_rules);
     RUN_TEST(test_large_sheet_admitted_by_memory);
@@ -6351,6 +6556,7 @@ int main(int argc, char **argv)
     RUN_TEST(test_evicting_one_of_two_lease_owners);
     RUN_TEST(test_evicting_owner_of_a_fetched_response);
     RUN_TEST(test_evicted_markup_follows_its_own_alias);
+    RUN_TEST(test_refresh_pixel_lease);
     RUN_TEST(test_eviction_takes_whole_surfaces);
     RUN_TEST(test_eviction_counts_leases_and_retained_markup);
     RUN_TEST(test_replacing_one_of_two_lease_owners);

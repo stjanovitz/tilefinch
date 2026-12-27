@@ -1,4 +1,5 @@
 #include "tilefinch/tls_session_store.h"
+#include "store_binary.h"
 #include "tilefinch/platform.h"
 
 #include <errno.h>
@@ -41,43 +42,6 @@ struct TlsSessionStore {
 
 _Static_assert(sizeof(TlsSessionStore) <= TLS_SESSION_STORE_STORAGE_BYTES,
                "TLS session store exceeds its fixed storage reservation");
-
-static uint32_t hash_update(uint32_t hash, const void *data, size_t length)
-{
-    const unsigned char *bytes = data;
-    for (size_t i = 0; i < length; i++) {
-        hash = (hash ^ bytes[i]) * UINT32_C(16777619);
-    }
-    return hash;
-}
-
-static void put_u32(unsigned char output[4], uint32_t value)
-{
-    output[0] = (unsigned char) value;
-    output[1] = (unsigned char) (value >> 8);
-    output[2] = (unsigned char) (value >> 16);
-    output[3] = (unsigned char) (value >> 24);
-}
-
-static void put_u64(unsigned char output[8], uint64_t value)
-{
-    put_u32(output, (uint32_t) value);
-    put_u32(output + 4, (uint32_t) (value >> 32));
-}
-
-static uint32_t get_u32(const unsigned char input[4])
-{
-    return (uint32_t) input[0]
-        | (uint32_t) input[1] << 8
-        | (uint32_t) input[2] << 16
-        | (uint32_t) input[3] << 24;
-}
-
-static uint64_t get_u64(const unsigned char input[8])
-{
-    return (uint64_t) get_u32(input)
-        | (uint64_t) get_u32(input + 4) << 32;
-}
 
 TlsSessionStore *tls_session_store_create(void)
 {
@@ -372,20 +336,20 @@ static void emit_bytes(FILE *file, uint32_t *hash, const void *data,
         *ok = 0;
         return;
     }
-    *hash = hash_update(*hash, data, length);
+    *hash = store_hash_update(*hash, data, length);
 }
 
 static void emit_u32(FILE *file, uint32_t *hash, uint32_t value, int *ok)
 {
     unsigned char encoded[4];
-    put_u32(encoded, value);
+    store_put_u32(encoded, value);
     emit_bytes(file, hash, encoded, sizeof(encoded), ok);
 }
 
 static void emit_u64(FILE *file, uint32_t *hash, uint64_t value, int *ok)
 {
     unsigned char encoded[8];
-    put_u64(encoded, value);
+    store_put_u64(encoded, value);
     emit_bytes(file, hash, encoded, sizeof(encoded), ok);
 }
 
@@ -432,12 +396,12 @@ int tls_session_store_save(const TlsSessionStore *store, const char *path,
     unsigned char header[TLS_STORE_HEADER_BYTES];
     memset(header, 0, sizeof(header));
     memcpy(header, tls_store_magic, sizeof(tls_store_magic));
-    put_u32(header + 8, TLS_STORE_VERSION);
-    put_u32(header + 12, TLS_STORE_HEADER_BYTES);
-    put_u32(header + 16, crypto_pin);
-    put_u32(header + 20, (uint32_t) entry_count);
-    put_u32(header + 24, (uint32_t) payload_bytes);
-    put_u32(header + 28, hash);
+    store_put_u32(header + 8, TLS_STORE_VERSION);
+    store_put_u32(header + 12, TLS_STORE_HEADER_BYTES);
+    store_put_u32(header + 16, crypto_pin);
+    store_put_u32(header + 20, (uint32_t) entry_count);
+    store_put_u32(header + 24, (uint32_t) payload_bytes);
+    store_put_u32(header + 28, hash);
 
     FILE *file = fopen(temporary, "wb");
     if (file == NULL) return -1;
@@ -462,7 +426,7 @@ static int read_hashed(FILE *file, void *output, size_t length,
         return 0;
     }
     *remaining -= length;
-    *hash = hash_update(*hash, output, length);
+    *hash = store_hash_update(*hash, output, length);
     return 1;
 }
 
@@ -475,15 +439,15 @@ static int load_one(TlsSessionStore *store, const char *path,
     unsigned char header[TLS_STORE_HEADER_BYTES];
     if (fread(header, 1, sizeof(header), file) != sizeof(header)
         || memcmp(header, tls_store_magic, sizeof(tls_store_magic)) != 0
-        || get_u32(header + 8) != TLS_STORE_VERSION
-        || get_u32(header + 12) != TLS_STORE_HEADER_BYTES
-        || get_u32(header + 16) != crypto_pin) {
+        || store_get_u32(header + 8) != TLS_STORE_VERSION
+        || store_get_u32(header + 12) != TLS_STORE_HEADER_BYTES
+        || store_get_u32(header + 16) != crypto_pin) {
         fclose(file);
         return 0;
     }
-    uint32_t entry_count = get_u32(header + 20);
-    uint32_t payload_bytes = get_u32(header + 24);
-    uint32_t expected_hash = get_u32(header + 28);
+    uint32_t entry_count = store_get_u32(header + 20);
+    uint32_t payload_bytes = store_get_u32(header + 24);
+    uint32_t expected_hash = store_get_u32(header + 28);
     if (entry_count > TLS_SESSION_STORE_MAX_ENTRIES
         || payload_bytes
                > TLS_SESSION_STORE_MAX_FILE_BYTES - TLS_STORE_HEADER_BYTES) {
@@ -502,7 +466,7 @@ static int load_one(TlsSessionStore *store, const char *path,
             ok = 0;
             break;
         }
-        uint32_t key_length = get_u32(encoded);
+        uint32_t key_length = store_get_u32(encoded);
         if (key_length == 0 || key_length > TLS_SESSION_STORE_MAX_KEY_BYTES
             || !read_hashed(file, key, key_length, &remaining, &hash)) {
             ok = 0;
@@ -514,7 +478,7 @@ static int load_one(TlsSessionStore *store, const char *path,
             ok = 0;
             break;
         }
-        uint32_t blob_length = get_u32(encoded);
+        uint32_t blob_length = store_get_u32(encoded);
         if (blob_length == 0
             || blob_length > TLS_SESSION_STORE_MAX_ENTRY_BYTES
             || !read_hashed(file, blob, blob_length, &remaining, &hash)
@@ -522,17 +486,17 @@ static int load_one(TlsSessionStore *store, const char *path,
             ok = 0;
             break;
         }
-        int64_t valid_until = (int64_t) get_u64(encoded);
+        int64_t valid_until = (int64_t) store_get_u64(encoded);
         if (!read_hashed(file, encoded, 4u, &remaining, &hash)) {
             ok = 0;
             break;
         }
-        int32_t ietf_tls_id = (int32_t) get_u32(encoded);
+        int32_t ietf_tls_id = (int32_t) store_get_u32(encoded);
         if (!read_hashed(file, encoded, 8u, &remaining, &hash)) {
             ok = 0;
             break;
         }
-        uint64_t last_use = get_u64(encoded);
+        uint64_t last_use = store_get_u64(encoded);
         (void) tls_session_store_add(store, key, blob, blob_length,
                                      valid_until, ietf_tls_id, now, last_use);
     }

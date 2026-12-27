@@ -60,6 +60,7 @@ struct PspLoop {
     /* The previous iteration presented a focus move over a live canvas
        and skipped the page's animation callbacks. */
     bool focus_runtime_deferred;
+    uint64_t focus_burst_until_us;
     /* The frame's wait found a page task already runnable and yielded
        instead of waiting for vblank. */
     bool page_task_yield;

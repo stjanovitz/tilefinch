@@ -46,6 +46,15 @@ builds, at every consume, wherever a reader walks a journal, and wherever one
 skips it. `tilefinch-mutation-facts-tests` runs the web runtime tests under
 it, so a reader or writer that breaks a fact fails the suite.
 
+`:hover` and `:active` are marker attributes too, on the element under the
+pointer and all that hold it (`navigation_set_pointer_state` in
+`src/navigation/navigation_pointer.c`). Only one element of the part a chain
+gains, and one of the part it loses, is journaled: the topmost whose state a
+kept rule asks (`stylesheet_pointer_state_selects`), as everything such a rule
+can change is inside or after it. When no rule asks, the markers are written
+without a record and nothing is laid out. When they are written, and which
+rules are kept, is in [Input](../libtilefinch/INPUT.md#hover-and-active).
+
 A reader that depends on the records being everything that changed asks one
 question, `script_mutations_trust`, instead of choosing among the journal's
 doubt flags itself. `SCRIPT_MUTATIONS_COMPLETE`: every change has a record

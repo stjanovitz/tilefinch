@@ -1067,7 +1067,7 @@ static void test_pbkdf2_full_task_table(void)
         runtime,
         "globalThis.order=[];pocSummary='pending';let n=0,id;"
         "const ids=[setInterval(()=>n++,1)];"
-        "while((id=setTimeout(()=>{},1e9)))ids.push(id);"
+        "const idle=()=>{};while((id=setTimeout(idle,1e9)))ids.push(id);"
         "document.body.addEventListener('click',()=>order.push('input'));"
         "const e=new TextEncoder(),hex=b=>[...new Uint8Array(b)].map(v=>"
         "v.toString(16).padStart(2,'0')).join('');"
@@ -1078,14 +1078,14 @@ static void test_pbkdf2_full_task_table(void)
         "if(!order.includes('derived'))order.push('derived',n?'ticked':"
         "'unticked');return hex(b)}));return Promise.all(all)}).then(h=>{"
         "for(const i of ids)clearTimeout(i);pocSummary=order.join()+':'+"
-        "ids.length+':'+h.join()},e=>pocSummary='ERR-'+e.name)",
+        "(ids.length>1024)+':'+h.join()},e=>pocSummary='ERR-'+e.name)",
         "pbkdf2-full-table", &result);
     CHECK(ok);
     CHECK(ok && script_runtime_dispatch(runtime, "body", "click", &result));
     for (size_t turn = 0; ok && turn < 4096
          && strcmp(result.summary, "pending") == 0; turn++)
         ok = script_runtime_advance(runtime, 1, 16, &result);
-    const char *wanted = "input,derived,ticked:128:"
+    const char *wanted = "input,derived,ticked:true:"
                          "2aee1190515007f7854df247fd2863ec,"
                          "46ba568d1dbf8884b1eed87d3eb522bc,"
                          "38122b7c5a00d1685ec417063ca5532f,"
@@ -1108,8 +1108,8 @@ static void test_pbkdf2_full_task_table(void)
            passed && drained ? "PASS" : "FAIL");
 }
 
-/* With the browser's reserved slots taken too, a derivation that needs
-   another slice rejects with an OperationError rather than finishing in
+/* If the browser's own task is refused, a derivation that needs another
+   slice rejects with an OperationError rather than finishing in
    the call, and leaves no task behind. */
 static void test_pbkdf2_slot_refused(void)
 {
@@ -1123,8 +1123,7 @@ static void test_pbkdf2_slot_refused(void)
     bool ok = runtime != NULL && script_runtime_evaluate_diagnostic(
         runtime,
         "pocSummary='pending';const ids=[],timers=__tilefinchTestDomShared;"
-        "let id;while((id=setTimeout(()=>{},1e9)))ids.push(id);"
-        "while((id=timers.scheduleReservedTask(()=>{},1e9)))ids.push(id);"
+        "timers.scheduleReservedTask=()=>0;"
         "const e=new TextEncoder(),done=r=>{for(const i of ids)"
         "timers.cancelTimer(i);pocSummary=r};"
         "crypto.subtle.importKey('raw',e.encode('password'),'PBKDF2',false,"

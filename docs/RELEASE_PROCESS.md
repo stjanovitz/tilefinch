@@ -185,6 +185,53 @@ The version in `CMakeLists.txt` (`project(psp_browser_tilefinch VERSION …)`)
 must be bumped and committed in the same way; the script cross-checks it
 against the version argument.
 
+### Scheduling and measuring verification
+
+The cut and local update scripts use the [shared compute pool](DEVELOPMENT.md#sharing-a-host-between-worktrees)
+at `$HOME/.tilefinch-compute` (eight jobs, 8192 MiB). Set
+`TILEFINCH_RELEASE_POOL` (absolute path), `TILEFINCH_RELEASE_CPUS` and
+`TILEFINCH_RELEASE_MIB` to match other participants. Set `PSP_BROWSER_JOBS`
+to a smaller positive number for a smaller build reservation; the reserved
+memory scales proportionally. This is admission control, not an OS limit.
+The host suite, standalone fidelity check, update journey and profile-training
+command below take the entire pool, including when using fewer workers.
+Unrelated processes are not controlled. Do not wrap a scheduled script in
+another pool reservation or share a build directory between jobs.
+
+Keep stderr with the private verification log. Each `release-stage` JSON
+line reports the label, exit status, queue wait, wall time after admission,
+child CPU seconds and OS-reported maximum child RSS in KiB (not simultaneous
+memory across the process tree). Stage metrics exclude command arguments and
+are not verification receipts. A failed stage still stops the cut.
+
+For fresh configurations, scheduled commands default to a private source
+archive cache in `third_party/cache/archives`. To share across trusted local
+worktrees, export `TILEFINCH_ARCHIVE_CACHE` as an absolute, user-only path
+outside the build trees. Use `-DTILEFINCH_ARCHIVE_CACHE=` to disable it in
+an existing CMake tree. FetchContent checks each pinned SHA-256 before
+extracting a download into a fresh tree. A per-digest lock covers download
+and extraction. Source overrides, transport pins and Git checkouts remain
+separate. Never share extracted sources, patched trees or generated files.
+Keep the independent public-source rebuild independent of release caches.
+
+Before starting a cut in a new maintainer checkout, configure the optional
+host suites explicitly. A fresh release preset alone does not enable them:
+
+```sh
+python3 scripts/release_stage.py host-config cmake --preset release \
+    -DTILEFINCH_ENABLE_PRIVATE_TESTS=ON -DPSP_BROWSER_USE_BELLARD_QUICKJS=ON \
+    -DTILEFINCH_BUILD_EMBED_API=ON -DTILEFINCH_BUILD_SDL_FRONTEND=ON \
+    -DPSP_BROWSER_BUILD_HOST_MEDIA_LAB=ON \
+    -DTILEFINCH_UPDATE_ROOT_V1=/offline-export/root-v1.tfur
+ctest --test-dir build-preset-release -N
+```
+
+Compare registered names against the last verified release. Resolve missing
+dependencies and check that the browser fixtures can find Playwright before
+running the full suite. Use the same public trust root as the updater-enabled
+cut; the [proof test](#rehearsing-the-signing-ceremony) also needs the signed
+fixtures. Listing tests does not execute or replace any gate.
+
 ## Step 2 — train the JavaScript engine profile
 
 Release builds of the JavaScript engine use profile feedback (PGO); daily
@@ -195,13 +242,15 @@ release commit, after the changelog commit, in the checkout that cuts the
 release:
 
 ```sh
-cmake --preset psp -B build-pgo-gen -DTILEFINCH_ALLOW_BUILD_DIR=ON \
+python3 scripts/release_stage.py training-config cmake --preset psp \
+    -B build-pgo-gen -DTILEFINCH_ALLOW_BUILD_DIR=ON \
     -DTILEFINCH_PSP_VALIDATION_LOG=ON -DPSP_BROWSER_QUICKJS_PGO_GENERATE=ON \
     -DPSP_BROWSER_EXECUTION_CENSUS=OFF \
     -DPSP_BROWSER_ENABLE_PSP_VOICE=OFF \
     -DPSP_BROWSER_PSP_TEXT_LIMIT_OVERRIDE=9000000
-cmake --build build-pgo-gen --target psp-browser-script
-scripts/train-quickjs-pgo.sh build-pgo-gen build-pgo-profile perf/traces
+python3 scripts/release_stage.py training-build cmake --build build-pgo-gen --target psp-browser-script
+python3 scripts/release_stage.py profile-training scripts/train-quickjs-pgo.sh \
+    build-pgo-gen build-pgo-profile perf/traces
 ```
 
 Training replays the chatgpt-ask journey under PPSSPP (about two minutes;
@@ -271,7 +320,11 @@ The script stops at the first failure. In order it:
 
 1. Validates arguments, toolchain, and required tools.
 2. Verifies the git tree is clean and records the commit.
-3. Cross-checks the version against `CMakeLists.txt` and `CHANGELOG.md`.
+3. Cross-checks the version against `CMakeLists.txt` and `CHANGELOG.md`, checks
+   for the fidelity inputs, checks the training directory when supplied, and
+   verifies relink source pins and SDK revision metadata. The final relink
+   still rebuilds and compares both native archives with deterministic
+   archive headers, so the comparison does not depend on the current second.
 4. Runs the host release gate: `cmake --preset release`, full build, and
    the complete ctest suite in `build-preset-release`.
 5. Re-runs the fidelity floor ratchet on its own and fails the cut on a
@@ -305,6 +358,39 @@ emits `build-preset-psp/voice-component/tilefinch-voice-en-us-v1.tfvp`.
 That artifact has its own sequence and release ceremony in the public
 `tilefinch-models` asset repository; it is never added to the browser zip or
 TFUP.
+
+### Retrying a cut on the same machine
+
+Use `scripts/cut-release.sh --resume` with the usual arguments **from the
+first attempt** to checkpoint host verification. Without this option every
+host test runs normally. Use a dedicated clean checkout, the same local
+account and an unchanged host installation. Configure all release suites
+and supply the signed rehearsal fixtures first: this mode refuses a skipped
+enabled test. Do not edit inputs or run other commands in the same tree
+during a cut.
+
+The host build still runs. CTest keeps the ordinary tests together and runs
+each independent serial reference-browser group separately. It compares
+the result of each group to the registered tests, including disabled ones.
+Only a completely passing group earns a private checkpoint, valid for four
+hours under `build-preset-release/Testing/release-checkpoints`. A retry
+checks the commit, checkout, job count, environment, test inventory, built
+commands, local fixtures and tools again. A changed fingerprint, expired
+or missing checkpoint requires fresh execution. Never transfer checkpoints
+or treat them as signed evidence. If the OS, installed libraries or external
+services have changed, omit `--resume` and verify from scratch.
+
+The standalone fidelity ratchet, clean PSP build, verification of staged
+files and relink inputs, independent rebuild, device and update journeys,
+privacy review and signing are never satisfied by these checkpoints. A
+partial distribution still blocks a cut; inspect it separately.
+
+For a shared machine experiencing spurious timing failures under load,
+configure the host preset with `-DTILEFINCH_TEST_CONTENTION_GUARD=ON`
+before starting a cut. This reserves extra CTest slots for three heavy
+tests and runs two short timing checks alone. It can lengthen an otherwise
+healthy run; the default is OFF. It changes neither deadlines nor coverage.
+Changing this setting invalidates existing checkpoints.
 
 ## Step 4 — offline signing, tag, and GitHub release
 
@@ -512,6 +598,63 @@ same-page fragment jump, replay miss, or
 aborted script fails the gate. The runner keeps its profile, logs and replay
 files in the fresh private output directory; it needs no Wi-Fi or Memory
 Stick writes. A document-only trace qualifies navigation, not full fidelity.
+
+### PSP responsiveness census
+
+Run after the Basic view journey on the same validation build. Supply eight
+to twelve fixed, anonymous, signed-out replay directories from the private
+census. Include article, news, catalog, reference and interactive pages with
+multiple rows of links and several screens of scrollable content. Keep the
+ordered case names and exact traces with the private results. Each case needs
+`meta.json` with its HTTPS URL and a complete keyed `capture/` trace.
+
+```sh
+python3 scripts/run-psplink-responsiveness.py \
+  --corpus "$PRIVATE_CENSUS_CORPUS" \
+  --out "$PRIVATE_RELEASE_RESULTS/psp-response" \
+  "$ARTICLE_CASE" "$NEWS_CASE" "$CATALOG_CASE" "$REFERENCE_CASE" \
+  "$FORUM_CASE" "$CODE_CASE" "$SPORTS_CASE" "$HEADLINES_CASE"
+```
+
+Use a fresh private destination. The normal run uses the browser's default
+JavaScript policy with site data disabled. Use `--no-js` in a separate
+directory for a script-off control, never as a substitute. The runner keeps
+the validation module digest and each script, launch, module list, raw report
+and timing summary.
+For a separate loading-time run on a page with a scrollable preview, pass
+`--preview-scroll`. The validation build requests a page turn at the first
+scrollable preview. Require a successful presentation at the moved position
+before the interactive loop starts. Compare `preview_scroll_us` separately:
+this is an owner-thread request, not a physical button sample, and changes
+the starting position for the subsequent input sequence.
+Use `--recheck` with the same arguments to inspect saved reports without a
+PSP; this does not repeat the live bridge or binary checks.
+
+1. Check that the initial Down, timed Right and early page scroll are
+   followed by a held direction, reversal, page scroll, burst and return.
+   Investigate missing responses and unexpected navigation. Require continued
+   focus and scrolling on the original document. Check the target after
+   reversal through the burst and return; inspect any index change for
+   document edits before attributing it to focus loss. Review boundary presses and
+   superseded frames separately; neither is a completed movement.
+2. Compare first-visible and complete response pairs (microseconds) by
+   page and action. If there is no earlier native ring, completion with
+   an on-screen focus rectangle is the upper bound. An offscreen target or
+   authored indicator without a native visibility receipt needs visual review
+   and is not a latency sample. A superseded preview is recorded separately.
+   Scheduled presses include waiting to be sampled; do not add that delay
+   twice. Check for busy edges and supervisor delivery
+   across the set; an idle-only run cannot qualify responsiveness under load.
+   Include the wait before the first page edge separately from input latency.
+   Review script timeouts, early exits and replay gaps even when input passes.
+   Initial preview and load times are navigation milestones, not the time
+   of the first possible user interaction. The script starts in the interactive
+   loop and can overlap ongoing layout, image and script work.
+3. Repeat outliers on the same PSP and traces. For a performance decision,
+   use alternating runs with a runtime switch on one binary. Preserve the
+   separate fidelity and visual checks: the timing script skips focus-frame
+   hashes because reading VRAM delays subsequent presses. The measured
+   endpoint is software presentation, not physical display scanout.
 
 ## Private local PPSSPP qualification
 

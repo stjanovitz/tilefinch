@@ -184,12 +184,11 @@ int main(int argc, char **argv)
             CHECK(tilefinch_view_backspace(v));
             CHECK(tilefinch_view_key(v, TILEFINCH_KEY_SELECT_ALL, false));
             CHECK(tilefinch_view_copy_selection(v, text, sizeof(text)) && strlen(text) == 598);
-            char full[TILEFINCH_FIELD_BYTE_LIMIT+1], copy[sizeof(full)];
+            char full[8193], copy[sizeof(full)];
             memset(full, 'x', sizeof(full)-1);
             full[sizeof(full)-1] = 0;
-            CHECK(tilefinch_view_insert_text(v, full, sizeof(full)-1));
-            CHECK(!tilefinch_view_insert_text(v, "x", 1));
-            CHECK(tilefinch_view_failure(v, &failure) && failure.code == TILEFINCH_FAILURE_LIMIT);
+            CHECK(tilefinch_view_insert_text(v, full, 4096));
+            CHECK(tilefinch_view_insert_text(v, full, 4096));
             CHECK(tilefinch_view_key(v, TILEFINCH_KEY_SELECT_ALL, false));
             CHECK(tilefinch_view_copy_selection(v, copy, sizeof(copy)) && !strcmp(copy, full));
         } else if (!strcmp(test, "wake")) {

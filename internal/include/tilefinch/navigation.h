@@ -25,7 +25,18 @@
    does not fit is. */
 #define NAVIGATION_REFRESH_HEADER_LIMIT (NAVIGATION_URL_LIMIT + 64)
 #define NAVIGATION_TITLE_LIMIT 256
-#define NAVIGATION_FRAME_LIMIT 4
+/* Child documents a page may hold. Each is allocated when it starts, and past
+   the first few the page Budget admits it (navigation_frame_room); this
+   stop only bounds runaway pages and the nesting walks. */
+#define NAVIGATION_FRAME_LIMIT 32
+/* Frames that start without asking the Budget first. */
+#define NAVIGATION_FRAME_UNASKED 4
+/* Page memory a further frame must find free: a realm, its document and
+   snapshot, and room for the page to go on. */
+#define NAVIGATION_FRAME_ADMISSION_BYTES (5u * 1024u * 1024u)
+/* Frames on their way at once past the first few; the rest of the page's
+   transfers keep their slots. */
+#define NAVIGATION_FRAMES_COMING_LIMIT 8
 /* A Cloudflare managed challenge runs an obfuscated bytecode interpreter
    whose working set is far above an ordinary page's. Measured against the
    live service on 2026-09-21 with packed numeric arrays in the engine: the
@@ -44,12 +55,13 @@
    lower. It is a limit, not a reservation: every byte is still admitted by
    the page Budget, and an ordinary page never sees it. */
 #define NAVIGATION_MANAGED_CHALLENGE_JS_HEAP_BYTES (10u * 1024u * 1024u)
-#define NAVIGATION_FRAME_DISCOVERY_LIMIT 8
+/* Frame elements one document's discovery looks at. */
+#define NAVIGATION_FRAME_DISCOVERY_LIMIT 256
 /* A single message task may enqueue replies while an earlier burst is still
    pending.  Keep enough fixed metadata for one 16-message inbound burst plus
    a bounded reply burst; payload bytes remain separately Budget-charged. */
 #define NAVIGATION_MESSAGE_LIMIT 32
-#define NAVIGATION_STYLESHEET_EVENT_LIMIT 32
+#define NAVIGATION_STYLESHEET_EVENT_LIMIT 128
 #define NAVIGATION_BLOCKING_SCRIPT_SAMPLE_LIMIT 24
 /* Resource, frame, and asynchronous page-runtime scheduler views share this
    cap. The independent top-level NavigationLoad transport adds at most one
@@ -97,6 +109,8 @@ typedef struct {
        unique within one realm. */
     ScriptRuntime *parent_runtime;
     size_t parent_frame_slot_plus_one;
+    /* This frame's index in NavigationPage.frames. */
+    size_t slot;
     NavigationFramePresentation *presentation;
     /* The response ledger of the document's external stylesheets, made
        when it first links one, so a snapshot refresh does not fetch them
@@ -124,10 +138,17 @@ typedef struct {
     uint64_t fetch_started_us;
     uint32_t sandbox_flags;
     uint64_t lifecycle_generation;
+    /* What the frame loads from when it is not a plain GET of `url`: a
+       document in memory, or a POST. Owned until its document commits. */
+    ScriptFrameNavigation *request;
     bool fetch_pending;
     bool client_hint_retried;
     bool loaded;
     bool retired;
+    /* The document came from the page, not from a server: `url` then only
+       gives its origin and base, and the parent's policy applies to it. */
+    bool local;
+    bool mute_load;
     /* content_generation + 1 and node_count of this frame's document when
        nested-frame discovery last walked it; a zero generation means never
        walked. Node count catches parser-appended frames, which do not
@@ -173,6 +194,13 @@ typedef struct {
         FRAME_SOURCE_CHANGED,
         FRAME_SOURCE_WAITING_FOR_SLOT
     } state;
+    /* A script's navigation, not the attributes, gave the document. */
+    bool scripted;
+    /* The owner keeps the element for the frame's sake until it has left
+       the document. */
+    bool pinned;
+    /* The refused navigation of an element that waits for a slot. */
+    ScriptFrameNavigation *request;
 } NavigationFrameSource;
 
 typedef struct {
@@ -262,7 +290,12 @@ typedef struct {
        without changing the request URL saved for future traversals. */
     uint64_t history_document_id;
     uint32_t script_history_position;
+    /* history.scrollRestoration was "manual" when a reload of this entry
+       began: the new document starts at the top. */
+    bool scroll_manual;
     char *effective_url;
+    /* history.state of an entry whose realm is gone (ScriptHistoryTarget). */
+    char *script_state;
     /* A redirect can temporarily separate the one saved view (including
        a private draft) from the last effective document. While detached,
        NULL means the request URL; an alias reuses its existing allocation. */
@@ -378,6 +411,8 @@ typedef struct {
     /* Preloading bytes and attaching them as a stylesheet are separate
        resource completions, even for the same element and URL. */
     bool preload;
+    /* Its error was a lost connection's; a retry may still load it. */
+    bool retryable;
 } NavigationStylesheetEventRecord;
 
 typedef enum {
@@ -402,6 +437,12 @@ typedef struct {
 } NavigationScriptStop;
 
 typedef struct {
+    lxb_dom_node_t *node; /* on a page without scripts */
+    long handle;          /* weak, on a page with them */
+    unsigned count;
+} NavigationPointerMark;
+
+typedef struct {
     PocDocument document;
     ReaderDocumentAnalysis reader_analysis;
     /* Native provenance for the one connected extracted presentation root.
@@ -422,6 +463,9 @@ typedef struct {
     ImageResources images;
     LayoutDocument layout;
     LayoutReuseCache *layout_reuse;
+    /* The innermost elements marked for :hover and :active, and how many
+       elements carry each marker (navigation_set_pointer_state). */
+    NavigationPointerMark pointer_marks[2];
     struct LinkedVideoPreviewJob *linked_video_preview;
     lxb_dom_node_t *linked_video_preview_nodes[2];
     long linked_video_preview_handles[2];
@@ -585,14 +629,17 @@ typedef struct {
        here rather than at request start, so a slow fetch cannot consume the
        page's opportunity to reveal itself after first presentation. */
     uint64_t committed_us;
-    NavigationFrame frames[NAVIGATION_FRAME_LIMIT];
+    /* Budget-owned, each at a fixed address for as long as the page lives:
+       realms keep pointers to a frame's document and images. */
+    NavigationFrame *frames[NAVIGATION_FRAME_LIMIT];
     size_t frame_count;
     /* document.content_generation + 1 and node_count when top-level frame
        discovery last walked the page; a zero generation means never
        walked. Node count catches parser-appended frames. */
     uint64_t frame_discovery_generation;
     size_t frame_discovery_node_count;
-    NavigationFrameSource frame_sources[NAVIGATION_FRAME_DISCOVERY_LIMIT];
+    NavigationFrameSource *frame_sources;
+    size_t frame_source_capacity;
     NavigationStylesheetEventRecord stylesheet_events[
         NAVIGATION_STYLESHEET_EVENT_LIMIT];
     size_t stylesheet_event_count;
@@ -716,6 +763,16 @@ typedef void (*NavigationReplacementOutcomeCallback)(
 typedef bool (*NavigationCandidatePrepareCallback)(
     void *opaque, NavigationSession *candidate);
 typedef void (*NavigationCandidateFinalizeCallback)(void *opaque);
+
+/* Capture callbacks and their owner as one value. Graph restoration may
+   replace layout; shell preparation may not replace its input graph. */
+typedef struct {
+    NavigationCandidatePrepareCallback prepare;
+    NavigationCandidatePrepareCallback restore;
+    NavigationCandidateFinalizeCallback abort;
+    NavigationCandidateFinalizeCallback commit;
+    void *opaque;
+} NavigationCandidateHooks;
 
 /* Optional best-effort presentation before commit/history/UI setup. The
    layout may be a bounded top-of-document preview; it is owned by navigation
@@ -1079,7 +1136,47 @@ typedef struct {
     bool low_memory_last_frozen_frame;
 } NavigationPerformance;
 
+/* The request already owns the destination string. Bind its one-shot
+   metadata to the target without retaining a second URL. */
+typedef enum {
+    NAV_INTENT_ADDRESS, NAV_INTENT_LINK, NAV_INTENT_FORM,
+    NAV_INTENT_SCRIPT, NAV_INTENT_REFRESH
+} NavigationIntentSource;
+
+typedef struct {
+    char initiator_url[NAVIGATION_URL_LIMIT];
+    uint64_t target_hash;
+    int history_delta;
+    uint8_t source; /* NavigationIntentSource */
+    bool user_activated;
+    bool replace_history;
+    bool deferred;
+} NavigationIntent;
+
+/* C11 common initial sequence: keep the flat spelling for consumers
+   and a named record for transfers. Both views share the same storage.
+   Group order and padding are not part of the promotion contract. */
+#define NAV_STATE_GROUP(name, ...) union { struct { __VA_ARGS__ }; struct { __VA_ARGS__ } name; }
+#ifdef TILEFINCH_LIBRARY_BRIDGE
+#define NAV_FIELD_LIBRARY_BRIDGE const struct BridgeLoad *pending_bridge;
+#else
+#define NAV_FIELD_LIBRARY_BRIDGE
+#endif
+#ifdef TILEFINCH_MULTITOUCH
+#define NAV_FIELD_MULTITOUCH bool multitouch;
+#else
+#define NAV_FIELD_MULTITOUCH
+#endif
+#ifdef TILEFINCH_WINDOW_ACTIONS
+#define NAV_FIELD_WINDOW_ACTIONS bool offer_new_windows;
+#else
+#define NAV_FIELD_WINDOW_ACTIONS
+#endif
+
 struct NavigationSession {
+    NAV_STATE_GROUP(live,
+    /* Live owner: staged loads borrow this policy and these handles. Never
+       replace them on promotion; callbacks can update them while loading. */
     Budget *budget;
     /* The last form submission's body that did not fit the action's inline
        buffer; see ControllerAction.external_body. */
@@ -1088,58 +1185,68 @@ struct NavigationSession {
     size_t history_capacity;
     size_t history_count;
     size_t history_index;
-    NavigationPage page;
-    /* One exact compiled sheet retained in RAM between same-site
-       navigations. It is deliberately outside BrowserSession's persistent
-       HTTP cache and therefore can never reach the Memory Stick. */
-    Stylesheet compiled_stylesheet_cache;
-    ExternalStylesheetStats compiled_stylesheet_cache_external_stats;
-    uint64_t compiled_stylesheet_cache_fingerprint;
-    uint64_t compiled_stylesheet_cache_resource_signature;
-    size_t compiled_stylesheet_cache_retained_bytes;
-    bool compiled_stylesheet_cache_ready;
-    /* The cached sheet's <head> part also serves a document whose <head>
-       sources have this key (stylesheet_truncate_to_head on the take). */
-    bool compiled_stylesheet_cache_head_valid;
-    bool compiled_stylesheet_cache_head_body_sources;
-    uint64_t compiled_stylesheet_cache_head_key;
+    size_t history_pruned;
+    /* Survives page replacement: the loop guard and counters. */
+    NavigationRefreshStats refresh;
+    char *user_css;
+    size_t user_css_length;
+    NavigationCandidateHooks candidate_hooks;
+    NavigationProgressivePaintCallback progressive_paint;
+    void *progressive_paint_opaque;
+    NavigationDeferredImageReadyCallback deferred_image_ready;
+    void *deferred_image_ready_opaque;
+    NavigationImageTableMovedCallback image_table_moved;
+    void *image_table_moved_opaque;
+    NavigationReclaimOptionalCallback reclaim_optional;
+    void *reclaim_optional_opaque;
+    NavigationReplacementMode replacement_mode;
+    bool progressive_paint_preserves_incumbent;
+    /* The next load replaces the incumbent page under the low-memory mode
+       whatever replacement_mode says (consumed when that load begins). The
+       embed hop sets it after retiring the incumbent's script realm, so the
+       player page never has to fit beside the page it leaves. */
+    bool replacement_low_memory_next;
+    /* A live draft needs full transactional rollback, even if the next
+       load otherwise requests destructive low-memory replacement. */
+    bool replacement_preserve_incumbent;
+    /* The next load is a page opened only to play its video (the embed
+       hop): its parser-blocking JavaScript -- the player itself, often one
+       inline bundle of a megabyte -- gets
+       NAVIGATION_PARSER_SCRIPT_STAGE_PLAYER_MAX_US instead of the ordinary
+       stage limit. Consumed when that load begins, which sets
+       parser_script_stage_extended for the load's lifetime. */
+    bool parser_script_stage_extended_next;
+    NavigationReplacementFreezeCallback replacement_freeze;
+    NavigationReplacementOutcomeCallback replacement_outcome;
+    void *replacement_hook_opaque;
+    /* The tab's browsing context name (window.name), kept across its
+       top-level documents; see ScriptWindowName. */
+    ScriptWindowName *window_name;
     uint64_t generation;
     bool cancelled;
-    /* The most recent layout build stopped at a cooperate checkpoint rather
-       than being refused. Owners of optional work (web fonts) retry such a
-       build later instead of marking the work failed. */
-    bool layout_build_cancelled;
-    /* A provisional relayout is building its replacement beside the
-       committed layout, which stays intact until the build ends: a frontend
-       may page through it at the build's checkpoints. */
-    bool committed_layout_servable;
-    bool committed_scroll_reflection_pending;
-    /* In-place relayouts whose last complete layout took at least this long
-       publish the visible screens first (UINT64_MAX: never). */
-    uint64_t relayout_preview_threshold_us;
-    size_t loads_started;
-    size_t loads_committed;
-    size_t loads_cancelled;
-    size_t page_destroys;
-    size_t history_pruned;
     bool scripts_enabled;
-#ifdef TILEFINCH_LIBRARY_BRIDGE
-    const struct BridgeLoad *pending_bridge;
-#endif
+    bool document_scripts_enabled;
+    /* Immutable selection for runtimes created by the shared page/frame factory. */
+    bool game_audio_internal_slots;
+    bool external_resources_enabled;
+    bool web_fonts_enabled;
+    /* Prepare content-shape Reader markers on a completed candidate DOM
+       before its first authoritative stylesheet/layout pass. */
+    bool prepare_reader_candidates;
+    /* Leave a top-level navigation requested by page script pending in the
+       runtime instead of loading it inside navigation_advance_runtime; the
+       frontend takes it and runs an ordinary cooperative navigation job. */
+    bool defer_script_navigation;
+    NAV_FIELD_LIBRARY_BRIDGE
     size_t js_memory_limit;
     unsigned js_timeout_ms;
-    ScriptExecutionPolicy script_execution_policy;
-    ViewportContext viewport;
     /* Physical height for new documents; direct clients default to 272. */
     int device_viewport_height;
+    ScriptExecutionPolicy script_execution_policy;
     Canvas2DLimits canvas_2d;
     size_t maximum_detached_image_bytes;
-#ifdef TILEFINCH_MULTITOUCH
-    bool multitouch;
-#endif
-#ifdef TILEFINCH_WINDOW_ACTIONS
-    bool offer_new_windows;
-#endif
+    NAV_FIELD_MULTITOUCH
+    NAV_FIELD_WINDOW_ACTIONS
     /* Optional declared layout viewport (the fidelity oracle's emulated
        CSS viewport).  When nonzero it overrides the document's
        meta-derived resolution; the device frame keeps its size. */
@@ -1148,14 +1255,9 @@ struct NavigationSession {
     /* The user's page zoom (viewport_apply_page_zoom) for pages resolved
        from here on; zero means 100. A declared viewport ignores it. */
     unsigned page_zoom_percent;
-    const FontSet *fonts;
-    const ImageResources *images;
-    bool external_resources_enabled;
     size_t maximum_stylesheets;
     size_t maximum_stylesheet_bytes;
     size_t maximum_stylesheet_file_bytes;
-    bool web_fonts_enabled;
-    WebFontMode web_font_mode;
     size_t maximum_font_attempts;
     size_t maximum_font_bytes;
     size_t maximum_font_file_bytes;
@@ -1169,6 +1271,50 @@ struct NavigationSession {
     /* Deferred image batches are not published on pages whose layout
        needed more work units than this (0 = no limit). */
     size_t maximum_publication_work_units;
+    BrowserSession *browser_session;
+    size_t maximum_scripts;
+    size_t maximum_script_bytes;
+    size_t maximum_script_file_bytes;
+    /* Heavy-page policy for realms this session creates (js_runtime.h):
+       the resolver's answer for the realm's top-level URL when one is set,
+       else heavy_script_policy. */
+    ScriptHeavyPolicy heavy_script_policy;
+    WebFontMode web_font_mode;
+    ScriptHeavyPolicyResolver heavy_policy_resolver;
+    void *heavy_policy_opaque;
+    long script_timeout_ms;
+    /* In-place relayouts whose last complete layout took at least this long
+       publish the visible screens first (UINT64_MAX: never). */
+    uint64_t relayout_preview_threshold_us;
+    size_t loads_started;
+    size_t loads_cancelled;
+    FetchStreamOptions stream_delivery;
+    unsigned progressive_preview_lookahead_percent;
+    bool trace_frame_capabilities;
+    bool trace_page_capabilities;
+    bool diagnostic_frame_safari;
+    /* Page realms normally let their heap and script-source totals follow
+       memory pressure; tests of the fixed limits turn that off. */
+    bool fixed_script_memory_limits;
+    uint64_t navigation_started_us;
+    );
+    NAV_STATE_GROUP(resolved,
+    /* The new document supplies its resolved
+       state and load accounting, not the live owner's configuration. */
+    ViewportContext viewport;
+    const FontSet *fonts;
+    const ImageResources *images;
+    /* The most recent layout build stopped at a cooperate checkpoint rather
+       than being refused. Owners of optional work (web fonts) retry such a
+       build later instead of marking the work failed. */
+    bool layout_build_cancelled;
+    /* A provisional relayout is building its replacement beside the
+       committed layout, which stays intact until the build ends: a frontend
+       may page through it at the build's checkpoints. */
+    bool committed_layout_servable;
+    bool committed_scroll_reflection_pending;
+    size_t loads_committed;
+    size_t page_destroys;
     size_t incremental_relayouts;
     /* A relayout held for image source changes to gather (see
        navigation_hold_image_changes), and what the last one cost. */
@@ -1176,10 +1322,6 @@ struct NavigationSession {
     uint32_t image_hold_clock_ms;
     uint64_t image_hold_started_us;
     uint64_t image_hold_relayout_us;
-    NavigationPerformance performance;
-    FetchStreamMetrics last_stream;
-    FetchStreamOptions stream_delivery;
-    unsigned progressive_preview_lookahead_percent;
     uint64_t resource_fingerprint;
     /* resource_fingerprint's stylesheet/source-scope [0], image-element [1]
        and exact stylesheet-source (excluding adoption scopes) [2]
@@ -1192,6 +1334,7 @@ struct NavigationSession {
     uint64_t resource_fingerprint_parts_last[3];
     bool resource_fingerprint_parts_valid;
     bool style_rebuild_required;
+    bool presentation_pending;
     bool relayout_damage_valid;
     /* Exact fixed-layer equivalence proved for this focus-only generation. */
     size_t fixed_paint_relayout_generation;
@@ -1199,6 +1342,10 @@ struct NavigationSession {
     int relayout_damage_top;
     int relayout_damage_right;
     int relayout_damage_bottom;
+    /* All damage published since the renderer last caught up, and whether
+       any of it was more than a canvas paint. */
+    int owed_damage[4];
+    bool owed_layout_damage;
     /* Same-geometry canvas/fixed-image publication changes pixels, not layout. The
        browser engine uses this to invalidate mutable image derivatives and
        the affected tiles without cloning the display list. */
@@ -1229,20 +1376,54 @@ struct NavigationSession {
     int focus_paint_damage_top;
     int focus_paint_damage_right;
     int focus_paint_damage_bottom;
-    BrowserSession *browser_session;
-    bool document_scripts_enabled;
-    /* Immutable selection for runtimes created by the shared page/frame factory. */
-    bool game_audio_internal_slots;
-    size_t maximum_scripts;
-    size_t maximum_script_bytes;
-    size_t maximum_script_file_bytes;
-    /* Heavy-page policy for realms this session creates (js_runtime.h):
-       the resolver's answer for the realm's top-level URL when one is set,
-       else heavy_script_policy. */
-    ScriptHeavyPolicy heavy_script_policy;
-    ScriptHeavyPolicyResolver heavy_policy_resolver;
-    void *heavy_policy_opaque;
-    long script_timeout_ms;
+    /* A ScriptVisitKind: of the next navigation to begin, and of the latest. */
+    uint8_t next_visit, visit;
+    bool parser_script_stage_extended;
+    bool replacement_failure_overlay_active;
+    NavigationIntent intent;
+    char pending_response_referrer_policy[128];
+    /* The final response's `Refresh` header for the document being
+       committed, consumed by that commit (like the referrer policy). */
+    char pending_refresh_header[NAVIGATION_REFRESH_HEADER_LIMIT];
+    /* Only the attempt that took a replace intent can replace history. */
+    uint64_t history_replace_generation;
+    /* One-shot: the next committed document is local content (a document
+       committed from the offline library), so its resource scheduler starts
+       deferred like a native local entry's and prepares the transport only
+       for a request it admits. Consumed by that commit's setup. */
+    bool next_commit_local;
+    /* Set only while the paint callback runs for a streaming preview that
+       navigation keeps for scrolling (navigation_load_retained_preview).
+       Any other painted layout is valid only during the callback. */
+    bool progressive_paint_retains;
+    /* The reader's scroll position in the pending document's preview.
+       Streaming previews are laid out far enough to cover it, and a
+       provisional commit lays out from the top through it. */
+    int provisional_reader_y;
+    char replacement_failure_message[256];
+    );
+    NAV_STATE_GROUP(owned,
+    /* Start empty on staging: build the page in place and move the cache. */
+    NavigationPage page;
+    /* One exact compiled sheet retained in RAM between same-site
+       navigations. It is deliberately outside BrowserSession's persistent
+       HTTP cache and therefore can never reach the Memory Stick. */
+    Stylesheet compiled_stylesheet_cache;
+    ExternalStylesheetStats compiled_stylesheet_cache_external_stats;
+    uint64_t compiled_stylesheet_cache_fingerprint;
+    uint64_t compiled_stylesheet_cache_resource_signature;
+    size_t compiled_stylesheet_cache_retained_bytes;
+    bool compiled_stylesheet_cache_ready;
+    /* The cached sheet's <head> part also serves a document whose <head>
+       sources have this key (stylesheet_truncate_to_head on the take). */
+    bool compiled_stylesheet_cache_head_valid;
+    bool compiled_stylesheet_cache_head_body_sources;
+    uint64_t compiled_stylesheet_cache_head_key;
+    );
+    NAV_STATE_GROUP(accounting,
+    /* Load and script accounting: seed from the live session on staging. */
+    NavigationPerformance performance;
+    FetchStreamMetrics last_stream;
     size_t script_discovered;
     size_t script_attempted;
     size_t script_loaded;
@@ -1320,9 +1501,6 @@ struct NavigationSession {
        launched from the offline library); 0 when unarmed. Consumed by that
        realm, so any later document gets js_memory_limit again. */
     size_t next_top_level_js_heap;
-    /* The tab's browsing context name (window.name), kept across its
-       top-level documents; see ScriptWindowName. */
-    ScriptWindowName *window_name;
     /* Counted only in builds with tracing or the validation log. */
     size_t installed_app_heap_raises;
     size_t frame_messages_posted;
@@ -1372,93 +1550,41 @@ struct NavigationSession {
     size_t last_frame_message_watchdog_polls;
     bool last_frame_message_interrupted;
     char last_frame_reject_reason[128];
-    bool trace_frame_capabilities;
-    bool trace_page_capabilities;
-    bool diagnostic_frame_safari;
-    /* Page realms normally let their heap and script-source totals follow
-       memory pressure; tests of the fixed limits turn that off. */
-    bool fixed_script_memory_limits;
-    char pending_navigation_referer[NAVIGATION_URL_LIMIT];
-    bool pending_navigation_same_origin;
-    bool pending_navigation_user_activated;
-    /* Leave a top-level navigation requested by page script pending in the
-       runtime instead of loading it inside navigation_advance_runtime; the
-       frontend takes it and runs an ordinary cooperative navigation job. */
-    bool defer_script_navigation;
-    char pending_response_referrer_policy[128];
-    /* The final response's `Refresh` header for the document being
-       committed, consumed by that commit (like the referrer policy). */
-    char pending_refresh_header[NAVIGATION_REFRESH_HEADER_LIMIT];
-    /* Survives page replacement: the loop guard and counters. */
-    NavigationRefreshStats refresh;
-    /* The next navigation to this URL hash replaces the current history
-       entry instead of keeping it (historyHandling "replace"). Armed by a
-       followed refresh or location.replace(); navigation_begin hands the
-       arming to the navigation it starts (history_replace_generation), so
-       it never outlives that navigation, and that navigation's load start
-       or direct commit takes it if its URL matches and it records no
-       entry of its own. */
-    uint64_t history_replace_url_hash;
-    uint64_t history_replace_generation;
-    bool history_replace_armed;
-    /* One-shot: the next committed document is local content (a document
-       committed from the offline library), so its resource scheduler starts
-       deferred like a native local entry's and prepares the transport only
-       for a request it admits. Consumed by that commit's setup. */
-    bool next_commit_local;
-    char *user_css;
-    size_t user_css_length;
-    NavigationCandidatePrepareCallback candidate_prepare;
-    /* Optional pre-shell restoration may replace the candidate layout. The
-       final prepare hook below is still guarded against graph replacement. */
-    NavigationCandidatePrepareCallback candidate_graph_prepare;
-    NavigationCandidateFinalizeCallback candidate_abort;
-    NavigationCandidateFinalizeCallback candidate_commit;
-    void *candidate_commit_opaque;
-    NavigationProgressivePaintCallback progressive_paint;
-    void *progressive_paint_opaque;
-    bool progressive_paint_preserves_incumbent;
-    /* Set only while the paint callback runs for a streaming preview that
-       navigation keeps for scrolling (navigation_load_retained_preview).
-       Any other painted layout is valid only during the callback. */
-    bool progressive_paint_retains;
-    /* The reader's scroll position in the pending document's preview.
-       Streaming previews are laid out far enough to cover it, and a
-       provisional commit lays out from the top through it. */
-    int provisional_reader_y;
-    NavigationDeferredImageReadyCallback deferred_image_ready;
-    void *deferred_image_ready_opaque;
-    NavigationImageTableMovedCallback image_table_moved;
-    void *image_table_moved_opaque;
-    NavigationReclaimOptionalCallback reclaim_optional;
-    void *reclaim_optional_opaque;
-    /* Prepare content-shape Reader markers on a completed candidate DOM
-       before its first authoritative stylesheet/layout pass. */
-    bool prepare_reader_candidates;
-    uint64_t navigation_started_us;
-    NavigationReplacementMode replacement_mode;
-    /* The next load replaces the incumbent page under the low-memory mode
-       whatever replacement_mode says (consumed when that load begins). The
-       embed hop sets it after retiring the incumbent's script realm, so the
-       player page never has to fit beside the page it leaves. */
-    bool replacement_low_memory_next;
-    /* A live draft needs full transactional rollback, even if the next
-       load otherwise requests destructive low-memory replacement. */
-    bool replacement_preserve_incumbent;
-    /* The next load is a page opened only to play its video (the embed
-       hop): its parser-blocking JavaScript -- the player itself, often one
-       inline bundle of a megabyte -- gets
-       NAVIGATION_PARSER_SCRIPT_STAGE_PLAYER_MAX_US instead of the ordinary
-       stage limit. Consumed when that load begins, which sets
-       parser_script_stage_extended for the load's lifetime. */
-    bool parser_script_stage_extended_next;
-    bool parser_script_stage_extended;
-    NavigationReplacementFreezeCallback replacement_freeze;
-    NavigationReplacementOutcomeCallback replacement_outcome;
-    void *replacement_hook_opaque;
-    bool replacement_failure_overlay_active;
-    char replacement_failure_message[256];
+    );
 };
+#undef NAV_STATE_GROUP
+#undef NAV_FIELD_LIBRARY_BRIDGE
+#undef NAV_FIELD_MULTITOUCH
+#undef NAV_FIELD_WINDOW_ACTIONS
+
+
+/* A request may be superseded without replacing the visible document.
+   Keep those clocks distinct; use the narrowest stamp a consumer needs. */
+static inline bool navigation_attempt_current(const NavigationSession *session,
+                                              uint64_t generation)
+{
+    return session->generation == generation && !session->cancelled;
+}
+
+static inline bool navigation_page_current(const NavigationSession *session,
+                                          uint64_t owner)
+{
+    return owner != 0 && session->page.instance_id == owner;
+}
+
+static inline bool navigation_content_current(const NavigationSession *session,
+                                             uint64_t owner, uint64_t revision)
+{
+    return navigation_page_current(session, owner)
+        && session->page.document.content_generation == revision;
+}
+
+static inline bool navigation_layout_current(const NavigationSession *session,
+                                            uint64_t owner, size_t revision)
+{
+    return navigation_page_current(session, owner)
+        && session->incremental_relayouts == revision;
+}
 
 typedef struct NavigationLoad NavigationLoad;
 typedef struct NavigationUserCssTransaction NavigationUserCssTransaction;
@@ -1620,7 +1746,8 @@ void navigation_set_reader_candidate_mode(NavigationSession *session,
 /* Rebuilds user presentation CSS into staged stylesheet/layout values and
    adopts them only after every fallible step succeeds. The explicit form
    retains the previous page presentation until its caller publishes a new
-   render shell, allowing allocation-free rollback across that boundary. */
+   render shell, allowing allocation-free rollback across that boundary.
+   Finish or roll back one candidate before preparing another. */
 NavigationUserCssTransaction *navigation_apply_user_css_begin(
     NavigationSession *session, const char *css, size_t length);
 /* The same transaction, also applying page zoom: the page's viewport is
@@ -1699,6 +1826,10 @@ bool navigation_answer_heavy(NavigationSession *session, bool run);
    nothing was waiting. */
 bool navigation_answer_heavy_frames(NavigationSession *session, bool run);
 bool navigation_collect_page_capability_trace(NavigationSession *session);
+void navigation_note_intent(NavigationSession *session, const char *url,
+    NavigationIntentSource source, bool activated, bool replace);
+void navigation_clear_intent(NavigationSession *session);
+bool navigation_intent_matches(const NavigationSession *session, const char *url);
 uint64_t navigation_begin(NavigationSession *session);
 void navigation_cancel(NavigationSession *session, uint64_t generation);
 bool navigation_commit_html(NavigationSession *session, uint64_t generation,
@@ -1809,6 +1940,14 @@ bool navigation_load_resolve_preview_link(
     NavigationLoad *load, const char *href, size_t length,
     char *url, size_t capacity, bool *same_document);
 const char *navigation_neighbor_url(const NavigationSession *session, bool forward);
+/* Resolve and move through the same bounded window. URL is borrowed until
+   mutation; callers must recheck after callbacks. No events or loads. */
+const char *navigation_history_destination(const NavigationSession *session,
+                                          int delta, bool *same_document);
+const NavigationEntry *navigation_move_history(NavigationSession *session, int delta);
+void navigation_restore_history_index(NavigationSession *session, size_t index);
+/* The request address `delta` entries away when another document has it. */
+const char *navigation_traversal_url(const NavigationSession *session, int delta);
 bool navigation_back(NavigationSession *session, const NavigationEntry **entry);
 bool navigation_forward(NavigationSession *session,
                         const NavigationEntry **entry);
@@ -1829,9 +1968,6 @@ typedef struct {
 } NavigationBotWall;
 bool navigation_bot_wall(const NavigationSession *session,
                          NavigationBotWall *wall);
-/* Returns the committed document's effective URL.  A session-history entry
-   retains the originally requested URL while a replayed redirect commits a
-   different document, so security and resource policy must use this value. */
 /* Take a top-level navigation page script requested while
    defer_script_navigation was set, recording its referer and activation for
    the navigation begun next. */
@@ -1864,6 +2000,9 @@ void navigation_note_user_input(NavigationSession *session);
 /* The user took control of the page (edited a form field): a refresh not
    yet followed is cancelled. True when one was. */
 bool navigation_cancel_refresh(NavigationSession *session);
+/* Returns the committed document's effective URL.  A session-history entry
+   retains the originally requested URL while a replayed redirect commits a
+   different document, so security and resource policy must use this value. */
 const char *navigation_active_document_url(
     const NavigationSession *session);
 /* Resolve a document's effective URL against the supplied committed
@@ -1871,6 +2010,9 @@ const char *navigation_active_document_url(
 const char *navigation_document_url_for_entry(
     const NavigationSession *session, const NavigationEntry *entry);
 /* True only for entries belonging to the page currently in memory. */
+/* Before a reload of the current entry: keeps what its page chose for the
+   scroll position. */
+void navigation_note_reload(NavigationSession *session);
 bool navigation_entry_is_same_document(
     const NavigationSession *session, const NavigationEntry *entry);
 /* Bind a completed full history load to the selected entry. The request
@@ -1890,7 +2032,8 @@ bool navigation_replace_history(
 /* Equal after normalization and stripping fragments. This is an address
    comparison, not proof of a shared live document. */
 bool navigation_urls_share_document(const char *left, const char *right);
-/* True only when url differs from the active document at most by fragment. */
+/* True for a fragment of the active document, the current one included. The
+   document's own address without a fragment is a reload. */
 bool navigation_url_is_same_document(
     const NavigationSession *session, const char *url);
 bool navigation_commit_same_document_url(NavigationSession *session,
@@ -1903,6 +2046,19 @@ bool navigation_restore_same_document_url(NavigationSession *session,
    the ordinary bounded relayout path. The already-published native
    URL/history remains authoritative when settlement is refused. */
 bool navigation_settle_same_document_events(NavigationSession *session);
+/* Makes :hover (ACTIVE: :active) match NODE and all that hold it, and nothing
+   else; NULL clears it. The page is laid out again only when a kept rule asks
+   the state of an element that gained or lost it. Callers resolve the
+   elements they hold again. */
+bool navigation_set_pointer_state(NavigationSession *session,
+                                  lxb_dom_node_t *node, bool active);
+/* False on a page without such rules, where the pointer needs no tracking. */
+bool navigation_pointer_states_used(const NavigationSession *session);
+/* The attribute scheduler.js and the :target matcher use as well. */
+#define NAVIGATION_TARGET_MARKER "data-tilefinch-target"
+/* True when the page's scripts have to open closed content around it. */
+bool navigation_mark_fragment_target(NavigationSession *session,
+                                     const char *url);
 /* Apply the URL fragment to the retained layout without fetching. Missing
    targets are a successful no-op; an empty fragment scrolls to the top. */
 bool navigation_scroll_to_fragment(
@@ -2047,6 +2203,8 @@ bool navigation_test_install_frame_capability_trace(
 bool navigation_test_complete_frame_with_headers(
     NavigationSession *session, NavigationFrame *frame, long status_code,
     const char *html, size_t length, const char *response_headers);
+/* An empty entry of the page's frame table, for a test to fill in. */
+NavigationFrame *navigation_test_add_frame(NavigationSession *session);
 bool navigation_test_complete_frame(NavigationSession *session,
                                     NavigationFrame *frame, long status_code,
                                     const char *html, size_t length);
@@ -2160,7 +2318,8 @@ bool navigation_dispatch_node_input_event(NavigationSession *session,
                                           const char *event_type,
                                           const char *data,
                                           const char *input_type,
-                                          const char *current_value);
+                                          const char *current_value,
+                                          double selection);
 bool navigation_dispatch_node_submit_event(NavigationSession *session,
                                            lxb_dom_node_t *form,
                                            lxb_dom_node_t *submitter);

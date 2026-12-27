@@ -17,33 +17,10 @@ if [ -e "$trace" ] || [ -e "$frame_trace" ]; then
 fi
 
 mkdir -p "$output_dir"
-python3 fixtures/server.py > "$output_dir/server.log" 2>&1 &
-server_pid=$!
-cleanup() {
-  if [ -n "${server_pid:-}" ]; then
-    kill "$server_pid" 2>/dev/null || true
-    wait "$server_pid" 2>/dev/null || true
-  fi
-}
-trap cleanup EXIT HUP INT TERM
+. benchmarks/fixture-server.sh
+start_fixture "$output_dir" critical-hints.html
 
-ready=0
-i=0
-while [ "$i" -lt 50 ]; do
-  if curl --silent --fail http://127.0.0.1:8765/critical-hints.html \
-      > /dev/null 2>&1; then
-    ready=1
-    break
-  fi
-  sleep 0.1
-  i=$((i + 1))
-done
-if [ "$ready" -ne 1 ]; then
-  printf 'fixture server did not become ready\n' >&2
-  exit 1
-fi
-
-"$interactive" --url http://127.0.0.1:8765/critical-hints.html \
+"$interactive" --fetch-scripts --url http://127.0.0.1:8765/critical-hints.html \
   --capture-http "$trace" --deterministic-replay-seed 42 \
   --ticks 4 --tick-ms 16 --limit-mb 24 \
   --output "$output_dir/capture.ppm" > "$output_dir/capture.log" 2>&1
@@ -55,11 +32,9 @@ fi
   --output "$output_dir/frame-capture.ppm" \
   > "$output_dir/frame-capture.log" 2>&1
 
-kill "$server_pid" 2>/dev/null || true
-wait "$server_pid" 2>/dev/null || true
-server_pid=
+stop_fixture
 
-"$interactive" --url http://127.0.0.1:8765/critical-hints.html \
+"$interactive" --fetch-scripts --url http://127.0.0.1:8765/critical-hints.html \
   --replay-http "$trace" --deterministic-replay-seed 42 \
   --ticks 4 --tick-ms 16 --limit-mb 24 --trace-page \
   --output "$output_dir/replay.ppm" > "$output_dir/replay.log" 2>&1
@@ -95,8 +70,8 @@ grep -q 'navigation loads=1 destroys=0 history=1 pruned=0 reloads=0' \
   "$output_dir/replay.log"
 grep -q 'page-capability-trace=' "$output_dir/replay.log"
 
-for meta in "$trace"/000*.meta "$frame_trace"/000*.meta; do
-  grep -q '^psp-http-trace=9$' "$meta"
+for meta in "$trace"/[0-9]*.meta "$frame_trace"/[0-9]*.meta; do
+  grep -q '^psp-http-trace=13$' "$meta"
   grep -q '^cookie-values=redacted$' "$meta"
 done
 
@@ -116,29 +91,36 @@ grep -q '^request-upgrade-insecure=1$' "$trace/0001.meta"
 grep -Eq '^request-cookie-bytes=[1-9][0-9]*$' "$trace/0001.meta"
 grep -q '^critical-ch=$' "$trace/0001.meta"
 
-grep -q '^request-send-client-hints=0$' "$frame_trace/0002.meta"
-grep -q '^request-client-hint-tokens=$' "$frame_trace/0002.meta"
-grep -q '^request-client-hint-origin=$' "$frame_trace/0002.meta"
-grep -q '^request-send-low-client-hints=1$' "$frame_trace/0002.meta"
-grep -q '^request-sec-fetch-user=0$' "$frame_trace/0002.meta"
-grep -q '^request-upgrade-insecure=1$' "$frame_trace/0002.meta"
-grep -q '^critical-ch=Sec-CH-UA-Arch$' "$frame_trace/0002.meta"
-grep -q '^set-cookie-0=frame_hint_retry=xxxx; Path=/$' \
-  "$frame_trace/0002.meta"
-grep -q '^set-cookie-url-0=http://localhost:8765/critical-frame.html$' \
-  "$frame_trace/0002.meta"
-grep -q '^request-send-client-hints=1$' "$frame_trace/0003.meta"
-grep -q '^request-client-hint-tokens=Sec-CH-UA-Arch$' \
-  "$frame_trace/0003.meta"
-grep -q '^request-client-hint-origin=http://localhost:8765$' \
-  "$frame_trace/0003.meta"
-grep -q '^request-send-low-client-hints=1$' "$frame_trace/0003.meta"
-grep -q '^request-sec-fetch-user=0$' "$frame_trace/0003.meta"
-grep -q '^request-upgrade-insecure=1$' "$frame_trace/0003.meta"
-grep -Eq '^request-cookie-bytes=[1-9][0-9]*$' \
-  "$frame_trace/0003.meta"
-grep -q '^critical-ch=$' "$frame_trace/0003.meta"
-for meta in "$frame_trace/0002.meta" "$frame_trace/0003.meta"; do
+# The script may be fetched speculatively as well as on execution. Select
+# the frame by its own URL and require exactly the initial request and retry.
+set --
+for meta in "$frame_trace"/[0-9]*.meta; do
+  if grep -Fxq 'url=http://localhost:8765/critical-frame.html' "$meta"; then
+    set -- "$@" "$meta"
+  fi
+done
+if [ "$#" -ne 2 ]; then
+  printf 'Expected two frame requests, found %s\n' "$#" >&2
+  exit 1
+fi
+grep -q '^request-send-client-hints=0$' "$1"
+grep -q '^request-client-hint-tokens=$' "$1"
+grep -q '^request-client-hint-origin=$' "$1"
+grep -q '^request-send-low-client-hints=1$' "$1"
+grep -q '^request-sec-fetch-user=0$' "$1"
+grep -q '^request-upgrade-insecure=1$' "$1"
+grep -q '^critical-ch=Sec-CH-UA-Arch$' "$1"
+grep -Fxq 'set-cookie-0=frame_hint_retry=xxxx; Path=/' "$1"
+grep -Fxq 'set-cookie-url-0=http://localhost:8765/critical-frame.html' "$1"
+grep -q '^request-send-client-hints=1$' "$2"
+grep -q '^request-client-hint-tokens=Sec-CH-UA-Arch$' "$2"
+grep -q '^request-client-hint-origin=http://localhost:8765$' "$2"
+grep -q '^request-send-low-client-hints=1$' "$2"
+grep -q '^request-sec-fetch-user=0$' "$2"
+grep -q '^request-upgrade-insecure=1$' "$2"
+grep -Eq '^request-cookie-bytes=[1-9][0-9]*$' "$2"
+grep -q '^critical-ch=$' "$2"
+for meta in "$1" "$2"; do
   grep -q '^request-credential-origin=http://localhost:8765/critical-frame-parent.html$' \
     "$meta"
   grep -q '^request-initiator-url=http://localhost:8765/critical-frame-parent.html$' \

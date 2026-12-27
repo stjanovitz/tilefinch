@@ -374,11 +374,10 @@ static int test_survey_turned_pictures(void)
         {"transform:scaleX(-1) rotate(90deg)", 3, true, 32, 22, 32, 34},
         {"transform:translateX(0) rotate(90deg) scaleX(1)",
          1, false, 32, 22, 32, 34},
-        /* A hidden back, and a turned 3D scene, keep their flat front. */
-        {"transform:rotateY(180deg);backface-visibility:hidden",
+        {"transform:rotateY(360deg);backface-visibility:hidden",
          0, false, 26, 28, 38, 28},
         {"transform:rotateY(180deg);transform-style:preserve-3d",
-         0, false, 26, 28, 38, 28},
+         0, true, 38, 28, 26, 28},
     };
     static const char *const fits[] = {
         "object-fit:fill", "object-fit:contain", "object-fit:cover"

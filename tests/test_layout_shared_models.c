@@ -389,11 +389,12 @@ static int test_alignment_keyword_grammars(void)
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         ComputedStyle style = {0};
-        uint64_t mask = 0, high = 0, inherit = 0, revert = 0, revert_high = 0;
+        uint64_t mask = 0, high = 0, inherit = 0;
+        uint64_t revert[2] = {0}, revert_high[2] = {0};
         CHECK(style_parse_declarations(&sheet, cases[i].declaration,
                                        strlen(cases[i].declaration), &style,
                                        &mask, &high, &inherit, false, -1,
-                                       &revert, &revert_high));
+                                       revert, revert_high));
         CHECK(((mask | high) != 0) == cases[i].accepted);
         CHECK(style.align_items == cases[i].items);
         CHECK(style.justify_items == cases[i].justify_items);
@@ -418,21 +419,22 @@ static int test_declaration_priority_font_bases(void)
         "font-size:16px; font-size:24px !important;"
         "margin-left:3px; color:inherit; color:revert-rule !important;";
     ComputedStyle normal = {0}, important = {0};
-    uint64_t n[5] = {0}, i[5] = {0};
+    /* Two words for each revert mask. */
+    uint64_t n[7] = {0}, i[7] = {0};
     CHECK(style_parse_declarations_split(
         &sheet, declarations, sizeof declarations - 1u,
         &normal, &n[0], &n[1], &n[2],
-        &important, &i[0], &i[1], &i[2], &n[3], &n[4], &i[3], &i[4]));
+        &important, &i[0], &i[1], &i[2], &n[3], &n[5], &i[3], &i[5]));
     CHECK(normal.padding.left == 32 && important.padding.left == 72);
     CHECK(normal.margin.left == 3 && important.margin.left == 0);
     CHECK(n[2] != 0 && i[2] == 0 && n[3] == 0 && i[3] != 0);
     CHECK(scratch.font_resolution_active && scratch.font_resolution_inherited == 19);
 
     ComputedStyle single = {0};
-    uint64_t s[5] = {0};
+    uint64_t s[7] = {0};
     CHECK(style_parse_declarations(
         &sheet, declarations, sizeof declarations - 1u, &single,
-        &s[0], &s[1], &s[2], false, 1, &s[3], &s[4]));
+        &s[0], &s[1], &s[2], false, 1, &s[3], &s[5]));
     CHECK(single.padding.left == important.padding.left);
     CHECK(memcmp(s, i, sizeof s) == 0);
     CHECK(scratch.font_resolution_inherited == 19);
@@ -449,7 +451,7 @@ static int test_declaration_priority_font_bases(void)
         "padding-left:2em; --test:8px; padding-right:4px; font-size:18px";
     CHECK(!style_parse_declarations(
         &sheet, refused, sizeof refused - 1u, &single,
-        &s[0], &s[1], &s[2], true, -1, &s[3], &s[4]));
+        &s[0], &s[1], &s[2], true, -1, &s[3], &s[5]));
     CHECK(single.padding.left == 36 && single.padding.right == 0);
     CHECK(scratch.font_resolution_active && scratch.font_resolution_inherited == 19);
     CHECK(sheet.variable_count == 0 && budget.current == 0);
@@ -462,9 +464,8 @@ static int test_grid_template_only_publishes_after_success(void)
     static Stylesheet sheet;
     Budget budget;
     ComputedStyle initial = {0};
-    computed_style_set_grid_auto_fill(&initial, true);
+    computed_style_set_grid_repeats(&initial, false, 5);
     computed_style_set_grid_row_template_id(&initial, 7);
-    initial.grid_min_column_width = 49;
     initial.padding.left = 12;
 
     /* Storage header, index, block, and named-line table can each refuse.
@@ -475,7 +476,8 @@ static int test_grid_template_only_publishes_after_success(void)
         ComputedStyle style;
         memcpy(&style, &initial, sizeof style);
         budget_inject_failure_after(&budget, fail);
-        CHECK(!style_parse_grid_columns(&sheet, named, sizeof named - 1u, &style));
+        CHECK(!style_parse_grid_tracks(&sheet, named, sizeof named - 1u,
+                                  false, &style));
         CHECK(memcmp(&style, &initial, sizeof style) == 0);
         stylesheet_destroy(&sheet);
         CHECK(budget.current == 0);
@@ -484,22 +486,58 @@ static int test_grid_template_only_publishes_after_success(void)
     budget_init(&budget, 16u * MIB);
     sheet.budget = &budget;
     ComputedStyle style = initial;
-    CHECK(style_parse_grid_columns(&sheet, named, sizeof named - 1u, &style));
-    const uint8_t column_id = computed_style_grid_column_template_id(&style);
-    CHECK(column_id != 0 && !computed_style_grid_auto_fill(&style));
-    CHECK(style.grid_min_column_width == 0 && style.padding.left == 12);
+    CHECK(style_parse_grid_tracks(&sheet, named, sizeof named - 1u,
+                                  false, &style));
+    const unsigned column_id = computed_style_grid_column_template_id(&style);
+    CHECK(column_id != 0);
+    CHECK(style.padding.left == 12);
     CHECK(computed_style_grid_row_template_id(&style) == 7);
-    CHECK(style_parse_grid_columns(&sheet, named, sizeof named - 1u, &style));
+    CHECK(style_parse_grid_tracks(&sheet, named, sizeof named - 1u,
+                                  false, &style));
     CHECK(computed_style_grid_column_template_id(&style) == column_id);
-    CHECK(style_parse_grid_rows(&sheet, "subgrid [top]", 13, &style));
+    CHECK(style_parse_grid_tracks(&sheet, "subgrid [top]", 13, true, &style));
     CHECK(computed_style_grid_subgrid_rows(&style));
-    CHECK(style_parse_grid_rows(&sheet, "none", 4, &style));
+    CHECK(style_parse_grid_tracks(&sheet, "none", 4, true, &style));
     CHECK(!computed_style_grid_subgrid_rows(&style));
     CHECK(computed_style_grid_row_template_id(&style) == 0);
     CHECK(computed_style_grid_column_template_id(&style) == column_id);
     stylesheet_destroy(&sheet);
     CHECK(budget.current == 0);
     return 0;
+}
+
+static bool model_box(LayoutDocument *layout, lxb_dom_node_t *node,
+                      int x, int radius)
+{
+    return add_node_box(layout, node, x, 10, 80, 50, 80, 50, 160, 200,
+                        2, 2, true, true, radius, 0, 0, 0, false, false,
+                        0, true, false, 0, 1, 0, 1, 0, 0, 0, 0);
+}
+
+static int test_box_clip_refusal(void)
+{
+    ModelPage page;
+    CHECK(model_page_open(&page, "<!doctype html><div id=a></div><div id=b></div>"));
+    lxb_dom_node_t *a = model_node(&page, "a"), *b = model_node(&page, "b");
+    LayoutDocument scratch = {.budget = &page.budget, .retain_container_padding = true};
+    CHECK(model_box(&scratch, a, 1, 0));
+    scratch.node_boxes[0].scroll_y = 17;
+    int packed = style_border_radius_pack(4, 3, 2, 1);
+    budget_inject_failure_after(&page.budget, 0);
+    bool replaced = model_box(&scratch, a, 55, packed);
+    budget_clear_failure_injection(&page.budget);
+    CHECK(!replaced && scratch.node_box_count == 1 && scratch.node_boxes[0].x == 1);
+    budget_inject_failure_after(&page.budget, 0);
+    bool appended = model_box(&scratch, b, 80, packed);
+    budget_clear_failure_injection(&page.budget);
+    CHECK(!appended && scratch.node_box_count == 1);
+    CHECK(model_box(&scratch, a, 55, packed) && model_box(&scratch, b, 80, packed));
+    CHECK(scratch.node_box_count == 2 && scratch.node_boxes[0].x == 55);
+    CHECK(scratch.node_boxes[0].scroll_y == 17 && scratch.node_boxes[1].scroll_y == 0);
+    CHECK(scratch.node_clip_radius_codes[0] == packed
+          && scratch.node_clip_radius_codes[1] == packed);
+    layout_destroy(&scratch);
+    return model_page_close(&page);
 }
 
 int main(void)
@@ -512,6 +550,7 @@ int main(void)
     CHECK(layout_fixed_subtract(INT_MIN + 10, 11) == INT_MIN);
     CHECK(layout_fixed_subtract(INT_MIN, INT_MIN) == 0);
     CHECK(layout_fixed_subtract(-384, 96) == -480);
+    CHECK(test_box_clip_refusal() == 0);
     CHECK(test_outward_integer_rounding() == 0);
     CHECK(test_alignment_keyword_grammars() == 0);
     CHECK(test_declaration_priority_font_bases() == 0);

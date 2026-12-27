@@ -4,10 +4,12 @@
    list of failed expectations. Probes that cross a task boundary keep the
    runtime's owner loop turning until they report. */
 #include "tilefinch/budget.h"
+#include "tilefinch/controller.h"
 #include "tilefinch/document.h"
 #include "tilefinch/fetch.h"
 #include "tilefinch/js_runtime.h"
 #include "tilefinch/navigation.h"
+#include "tilefinch/page_find.h"
 #include "tilefinch/session.h"
 
 #include <stdbool.h>
@@ -291,6 +293,227 @@ static int run_stream_probe(const char *name, const char *body)
     return ok ? 0 : 1;
 }
 
+/* What the page's scripts logged, after the pending tasks ran. */
+static bool reader_logged(NavigationSession *session, const char *wanted)
+{
+    bool ran = navigation_advance_runtime(session, 40u, 32u)
+        && script_runtime_evaluate_diagnostic(
+               session->page.runtime,
+               "globalThis.pocSummary=log.join(' ');log.length=0", "log",
+               &session->page.script_result);
+    const char *logged = session->page.script_result.summary;
+    if (ran && strcmp(logged, wanted) == 0) return true;
+    fprintf(stderr, "reader: wanted [%s], logged [%s] %s\n", wanted, logged,
+            session->page.script_result.error);
+    return false;
+}
+
+/* A press and release at a point; whether the page logged WANTED and, with
+   ADDRESS, whether the press followed a link that ends in it. */
+static bool reader_press(BrowserController *controller, int x, int y,
+                         const char *wanted, const char *address)
+{
+    bool activate = false;
+    ControllerAction action = {0};
+    if (controller_pointer_event(controller, CONTROLLER_POINTER_DOWN, x, y,
+                                 &activate)
+        && controller_pointer_event(controller, CONTROLLER_POINTER_UP, x, y,
+                                    &activate)
+        && activate) (void) controller_activate(controller, &action);
+    size_t length = strlen(action.url);
+    size_t tail = address == NULL ? 0 : strlen(address);
+    if (address == NULL ? action.type == CONTROLLER_ACTION_NAVIGATE
+        : action.type != CONTROLLER_ACTION_NAVIGATE || length < tail
+            || strcmp(action.url + length - tail, address) != 0) {
+        fprintf(stderr, "press at %d,%d: action %d %s\n", x, y,
+                (int) action.type, action.url);
+        return false;
+    }
+    return reader_logged(controller->navigation, wanted);
+}
+
+/* The reader's side: presses on the parts of a picture, inert content, the
+   engine's own details label, the tab order and edits at the caret. */
+static int run_reader(void)
+{
+    puts("test: presses, tab order and edits");
+    static const char page[] =
+        "<!doctype html><meta name=viewport content='width=device-width'>"
+        "<style>body{margin:0}body>*{position:absolute;margin:0;top:0;left:0}"
+        "</style><img id=im usemap=#m width=100 height=60 src='data:image/gif;"
+        "base64,R0lGODlhAQABAIAAAP8AAP///yH5BAAAAAAALAAAAAABAAEAAAICRAEAOw=='>"
+        "<map name=m><area id=box coords='0,0,30,30' href=#box>"
+        "<area id=round shape=circle coords='60,30,20' href=#round>"
+        "<area id=edge shape=poly coords='0,40 20,40 0,60' href=#edge></map>"
+        "<svg id=pic style='left:120px' width=60 height=60 viewBox='0 0 60 60'>"
+        "<a href=#pic><path id=tri d='M0 0L60 0L0 60Z'/></a>"
+        "<circle id=ring cx=45 cy=45 r=8 fill=none stroke=red stroke-width=2 />"
+        "</svg><div id=off inert style='left:200px'>"
+        "<button id=dead style='width:60px;height:30px'>deadword</button></div>"
+        "<details id=det style='left:300px;width:100px'><p>inner</p></details>"
+        "<details id=shut style='top:200px'><summary>s</summary>"
+        "<p id=deep>deep</p></details>"
+        "<div style='top:100px'><input id=late tabindex=3><input id=first "
+        "tabindex=1><input id=field><input id=r1 type=radio name=r>"
+        "<input id=r2 type=radio name=r checked><input id=never tabindex=-1>"
+        "</div><script>const log=[];for(const type of ['click','toggle',"
+        "'change'])addEventListener(type,e=>log.push(type+':'+(e.target.id||"
+        "e.target.localName)),true);</script>";
+    Budget budget;
+    budget_init(&budget, 32u * MIB);
+    if (!budget_install_lexbor(&budget)) return 1;
+    static NavigationSession session;
+    memset(&session, 0, sizeof(session));
+    static BrowserController controller;
+    bool ready = navigation_init(&session, &budget, 2);
+    navigation_enable_scripts(&session, 8u * MIB, 1000);
+    ready = ready && navigation_commit_html(
+        &session, navigation_begin(&session), "https://forms.test/reader",
+        page, sizeof(page) - 1u, 480, NULL, NULL, true)
+        && controller_init(&controller, &session);
+    bool ok = ready
+        && reader_press(&controller, 10, 10, "click:box", "#box")
+        && reader_press(&controller, 60, 45, "click:round", "#round")
+        && reader_press(&controller, 5, 50, "click:edge", "#edge")
+        && reader_press(&controller, 18, 58, "click:im", NULL)
+        && reader_press(&controller, 125, 5, "click:tri", "#pic")
+        && reader_press(&controller, 165, 37, "click:ring", NULL)
+        && reader_press(&controller, 165, 45, "click:pic", NULL)
+        && reader_press(&controller, 310, 6, "click:det toggle:det", NULL);
+    /* Inert content is under no press, focus or find. */
+    ok = ok && reader_press(&controller, 210, 10, "click:html", NULL);
+    PageFindIndex find = {0};
+    ok = ok && page_find_build(&find, &budget, &session.page.layout, "deadword")
+        && find.match_count == 0;
+    page_find_clear(&find);
+    ok = ok && page_find_build(&find, &budget, &session.page.layout, "inner")
+        && find.match_count == 1;
+    page_find_clear(&find);
+    /* A fragment inside closed details opens it. */
+    ok = ok && script_runtime_evaluate_diagnostic(
+                   session.page.runtime, "location.hash='deep'", "fragment",
+                   &session.page.script_result)
+        && reader_logged(&session, "toggle:shut");
+
+    char order[512] = "";
+    ok = ok && controller_init(&controller, &session);
+    for (unsigned i = 0; ok && i < 24u && controller_focus_next(&controller);
+         i++) {
+        const char *id = controller.focus_node == NULL ? NULL
+            : document_attribute(controller.focus_node, "id", NULL);
+        size_t used = strlen(order);
+        snprintf(order + used, sizeof(order) - used, "%s ", id ? id : "-");
+    }
+    if (strncmp(order, "first late box round edge ", 26) != 0
+        || strstr(order, "r2 ") == NULL || strstr(order, "r1 ") != NULL
+        || strstr(order, "dead") != NULL || strstr(order, "never") != NULL) {
+        fprintf(stderr, "tab order: %s\n", order);
+        ok = false;
+    }
+
+#ifdef TILEFINCH_HOST_VIEWS
+    lxb_dom_node_t *field = NULL;
+    for (size_t i = 0; i < session.page.layout.control_count; i++) {
+        lxb_dom_node_t *node = session.page.layout.controls[i].node;
+        const char *id = document_attribute(node, "id", NULL);
+        if (id != NULL && strcmp(id, "field") == 0) field = node;
+    }
+    char value[32] = "";
+    ok = ok && controller_focus_node(&controller, field)
+        && controller_insert_text(&controller, "ad", 2)
+        && controller_move_caret(&controller, CONTROLLER_CARET_LEFT, false)
+        && controller_insert_text(&controller, "bxc", 3)
+        && controller_move_caret(&controller, CONTROLLER_CARET_LEFT, false)
+        && controller_backspace(&controller)
+        && controller_text_value(&controller, value, sizeof(value), NULL)
+        && strcmp(value, "abcd") == 0
+        && controller_move_caret(&controller, CONTROLLER_CARET_ALL, false)
+        && controller_insert_text(&controller, "z", 1)
+        && controller_text_value(&controller, value, sizeof(value), NULL)
+        && strcmp(value, "z") == 0
+        && reader_logged(&session, "")
+        && controller_focus_next(&controller)
+        && reader_logged(&session, "change:field");
+    if (!ok) fprintf(stderr, "edited to %s\n", value);
+#endif
+    navigation_destroy(&session);
+    if (budget.current != 0) {
+        fprintf(stderr, "reader: %zu bytes left owned\n", budget.current);
+        ok = false;
+    }
+    if (!budget_uninstall_lexbor(&budget)) ok = false;
+    return ok ? 0 : 1;
+}
+
+/* A page without scripts: the engine's defaults do the same. */
+static int run_scriptless_reader(void)
+{
+    puts("test: presses without scripts");
+    static const char page[] =
+        "<!doctype html><meta name=viewport content='width=device-width'>"
+        "<style>body{margin:0}body>*{position:absolute;margin:0;top:0;left:0}"
+        "</style><details id=det style='width:100px'><p>inner</p></details>"
+        "<details id=sum style='left:120px;width:100px'><summary>s</summary>"
+        "<p>inner</p></details><svg style='left:240px' width=60 height=60>"
+        "<a href=#pic><path d='M0 0L60 0L0 60Z'/></a></svg>"
+        "<form action=/find style='left:320px'><button name=q value=1 "
+        "style='width:60px;height:30px'>go</button></form>";
+    Budget budget;
+    budget_init(&budget, 16u * MIB);
+    if (!budget_install_lexbor(&budget)) return 1;
+    static NavigationSession session;
+    memset(&session, 0, sizeof(session));
+    static BrowserController controller;
+    bool ok = navigation_init(&session, &budget, 2)
+        && navigation_commit_html(
+               &session, navigation_begin(&session),
+               "https://forms.test/plain", page, sizeof(page) - 1u, 480,
+               NULL, NULL, true)
+        && controller_init(&controller, &session);
+    static const struct { int x; const char *id; } details[] = {
+        {10, "det"}, {130, "sum"}};
+    ControllerAction action = {0};
+    for (size_t i = 0; ok && i < sizeof(details) / sizeof(details[0]); i++) {
+        bool activate = false;
+        ok = controller_pointer_event(&controller, CONTROLLER_POINTER_DOWN,
+                                      details[i].x, 6, &activate)
+            && controller_pointer_event(&controller, CONTROLLER_POINTER_UP,
+                                        details[i].x, 6, &activate)
+            && activate && controller_activate(&controller, &action);
+        const char *open = NULL;
+        for (size_t box = 0; box < session.page.layout.node_box_count; box++) {
+            lxb_dom_node_t *node = session.page.layout.node_boxes[box].node;
+            const char *id = document_attribute(node, "id", NULL);
+            if (id != NULL && strcmp(id, details[i].id) == 0)
+                open = document_attribute(node, "open", NULL);
+        }
+        if (open == NULL) {
+            fprintf(stderr, "%s stayed closed\n", details[i].id);
+            ok = false;
+        }
+    }
+    bool activate = false;
+    ok = ok && controller_pointer_event(&controller, CONTROLLER_POINTER_DOWN,
+                                        245, 5, &activate)
+        && controller_pointer_event(&controller, CONTROLLER_POINTER_UP,
+                                    245, 5, &activate)
+        && activate && controller_activate(&controller, &action)
+        && action.type == CONTROLLER_ACTION_NAVIGATE
+        && strcmp(action.url, "https://forms.test/plain#pic") == 0;
+    if (!ok) fprintf(stderr, "svg link: %d %s\n", (int) action.type, action.url);
+    /* A GET describes no body. */
+    ok = ok && controller_focus_at(&controller, 330, 10)
+        && controller_activate(&controller, &action)
+        && action.type == CONTROLLER_ACTION_FORM_SUBMIT
+        && strcmp(action.method, "GET") == 0 && action.content_type[0] == '\0'
+        && strcmp(action.url, "https://forms.test/find?q=1") == 0;
+    if (!ok) fprintf(stderr, "form: %d %s\n", (int) action.type, action.url);
+    navigation_destroy(&session);
+    if (budget.current != 0) ok = false;
+    if (!budget_uninstall_lexbor(&budget)) ok = false;
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -306,6 +529,7 @@ int main(int argc, char **argv)
         {"page-document-children", "<div id=host></div>"},
         {"dom0-forms", "<div id=host></div>"},
         {"control-defaults", "<div id=host></div>"},
+        {"control-values", "<div id=host></div>"},
         {"dialog-submission", "<div id=host></div>"},
         {"focus-rendering", "<div id=host></div>"},
         {"range-text", "<div id=host></div>"},
@@ -379,6 +603,8 @@ int main(int argc, char **argv)
         failures += run_stream_probe(stream_probes[at].name,
                                      stream_probes[at].body);
     }
+    if (argc < 2 || strcmp(argv[1], "reader") == 0)
+        failures += run_reader() + run_scriptless_reader();
     if (failures != 0) return 1;
     puts("web forms and DOM tests passed");
     return 0;

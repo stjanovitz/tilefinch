@@ -1,7 +1,8 @@
-/* Bounded CSS basic shapes for clip-path (see clip_shape.h). */
+/* CSS basic shapes for clip-path (see clip_shape.h). */
 #include "clip_shape.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,14 +12,11 @@
 #define CLIP_SHAPE_AXIS_MASK ((1u << CLIP_SHAPE_AXIS_BITS) - 1u)
 #define CLIP_SHAPE_CENTER_MASK 0x1ffu
 #define CLIP_SHAPE_RADIUS_MASK 0x3ffu
-/* Vertex grids; both hold the box's edges and middle exactly. */
-#define CLIP_SHAPE_TRIANGLE_STEPS 14
-#define CLIP_SHAPE_QUAD_STEPS 6
-#define CLIP_SHAPE_CODE_VERTICES 4u
-#define CLIP_SHAPE_TURN_SHIFT 16u
 /* LayoutNodeBox keeps its clip insets in a byte each. */
 #define CLIP_SHAPE_INSET_LIMIT 255
 #define CLIP_SHAPE_ROOT_FONT_PX 16.0f
+/* Far outside any layout coordinate, and still exact as an int. */
+#define CLIP_SHAPE_LENGTH_LIMIT 1000000
 
 static void skip_space(const char **at)
 {
@@ -37,11 +35,42 @@ static bool take_word(const char **at, const char *word)
     return true;
 }
 
-static bool take_dimension(const char **at, ClipShapeLength *length)
+/* A length in a unit of its own, or a math function of such. */
+static bool take_other_length(const Stylesheet *sheet, const char **at,
+                              ClipShapeLength *length)
+{
+    size_t count = 0, depth = 0;
+    for (char c; (c = (*at)[count]) != '\0'; count++) {
+        if (depth == 0 && !isalnum((unsigned char) c) && c != '.' && c != '('
+            && !(count == 0 && (c == '-' || c == '+'))) break;
+        if (c == '(') depth++;
+        else if (c == ')' && --depth == 0) {
+            count++;
+            break;
+        }
+    }
+    bool percent = false;
+    int px = sheet == NULL || count == 0 || depth != 0 ? INT_MIN
+        : style_parse_length(sheet, *at, count, INT_MIN, &percent);
+    /* Anything larger is no length, but the style's name for a sum. */
+    if (px < -CLIP_SHAPE_LENGTH_LIMIT || px > CLIP_SHAPE_LENGTH_LIMIT)
+        return false;
+    *length = (ClipShapeLength) {0};
+    if (percent) length->percent = (float) px;
+    else length->px = (float) px;
+    *at += count;
+    skip_space(at);
+    return true;
+}
+
+static bool take_dimension(const Stylesheet *sheet, const char **at,
+                           ClipShapeLength *length)
 {
     char *end = NULL;
+    const char *start = *at;
     float number = strtof(*at, &end);
-    if (end == *at || !isfinite(number)) return false;
+    if (end == *at) return take_other_length(sheet, at, length);
+    if (!isfinite(number)) return false;
     *length = (ClipShapeLength) {0};
     *at = end;
     if (**at == '%') {
@@ -54,22 +83,24 @@ static bool take_dimension(const char **at, ClipShapeLength *length)
     else if (take_word(at, "em")) length->em = number;
     else if (take_word(at, "rem"))
         length->px = number * CLIP_SHAPE_ROOT_FONT_PX;
-    else if (isalpha((unsigned char) **at) || number != 0.0f) return false;
+    else if (isalpha((unsigned char) **at)) {
+        *at = start;
+        return take_other_length(sheet, at, length);
+    } else if (number != 0.0f) return false;
     skip_space(at);
     return true;
 }
 
-/* A length, or a calc() sum of lengths without nested functions. */
-static bool take_length(const char **at, ClipShapeLength *length)
+/* A calc() sum of lengths without nested sums. */
+static bool take_sum(const Stylesheet *sheet, const char **at,
+                     ClipShapeLength *length)
 {
-    if (strncasecmp(*at, "calc(", 5) != 0) return take_dimension(at, length);
-    *at += 5;
     ClipShapeLength sum = {0};
     float sign = 1.0f;
     for (;;) {
         ClipShapeLength term;
         skip_space(at);
-        if (!take_dimension(at, &term)) return false;
+        if (!take_dimension(sheet, at, &term)) return false;
         sum.px += sign * term.px;
         sum.percent += sign * term.percent;
         sum.em += sign * term.em;
@@ -84,6 +115,18 @@ static bool take_length(const char **at, ClipShapeLength *length)
     return true;
 }
 
+static bool take_length(const Stylesheet *sheet, const char **at,
+                        ClipShapeLength *length)
+{
+    if (strncasecmp(*at, "calc(", 5) != 0)
+        return take_dimension(sheet, at, length);
+    const char *inside = *at + 5;
+    if (!take_sum(sheet, &inside, length))
+        return take_other_length(sheet, at, length);
+    *at = inside;
+    return true;
+}
+
 static bool length_is_zero(const ClipShapeLength *length)
 {
     return length->px == 0.0f && length->percent == 0.0f
@@ -91,26 +134,28 @@ static bool length_is_zero(const ClipShapeLength *length)
 }
 
 /* A radius: a negative number is invalid, and a negative calc() is 0. */
-static bool take_radius(const char **at, ClipShapeLength *length)
+static bool take_radius(const Stylesheet *sheet, const char **at, ClipShapeLength *length)
 {
     bool sum = strncasecmp(*at, "calc(", 5) == 0;
-    if (!take_length(at, length)) return false;
+    if (!take_length(sheet, at, length)) return false;
     return sum || (length->px >= 0.0f && length->percent >= 0.0f
                    && length->em >= 0.0f);
 }
 
-/* One to four radii, and after a slash one to four more. The corners
-   themselves are not kept. */
-static bool parse_corners(const char **at)
+/* One to four radii, and after a slash one to four more. */
+static bool parse_corners(const Stylesheet *sheet, const char **at,
+                          ClipShapeLength corner[8])
 {
     for (unsigned axis = 0; axis < 2; axis++) {
-        ClipShapeLength radius;
+        ClipShapeLength *radius = corner + 4u * axis;
         unsigned count = 0;
-        while (count < 4 && **at != ')' && **at != '/') {
-            if (!take_radius(at, &radius)) return false;
-            count++;
-        }
+        while (count < 4 && **at != ')' && **at != '/')
+            if (!take_radius(sheet, at, &radius[count++])) return false;
         if (count == 0) return false;
+        if (count < 2) radius[1] = radius[0];
+        if (count < 3) radius[2] = radius[0];
+        if (count < 4) radius[3] = radius[1];
+        if (axis == 0) memcpy(corner + 4, corner, 4u * sizeof(*corner));
         if (**at != '/' || axis != 0) break;
         (*at)++;
         skip_space(at);
@@ -118,37 +163,63 @@ static bool parse_corners(const char **at)
     return true;
 }
 
-static bool length_is_negative(const ClipShapeLength *length)
-{
-    return length->px < 0.0f || length->percent < 0.0f || length->em < 0.0f;
-}
-
 static bool length_equal(const ClipShapeLength *a, const ClipShapeLength *b)
 {
     return a->px == b->px && a->percent == b->percent && a->em == b->em;
 }
 
-static bool parse_inset(const char **at, ClipShape *shape)
+/* 100% less a length and, when given, one more. */
+static ClipShapeLength length_from_end(const ClipShapeLength *length,
+                                       const ClipShapeLength *more)
 {
+    return (ClipShapeLength) {
+        .px = -length->px - (more == NULL ? 0.0f : more->px),
+        .percent = 100.0f - length->percent
+            - (more == NULL ? 0.0f : more->percent),
+        .em = -length->em - (more == NULL ? 0.0f : more->em)
+    };
+}
+
+/* inset(), or rect() or xywh() turned into one; `name` is its first
+   letter. */
+static bool parse_inset(const Stylesheet *sheet, const char **at,
+                        ClipShape *shape, char name)
+{
+    ClipShapeLength *value = shape->value;
     unsigned count = 0;
+    bool edges = name == 'r' || name == 'R', size = name == 'x' || name == 'X';
     while (**at != ')') {
         if (count != 0 && take_word(at, "round")) {
             shape->rounded = true;
-            if (!parse_corners(at)) return false;
+            if (!parse_corners(sheet, at, value + 4)) return false;
             break;
         }
-        if (count == 4 || !take_length(at, &shape->value[count])) return false;
+        if (count == 4) return false;
+        if (edges && take_word(at, "auto"))
+            value[count].percent = count == 1 || count == 2 ? 100.0f : 0.0f;
+        else if (!(size && count > 1 ? take_radius(sheet, at, &value[count])
+                   : take_length(sheet, at, &value[count]))) return false;
         count++;
     }
-    if (count == 0) return false;
-    if (count < 2) shape->value[1] = shape->value[0];
-    if (count < 3) shape->value[2] = shape->value[0];
-    if (count < 4) shape->value[3] = shape->value[1];
+    if (count == 0 || ((edges || size) && count != 4)) return false;
+    if (count < 2) value[1] = value[0];
+    if (count < 3) value[2] = value[0];
+    if (count < 4) value[3] = value[1];
+    if (edges) {
+        value[1] = length_from_end(&value[1], NULL);
+        value[2] = length_from_end(&value[2], NULL);
+    } else if (size) {
+        ClipShapeLength x = value[0], y = value[1];
+        value[1] = length_from_end(&value[2], &x);
+        value[2] = length_from_end(&value[3], &y);
+        value[0] = y;
+        value[3] = x;
+    }
     return true;
 }
 
 /* One or two parts; the four-part edge offsets are not read. */
-static bool parse_position(const char **at, ClipShape *shape)
+static bool parse_position(const Stylesheet *sheet, const char **at, ClipShape *shape)
 {
     ClipShapeLength *x = &shape->value[2], *y = &shape->value[3];
     bool have_x = false, have_y = false;
@@ -168,7 +239,7 @@ static bool parse_position(const char **at, ClipShape *shape)
             *y = value;
         } else if (!take_word(at, "center")) {
             /* `center` leaves its axis at the default, the middle. */
-            if (!take_length(at, &value)) return false;
+            if (!take_length(sheet, at, &value)) return false;
             if (part == 0) {
                 have_x = true;
                 *x = value;
@@ -181,7 +252,8 @@ static bool parse_position(const char **at, ClipShape *shape)
     return true;
 }
 
-static bool parse_round(const char **at, ClipShape *shape)
+static bool parse_round(const Stylesheet *sheet, const char **at,
+                        ClipShape *shape)
 {
     unsigned radii = shape->kind == CLIP_SHAPE_CIRCLE ? 1u : 2u;
     shape->radius[0] = shape->radius[1] = CLIP_SHAPE_RADIUS_CLOSEST;
@@ -193,7 +265,7 @@ static bool parse_round(const char **at, ClipShape *shape)
                 shape->radius[i] = CLIP_SHAPE_RADIUS_CLOSEST;
             else if (take_word(at, "farthest-side"))
                 shape->radius[i] = CLIP_SHAPE_RADIUS_FARTHEST;
-            else if (take_radius(at, &shape->value[i]))
+            else if (take_radius(sheet, at, &shape->value[i]))
                 shape->radius[i] = CLIP_SHAPE_RADIUS_LENGTH;
             else return false;
         }
@@ -203,70 +275,175 @@ static bool parse_round(const char **at, ClipShape *shape)
         shape->radius[1] = shape->radius[0];
         shape->value[1] = shape->value[0];
     }
-    return !positioned || (**at != ')' && parse_position(at, shape));
+    return !positioned || (**at != ')' && parse_position(sheet, at, shape));
 }
 
-static bool parse_polygon(const char **at, ClipShape *shape)
+static float resolve_length(const ClipShapeLength *length, float basis,
+                            float font_px)
+{
+    float limit = (float) CLIP_SHAPE_LENGTH_LIMIT;
+    float value = length->px + length->percent * basis / 100.0f
+        + length->em * font_px;
+    if (!(value > -limit)) return -limit;
+    return value < limit ? value : limit;
+}
+
+/* Reads the vertices, into `outline` when there is one: a box of `size`. */
+static bool read_vertices(const Stylesheet *sheet, const char **at,
+                          ClipShape *shape, ClipShapeOutline *outline,
+                          const int size[2], float font_px)
+{
+    ClipShapeLength first[2] = {{0}, {0}}, vertex[2];
+    bool same[2] = {true, true};
+    for (size_t count = 0;; count++) {
+        for (unsigned axis = 0; axis < 2; axis++) {
+            if (!take_length(sheet, at, &vertex[axis])) return false;
+            if (count == 0) first[axis] = vertex[axis];
+            else same[axis] = same[axis]
+                && length_equal(&vertex[axis], &first[axis]);
+        }
+        if (outline != NULL)
+            clip_shape_outline_point(outline,
+                resolve_length(&vertex[0], (float) size[0], font_px),
+                resolve_length(&vertex[1], (float) size[1], font_px),
+                count == 0);
+        if (**at != ',') {
+            if (shape != NULL) shape->flat = same[0] || same[1] || count < 2;
+            return true;
+        }
+        (*at)++;
+        skip_space(at);
+    }
+}
+
+static bool take_fill_rule(const char **at, ClipShape *shape)
 {
     shape->evenodd = take_word(at, "evenodd");
-    if (shape->evenodd || take_word(at, "nonzero")) {
-        if (**at != ',') return false;
-        (*at)++;
-        skip_space(at);
-    }
-    bool flat_x = true, flat_y = true;
-    for (;;) {
-        ClipShapeLength x, y;
-        if (!take_length(at, &x) || !take_length(at, &y)) return false;
-        if (shape->count != 0) {
-            flat_x = flat_x && length_equal(&x, &shape->value[0]);
-            flat_y = flat_y && length_equal(&y, &shape->value[1]);
-        }
-        if (shape->count < CLIP_SHAPE_VERTEX_LIMIT) {
-            shape->value[2u * shape->count] = x;
-            shape->value[2u * shape->count + 1u] = y;
-        }
-        shape->count++;
-        if (**at == ')') break;
-        if (**at != ',') return false;
-        (*at)++;
-        skip_space(at);
-    }
-    shape->flat = flat_x || flat_y || shape->count < 3;
+    if (!shape->evenodd && !take_word(at, "nonzero")) return true;
+    if (**at != ',') return false;
+    (*at)++;
+    skip_space(at);
     return true;
 }
 
-bool clip_shape_parse(const char *text, ClipShape *shape)
+/* A string, or for url() bare text, up to the closing bracket. */
+static bool take_text(const char **at, ClipShape *shape)
 {
-    static const struct {
-        const char *name;
-        ClipShapeKind kind;
-        bool (*parse)(const char **at, ClipShape *shape);
-    } shapes[] = {
-        {"inset(", CLIP_SHAPE_INSET, parse_inset},
-        {"circle(", CLIP_SHAPE_CIRCLE, parse_round},
-        {"ellipse(", CLIP_SHAPE_ELLIPSE, parse_round},
-        {"polygon(", CLIP_SHAPE_POLYGON, parse_polygon}
+    bool path = shape->kind == CLIP_SHAPE_PATH;
+    char quote = '\0';
+    if (**at == '"' || **at == '\'') quote = *(*at)++;
+    if (quote == '\0' && path) return false;
+    skip_space(at);
+    const char *end = strchr(*at, quote == '\0' ? ')' : quote);
+    if (end == NULL) return false;
+    shape->text = *at;
+    shape->length = (size_t) (end - *at);
+    *at = quote == '\0' ? end : end + 1;
+    skip_space(at);
+    if (path)
+        /* The data starts with a move, and is no markup. */
+        return (*shape->text == 'M' || *shape->text == 'm')
+            && memchr(shape->text, '<', shape->length) == NULL
+            && memchr(shape->text, '"', shape->length) == NULL;
+    if (shape->length < 2 || *shape->text != '#') return false;
+    shape->text++;
+    shape->length--;
+    return true;
+}
+
+static bool take_box(const char **at, ClipShape *shape)
+{
+    static const struct { const char *name; ClipShapeBox box; } boxes[] = {
+        {"border-box", CLIP_SHAPE_BORDER_BOX},
+        {"padding-box", CLIP_SHAPE_PADDING_BOX},
+        {"content-box", CLIP_SHAPE_CONTENT_BOX},
+        {"margin-box", CLIP_SHAPE_MARGIN_BOX},
+        /* What the boxes of SVG stand for on others. */
+        {"fill-box", CLIP_SHAPE_CONTENT_BOX},
+        {"stroke-box", CLIP_SHAPE_BORDER_BOX},
+        {"view-box", CLIP_SHAPE_BORDER_BOX}
     };
-    skip_space(&text);
-    for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
-        size_t length = strlen(shapes[i].name);
-        if (strncasecmp(text, shapes[i].name, length) != 0) continue;
-        *shape = (ClipShape) {.kind = shapes[i].kind};
-        text += length;
-        skip_space(&text);
-        if (!shapes[i].parse(&text, shape) || *text != ')') return false;
-        text++;
-        skip_space(&text);
-        return *text == '\0';
-    }
+    for (size_t i = 0; i < sizeof(boxes) / sizeof(boxes[0]); i++)
+        if (take_word(at, boxes[i].name)) {
+            shape->box = boxes[i].box;
+            return true;
+        }
     return false;
+}
+
+static bool parse_function(const Stylesheet *sheet, const char **at,
+                           ClipShape *shape)
+{
+    static const struct { const char *name; ClipShapeKind kind; } shapes[] = {
+        {"inset(", CLIP_SHAPE_INSET}, {"rect(", CLIP_SHAPE_INSET},
+        {"xywh(", CLIP_SHAPE_INSET}, {"circle(", CLIP_SHAPE_CIRCLE},
+        {"ellipse(", CLIP_SHAPE_ELLIPSE}, {"polygon(", CLIP_SHAPE_POLYGON},
+        {"path(", CLIP_SHAPE_PATH}, {"url(", CLIP_SHAPE_REFERENCE}
+    };
+    const char *name = *at;
+    size_t i = 0, length = 0;
+    for (;; i++) {
+        if (i == sizeof(shapes) / sizeof(shapes[0])) return false;
+        length = strlen(shapes[i].name);
+        if (strncasecmp(name, shapes[i].name, length) == 0) break;
+    }
+    shape->kind = shapes[i].kind;
+    *at += length;
+    skip_space(at);
+    bool read = false;
+    switch (shape->kind) {
+    case CLIP_SHAPE_INSET:
+        read = parse_inset(sheet, at, shape, *name);
+        break;
+    case CLIP_SHAPE_CIRCLE:
+    case CLIP_SHAPE_ELLIPSE:
+        read = parse_round(sheet, at, shape);
+        break;
+    case CLIP_SHAPE_POLYGON:
+        read = take_fill_rule(at, shape);
+        shape->text = *at;
+        read = read && read_vertices(sheet, at, shape, NULL, NULL, 0.0f);
+        break;
+    case CLIP_SHAPE_PATH:
+        read = take_fill_rule(at, shape) && take_text(at, shape);
+        break;
+    case CLIP_SHAPE_REFERENCE:
+        read = take_text(at, shape);
+        break;
+    }
+    if (!read || **at != ')') return false;
+    (*at)++;
+    skip_space(at);
+    return true;
+}
+
+bool clip_shape_parse(const Stylesheet *sheet, const char *text,
+                      ClipShape *shape)
+{
+    *shape = (ClipShape) {0};
+    skip_space(&text);
+    bool boxed = take_box(&text, shape);
+    /* A box alone is its own edges. */
+    if (*text == '\0') return boxed;
+    if (!parse_function(sheet, &text, shape)) return false;
+    if (shape->kind == CLIP_SHAPE_REFERENCE) return !boxed && *text == '\0';
+    if (!boxed) (void) take_box(&text, shape);
+    return *text == '\0';
 }
 
 static bool insets_close(const ClipShapeLength *a, const ClipShapeLength *b)
 {
     return a->percent + b->percent >= 100.0f && a->px + b->px >= 0.0f
         && a->em + b->em >= 0.0f;
+}
+
+bool clip_shape_parse_rect(const Stylesheet *sheet, char *text,
+                           ClipShape *shape)
+{
+    for (char *at = text; *at != '\0'; at++)
+        if (*at == ',') *at = ' ';
+    return strncasecmp(text, "rect(", 5) == 0
+        && clip_shape_parse(sheet, text, shape);
 }
 
 bool clip_shape_always_empty(const ClipShape *shape)
@@ -283,34 +460,177 @@ bool clip_shape_always_empty(const ClipShape *shape)
                 && length_is_zero(&shape->value[1]));
     case CLIP_SHAPE_POLYGON:
         return shape->flat;
+    default:
+        return false;
     }
-    return false;
 }
 
-bool clip_shape_uniform_inset(const ClipShape *shape, unsigned limit,
-                              unsigned *inset, bool *percent)
+static bool whole_px(const ClipShapeLength *length, unsigned limit,
+                     unsigned *px)
 {
-    if (shape->kind != CLIP_SHAPE_INSET) return false;
-    const ClipShapeLength *value = shape->value;
-    for (unsigned i = 1; i < 4; i++)
-        if (!length_equal(&value[0], &value[i])) return false;
-    if (length_is_negative(value) || value->em != 0.0f
-        || (value->percent != 0.0f && value->px != 0.0f)) return false;
-    *percent = value->percent != 0.0f;
-    float number = *percent ? value->percent : value->px;
-    if (number > (float) limit || number != floorf(number)) return false;
-    *inset = (unsigned) number;
+    if (length->percent != 0.0f || length->em != 0.0f || length->px < 0.0f
+        || length->px > (float) limit || length->px != floorf(length->px))
+        return false;
+    *px = (unsigned) length->px;
     return true;
 }
 
-static float resolve_length(const ClipShapeLength *length, float basis,
-                            float font_px)
+bool clip_shape_uniform_inset(const ClipShape *shape, unsigned limit,
+                              unsigned radius_limit, unsigned *inset,
+                              bool *percent, unsigned *radius)
 {
-    float value = length->px + length->percent * basis / 100.0f
-        + length->em * font_px;
-    /* Far outside any layout coordinate, and still exact as an int. */
-    if (!(value > -1000000.0f)) return -1000000.0f;
-    return value < 1000000.0f ? value : 1000000.0f;
+    if (shape->kind != CLIP_SHAPE_INSET
+        || shape->box != CLIP_SHAPE_BORDER_BOX) return false;
+    const ClipShapeLength *value = shape->value;
+    for (unsigned i = 1; i < 12; i++)
+        if (!length_equal(&value[i < 4 ? 0 : 4], &value[i])) return false;
+    ClipShapeLength size = value[0];
+    *percent = size.percent != 0.0f && size.px == 0.0f && size.em == 0.0f;
+    if (*percent) size = (ClipShapeLength) {.px = size.percent};
+    return whole_px(&size, limit, inset)
+        && whole_px(&value[4], radius_limit, radius);
+}
+
+void clip_shape_outline_begin(ClipShapeOutline *outline, Budget *budget,
+                              int width, int height)
+{
+    *outline = (ClipShapeOutline) {
+        .budget = budget,
+        .unit = {(float) CLIP_SHAPE_POLYGON_UNIT / (float) width,
+                 (float) CLIP_SHAPE_POLYGON_UNIT / (float) height},
+        .turn = {1.0f, 0.0f, 0.0f, 1.0f}
+    };
+}
+
+static void outline_push(ClipShapeOutline *outline, const int32_t vertex[2])
+{
+    ClipShapePolygon *polygon = &outline->polygon;
+    int32_t kept[2] = {vertex[0], vertex[1]};
+    if (outline->failed) return;
+    if (polygon->count == outline->capacity) {
+        size_t capacity = outline->capacity == 0
+            ? 16u : outline->capacity * 2u;
+        void *grown = capacity > CLIP_SHAPE_VERTEX_LIMIT ? NULL
+            : budget_realloc(outline->budget, polygon->vertex,
+                             capacity * sizeof(*polygon->vertex));
+        if (grown == NULL) {
+            outline->failed = true;
+            return;
+        }
+        polygon->vertex = grown;
+        outline->capacity = capacity;
+    }
+    memcpy(polygon->vertex[polygon->count++], kept, sizeof(kept));
+}
+
+/* The contours are one closed line: each after the first is reached from
+   the first one's start and left the same way, which covers nothing. */
+static void outline_close(ClipShapeOutline *outline)
+{
+    if (outline->polygon.count == 0) return;
+    outline_push(outline, outline->polygon.vertex[outline->contour]);
+    if (outline->contour != 0)
+        outline_push(outline, outline->polygon.vertex[0]);
+}
+
+void clip_shape_outline_point(void *opaque, float x, float y, bool starts)
+{
+    enum { REACH = 32 * CLIP_SHAPE_POLYGON_UNIT };
+    ClipShapeOutline *outline = opaque;
+    float at[2] = {outline->turn[0] * x + outline->turn[2] * y,
+                   outline->turn[1] * x + outline->turn[3] * y};
+    int32_t vertex[2];
+    for (unsigned axis = 0; axis < 2; axis++) {
+        float unit = (at[axis] + outline->origin[axis]) * outline->unit[axis];
+        vertex[axis] = !(unit > (float) -REACH) ? -REACH
+            : unit < (float) REACH ? (int32_t) floorf(unit + 0.5f) : REACH;
+    }
+    if (starts) {
+        outline_close(outline);
+        outline->contour = outline->polygon.count;
+    }
+    outline_push(outline, vertex);
+}
+
+/* A row starts one stretch at most per place the outline turns downwards,
+   and a column per place it turns right. */
+static uint16_t polygon_runs(const ClipShapePolygon *polygon, unsigned axis)
+{
+    size_t count = polygon->count, turns = 0;
+    int last = 0;
+    for (size_t i = 0; i < 2u * count; i++) {
+        int step = polygon->vertex[(i + 1u) % count][axis]
+            - polygon->vertex[i % count][axis];
+        if (step == 0) continue;
+        if (step > 0 && last < 0 && i >= count) turns++;
+        last = step;
+    }
+    return (uint16_t) (turns == 0 ? 1u : turns);
+}
+
+static size_t polygon_bytes(uint32_t count)
+{
+    return count * 3u * sizeof(int32_t);
+}
+
+bool clip_shape_outline_end(ClipShapeOutline *outline,
+                            ClipShapePolygon *polygon)
+{
+    if (outline->contour != 0) outline_close(outline);
+    *polygon = outline->polygon;
+    void *sized = outline->failed || polygon->count == 0 ? NULL
+        : budget_realloc(outline->budget, polygon->vertex,
+                         polygon_bytes(polygon->count));
+    if (sized == NULL) {
+        budget_free(outline->budget, polygon->vertex);
+        *polygon = (ClipShapePolygon) {0};
+        return false;
+    }
+    polygon->vertex = sized;
+    polygon->runs[0] = polygon_runs(polygon, 1u);
+    polygon->runs[1] = polygon_runs(polygon, 0u);
+    return true;
+}
+
+bool clip_shape_polygon_equal(const ClipShapePolygon *a,
+                              const ClipShapePolygon *b)
+{
+    return a->count == b->count && a->evenodd == b->evenodd
+        && a->mask_size == b->mask_size
+        && (a->count == 0
+            || memcmp(a->vertex, b->vertex,
+                      a->count * sizeof(*a->vertex)) == 0)
+        && (a->mask_size == 0
+            || memcmp(a->mask, b->mask, a->mask_size) == 0);
+}
+
+void clip_shape_polygon_free(Budget *budget, ClipShapePolygon *polygon)
+{
+    budget_free(budget, polygon->vertex);
+    budget_free(budget, polygon->mask);
+    *polygon = (ClipShapePolygon) {0};
+}
+
+bool clip_shape_polygon_copy(Budget *budget, const ClipShapePolygon *from,
+                             ClipShapePolygon *to)
+{
+    *to = *from;
+    to->vertex = NULL;
+    to->mask = NULL;
+    if (from->count != 0) {
+        to->vertex = budget_malloc(budget, polygon_bytes(from->count));
+        if (to->vertex == NULL) return false;
+        memcpy(to->vertex, from->vertex, from->count * sizeof(*from->vertex));
+    }
+    if (from->mask_size != 0) {
+        to->mask = budget_malloc(budget, from->mask_size);
+        if (to->mask == NULL) {
+            clip_shape_polygon_free(budget, to);
+            return false;
+        }
+        memcpy(to->mask, from->mask, from->mask_size);
+    }
+    return true;
 }
 
 static int round_px(float value)
@@ -323,15 +643,63 @@ static int smaller(int a, int b)
     return a < b ? a : b;
 }
 
-static void resolve_inset(const ClipShape *shape, int width, int height,
-                          float font_px, ClipShapeRegion *region)
+/* A quarter of an ellipse, clockwise from `quarter` right angles past its
+   leftmost point; a corner without radii is a point. */
+static void outline_quarter(ClipShapeOutline *outline, float cx, float cy,
+                            float rx, float ry, unsigned quarter)
 {
-    int side[4];
-    bool outside = false;
+    float longer = fmaxf(rx, ry);
+    unsigned steps = longer <= 0.0f ? 0u : fminf(rx, ry) < 0.5f ? 1u
+        : longer < 64.0f ? 8u : 16u;
+    for (unsigned i = 0; i <= steps; i++) {
+        float angle = ((float) quarter
+            + (steps == 0 ? 0.0f : (float) i / (float) steps)) * 1.57079633f;
+        clip_shape_outline_point(outline, cx - rx * cosf(angle),
+                                 cy - ry * sinf(angle),
+                                 quarter == 0 && i == 0);
+    }
+}
+
+/* An inset the codes do not hold: each corner is a quarter ellipse. */
+static void outline_inset(const ClipShape *shape, const float side[4],
+                          int width, int height, const float size[2],
+                          float font_px, ClipShapeOutline *outline)
+{
+    float edge[4] = {side[0], (float) width - side[1],
+                     (float) height - side[2], side[3]};
+    float radius[8], fit = 1.0f;
+    for (unsigned i = 0; i < 8; i++)
+        radius[i] = fmaxf(0.0f, resolve_length(&shape->value[4u + i],
+                                               size[i / 4u], font_px));
+    /* Radii that do not fit along a side shrink together. */
     for (unsigned i = 0; i < 4; i++) {
-        side[i] = round_px(resolve_length(&shape->value[i],
-            (float) (i % 2u == 0 ? height : width), font_px));
-        outside = outside || side[i] < 0;
+        unsigned next = (i + 1u) % 4u, axis = i % 2u;
+        float room = axis == 0 ? edge[1] - edge[3] : edge[2] - edge[0];
+        float sum = radius[4u * axis + i] + radius[4u * axis + next];
+        if (sum * fit > room) fit = room / sum;
+    }
+    for (unsigned i = 0; i < 4; i++) {
+        float rx = radius[i] * fit, ry = radius[4u + i] * fit;
+        bool right = i == 1u || i == 2u, bottom = i >= 2u;
+        outline_quarter(outline, right ? edge[1] - rx : edge[3] + rx,
+                        bottom ? edge[2] - ry : edge[0] + ry, rx, ry, i);
+    }
+}
+
+static void resolve_inset(const ClipShape *shape, int width, int height,
+                          const int box[4], const float size[2],
+                          float font_px, ClipShapeOutline *outline,
+                          ClipShapeRegion *region)
+{
+    float exact[4];
+    int side[4];
+    for (unsigned i = 0; i < 4; i++) {
+        exact[i] = (float) box[i]
+            + resolve_length(&shape->value[i], size[1u - i % 2u], font_px);
+        side[i] = round_px(exact[i]);
+        /* Past the box, overflow and shadows show. An axis clips both of
+           its sides or none. */
+        if (side[i] < 0) region->open[1u - i % 2u] = true;
     }
     int top = side[0], right = side[1], bottom = side[2], left = side[3];
     if ((left > 0 ? left : 0) >= width - (right > 0 ? right : 0)
@@ -339,74 +707,47 @@ static void resolve_inset(const ClipShape *shape, int width, int height,
         region->empty = true;
         return;
     }
-    /* A side outside the box lets overflow and shadows show there. */
-    if (outside) return;
+    if (region->open[0] && region->open[1]) return;
     region->clips = true;
+    if (region->open[0]) left = right = 0;
+    if (region->open[1]) top = bottom = 0;
     region->inset_x = smaller(smaller(left, right), CLIP_SHAPE_INSET_LIMIT);
     region->inset_y = smaller(smaller(top, bottom), CLIP_SHAPE_INSET_LIMIT);
+    if (region->open[0] || region->open[1]) return;
     int limit = (int) (CLIP_SHAPE_AXIS_MASK >> 1);
-    int raw_x = left - right, raw_y = top - bottom;
-    bool asymmetric_overflow = raw_x > limit || raw_x < -limit
-        || raw_y > limit || raw_y < -limit;
-    int extra[2] = {raw_x, raw_y};
-    for (unsigned i = 0; i < 2; i++) {
-        if (extra[i] > limit) extra[i] = limit;
-        if (extra[i] < -limit) extra[i] = -limit;
-    }
-    if ((extra[0] != 0 || extra[1] != 0)
-        && (asymmetric_overflow
-            || smaller(left, right) > region->inset_x
-            || smaller(top, bottom) > region->inset_y)) {
-        /* More than a code holds: the rectangle, as an outline. */
-        ClipShapePolygon *polygon = &region->polygon;
-        int x[2] = {left, width - right}, y[2] = {top, height - bottom};
-        for (unsigned i = 0; i < 4; i++) {
-            polygon->vertex[i][0] = (int16_t) (((int64_t)
-                x[i == 1u || i == 2u] * CLIP_SHAPE_POLYGON_UNIT + width / 2)
-                / width);
-            polygon->vertex[i][1] = (int16_t) (((int64_t)
-                y[i / 2u] * CLIP_SHAPE_POLYGON_UNIT + height / 2) / height);
-        }
-        polygon->count = 4u;
-        polygon->runs[0] = polygon->runs[1] = 1u;
+    int extra[2] = {left - right, top - bottom};
+    if (shape->rounded || smaller(left, right) > region->inset_x
+        || smaller(top, bottom) > region->inset_y
+        || abs(extra[0]) > limit || abs(extra[1]) > limit) {
         region->inset_x = region->inset_y = 0;
-        return;
-    }
-    if (extra[0] == 0 && extra[1] == 0) {
-        int more_x = smaller(left - region->inset_x,
-                             (int) CLIP_SHAPE_AXIS_MASK);
-        int more_y = smaller(top - region->inset_y,
-                             (int) CLIP_SHAPE_AXIS_MASK);
-        if (more_x != 0 || more_y != 0)
-            region->code = (int) (((uint32_t) CLIP_SHAPE_CODE_INSET_BOTH << 28)
-                | (uint32_t) more_x
-                | ((uint32_t) more_y << CLIP_SHAPE_AXIS_BITS));
-        return;
-    }
-    region->code = (int) (((uint32_t) CLIP_SHAPE_CODE_INSET << 28)
-        | ((uint32_t) extra[0] & CLIP_SHAPE_AXIS_MASK)
-        | (((uint32_t) extra[1] & CLIP_SHAPE_AXIS_MASK)
-           << CLIP_SHAPE_AXIS_BITS));
+        outline_inset(shape, exact, width, height, size, font_px, outline);
+    } else if (extra[0] != 0 || extra[1] != 0)
+        region->code = (int) (((uint32_t) CLIP_SHAPE_CODE_INSET << 28)
+            | ((uint32_t) extra[0] & CLIP_SHAPE_AXIS_MASK)
+            | (((uint32_t) extra[1] & CLIP_SHAPE_AXIS_MASK)
+               << CLIP_SHAPE_AXIS_BITS));
 }
 
 static void resolve_round(const ClipShape *shape, int width, int height,
-                          float font_px, ClipShapeRegion *region)
+                          const int box[4], const float box_size[2],
+                          float font_px, ClipShapeOutline *outline,
+                          ClipShapeRegion *region)
 {
-    float size[2] = {(float) width, (float) height};
+    float size[2] = {box_size[0], box_size[1]};
     float center[2], radius[2], near_side[2], far_side[2];
     for (unsigned i = 0; i < 2; i++) {
         center[i] = resolve_length(&shape->value[2u + i], size[i], font_px);
         float before = fabsf(center[i]), after = fabsf(size[i] - center[i]);
         near_side[i] = before < after ? before : after;
         far_side[i] = before < after ? after : before;
+        center[i] += (float) box[i == 0 ? 3 : 0];
     }
     bool circle = shape->kind == CLIP_SHAPE_CIRCLE;
     if (circle) {
         near_side[0] = near_side[1] = fminf(near_side[0], near_side[1]);
         far_side[0] = far_side[1] = fmaxf(far_side[0], far_side[1]);
         size[0] = size[1] = sqrtf(
-            ((float) width * (float) width
-             + (float) height * (float) height) / 2.0f);
+            (size[0] * size[0] + size[1] * size[1]) / 2.0f);
     }
     for (unsigned i = 0; i < 2; i++) {
         radius[i] = shape->radius[i] == CLIP_SHAPE_RADIUS_CLOSEST
@@ -434,12 +775,11 @@ static void resolve_round(const ClipShape *shape, int width, int height,
         return;
     }
     if (farthest <= 1.0f) return;
+    region->clips = true;
     int rx = round_px(radius[0]), ry = round_px(radius[1]);
-    if (rx > (int) CLIP_SHAPE_AXIS_MASK || ry > (int) CLIP_SHAPE_AXIS_MASK)
-        return;
-    if (fabsf(center[0] - (float) width / 2.0f) < 1.0f
+    if (rx <= (int) CLIP_SHAPE_AXIS_MASK && ry <= (int) CLIP_SHAPE_AXIS_MASK
+        && fabsf(center[0] - (float) width / 2.0f) < 1.0f
         && fabsf(center[1] - (float) height / 2.0f) < 1.0f) {
-        region->clips = true;
         if (2 * rx < width)
             region->inset_x = smaller((width - 2 * rx) / 2,
                                       CLIP_SHAPE_INSET_LIMIT);
@@ -451,113 +791,50 @@ static void resolve_round(const ClipShape *shape, int width, int height,
         return;
     }
     int cx = round_px(center[0]), cy = round_px(center[1]);
-    if (!circle || cx < 0 || cy < 0 || cx > (int) CLIP_SHAPE_CENTER_MASK
-        || cy > (int) CLIP_SHAPE_CENTER_MASK
-        || rx > (int) CLIP_SHAPE_RADIUS_MASK) return;
-    region->clips = true;
-    region->code = (int) (((uint32_t) CLIP_SHAPE_CODE_CIRCLE_AT << 28)
-        | (uint32_t) cx | ((uint32_t) cy << 9) | ((uint32_t) rx << 18));
-}
-
-static int turn(const int a[2], const int b[2], const int c[2])
-{
-    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
-}
-
-/* A row starts one stretch at most per place the outline turns downwards,
-   and a column per place it turns right. */
-static uint8_t polygon_runs(const ClipShapePolygon *polygon, unsigned axis)
-{
-    unsigned count = polygon->count, turns = 0;
-    int last = 0;
-    for (unsigned i = 0; i < 2u * count; i++) {
-        int step = polygon->vertex[(i + 1u) % count][axis]
-            - polygon->vertex[i % count][axis];
-        if (step == 0) continue;
-        if (step > 0 && last < 0 && i >= count) turns++;
-        last = step;
-    }
-    return (uint8_t) (turns == 0 ? 1u : turns);
-}
-
-/* Any outline of up to CLIP_SHAPE_VERTEX_LIMIT vertices near the box. */
-static void resolve_outline(const ClipShape *shape, int width, int height,
-                            float font_px, ClipShapeRegion *region)
-{
-    ClipShapePolygon *polygon = &region->polygon;
-    for (unsigned i = 0; i < 2u * shape->count; i++) {
-        float size = (float) (i % 2u == 0 ? width : height);
-        float at = resolve_length(&shape->value[i], size, font_px)
-            * (float) CLIP_SHAPE_POLYGON_UNIT / size;
-        if (!(fabsf(at) < (float) INT16_MAX)) return;
-        polygon->vertex[i / 2u][i % 2u] = (int16_t) round_px(at);
-    }
-    polygon->count = (uint8_t) shape->count;
-    polygon->evenodd = shape->evenodd;
-    polygon->runs[0] = polygon_runs(polygon, 1u);
-    polygon->runs[1] = polygon_runs(polygon, 0u);
-    region->clips = true;
-}
-
-static void resolve_polygon(const ClipShape *shape, int width, int height,
-                            float font_px, ClipShapeRegion *region)
-{
-    if (shape->count > CLIP_SHAPE_VERTEX_LIMIT) return;
-    if (shape->count > CLIP_SHAPE_CODE_VERTICES) {
-        resolve_outline(shape, width, height, font_px, region);
+    if (circle && cx >= 0 && cy >= 0 && cx <= (int) CLIP_SHAPE_CENTER_MASK
+        && cy <= (int) CLIP_SHAPE_CENTER_MASK
+        && rx <= (int) CLIP_SHAPE_RADIUS_MASK) {
+        region->code = (int) (((uint32_t) CLIP_SHAPE_CODE_CIRCLE_AT << 28)
+            | (uint32_t) cx | ((uint32_t) cy << 9) | ((uint32_t) rx << 18));
         return;
     }
-    unsigned count = shape->count;
-    int steps = count == 3u ? CLIP_SHAPE_TRIANGLE_STEPS
-                            : CLIP_SHAPE_QUAD_STEPS;
-    unsigned bits = count == 3u ? 4u : 3u;
-    int vertex[CLIP_SHAPE_CODE_VERTICES][2];
-    uint32_t code = 0;
-    for (unsigned i = 0; i < 2u * count; i++) {
-        float size = (float) (i % 2u == 0 ? width : height);
-        float value = resolve_length(&shape->value[i], size, font_px);
-        int step = round_px(value * (float) steps / size);
-        /* Only a vertex the grid holds to the pixel is drawn there. */
-        if (step < 0 || step > steps
-            || fabsf((float) step * size / (float) steps - value) > 1.0f) {
-            resolve_outline(shape, width, height, font_px, region);
-            return;
-        }
-        vertex[i / 2u][i % 2u] = step;
-        code |= (uint32_t) step << (i * bits);
-    }
-    bool left = false, right = false;
-    for (unsigned i = 0; i < count; i++) {
-        int side = turn(vertex[i], vertex[(i + 1u) % count],
-                        vertex[(i + 2u) % count]);
-        if (side > 0) left = true;
-        if (side < 0) right = true;
-    }
-    if (!left && !right) {
-        region->empty = true;
-        return;
-    }
-    /* A row can cross a concave or crossed outline more than once. */
-    if (left && right) {
-        resolve_outline(shape, width, height, font_px, region);
-        return;
-    }
-    region->clips = true;
-    region->code = (int) (code | ((uint32_t) (count == 3u
-        ? CLIP_SHAPE_CODE_TRIANGLE : CLIP_SHAPE_CODE_QUAD) << 28));
+    for (unsigned i = 0; i < 4; i++)
+        outline_quarter(outline, center[0], center[1], radius[0], radius[1],
+                        i);
 }
 
-void clip_shape_resolve(const ClipShape *shape, int width, int height,
-                        float font_px, ClipShapeRegion *region)
+void clip_shape_resolve(const Stylesheet *sheet, const ClipShape *shape,
+                        int width, int height, const int box[4],
+                        float font_px, Budget *budget,
+                        ClipShapeRegion *region)
 {
     *region = (ClipShapeRegion) {0};
     if (width <= 0 || height <= 0) return;
-    if (clip_shape_always_empty(shape)) region->empty = true;
-    else if (shape->kind == CLIP_SHAPE_INSET)
-        resolve_inset(shape, width, height, font_px, region);
-    else if (shape->kind == CLIP_SHAPE_POLYGON)
-        resolve_polygon(shape, width, height, font_px, region);
-    else resolve_round(shape, width, height, font_px, region);
+    int inner[2] = {width - box[1] - box[3], height - box[0] - box[2]};
+    if (clip_shape_always_empty(shape) || inner[0] <= 0 || inner[1] <= 0) {
+        region->empty = true;
+        return;
+    }
+    float size[2] = {(float) inner[0], (float) inner[1]};
+    ClipShapeOutline outline;
+    clip_shape_outline_begin(&outline, budget, width, height);
+    if (shape->kind == CLIP_SHAPE_INSET) {
+        resolve_inset(shape, width, height, box, size, font_px, &outline,
+                      region);
+    } else if (shape->kind == CLIP_SHAPE_POLYGON) {
+        const char *at = shape->text;
+        outline.origin[0] = (float) box[3];
+        outline.origin[1] = (float) box[0];
+        outline.polygon.evenodd = shape->evenodd;
+        region->clips = read_vertices(sheet, &at, NULL, &outline, inner,
+                                      font_px);
+    } else {
+        resolve_round(shape, width, height, box, size, font_px, &outline,
+                      region);
+    }
+    if (outline.polygon.count == 0) return;
+    if (!clip_shape_outline_end(&outline, &region->polygon))
+        region->clips = false;
 }
 
 static int axis_field(int code, unsigned axis)
@@ -574,29 +851,6 @@ static int inset_field(int code, unsigned axis)
     return value >= sign ? value - 2 * sign : value;
 }
 
-static bool polygon_contains(int code, unsigned count, unsigned bits,
-                             int steps, int width, int height, int x, int y)
-{
-    /* Pixel centre and vertices, in half pixels times `steps`. */
-    int64_t px = ((int64_t) x * 2 + 1) * steps;
-    int64_t py = ((int64_t) y * 2 + 1) * steps;
-    int64_t vertex[CLIP_SHAPE_CODE_VERTICES][2];
-    uint32_t mask = (1u << bits) - 1u;
-    for (unsigned i = 0; i < 2u * count; i++)
-        vertex[i / 2u][i % 2u] = (int64_t)
-            (((uint32_t) code >> (i * bits)) & mask) * 2
-            * (i % 2u == 0 ? width : height);
-    bool left = false, right = false;
-    for (unsigned i = 0; i < count; i++) {
-        const int64_t *a = vertex[i], *b = vertex[(i + 1u) % count];
-        int64_t side = (b[0] - a[0]) * (py - a[1])
-            - (b[1] - a[1]) * (px - a[0]);
-        if (side > 0) left = true;
-        if (side < 0) right = true;
-    }
-    return !(left && right);
-}
-
 bool clip_shape_contains(int code, int width, int height, int x, int y)
 {
     if (x < 0 || y < 0 || x >= width || y >= height) return false;
@@ -605,10 +859,6 @@ bool clip_shape_contains(int code, int width, int height, int x, int y)
         int ex = inset_field(code, 0), ey = inset_field(code, 1);
         return x >= ex && y >= ey && x < width + (ex < 0 ? ex : 0)
             && y < height + (ey < 0 ? ey : 0);
-    }
-    case CLIP_SHAPE_CODE_INSET_BOTH: {
-        int ex = axis_field(code, 0), ey = axis_field(code, 1);
-        return x >= ex && y >= ey && x < width - ex && y < height - ey;
     }
     case CLIP_SHAPE_CODE_ELLIPSE: {
         int64_t rx = axis_field(code, 0), ry = axis_field(code, 1);
@@ -629,12 +879,6 @@ bool clip_shape_contains(int code, int width, int height, int x, int y)
             - 2 * (int64_t) (((uint32_t) code >> 9) & CLIP_SHAPE_CENTER_MASK);
         return dx * dx + dy * dy <= 4 * radius * radius;
     }
-    case CLIP_SHAPE_CODE_TRIANGLE:
-        return polygon_contains(code, 3u, 4u, CLIP_SHAPE_TRIANGLE_STEPS,
-                                width, height, x, y);
-    case CLIP_SHAPE_CODE_QUAD:
-        return polygon_contains(code, 4u, 3u, CLIP_SHAPE_QUAD_STEPS,
-                                width, height, x, y);
     default:
         return true;
     }
@@ -659,7 +903,7 @@ unsigned clip_shape_polygon_runs(const ClipShapePolygon *polygon, int code)
 
 /* A vertex after the code's clockwise turns; each takes (x, y) to
    (1 - y, x). */
-static void polygon_vertex(const ClipShapePolygon *polygon, unsigned index,
+static void polygon_vertex(const ClipShapePolygon *polygon, uint32_t index,
                            unsigned turns, int64_t vertex[2])
 {
     int x = polygon->vertex[index][0], y = polygon->vertex[index][1];
@@ -678,45 +922,53 @@ bool clip_shape_polygon_span(const ClipShapePolygon *polygon, int code,
 {
     enum { UNIT = CLIP_SHAPE_POLYGON_UNIT };
     if (y < 0 || y >= height || width <= 0) return false;
+    if (polygon->count == 0) {
+        if (*x0 < 0) *x0 = 0;
+        if (*x1 > width) *x1 = width;
+        return *x0 < *x1;
+    }
     unsigned turns = ((uint32_t) code >> CLIP_SHAPE_TURN_SHIFT) & 3u;
     /* Where the outline crosses the row's centre line, left to right, as
-       the first pixel whose centre is not left of it. */
-    int crossing[CLIP_SHAPE_VERTEX_LIMIT];
-    int8_t direction[CLIP_SHAPE_VERTEX_LIMIT];
-    unsigned count = 0;
+       the first pixel whose centre is not left of it, with the way it goes
+       in the low bit. */
+    int32_t *crossing = (int32_t *) (polygon->vertex + polygon->count);
+    uint32_t count = 0;
     /* Heights in half pixels times UNIT. */
     int64_t row = ((int64_t) y * 2 + 1) * UNIT;
     int64_t a[2], b[2];
     polygon_vertex(polygon, polygon->count - 1u, turns, a);
-    for (unsigned i = 0; i < polygon->count; i++, a[0] = b[0], a[1] = b[1]) {
+    for (uint32_t i = 0; i < polygon->count; i++, a[0] = b[0], a[1] = b[1]) {
         polygon_vertex(polygon, i, turns, b);
         int64_t from = a[1] * 2 * height, to = b[1] * 2 * height;
         if ((from <= row) == (to <= row)) continue;
-        int64_t at = (a[0] + (b[0] - a[0]) * (row - from) / (to - from))
-            * 2 * width - UNIT;
+        /* Measured from its upper end, a line passed both ways crosses at
+           one place. */
+        bool down = to > from;
+        int64_t top = down ? from : to, end = down ? to : from;
+        int64_t x = down ? a[0] : b[0], reach = down ? b[0] - x : a[0] - x;
+        int64_t at = (x + reach * (row - top) / (end - top)) * 2 * width
+            - UNIT;
         int pixel = at <= 0 ? 0 : at > (int64_t) width * 2 * UNIT ? width
             : (int) ((at + 2 * UNIT - 1) / (2 * UNIT));
-        unsigned slot = count++;
-        for (; slot != 0 && crossing[slot - 1u] > pixel; slot--) {
+        uint32_t slot = count++;
+        for (; slot != 0 && crossing[slot - 1u] / 2 > pixel; slot--)
             crossing[slot] = crossing[slot - 1u];
-            direction[slot] = direction[slot - 1u];
-        }
-        crossing[slot] = pixel;
-        direction[slot] = to > from ? 1 : -1;
+        crossing[slot] = pixel * 2 + down;
     }
     int winding = 0, first = width, last = 0;
     unsigned seen = 0;
-    for (unsigned i = 0; i + 1u < count; i++) {
-        winding += polygon->evenodd ? 1 : direction[i];
+    for (uint32_t i = 0; i + 1u < count; i++) {
+        int start = crossing[i] / 2, end = crossing[i + 1u] / 2;
+        winding += polygon->evenodd || (crossing[i] & 1) != 0 ? 1 : -1;
         bool inside = polygon->evenodd ? (winding & 1) != 0 : winding != 0;
-        if (!inside || crossing[i] >= crossing[i + 1u]) continue;
+        if (!inside || start >= end) continue;
         /* Two stretches that touch are one. */
-        if (seen == 0 || crossing[i] != last) {
+        if (seen == 0 || start != last) {
             if (run != 0 && seen == run) break;
             seen++;
-            if (run != 0 || seen == 1u) first = crossing[i];
+            if (run != 0 || seen == 1u) first = start;
         }
-        last = crossing[i + 1u];
+        last = end;
     }
     if (seen == 0 || seen < run) return false;
     if (first > *x0) *x0 = first;
@@ -737,6 +989,69 @@ static uint32_t scale_field(int value, int numerator, int denominator,
     return (uint32_t) (int32_t) scaled;
 }
 
+bool clip_shape_outline_code(ClipShapeOutline *outline, int code,
+                             const ClipShapePolygon *polygon, int width,
+                             int height)
+{
+    float across = (float) width, down = (float) height;
+    float left = 0.0f, top = 0.0f, rx[4] = {0.0f}, ry[4] = {0.0f};
+    switch (clip_shape_code_kind(code)) {
+    case CLIP_SHAPE_CODE_POLYGON:
+        if (polygon == NULL || polygon->count == 0
+            || (((uint32_t) code >> CLIP_SHAPE_TURN_SHIFT) & 3u) != 0)
+            return false;
+        outline->polygon.evenodd = polygon->evenodd;
+        for (uint32_t i = 0; i < polygon->count; i++)
+            clip_shape_outline_point(outline,
+                (float) polygon->vertex[i][0] * across
+                    / (float) CLIP_SHAPE_POLYGON_UNIT,
+                (float) polygon->vertex[i][1] * down
+                    / (float) CLIP_SHAPE_POLYGON_UNIT, i == 0);
+        return true;
+    case CLIP_SHAPE_CODE_INSET: {
+        int x = inset_field(code, 0), y = inset_field(code, 1);
+        left = x > 0 ? (float) x : 0.0f;
+        top = y > 0 ? (float) y : 0.0f;
+        across += x < 0 ? (float) x : 0.0f;
+        down += y < 0 ? (float) y : 0.0f;
+        break;
+    }
+    case CLIP_SHAPE_CODE_ELLIPSE:
+    case CLIP_SHAPE_CODE_CIRCLE_AT: {
+        bool circle = clip_shape_code_kind(code) == CLIP_SHAPE_CODE_CIRCLE_AT;
+        float x = across / 2.0f, y = down / 2.0f;
+        rx[0] = (float) axis_field(code, 0);
+        ry[0] = (float) axis_field(code, 1);
+        if (circle) {
+            x = (float) ((uint32_t) code & CLIP_SHAPE_CENTER_MASK);
+            y = (float) (((uint32_t) code >> 9) & CLIP_SHAPE_CENTER_MASK);
+            rx[0] = ry[0] = (float) (((uint32_t) code >> 18)
+                                     & CLIP_SHAPE_RADIUS_MASK);
+        }
+        for (unsigned i = 1; i < 4; i++) rx[i] = rx[0], ry[i] = ry[0];
+        left = x - rx[0];
+        across = x + rx[0];
+        top = y - ry[0];
+        down = y + ry[0];
+        break;
+    }
+    default: {
+        int radius[8];
+        style_border_radius_resolve_corners(code, width, height, radius);
+        for (unsigned i = 0; i < 4; i++) {
+            rx[i] = (float) radius[i];
+            ry[i] = (float) radius[i + 4u];
+        }
+        break;
+    }
+    }
+    for (unsigned i = 0; i < 4; i++)
+        outline_quarter(outline,
+            i == 1u || i == 2u ? across - rx[i] : left + rx[i],
+            i >= 2u ? down - ry[i] : top + ry[i], rx[i], ry[i], i);
+    return true;
+}
+
 int clip_shape_scale_code(int code, int numerator, int denominator)
 {
     if (numerator <= 0 || denominator <= 0) return code;
@@ -751,7 +1066,6 @@ int clip_shape_scale_code(int code, int numerator, int denominator)
                        & CLIP_SHAPE_AXIS_MASK)
                 << (axis * CLIP_SHAPE_AXIS_BITS);
         return (int) scaled;
-    case CLIP_SHAPE_CODE_INSET_BOTH:
     case CLIP_SHAPE_CODE_ELLIPSE:
         for (unsigned axis = 0; axis < 2; axis++)
             scaled |= scale_field(axis_field(code, axis), numerator,
@@ -785,7 +1099,6 @@ static int rotate_code_once(int code, int height)
         return (int) (turned
             | ((uint32_t) -inset_field(code, 1) & CLIP_SHAPE_AXIS_MASK)
             | ((bits & CLIP_SHAPE_AXIS_MASK) << CLIP_SHAPE_AXIS_BITS));
-    case CLIP_SHAPE_CODE_INSET_BOTH:
     case CLIP_SHAPE_CODE_ELLIPSE:
         return (int) (turned | (uint32_t) axis_field(code, 1)
             | ((bits & CLIP_SHAPE_AXIS_MASK) << CLIP_SHAPE_AXIS_BITS));
@@ -796,21 +1109,6 @@ static int rotate_code_once(int code, int height)
         return (int) (turned | (uint32_t) x
             | ((bits & CLIP_SHAPE_CENTER_MASK) << 9)
             | (bits & (CLIP_SHAPE_RADIUS_MASK << 18)));
-    }
-    case CLIP_SHAPE_CODE_TRIANGLE:
-    case CLIP_SHAPE_CODE_QUAD: {
-        bool triangle = clip_shape_code_kind(code) == CLIP_SHAPE_CODE_TRIANGLE;
-        unsigned width = triangle ? 4u : 3u, count = triangle ? 3u : 4u;
-        uint32_t mask = (1u << width) - 1u;
-        uint32_t steps = triangle ? CLIP_SHAPE_TRIANGLE_STEPS
-                                  : CLIP_SHAPE_QUAD_STEPS;
-        for (unsigned i = 0; i < count; i++) {
-            uint32_t x = (bits >> (2u * i * width)) & mask;
-            uint32_t y = (bits >> ((2u * i + 1u) * width)) & mask;
-            turned |= (steps - y) << (2u * i * width)
-                | x << ((2u * i + 1u) * width);
-        }
-        return (int) turned;
     }
     case CLIP_SHAPE_CODE_POLYGON: {
         uint32_t turns = ((bits >> CLIP_SHAPE_TURN_SHIFT) + 1u) & 3u;

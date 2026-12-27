@@ -52,6 +52,27 @@ static bool browser_engine_settle_for_focus_move(
         || browser_engine_settle_bounded_layout(engine);
 }
 
+/* The page's focus() and blur() reach the frontend's focus once per turn,
+   and never between a press and its click, which they must not retarget. */
+static bool browser_engine_follow_page_focus(BrowserEngine *engine)
+{
+    ScriptRuntime *runtime = engine->navigation.page.runtime;
+    BrowserController *controller = &engine->controller;
+    if (runtime == NULL || controller->pointer_down_active
+        || controller->pointer_click_pending
+        || engine->navigation.page.basic_presentation
+        || navigation_bounded_focus_region_end(&engine->navigation) != 0)
+        return false;
+    long handle = 0;
+    unsigned news = script_runtime_take_focus_news(runtime, &handle);
+    if (news == 0) return false;
+    lxb_dom_node_t *node = handle == 0 ? NULL
+        : script_runtime_node_handle_resolve_connected(runtime, handle);
+    if (handle != 0 && node == NULL) return false;
+    return controller_follow_page_focus(
+        controller, node, (news & SCRIPT_FOCUS_KEEPS_SCROLL) == 0);
+}
+
 static bool browser_engine_finish_input_with_focus(BrowserEngine *engine,
                                                     bool succeeded, bool user_focus)
 {
@@ -79,6 +100,7 @@ static bool browser_engine_finish_input_with_focus(BrowserEngine *engine,
         && engine->render_relayout_generation
                != engine->navigation.incremental_relayouts
         && !browser_engine_apply_layout_damage(engine)) return false;
+    (void) browser_engine_follow_page_focus(engine);
     if (!browser_engine_apply_focus_paint(engine)) return false;
     if (provider_result_focused(engine))
         provider_browsing(engine, user_focus);
@@ -505,8 +527,7 @@ static bool browser_engine_find_refresh(BrowserEngine *engine)
 {
     if (engine == NULL || engine->find.query[0] == '\0') return false;
     if (!browser_engine_input_ready(engine)
-        || engine->find_page
-               != engine->navigation.page.instance_id) {
+        || !navigation_page_current(&engine->navigation, engine->find_page)) {
         browser_engine_find_clear(engine);
         return false;
     }
@@ -951,60 +972,90 @@ bool browser_engine_keyboard_done_submits(const BrowserEngine *engine)
         && controller_keyboard_done_submits(&engine->controller);
 }
 
-#ifdef TILEFINCH_HOST_VIEWS
-bool browser_engine_edit_text(BrowserEngine *engine, const char *value, size_t length,
-                              const char *data, size_t bytes, bool composition)
+/* Editing a field takes control of the page: a pending refresh would
+   discard what was typed. */
+static bool browser_engine_begin_edit(BrowserEngine *engine)
 {
     if (!browser_engine_input_ready(engine)) return false;
     browser_engine_cancel_idle_work(engine);
     if (!browser_engine_settle_bounded_layout(engine)) return false;
-    (void)navigation_cancel_refresh(&engine->navigation);
-    provider_note_text_edit(engine);
-    bool edited = controller_edit_text(&engine->controller, value, length, data, bytes, composition);
+    (void) navigation_cancel_refresh(&engine->navigation);
+    return true;
+}
+
+static bool browser_engine_finish_edit(BrowserEngine *engine, bool edited)
+{
     if (edited) provider_search_edited(engine);
     return browser_engine_finish_input(engine, edited);
 }
-#endif
 
 bool browser_engine_replace_text(BrowserEngine *engine, const char *utf8,
                                  size_t length)
 {
-    if (!browser_engine_input_ready(engine) || utf8 == NULL) return false;
-    browser_engine_cancel_idle_work(engine);
-    if (!browser_engine_settle_bounded_layout(engine)) return false;
-    /* Editing a field takes control of the page: a pending refresh would
-       discard what was typed. */
-    (void) navigation_cancel_refresh(&engine->navigation);
+    if (utf8 == NULL || !browser_engine_begin_edit(engine)) return false;
     provider_note_text_edit(engine);
-    bool edited = controller_replace_text(&engine->controller, utf8, length);
-    if (edited) provider_search_edited(engine);
-    return browser_engine_finish_input(engine, edited);
+    return browser_engine_finish_edit(
+        engine, controller_replace_text(&engine->controller, utf8, length));
 }
 
 bool browser_engine_insert_text(BrowserEngine *engine, const char *utf8,
                                 size_t length)
 {
-    if (!browser_engine_input_ready(engine) || utf8 == NULL) return false;
-    browser_engine_cancel_idle_work(engine);
-    if (!browser_engine_settle_bounded_layout(engine)) return false;
-    (void) navigation_cancel_refresh(&engine->navigation);
+    if (utf8 == NULL || !browser_engine_begin_edit(engine)) return false;
     provider_note_text_edit(engine);
-    bool edited = controller_insert_text(&engine->controller, utf8, length);
-    if (edited) provider_search_edited(engine);
-    return browser_engine_finish_input(engine, edited);
+    return browser_engine_finish_edit(
+        engine, controller_insert_text(&engine->controller, utf8, length));
 }
 
 bool browser_engine_backspace(BrowserEngine *engine)
 {
-    if (!browser_engine_input_ready(engine)) return false;
-    browser_engine_cancel_idle_work(engine);
-    if (!browser_engine_settle_bounded_layout(engine)) return false;
-    (void) navigation_cancel_refresh(&engine->navigation);
-    bool edited = controller_backspace(&engine->controller);
-    if (edited) provider_search_edited(engine);
-    return browser_engine_finish_input(engine, edited);
+    return browser_engine_begin_edit(engine)
+        && browser_engine_finish_edit(
+               engine, controller_backspace(&engine->controller));
 }
 
+#ifdef TILEFINCH_HOST_VIEWS
+bool browser_engine_insert_composed(BrowserEngine *engine, const char *utf8,
+                                    size_t length)
+{
+    if (utf8 == NULL || !browser_engine_begin_edit(engine)) return false;
+    provider_note_text_edit(engine);
+    return browser_engine_finish_edit(
+        engine, controller_insert_composed(&engine->controller, utf8, length));
+}
+
+bool browser_engine_delete_forward(BrowserEngine *engine)
+{
+    return browser_engine_begin_edit(engine)
+        && browser_engine_finish_edit(
+               engine, controller_delete_forward(&engine->controller));
+}
+
+bool browser_engine_select_text(BrowserEngine *engine, size_t anchor,
+                                size_t caret)
+{
+    return browser_engine_input_ready(engine)
+        && browser_engine_finish_input(
+               engine, controller_select_text(&engine->controller, anchor, caret));
+}
+
+bool browser_engine_move_caret(BrowserEngine *engine, ControllerCaretMove move,
+                               bool extend)
+{
+    return browser_engine_input_ready(engine)
+        && browser_engine_finish_input(
+               engine, controller_move_caret(&engine->controller, move, extend));
+}
+
+bool browser_engine_selected_text(BrowserEngine *engine, char *output,
+                                  size_t capacity)
+{
+    return browser_engine_input_ready(engine)
+        && browser_engine_finish_input(
+               engine, controller_selected_text(&engine->controller, output,
+                                                capacity));
+}
+#endif
 
 bool browser_engine_activate(BrowserEngine *engine,
                              ControllerAction *action)
@@ -1283,6 +1334,9 @@ bool browser_engine_advance_runtime(BrowserEngine *engine,
     if (!browser_engine_input_ready(engine)
         || maximum_callbacks == 0) return false;
     size_t before = engine->navigation.incremental_relayouts;
+    if (engine->controller.pointer_state_ms != 0
+        && browser_engine_settle_bounded_layout(engine))
+        (void) controller_advance_pointer(&engine->controller, elapsed_ms);
     bool advanced = navigation_advance_runtime(
         &engine->navigation, elapsed_ms, maximum_callbacks);
     if (advanced && !engine->navigation.defer_script_navigation) {
@@ -1305,8 +1359,9 @@ bool browser_engine_advance_runtime(BrowserEngine *engine,
     bool changed = engine->navigation.incremental_relayouts != before;
     if (changed && engine->render_ready
         && !browser_engine_apply_layout_damage(engine)) return false;
-    bool visible_changed =
-        changed && engine->navigation.relayout_damage_valid;
+    bool focus_moved = browser_engine_follow_page_focus(engine);
+    bool visible_changed = focus_moved
+        || (changed && engine->navigation.relayout_damage_valid);
     if (visible_layout_changed != NULL) {
         *visible_layout_changed = visible_changed;
     }
@@ -1315,6 +1370,11 @@ bool browser_engine_advance_runtime(BrowserEngine *engine,
     }
     if (advanced) browser_engine_clear_error(engine);
     return advanced;
+}
+
+bool browser_engine_pointer_state_due(const BrowserEngine *engine)
+{
+    return engine->controller.pointer_state_ms != 0;
 }
 
 bool browser_engine_page_gamepad_available(const BrowserEngine *engine)
@@ -1882,10 +1942,10 @@ int browser_engine_history_pick(const BrowserEngine *engine, unsigned row,
         || list->current != nav->history_index || list->current == row
         || engine->page_tools.history_signature != history_signature(nav)) return 0;
     int delta = (int)row - (int)list->current;
-    const char *target = browser_engine_history_destination(nav, delta);
+    bool local = false;
+    const char *target = navigation_history_destination(nav, delta, &local);
     if (!target || !browser_engine_copy_entry_text(url, capacity, target)) return 0;
-    if (same_document)
-        *same_document = navigation_entry_is_same_document(nav, &nav->history[row]);
+    if (same_document) *same_document = local;
     return delta;
 }
 
@@ -1926,8 +1986,7 @@ bool browser_engine_jump_to_heading(BrowserEngine *engine, unsigned index)
     NavigationSession *nav = &engine->navigation;
     if (!browser_engine_input_ready(engine)
         || engine->navigation_work.status == BROWSER_NAVIGATION_JOB_PENDING
-        || engine->outline_owner != nav->page.instance_id
-        || engine->outline_generation != nav->page.document.content_generation) return false;
+        || !navigation_content_current(nav, engine->outline_owner, engine->outline_generation)) return false;
     browser_engine_cancel_idle_work(engine);
     lxb_dom_node_t *target = outline_walk(engine, &row);
     if (target && nav->page.layout_provisional) {
@@ -1988,7 +2047,7 @@ bool browser_engine_outline_can_back(const BrowserEngine *engine)
     if (!browser_engine_input_ready(engine) || !engine->heading_return_owner
         || engine->navigation_work.status == BROWSER_NAVIGATION_JOB_PENDING) return false;
     const NavigationEntry *entry = navigation_current(&engine->navigation);
-    return entry && engine->heading_return_owner == engine->navigation.page.instance_id
+    return entry && navigation_page_current(&engine->navigation, engine->heading_return_owner)
         && engine->heading_return_position == entry->script_history_position
         && engine->heading_return_reader == (engine->reader_view_owner == engine->heading_return_owner)
         && engine->heading_return_basic == engine->navigation.page.basic_presentation;
@@ -2120,23 +2179,6 @@ static bool selection_unit(const DrawCommand *c, unsigned at, unsigned boundary,
     return have;
 }
 
-static int selection_advance(const LayoutDocument *layout, const DrawCommand *c, unsigned n)
-{
-    if (!n) return 0;
-    if (n == c->text_length) return c->width;
-    DrawTextFace face = draw_command_text_face(layout, c);
-    int fixed = font_text_width_for_family_at_size_fixed_mode(face.face, face.metric_family,
-        c->text, n, draw_command_text_font_size_fixed(c), face.synthetic_bold,
-        face.bold_face, !draw_command_text_kerning_none(c));
-    if (fixed < 0) return (int)((int64_t)c->width * n / c->text_length);
-    int spacing = draw_command_text_letter_spacing_fixed(c);
-    int64_t advance = fixed;
-    if (spacing) for (unsigned i = 0; i < n; i++)
-        if (((unsigned char)c->text[i] & 192) != 128) advance += spacing;
-    advance = (advance + 32) / 64;
-    return advance < 0 ? 0 : advance > c->width ? c->width : (int)advance;
-}
-
 static bool selection_rect(PageSelection *s, const ViewportContext *vp,
                            int x, int y, int width, int height)
 {
@@ -2167,8 +2209,9 @@ static bool selection_span(PageSelection *s, const NavigationSession *nav, Selec
                                 rects[i].width, rects[i].height)) return false;
         return n != 0;
     }
-    int a = selection_advance(layout, c, u.first);
-    int b = selection_advance(layout, c, u.end);
+    int a = layout_text_prefix_width(layout, c, u.first, false, NULL);
+    int b = layout_text_prefix_width(layout, c, u.end, false, NULL);
+    if (b < a) b = a;
     int x = c->x + (draw_command_text_rtl(c) ? c->width - b : a);
     return selection_rect(s, &nav->viewport, x, c->y, b - a, c->height);
 }
@@ -2238,9 +2281,8 @@ static bool selection_valid_unit(const NavigationSession *nav, SelectionUnit u)
 
 bool browser_engine_selection_current(const BrowserEngine *e, const PageSelection *s)
 {
-    return s && s->owner && browser_engine_input_ready(e) && !browser_engine_navigation_pending(e)
-        && s->owner == e->navigation.page.instance_id
-        && s->generation == e->navigation.incremental_relayouts
+    return s && browser_engine_input_ready(e) && !browser_engine_navigation_pending(e)
+        && navigation_layout_current(&e->navigation, s->owner, s->generation)
         && s->fingerprint == e->navigation.page.layout.text_fingerprint
         && selection_valid_unit(&e->navigation, s->cursor)
         && (!s->preview.extending || selection_valid_unit(&e->navigation, s->anchor));
@@ -2281,7 +2323,8 @@ bool browser_engine_selection_begin(BrowserEngine *e, PageSelection *s, int x, i
     if (best == INT64_MAX) return false;
     const DrawCommand *c = &layout->commands[s->cursor.run];
     SelectionUnit next;
-    for (unsigned i = 0; i < 128 && left > c->x + selection_advance(layout, c, s->cursor.end)
+    for (unsigned i = 0; i < 128 && (int64_t)left - c->x >
+             layout_text_prefix_width(layout, c, s->cursor.end, false, NULL)
          && selection_unit(c, s->cursor.run, s->cursor.end, true, false, &next); i++)
         s->cursor = next;
     if (!selection_build(nav, s)) return false;

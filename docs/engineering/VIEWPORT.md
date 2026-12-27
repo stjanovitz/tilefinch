@@ -31,6 +31,21 @@ Replacing a scaled tile-cache layout is transactional: if its visual clone or
 a required overlay allocation fails, the previously renderable layout and
 tiles stay active and the caller gets a failure result.
 
+## Scroll position across a relayout
+
+An incremental relayout keeps the reader's place (CSS scroll anchoring). The
+first box in view that both layouts hold is the anchor, and the scroll offset
+moves with it. Nothing is adjusted at offset 0, under
+`overflow-anchor: none`, when an attribute of the anchor or a box around it
+changed, or when script set the scroll position in the same turn. A rebuild
+of the whole style sheet does not adjust either: it releases the old layout
+first.
+
+`overflow: hidden` or `clip` on the root element (or on `<body>`, while the
+root's is visible) stops the reader's scrolling only while a fixed layer
+covers at least half the screen height and its full width. A page whose
+layer never appeared stays readable. Script can scroll in either case.
+
 ## Page zoom
 
 Page zoom (**Settings → Appearance → Page zoom**) sets how large a CSS pixel
@@ -122,3 +137,6 @@ navigation inheriting the zoom. Native delivery tests cover long promise
 chains, handler attributes, captured event marking, one-shot listeners and
 script-dispatched scrolling. `tests/test_browser_profile.c` covers the
 `PAGEZOOM` record and `tests/test_psp_ui.c` the row's cycling and position.
+
+`tests/suites/browser_engine_page_behaviour.inc` covers scroll anchoring, the
+scroll lock and script scrolling.

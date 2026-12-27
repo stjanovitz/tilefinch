@@ -1,11 +1,10 @@
 # Decode-only, identical pinned sources on host and PSP. Do not find a host
 # library: it would bypass the web-font allocation and equivalence contract.
-FetchContent_Declare(tilefinch_brotli
+tilefinch_fetch_archive(tilefinch_brotli
     URL https://github.com/google/brotli/archive/refs/tags/v1.2.0.tar.gz
     URL_HASH SHA256=816c96e8e8f193b40151dad7e8ff37b1221d019dbcb9c35cd3fadbfe6477dfec
     SOURCE_SUBDIR c
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
-FetchContent_MakeAvailable(tilefinch_brotli)
 file(GLOB brotli_common CONFIGURE_DEPENDS "${tilefinch_brotli_SOURCE_DIR}/c/common/*.c")
 file(GLOB brotli_decode CONFIGURE_DEPENDS "${tilefinch_brotli_SOURCE_DIR}/c/dec/*.c")
 add_library(tilefinch_brotli_decode STATIC ${brotli_common} ${brotli_decode})

@@ -179,6 +179,13 @@ static void test_wire_protocol(void)
         UINT32_C(0x55667788), UINT16_C(0xfffe), true,
         payload, sizeof(payload), packet, sizeof(packet));
     CHECK(length == sizeof(packet));
+    /* Round trips alone would miss a byte-order change on both ends. */
+    static const unsigned char header[] = {
+        'T', 'F', 'M', 'P', 1, 7, 1, 0, 0x12, 0x34, 0x56, 0x78,
+        0x89, 0xab, 0xcd, 0xef, 0x10, 0x20, 0x30, 0x40,
+        0xff, 0xfe, 0x02, 0x00, 0x55, 0x66, 0x77, 0x88
+    };
+    CHECK(memcmp(packet, header, sizeof(header)) == 0);
     TilefinchMultiplayerWirePacket decoded = {0};
     CHECK(tilefinch_multiplayer_packet_decode(packet, length, &decoded));
     CHECK(decoded.kind == TILEFINCH_MULTIPLAYER_PACKET_DATA

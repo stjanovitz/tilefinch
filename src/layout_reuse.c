@@ -7,6 +7,7 @@
 
 #include "layout_internal.h"
 #include "style_cache_internal.h"
+#include "style_mutation.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -390,6 +391,30 @@ LayoutReuseCache *layout_reuse_cache_create(Budget *budget)
     return cache;
 }
 
+static void layout_reuse_add_match_stats(LayoutReuseStats *stats,
+                                         const StyleRetainedMatches *matches)
+{
+    stats->matched_hits += matches->hits;
+    stats->matched_misses += matches->misses;
+    stats->matched_stores += matches->stores;
+    stats->matched_token_invalidations +=
+        matches->token_invalidations;
+    stats->matched_token_fallbacks += matches->token_fallbacks;
+    stats->matched_token_dropped += matches->token_dropped;
+    stats->matched_token_affected_rules +=
+        matches->token_affected_rules;
+}
+
+/* Called between builds, outside the attachment lifetime. The counters
+   describe the page even after the optional table is gone. */
+static void layout_reuse_discard_matches(LayoutReuseCache *cache)
+{
+    if (!cache->matches) return;
+    layout_reuse_add_match_stats(&cache->stats, cache->matches);
+    style_retained_matches_destroy(cache->matches);
+    cache->matches = NULL;
+}
+
 /* The builds since the last fit evicted live entries: a walk of more
    styled elements than the table holds. Each document-order walk then
    evicts what the next one needs first (an LRU over a cycle longer than
@@ -411,6 +436,25 @@ static void layout_reuse_fit_styles(LayoutReuseCache *cache)
                                        grown * sizeof(*cache->styles),
                                        LAYOUT_REUSE_STYLE_GROWTH_RESERVE_BYTES))
         grown /= 2u;
+    /* When the walk spans roughly two tables, prefer complete styles
+       over sparse lists of matching selectors. Only trade if the lists
+       alone pay for the entire new allocation, even while the old table
+       is live. Wait for enough slack to admit style payloads: a wider
+       index alone displaces useful matches during the first builds.
+       Keep matches_attempted set to prevent buying them back.
+       Allocation refusal leaves the old style table intact. */
+    if (grown == capacity && capacity < LAYOUT_REUSE_STYLE_CAPACITY_LIMIT
+        && cache->matches && cache->matches->occupied <= capacity
+        && cache->style_shortfall >= capacity / 2u
+        && cache->style_shortfall <= capacity * 2u
+        && style_retained_matches_bytes(cache->matches)
+            >= 2u * capacity * sizeof(*cache->styles)
+        && !budget_pressure_required(cache->budget,
+                                     LAYOUT_REUSE_STYLE_WORKING_BYTES,
+                                     LAYOUT_REUSE_STYLE_RESERVE_BYTES)) {
+        layout_reuse_discard_matches(cache);
+        grown = capacity * 2u;
+    }
     if (grown == capacity) return;
     LayoutReuseStyleEntry *styles =
         budget_calloc(cache->budget, grown, sizeof(*styles));
@@ -509,6 +553,7 @@ void layout_reuse_cache_reset(LayoutReuseCache *cache)
     cache->selector_has_has = false;
     cache->state_rule_count = 0;
     cache->state_rules_bounded = false;
+    cache->value_state = 0;
     cache->selector_focus_has_sibling = false;
     cache->selector_has_structure = false;
     cache->selector_has_empty = false;
@@ -2577,6 +2622,15 @@ void layout_reuse_cache_invalidate_checked(
     cache->stats.scoped_invalidations++;
 }
 
+bool layout_reuse_cache_reads_value(const LayoutReuseCache *cache,
+                                    bool emptied)
+{
+    return cache == NULL
+        || (cache->value_state
+            & (LAYOUT_VALUE_STATE_ANY
+               | (emptied ? LAYOUT_VALUE_STATE_EMPTY : 0u))) != 0;
+}
+
 void layout_reuse_cache_stats(const LayoutReuseCache *cache,
                               LayoutReuseStats *stats)
 {
@@ -2588,15 +2642,7 @@ void layout_reuse_cache_stats(const LayoutReuseCache *cache,
     *stats = cache->stats;
     if (cache->matches != NULL) {
         stats->retained_bytes += style_retained_matches_bytes(cache->matches);
-        stats->matched_hits = cache->matches->hits;
-        stats->matched_misses = cache->matches->misses;
-        stats->matched_stores = cache->matches->stores;
-        stats->matched_token_invalidations =
-            cache->matches->token_invalidations;
-        stats->matched_token_fallbacks = cache->matches->token_fallbacks;
-        stats->matched_token_dropped = cache->matches->token_dropped;
-        stats->matched_token_affected_rules =
-            cache->matches->token_affected_rules;
+        layout_reuse_add_match_stats(stats, cache->matches);
     }
 }
 
@@ -2671,107 +2717,20 @@ static bool layout_reuse_empty_reaches_siblings(
 }
 
 
-/* Which of the substrings the dependency notes test occur in a selector,
-   found in one pass (the notes below used to call strstr fifteen times
-   per selector, over every selector of every sheet a cache binds). Each
-   flag means exactly "strstr(selector, needle) != NULL". */
-enum {
-    SELECTOR_HAS = 1u << 0,          /* ":has(" */
-    SELECTOR_FOCUS_WITHIN = 1u << 1, /* ":focus-within" */
-    SELECTOR_PLUS = 1u << 2,         /* '+' */
-    SELECTOR_TILDE = 1u << 3,        /* '~' */
-    SELECTOR_DASH_CHILD = 1u << 4,   /* "-child" */
-    SELECTOR_OF_TYPE = 1u << 5,      /* "-of-type" */
-    SELECTOR_EMPTY = 1u << 6,        /* ":empty" */
-    SELECTOR_BLANK = 1u << 7,        /* ":blank" */
-    SELECTOR_CHECKED = 1u << 8,      /* "checked" */
-    SELECTOR_DEFAULT = 1u << 9,      /* ":default" */
-    SELECTOR_INDETERMINATE = 1u << 10, /* ":indeterminate" */
-    SELECTOR_VALID = 1u << 11,       /* "valid" */
-    SELECTOR_FOCUS = 1u << 12,       /* ":focus" */
-    SELECTOR_NTH = 1u << 13,         /* ":nth-" */
-    SELECTOR_FIRST = 1u << 14,       /* ":first-" */
-    SELECTOR_LAST = 1u << 15,        /* ":last-" */
-    SELECTOR_ONLY = 1u << 16         /* ":only-" */
-};
-
-static bool layout_selector_text_at(const char *at, const char *needle,
-                                    size_t length)
+static uint8_t style_read_flags(unsigned bits, bool custom)
 {
-    return strncmp(at, needle, length) == 0;
-}
-
-static unsigned layout_selector_dependency_flags(const char *selector)
-{
-    unsigned flags = 0;
-    for (const char *at = selector; *at != '\0'; at++) {
-        switch (*at) {
-        case '+': flags |= SELECTOR_PLUS; break;
-        case '~': flags |= SELECTOR_TILDE; break;
-        case '-':
-            if (layout_selector_text_at(at, "-child", 6))
-                flags |= SELECTOR_DASH_CHILD;
-            if (layout_selector_text_at(at, "-of-type", 8))
-                flags |= SELECTOR_OF_TYPE;
-            break;
-        case 'c':
-            if (layout_selector_text_at(at, "checked", 7))
-                flags |= SELECTOR_CHECKED;
-            break;
-        case 'v':
-            if (layout_selector_text_at(at, "valid", 5))
-                flags |= SELECTOR_VALID;
-            break;
-        case ':':
-            switch (at[1]) {
-            case 'h':
-                if (layout_selector_text_at(at, ":has(", 5))
-                    flags |= SELECTOR_HAS;
-                break;
-            case 'f':
-                if (layout_selector_text_at(at, ":focus", 6)) {
-                    flags |= SELECTOR_FOCUS;
-                    if (layout_selector_text_at(at + 6, "-within", 7))
-                        flags |= SELECTOR_FOCUS_WITHIN;
-                }
-                if (layout_selector_text_at(at, ":first-", 7))
-                    flags |= SELECTOR_FIRST;
-                break;
-            case 'e':
-                if (layout_selector_text_at(at, ":empty", 6))
-                    flags |= SELECTOR_EMPTY;
-                break;
-            case 'b':
-                if (layout_selector_text_at(at, ":blank", 6))
-                    flags |= SELECTOR_BLANK;
-                break;
-            case 'd':
-                if (layout_selector_text_at(at, ":default", 8))
-                    flags |= SELECTOR_DEFAULT;
-                break;
-            case 'i':
-                if (layout_selector_text_at(at, ":indeterminate", 14))
-                    flags |= SELECTOR_INDETERMINATE;
-                break;
-            case 'n':
-                if (layout_selector_text_at(at, ":nth-", 5))
-                    flags |= SELECTOR_NTH;
-                break;
-            case 'l':
-                if (layout_selector_text_at(at, ":last-", 6))
-                    flags |= SELECTOR_LAST;
-                break;
-            case 'o':
-                if (layout_selector_text_at(at, ":only-", 6))
-                    flags |= SELECTOR_ONLY;
-                break;
-            default:
-                break;
-            }
-            break;
-        default:
-            break;
-        }
+    uint8_t flags = 0;
+    if (bits & STYLE_DEP_HAS) {
+        flags |= STYLE_READ_HAS;
+        if (custom) flags |= STYLE_READ_CUSTOM_HAS;
+        if (bits & STYLE_DEP_ESCAPE) flags |= STYLE_READ_ESCAPED_HAS;
+    }
+    if (bits & STYLE_DEP_FOCUS) flags |= STYLE_READ_FOCUS;
+    if (bits & STYLE_DEP_CONTROLS) flags |= STYLE_READ_CONTROLS;
+    if (bits & STYLE_DEP_STRUCTURE) flags |= STYLE_READ_STRUCTURE;
+    if (bits & STYLE_DEP_SIBLING) {
+        flags |= STYLE_READ_SIBLING;
+        if (bits & STYLE_DEP_EMPTINESS) flags |= STYLE_READ_EMPTY_SIBLING;
     }
     return flags;
 }
@@ -2780,22 +2739,20 @@ static void layout_reuse_note_selector_dependencies(
     LayoutReuseCache *cache, const char *selector, uint32_t rule_index)
 {
     if (cache == NULL || selector == NULL) return;
-    /* Every dependency below needs a pseudo-class, a combinator or an
-       attribute selector; most rules (plain classes) have none, and this
-       runs over the whole sheet whenever a new one is bound. */
-    if (strpbrk(selector, ":+~[") == NULL) return;
-    unsigned flags = layout_selector_dependency_flags(selector);
+    unsigned flags = style_selector_dependency_flags(selector);
+    if (flags == 0) return;
+    cache->style_dependencies |= style_read_flags(flags, rule_index == UINT32_MAX);
     /* A :focus-within is a :has() of the focus marker: the sheet's :has()
        plan scopes both. */
-    if ((flags & (SELECTOR_HAS | SELECTOR_FOCUS_WITHIN)) != 0)
+    if ((flags & (STYLE_DEP_HAS | STYLE_DEP_FOCUS_WITHIN)) != 0)
         cache->selector_has_has = true;
-    if ((flags & (SELECTOR_PLUS | SELECTOR_TILDE | SELECTOR_DASH_CHILD
-                  | SELECTOR_OF_TYPE)) != 0)
+    if ((flags & (STYLE_DEP_ADJACENT_OR_LATER | STYLE_DEP_DASH_CHILD
+                  | STYLE_DEP_OF_TYPE)) != 0)
         style_selector_structure_keys(selector, strlen(selector),
                                       &cache->structure);
     /* Only through a sibling combinator (or an `of S` count) can an
        element's :empty restyle anything outside its own subtree. */
-    if ((flags & (SELECTOR_EMPTY | SELECTOR_BLANK)) != 0
+    if ((flags & (STYLE_DEP_EMPTINESS)) != 0
         && (layout_selector_pseudo_outside_has(selector, ":empty")
             || layout_selector_pseudo_outside_has(selector, ":blank"))
         && (layout_selector_pseudo_outside_has(selector, "+")
@@ -2805,12 +2762,17 @@ static void layout_reuse_note_selector_dependencies(
         layout_reuse_note_empty_keys(cache, selector, ":empty");
         layout_reuse_note_empty_keys(cache, selector, ":blank");
     }
-    if ((flags & (SELECTOR_CHECKED | SELECTOR_DEFAULT
-                  | SELECTOR_INDETERMINATE | SELECTOR_VALID)) != 0) {
+    if ((flags & (STYLE_DEP_CHECKED | STYLE_DEP_DEFAULT
+                  | STYLE_DEP_INDETERMINATE | STYLE_DEP_VALID
+                  | STYLE_DEP_PLACEHOLDER)) != 0) {
+        if ((flags & STYLE_DEP_PLACEHOLDER) != 0)
+            cache->value_state |= LAYOUT_VALUE_STATE_EMPTY;
+        if ((flags & STYLE_DEP_VALID) != 0)
+            cache->value_state |= LAYOUT_VALUE_STATE_ANY;
         /* Custom-property rules are matched afresh whenever a computed
            style is, so only retained author rules need tracking. A :has()
            that can see the state can change any ancestor's answer. */
-        if ((flags & SELECTOR_HAS) != 0) {
+        if ((flags & STYLE_DEP_HAS) != 0) {
             cache->state_rules_bounded = true;
         } else if (rule_index != UINT32_MAX) {
             if (cache->state_rule_count == LAYOUT_REUSE_STATE_RULE_LIMIT) {
@@ -2820,13 +2782,12 @@ static void layout_reuse_note_selector_dependencies(
             }
         }
     }
-    if ((flags & SELECTOR_FOCUS) != 0
-        && (flags & (SELECTOR_PLUS | SELECTOR_TILDE)) != 0) {
+    if ((flags & STYLE_DEP_FOCUS) != 0
+        && (flags & (STYLE_DEP_ADJACENT_OR_LATER)) != 0) {
         cache->selector_focus_has_sibling = true;
     }
-    if ((flags & (SELECTOR_NTH | SELECTOR_FIRST | SELECTOR_LAST
-                  | SELECTOR_ONLY | SELECTOR_EMPTY | SELECTOR_PLUS
-                  | SELECTOR_TILDE)) != 0) {
+    if ((flags & (STYLE_DEP_POSITIONAL | STYLE_DEP_EMPTY | STYLE_DEP_PLUS
+                  | STYLE_DEP_TILDE)) != 0) {
         cache->selector_has_structure = true;
     }
 }
@@ -2845,6 +2806,7 @@ static struct LayoutSelectorFacts {
     size_t rule_count, custom_count;
     bool valid;
     bool selector_has_has;
+    uint8_t style_dependencies;
     StyleStructureKeys structure;
     StyleTrailingKeys trailing;
     StyleHasArgumentKeys has_arguments;
@@ -2856,24 +2818,51 @@ static struct LayoutSelectorFacts {
     uint32_t state_rules[LAYOUT_REUSE_STATE_RULE_LIMIT];
     size_t state_rule_count;
     bool state_rules_bounded;
+    uint8_t value_state;
     bool selector_focus_has_sibling;
     bool selector_has_structure;
 } layout_selector_facts_memo[LAYOUT_SELECTOR_FACTS_MEMO];
 static unsigned layout_selector_facts_next;
 
-static bool layout_selector_facts_restore(LayoutReuseCache *cache,
-                                          const Stylesheet *sheet)
+static struct LayoutSelectorFacts *layout_selector_facts_find(const Stylesheet *sheet)
 {
-    const struct LayoutSelectorFacts *facts = NULL;
-    for (unsigned i = 0; facts == NULL && i < LAYOUT_SELECTOR_FACTS_MEMO; i++) {
-        const struct LayoutSelectorFacts *entry =
-            &layout_selector_facts_memo[i];
+    if (sheet->build_generation == 0) return NULL;
+    for (unsigned i = 0; i < LAYOUT_SELECTOR_FACTS_MEMO; i++) {
+        struct LayoutSelectorFacts *entry = &layout_selector_facts_memo[i];
         if (entry->valid && entry->generation == sheet->build_generation
             && entry->rule_count == sheet->count
             && entry->custom_count == sheet->custom_rule_count)
-            facts = entry;
+            return entry;
     }
+    return NULL;
+}
+
+uint8_t layout_style_dependencies(const Stylesheet *sheet, size_t *scans)
+{
+    const struct LayoutSelectorFacts *facts = layout_selector_facts_find(sheet);
+    if (facts != NULL) return facts->style_dependencies;
+    (*scans)++;
+    uint8_t flags = 0;
+    for (size_t i = 0; i < sheet->count; i++)
+        flags |= style_read_flags(style_selector_dependency_flags(
+            sheet->rules[i].selector), false);
+    for (size_t i = 0; i < sheet->custom_rule_count; i++)
+        flags |= style_read_flags(style_selector_dependency_flags(
+            sheet->custom_rules[i].selector), true);
+    return flags;
+}
+
+bool layout_reuse_reads_controls(const LayoutReuseCache *cache)
+{
+    return (cache->style_dependencies & STYLE_READ_CONTROLS) != 0;
+}
+
+static bool layout_selector_facts_restore(LayoutReuseCache *cache,
+                                          const Stylesheet *sheet)
+{
+    const struct LayoutSelectorFacts *facts = layout_selector_facts_find(sheet);
     if (facts == NULL) return false;
+    cache->style_dependencies = facts->style_dependencies;
     cache->selector_has_has = facts->selector_has_has;
     cache->structure = facts->structure;
     cache->trailing = facts->trailing;
@@ -2888,6 +2877,7 @@ static bool layout_selector_facts_restore(LayoutReuseCache *cache,
            sizeof(cache->state_rules));
     cache->state_rule_count = facts->state_rule_count;
     cache->state_rules_bounded = facts->state_rules_bounded;
+    cache->value_state = facts->value_state;
     cache->selector_focus_has_sibling =
         facts->selector_focus_has_sibling;
     cache->selector_has_structure =
@@ -2908,6 +2898,7 @@ static void layout_selector_facts_store(const LayoutReuseCache *cache,
     facts->rule_count = sheet->count;
     facts->custom_count = sheet->custom_rule_count;
     facts->selector_has_has = cache->selector_has_has;
+    facts->style_dependencies = cache->style_dependencies;
     facts->structure = cache->structure;
     facts->trailing = cache->trailing;
     facts->has_arguments = cache->has_arguments;
@@ -2921,6 +2912,7 @@ static void layout_selector_facts_store(const LayoutReuseCache *cache,
            sizeof(facts->state_rules));
     facts->state_rule_count = cache->state_rule_count;
     facts->state_rules_bounded = cache->state_rules_bounded;
+    facts->value_state = cache->value_state;
     facts->selector_focus_has_sibling =
         cache->selector_focus_has_sibling;
     facts->selector_has_structure =
@@ -2989,12 +2981,8 @@ static bool layout_sheet_facts(LayoutReuseCache *cache,
         facts->structure = cache->selector_has_structure;
         return true;
     }
-    for (unsigned i = 0; sheet->build_generation != 0
-                         && i < LAYOUT_SELECTOR_FACTS_MEMO; i++) {
-        struct LayoutSelectorFacts *entry = &layout_selector_facts_memo[i];
-        if (!entry->valid || entry->generation != sheet->build_generation
-            || entry->rule_count != sheet->count
-            || entry->custom_count != sheet->custom_rule_count) continue;
+    struct LayoutSelectorFacts *entry = layout_selector_facts_find(sheet);
+    if (entry != NULL) {
         if (!entry->hidden_facts_ready) {
             layout_hidden_facts_scan(sheet, &entry->trailing,
                                      &entry->has_arguments);
@@ -3231,8 +3219,12 @@ void layout_reuse_cache_prepare(LayoutReuseCache *cache,
         cache->style_pressure_trimmed = false;
     layout_text_measure_prepare(cache);
     /* A few probe collisions are not a walk longer than the table. */
-    if (cache->style_shortfall > (cache->style_mask + 1u) / 16u)
+    size_t old_mask = cache->style_mask;
+    cache->style_growth_blocked = false;
+    if (cache->style_shortfall > (cache->style_mask + 1u) / 16u) {
         layout_reuse_fit_styles(cache);
+        cache->style_growth_blocked = cache->style_mask == old_mask;
+    }
     cache->style_shortfall = 0;
     cache->style_build_clock = cache->clock;
     if (cache->intrinsic != NULL
@@ -3245,12 +3237,8 @@ void layout_reuse_cache_prepare(LayoutReuseCache *cache,
         sheet == NULL ? 0 : sheet->build_generation;
     bool matches_supported = style_retained_matches_supported(sheet);
     if (!matches_supported) {
-        /* Preparation is outside a resolution's attachment lifetime. A
-           query added by CSS can make an old table permanently unusable. */
-        if (cache->matches != NULL) {
-            style_retained_matches_destroy(cache->matches);
-            cache->matches = NULL;
-        }
+        /* A query added by CSS can make a table permanently unusable. */
+        layout_reuse_discard_matches(cache);
         cache->matches_attempted = false;
     }
     if (matches_supported && cache->matches_enabled && cache->matches == NULL
@@ -3286,6 +3274,7 @@ void layout_reuse_cache_prepare(LayoutReuseCache *cache,
     cache->images = images;
     layout_reuse_images_snapshot(cache, images);
     cache->viewport_width = viewport_width;
+    cache->style_dependencies = 0;
     cache->selector_has_has = false;
     cache->selector_focus_has_sibling = false;
     cache->selector_has_structure = false;
@@ -3298,13 +3287,16 @@ void layout_reuse_cache_prepare(LayoutReuseCache *cache,
     cache->hidden_facts_ready = false;
     cache->state_rule_count = 0;
     cache->state_rules_bounded = false;
+    cache->value_state = 0;
     if (sheet == NULL) return;
     if (layout_selector_facts_restore(cache, sheet)) return;
     for (size_t i = 0; i < sheet->count; i++) {
+        rule_index_checkpoint(i);
         layout_reuse_note_selector_dependencies(
             cache, sheet->rules[i].selector, (uint32_t) i);
     }
     for (size_t i = 0; i < sheet->custom_rule_count; i++) {
+        rule_index_checkpoint(i);
         layout_reuse_note_selector_dependencies(
             cache, sheet->custom_rules[i].selector, UINT32_MAX);
     }
@@ -3380,14 +3372,15 @@ static void layout_reuse_style_put_hashed(LayoutReuseCache *cache,
             cache->proof_coverage = 0;
             return;
         }
-        /* At the hard ceiling, a document-order scan must not evict the
-           entries it has just used. A cyclic walk larger than this table
+        /* At the hard ceiling or when the budget prevents growth, a
+           document-order scan must not evict the entries it has just
+           used. A cyclic walk larger than this table
            otherwise loses almost every hit on every subsequent build.
            Decline optional admission; the freshly resolved style remains
            authoritative in the current build. Old, unused entries can
            still be replaced, and existing-node updates remain allowed. */
-        bool decline = cache->style_mask + 1u
-                == LAYOUT_REUSE_STYLE_CAPACITY_LIMIT && used;
+        bool decline = used && (cache->style_growth_blocked
+            || cache->style_mask + 1u == LAYOUT_REUSE_STYLE_CAPACITY_LIMIT);
         /* Either way the build's layout uses a style the table does not
            keep: geometry proofs hold it apart, or lose coverage. */
         bool held = cache->proof_building && !decline
@@ -3411,8 +3404,8 @@ static void layout_reuse_style_put_hashed(LayoutReuseCache *cache,
             cache->proof_build_lost = true;
             cache->proof_coverage = 0;
         }
-        if (decline) return;
         cache->style_shortfall++;
+        if (decline) return;
 #ifndef TILEFINCH_NO_TRACE
         cache->stats.style_evictions++;
 #endif
@@ -3765,21 +3758,6 @@ void layout_reuse_proof_retiring(LayoutReuseCache *cache, bool retiring)
     cache->proof_quiet = retiring;
 }
 
-/* Elements whose content reaches the page without boxes of its own (see
-   navigation_hidden_content_escapes): display:none says nothing for them. */
-static bool layout_reuse_proof_escapes(const lxb_dom_node_t *element)
-{
-    switch (element->local_name) {
-    case LXB_TAG_HEAD: case LXB_TAG_SVG: case LXB_TAG_SELECT:
-    case LXB_TAG_DATALIST: case LXB_TAG_OPTION: case LXB_TAG_OPTGROUP:
-    case LXB_TAG_VIDEO: case LXB_TAG_AUDIO: case LXB_TAG_PICTURE:
-    case LXB_TAG_OBJECT: case LXB_TAG_EMBED: case LXB_TAG_MAP:
-        return true;
-    default:
-        return false;
-    }
-}
-
 /* `node`'s style under `parent`, from the cache or resolved (nothing is
    stored while a proof is open). */
 static void layout_reuse_proof_resolve(LayoutReuseCache *cache,
@@ -3827,7 +3805,7 @@ static LayoutReuseProofOutcome layout_reuse_proof_row(
     bool escape = false, font_dependent = false;
     while (count > 1) {
         lxb_dom_node_t *ancestor = path[--count];
-        escape = escape || layout_reuse_proof_escapes(ancestor);
+        escape = escape || layout_hidden_content_escapes(ancestor);
         layout_reuse_proof_resolve(cache, sheet, fonts, ancestor, &parent,
                                    &style, &font_dependent);
         /* Nothing under it has a box, before (its own row, if any, says
@@ -3839,7 +3817,7 @@ static LayoutReuseProofOutcome layout_reuse_proof_row(
         parent = style;
     }
     lxb_dom_node_t *node = row->node;
-    escape = escape || layout_reuse_proof_escapes(node);
+    escape = escape || layout_hidden_content_escapes(node);
     ((Stylesheet *) sheet)->variable_read_names = 0;
     layout_resolve_canonical_style(
         sheet, fonts, stylesheet_web_font_set(sheet), node, &parent, &style,
@@ -3865,7 +3843,8 @@ static LayoutReuseProofOutcome layout_reuse_proof_row(
          node->type == LXB_DOM_NODE_TYPE_ELEMENT && pseudo <= PSEUDO_AFTER;
          pseudo++) {
         /* No build read it while the entry stood: the layout has none. */
-        if (!style_pseudo_may_generate(sheet, pseudo)
+        if ((!style_pseudo_may_generate(sheet, pseudo)
+             && !style_pseudo_quotes(node, pseudo))
             || (row->pseudo_resolved & (1u << pseudo)) == 0) continue;
         if ((row->pseudo_absent & (1u << pseudo)) == 0)
             return LAYOUT_REUSE_PROOF_PSEUDO;

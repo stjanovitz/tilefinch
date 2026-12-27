@@ -526,13 +526,14 @@ small games:
 - pointer capture and layout-derived canvas-relative coordinates, so canvas
   controls stay stable through hover, drag, and release.
 
-One JavaScript RGBA backing is limited to 512 KiB: at most 131,072 pixels, with
-authored dimensions proportionally bounded to 480×272 (a zero-sized axis
-stays zero while the other is still capped). A canvas that drew a
+One JavaScript RGBA backing is limited to 512 KiB: at most 131,072 pixels
+within 480×272. A larger canvas keeps its authored `width`, `height` and
+coordinates, and its drawing is stored scaled down to fit. A canvas that drew a
 cross-origin image keeps the same backing in native memory instead, under
 the same limits and QuickJS budget (see
-[SECURITY_MODEL.md](SECURITY_MODEL.md)); it draws identically. The renderer retains at
-most four native presentation snapshots and 1 MiB across them. The profile
+[SECURITY_MODEL.md](SECURITY_MODEL.md)); it draws identically. The renderer retains
+1 MiB of native presentation snapshots, and more of them while the page keeps
+a memory reserve free. The profile
 guarantees 8 live `ImageBitmap` objects and 1 MiB across them, and no bitmap
 may exceed 2 MiB; the current build allows more (see
 [canvas, WebGL and input additions](#canvas-webgl-and-input-additions-after-the-v12-baseline)).
@@ -540,15 +541,18 @@ Bitmap pixels preserve the canvas origin-clean state; closing
 or collecting a bitmap returns its allowance. Explicit resize requests are
 honored, but bitmaps are never silently shrunk. The ordinary canvas size
 limits are unchanged. `HTMLImageElement.decode()` exposes bounded decode readiness. Paths retain at
-most 256 commands. Native batches admit 64 rectangles, 16 images, or 16
+most 8,192 commands. Native batches admit 64 rectangles, 16 images, or 16
 path/text paint operations at once; excess work is flushed or refused without
 unbounded growth.
 
 Script-created `FontFace` objects can load a single bounded URL or byte source.
 Registering a loaded face in `document.fonts` makes it available to Canvas
-text. This path is limited to four decoded faces (256 KiB maximum per face); it
-does not install a CSS `@font-face` rule. URL loads enforce both `font-src`
-and Fetch's request policy, and currently do not follow HTTP redirects.
+text and to the page's own text. The set also lists the faces the page's
+`@font-face` rules declare; those belong to the style sheet. A face may be at
+most 256 KiB. The set always takes 16 faces, and more while the page has memory
+for them; four URL loads run at a time and the others wait their turn. URL loads
+enforce both `font-src` and Fetch's request policy, and currently do not follow
+HTTP redirects.
 Workers have an independent `self.fonts` collection, but do not load faces
 or render offscreen canvases through this path.
 
@@ -738,7 +742,7 @@ rejection as "silent until the next Play", not as a reason to retry.
 
 Each origin's `localStorage`, `sessionStorage`, and OPFS share a RAM allowance
 that starts at 32 KiB and grows to at most 512 KiB while the device has memory
-to spare; keys and values both count, a site holds at most 256 items, and an
+to spare; keys and values both count, a site can count on 256 items, and an
 OPFS file in RAM is at most 64 KiB. A write past the allowance throws
 `QuotaExceededError`; the user may then move the site to the Memory Stick
 (4 MiB per site, 1 MiB per value, 512 KiB per OPFS file), after which a retry

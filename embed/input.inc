@@ -1,104 +1,49 @@
-/* Never retain form contents. Offsets belong to one focus generation. */
-enum { FIELD_CAP = CONTROLLER_EDIT_LIMIT + 1 };
 #ifdef TILEFINCH_LIBRARY
-_Static_assert(CONTROLLER_EDIT_LIMIT == TILEFINCH_FIELD_BYTE_LIMIT, "SDK field limit mismatch");
+_Static_assert(DOCUMENT_CONTROL_VALUE_LIMIT == TILEFINCH_FIELD_BYTE_LIMIT, "SDK field limit mismatch");
 #endif
-
-static bool editing(TilefinchView *v)
-{
-    if (!v->input.editing) return false;
-    const BrowserController *c = browser_engine_controller_view(v->engine);
-    if (!c || c->focus_serial != v->input.edit_focus ||
-        browser_engine_document_id(v->engine) != v->input.edit_doc)
-        v->input.editing = false;
-    return v->input.editing;
-}
-
-static bool boundary(const char *value, size_t length, size_t pos)
-{
-    return pos <= length && ((unsigned char)value[pos] & 0xc0) != 0x80;
-}
-
-static size_t adjacent(const char *s, size_t n, size_t at, bool left)
-{
-    if (left && at) { do --at; while (!boundary(s, n, at)); }
-    if (!left && at < n) { do ++at; while (!boundary(s, n, at)); }
-    return at;
-}
 
 bool tilefinch_view_select(TilefinchView *v, size_t anchor, size_t caret)
 {
-    char field[FIELD_CAP];
-    size_t n;
-    if (!active(v) || v->input.composing ||
-        !browser_engine_text_value(v->engine, field, sizeof(field), &n) ||
-        !boundary(field, n, anchor) || !boundary(field, n, caret)) return false;
-    v->input.edit_focus = browser_engine_controller_view(v->engine)->focus_serial;
-    v->input.edit_doc = browser_engine_document_id(v->engine);
-    v->input.editing = true;
-    v->input.anchor = anchor;
-    v->input.caret = caret;
-    return true;
-}
-
-static bool range(TilefinchView *v, char *field, size_t *n, size_t *lo, size_t *hi)
-{
-    if (!editing(v) || !browser_engine_text_value(v->engine, field, FIELD_CAP, n)) return false;
-    *lo = v->input.anchor < v->input.caret ? v->input.anchor : v->input.caret;
-    *hi = v->input.anchor < v->input.caret ? v->input.caret : v->input.anchor;
-    return boundary(field, *n, *lo) && boundary(field, *n, *hi);
+    return active(v) && !v->input.composing &&
+           browser_engine_select_text(v->engine, anchor, caret);
 }
 
 bool tilefinch_view_copy_selection(TilefinchView *v, char *output, size_t capacity)
 {
     ControllerTextInputInfo field;
-    char value[FIELD_CAP];
-    size_t n, lo, hi;
     if (!output || !capacity) return false;
     *output = 0;
-    if (!active(v) || !browser_engine_text_input_info(v->engine, &field) ||
-        !field.voice_allowed || !range(v, value, &n, &lo, &hi) ||
-        lo == hi || hi - lo >= capacity) return false;
-    memcpy(output, value + lo, hi - lo);
-    output[hi - lo] = 0;
-    return true;
+    return active(v) && browser_engine_text_input_info(v->engine, &field) &&
+           field.voice_allowed &&
+           browser_engine_selected_text(v->engine, output, capacity);
 }
 
-static bool splice_field(TilefinchView *v, const char *text, size_t length, bool composition)
+static bool field_edited(TilefinchView *v, bool edited)
 {
-    char value[FIELD_CAP];
-    size_t n, lo, hi;
-    if (draft_waiting(v) || !text || !range(v, value, &n, &lo, &hi)) return false;
-    if (length > FIELD_CAP - 1 - (n - (hi - lo)))
+    if (edited) (void)browser_engine_schedule_page_paint(v->engine, true, true);
+    return edited;
+}
+
+/* Text an editable field refused is text it has no room for. */
+static bool field_inserted(TilefinchView *v, const char *text, size_t length, bool inserted)
+{
+    ControllerTextInputInfo field;
+    if (!inserted && active(v) && text && !memchr(text, 0, length) &&
+        tilefinch_utf8_valid((const unsigned char *)text, length) &&
+        browser_engine_text_input_info(v->engine, &field) && field.editable)
         return view_failure(v, TILEFINCH_OPERATION_VIEW, TILEFINCH_FAILURE_LIMIT,
-                            "edit exceeds the field byte limit");
-    if (memchr(text, 0, length) || !tilefinch_utf8_valid((const unsigned char *)text, length))
-        return false;
-    memmove(value + lo + length, value + hi, n - hi + 1);
-    memcpy(value + lo, text, length);
-    if (!browser_engine_edit_text(v->engine, value, n - (hi - lo) + length,
-                                  text, length, composition)) return false;
-    if (editing(v)) v->input.caret = v->input.anchor = lo + length;
-    (void)browser_engine_schedule_page_paint(v->engine, true, true);
-    return true;
-}
-
-static bool erase_field(TilefinchView *v, bool back)
-{
-    char value[FIELD_CAP];
-    size_t n, lo, hi;
-    if (!range(v, value, &n, &lo, &hi)) return false;
-    if (lo == hi) v->input.anchor = adjacent(value, n, lo, back);
-    return v->input.anchor != v->input.caret && splice_field(v, "", 0, false);
+                            "the field cannot hold the text");
+    return field_edited(v, inserted);
 }
 
 bool tilefinch_view_begin_composition(TilefinchView *v)
 {
-    char value[FIELD_CAP];
-    size_t n;
-    if (!active(v) || draft_waiting(v) || v->input.composing) return false;
-    if (!editing(v) && (!browser_engine_text_value(v->engine, value, sizeof(value), &n)
-        || !tilefinch_view_select(v, n, n))) return false;
+    ControllerTextInputInfo field;
+    if (!active(v) || draft_waiting(v) || v->input.composing ||
+        !browser_engine_text_input_info(v->engine, &field)) return false;
+    /* The commit belongs to this field alone. */
+    v->input.edit_focus = browser_engine_controller_view(v->engine)->focus_serial;
+    v->input.edit_doc = browser_engine_document_id(v->engine);
     v->input.composing = true;
     return true;
 }
@@ -107,7 +52,12 @@ bool tilefinch_view_end_composition(TilefinchView *v, const char *commit, size_t
 {
     if (!active(v) || !v->input.composing) return false;
     v->input.composing = false;
-    return commit ? splice_field(v, commit, length, true) : !length;
+    if (!commit) return !length;
+    const BrowserController *c = browser_engine_controller_view(v->engine);
+    return !draft_waiting(v) && c && c->focus_serial == v->input.edit_focus &&
+           browser_engine_document_id(v->engine) == v->input.edit_doc &&
+           field_inserted(v, commit, length,
+                          browser_engine_insert_composed(v->engine, commit, length));
 }
 
 bool tilefinch_view_key(TilefinchView *v, TilefinchKey key, bool shift)
@@ -120,19 +70,18 @@ bool tilefinch_view_key(TilefinchView *v, TilefinchKey key, bool shift)
     if (key == TILEFINCH_KEY_TAB) return tilefinch_view_focus(v, !shift);
     if (key == TILEFINCH_KEY_BACKSPACE) return tilefinch_view_backspace(v);
     tilefinch_view_note_user_input(v);
-    char text[FIELD_CAP];
-    size_t n;
-    if ((key == TILEFINCH_KEY_SELECT_ALL || key == TILEFINCH_KEY_DELETE ||
-         key == TILEFINCH_KEY_HOME || key == TILEFINCH_KEY_END ||
-         key == TILEFINCH_KEY_RIGHT || key == TILEFINCH_KEY_LEFT) &&
-        browser_engine_text_value(v->engine, text, sizeof(text), &n)) {
-        if (key == TILEFINCH_KEY_SELECT_ALL) return tilefinch_view_select(v, 0, n);
-        if (!editing(v) && !tilefinch_view_select(v, n, n)) return false;
-        if (key == TILEFINCH_KEY_DELETE) return erase_field(v, false);
-        if (!boundary(text, n, v->input.caret)) return false;
-        size_t to = key == TILEFINCH_KEY_HOME ? 0 : key == TILEFINCH_KEY_END ? n :
-            adjacent(text, n, v->input.caret, key == TILEFINCH_KEY_LEFT);
-        return tilefinch_view_select(v, shift ? v->input.anchor : to, to);
+    ControllerTextInputInfo field;
+    ControllerCaretMove move =
+        key == TILEFINCH_KEY_LEFT ? CONTROLLER_CARET_LEFT :
+        key == TILEFINCH_KEY_RIGHT ? CONTROLLER_CARET_RIGHT :
+        key == TILEFINCH_KEY_HOME ? CONTROLLER_CARET_START :
+        key == TILEFINCH_KEY_END ? CONTROLLER_CARET_END : CONTROLLER_CARET_ALL;
+    if ((key == TILEFINCH_KEY_DELETE || key == TILEFINCH_KEY_SELECT_ALL ||
+         move != CONTROLLER_CARET_ALL) &&
+        browser_engine_text_input_info(v->engine, &field)) {
+        if (key == TILEFINCH_KEY_DELETE)
+            return field_edited(v, browser_engine_delete_forward(v->engine));
+        return browser_engine_move_caret(v->engine, move, shift);
     }
     bool handled;
     if (key >= TILEFINCH_KEY_UP && key <= TILEFINCH_KEY_RIGHT)
@@ -175,7 +124,6 @@ bool tilefinch_view_contact(TilefinchView *v, uint64_t id, TilefinchPointer phas
             if (slot == TILEFINCH_MAX_CONTACTS) return false;
             v->input.contacts.multi = true;
         }
-        v->input.editing = false;
         tilefinch_view_note_user_input(v);
         v->input.contacts.ids[slot] = id;
         v->input.contacts.mask |= 1u << slot;

@@ -10,7 +10,6 @@
 #define KIB 1024u
 typedef struct {
     Budget *budget;
-    bool use_swdec;
     struct {
         bool (*make_room)(void *, size_t, unsigned *);
         void *memory_context;
@@ -20,18 +19,21 @@ typedef struct {
     const char *failure;
     unsigned attempts, rooms, succeed_after;
     bool refuse_room, stall_room;
-    size_t needed;
+    size_t needed, video_estimate;
+    const char *retry_failure;
 } Fixture;
-static size_t working_bytes;
-static size_t media_psp_swdec_backend_last_working_set(void) { return working_bytes; }
 static bool psp_media_create_playback_once(PspMediaSession *media,
-    uint64_t audio_start_us, char *error, size_t size)
+    uint64_t audio_start_us, size_t *working, char *error, size_t size)
 {
     Fixture *fixture = media->platform.memory_context;
     fixture->attempts++;
     if (audio_start_us != 123) return false;
+    if (fixture->attempts == 1 && fixture->video_estimate != 0)
+        *working = fixture->video_estimate;
     if (fixture->attempts > fixture->succeed_after) return true;
-    if (error != NULL && size != 0) snprintf(error, size, "%s", fixture->failure);
+    const char *failure = fixture->attempts > 1 && fixture->retry_failure
+        ? fixture->retry_failure : fixture->failure;
+    if (error != NULL && size != 0) snprintf(error, size, "%s", failure);
     return false;
 }
 static bool make_room(void *opaque, size_t needed, unsigned *stage)
@@ -53,7 +55,6 @@ static bool run_case(const char *name)
     budget_init(&budget, 32u * 1024u * 1024u);
     Fixture fixture = {.failure = "PSP aligned codec allocation failed", .succeed_after = 1};
     PspMediaSession media = {.budget = &budget, .platform = {make_room, &fixture}};
-    working_bytes = 0;
     char error[256] = {0};
     if (!strcmp(name, "aligned-retry")) {
         CHECK(psp_media_create_playback(&media, 123, error, sizeof(error)));
@@ -88,14 +89,35 @@ static bool run_case(const char *name)
         CHECK(fixture.attempts == 1 && fixture.rooms == 1);
     } else if (!strcmp(name, "software-headroom")) {
         fixture.failure = "swdec working set exceeds budget";
-        media.use_swdec = true;
-        working_bytes = 33u * 1024u * 1024u;
+        fixture.video_estimate = 33u * 1024u * 1024u;
         CHECK(psp_media_create_playback(&media, 123, error, sizeof(error)));
-        CHECK(fixture.needed == working_bytes + PSP_MEDIA_MAXIMUM_PACKET_BYTES + 512u * KIB);
+        CHECK(fixture.needed == fixture.video_estimate + PSP_MEDIA_MAXIMUM_PACKET_BYTES + 512u * KIB);
+    } else if (!strcmp(name, "software-before-sizing")) {
+        /* The retry fails before getting to video sizing. */
+        fixture.video_estimate = 33u * 1024u * 1024u;
+        fixture.succeed_after = 2;
+        fixture.failure = "swdec working set exceeds budget";
+        fixture.retry_failure = "media packet exceeds budget";
+        CHECK(psp_media_create_playback(&media, 123, error, sizeof(error)));
+        CHECK(fixture.attempts == 3 && fixture.rooms == 2 && fixture.needed == 0);
+    } else if (!strcmp(name, "software-audio-after-video")) {
+        fixture.video_estimate = 33u * 1024u * 1024u;
+        fixture.failure = "swdec working set exceeds budget";
+        fixture.refuse_room = true;
+        CHECK(!psp_media_create_playback(&media, 123, error, sizeof(error)));
+        CHECK(fixture.needed > fixture.video_estimate);
+        fixture = (Fixture){.failure = "swdec audio working set exceeds budget",
+                            .succeed_after = 1};
+        CHECK(psp_media_create_playback(&media, 123, error, sizeof(error)));
+        CHECK(fixture.attempts == 2 && fixture.rooms == 1 && fixture.needed == 0);
+    } else if (!strcmp(name, "software-estimate-overflow")) {
+        fixture.failure = "swdec working set exceeds budget";
+        fixture.video_estimate = SIZE_MAX - 1;
+        CHECK(psp_media_create_playback(&media, 123, error, sizeof(error)));
+        CHECK(fixture.needed == SIZE_MAX);
     } else if (!strcmp(name, "software-physical-pressure")) {
         fixture.failure = "swdec working set exceeds budget";
-        media.use_swdec = true;
-        working_bytes = 8u * 1024u * 1024u;
+        fixture.video_estimate = 8u * 1024u * 1024u;
         CHECK(psp_media_create_playback(&media, 123, error, sizeof(error)));
         CHECK(fixture.needed == 0);
     } else return false;
@@ -162,7 +184,9 @@ int main(void)
 {
     const char *cases[] = {"aligned-retry", "working-set-retry", "state-retry",
         "persistent-refusal", "unrelated-refusal", "no-room", "stalled-room",
-        "software-headroom", "software-physical-pressure"};
+        "software-headroom", "software-physical-pressure",
+        "software-before-sizing", "software-audio-after-video",
+        "software-estimate-overflow"};
     bool ok = diagnostics();
     for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         bool passed = run_case(cases[i]);

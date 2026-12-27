@@ -26,7 +26,7 @@ void interactive_usage(const char *program)
             "[--stylesheet-count 1..32] "
             "[--no-external-resources] [--manual-images] "
             "[--no-progressive-first-paint] [--relayout-preview-us N] "
-            "[--pending-load] [--pending-load-page-downs N] "
+            "[--pending-load] [--pending-load-page-downs N] [--pending-load-focus N] "
             "[--wpt-test-rendered] [--hide-cookie-banners] [--hide-page-ads] "
             "[--user-css-before-load] [--reader-mode] "
             "[--script-timeout-ms N] [--parser-script-time-limit-ms N] "

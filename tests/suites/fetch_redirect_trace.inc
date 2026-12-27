@@ -973,7 +973,7 @@ static bool test_delayed_top_level_trace_seed(
               &session, url, "empty=; Path=/")
           && browser_session_cookie_set_http(
               &session, url, "expired=stale-secret; Path=/"));
-    for (size_t i = 0; i < BROWSER_COOKIE_ENTRIES; i++) {
+    for (size_t i = 0; i < session.cookie_capacity; i++) {
         if (session.cookies[i].value != NULL
             && strcmp(session.cookies[i].name, "expired") == 0) {
             session.cookies[i].expires_at = 1;

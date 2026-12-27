@@ -148,20 +148,21 @@
           : null;
     delete globalThis.__tilefinchRecordVisibilityPerformance;
     const dispatchVisibility = document.dispatchEvent.bind(document);
-    Object.defineProperty(document, "visibilityState", {
-      configurable: true,
-      enumerable: true,
-      get() {
+    const visibility = Object.getOwnPropertyDescriptors({
+      get visibilityState() {
         return pageVisible ? "visible" : "hidden";
       },
-    });
-    Object.defineProperty(document, "hidden", {
-      configurable: true,
-      enumerable: true,
-      get() {
+      get hidden() {
+        return !pageVisible;
+      },
+      get webkitVisibilityState() {
+        return pageVisible ? "visible" : "hidden";
+      },
+      get webkitHidden() {
         return !pageVisible;
       },
     });
+    Object.defineProperties(document, visibility);
     globalThis.__tilefinchPageVisible = () => pageVisible;
     globalThis.__tilefinchApplyPageVisibility = (visible) => {
       visible = !!visible;
@@ -212,35 +213,45 @@
     );
   }
   {
-    const anchorLocation = (node) => {
-      try {
-        const value = node.getAttribute("href");
-        return value === null ? null : new URL(value, node.ownerDocument?.baseURI || location.href);
-      } catch {
-        return null;
-      }
-    };
-    const anchorPart = (name) => ({
-      configurable: true,
-      enumerable: true,
-      get() {
-        const parsed = anchorLocation(this);
-        return parsed ? parsed[name] : "";
+    const PageURL = URL,
+      hrefURL = (node) => {
+        try {
+          const value = node.getAttribute("href");
+          return value === null ? null
+            : new PageURL(value, node.ownerDocument?.baseURI || location.href);
+        } catch {
+          return null;
+        }
       },
-    });
-    Object.defineProperties(HTMLAnchorElement.prototype, {
-      protocol: anchorPart("protocol"),
-      host: anchorPart("host"),
-      hostname: anchorPart("hostname"),
-      port: anchorPart("port"),
-      pathname: anchorPart("pathname"),
-      search: anchorPart("search"),
-      hash: anchorPart("hash"),
-      origin: anchorPart("origin"),
-    });
-    HTMLAnchorElement.prototype.toString = function toString() {
-      return this.href;
-    };
+      parts = {
+        toString: {
+          value: function toString() {
+            return this.href;
+          },
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        },
+      };
+    for (const name of ["protocol", "username", "password", "host", "hostname", "port", "pathname",
+      "search", "hash", "origin"])
+      parts[name] = {
+        configurable: true,
+        enumerable: true,
+        get() {
+          const parsed = hrefURL(this);
+          return parsed ? parsed[name] : name === "protocol" ? ":" : "";
+        },
+        /* Rewrites one part of the link's own address. */
+        set: name === "origin" ? undefined : function (value) {
+          const parsed = hrefURL(this);
+          if (!parsed) return;
+          parsed[name] = value;
+          this.setAttribute("href", parsed.href);
+        },
+      };
+    for (const owner of [HTMLAnchorElement, HTMLAreaElement])
+      Object.defineProperties(owner.prototype, parts);
   }
   const storageKinds = new WeakMap(),
     storageAvailable = globalThis.__tilefinchStorageAvailable(),
@@ -365,10 +376,12 @@
       return true;
     },
     ownKeys(storage) {
-      const keys = Reflect.ownKeys(storage);
-      for (let index = 0; index < storage.length; index++) {
+      const own = Reflect.ownKeys(storage),
+        keys = own.slice(),
+        length = storage.length;
+      for (let index = 0; index < length; index++) {
         const key = storage.key(index);
-        if (key !== null && !keys.includes(key)) keys.push(key);
+        if (key !== null && !own.includes(key)) keys.push(key);
       }
       return keys;
     },
@@ -683,6 +696,502 @@
       get [name]() { return eventState(this)[name]; },
     }, name);
   domShared.eventState = eventState;
+  {
+    const { observerMicrotask, retentionStats, layoutGeometryFields } =
+      domShared.observers;
+    delete domShared.observers;
+    __tilefinchRealmGlobal.IntersectionObserverEntry = class IntersectionObserverEntry {
+      constructor(init = {}) {
+        /* Copy entry fields as own data properties. Compatibility shims may
+           install getter-only prototype fields; ordinary assignment must
+           not invoke those inherited accessors and abort observer delivery. */
+        Object.defineProperties(this, Object.getOwnPropertyDescriptors({ ...init }));
+      }
+    };
+    Object.defineProperty(
+      IntersectionObserverEntry.prototype,
+      "intersectionRatio",
+      { value: 0, writable: true, configurable: true },
+    );
+    const parseMargin = (text) => {
+      /* DOMString with the default "0px": only a missing member takes
+         the default (null is the string "null", which does not parse). */
+      const source = String(text === undefined ? "0px" : text).trim() || "0px",
+        parts = source.split(/\s+/);
+      if (parts.length > 4) throw new SyntaxError("Invalid rootMargin");
+      const tokens = parts.map((part) => {
+        const match = /^([+-]?(?:\d+(?:\.\d*)?|\.\d+))(px|%)$/.exec(part);
+        if (!match) throw new SyntaxError("Invalid rootMargin");
+        const value = Number(match[1]);
+        if (!Number.isFinite(value))
+          throw new SyntaxError("Invalid rootMargin");
+        return { value, unit: match[2] };
+      });
+      if (tokens.length === 1) tokens.push(tokens[0], tokens[0], tokens[0]);
+      else if (tokens.length === 2) tokens.push(tokens[0], tokens[1]);
+      else if (tokens.length === 3) tokens.push(tokens[1]);
+      return {
+        tokens,
+        text: tokens.map((token) => `${token.value}${token.unit}`).join(" "),
+      };
+    };
+    /* Intersection Observer percentages use the root rectangle's width on
+       all four sides, including top and bottom. */
+    const resolveMargin = (parsed, width) =>
+      parsed.tokens.map((token) =>
+        token.unit === "%"
+          ? (token.value / 100) * width
+          : token.value,
+      );
+    const normalizeThresholds = (threshold) => {
+      /* (double or sequence<double>), Web IDL union conversion: an
+         object with @@iterator is the sequence; anything else, a string
+         such as "1.00" included, converts to one double. */
+      const values =
+        threshold === undefined
+          ? [0]
+          : threshold !== null &&
+              (typeof threshold === "object" ||
+                typeof threshold === "function") &&
+              threshold[Symbol.iterator] != null
+            ? __tilefinchArrayFrom(threshold)
+            : [threshold];
+      if (!values.length) values.push(0);
+      for (let index = 0; index < values.length; index++) {
+        const value = Number(values[index]);
+        if (!Number.isFinite(value))
+          throw new TypeError("threshold must be a finite number");
+        if (value < 0 || value > 1)
+          throw new RangeError("threshold must be between 0 and 1");
+        values[index] = value;
+      }
+      values.sort((left, right) => left - right);
+      return values.filter(
+        (value, index) => index === 0 || value !== values[index - 1],
+      );
+    };
+    const thresholdIndex = (thresholds, ratio) => {
+      let index = 0;
+      while (index < thresholds.length && thresholds[index] <= ratio) index++;
+      return index;
+    };
+    /*
+     * Every (observer, target) registration is re-evaluated on each update
+     * (after a layout commit and on scroll), so the page-wide registration
+     * count, not the number of observers, is what costs time. An observer
+     * with no target costs nothing per update and is not retained here;
+     * the Budget-charged JavaScript heap bounds observers like any other
+     * object. Pages commonly create one observer per lazy component
+     * (theguardian.com creates 75).
+     *
+     * An update step evaluates at most UPDATE_SLICE registrations and
+     * continues in the next render-observer task. A registration costs
+     * about 2.7 us of host lab time (mostly its getBoundingClientRect;
+     * entries are built only on a state change), roughly 0.25 ms on the
+     * PSP at the 80-100x calibration, so a step stays near 8 ms there
+     * however many targets a page observes. Notifications are queued as
+     * tasks anyway; a large page receives its later ones a few frames
+     * later instead of in one long step. REGISTRATION_LIMIT bounds a full
+     * pass to 32 steps and the retained state to about 150 KB of heap.
+     */
+    const REGISTRATION_LIMIT = 1024,
+      UPDATE_SLICE = 32,
+      active = new Set(),
+      fresh = [];
+    let registrations = 0,
+      freshAt = 0,
+      pass = null,
+      passRequested = false,
+      updateQueued = false,
+      continuationQueued = false,
+      stepId = 0;
+    const observerFields = layoutGeometryFields.concat([0, 0, 0, 0, 0]);
+    const rootBoundsFor = (observer) => {
+      if (observer._boundsStep === stepId) return observer._bounds;
+      let raw =
+          observer.root == null || observer.root === document
+            ? new DOMRect(0, 0, innerWidth, innerHeight)
+            : null;
+      if (!raw && observer.root.__handle && observer.root.isConnected) {
+        __tilefinchGeometry(observer.root.__handle, layoutGeometryFields, -2);
+        if (layoutGeometryFields[2])
+          raw = new DOMRect(layoutGeometryFields[0], layoutGeometryFields[1],
+                            layoutGeometryFields[4], layoutGeometryFields[5]);
+      }
+      raw ||= observer.root.getBoundingClientRect();
+      const margin = resolveMargin(observer._rootMargin, raw.width);
+      if (observer._scrollMarginArgs &&
+          (observer.root == null || observer.root === document ||
+           /^(?:auto|scroll|hidden)$/.test(getComputedStyle(observer.root).overflowX) ||
+           /^(?:auto|scroll|hidden)$/.test(getComputedStyle(observer.root).overflowY))) {
+        const scroll = resolveMargin(observer._scrollMargin, raw.width);
+        for (let side = 0; side < 4; side++) margin[side] += scroll[side];
+      }
+      observer._boundsStep = stepId;
+      return (observer._bounds = [
+        raw.left - margin[3],
+        raw.top - margin[0],
+        raw.width + margin[1] + margin[3],
+        raw.height + margin[0] + margin[2],
+      ]);
+    };
+    /* Queues an entry only when the intersecting state or the threshold
+       index changed; an unchanged target allocates nothing but its rect. */
+    const evaluate = (observer, item, time) => {
+      const bounds = rootBoundsFor(observer),
+        root = observer.root === document ? null : observer.root,
+        connected = item.isConnected && (!root || root.isConnected),
+        native = connected && item.__handle && (!root || root.__handle);
+      let rect, hasBox = false, inRoot = false,
+        clipL = -Infinity, clipT = -Infinity, clipR = Infinity, clipB = Infinity;
+      if (native) {
+        const handle = root ? root.__handle : 0;
+        if (observer._scrollMarginArgs)
+          __tilefinchGeometry(item.__handle, observerFields, handle,
+                              ...observer._scrollMarginArgs);
+        else __tilefinchGeometry(item.__handle, observerFields, handle);
+        if (observerFields[16] < 0) return false; // first layout will recheck
+        hasBox = !!observerFields[2];
+        inRoot = !!observerFields[16];
+        if (hasBox) {
+          rect = new DOMRect(observerFields[0], observerFields[1],
+                             observerFields[4], observerFields[5]);
+          clipL = observerFields[12]; clipT = observerFields[13];
+          clipR = observerFields[14]; clipB = observerFields[15];
+        }
+      }
+      if (!rect) {
+        rect = item.getBoundingClientRect();
+        hasBox = rect.width !== 0 || rect.height !== 0;
+        if (!native || !hasBox)
+          inRoot = connected && (!root || (root !== item && root.contains(item)));
+      }
+      const left = Math.max(rect.left, bounds[0], clipL),
+        top = Math.max(rect.top, bounds[1], clipT),
+        right = Math.min(rect.right, bounds[0] + bounds[2], clipR),
+        bottom = Math.min(rect.bottom, bounds[1] + bounds[3], clipB),
+        interWidth = Math.max(0, right - left),
+        interHeight = Math.max(0, bottom - top),
+        rectArea = rect.width * rect.height,
+        intersecting = connected && hasBox && inRoot &&
+          right >= left && bottom >= top,
+        ratio =
+          intersecting
+            ? rectArea > 0 ? (interWidth * interHeight) / rectArea : 1
+            : 0,
+        threshold = thresholdIndex(observer.thresholds, ratio),
+        previous = observer.lastState.get(item);
+      if (
+        previous !== undefined &&
+        previous.intersecting === intersecting &&
+        previous.threshold === threshold
+      )
+        return false;
+      observer.lastState.set(item, { intersecting, threshold });
+      if (observer.records.length >= 256
+          && !__tilefinchMayGrow(observer.records.length)) {
+        retentionStats.recordDrops++;
+        return false;
+      }
+      observer.records.push(
+        new IntersectionObserverEntry({
+          time,
+          target: item,
+          rootBounds: new DOMRect(bounds[0], bounds[1], bounds[2], bounds[3]),
+          boundingClientRect: rect,
+          intersectionRect: intersecting
+            ? new DOMRect(left, top, interWidth, interHeight)
+            : new DOMRect(),
+          isIntersecting: intersecting,
+          intersectionRatio: ratio,
+        }),
+      );
+      return true;
+    };
+    const scheduleDelivery = (observer) => {
+      if (observer.pending || !observer.records.length) return;
+      observer.pending = true;
+      observerMicrotask(() => {
+        observer.pending = false;
+        const entries = observer.takeRecords();
+        if (!entries.length) return;
+        try {
+          __tilefinchRealmGlobal.__tilefinchRunTask(
+            "intersection-observer",
+            observer.callback,
+            observer,
+            [entries, observer],
+          );
+        } catch (error) {
+          __tilefinchReportUncaught(error, "IntersectionObserver");
+        }
+      });
+    };
+    const step = () => {
+      if (freshAt >= fresh.length && !pass && !passRequested) return;
+      let budget = UPDATE_SLICE,
+        time;
+      const touched = new Set(),
+        visit = (observer, item) => {
+          budget--;
+          if (time === undefined) time = __tilefinchPerformanceSample(10);
+          if (evaluate(observer, item, time)) touched.add(observer);
+        };
+      stepId++;
+      /* First observations go first: a new target owes its initial entry. */
+      while (freshAt < fresh.length && budget > 0) {
+        const observer = fresh[freshAt],
+          item = fresh[freshAt + 1];
+        freshAt += 2;
+        if (observer.targets.has(item) && !observer.lastState.has(item))
+          visit(observer, item);
+      }
+      if (freshAt >= fresh.length) fresh.length = freshAt = 0;
+      while (budget > 0) {
+        if (!pass) {
+          if (!passRequested) break;
+          passRequested = false;
+          pass = { observers: __tilefinchArrayFrom(active), at: 0, items: null, item: 0 };
+        }
+        const observer = pass.observers[pass.at];
+        if (!observer) {
+          pass = null;
+          continue;
+        }
+        pass.items ||= __tilefinchArrayFrom(observer.targets);
+        while (pass.item < pass.items.length && budget > 0) {
+          const item = pass.items[pass.item++];
+          if (observer.targets.has(item)) visit(observer, item);
+        }
+        if (pass.item >= pass.items.length) {
+          pass.at++;
+          pass.items = null;
+          pass.item = 0;
+        }
+      }
+      for (const observer of touched) scheduleDelivery(observer);
+      if (
+        !continuationQueued &&
+        (freshAt < fresh.length || pass || passRequested)
+      ) {
+        queueContinuation();
+      }
+    };
+    let updateRetrySchedule = null, continuationRefused = false;
+    let continueStep, updateStep;
+    const queueContinuation = () => {
+        continueStep ||= () => { continuationQueued = false; step(); };
+        continuationRefused = true;
+        try {
+          continuationQueued = (
+            __tilefinchRealmGlobal.__tilefinchScheduleRenderObserver || observerMicrotask
+          )(continueStep) !== 0;
+          continuationRefused = !continuationQueued;
+        } finally {
+          if (continuationRefused) __tilefinchTimerCapacity[4] |= 1 << 3;
+        }
+      };
+    const queueUpdate = (schedule) => {
+      if (updateQueued) return;
+      updateStep ||= () => {
+        updateQueued = false;
+        // A focus event can be draining a recheck from the previous commit.
+        // Sample after focus layout, without forcing it from this microtask.
+        // The continuation runs step directly, so another move cannot starve it.
+        if (active.size && __tilefinchGeometry(0, null, -6)) {
+          if (!continuationQueued) queueContinuation();
+        } else step();
+      };
+      updateRetrySchedule = schedule;
+      try {
+        updateQueued = schedule(updateStep) !== 0;
+        if (updateQueued) updateRetrySchedule = null;
+      } finally {
+        if (updateRetrySchedule) __tilefinchTimerCapacity[4] |= 1 << 3;
+      }
+    };
+    /* The update microtask is queued even with nothing observed, as the
+       recheck always has been; recovery policies read a layout commit's
+       pending checkpoint as the page still settling. */
+    const requestPass = () => {
+      if (active.size) passRequested = true;
+      queueUpdate(observerMicrotask);
+    };
+    __tilefinchRealmGlobal.__tilefinchIntersectionRecheck = () => {
+      requestPass();
+      __tilefinchRealmGlobal.__tilefinchResizeRecheck?.();
+    };
+    let scrollHooked = false;
+    const hookScroll = () => {
+      if (scrollHooked || typeof __tilefinchRealmGlobal.addEventListener !== "function")
+        return;
+      scrollHooked = true;
+      __tilefinchRealmGlobal.addEventListener("scroll", requestPass, {
+        capture: true,
+        passive: true,
+      });
+    };
+    __tilefinchRealmGlobal.IntersectionObserver = class IntersectionObserver {
+      get scrollMargin() { return this._scrollMargin.text; }
+      constructor(callback, options = undefined) {
+        if (typeof callback !== "function")
+          throw new TypeError("callback required");
+        /* A dictionary: undefined and null are the empty one, any other
+           non-object is not convertible. */
+        if (options === undefined || options === null) options = {};
+        else if (typeof options !== "object" && typeof options !== "function")
+          throw new TypeError("options must be an object");
+        const root = options.root ?? null;
+        if (
+          root !== null &&
+          root !== document &&
+          !(root instanceof Element)
+        )
+          throw new TypeError("root must be an Element or Document");
+        this.callback = callback;
+        this.root = root;
+        this._rootMargin = parseMargin(options.rootMargin);
+        this.rootMargin = this._rootMargin.text;
+        this._scrollMargin = parseMargin(options.scrollMargin);
+        this._scrollMarginArgs = null;
+        if (this._scrollMargin.tokens.some(token => token.value !== 0)) {
+          let percentages = 0;
+          this._scrollMarginArgs = this._scrollMargin.tokens.map((token, side) => {
+            if (token.unit === "%") percentages |= 1 << side;
+            return Math.round(Math.min(1e6, Math.max(-1e6, token.value)) * 64);
+          });
+          this._scrollMarginArgs.push(percentages);
+        }
+        this.thresholds = normalizeThresholds(options.threshold);
+        this.targets = new Set();
+        this.lastState = new Map();
+        this.records = [];
+        this.pending = false;
+      }
+      observe(target) {
+        if (!(target instanceof Element))
+          throw new TypeError("Element required");
+        hookScroll();
+        if (!__tilefinchTimerCapacity[3]) __tilefinchTimerCapacity[3] = () => {
+          if (updateRetrySchedule) queueUpdate(updateRetrySchedule);
+          if (continuationRefused) queueContinuation();
+        };
+        if (this.targets.has(target)) return;
+        if (registrations >= REGISTRATION_LIMIT
+            && !__tilefinchMayGrow(registrations))
+          throw new RangeError("IntersectionObserver target limit reached");
+        registrations++;
+        this.targets.add(target);
+        active.add(this);
+        /* Observe/unobserve churn before the step runs must not grow the
+           queue past the live registrations. */
+        if (fresh.length - freshAt >= 4 * REGISTRATION_LIMIT) {
+          const live = [];
+          for (let at = freshAt; at < fresh.length; at += 2)
+            if (
+              fresh[at].targets.has(fresh[at + 1]) &&
+              !fresh[at].lastState.has(fresh[at + 1])
+            )
+              live.push(fresh[at], fresh[at + 1]);
+          fresh.length = freshAt = 0;
+          fresh.push(...live);
+        }
+        fresh.push(this, target);
+        /*
+         * Preserve the ordinary initial-observation microtask used by the
+         * lightweight runtime. When resize work is pending, place the
+         * intersection sample in the later render-fixup slot so the
+         * platform-mandated ResizeObserver ordering remains truthful.
+         */
+        queueUpdate(
+          __tilefinchRealmGlobal.__tilefinchResizeRecheck?.() === true
+            ? __tilefinchRealmGlobal.__tilefinchScheduleRenderFixup || observerMicrotask
+            : observerMicrotask,
+        );
+      }
+      unobserve(target) {
+        if (this.targets.delete(target)) {
+          registrations--;
+          if (!this.targets.size) active.delete(this);
+        }
+        this.lastState.delete(target);
+      }
+      disconnect() {
+        registrations -= this.targets.size;
+        this.targets.clear();
+        this.lastState.clear();
+        this.records = [];
+        active.delete(this);
+      }
+      takeRecords() {
+        return this.records.splice(0);
+      }
+    };
+  }
+  /* The value of an SVG element's className and href. Nothing animates
+     either here, so both values are the attribute. */
+  class SVGAnimatedString {
+    #element;
+    #name;
+    constructor(element, name) {
+      this.#element = element;
+      this.#name = name;
+    }
+    get baseVal() {
+      return this.#element.getAttribute(this.#name) || "";
+    }
+    set baseVal(value) {
+      this.#element.setAttribute(this.#name, value);
+    }
+    get animVal() {
+      return this.baseVal;
+    }
+  }
+  globalThis.SVGAnimatedString = SVGAnimatedString;
+  Object.defineProperties(SVGElement.prototype,
+    Object.getOwnPropertyDescriptors({
+      get className() {
+        return new SVGAnimatedString(this, "class");
+      },
+      get href() {
+        return /^(a|image|use|script|textPath|mpath|feImage|(linear|radial)Gradient|pattern)$/
+          .test(this.localName) ? new SVGAnimatedString(this,
+            !this.hasAttribute("href") && this.hasAttribute("xlink:href")
+              ? "xlink:href" : "href") : undefined;
+      },
+    }));
+  Object.defineProperties(Document.prototype,
+    Object.getOwnPropertyDescriptors({
+      get lastElementChild() {
+        return this.documentElement || null;
+      },
+      get children() {
+        return globalThis.__tilefinchLiveHTMLCollection(
+          () => this.documentElement ? [this.documentElement] : []);
+      },
+    }));
+  /* HTMLCollection's own properties: enumerable indices, then the names no
+     member of the interface hides. */
+  const collectionMember = (object, key) =>
+    key in object || key === "length" || key === "item" || key === "namedItem";
+  domShared.collectionKeys = (object, members) => {
+    const keys = new Set(members.keys().map(String));
+    for (const item of members)
+      for (const name of [item.id, item.getAttribute("name")])
+        if (name && !collectionMember(object, name)) keys.add(name);
+    for (const key of Reflect.ownKeys(object)) keys.add(key);
+    return [...keys];
+  };
+  domShared.collectionProperty = (object, key, members) => {
+    if (typeof key === "string" && !collectionMember(object, key)) {
+      const index = /^\d+$/.test(key),
+        value = index ? members[key]
+          : key && members.find((item) =>
+              item.id === key || item.getAttribute("name") === key);
+      if (value) return { value, enumerable: index, configurable: true };
+    }
+    return Reflect.getOwnPropertyDescriptor(object, key);
+  };
   domShared.jsonParse = JSON.parse;
   domShared.textDecode = TextDecoder.prototype.decode;
   domShared.stringCharCodeAt = String.prototype.charCodeAt;
@@ -859,22 +1368,23 @@
         "screenY",
         "clientX",
         "clientY",
-        "pageX",
-        "pageY",
-        "offsetX",
-        "offsetY",
         "movementX",
         "movementY",
       ])
         this[name] = Number(options[name]) || 0;
+      /* The browser's own events bring the rest; a script's derive them
+         from the client position, scrolled when a view is given. */
+      const from = (name, fallback) => options[name] === undefined
+        ? fallback : Number(options[name]) || 0;
+      this.pageX = from("pageX", this.clientX);
+      this.pageY = from("pageY",
+        this.view ? this.clientY + globalThis.scrollY : this.clientY);
+      this.offsetX = from("offsetX", this.pageX);
+      this.offsetY = from("offsetY", this.pageY);
       /* Canvas examples still use the legacy layer coordinates. In
          Tilefinch's flat page surface they are the target-relative offsets. */
-      this.layerX = options.layerX === undefined
-        ? this.offsetX
-        : Number(options.layerX) || 0;
-      this.layerY = options.layerY === undefined
-        ? this.offsetY
-        : Number(options.layerY) || 0;
+      this.layerX = from("layerX", this.offsetX);
+      this.layerY = from("layerY", this.offsetY);
       this.x = this.clientX;
       this.y = this.clientY;
       this.button = Number(options.button) || 0;
@@ -896,8 +1406,9 @@
       this.screenY = Number(screenY) || 0;
       this.x = this.clientX = Number(clientX) || 0;
       this.y = this.clientY = Number(clientY) || 0;
-      this.pageX = this.clientX + (Number(globalThis.scrollX) || 0);
-      this.pageY = this.clientY + (Number(globalThis.scrollY) || 0);
+      this.pageX = this.offsetX = this.layerX = this.clientX;
+      this.pageY = this.offsetY = this.layerY =
+        this.clientY + (view ? globalThis.scrollY : 0);
       initModifiers(this, ctrlKey, altKey, shiftKey, metaKey);
       this.button = Number(button) || 0;
       this.which = this.button + 1;
@@ -1028,6 +1539,12 @@
       this.data = String(options.data || "");
     }
   };
+  globalThis.ClipboardEvent = class ClipboardEvent extends Event {
+    constructor(type, options = {}) {
+      super(type, options);
+      this.clipboardData = options?.clipboardData ?? null;
+    }
+  };
   globalThis.SubmitEvent = class SubmitEvent extends Event {
     constructor(type, options = {}) {
       options ??= {};
@@ -1066,6 +1583,16 @@
       trustedDefineProperty(this, "source", {
         __proto__: null, configurable: true, enumerable: true, value: options.source ?? null,
       });
+    }
+  };
+  const CommandEventInterface = globalThis.CommandEvent = class CommandEvent extends Event {
+    constructor(type, options = {}) {
+      options ??= {};
+      super(type, options);
+      trustedDefineProperty(this, "command", { __proto__: null,
+        configurable: true, enumerable: true, value: String(options.command ?? "") });
+      trustedDefineProperty(this, "source", { __proto__: null,
+        configurable: true, enumerable: true, value: options.source ?? null });
     }
   };
   globalThis.ProgressEvent = class ProgressEvent extends Event {
@@ -1220,6 +1747,13 @@
       initEventStore(this, init, hashChangeEventFields);
     }
   }, hashChangeEventFields);
+  const pageTransitionEventFields = { persisted: [false, Boolean] };
+  defineInitEvent(class PageTransitionEvent extends Event {
+    constructor(type, init = undefined) {
+      super(type, init ?? {});
+      initEventStore(this, init, pageTransitionEventFields);
+    }
+  }, pageTransitionEventFields);
   const popStateEventFields = {
     state: [null, anyValue],
     hasUAVisualTransition: [false, Boolean],
@@ -1267,10 +1801,10 @@
           () => fireRejection("rejectionhandled", promise, reason));
         return;
       }
-      while (!record && pendingRejections.size >= 16
+      while (!record && pendingRejections.size >= 256
              && reportedRejections.length)
         pendingRejections.delete(reportedRejections.shift());
-      if (record || pendingRejections.size >= 16) return;
+      if (record || pendingRejections.size >= 256) return;
       record = { reported: false, timer: 0 };
       /* Tracked only once its task is queued: a full queue (0) or a throw
          leaves no record to hold the promise and fill the tracker. */
@@ -1429,6 +1963,7 @@
     CloseEvent: CloseEventInterface,
     ErrorEvent: errorEventConstructor,
     HashChangeEvent,
+    PageTransitionEvent,
     PopStateEvent,
   });
   __tilefinchRealmGlobal.__tilefinchTrustedEventShare.install(
@@ -1440,23 +1975,59 @@
     browserInterfaces,
   );
   const fileReaderDispatch = domShared.dispatchSimpleEvent;
-  const markFocus = (target, on) => {
+  /* The frontend follows focus from these two slots once per turn
+     (script_runtime_take_focus_news): the focused handle, and whether it
+     moved (1) without asking for a scroll (2). */
+  const focusState = globalThis.__tilefinchHostChannel.state,
+    HOST_FOCUS_HANDLE = 8,
+    HOST_FOCUS_NEWS = 9;
+  const markFocus = (target, on, keepScroll = false, quiet = false) => {
     if (!target?.__handle) return;
-    if (on) __tilefinchSetAttribute(target.__handle, "data-tilefinch-focus", "");
+    focusState[HOST_FOCUS_HANDLE] = on ? target.__handle : 0;
+    focusState[HOST_FOCUS_NEWS] = keepScroll ? 2 : 1;
+    /* "p": given by a press, so not :focus-visible. The marker itself stays
+       empty (js_dom_set_attribute). */
+    if (on) __tilefinchSetAttribute(target.__handle, "data-tilefinch-focus",
+      quiet ? "p" : "");
     else __tilefinchRemoveAttribute(target.__handle, "data-tilefinch-focus");
+  };
+  /* Only modal dialogs make the rest of the page inert. Both kinds
+     remember where focus should return, without rooting nonmodal dialogs. */
+  const modals = [];
+  let modalsShown = 0, dialogFocus, closingDialogs;
+  const topModal = () => {
+    while (modals.length) {
+      const dialog = modals[modals.length - 1];
+      if (dialog.isConnected && dialog.open && dialog.hasAttribute("data-tilefinch-modal"))
+        return dialog;
+      modals.pop();
+    }
+    return null;
   };
   const formAssociatedCustomDisabled =
     globalThis.__tilefinchFormAssociatedCustomDisabled;
   delete globalThis.__tilefinchFormAssociatedCustomDisabled;
+  /* Whether a control is disabled by itself or by a fieldset, optgroup or
+     select around it. */
+  const disableable = /^(?:button|fieldset|input|optgroup|option|select|textarea)$/,
+    isDisabled = domShared.isDisabled = (target) =>
+      formAssociatedCustomDisabled(target) ??
+      (disableable.test(target.localName) &&
+        (target.hasAttribute("disabled") || (target.__handle > 0 &&
+          __tilefinchMatches(target.__handle, ":disabled"))));
   const isFocusable = (target) => {
     if (
-      target.disabled ||
-      formAssociatedCustomDisabled(target) ||
+      isDisabled(target) ||
       target.hidden ||
-      !target.isConnected ||
-      getComputedStyle(target).visibility === "hidden"
+      !target.isConnected
     )
       return false;
+    /* The computed value last: most elements a press lands on are not
+       focusable at all. */
+    return focusableKind(target) &&
+      getComputedStyle(target).visibility !== "hidden";
+  };
+  const focusableKind = (target) => {
     const tabindex = target.getAttribute("tabindex");
     if (tabindex !== null && /^[-+]?\d+$/.test(tabindex.trim())) return true;
     const tag = String(target.tagName).toLowerCase(),
@@ -1466,7 +2037,8 @@
     if (target.namespaceURI !== "http://www.w3.org/1999/xhtml") return false;
     if (tag === "input") return type !== "hidden";
     if (["button", "select", "textarea", "iframe"].includes(tag)) return true;
-    if (tag === "a") return target.hasAttribute("href");
+    if (tag === "a" || tag === "area") return target.hasAttribute("href");
+    if (tag === "dialog") return target.hasAttribute("open");
     if (tag === "summary") {
       const details = target.parentElement;
       return (
@@ -1487,7 +2059,7 @@
       focusFixupPending ||
       !active ||
       active === document.body ||
-      isFocusable(active)
+      (isFocusable(active) && focusRendered(active))
     )
       return;
     focusFixupPending = true;
@@ -1500,9 +2072,9 @@
       if (
         current &&
         current !== document.body &&
-        !isFocusable(current)
+        !(isFocusable(current) && focusRendered(current))
       )
-        globalThis.__tilefinchActiveElement = document.body;
+        domShared.dropFocus();
     });
   };
   const nativeIsAncestor = globalThis.__tilefinchIsAncestor,
@@ -1605,6 +2177,9 @@
       if (parent && offset >= 0) getSelection().collapse(parent, offset);
     } else if (target.isContentEditable && target.firstChild) {
       getSelection().collapse(target.firstChild, 0);
+      /* Nothing draws a caret, so until something moves this one, typing
+         goes where a reader looks for it: after the text. */
+      domShared.restingCaret = target;
     }
   };
   /* Whether `target` is rendered for focus: neither it nor an ancestor
@@ -1617,6 +2192,7 @@
       for (let at = target, steps = 0; at && steps < 1024; steps++) {
         const handle = at.__handle;
         if (!(handle > 0)) return true;
+        if (!steps && !__tilefinchRelation(handle, 11, topModal()?.__handle)) return false;
         const display = computedStyleRead(handle, "display", "") ||
           computedStyleOf(at).display;
         if (display === "none") return false;
@@ -1627,7 +2203,37 @@
       }
       return true;
     };
-  const focusElement = function focus(options = undefined) {
+  /* Whether focus on `target` shows on its own (:focus-visible): always
+     where text is typed, never by a press elsewhere, and a script passes on
+     what the element focused before had. */
+  const FOCUS_BY_PRESS = {},
+    focusVisible = (target, previous, how) =>
+      target.isContentEditable ||
+      target instanceof HTMLTextAreaElement ||
+      (target instanceof HTMLInputElement &&
+        !/^(button|checkbox|color|file|image|radio|range|reset|submit)$/.test(
+          target.type)) ||
+      (how !== FOCUS_BY_PRESS &&
+        (!previous || previous === document.body || !previous.__handle ||
+          __tilefinchMatches(previous.__handle, ":focus-visible")));
+  /* What has the focus. An element taken out or disabled has lost it before
+     the fix-up runs. */
+  domShared.focused = () => {
+    const active = globalThis.__tilefinchActiveElement;
+    return active?.isConnected && !("form" in active && active.disabled)
+      ? active : document.body;
+  };
+  let focusRevision = 0;
+  // Removal and render fixup lose focus without firing author events.
+  // Retire the selector and device focus together, even for detached nodes.
+  domShared.dropFocus = () => {
+    const active = globalThis.__tilefinchActiveElement;
+    if (!active || active === document.body) return;
+    focusRevision++;
+    markFocus(active, false);
+    globalThis.__tilefinchActiveElement = document.body;
+  };
+  const focusElement = function focus(options = undefined, how = undefined) {
     const shadow = domShared.shadowRootForHost?.(this);
     if (shadow?.delegatesFocus) {
       let delegated = null;
@@ -1640,52 +2246,87 @@
           break;
         }
       if (delegated && delegated !== this) {
-        trustedFunctionApply(focusElement, delegated, []);
+        trustedFunctionApply(focusElement, delegated, [options, how]);
         return;
       }
     }
     /* Only a rendered element takes focus. The fixup after mutations
        keeps the cheaper isFocusable alone. */
+    // Reading a page-supplied option can move focus or disable the target.
+    const revision = focusRevision, keepScroll = !!options?.preventScroll;
     if (
+      revision !== focusRevision ||
       globalThis.__tilefinchActiveElement === this ||
       !isFocusable(this) ||
       !focusRendered(this)
     )
       return;
-    const previous = globalThis.__tilefinchActiveElement || document.body;
+    if (domShared.editing) {
+      domShared.commitEdit();
+      if (revision !== focusRevision || !isFocusable(this) || !focusRendered(this)) return;
+    }
+    const marked = globalThis.__tilefinchActiveElement,
+      previous = domShared.focused(),
+      quiet = !focusVisible(this, previous, how);
+    if (marked && marked !== previous) markFocus(marked, false);
     if (!globalThis.__tilefinchFocusEventsObserved?.()) {
       if (previous && previous !== document.body) markFocus(previous, false);
+      focusRevision++;
       globalThis.__tilefinchActiveElement = this;
       collapseFocusSelection(this);
-      markFocus(this, true);
+      markFocus(this, true, keepScroll, quiet);
       return;
     }
-    /* Focus events are the browser's own: never a page's dispatchEvent. */
-    const fire = (target, type, options) =>
-      dispatchNode(target,
-        trustedEvent(browserEvent(FocusEventInterface, type, options)));
+    /* Focus events are the browser's own: never a page's dispatchEvent.
+       Focus that comes from or goes to nothing has no related target. */
+    const fire = (target, type, bubbles, relatedTarget) =>
+      dispatchNode(target, trustedEvent(browserEvent(FocusEventInterface, type,
+        { bubbles, composed: true, relatedTarget })));
     if (previous && previous !== document.body) {
       markFocus(previous, false);
       globalThis.__tilefinchActiveElement = document.body;
-      fire(previous, "blur", { relatedTarget: this });
-      fire(previous, "focusout", { bubbles: true, relatedTarget: this });
+      fire(previous, "blur", false, this);
+      fire(previous, "focusout", true, this);
+      // A handler may have focused a newer target, removed this one or
+      // opened a modal. Do not overwrite that decision or its focus mark.
+      if (revision !== focusRevision || !isFocusable(this) || !focusRendered(this)) return;
     }
+    focusRevision++;
     globalThis.__tilefinchActiveElement = this;
     collapseFocusSelection(this);
-    markFocus(this, true);
-    fire(this, "focus", { relatedTarget: previous });
-    fire(this, "focusin", { bubbles: true, relatedTarget: previous });
+    markFocus(this, true, keepScroll, quiet);
+    const from = previous === document.body ? null : previous;
+    fire(this, "focus", false, from);
+    if (focusRevision === revision + 1) fire(this, "focusin", true, from);
   };
   const blurElement = function blur() {
     if (globalThis.__tilefinchActiveElement !== this) return;
-    const next = document.body,
-      fire = (type, options) =>
-        dispatchNode(this,
-          trustedEvent(browserEvent(FocusEventInterface, type, options)));
-    markFocus(this, false);
-    fire("blur", { relatedTarget: next });
-    fire("focusout", { bubbles: true, relatedTarget: next });
-    globalThis.__tilefinchActiveElement = next;
+    domShared.commitEdit?.();
+    if (globalThis.__tilefinchActiveElement !== this) return;
+    const fire = (type, bubbles) =>
+        dispatchNode(this, trustedEvent(browserEvent(FocusEventInterface, type,
+          { bubbles, composed: true, relatedTarget: null })));
+    domShared.dropFocus();
+    fire("blur", false);
+    fire("focusout", true);
+  };
+  /* A press focuses the nearest focusable element around it, and leaves
+     nothing focused without one. With `only`, that element or none. */
+  domShared.pressFocus = (target, only = false) => {
+    if (only) {
+      trustedFunctionApply(focusElement, target, [undefined, FOCUS_BY_PRESS]);
+      return;
+    }
+    const path = target ? domShared.shadowEventPath(target, true) : [];
+    for (let i = 0; i < path.length; i++) {
+      if (path[i].nodeType === 1 && isFocusable(path[i])) {
+        trustedFunctionApply(focusElement, path[i], [undefined, FOCUS_BY_PRESS]);
+        return;
+      }
+    }
+    const active = globalThis.__tilefinchActiveElement;
+    if (active && active !== document.body)
+      trustedFunctionApply(blurElement, active, []);
   };
   Element.prototype.focus = focusElement;
   Element.prototype.blur = blurElement;
@@ -1718,16 +2359,61 @@
       },
     },
   });
+  /* The dialog focusing steps: its autofocus element, else the first that
+     takes focus, else the dialog itself. */
+  const focusDialog = (dialog) => {
+    dialogFocus ||= new TrustedWeakMap();
+    trustedWeakMapSet(dialogFocus, dialog, globalThis.__tilefinchActiveElement);
+    const tried = __tilefinchArrayFrom(dialog.querySelectorAll("[autofocus]"))
+      .concat(__tilefinchArrayFrom(dialog.querySelectorAll(
+        "a[href],button,input,select,textarea,summary,iframe,[tabindex]," +
+        "[contenteditable]")).slice(0, 64));
+    for (let i = 0; i < tried.length; i++)
+      if (isFocusable(tried[i]) && focusRendered(tried[i])) {
+        trustedFunctionApply(focusElement, tried[i], []);
+        return;
+      }
+    trustedFunctionApply(focusElement, dialog, []);
+  };
+  /* beforetoggle now, and toggle in a task of its own that joins further
+     changes until it runs: for popovers and dialogs both, for details only
+     the second. */
+  const toggleState = (open) => open ? "open" : "closed",
+    beforeToggle = (element, open, source = null) => dispatchNode(element,
+      trustedEvent(browserEvent(ToggleEventInterface, "beforetoggle", {
+        cancelable: open, source,
+        oldState: toggleState(!open), newState: toggleState(open),
+      }))),
+    toggleTasks = new TrustedWeakMap(),
+    queueToggle = (element, open, source = null) => {
+      let pending = trustedWeakMapGet(toggleTasks, element);
+      if (pending) {
+        pending.newState = toggleState(open);
+        pending.source = source;
+        return;
+      }
+      pending = {
+        oldState: toggleState(!open), newState: toggleState(open), source };
+      const timer = __tilefinchRealmGlobal.__tilefinchScheduleTask?.(() => {
+        trustedWeakMapDelete(toggleTasks, element);
+        dispatchNode(element, trustedEvent(
+          browserEvent(ToggleEventInterface, "toggle", pending)));
+      });
+      /* A refused scheduler slot is not a permanently queued notification. */
+      if (timer) trustedWeakMapSet(toggleTasks, element, pending);
+    };
+  domShared.detailsOpenChanged = (details, open) => queueToggle(details, open);
   HTMLDialogElement.prototype.show = function show() {
-    if (!this.isConnected)
-      throw new DOMException("Dialog is not connected", "InvalidStateError");
     if (this.open) {
       if (this.hasAttribute("data-tilefinch-modal"))
         throw new DOMException("Dialog is already modal", "InvalidStateError");
       return;
     }
+    if (!beforeToggle(this, true) || this.open) return;
+    queueToggle(this, true);
     this.removeAttribute("data-tilefinch-modal");
     this.setAttribute("open", "");
+    focusDialog(this);
   };
   HTMLDialogElement.prototype.showModal = function showModal() {
     if (!this.isConnected)
@@ -1736,18 +2422,53 @@
       if (this.hasAttribute("data-tilefinch-modal")) return;
       throw new DOMException("Dialog is already open", "InvalidStateError");
     }
-    this.setAttribute("data-tilefinch-modal", "");
+    if (this.hasAttribute("data-tilefinch-popover-open"))
+      throw new DOMException("Dialog is a shown popover", "InvalidStateError");
+    if (!beforeToggle(this, true) || this.open || !this.isConnected ||
+        this.hasAttribute("data-tilefinch-popover-open")) return;
+    queueToggle(this, true);
+    this.setAttribute("data-tilefinch-modal", String(++modalsShown));
     this.setAttribute("open", "");
-    const target =
-      this.querySelector("button,input,textarea,select,[tabindex]") || this;
-    target.focus();
+    /* One it left by being moved or removed counts no longer. */
+    const old = modals.indexOf(this);
+    if (old >= 0) modals.splice(old, 1);
+    modals.push(this);
+    focusDialog(this);
+  };
+  // close(), the open setter and attribute removal all meet here.
+  domShared.dialogClosed = (dialog) => {
+    const previous = dialogFocus && trustedWeakMapGet(dialogFocus, dialog);
+    if (dialogFocus) trustedWeakMapDelete(dialogFocus, dialog);
+    const at = modals.indexOf(dialog);
+    if (at >= 0) modals.splice(at, 1);
+    dialog.removeAttribute("data-tilefinch-modal");
+    const active = globalThis.__tilefinchActiveElement;
+    const inside = node => domShared.shadowEventPath(node, true).includes(dialog);
+    if (active && active !== document.body && !inside(active)) return;
+    if (previous && previous !== document.body && previous.isConnected &&
+        !inside(previous))
+      trustedFunctionApply(focusElement, previous, [{ preventScroll: true }]);
+    if (active && active !== document.body && !dialog.open &&
+        globalThis.__tilefinchActiveElement === active)
+      trustedFunctionApply(blurElement, active, []);
   };
   const closeDialog = domShared.closeDialog = (dialog, value) => {
     if (!dialog.open) return;
+    closingDialogs ||= new TrustedWeakMap();
+    if (trustedWeakMapHas(closingDialogs, dialog)) return;
+    trustedWeakMapSet(closingDialogs, dialog, true);
+    try {
+      beforeToggle(dialog, false);
+    } finally {
+      trustedWeakMapDelete(closingDialogs, dialog);
+    }
+    if (!dialog.open) return;
+    queueToggle(dialog, false);
     if (value !== undefined) dialog.returnValue = value;
     dialog.removeAttribute("open");
-    dialog.removeAttribute("data-tilefinch-modal");
-    dispatchNode(dialog, trustedEvent(browserEvent(EventInterface, "close")));
+    const closed = () =>
+      dispatchNode(dialog, trustedEvent(browserEvent(EventInterface, "close")));
+    if (!__tilefinchRealmGlobal.__tilefinchScheduleTask?.(closed)) closed();
   };
   HTMLDialogElement.prototype.close = function close(value) {
     closeDialog(this, value);
@@ -1767,24 +2488,32 @@
       this.toggleAttribute("open", !!value);
     },
   }, "open"));
-  const detailsToggleTasks = new TrustedWeakMap();
-  domShared.detailsOpenChanged = (details, open) => {
-    let pending = trustedWeakMapGet(detailsToggleTasks, details);
-    const newState = open ? "open" : "closed";
-    if (pending) {
-      pending.newState = newState;
-      return;
+  /* Opens what is closed around the element a fragment names. */
+  domShared.revealTarget = (target) => {
+    for (let at = target, steps = 0; at?.parentElement && steps < 512;
+         at = at.parentElement, steps++) {
+      const details = at.parentElement;
+      if (at.hidden === "until-found") {
+        dispatchNode(at, trustedEvent(browserEvent(EventInterface,
+          "beforematch", { bubbles: true })));
+        at.removeAttribute("hidden");
+      }
+      if (details instanceof HTMLDetailsElement && !details.open &&
+          details.children.find(
+            (child) => child instanceof HTMLSummaryElement) !== at)
+        details.open = true;
     }
-    pending = { oldState: open ? "closed" : "open", newState };
-    const timer = __tilefinchRealmGlobal.__tilefinchScheduleTask?.(() => {
-      trustedWeakMapDelete(detailsToggleTasks, details);
-      dispatchNode(details, trustedEvent(
-        browserEvent(ToggleEventInterface, "toggle", pending)));
-    });
-    /* A refused scheduler slot is not a permanently queued notification. */
-    if (timer) trustedWeakMapSet(detailsToggleTasks, details, pending);
   };
-  globalThis.__tilefinchDetailsDefault = (target) => {
+  /* `press`: where the reader pressed. A details without a summary has the
+     engine's own label on its first line. */
+  globalThis.__tilefinchDetailsDefault = (target, press) => {
+    if (press && target instanceof HTMLDetailsElement &&
+        !target.children.find((child) => child instanceof HTMLSummaryElement) &&
+        (!target.open || press.offsetY <
+          2 * parseFloat(getComputedStyle(target).fontSize))) {
+      target.open = !target.open;
+      return true;
+    }
     if (!(target instanceof HTMLSummaryElement)) return false;
     const details = target.parentElement;
     if (!(details instanceof HTMLDetailsElement)) return false;
@@ -1823,6 +2552,7 @@
             value = Number(value);
             if (!Number.isFinite(value))
               throw new TypeError("The value is not a finite number");
+            if (stem === "Progress" && name === "max" && value <= 0) value = 1;
             this.setAttribute(name, String(value));
           },
         });
@@ -1836,61 +2566,468 @@
     value: (bar) => barClamp(barNumber(bar, "value", 0), 0, bar.max),
     position: (bar) => bar.hasAttribute("value") ? bar.value / bar.max : -1,
   });
-  Object.defineProperties(HTMLLabelElement.prototype, {
-    htmlFor: {
-      configurable: true,
-      get() {
-        return this.getAttribute("for") || "";
-      },
-      set(value) {
-        this.setAttribute("for", String(value));
-      },
-    },
-    control: {
-      configurable: true,
-      get() {
-        const id = this.htmlFor;
-        const candidates = id
-          ? [document.getElementById(id)]
-          : __tilefinchArrayFrom(this.querySelectorAll("*"));
-        for (const candidate of candidates) {
-          if (
-            /^(?:button|input|meter|output|progress|select|textarea)$/.test(
-              String(candidate?.localName || "").toLowerCase(),
-            )
-          )
-            return candidate;
-          const internals =
-            domShared.elementInternalsFor?.(candidate);
-          if (
-            !internals &&
-            globalThis.__tilefinchFormAssociatedCustomElement?.(candidate)
-          )
-            return candidate;
-          if (internals)
-            try {
-              void internals.form;
-              return candidate;
-            } catch (_) {}
-        }
-        return null;
-      },
-    },
-    form: {
-      configurable: true,
-      get() {
-        const control = this.control;
-        if (!control) return null;
-        if ("form" in control) return control.form;
-        try {
-          return domShared.elementInternalsFor?.(control)?.form ||
-            null;
-        } catch (_) {
-          return null;
-        }
-      },
-    },
+  /* The form collections' interfaces; forms.js fills them on first use. */
+  {
+    const interfaces = {
+      HTMLFormControlsCollection: class HTMLFormControlsCollection
+        extends HTMLCollection {},
+      RadioNodeList: class RadioNodeList extends NodeList {},
+      HTMLOptionsCollection: class HTMLOptionsCollection extends HTMLCollection {},
+    };
+    domShared.formCollectionPrototypes = [];
+    for (const name in interfaces) {
+      const { prototype } = interfaces[name];
+      trustedDefineProperty(prototype, Symbol.toStringTag,
+        { __proto__: null, configurable: true, value: name });
+      trustedDefineProperty(globalThis, name, { __proto__: null,
+        configurable: true, writable: true, value: interfaces[name] });
+      domShared.formCollectionPrototypes.push(prototype);
+    }
+  }
+  /* Members of form elements that only read their content. */
+  const reads = (name, member, get, set = undefined) =>
+    trustedDefineProperty(globalThis[name].prototype, member,
+      { __proto__: null, configurable: true, enumerable: true, get, set });
+  reads("HTMLTextAreaElement", "textLength", function() {
+    return this.value.length;
   });
+  reads("HTMLLegendElement", "form", function() {
+    const parent = this.parentElement;
+    return parent instanceof HTMLFieldSetElement ? parent.form : null;
+  });
+  const memberLists = domShared.createPrivateSlot(),
+    memberList = (element, make) => {
+      let list = memberLists.get(element);
+      if (!list) memberLists.set(element, list = make());
+      return list;
+    };
+  reads("HTMLDataListElement", "options", function() {
+    return memberList(this, () => __tilefinchLiveHTMLCollection(
+      () => __tilefinchArrayFrom(this.querySelectorAll("option"))));
+  });
+  reads("HTMLOutputElement", "htmlFor", function() {
+    return memberList(this, () => domShared.tokenList(this, "for"));
+  }, function(value) {
+    this.setAttribute("for", String(value));
+  });
+  trustedDefineProperty(HTMLOptGroupElement.prototype, "label",
+    domShared.reflectString("label"));
+  /* An interface that is made when a page first asks for it. */
+  const lateInterface = (name, make) => {
+    const settle = (value) => trustedDefineProperty(globalThis, name,
+      { __proto__: null, configurable: true, writable: true, value });
+    trustedDefineProperty(globalThis, name, { __proto__: null, configurable: true,
+      get() {
+        const value = make();
+        trustedDefineProperty(value.prototype, Symbol.toStringTag,
+          { __proto__: null, configurable: true, value: name });
+        settle(value);
+        return value;
+      },
+      set: settle,
+    });
+  };
+  /* The page builds these itself: the browser has no wheel and fires no
+     clipboard events. */
+  lateInterface("WheelEvent", () => {
+    const { MouseEvent } = browserInterfaces,
+      modes = ["DOM_DELTA_PIXEL", "DOM_DELTA_LINE", "DOM_DELTA_PAGE"];
+    class WheelEvent extends MouseEvent {
+      constructor(type, options = {}) {
+        options ??= {};
+        super(type, options);
+        this.deltaX = Number(options.deltaX) || 0;
+        this.deltaY = Number(options.deltaY) || 0;
+        this.deltaZ = Number(options.deltaZ) || 0;
+        this.deltaMode = options.deltaMode >>> 0;
+      }
+    }
+    for (let at = 0; at < 3; at++) {
+      const constant = { __proto__: null, enumerable: true, value: at };
+      trustedDefineProperty(WheelEvent, modes[at], constant);
+      trustedDefineProperty(WheelEvent.prototype, modes[at], constant);
+    }
+    return WheelEvent;
+  });
+  lateInterface("ClipboardEvent", () => class ClipboardEvent extends EventInterface {
+    constructor(type, options = {}) {
+      options ??= {};
+      super(type, options);
+      this.clipboardData = options.clipboardData ?? null;
+    }
+  });
+  for (const [name, size] of [
+    ["CountQueuingStrategy", { size() { return 1; } }.size],
+    ["ByteLengthQueuingStrategy", { size(chunk) { return chunk.byteLength; } }.size],
+  ])
+    lateInterface(name, () => ({ [name]: class {
+      #mark;
+      constructor(init) {
+        if (init?.highWaterMark === undefined)
+          throw new TypeError("A queuing strategy needs a highWaterMark");
+        this.#mark = Number(init.highWaterMark);
+      }
+      get highWaterMark() { return this.#mark; }
+      get size() { return size; }
+    } })[name]);
+  /* The engine's stack text, from the caller of `from` on when it is given. */
+  trustedDefineProperty(Error, "captureStackTrace", { __proto__: null,
+    configurable: true, writable: true,
+    value: { captureStackTrace(target, from) {
+      if (target === null || (typeof target !== "object" && typeof target !== "function"))
+        throw new TypeError("Invalid object passed to captureStackTrace");
+      const lines = String(new Error().stack).split("\n").slice(1),
+        name = typeof from === "function" && from.name,
+        at = name ? lines.findIndex((line) => line.includes(" at " + name + " ")) : -1;
+      trustedDefineProperty(target, "stack", { __proto__: null,
+        configurable: true, writable: true, value: lines.slice(at + 1).join("\n") });
+    } }.captureStackTrace,
+  });
+  /* Members few pages use: an interface gets its own when its first element
+     is met (nativeLayer in dom.js), and what makes them is made then too.
+     None of it uses the iterators a page can replace. */
+  {
+    const indexError = () =>
+        new DOMException("The index is not in the range", "IndexSizeError"),
+      reflectingMembers = () => {
+        /* Each word is a member and the letter of its kind: a string, a
+           string that null empties, a flag, a whole number, one that is
+           never negative, zero, an address, a referrer policy, a preload
+           destination or autofill details; then the member's name where
+           the attribute's differs. */
+        const cells = "char:s=ch charoff:s=chOff valign:s=vAlign align:s",
+          memberTable = {
+            __proto__: null,
+            Anchor: "coords:s charset:s rev:s shape:s",
+            Area: "nohref:b=noHref",
+            Body: "text:n link:n vlink:n=vLink alink:n=aLink bgcolor:n=bgColor background:s",
+            BR: "clear:s",
+            Caption: "align:s", TableCaption: "align:s", Div: "align:s", Embed: "align:s",
+            Heading: "align:s", Legend: "align:s", Paragraph: "align:s",
+            TableCol: cells,
+            DList: "compact:b", Menu: "compact:b", OList: "compact:b", UList: "compact:b",
+            HR: "align:s color:s noshade:b=noShade size:s",
+            Html: "version:s",
+            IFrame: "referrerpolicy:r=referrerPolicy align:s longdesc:a=longDesc marginheight:n=marginHeight marginwidth:n=marginWidth",
+            Font: "color:n face:s size:s",
+            Input: "autocomplete:f align:s usemap:s=useMap width:z height:z",
+            LI: "value:l",
+            Link: "referrerpolicy:r=referrerPolicy as:d charset:s rev:s target:s",
+            Object: "data:a usemap:s=useMap align:s archive:s code:s declare:b hspace:u standby:s " +
+              "vspace:u codebase:a=codeBase codetype:s=codeType border:n",
+            Pre: "width:l",
+            Select: "autocomplete:f",
+            TextArea: "autocomplete:f",
+            Script: "event:s for:s=htmlFor",
+            Source: "width:u height:u",
+            Table: "align:s border:s frame:s rules:s summary:s bgcolor:n=bgColor " +
+              "cellpadding:n=cellPadding cellspacing:n=cellSpacing",
+            TableCell: cells + " axis:s nowrap:b=noWrap bgcolor:n=bgColor",
+            TableRow: cells + " bgcolor:n=bgColor",
+            TableSection: cells,
+            Video: "width:u height:u poster:a",
+          },
+          whole = (text, low) => {
+            const match = /^[\t\n\f\r ]*([-+]?\d+)/.exec(text ?? ""),
+              value = match ? Number(match[1]) : 0;
+            return value >= low && value <= 2147483647 ? value + 0 : 0;
+          },
+          keyword = (text, kind) => {
+            text = text === null ? "" : text.toLowerCase();
+            if (kind === "f") text = text.trim().replace(/[\t\n\f\r ]+/g, " ");
+            return (kind === "r"
+              ? /^(?:no-referrer|no-referrer-when-downgrade|same-origin|origin|strict-origin|origin-when-cross-origin|strict-origin-when-cross-origin|unsafe-url)$/
+              : kind === "d"
+                ? /^(?:fetch|audio|document|embed|font|image|json|manifest|object|report|script|sharedworker|style|text|track|video|worker|xslt)$/
+                : /^(?:on|off|(?:section-\S+ )?(?:(?:shipping|billing) )?(?:(?:(?:home|work|mobile|fax|pager) )?(?:tel(?:-(?:country-code|national|area-code|local|local-prefix|local-suffix|extension))?|email|impp)|(?:additional-|family-|given-)?name|honorific-(?:pre|suf)fix|nickname|username|(?:new|current)-password|one-time-code|organization(?:-title)?|street-address|address-(?:line|level)[1-3]|address-level4|country(?:-name)?|postal-code|cc-(?:name|given-name|additional-name|family-name|number|exp|exp-month|exp-year|csc|type)|transaction-(?:currency|amount)|language|bday(?:-(?:day|month|year))?|sex|url|photo)(?: webauthn)?|webauthn)$/)
+              .test(text) ? text : "";
+          },
+          accessor = (name, attribute, kind) => Object.getOwnPropertyDescriptor({
+            get [name]() {
+              const text = this.getAttribute(attribute);
+              switch (kind) {
+                case "b": return text !== null;
+                case "l": return whole(text, -2147483648);
+                case "u": return whole(text, 0);
+                case "z": return 0;
+                case "r": case "d": case "f": return keyword(text, kind);
+                case "a": return text === null ? ""
+                  : domShared.reflectSourceURL(this, text);
+                default: return text ?? "";
+              }
+            },
+            set [name](value) {
+              if (kind === "b") {
+                this.toggleAttribute(attribute, !!value);
+                return;
+              }
+              if (kind === "l") value |= 0;
+              else if (kind === "u" || kind === "z")
+                value = (value >>>= 0) > 2147483647 ? 0 : value;
+              else if (kind === "n") value ??= "";
+              this.setAttribute(attribute, String(value));
+            },
+          }, name);
+        return (stem, add) => {
+          const words = memberTable[stem]?.split(" ") ?? [];
+          for (let at = 0; at < words.length; at++) {
+            const word = words[at], colon = word.indexOf(":"),
+              attribute = word.slice(0, colon),
+              name = word.slice(colon + 3) || attribute;
+            add(name, accessor(name, attribute, word[colon + 1]));
+          }
+        };
+      },
+      mediaInterfaces = () => {
+        const ends = domShared.createPrivateSlot(),
+          edge = (list, index, value) => {
+            if (index >>> 0 >= list.length) throw indexError();
+            return value;
+          };
+        class TimeRanges {
+          constructor() { throw new TypeError("Illegal constructor"); }
+          get [Symbol.toStringTag]() { return "TimeRanges"; }
+          get length() { return ends.get(this) > 0 ? 1 : 0; }
+          start(index) { return edge(this, index, 0); }
+          end(index) { return edge(this, index, ends.get(this)); }
+        }
+        class MediaError {
+          constructor() { throw new TypeError("Illegal constructor"); }
+          get [Symbol.toStringTag]() { return "MediaError"; }
+        }
+        const codes = ["MEDIA_ERR_ABORTED", "MEDIA_ERR_NETWORK", "MEDIA_ERR_DECODE",
+            "MEDIA_ERR_SRC_NOT_SUPPORTED"],
+          fixed = (holder, name, value) => trustedDefineProperty(holder, name,
+            { __proto__: null, enumerable: true, value });
+        for (let at = 0; at < codes.length; at++) {
+          fixed(MediaError, codes[at], at + 1);
+          fixed(MediaError.prototype, codes[at], at + 1);
+        }
+        return {
+          TimeRanges, MediaError,
+          ranges(end) {
+            const list = Object.create(TimeRanges.prototype);
+            ends.set(list, end > 0 && end < Infinity ? end : 0);
+            return list;
+          },
+          error: () => fixed(fixed(Object.create(MediaError.prototype), "code", 4),
+            "message", "The media could not be played"),
+        };
+      },
+      /* Members that do more than reflect an attribute. */
+      memberMakers = () => {
+        const
+          /* A table's own child of one kind. */
+          part = (table, name) => __tilefinchArrayFrom(table.children)
+            .find((child) => child.localName === name) ?? null,
+          make = (owner, name) => owner.ownerDocument.createElement(name),
+          /* Puts a new `name` at `index` of `list`; -1 is its end. */
+          insert = (owner, list, index, name) => {
+            index = index | 0;
+            if (index < -1 || index > list.length) throw indexError();
+            const made = make(owner, name), before = index < 0 ? null : list[index] ?? null;
+            (before ? before.parentNode : owner).insertBefore(made, before);
+            return made;
+          },
+          drop = (list, index) => {
+            index = index | 0;
+            if (index < -1 || index >= list.length) throw indexError();
+            list[index < 0 ? list.length - 1 : index]?.remove();
+          },
+          positionIn = (node, list) => list ? __tilefinchArrayFrom(list).indexOf(node) : -1,
+          tableOf = (row) => {
+            const parent = row.parentElement,
+              table = parent instanceof HTMLTableElement ? parent : parent?.parentElement;
+            return table instanceof HTMLTableElement &&
+              (parent === table || parent instanceof HTMLTableSectionElement) ? table : null;
+          },
+          put = (table, name, part_) => {
+            part(table, name)?.remove();
+            if (part_ !== null) {
+              if (!(part_ instanceof HTMLElement) ||
+                  (part_.localName === "caption") !== (name === "caption"))
+                throw new TypeError("Not a part of a table");
+              if (part_.localName !== name)
+                throw new DOMException("Not the part expected", "HierarchyRequestError");
+              let before = table.firstElementChild;
+              if (name === "caption") before = table.firstChild;
+              else if (name === "tfoot") before = null;
+              else while (before && /^(?:caption|colgroup)$/.test(before.localName))
+                before = before.nextElementSibling;
+              table.insertBefore(part_, before);
+            }
+            return part_;
+          },
+          hrefPart = (name) => Object.assign({ __proto__: null },
+            Object.getOwnPropertyDescriptor({
+            get [name]() {
+              try {
+                return new TrustedURL(this.href)[name];
+              } catch (_) {
+                return "";
+              }
+            },
+            set [name](value) {
+              try {
+                const url = new TrustedURL(this.href);
+                url[name] = String(value);
+                this.setAttribute("href", url.href);
+              } catch (_) {}
+            },
+          }, name)),
+          credentials = Object.defineProperties({}, {
+            __proto__: null,
+            username: hrefPart("username"),
+            password: hrefPart("password"),
+          }),
+          /* What a player reads of a video or a sound. The engine buffers and
+             seeks on its own: from the metadata on, all of it can be reached. */
+          mediaFacts = (media) => domShared.mediaState?.(media) ?? {},
+          mediaMembers = {
+            get buffered() {
+              const facts = mediaFacts(this);
+              return media().ranges(facts.readyState > 1 ? facts.currentTime : 0);
+            },
+            get played() { return media().ranges(mediaFacts(this).currentTime); },
+            get seekable() {
+              const facts = mediaFacts(this);
+              return media().ranges(facts.readyState > 0 ? facts.duration : 0);
+            },
+            get error() {
+              const facts = mediaFacts(this);
+              return facts.nativeState !== 4 ? null
+                : facts.error ??= media().error();
+            },
+            get srcObject() { return mediaFacts(this).srcObject ?? null; },
+            set srcObject(value) {
+              if (value !== null && typeof value !== "object")
+                throw new TypeError("srcObject takes a media stream or null");
+              mediaFacts(this).srcObject = value;
+            },
+            get preservesPitch() { return mediaFacts(this).preservesPitch ?? true; },
+            set preservesPitch(value) { mediaFacts(this).preservesPitch = !!value; },
+            get preload() {
+              const text = this.getAttribute("preload")?.toLowerCase();
+              return text === "" || text === "auto" ? "auto" : text === "none" ? "none" : "metadata";
+            },
+            set preload(value) { this.setAttribute("preload", String(value)); },
+          };
+        return {
+          __proto__: null,
+          Table: () => ({
+            get caption() { return part(this, "caption"); },
+            set caption(value) { put(this, "caption", value); },
+            get tHead() { return part(this, "thead"); },
+            set tHead(value) { put(this, "thead", value); },
+            get tFoot() { return part(this, "tfoot"); },
+            set tFoot(value) { put(this, "tfoot", value); },
+            createCaption() { return this.caption ?? put(this, "caption", make(this, "caption")); },
+            createTHead() { return this.tHead ?? put(this, "thead", make(this, "thead")); },
+            createTFoot() { return this.tFoot ?? put(this, "tfoot", make(this, "tfoot")); },
+            createTBody() {
+              const bodies = this.tBodies, made = make(this, "tbody");
+              this.insertBefore(made, bodies[bodies.length - 1]?.nextSibling ?? null);
+              return made;
+            },
+            deleteCaption() { this.caption?.remove(); },
+            deleteTHead() { this.tHead?.remove(); },
+            deleteTFoot() { this.tFoot?.remove(); },
+            insertRow(index = -1) {
+              const rows = this.rows;
+              index = index | 0;
+              if (index < -1 || index > rows.length) throw indexError();
+              if (rows.length) {
+                const at = index < 0 ? rows.length : index, made = make(this, "tr"),
+                  near = rows[at] ?? rows[at - 1];
+                near.parentNode.insertBefore(made, rows[at] ? near : near.nextSibling);
+                return made;
+              }
+              const bodies = this.tBodies;
+              return insert(bodies[bodies.length - 1] ?? this.createTBody(), [], -1, "tr");
+            },
+            deleteRow(index) { drop(this.rows, index); },
+          }),
+          TableSection: () => ({
+            get rows() {
+              return memberList(this, () => __tilefinchLiveHTMLCollection(
+                () => __tilefinchArrayFrom(this.children).filter(
+                  (child) => child.localName === "tr"), this.__handle > 0));
+            },
+            insertRow(index = -1) { return insert(this, this.rows, index, "tr"); },
+            deleteRow(index) { drop(this.rows, index); },
+          }),
+          TableRow: () => ({
+            get rowIndex() { return positionIn(this, tableOf(this)?.rows); },
+            get sectionRowIndex() {
+              const parent = this.parentElement;
+              return positionIn(this, parent instanceof HTMLTableElement ||
+                parent instanceof HTMLTableSectionElement ? parent.rows : null);
+            },
+            insertCell(index = -1) { return insert(this, this.cells, index, "td"); },
+            deleteCell(index) { drop(this.cells, index); },
+          }),
+          TableCell: () => ({
+            get cellIndex() {
+              const row = this.parentElement;
+              return positionIn(this, row instanceof HTMLTableRowElement ? row.cells : null);
+            },
+          }),
+          Map: () => ({
+            get areas() {
+              return memberList(this, () => __tilefinchLiveHTMLCollection(
+                () => __tilefinchArrayFrom(this.querySelectorAll("area"))));
+            },
+          }),
+          Anchor: () => credentials,
+          Area: () => credentials,
+          Base: () => ({
+            get href() {
+              const text = this.getAttribute("href") ?? "";
+              try {
+                return new TrustedURL(text, this.ownerDocument.URL).href;
+              } catch (_) {
+                return text;
+              }
+            },
+            set href(value) { this.setAttribute("href", String(value)); },
+          }),
+          Link: () => ({
+            get sizes() { return memberList(this, () => domShared.tokenList(this, "sizes")); },
+            set sizes(value) { this.setAttribute("sizes", String(value)); },
+          }),
+          Media: () => mediaMembers,
+          Video: () => ({
+            get videoWidth() { return mediaFacts(this).videoWidth ?? 0; },
+            get videoHeight() { return mediaFacts(this).videoHeight ?? 0; },
+          }),
+        };
+      };
+    let mediaTypes = null, reflecting = null, makers = null;
+    const media = () => mediaTypes ||= mediaInterfaces(),
+      madeStems = " Table TableSection TableRow TableCell Map Anchor Area Base Link Media Video ",
+      /* `layer` holds the wrapper members of `base`'s elements: a member
+         there would hide one of `base`. */
+      giveMembers = (stem, base, layer) => {
+        const add = (name, descriptor) => {
+          if (!descriptor) return;
+          const own = Object.assign({ __proto__: null }, descriptor);
+          trustedDefineProperty(Object.hasOwn(layer, name) ? layer : base,
+            name, own);
+        };
+        (reflecting ||= reflectingMembers())(stem, add);
+        if (!madeStems.includes(" " + stem + " ")) return;
+        const made = (makers ||= memberMakers())[stem]();
+        for (const name of Object.keys(made))
+          add(name, Object.getOwnPropertyDescriptor(made, name));
+      };
+    lateInterface("TimeRanges", () => media().TimeRanges);
+    lateInterface("MediaError", () => media().MediaError);
+    domShared.setElementMembers((base, layer) => {
+      if (base instanceof HTMLMediaElement)
+        giveMembers("Media", HTMLMediaElement.prototype, layer);
+      giveMembers(String(base[Symbol.toStringTag]).slice(4, -7), base, layer);
+    });
+  }
   globalThis.__tilefinchBeginControlDefault = (target, native = false) => {
     if (native && target instanceof HTMLSelectElement) {
       /* options is a live HTMLOptionsCollection; take a snapshot. */
@@ -1900,9 +3037,9 @@
       let next = target.selectedIndex;
       for (let checked = 0; checked < options.length; checked++) {
         next = (next + 1 + options.length) % options.length;
-        if (!options[next].disabled) break;
+        if (!isDisabled(options[next])) break;
       }
-      const changed = next !== target.selectedIndex && !options[next].disabled;
+      const changed = next !== target.selectedIndex && !isDisabled(options[next]);
       if (changed) target.selectedIndex = next;
       return { kind: "select", target, changed, states };
     }
@@ -1976,6 +3113,7 @@
       return true;
     }
     if (state.changed) {
+      domShared.userTouched(state.target);
       dispatchNode(state.target,
         trustedEvent(browserEvent(EventInterface, "input", { bubbles: true })),
       );
@@ -1987,7 +3125,7 @@
   };
   Object.defineProperty(HTMLElement.prototype, "popover", Object.getOwnPropertyDescriptor({
     get popover() {
-      return this.getAttribute("popover");
+      return popoverMode(this.getAttribute("popover"));
     },
     set popover(value) {
       value === null
@@ -1995,43 +3133,101 @@
         : this.setAttribute("popover", String(value));
     },
   }, "popover"));
-  const setPopoverState = (target, open, source = null) => {
-    if (!target.hasAttribute("popover"))
-      throw new DOMException("Element is not a popover", "NotSupportedError");
-    const current = target.hasAttribute("data-tilefinch-popover-open");
-    if (current === open) return current;
-    const oldState = current ? "open" : "closed",
-      newState = open ? "open" : "closed",
-      before = trustedEvent(
-        browserEvent(ToggleEventInterface, "beforetoggle", {
-          cancelable: open,
-          source,
-          oldState,
-          newState,
-        }),
-      );
-    if (!dispatchNode(target, before)) return current;
-    if (open) target.setAttribute("data-tilefinch-popover-open", "");
-    else target.removeAttribute("data-tilefinch-popover-open");
-    dispatchNode(target,
-      trustedEvent(
-        browserEvent(ToggleEventInterface, "toggle", { oldState, newState, source }),
-      ),
-    );
-    return open;
+  /* Automatic popovers close when a press lands outside them and outside
+     the button that opened them, as does a dialog with closedby=any. */
+  const openPopovers = [];
+  const dismissPopovers = domShared.lightDismiss = (target, press = false) => {
+    for (let at = openPopovers.length - 1; at >= 0; at--) {
+      /* A handler below may have closed more than its own. */
+      if (!openPopovers[at]) continue;
+      const { popover, source } = openPopovers[at];
+      if (!popover.isConnected ||
+          !popover.hasAttribute("data-tilefinch-popover-open")) {
+        openPopovers.splice(at, 1);
+        continue;
+      }
+      let inside = false;
+      for (let node = target; node && !inside; node = node.parentNode || node.host)
+        inside = node === popover || (press && source && node === source);
+      if (inside) break;
+      closePopover(popover);
+    }
+    const modal = press && topModal();
+    if (modal && target === modal && modal.closedBy === "any") modal.requestClose();
   };
-  HTMLElement.prototype.showPopover = function showPopover() {
-    setPopoverState(this, true);
+  const popoverMode = (value) => {
+    if (value === null) return null;
+    value = value.toLowerCase();
+    return value === "" ? "auto"
+      : value === "auto" || value === "hint" ? value : "manual";
+  };
+  const popoverShown = (target) => {
+    const shown = target.hasAttribute("data-tilefinch-popover-open");
+    if (!shown || target.isConnected) return shown;
+    /* Removal from the document hid it, without events. */
+    target.removeAttribute("data-tilefinch-popover-open");
+    return false;
+  };
+  const setPopoverState = (target, open, source = null) => {
+    const admit = () => {
+      if (!target.hasAttribute("popover"))
+        throw new DOMException("Element is not a popover", "NotSupportedError");
+      if (popoverShown(target) === open) return false;
+      if (open && (!target.isConnected ||
+                   target.hasAttribute("data-tilefinch-modal")))
+        throw new DOMException("Popover cannot be shown here", "InvalidStateError");
+      return true;
+    };
+    if (!admit()) return open;
+    if (!open) {
+      closePopover(target, source);
+      return false;
+    }
+    const mode = popoverMode(target.getAttribute("popover"));
+    if (!beforeToggle(target, true, source) || !admit())
+      return popoverShown(target);
+    if (mode === "auto") {
+      /* One automatic popover at a time, but for its own ancestors. */
+      dismissPopovers(source || target);
+      if (!admit()) return true;
+      openPopovers.push({ popover: target, source });
+    }
+    target.setAttribute("data-tilefinch-popover-open", "");
+    queueToggle(target, true, source);
+    return true;
+  };
+  /* Hides a shown popover, the ones opened from inside it first. */
+  const closePopover = (target, source = null) => {
+    const at = openPopovers.findIndex((entry) => entry.popover === target);
+    while (at >= 0 && openPopovers.length > at + 1) {
+      const { popover } = openPopovers.pop();
+      if (popoverShown(popover)) closePopover(popover);
+    }
+    if (openPopovers[at]?.popover === target) openPopovers.splice(at, 1);
+    beforeToggle(target, false, source);
+    if (!popoverShown(target)) return;
+    target.removeAttribute("data-tilefinch-popover-open");
+    queueToggle(target, false, source);
+  };
+  /* A popover whose kind changes, or that stops being one, hides. */
+  domShared.popoverChanged = (target, oldValue) => {
+    if (popoverMode(oldValue) !== popoverMode(target.getAttribute("popover")) &&
+        popoverShown(target)) closePopover(target);
+  };
+  HTMLElement.prototype.showPopover = function showPopover(options = undefined) {
+    setPopoverState(this, true, options?.source ?? null);
   };
   HTMLElement.prototype.hidePopover = function hidePopover() {
     setPopoverState(this, false);
   };
-  HTMLElement.prototype.togglePopover = function togglePopover(force) {
+  HTMLElement.prototype.togglePopover = function togglePopover(options) {
+    const force = options !== null && typeof options === "object"
+      ? options.force : options;
     const open =
       force === undefined
         ? !this.hasAttribute("data-tilefinch-popover-open")
         : !!force;
-    return setPopoverState(this, open);
+    return setPopoverState(this, open, options?.source ?? null);
   };
   // Resolve ID references at activation, within the invoker's own tree.
   const targetProperty = attribute => {
@@ -2091,9 +3287,8 @@
     if (commandTarget) {
       const command = button.command;
       if (!command) return;
-      const event = browserEvent(EventInterface, "command", {cancelable:true, composed:true});
-      trustedDefineProperty(event, "command", {__proto__: null, value: command});
-      trustedDefineProperty(event, "source", {__proto__: null, value: button});
+      const event = browserEvent(CommandEventInterface, "command",
+        {cancelable:true, composed:true, command, source: button});
       if (!dispatchNode(target, trustedEvent(event)) || !target.isConnected) return;
       if (command.startsWith("--")) return;
       if (!command.endsWith("-popover")) {
@@ -2200,6 +3395,194 @@
       return (rangeInterface = domShared._rangeInterface);
     };
     Object.defineProperty(domShared, "Range", { get: loadRange });
+    document.createRange = { createRange() { return new domShared.Range(); } }
+      .createRange;
+    /* The document's selection: a range, and which end of it moves. */
+    let selected = null, backward = false, constructing = false;
+    /* The browser's own event (isTrusted), whoever moved the selection: at
+       the document, or bubbling from a text control whose selection moved. */
+    /* `picked`: a script chose the control's selection, which `select`
+       follows. */
+    const renderedText = globalThis.__tilefinchRenderedText,
+      selectionChanged = globalThis.__tilefinchSelectionChanged = (control, picked) => {
+        if (!control) domShared.restingCaret = null;
+        if (control || selected)
+          __tilefinchRealmGlobal.__tilefinchSelectedControl = control || null;
+        if (picked) __tilefinchRealmGlobal.__tilefinchScheduleTask?.(() =>
+          dispatchNode(control, trustedEvent(browserEvent(
+            EventInterface, "select", { bubbles: true }))));
+        dispatchNode(control || document, trustedEvent(browserEvent(
+          EventInterface, "selectionchange", { bubbles: !!control })));
+      },
+      select = (range, reversed = false) => {
+        selected = range;
+        backward = reversed;
+        selectionChanged();
+      },
+      caretRange = (node, offset) => {
+        const range = new domShared.Range();
+        range.setStart(node, offset);
+        range.collapse(true);
+        return range;
+      },
+      /* A boundary for __tilefinchRenderedText. */
+      boundary = (node, offset) => {
+        if (node instanceof CharacterData) return [node.__handle, offset];
+        const child = node.childNodes[offset];
+        return child ? [child.__handle, 0] : [node.__handle, -1];
+      },
+      /* The selection as drawn: line breaks between blocks, nothing hidden. */
+      selectionText = domShared.selectionText = () => {
+        const control = __tilefinchRealmGlobal.__tilefinchSelectedControl;
+        if (control?.isConnected)
+          return control.value.slice(control.__selectionStart, control.__selectionEnd);
+        if (!selected || selected.collapsed) return "";
+        let root = selected.commonAncestorContainer;
+        if (root.nodeType === Node.DOCUMENT_NODE) root = document.documentElement;
+        else if (root.nodeType !== Node.ELEMENT_NODE) root = root.parentElement;
+        const from = boundary(selected.startContainer, selected.startOffset),
+          to = boundary(selected.endContainer, selected.endOffset);
+        return (root && renderedText(root.__handle, from[0], from[1], to[0], to[1])) ??
+          selected.toString();
+      },
+      needRange = () => {
+        if (!selected)
+          throw new DOMException("There is no selection", "InvalidStateError");
+        return selected;
+      };
+    class Selection {
+      constructor() {
+        if (!constructing) throw new TypeError("Illegal constructor");
+      }
+      get rangeCount() { return selected ? 1 : 0; }
+      get anchorNode() {
+        return (backward ? selected?.endContainer
+                         : selected?.startContainer) || null;
+      }
+      get anchorOffset() {
+        return (backward ? selected?.endOffset : selected?.startOffset) || 0;
+      }
+      get focusNode() {
+        return (backward ? selected?.startContainer
+                         : selected?.endContainer) || null;
+      }
+      get focusOffset() {
+        return (backward ? selected?.startOffset : selected?.endOffset) || 0;
+      }
+      get isCollapsed() { return !selected || selected.collapsed; }
+      get type() {
+        return !selected ? "None" : selected.collapsed ? "Caret" : "Range";
+      }
+      get direction() {
+        return !selected || selected.collapsed ? "none"
+          : backward ? "backward" : "forward";
+      }
+      addRange(range) {
+        if (!(range instanceof domShared.Range))
+          throw new TypeError("Range required");
+        if (!selected && range.startContainer.getRootNode() === document)
+          select(range);
+      }
+      getRangeAt(index) {
+        if (Number(index) !== 0 || !selected)
+          throw new DOMException("No range", "IndexSizeError");
+        return selected;
+      }
+      removeRange(range) {
+        if (!(range instanceof domShared.Range))
+          throw new TypeError("Range required");
+        if (range !== selected)
+          throw new DOMException("Not the selected range", "NotFoundError");
+        select(null);
+      }
+      removeAllRanges() {
+        if (selected) select(null);
+      }
+      collapse(node, offset = 0) {
+        if (node === null) return this.removeAllRanges();
+        const range = caretRange(node, offset);
+        if (node.getRootNode({ composed: true }) === document) select(range);
+      }
+      collapseToStart() {
+        const { startContainer, startOffset } = needRange();
+        select(caretRange(startContainer, startOffset));
+      }
+      collapseToEnd() {
+        const { endContainer, endOffset } = needRange();
+        select(caretRange(endContainer, endOffset));
+      }
+      selectAllChildren(node) {
+        const range = new domShared.Range();
+        range.selectNodeContents(node);
+        select(range);
+      }
+      setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset) {
+        if (!(anchorNode instanceof Node) || !(focusNode instanceof Node) ||
+            arguments.length < 4)
+          throw new TypeError("Two selection boundary points are required");
+        if (anchorNode.getRootNode() !== focusNode.getRootNode() ||
+            anchorNode.getRootNode({ composed: true }) !== document)
+          return;
+        anchorOffset = Number(anchorOffset) >>> 0;
+        focusOffset = Number(focusOffset) >>> 0;
+        const range = new domShared.Range();
+        range.setStart(anchorNode, anchorOffset);
+        range.setEnd(focusNode, focusOffset);
+        const reversed = range.startContainer !== anchorNode ||
+          range.startOffset !== anchorOffset;
+        if (reversed) range.setEnd(anchorNode, anchorOffset);
+        select(range, reversed);
+      }
+      extend(node, offset = 0) {
+        needRange();
+        this.setBaseAndExtent(this.anchorNode, this.anchorOffset, node, offset);
+      }
+      deleteFromDocument() {
+        selected?.deleteContents();
+      }
+      containsNode(node, allowPartial = false) {
+        if (!(node instanceof Node)) throw new TypeError("Node required");
+        if (!selected ||
+            node.getRootNode() !== selected.startContainer.getRootNode())
+          return false;
+        if (allowPartial) return selected.intersectsNode(node);
+        const length = node instanceof CharacterData
+          ? node.length : node.childNodes.length;
+        return selected.comparePoint(node, 0) === 0 &&
+          selected.comparePoint(node, length) === 0;
+      }
+      toString() {
+        return selectionText();
+      }
+    }
+    const members = Selection.prototype;
+    for (const name of __tilefinchArrayFrom(Reflect.ownKeys(members))) {
+      const member = getDescriptor(members, name);
+      if (name !== "constructor")
+        Object.defineProperty(members, name, { ...member, enumerable: true });
+    }
+    Object.defineProperties(members, {
+      empty: { configurable: true, enumerable: true, writable: true,
+        value: members.removeAllRanges },
+      setPosition: { configurable: true, enumerable: true, writable: true,
+        value: members.collapse },
+      [Symbol.toStringTag]: { configurable: true, value: "Selection" },
+    });
+    Object.defineProperty(globalThis, "Selection", {
+      configurable: true, writable: true, value: Selection,
+    });
+    constructing = true;
+    const selection = new Selection();
+    constructing = false;
+    /* The caret an edit left, without the event (scheduler.js sends it
+       after the input event). */
+    domShared.placeCaret = (node, offset) => {
+      selected = caretRange(node, offset);
+      domShared.restingCaret = null;
+    };
+    /* Window and Document each expose their own getSelection function. */
+    globalThis.getSelection = { getSelection: () => selection }.getSelection;
+    document.getSelection = { getSelection: () => selection }.getSelection;
   }
   {
     const sameNode = (left, right) =>
@@ -2985,6 +4368,11 @@
        upgraded until a node is adopted into the page. */
     /* The builder is the lazy documents.js module, loaded on first use. What
        it reads from the realm is captured now, before page script runs. */
+    for (const type of domShared.windowEventTypes) {
+      const attribute = domShared.eventHandlerAttribute(type);
+      for (const { prototype } of [HTMLBodyElement, HTMLFrameSetElement])
+        Object.defineProperty(prototype, "on" + type, attribute);
+    }
     const documentBuilderInputs = {
         factories: domShared.documentFactories,
         createPrivateSlot: domShared.createPrivateSlot,
@@ -3053,21 +4441,18 @@
           mime !== "image/svg+xml"
         )
           throw new TypeError("Unsupported DOMParser type: " + mime);
-        if (source.length > 256 * 1024)
-          throw new RangeError("parsed document exceeds bounded size");
+        /* The native fragment parser bounds these two by the page's memory. */
         if (mime === "text/html")
           return nativeDocuments().parseNativeHTMLDocument(source);
         if (mime === "image/svg+xml")
           return nativeDocuments().parseNativeSVGDocument(source, mime);
+        if (source.length > 256 * 1024)
+          throw new RangeError("parsed document exceeds bounded size");
         return nativeDocuments().parseNativeXMLDocument(source, mime);
       }
     };
-    domShared.parseHTMLString = (input) => {
-      const source = String(input);
-      if (source.length > 256 * 1024)
-        throw new RangeError("parsed document exceeds bounded size");
-      return nativeDocuments().parseNativeHTMLDocument(source);
-    };
+    domShared.parseHTMLString = (input) =>
+      nativeDocuments().parseNativeHTMLDocument(String(input));
     domShared.createHTMLDocument = (title) =>
       nativeDocuments().createNativeHTMLDocument(title);
     /* A frame's documents are native secondary documents, so its elements
@@ -3230,7 +4615,8 @@
     addAbortAlgorithm = (signal, algorithm) => {
       const state = abortSignalState(signal);
       if (state.aborted) return false;
-      if (state.algorithms.length >= 128)
+      if (state.algorithms.length >= 1024
+          && !__tilefinchMayGrow(state.algorithms.length))
         throw new RangeError("Abort algorithm limit exceeded");
       state.algorithms.push(algorithm);
       return true;
@@ -3248,7 +4634,8 @@
         if (trustedWeakRefDeref(retained[at].target))
           retained[write++] = retained[at];
       retained.length = write;
-      if (retained.length >= 128)
+      if (retained.length >= 1024
+          && !__tilefinchMayGrow(retained.length))
         throw new RangeError("Abort dependency limit exceeded");
       const entry = { target: new TrustedWeakRef(dependent) };
       retained.push(entry);
@@ -3581,7 +4968,7 @@
       return copy;
     },
     joinHeaderValues = Function.call.bind(Array.prototype.join),
-    headerEntryLimit = 256,
+    headerEntryLimit = 4096,
     headerMap = (headers) => {
       if (!trustedWeakMapHas(headerStorage, headers))
         throw new TrustedTypeError("Illegal invocation");
@@ -3806,7 +5193,7 @@
       const inferredType = inferredRequestBodyContentType(source);
       if (inferredType) setHeader(headers, "content-type", inferredType);
     },
-    requestBodyByteLimit = 256 * 1024,
+    bodyByteLimit = globalThis.__tilefinchBodyByteLimit,
     requestReferrerPolicies = new Set([
       "",
       "no-referrer",
@@ -3821,7 +5208,7 @@
     normalizeRequestReferrer = (value) => {
       value = String(value);
       if (value === "" || value === "about:client") return value;
-      const parsed = new TrustedURL(value, location.href);
+      const parsed = new TrustedURL(value, document.baseURI);
       if (parsed._origin !== location.origin) return "about:client";
       const href = parsed._href,
         fragment = href.indexOf("#");
@@ -3831,7 +5218,7 @@
       if (source === null || source === undefined) return null;
       const encoder = new TextEncoder(),
         admit = (bytes) => {
-          if (bytes.byteLength > requestBodyByteLimit)
+          if (bytes.byteLength > bodyByteLimit())
             throw new RangeError("Request body exceeds bounded size");
           return bytes;
         };
@@ -3841,7 +5228,7 @@
       }
       if (source instanceof FormData)
         return domShared.formCollections().encodeMultipart(source, headers,
-          navigationForm, requestBodyByteLimit, encoder, String, RangeError,
+          navigationForm, bodyByteLimit(), encoder, String, RangeError,
           Uint8Array, Uint8ArrayCtor, Blob, domShared.fileName, tilefinchBlobBytes,
           trustedCryptoRandomFill, defaultHeader);
       ensureRequestBodyContentType(headers, source);
@@ -3872,7 +5259,7 @@
       const state = requestBodyState(request);
       if (state.body === null) return new Uint8Array();
       return await __tilefinchConsumeReadableByteStream(
-        state.body, requestBodyByteLimit, signal, release);
+        state.body, bodyByteLimit(), signal, release);
     },
     proxyRequestBody = (source) => {
       const reader = source.getReader();
@@ -3935,7 +5322,7 @@
         baseOffset = trustedTypedArrayByteOffset(bytes),
         span = (start, end) =>
           new Uint8ArrayCtor(buffer, baseOffset + start, end - start),
-        limitSteps = 256,
+        limitSteps = 4096,
         delimiterAt = (offset) => {
           if (offset > size - marker.length || bytes[offset] !== 45)
             return null;
@@ -4020,12 +5407,17 @@
   /* Chrome's wording for a URL that does not parse. */
   const requestURL = (input, operation) => {
     const text = String(input);
+    let url;
     try {
-      return new URL(text, location.href).href;
+      url = new URL(text, document.baseURI);
     } catch (_) {
       throw new TypeError(
         `Failed to ${operation}: Failed to parse URL from ${text}`);
     }
+    if (url.username || url.password)
+      throw new TypeError(`Failed to ${operation}: ` +
+        `Request cannot be constructed from a URL that includes credentials: ${text}`);
+    return url.href;
   };
   class Request {
     constructor(input, init = {}) {
@@ -4139,7 +5531,7 @@
           bodyBytesSnapshot = priorBody.body === null
             ? null
             : __tilefinchConsumeBufferedReadableByteStream(
-                priorBody.body, requestBodyByteLimit);
+                priorBody.body, bodyByteLimit());
           body = priorBody.body === null
             ? null
             : bodyBytesSnapshot === null
@@ -4152,21 +5544,21 @@
           buffered: bodyBytesSnapshot !== null,
           body,
           signal: requestSignal,
+          url,
+          method: normalizedMethod,
+          headers,
+          mode,
+          credentials,
+          cache,
+          redirect,
+          referrer,
+          referrerPolicy,
+          integrity,
+          keepalive,
+          destination: "",
+          duplex: "half",
         };
         trustedWeakMapSet(requestBodyStorage, this, requestState);
-        this.url = url;
-        this.method = normalizedMethod;
-        this.headers = headers;
-        this.mode = mode;
-        this.credentials = credentials;
-        this.cache = cache;
-        this.redirect = redirect;
-        this.referrer = referrer;
-        this.referrerPolicy = referrerPolicy;
-        this.integrity = integrity;
-        this.keepalive = keepalive;
-        this.destination = "";
-        this.duplex = "half";
       } catch (error) {
         follower?.dispose();
         throw error;
@@ -4177,9 +5569,6 @@
     }
     get bodyUsed() {
       return this.body !== null && __tilefinchReadableStreamDisturbed(this.body);
-    }
-    get signal() {
-      return requestBodyState(this).signal;
     }
     arrayBuffer() {
       return consumeRequestBody(this).then((bytes) => bytes.buffer);
@@ -4214,6 +5603,16 @@
       return new Request(this, { body: branches[1], duplex: "half" });
     }
   }
+  /* The members of `prototype` that read a field of an object's state. */
+  const stateMembers = (prototype, stateOf, names) => {
+    for (const name of names.split(" "))
+      trustedDefineProperty(prototype, name, Object.getOwnPropertyDescriptor({
+        get [name]() { return stateOf(this)[name]; },
+      }, name));
+  };
+  stateMembers(Request.prototype, requestBodyState, "url method headers mode " +
+    "credentials cache redirect referrer referrerPolicy integrity keepalive " +
+    "destination duplex signal");
   globalThis.Headers = Headers;
   globalThis.Request = Request;
   {
@@ -4549,7 +5948,7 @@
       const state = requestBodyState(request);
       if (state.body === null) return undefined;
       const bytes = __tilefinchConsumeBufferedReadableByteStream(
-        state.body, requestBodyByteLimit);
+        state.body, bodyByteLimit());
       if (bytes === null)
         throw new TypeError("Streaming body requires asynchronous consumption");
       return bytes === null
@@ -4575,12 +5974,8 @@
         ? bytes.buffer
         : bytes.slice().buffer;
     };
-  const networkQueueLimit = 128,
-    /* Mirror FETCH_REQUEST_BODY_LIMIT. A Request may be inspected locally up
-       to the broader Body mixin bound, but a network operation must reject
-       before retaining bytes the native scheduler cannot publish. */
-    networkQueueByteLimit = 96 * 1024,
-    nativeNetworkLimit = 4;
+  const nativeNetworkLimit = 4;
+  delete globalThis.__tilefinchBodyByteLimit;
   let nextNetworkId = 1,
     activeNetwork = 0,
     preflightPollTimer = 0,
@@ -4639,15 +6034,23 @@
       else if (value instanceof ArrayBuffer) total += value.byteLength;
       else if (ArrayBuffer.isView(value)) total += value.byteLength;
       else total += String(value).length * 2;
-      if (total > networkQueueByteLimit) return total;
     }
     return total;
   };
   /* Whether the queue can admit one more request retaining `bytes`, as
-     networkRetainedBytes counts them. */
-  const networkQueueAdmits = (bytes) =>
-    networkQueueStats.currentCount < networkQueueLimit &&
-    bytes <= networkQueueByteLimit - networkQueueStats.currentBytes;
+     networkRetainedBytes counts them. No request may retain more than the
+     native scheduler can publish; the waiting ones together may hold as many
+     full bodies as run at once. */
+  const networkQueueByteRoom = (bytes) => {
+      const limit = bodyByteLimit(true);
+      return bytes <= limit &&
+        bytes <= limit * nativeNetworkLimit - networkQueueStats.currentBytes;
+    },
+    networkQueueAdmits = (bytes) =>
+      (networkQueueStats.currentCount < 512 ||
+        (networkQueueStats.currentCount < 4096
+          && __tilefinchMayGrow(networkQueueStats.currentCount))) &&
+      networkQueueByteRoom(bytes);
   const releaseNetwork = (entry) => {
     if (!entry || !pendingNetwork.has(entry.id)) return false;
     pendingNetwork.delete(entry.id);
@@ -4767,7 +6170,7 @@
     bytes = Math.max(128, Math.floor(Number(bytes) || 128));
     if (!networkQueueAdmits(bytes)) {
       networkQueueStats.rejected++;
-      if (bytes > networkQueueByteLimit - networkQueueStats.currentBytes)
+      if (!networkQueueByteRoom(bytes))
         networkQueueStats.rejectedBytes++;
       /* Concurrency only queues; a full queue is a network error. */
       throw new TypeError("network pending queue quota exceeded");
@@ -4809,29 +6212,24 @@
   const cancelNetwork = (id, reason, notify = true) => {
     const entry = pendingNetwork.get(Number(id));
     if (!entry) return false;
+    /* Abort and stream cancellation accept arbitrary JS values. Don't
+       invoke their getters or conversion hooks while retiring the request. */
     const reject = entry.reject,
       nativeId = entry.nativeId,
       wasActive = entry.state === "active",
-      timedOut =
-        String(
-          (reason && reason.name) || (reason && reason.message) || reason || "",
-        )
-          .toLowerCase()
-          .includes("timeout") ||
-        String((reason && reason.message) || reason || "")
-          .toLowerCase()
-          .includes("timed out");
+      timedOut = reason !== null && typeof reason === "object" &&
+        readDOMException(reason)?.name === "TimeoutError";
     releaseNetwork(entry);
     entry.resolve = null;
     entry.reject = null;
     if (wasActive)
       __tilefinchCancelNetwork(
         nativeId,
-        String((reason && reason.message) || reason || "request aborted"),
+        timedOut ? "request timed out" : "request aborted",
       );
     networkQueueStats.cancelled++;
     if (timedOut) networkQueueStats.timedOut++;
-    if (notify) reject(reason);
+    if (notify) reject(reason, true);
     queueMicrotask(pumpNetworkQueue);
     return true;
   };
@@ -4858,6 +6256,12 @@
     const entry = nativeNetwork.get(Number(id));
     if (!entry) {
       queueMicrotask(pumpNetworkQueue);
+      return true;
+    }
+    /* A response at its headers, or the next bytes of its body. */
+    if (ok && (value.arriving || isArrayBuffer(value))) {
+      if (value.arriving) entry.resolve(value);
+      else entry.arrived?.(value);
       return true;
     }
     const resolve = entry.resolve,
@@ -4956,14 +6360,86 @@
     globalThis.__tilefinchXHRLastError = "";
   }
   //#endif
-  const responseBrands = new WeakSet(),
-    responseMetadata = new WeakMap(),
-    responseBodyStorage = new TrustedWeakMap(),
+  const responseBodyStorage = new TrustedWeakMap(),
     responseOwnedBytesToken = {},
     immutableResponseToken = {},
     immutableResponse = (body, init) =>
       new Response(body, init, immutableResponseToken),
+    /* The body of a response that is still arriving. Native delivers what it
+       holds when the stream is read, and the rest with the end; what is
+       unread stays with it and slows the transport. */
+    arrivingBody = (id, signal, abort) => {
+      const entry = pendingNetwork.get(id);
+      let controller, wake = null, tail = null;
+      const step = (run) => {
+        const pulled = wake;
+        wake = null;
+        try { run(); } catch (_) {}
+        pulled?.();
+      };
+      entry.arrived = (buffer) =>
+        step(() => controller.enqueue(new Uint8ArrayCtor(buffer)));
+      entry.resolve = (raw) => {
+        removeAbortAlgorithm(signal, abort);
+        // An idle body can finish without a pending read. Keep the
+        // already-budgeted buffer until a pull can take it directly;
+        // queueing it would charge the entire tail a second time.
+        if (!wake && raw.bodyBytes.byteLength) {
+          tail = raw.bodyBytes;
+          // The transport has retired its request ID. Abort must still
+          // release the idle buffer and reject reader.closed without a pull.
+          abort = () => {
+            tail = null;
+            controller.error(signal.reason);
+          };
+          if (!addAbortAlgorithm(signal, abort)) abort();
+          return;
+        }
+        step(() => {
+          if (raw.bodyBytes.byteLength)
+            controller.enqueue(new Uint8ArrayCtor(raw.bodyBytes));
+          controller.close();
+        });
+      };
+      entry.reject = (error, aborted) => step(() => {
+        removeAbortAlgorithm(signal, abort);
+        controller.error(
+          !aborted && error instanceof TypeError ? new TypeError("network error") : error);
+      });
+      return new ReadableStream({
+        start(value) { controller = value; },
+        pull() {
+          if (tail !== null) {
+            removeAbortAlgorithm(signal, abort);
+            controller.enqueue(new Uint8ArrayCtor(tail));
+            tail = null;
+            controller.close();
+            return;
+          }
+          __tilefinchFetchPull(entry.nativeId);
+          return new Promise((done) => { wake = done; });
+        },
+        cancel(reason) {
+          tail = null;
+          removeAbortAlgorithm(signal, abort);
+          cancelNetwork(id, reason, false);
+        },
+      }, { highWaterMark: 0 });
+    },
+    /* Aborting the request's signal fails a body nobody has read yet. The
+       page's own signal holds the request's weakly, so the body holds it. */
+    failBodyOnAbort = (response, signal) => {
+      const holder = responseBodyState(response).buffered;
+      if (!holder) return;
+      holder.signal = signal;
+      addAbortAlgorithm(signal, () => {
+        if (holder.bytes === null) return;
+        holder.bytes = null;
+        holder.controller.error(signal.reason);
+      });
+    },
     responseByteStream = (holder) => new ReadableStream({
+      start(controller) { holder.controller = controller; },
       pull(controller) {
         const bytes = holder.bytes;
         if (bytes === null || holder.at >= bytes.length) {
@@ -5021,20 +6497,14 @@
       if (suppliedBodyBytes && bytes === null)
         throw new TypeError("Response bodyBytes must be a BufferSource");
       if (immutable) trustedWeakSetAdd(immutableHeaderMaps, headerMap(headers));
-      const bodyState = { body: null, buffered: null, immutable };
+      const bodyState = {
+        body: null, buffered: null, immutable, status, statusText, headers,
+        url: String(init.url === undefined ? "" : init.url),
+        ok: status >= 200 && status < 300,
+        redirected: !!init.redirected,
+        type: String(init.type || "default"),
+      };
       trustedWeakMapSet(responseBodyStorage, this, bodyState);
-      this.status = status;
-      this.statusText = statusText;
-      this.url = String(init.url === undefined ? "" : init.url);
-      this.headers = headers;
-      trustedWeakSetAdd(responseBrands, this);
-      trustedWeakMapSet(responseMetadata, this, {
-        headers: this.headers,
-        status: this.status,
-      });
-      this.ok = this.status >= 200 && this.status < 300;
-      this.redirected = !!init.redirected;
-      this.type = String(init.type || "default");
       /* The stream owns this immutable byte snapshot.  Metadata may release
        * its reference after tee()/consumption, but that must never empty a
        * pull which has not run yet. */
@@ -5054,6 +6524,8 @@
       return this.body !== null && __tilefinchReadableStreamDisturbed(this.body);
     }
   };
+  stateMembers(Response.prototype, responseBodyState,
+    "status statusText url headers ok redirected type");
   globalThis.Response = Response;
   {
     const takeBytes = async (response) => {
@@ -5064,7 +6536,7 @@
               __tilefinchReadableStreamDisturbed(state.body))
             throw new TypeError("Body has already been consumed");
           const bytes = state.buffered.bytes;
-          if (bytes.byteLength > 1024 * 1024)
+          if (bytes.byteLength > bodyByteLimit())
             throw new RangeError("Body exceeds bounded size");
           /* Match the ordinary consumer's persistent reader lock without
              paying its promise/chunk/copy path. The shared holder also lets
@@ -5079,7 +6551,7 @@
           return bytes;
         }
         const bytes = await __tilefinchConsumeReadableByteStream(
-          state.body, 1024 * 1024);
+          state.body, bodyByteLimit());
         return bytes;
       };
     Response.prototype.text = function text() {
@@ -5130,7 +6602,7 @@
         throw new RangeError("Invalid redirect status");
       return immutableResponse(null, {
         status,
-        headers: { location: new URL(String(url), location.href).href },
+        headers: { location: new URL(String(url), document.baseURI).href },
       });
     };
     Response.json = (data, init = {}) => {
@@ -5149,10 +6621,10 @@
       enumerable: false,
       writable: false,
       value(response) {
-        if (!trustedWeakSetHas(responseBrands, response))
+        if (!trustedWeakMapHas(responseBodyStorage, response))
           return Promise.reject(
             new TypeError("WebAssembly streaming source must be a Response"));
-        const metadata = trustedWeakMapGet(responseMetadata, response),
+        const metadata = trustedWeakMapGet(responseBodyStorage, response),
           contentType = trustedFunctionApply(
             trustedHeadersGet, metadata.headers, ["content-type"]),
           essence = typeof contentType === "string"
@@ -5285,6 +6757,8 @@
               request.integrity,
               accept,
               request.cache,
+              undefined,
+              !!timingRecorder,
             ),
           networkRetainedBytes(
             method,
@@ -5296,16 +6770,18 @@
             credentials,
           ),
           (raw) => {
-            removeAbortAlgorithm(signal, abort);
+            if (!raw.arriving) removeAbortAlgorithm(signal, abort);
             try {
               signal.throwIfAborted();
               const responseStatus = Number(raw.status),
                 nullBody = method === "HEAD" ||
                   raw.type === "opaque" || raw.type === "opaqueredirect" ||
                   [101, 204, 205, 304].includes(responseStatus);
-              resolve(
-                immutableResponse(nullBody ? null : raw.body, {
+              const response = immutableResponse(
+                nullBody ? null
+                  : raw.arriving ? arrivingBody(id, signal, abort) : raw.body, {
                   status: responseStatus,
+                  statusText: raw.statusText,
                   url: raw.url,
                   headers:
                     raw.type === "opaqueredirect" || raw.type === "opaque"
@@ -5315,20 +6791,21 @@
                   __tilefinchOwnedBytesToken: responseOwnedBytesToken,
                   redirected: !!raw.redirected,
                   type: raw.type || "basic",
-                }),
-              );
+                });
+              if (!raw.arriving) failBodyOnAbort(response, signal);
+              resolve(response);
             } catch (error) {
               reject(error);
             }
           },
-          (error) => {
+          (error, aborted) => {
             removeAbortAlgorithm(signal, abort);
             /* Fetch deliberately does not expose transport diagnostics to
                author code.  Native keeps the detailed curl/TLS/DNS failure
                for Tilefinch's diagnostics, while the web-visible rejection
                matches the Fetch network-error surface used by browsers. */
             reject(
-              error instanceof TypeError
+              !aborted && error instanceof TypeError
                 ? new TypeError("Failed to fetch")
                 : error,
             );
@@ -5383,7 +6860,7 @@
       if (!navigatorBrand(this))
         throw new TypeError("Illegal invocation");
       try {
-        const target = new URL(String(url), location.href);
+        const target = new URL(String(url), document.baseURI);
         if (target.protocol !== "http:" && target.protocol !== "https:")
           return false;
         /* Extract the body once, before any Request exists: measuring a
@@ -5487,6 +6964,16 @@
       xhrDiagnosticRecord(state.diagnosticSequence, column, value, replace);
   };
   //#endif
+  const xhrRequestURL = (value) => {
+    const text = String(value);
+    try {
+      return new TrustedURL(text, document.baseURI)._href;
+    } catch (_) {
+      throw new DOMException(
+        "Failed to execute 'open' on 'XMLHttpRequest': Invalid URL",
+        "SyntaxError");
+    }
+  };
   /* A readyState change: the lab's state trace and recorder phase. */
   const xhrTracePhase = (state, phase) => {
     //#if TEST_PROBES
@@ -5669,7 +7156,7 @@
     open(method, url, async = true) {
       const state = xhrPrivateState(this);
       const nextMethod = normalizeMethod(String(method)),
-        nextURL = String(url), synchronous = !async;
+        nextURL = xhrRequestURL(url), synchronous = !async;
       if (synchronous && !state.worker &&
           (xhrPublicState(this).timeout !== 0 || state.responseType !== ""))
         throw new DOMException("Timeout and response type are unavailable for synchronous Window XHR",
@@ -5760,7 +7247,8 @@
       state.responseHeaders = headersFromTransport(raw);
       xhrSetPublic(this, "readyState", 2);
       xhrTracePhase(state, 2);
-      yield [this, "readystatechange", 0, 0, false];
+      /* A synchronous request reports only its end. */
+      if (state.async) yield [this, "readystatechange", 0, 0, false];
       if (state.done || state.generation !== generation) return;
       const supplied =
           raw.bodyBytes instanceof ArrayBuffer
@@ -5797,7 +7285,7 @@
       //#endif
       xhrSetPublic(this, "readyState", 3);
       xhrTracePhase(state, 3);
-      yield [this, "readystatechange", 0, 0, false];
+      if (state.async) yield [this, "readystatechange", 0, 0, false];
       if (state.done || state.generation !== generation) return;
       const fallbackBody = raw.body === undefined ? "" : String(raw.body),
         byteLength = Number.isFinite(Number(raw.bodyLength))
@@ -5810,7 +7298,7 @@
       xhrDiagnosticAdd(state, 2, byteLength, true);
       //#endif
       state.responseLengthComputable = true;
-      yield [this, "progress", byteLength, byteLength, true];
+      if (state.async) yield [this, "progress", byteLength, byteLength, true];
       if (state.generation !== generation || state.done) return;
       if (state.responseType === "" || state.responseType === "text")
         xhrSetPublic(this, "response", state.responseText);
@@ -5900,7 +7388,7 @@
       state.sent = true;
       state.done = false;
       const generation = state.generation;
-      xhrEmit(this, "loadstart");
+      if (state.async) xhrEmit(this, "loadstart");
       if (state.generation !== generation || state.done || !state.sent) return;
       try {
         const request = { _bodySource: body, headers: state.headers },
@@ -6021,7 +7509,19 @@
           xhrApply(this, raw, generation);
         }
       } catch (error) {
-        xhrFail(this, error, "error", generation);
+        if (state.async) xhrFail(this, error, "error", generation);
+        else {
+          //#if TEST_PROBES
+          if (testProbes)
+            globalThis.__tilefinchXHRLastError = String(error?.stack || error);
+          //#endif
+          state.sent = false;
+          state.done = true;
+          xhrResetResponse(this);
+          xhrSetPublic(this, "readyState", 4);
+          throw new DOMException("Failed to load '" + state.url + "'.",
+            "NetworkError");
+        }
       }
     }
     abort() {

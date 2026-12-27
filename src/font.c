@@ -970,6 +970,13 @@ static unsigned font_weight_rank(unsigned requested, unsigned candidate)
         : 1000u + requested - candidate;
 }
 
+unsigned font_weight_distance(unsigned weight, unsigned low, unsigned high)
+{
+    if (high < low) high = low;
+    return font_weight_rank(weight, weight < low ? low
+                                        : weight > high ? high : weight);
+}
+
 static unsigned font_family_matched_weight(const WebFontFamilyFaces *faces,
     size_t slot, unsigned requested)
 {
@@ -1008,6 +1015,45 @@ const FontFace *font_face_at_weight(const FontFace *face, unsigned weight)
     return face;
 }
 
+uint64_t web_font_set_shown_faces(const WebFontSet *fonts)
+{
+    uint64_t shown = 0;
+    for (unsigned at = 0; fonts != NULL
+         && at < TILEFINCH_WEB_FONT_FAMILY_LIMIT * TILEFINCH_WEB_FONT_WEIGHT_LIMIT; at++) {
+        const WebFontFamilyFaces *family =
+            &fonts->families[at / TILEFINCH_WEB_FONT_WEIGHT_LIMIT];
+        unsigned slot = at % TILEFINCH_WEB_FONT_WEIGHT_LIMIT;
+        if (family->faces[slot].loaded && (family->held >> slot & 1u) == 0)
+            shown |= UINT64_C(1) << at;
+    }
+    return shown;
+}
+
+void web_font_set_show_faces(WebFontSet *fonts, uint64_t shown)
+{
+    if (fonts == NULL) return;
+    uint64_t before = web_font_set_shown_faces(fonts);
+    for (unsigned family = 0; family < TILEFINCH_WEB_FONT_FAMILY_LIMIT; family++) {
+        WebFontFamilyFaces *faces = &fonts->families[family];
+        faces->held = 0;
+        for (unsigned slot = 0; slot < TILEFINCH_WEB_FONT_WEIGHT_LIMIT; slot++) {
+            unsigned at = family * TILEFINCH_WEB_FONT_WEIGHT_LIMIT + slot;
+            if (faces->faces[slot].loaded && (shown >> at & 1u) == 0)
+                faces->held |= (uint8_t) (1u << slot);
+        }
+    }
+    /* Text resolves to other faces now, as when one is loaded or retired. */
+    if (web_font_set_shown_faces(fonts) != before) (void) font_next_generation();
+}
+
+bool web_font_set_holds_faces(const WebFontSet *fonts)
+{
+    for (unsigned family = 0; fonts != NULL
+         && family < TILEFINCH_WEB_FONT_FAMILY_LIMIT; family++)
+        if (fonts->families[family].held != 0) return true;
+    return false;
+}
+
 size_t font_family_face_slot_at_weight(const WebFontFamilyFaces *faces,
     unsigned weight, bool loaded_only)
 {
@@ -1015,7 +1061,8 @@ size_t font_family_face_slot_at_weight(const WebFontFamilyFaces *faces,
     size_t selected = SIZE_MAX;
     unsigned rank = UINT_MAX;
     for (size_t at = 0; at < TILEFINCH_WEB_FONT_WEIGHT_LIMIT; at++) {
-        if (loaded_only ? !faces->faces[at].loaded
+        if (loaded_only
+            ? !faces->faces[at].loaded || (faces->held >> at & 1u) != 0
             : faces->weights[at] == 0 && !faces->faces[at].loaded) continue;
         unsigned declared = font_family_matched_weight(faces, at, weight);
         unsigned score = font_weight_rank(weight, declared);
@@ -1318,6 +1365,39 @@ static int bounded_pixel_height_fixed(int pixel_height_fixed)
     return pixel_height_fixed > TILEFINCH_FONT_RASTER_PIXEL_LIMIT * 64
            ? TILEFINCH_FONT_RASTER_PIXEL_LIMIT * 64 : pixel_height_fixed;
 }
+
+#ifdef TILEFINCH_HAVE_FREETYPE
+/* The size of a page face's own glyphs in text of a size. */
+static int font_adjusted_height(const FontFace *face, int pixel_height_fixed)
+{
+    if (face->adjust.size == 0 || pixel_height_fixed <= 0)
+        return pixel_height_fixed;
+    int64_t size = (int64_t) pixel_height_fixed * (1000 + face->adjust.size)
+        / 1000;
+    return bounded_pixel_height_fixed(size < 1 ? 1 : (int) size);
+}
+
+/* The parts of a page face's line in text of a size, in 26.6 pixels. False
+   without a design size. */
+static bool font_page_line(const FontFace *face, FT_Face scalable,
+                           int pixel_height_fixed, double *ascent,
+                           double *descent, double *gap)
+{
+    if (scalable->units_per_EM <= 0) return false;
+    const FontFaceAdjust *adjust = &face->adjust;
+    double size = font_adjusted_height(face, pixel_height_fixed);
+    double scale = size / scalable->units_per_EM;
+    *ascent = adjust->ascent != 0 ? (adjust->ascent - 1) * size / 1000.0
+        : scalable->ascender * scale;
+    *descent = adjust->descent != 0 ? (adjust->descent - 1) * size / 1000.0
+        : -scalable->descender * scale;
+    *gap = adjust->line_gap != 0 ? (adjust->line_gap - 1) * size / 1000.0
+        : scalable->height <= 0 ? 0.0
+        : (scalable->height - scalable->ascender + scalable->descender)
+            * scale;
+    return true;
+}
+#endif
 
 static int integer_pixel_height_to_fixed(int pixel_height)
 {
@@ -2514,7 +2594,8 @@ int font_text_width_at_size_fixed_mode(
     FreeTypeWebFace *freetype = freetype_info(face);
     if (freetype != NULL) {
         pixel_height_fixed = bounded_pixel_height_fixed(pixel_height_fixed);
-        if (!freetype_set_pixel_height_fixed(freetype, pixel_height_fixed)) {
+        if (!freetype_set_pixel_height_fixed(
+                freetype, font_adjusted_height(face, pixel_height_fixed))) {
             return -1;
         }
         int64_t width = 0;
@@ -3109,24 +3190,19 @@ int font_metric_height_fixed_at_size(const FontFace *face,
     FreeTypeWebFace *freetype = freetype_info(face);
     if (freetype != NULL) {
         if (freetype->variations != NULL
-            && !freetype_set_pixel_height_fixed(freetype, pixel_height_fixed)) return -1;
+            && !freetype_set_pixel_height_fixed(
+                freetype, font_adjusted_height(face, pixel_height_fixed))) return -1;
         FT_Face scalable = freetype->face;
         /* size->metrics.height is grid-fitted to the nearest pixel.  That is
            useful for a terminal cell but makes CSS half-leading jump when a
            fractional design-space box happens to round down.  Scale the
            face's unhinted design metric and ceil it, matching the trusted
            stb path below. */
-        int64_t design_height = scalable->height;
-        if (design_height <= 0) {
-            design_height = (int64_t) scalable->ascender
-                            - scalable->descender;
-        }
-        int64_t units_per_em = scalable->units_per_EM;
-        if (design_height <= 0 || units_per_em <= 0) {
-            return pixel_height_fixed;
-        }
-        int64_t scaled = design_height * pixel_height_fixed;
-        int64_t rounded = (scaled + units_per_em / 2) / units_per_em;
+        double ascent, descent, gap;
+        if (!font_page_line(face, scalable, pixel_height_fixed,
+                            &ascent, &descent, &gap)
+            || !(ascent + descent + gap > 0.0)) return pixel_height_fixed;
+        double rounded = ascent + descent + gap + 0.5;
         if (rounded > INT_MAX) return INT_MAX;
         return rounded > 0 ? (int) rounded : 1;
     }
@@ -3221,10 +3297,15 @@ int font_ascent_at_size(const FontFace *face, int pixel_height_fixed)
 #ifdef TILEFINCH_HAVE_FREETYPE
     FreeTypeWebFace *freetype = freetype_info(face);
     if (freetype != NULL) {
-        if (!freetype_set_pixel_height_fixed(freetype, pixel_height_fixed)) {
+        if (!freetype_set_pixel_height_fixed(
+                freetype, font_adjusted_height(face, pixel_height_fixed))) {
             return -1;
         }
         FT_Pos ascent = freetype->face->size->metrics.ascender;
+        double above, below, gap;
+        if (face->adjust.ascent != 0
+            && font_page_line(face, freetype->face, pixel_height_fixed,
+                              &above, &below, &gap)) ascent = (FT_Pos) above;
         int64_t rounded = ((int64_t) ascent + 63) / 64;
         if (rounded > INT_MAX) return INT_MAX;
         if (rounded < INT_MIN) return INT_MIN;
@@ -3246,11 +3327,11 @@ bool font_content_area_at_size(const FontFace *face, int pixel_height_fixed,
 #ifdef TILEFINCH_HAVE_FREETYPE
     FreeTypeWebFace *freetype = freetype_info(face);
     if (freetype != NULL) {
-        if (freetype->face->units_per_EM <= 0) return false;
-        double scale = (double) pixel_height_fixed
-            / freetype->face->units_per_EM / 64.0;
-        above = freetype->face->ascender * scale;
-        below = -freetype->face->descender * scale;
+        double gap;
+        if (!font_page_line(face, freetype->face, pixel_height_fixed,
+                            &above, &below, &gap)) return false;
+        above /= 64.0;
+        below /= 64.0;
     } else
 #endif
     {
@@ -3291,11 +3372,12 @@ int font_line_baseline_at_size(const FontFace *face,
            space and round the final baseline only once. */
         int metric = font_metric_height_fixed_at_size(face, pixel_height_fixed);
         FT_Face scalable = freetype->face;
-        if (metric > 0 && scalable->units_per_EM > 0) {
-            int64_t ascent = (int64_t) scalable->ascender
-                * bounded_pixel_height_fixed(pixel_height_fixed)
-                / scalable->units_per_EM;
-            int64_t position = ascent * 2
+        double above, below, gap;
+        if (metric > 0
+            && font_page_line(face, scalable,
+                              bounded_pixel_height_fixed(pixel_height_fixed),
+                              &above, &below, &gap)) {
+            int64_t position = (int64_t) above * 2
                 + (int64_t) used_line_height * 64 - metric;
             int64_t rounded = position >= 0 ? (position + 64) / 128
                 : -((-position + 64) / 128);
@@ -3341,7 +3423,8 @@ int font_kerning(const FontFace *face, unsigned left, unsigned right,
     FreeTypeWebFace *freetype = freetype_info(face);
     if (freetype != NULL) {
         if (!freetype->has_pair_kerning
-            || !freetype_set_pixel_height_fixed(freetype, pixel_height_fixed)) return 0;
+            || !freetype_set_pixel_height_fixed(
+                freetype, font_adjusted_height(face, pixel_height_fixed))) return 0;
         FT_UInt left_glyph = freetype_char_index(freetype, left);
         FT_UInt right_glyph = freetype_char_index(freetype, right);
         return freetype_pair_kerning(freetype, left_glyph, right_glyph, left, right) / 64;
@@ -3366,7 +3449,8 @@ int font_kerning_at_size_fixed(const FontFace *face, unsigned left,
     FreeTypeWebFace *freetype = freetype_info(face);
     if (freetype != NULL) {
         if (!freetype->has_pair_kerning
-            || !freetype_set_pixel_height_fixed(freetype, pixel_height_fixed)) return 0;
+            || !freetype_set_pixel_height_fixed(
+                freetype, font_adjusted_height(face, pixel_height_fixed))) return 0;
         FT_UInt left_glyph = freetype_char_index(freetype, left);
         FT_UInt right_glyph = freetype_char_index(freetype, right);
         return freetype_pair_kerning(freetype, left_glyph, right_glyph, left, right);
@@ -3408,7 +3492,8 @@ bool font_glyph_load_at_size_phase(const FontFace *face, unsigned codepoint,
 #ifdef TILEFINCH_HAVE_FREETYPE
     FreeTypeWebFace *freetype = freetype_info(face);
     if (freetype != NULL) {
-        if (!freetype_set_pixel_height_fixed(freetype, pixel_height_fixed)) {
+        if (!freetype_set_pixel_height_fixed(
+                freetype, font_adjusted_height(face, pixel_height_fixed))) {
             return false;
         }
         FT_UInt index = freetype_char_index(freetype, codepoint);

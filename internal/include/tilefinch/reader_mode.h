@@ -41,6 +41,8 @@ size_t reader_extract_node_bound(const Budget *budget);
    source revisions; it prevents small header images expanding when wrappers
    are flattened. */
 struct LayoutDocument;
+/* Conservative evidence that the committed layout works without scripts. */
+bool reader_layout_has_static_content(const struct LayoutDocument *layout);
 bool reader_document_prepare_with_layout(
     PocDocument *document, const Stylesheet *stylesheet,
     const struct LayoutDocument *layout, ReaderDocumentAnalysis *analysis);

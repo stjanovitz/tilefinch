@@ -294,7 +294,7 @@
           && table_key_b != NULL && table_value_a != NULL
           && table_value_b != NULL && table_span != NULL
           && bounded_table_span != NULL
-          && table_cell_span(bounded_table_span) == 16);
+          && table_cell_span(bounded_table_span) == 1000);
     ComputedStyle table_body_style = style_for_node(
         &table_track_sheet, table_body, NULL);
     const LayoutNodeBox *table_data_box = layout_box_for_node(
@@ -435,22 +435,23 @@
         &grid_track_sheet, weighted, NULL);
     ComputedStyle centered_pill_style = style_for_node(
         &grid_track_sheet, centered_pill, NULL);
-    CHECK(computed_style_grid_column_count(&weighted_style) == 3
-          && stylesheet_grid_track_type(
-                 &grid_track_sheet, &weighted_style, false, 0)
+    CHECK(stylesheet_grid_track_count(
+                 &grid_track_sheet, &weighted_style, false) == 3
+          && stylesheet_grid_track(
+                 &grid_track_sheet, &weighted_style, false, 0).type
              == GRID_TRACK_FIXED
-          && stylesheet_grid_track_type(
-                 &grid_track_sheet, &weighted_style, false, 1)
+          && stylesheet_grid_track(
+                 &grid_track_sheet, &weighted_style, false, 1).type
              == GRID_TRACK_FLEX
-          && stylesheet_grid_track_type(
-                 &grid_track_sheet, &weighted_style, false, 2)
+          && stylesheet_grid_track(
+                 &grid_track_sheet, &weighted_style, false, 2).type
              == GRID_TRACK_FLEX
-          && stylesheet_grid_track_value(
-                 &grid_track_sheet, &weighted_style, false, 0) == 40
-          && stylesheet_grid_track_value(
-                 &grid_track_sheet, &weighted_style, false, 1) == 1000
-          && stylesheet_grid_track_value(
-                 &grid_track_sheet, &weighted_style, false, 2) == 2000);
+          && stylesheet_grid_track(
+                 &grid_track_sheet, &weighted_style, false, 0).value == 40
+          && stylesheet_grid_track(
+                 &grid_track_sheet, &weighted_style, false, 1).value == 1000
+          && stylesheet_grid_track(
+                 &grid_track_sheet, &weighted_style, false, 2).value == 2000);
     CHECK(centered_pill_style.min_width == 28
           && centered_pill_style.padding.left == 15
           && centered_pill_style.padding.right == 15);
@@ -637,14 +638,18 @@
           && repeat_b_box->width == min_track_box->width
           && fit_item_box->width > min_track_box->width
           && fit_item_box->width <= 40
-          && implicit_grid_style.grid_auto_column_type == GRID_TRACK_FLEX
-          && implicit_grid_style.grid_auto_column_value == 1000
+          && stylesheet_grid_track(
+                 &intrinsic_grid_sheet, &implicit_grid_style, false, 30).type
+             == GRID_TRACK_FLEX
+          && stylesheet_grid_track(
+                 &intrinsic_grid_sheet, &implicit_grid_style, false, 30).value
+             == 1000
           && implicit_item_box->x == implicit_grid_box->x + 40
           && implicit_item_box->width == 80
-          && stylesheet_grid_track_value(
-                 &intrinsic_grid_sheet, &intrinsic_grid_style, false, 0)
-             != stylesheet_grid_track_value(
-                    &intrinsic_grid_sheet, &intrinsic_grid_style, false, 1)
+          && stylesheet_grid_track(
+                 &intrinsic_grid_sheet, &intrinsic_grid_style, false, 0).value
+             != stylesheet_grid_track(
+                    &intrinsic_grid_sheet, &intrinsic_grid_style, false, 1).value
           && stylesheet_grid_track_count(
                  &intrinsic_grid_sheet, &twelve_style, false)
              == 12
@@ -723,13 +728,13 @@
     }
     CHECK(stylesheet_grid_track_count(
               &grid_rows_sheet, &grid_rows_style, true) == 2
-          && stylesheet_grid_track_type(
-                 &grid_rows_sheet, &grid_rows_style, true, 0)
+          && stylesheet_grid_track(
+                 &grid_rows_sheet, &grid_rows_style, true, 0).type
              == GRID_TRACK_FIXED
-          && stylesheet_grid_track_value(
-                 &grid_rows_sheet, &grid_rows_style, true, 0) == 30
-          && stylesheet_grid_track_type(
-                 &grid_rows_sheet, &grid_rows_style, true, 1)
+          && stylesheet_grid_track(
+                 &grid_rows_sheet, &grid_rows_style, true, 0).value == 30
+          && stylesheet_grid_track(
+                 &grid_rows_sheet, &grid_rows_style, true, 1).type
              == GRID_TRACK_FLEX
           && computed_style_grid_row_start(&row_two_style) == 2
           && computed_style_grid_column_start(&row_two_style) == 1
@@ -797,8 +802,8 @@
         fprintf(stderr, "mixed rows declared=%u row9=%u\n",
                 stylesheet_grid_track_count(
                     &mixed_grid_rows_sheet, &mixed_grid_style, true),
-                stylesheet_grid_track_value(
-                    &mixed_grid_rows_sheet, &mixed_grid_style, true, 8));
+                stylesheet_grid_track(
+                    &mixed_grid_rows_sheet, &mixed_grid_style, true, 8).value);
     }
     CHECK(ninth_row_box != NULL && ninth_row_box->y == 108
           && ninth_row_box->height == 18);
@@ -1115,16 +1120,20 @@
         &grid_flow_layout, named_auto_c);
     const LayoutNodeBox *named_auto_d_box = layout_box_for_node(
         &grid_flow_layout, named_auto_d);
+    StyleGridTrack implicit_column = stylesheet_grid_track(
+        &grid_flow_sheet, &implicit_style, false, 30);
+    StyleGridTrack implicit_row = stylesheet_grid_track(
+        &grid_flow_sheet, &implicit_style, true, 30);
     CHECK(computed_style_grid_auto_flow_dense(&dense_style)
           && !computed_style_grid_auto_flow_column(&dense_style)
           && computed_style_grid_auto_flow_column(&column_style)
           && !computed_style_grid_auto_flow_dense(&column_style)
           && computed_style_justify_self(&align_b_style)
              == ALIGN_SELF_CENTER
-          && implicit_style.grid_auto_column_type == GRID_TRACK_FIXED
-          && implicit_style.grid_auto_column_value == 30
-          && implicit_style.grid_auto_row_type == GRID_TRACK_FIXED
-          && implicit_style.grid_auto_row_value == 25
+          && implicit_column.type == GRID_TRACK_FIXED
+          && implicit_column.value == 30
+          && implicit_row.type == GRID_TRACK_FIXED
+          && implicit_row.value == 25
           && computed_style_grid_row_start(&area_a_style) == 2
           && computed_style_grid_column_start(&area_a_style) == 2
           && computed_style_grid_row_end(&area_a_style) == 3
@@ -1329,8 +1338,8 @@
           && strstr(wide_columns, "20px 21px") != NULL
           && stylesheet_grid_track_count(
                  &subgrid_sheet, &row_min_style, true) == 1
-          && stylesheet_grid_track_minimum(
-                 &subgrid_sheet, &row_min_style, true, 0) == 25
+          && stylesheet_grid_track(
+                 &subgrid_sheet, &row_min_style, true, 0).minimum == 25
           && stylesheet_serialize_grid_template_tracks(
                  &subgrid_sheet, &row_min_style, false,
                  fractional_columns, sizeof(fractional_columns))
@@ -1338,7 +1347,7 @@
           && stylesheet_serialize_grid_template_tracks(
                  &subgrid_sheet, &row_min_style, true,
                  minimum_rows, sizeof(minimum_rows))
-          && strcmp(minimum_rows, "minmax(25px,1fr)") == 0);
+          && strcmp(minimum_rows, "minmax(25px, 1fr)") == 0);
     /* Fifteen tracks and a trailing name on line 16 now fit the signed-byte
        placement encoding, so the declaration is kept rather than dropped. */
     CHECK(stylesheet_grid_track_count(
@@ -1672,26 +1681,33 @@
         CHECK(budget.current == 0);
     }
 
-    puts("test: unsupported generated shear spans decline without partial writes");
+    puts("test: any command turns, and drawn back it is itself again");
     {
         DrawCommand commands[] = {
-            {.type = DRAW_FILL_RECT, .x = 2, .y = 3, .width = 10, .height = 8},
-            {.type = DRAW_TEXT, .x = 2, .y = 3, .width = 10, .height = 8}
+            {.type = DRAW_FILL_RECT, .x = 2, .y = 3, .width = 10, .height = 8,
+             .radius = 5, .color = 0x112233, .opacity_scale = 256},
+            {.type = DRAW_SHADOW_RECT, .x = 2, .y = 3, .width = 10,
+             .height = 8, .opacity_scale = 128}
         };
         DrawCommand previous[2];
         memcpy(previous, commands, sizeof(commands));
-        LayoutDocument span = {.commands = commands, .count = 2};
-        CHECK(!layout_skew_solid_command_span(&span, 0, 2, 14, 1024)
-              && memcmp(commands, previous, sizeof(commands)) == 0);
-        CHECK(!layout_rotate_solid_command_span(&span, 0, 2, 14, 14, 45 * 64)
-              && memcmp(commands, previous, sizeof(commands)) == 0);
-        commands[1].type = DRAW_FILL_RECT;
-        commands[1].radius = 5;
-        memcpy(previous, commands, sizeof(commands));
-        CHECK(!layout_skew_solid_command_span(&span, 0, 2, 14, 1024)
-              && memcmp(commands, previous, sizeof(commands)) == 0);
-        CHECK(!layout_rotate_solid_command_span(&span, 0, 2, 14, 14, 45 * 64)
-              && memcmp(commands, previous, sizeof(commands)) == 0);
+        LayoutDocument span = {.budget = &budget, .commands = commands,
+                               .count = 2};
+        static const float quarter[4] = {0.0f, 1.0f, -1.0f, 0.0f};
+        static const float back[4] = {0.0f, -1.0f, 1.0f, 0.0f};
+        static const float lean[4] = {1.0f, 0.0f, 1.0f, 1.0f};
+        static const float upright[4] = {1.0f, 0.0f, -1.0f, 1.0f};
+        layout_turn_command_span(&span, 0, 2, 14, 14, lean);
+        CHECK(commands[0].type == DRAW_TURNED && commands[0].y == 3
+              && commands[0].height == 8 && commands[0].width == 18
+              && commands[0].x == -2 && commands[1].type == DRAW_TURNED);
+        CHECK(layout_drawn_command(&span, &commands[0])->radius == 5);
+        layout_turn_command_span(&span, 0, 2, 14, 14, quarter);
+        CHECK(commands[0].width == 8 && commands[0].height == 18);
+        layout_turn_command_span(&span, 0, 2, 14, 14, back);
+        layout_turn_command_span(&span, 0, 2, 14, 14, upright);
+        CHECK(memcmp(commands, previous, sizeof(commands)) == 0);
+        layout_truncate_turned(&span, 0);
     }
 
     puts("test: rotated solid payload survives ancestor and viewport transforms");
@@ -1702,7 +1718,9 @@
         LayoutDocument span = {.budget = &budget, .commands = &command,
             .command_flags = &flags, .count = 1, .capacity = 1,
             .width = 40, .height = 40, .page_background = 0xffffff};
-        CHECK(layout_rotate_solid_command_span(&span, 0, 1, 40, 40, angle * 64));
+        float side = angle < 0 ? -0.70710678f : 0.70710678f;
+        const float turn[4] = {0.70710678f, side, -side, 0.70710678f};
+        layout_turn_command_span(&span, 0, 1, 40, 40, turn);
         CHECK(command.type == DRAW_ROTATED_FILL
             && (command.text_length & 65535u) == 16 && command.text_length >> 16 == 16);
         layout_rotate_range_quadrants(&span, 0, 0, 0, 0, 40, 40, 1, NULL);
@@ -1791,7 +1809,9 @@
         LayoutDocument span = {.budget = &budget, .commands = &cmd,
             .command_flags = &flags, .count = 1, .capacity = 1,
             .width = 40, .height = 40, .page_background = 0xffffff};
-        CHECK(layout_rotate_solid_command_span(&span, 0, 1, 40, 40, 45 * 64));
+        static const float turn[4] = {0.70710678f, 0.70710678f, -0.70710678f,
+                                      0.70710678f};
+        layout_turn_command_span(&span, 0, 1, 40, 40, turn);
         TileCache cache = {0};
         uint16_t pixels[40u * 40u];
         CHECK(tile_cache_init(&cache, &budget, &span, 4)
@@ -2160,7 +2180,6 @@
     document_destroy(&bl_document);
     CHECK(budget.current == 0);
 
-    /* Quirks mode keeps no strut on a line holding only atomic boxes. */
     puts("test: quirks-mode atomic-only lines have no strut");
     static const char quirks_page[] =
         "<style>body{margin:0;padding:0;font:10px/10px sans-serif}"
@@ -2415,7 +2434,7 @@
         "#cascaded{text-decoration:underline;text-underline-offset:2px}"
         "#cascaded{text-underline-offset:5px}"
         "#invalid-offset{text-decoration:underline;text-underline-offset:3px;"
-        "text-underline-offset:25%;text-underline-offset:2em;"
+        "text-underline-offset:2deg;text-underline-offset:5;"
         "text-underline-offset:16px}"
         "#auto-offset{text-decoration:underline;text-underline-offset:5px;"
         "text-underline-offset:auto}"
@@ -3070,7 +3089,7 @@
 
     puts("test: bounded scroll interaction metadata and snap settling");
     static const char scroll_interaction_page[] =
-        "<!doctype html><style>body{margin:0}"
+        "<!doctype html><style>body{margin:0;scrollbar-width:none}"
         "#scroller{display:block;width:120px;height:80px;overflow:auto;"
         "scroll-snap-type:y mandatory;scroll-padding-top:1px;"
         "scroll-padding:10px;scroll-padding-right:14px;"
@@ -3111,6 +3130,17 @@
           && scroll_interaction_layout.scroll_container_count == 1
           && scroll_interaction_layout.scroll_snap_candidate_count == 1
           && !scroll_interaction_layout.scroll_metadata_truncated);
+    /* Descendant boxes precede the body. A per-frame query skips them,
+       yet root style resolution still sees the body's declaration. */
+    CHECK(scroll_interaction_layout.root_scroll_start > 0
+          && scroll_interaction_layout.root_scroll_start
+             < scroll_interaction_layout.node_box_count
+          && scroll_interaction_layout.node_boxes[
+                 scroll_interaction_layout.root_scroll_start].node
+             == document_body_node(&scroll_interaction_document));
+    CHECK(layout_root_scrollbar_width(&scroll_interaction_layout,
+                                      &scroll_interaction_sheet)
+          == LAYOUT_SCROLLBAR_NONE);
     CHECK(scroll_interaction_layout.scroll_containers[0].padding_top == 20
           && scroll_interaction_layout.scroll_containers[0].padding_right
              == 14

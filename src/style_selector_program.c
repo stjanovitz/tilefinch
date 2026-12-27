@@ -290,7 +290,7 @@ static bool compile_attribute_name_character(unsigned char value)
    (and the rest of the compound) to the string matcher. Only the exact
    forms whose decoding is the identity are compiled: an escape-free
    lowercase name, an optional operator, and an escape-free value with no
-   case flag, so the compiled comparison equals attribute_matches(). */
+   case flag (the matcher knows the names that need none), so the compiled comparison equals attribute_matches(). */
 static size_t style_selector_compile_attribute(StyleSelectorBuilder *builder,
                                                const char *text, size_t length)
 {
@@ -422,6 +422,11 @@ static size_t style_selector_compile_pseudo(StyleSelectorBuilder *builder,
     switch (kind) {
     case STYLE_PSEUDO_NOT:
     case STYLE_PSEUDO_IS:
+    case STYLE_PSEUDO_SLOT:
+    case STYLE_PSEUDO_PART:
+    case STYLE_PSEUDO_STATE:
+    case STYLE_PSEUDO_LANG:
+    case STYLE_PSEUDO_DIR:
     case STYLE_PSEUDO_HAS:
     case STYLE_PSEUDO_NTH_CHILD:
     case STYLE_PSEUDO_NTH_TYPE:

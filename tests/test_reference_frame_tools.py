@@ -2,22 +2,92 @@
 
 from __future__ import annotations
 
+import io
 import json
+import runpy
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
 BENCHMARKS = ROOT / "benchmarks"
 sys.path.insert(0, str(BENCHMARKS))
 
-from reference_frame import raster_format, write_png_rgb  # noqa: E402
+from reference_frame import PNG_SIGNATURE, raster_format, read_png_bytes, write_png_rgb  # noqa: E402
 
 
 class ReferenceFrameToolsTest(unittest.TestCase):
+    @staticmethod
+    def png(raw: bytes, width: int, height: int, color: int) -> bytes:
+        def chunk(kind, data):
+            return (struct.pack(">I", len(data)) + kind + data
+                    + struct.pack(">I", zlib.crc32(kind + data)))
+
+        return (PNG_SIGNATURE
+                + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, color, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+    def test_rgb_filters_and_repeat_rows(self) -> None:
+        def frame(raw):
+            return self.png(raw, 2, len(raw) // 7, 2)
+
+        # Up on row zero, Sub with wraparound, repeated Up rows, a nonzero
+        # Up delta, Average, Paeth, then None.
+        raw = bytes([
+            2, 0, 0, 0, 0, 0, 0,
+            1, 250, 10, 50, 10, 20, 30,
+            2, 0, 0, 0, 0, 0, 0,
+            2, 0, 0, 0, 0, 0, 0,
+            2, 10, 5, 1, 1, 1, 1,
+            3, 1, 2, 3, 4, 5, 6,
+            4, 6, 1, 250, 1, 2, 3,
+            0, 3, 1, 4, 1, 5, 9,
+        ])
+        rgb = (bytes(6) + bytes([250, 10, 50, 4, 30, 80]) * 3
+               + bytes([4, 15, 51, 5, 31, 81, 3, 9, 28, 8, 25, 60,
+                        9, 10, 22, 10, 27, 63, 3, 1, 4, 1, 5, 9]))
+        self.assertEqual(read_png_bytes(frame(raw)), (2, 8, rgb))
+        with self.assertRaisesRegex(ValueError, "unknown PNG row filter"):
+            read_png_bytes(frame(raw + bytes([5]) + bytes(6)))
+        with self.assertRaisesRegex(ValueError, "corrupt PNG chunk"):
+            read_png_bytes(frame(raw)[:-1] + b"\0")
+
+    def test_repeat_rows_keep_source_channels_before_alpha_composition(self) -> None:
+        for color, pixel, expected in (
+            (0, [42], [42, 42, 42]), (4, [17, 0], [255, 255, 255]),
+            (6, [255, 0, 127, 128], [255, 127, 191]),
+        ):
+            with self.subTest(color=color):
+                raw = bytes([1, *pixel, 2, *bytes(len(pixel)), 4, *bytes(len(pixel))])
+                self.assertEqual(read_png_bytes(self.png(raw, 1, 3, color)),
+                                 (1, 3, bytes(expected) * 3))
+
+    def test_normalization_verifies_exact_pixels_before_replacing_output(self) -> None:
+        tool = BENCHMARKS / "normalize-reference-frame.py"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, output = root / "source.png", root / "normalized.png"
+            write_png_rgb(source, 1, 1, b"abc")
+            output.write_bytes(b"prior evidence")
+            argv = [str(tool), str(source), str(output), "--width", "1", "--height", "1", "--force"]
+
+            def corrupt(path, width, height, pixels):
+                write_png_rgb(path, width, height, b"xyz")
+
+            with mock.patch("reference_frame.write_png_rgb", side_effect=corrupt), \
+                    mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "stderr", io.StringIO()), \
+                    self.assertRaises(SystemExit) as exit_status:
+                runpy.run_path(str(tool), run_name="__main__")
+            self.assertEqual(exit_status.exception.code, 2)
+            self.assertEqual(output.read_bytes(), b"prior evidence")
+            self.assertEqual(set(root.iterdir()), {source, output})
+
     def run_tool(self, name: str, *arguments: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [sys.executable, str(BENCHMARKS / name), *arguments],

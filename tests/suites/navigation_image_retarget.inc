@@ -436,11 +436,23 @@ static bool retarget_apply_generation(NavigationSession *navigation,
               cache, &navigation->page.layout, left, top, right, bottom);
 }
 
-/* A retarget step changes surfaces, not pixels: its generation damages no
-   tile and keeps the fixed header's raster, even right after a relayout that
-   damaged the whole page. It once reused that relayout's rectangle, so each
-   retargeted image re-rasterized every visible tile and rebuilt the fixed
-   layer. */
+/* Whether two frames differ only within rows top..bottom and columns
+   left..right. */
+static bool retarget_frames_differ_within(const uint16_t *a, const uint16_t *b,
+                                          int left, int top, int right,
+                                          int bottom)
+{
+    for (int i = 0; i < 480 * 272; i++) {
+        int x = i % 480, y = i / 480;
+        if (a[i] != b[i] && (x < left || x >= right || y < top || y >= bottom))
+            return false;
+    }
+    return true;
+}
+
+/* A retarget step damages only the picture whose averaged pixels look better
+   than the ones painted, not the rest of the page, and keeps the fixed
+   header's raster, even right after a relayout that damaged everything. */
 static bool test_retarget_generation_keeps_tiles_and_fixed_layer(void)
 {
     char *data_url = retarget_png_data_url(400, 200, 0);
@@ -452,7 +464,7 @@ static bool test_retarget_generation_keeps_tiles_and_fixed_layer(void)
         html, html_capacity,
         "<!doctype html><title>Retarget damage</title>"
         "<meta name=viewport content=\"width=device-width\">"
-        "<style>html,body{margin:0}img{display:block;width:96px}"
+        "<style>html,body{margin:0}img{display:block;width:100px}"
         "#bar{position:fixed;top:0;left:0;width:480px;height:24px;"
         "background:#246;box-shadow:0 2px 6px #000}"
         "#long{height:2000px}#grow{height:120px}</style>"
@@ -508,7 +520,11 @@ static bool test_retarget_generation_keeps_tiles_and_fixed_layer(void)
          && navigation_image_retarget_pending(&navigation); steps++) {
         bool changed = navigation_run_image_retarget_work(&navigation);
         if (changed && navigation.relayout_damage_right
-                > navigation.relayout_damage_left) stale_rect = true;
+                > navigation.relayout_damage_left
+            && (navigation.relayout_damage_right > 100
+                || navigation.relayout_damage_bottom
+                       - navigation.relayout_damage_top != 50))
+            stale_rect = true;
         if (!retarget_apply_generation(&navigation, &cache, &applied)
             || !tile_cache_render_frame(&cache, 0, 480, 272, NULL)) {
             relaid = false;
@@ -516,27 +532,153 @@ static bool test_retarget_generation_keeps_tiles_and_fixed_layer(void)
         }
     }
     const ImageResource *a = relaid ? retarget_image(&navigation, "a") : NULL;
-    bool reduced = a != NULL && a->width == 96
+    bool reduced = a != NULL && a->width == 100
         && navigation.incremental_relayouts == generations + 2u;
-    bool kept = relaid && !stale_rect
-        && cache.invalidations == invalidations
-        && cache.rasterized == rasterized
+    const LayoutNodeBox *first = a == NULL ? NULL
+        : layout_box_for_node(&navigation.page.layout, a->node);
+    /* The source's 50px squares alternate between 40 and 200; an edge falls
+       inside a pixel of the reduced row, which averages both. */
+    bool averaged = false;
+    for (int x = 0; reduced && a->pixels != NULL && x < 100; x++) {
+        unsigned char blue = a->pixels[x * 4 + 2];
+        averaged |= blue > 60 && blue < 180;
+    }
+    bool kept = relaid && !stale_rect && first != NULL && averaged
         && cache.fixed_cache_builds == fixed_builds
-        && memcmp(frame, before, sizeof(before)) == 0;
+        && retarget_frames_differ_within(frame, before, 0, first->y, 100,
+                                         first->y + 100);
     if (!relaid || !reduced || !kept)
         fprintf(stderr, "retarget damage: relaid=%d reduced=%d steps=%zu "
                 "generations +%zu stale=%d invalidations %zu->%zu "
-                "rasterized %zu->%zu fixed builds %zu->%zu same=%d\n",
+                "rasterized %zu->%zu fixed builds %zu->%zu averaged=%d\n",
                 relaid, reduced, steps,
                 navigation.incremental_relayouts - generations, stale_rect,
                 invalidations, cached ? cache.invalidations : 0,
                 rasterized, cached ? cache.rasterized : 0,
                 fixed_builds, cached ? cache.fixed_cache_builds : 0,
-                memcmp(frame, before, sizeof(before)) == 0);
+                averaged);
     if (cached) tile_cache_destroy(&cache);
     if (installed) navigation_destroy(&navigation);
     free(html);
     bool clean = budget.current == 0;
     if (installed) clean = budget_uninstall_lexbor(&budget) && clean;
     return relaid && reduced && kept && clean;
+}
+
+/* A picture much wider than the screen that covers a box of its own height is
+   decoded with all its rows, not cut to the screen's width, which would leave
+   the box a third of them. */
+static bool test_wide_picture_covers_its_box_sharply(void)
+{
+    char *wide = retarget_png_data_url(1600, 64, 0);
+    size_t capacity = wide == NULL ? 0 : strlen(wide) + 64;
+    char *html = capacity == 0 ? NULL : malloc(capacity);
+    int written = html == NULL ? -1 : snprintf(html, capacity,
+        "<!doctype html><img id=wide src=\"%s\">", wide);
+    free(wide);
+    Budget budget;
+    budget_init(&budget, 24 * MIB);
+    PocDocument document = {0};
+    Stylesheet stylesheet = {0};
+    ImageResources images = {0};
+    bool installed = budget_install_lexbor(&budget);
+    bool ready = installed && written > 0 && (size_t) written < capacity
+        && document_parse(&document, &budget, html, (size_t) written, 17)
+        && stylesheet_build(&stylesheet, &budget, &document, 480);
+    ImagePriorityTarget target = {
+        .node = ready ? test_find_id(
+            lxb_dom_interface_node(document.html), "wide") : NULL,
+        .display_width = 480, .display_height = 64,
+        .kind = IMAGE_PRIORITY_KIND_DOCUMENT
+    };
+    ready = ready && target.node != NULL
+        && images_load_external_priority_targets(
+            &document, &stylesheet, &images, &target, 1, &budget,
+            "https://retarget.test/", "https://retarget.test/", NULL, 4,
+            512 * 1024, 256 * 1024, 4 * MIB, 1000, NULL, NULL);
+    const ImageResource *image = ready
+        ? images_find_node(&images, target.node) : NULL;
+    bool sharp = image != NULL && image->width == 1600 && image->height == 64;
+    if (!sharp) fprintf(stderr, "covering picture: %dx%d\n",
+                        image == NULL ? 0 : image->width,
+                        image == NULL ? 0 : image->height);
+    images_destroy(&images);
+    stylesheet_destroy(&stylesheet);
+    document_destroy(&document);
+    free(html);
+    bool clean = budget.current == 0;
+    if (installed) clean = budget_uninstall_lexbor(&budget) && clean;
+    return sharp && clean;
+}
+
+/* A page with more pictures than its limit loads the rest as the reader
+   reaches them, including those that show alternative text or nothing and so
+   have no size, and backgrounds. */
+static bool test_late_pictures_load_past_the_limit(void)
+{
+    enum { EARLY = 6 };
+    char *html = malloc(256 * 1024);
+    size_t used = 0;
+    bool built = html != NULL;
+    if (built)
+        used = (size_t) snprintf(html, 1024,
+            "<!doctype html><meta name=viewport content=\"width=device-width\">"
+            "<style>body{margin:0}p{height:1500px}div{height:40px}</style>");
+    for (int i = 0; built && i < EARLY + 3; i++) {
+        char *url = retarget_png_data_url(100 + i, 50, 0);
+        int length = url == NULL ? -1 : snprintf(html + used,
+            256 * 1024 - used,
+            i == EARLY + 2
+                ? "%s<div id=i%d style=\"%sbackground:url(%s)\"></div>"
+                : "%s<img id=i%d %s src=\"%s\">",
+            i == EARLY ? "<p></p>" : "", i,
+            i == EARLY ? "alt='A picture'" : "", url);
+        free(url);
+        built = length > 0 && (size_t) length < 256 * 1024 - used - 128;
+        if (built) used += (size_t) length;
+    }
+    if (built) used += (size_t) snprintf(html + used, 128,
+                                         "<script>var ready</script>");
+    Budget budget;
+    budget_init(&budget, 24 * MIB);
+    bool installed = budget_install_lexbor(&budget);
+    static NavigationSession navigation;
+    memset(&navigation, 0, sizeof(navigation));
+    BrowserSession browser = {0};
+    bool session = installed && browser_session_init(&browser, &budget,
+                                                     64 * 1024);
+    bool ready = built && session && navigation_init(&navigation, &budget, 4);
+    if (ready) {
+        navigation_attach_browser_session(&navigation, &browser);
+        navigation_enable_scripts(&navigation, 4u * MIB, 1000);
+        navigation_enable_external_resources(
+            &navigation, 2, 32 * 1024, 16 * 1024,
+            4, 512 * 1024, 256 * 1024, 4 * MIB, 1000);
+        ready = navigation_commit_html(
+            &navigation, navigation_begin(&navigation),
+            "https://retarget.test/late", html, used, 480, NULL, NULL, true);
+    }
+    if (ready) retarget_pump(&navigation);
+    if (!ready) fprintf(stderr, "late pictures: built=%d bytes=%zu \"%s\"\n",
+                        built, used, navigation.last_error);
+    bool pass = ready && navigation_set_scroll(&navigation, 1400);
+    if (pass) retarget_pump(&navigation);
+    static const char *const late[] = {"i6", "i7"};
+    const ImageResources *images = &navigation.page.images;
+    bool shown = pass;
+    for (size_t i = 0; shown && i < sizeof(late) / sizeof(*late); i++)
+        shown = image_resource_available(retarget_image(&navigation, late[i]));
+    shown = shown && images->stats.backgrounds_loaded == 1u;
+    if (pass && !shown)
+        fprintf(stderr, "late pictures did not load: held=%zu attempted=%zu "
+                "backgrounds=%zu\n", images->count,
+                (size_t) images->stats.attempted,
+                (size_t) images->stats.backgrounds_loaded);
+    pass = shown;
+    if (session) navigation_destroy(&navigation);
+    if (session) browser_session_destroy(&browser);
+    free(html);
+    bool clean = budget.current == 0;
+    if (installed) clean = budget_uninstall_lexbor(&budget) && clean;
+    return pass && clean;
 }

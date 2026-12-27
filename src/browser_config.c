@@ -97,7 +97,7 @@ void browser_config_init(BrowserConfig *config,
             .maximum_stylesheets = 16,
             .maximum_stylesheet_bytes = 2u * MIB,
             .maximum_stylesheet_file_bytes = 512u * KIB,
-            .maximum_font_attempts = 8,
+            .maximum_font_attempts = 24,
             .maximum_font_bytes = 256u * KIB,
             /* A useful variable subset may exceed 96 KiB. Repartition the
                unchanged 256 KiB total; this does not enlarge page storage. */

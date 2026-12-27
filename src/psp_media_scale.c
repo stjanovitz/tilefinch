@@ -21,7 +21,6 @@ static inline uint32_t psp_media_scale_565_portable(uint32_t pixel)
  * macro is the wrong gate here and the architecture macro is the right one.
  */
 #if defined(_MIPS_ARCH_ALLEGREX)
-#define PSP_MEDIA_SCALE_BITFIELD_OPS 1
 /*
  * Allegrex assembles the r2 bitfield ops, so the three colour fields are one
  * ext each and the assembly is two ins. psp-gcc will not choose those

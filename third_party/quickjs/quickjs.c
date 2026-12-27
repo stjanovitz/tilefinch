@@ -407,6 +407,7 @@ struct JSRuntime {
     /* Tilefinch: called with 1 before and 0 after JS_RunGC's collection. */
     void (*gc_hook)(void *opaque, int begin);
     void *gc_hook_opaque;
+    JSGCWeakTrace *gc_weak_trace;
     /* Tilefinch: chooses the next automatic-collection threshold after a
        collection the allocation trigger ran (JS_SetGCPacingHook). */
     JSGCPacingFunc *gc_pacing_hook;
@@ -713,6 +714,11 @@ struct JSContext {
     JSShape *mapped_arguments_shape;  /* shape for mapped arguments objects */
     JSShape *regexp_shape;  /* shape for regexp objects */
     JSShape *regexp_result_shape;  /* shape for regexp result objects */
+    /* The last successful match, for the legacy RegExp statics: enough to
+       run it again when a script reads one (js_regexp_get_legacy). */
+    JSValue regexp_last_input;
+    JSValue regexp_last_bytecode;
+    int regexp_last_index;
     /* shapes of new closures, built on first use (see js_closure_shape) */
     JSShape *closure_shape[JS_CLOSURE_SHAPE_COUNT];
     struct JSClosureMetadataCache *closure_metadata;
@@ -758,6 +764,9 @@ struct JSContext {
     /* JS_PlanInterfaceSnapshot(): this realm will be snapshotted, so its
        browser closures bind globals apart from author closures already */
     uint8_t snap_planned;
+    /* Tilefinch: share the compile poll cadence across inner functions.
+       This byte occupies alignment padding before the following pointer. */
+    uint8_t scope_poll_count;
     /* Transient pass-2/pass-3 resolve state owned on the stack of
        js_create_function() so JSFunctionDef carries none while queued. */
     struct JSFuncResolveState *func_resolve_state;
@@ -3968,6 +3977,8 @@ void JS_FreeContext(JSContext *ctx)
     js_free_shape_null(ctx->rt, ctx->mapped_arguments_shape);
     js_free_shape_null(ctx->rt, ctx->regexp_shape);
     js_free_shape_null(ctx->rt, ctx->regexp_result_shape);
+    JS_FreeValue(ctx, ctx->regexp_last_input);
+    JS_FreeValue(ctx, ctx->regexp_last_bytecode);
 
     if (ctx->closure_metadata) {
         for (i = 0; i < JS_CLOSURE_METADATA_SLOTS; i++) {
@@ -8407,6 +8418,7 @@ static void gc_scan(JSRuntime *rt)
     struct list_head *el;
     JSGCObjectHeader *p;
     int rounds = 0;
+    int host_rounds = 0;
 
     /* keep the objects with a refcount > 0 and their children. A live
        WeakMap's value is kept only once its key is: each round scans the
@@ -8425,13 +8437,20 @@ static void gc_scan(JSRuntime *rt)
             if (rt->gc_weak_indexed)
                 gc_scan_weak_key(rt, p);
         }
-        if (rt->gc_weak_indexed)
-            break;
         el = el->prev; /* the last scanned object: new ones follow it */
-        if (!gc_scan_weak_values(rt, FALSE))
+        if (!rt->gc_weak_indexed && gc_scan_weak_values(rt, FALSE)) {
+            if (++rounds == GC_WEAK_VALUE_ROUNDS)
+                gc_build_weak_index(rt);
+        } else if (rt->gc_weak_trace) {
+            /* A host edge can expose another WeakMap key and vice versa.
+               The last pass must conservatively keep unresolved edges. */
+            int last = ++host_rounds == GC_WEAK_VALUE_ROUNDS;
+            rt->gc_weak_trace(rt->gc_hook_opaque, gc_scan_incref_child, last);
+            if (last || el->next == &rt->gc_obj_list)
+                rt->gc_weak_trace = NULL;
+        } else {
             break;
-        if (++rounds == GC_WEAK_VALUE_ROUNDS)
-            gc_build_weak_index(rt);
+        }
         el = el->next;
     }
     /* the remaining deferred values belong to dead keys */
@@ -23282,6 +23301,25 @@ static void tf_census_function_enter(JSContext *ctx, JSFunctionBytecode *b)
 #define TF_CENSUS_FUNCTION(ctx, b) ((void)0)
 #endif
 
+static JSValue js_read_spare_function(JSContext *ctx, JSFunctionBytecode *b,
+                                      uint32_t index);
+
+/* OP_fclosure: a closure of the constant at `index`. */
+static inline JSValue js_nested_closure(JSContext *ctx, JSFunctionBytecode *b,
+                                        uint32_t index, JSVarRef **var_refs,
+                                        JSStackFrame *sf)
+{
+    JSValue function;
+    if (unlikely(JS_VALUE_GET_TAG(b->cpool[index]) == JS_TAG_CATCH_OFFSET)) {
+        function = js_read_spare_function(ctx, b, index);
+        if (JS_IsException(function))
+            return function;
+    } else {
+        function = JS_DupValue(ctx, b->cpool[index]);
+    }
+    return js_closure(ctx, function, var_refs, sf, FALSE);
+}
+
 /* argv[] is modified if (flags & JS_CALL_FLAG_COPY_ARGV) = 0. */
 #if SHORT_OPCODES && !defined(CONFIG_TILEFINCH_OP_COUNTS)
 /* Try the exact (x >>> n) | (x << (32 - n)) body. Fractional distances
@@ -23563,7 +23601,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             *sp++ = JS_DupValue(ctx, b->cpool[*pc++]);
             BREAK;
         CASE(OP_fclosure8):
-            *sp++ = js_closure(ctx, JS_DupValue(ctx, b->cpool[*pc++]), var_refs, sf, FALSE);
+            *sp++ = js_nested_closure(ctx, b, *pc++, var_refs, sf);
             if (unlikely(JS_IsException(sp[-1])))
                 goto exception;
             BREAK;
@@ -23815,9 +23853,9 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 
         CASE(OP_fclosure):
             {
-                JSValue bfunc = JS_DupValue(ctx, b->cpool[get_u32(pc)]);
+                uint32_t index = get_u32(pc);
                 pc += 4;
-                *sp++ = js_closure(ctx, bfunc, var_refs, sf, FALSE);
+                *sp++ = js_nested_closure(ctx, b, index, var_refs, sf);
                 if (unlikely(JS_IsException(sp[-1])))
                     goto exception;
             }
@@ -41385,6 +41423,15 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
         case OP_scope_delete_var:
         case OP_scope_get_ref:
         case OP_scope_put_var_init:
+            /* Name resolution can walk many enclosing scopes per use.
+               Parsing has finished; there are no more token polls here.
+               Stop before transferring the current instruction's atoms. */
+            if (unlikely(++ctx->scope_poll_count == 0) &&
+                ctx->rt->interrupt_handler &&
+                ctx->rt->interrupt_handler(ctx->rt, ctx->rt->interrupt_opaque)) {
+                JS_ThrowInterrupted(ctx);
+                goto fail;
+            }
             var_name = get_u32(bc_buf + pos + 1);
             scope = get_u16(bc_buf + pos + 5);
             s->preparse_resolving = s->preparsed && pos >= s->preparse_names_pos;
@@ -49881,6 +49928,7 @@ typedef enum BCTagEnum {
     BC_TAG_DATE,
     BC_TAG_OBJECT_VALUE,
     BC_TAG_OBJECT_REFERENCE,
+    BC_TAG_SPARE_FUNCTION, /* Tilefinch: a function after its size */
 } BCTagEnum;
 
 /* Version 6 preserves nested debug-source spans across cache round trips. */
@@ -49933,6 +49981,7 @@ static const char * const bc_tag_str[] = {
     "Date",
     "ObjectValue",
     "ObjectReference",
+    "SpareFunction",
 };
 #endif
 
@@ -50272,6 +50321,41 @@ static BOOL js_function_locals_unused(const JSFunctionBytecode *b)
     return TRUE;
 }
 
+/* Tilefinch: whether only OP_fclosure reads the constant, a function without
+   debug information (which its parent shares with it). */
+static BOOL js_function_only_closed(const JSFunctionBytecode *b, uint32_t index)
+{
+    const uint8_t *code = b->byte_code_buf;
+    int pos, op;
+    BOOL closed = FALSE;
+    if (JS_VALUE_GET_TAG(b->cpool[index]) != JS_TAG_FUNCTION_BYTECODE ||
+        b->has_debug ||
+        ((JSFunctionBytecode *)JS_VALUE_GET_PTR(b->cpool[index]))->has_debug)
+        return FALSE;
+    for(pos = 0; pos < b->byte_code_len; pos += short_opcode_info(op).size) {
+        op = code[pos];
+        switch(short_opcode_info(op).fmt) {
+        case OP_FMT_const8:
+            if (code[pos + 1] != index)
+                break;
+            if (op != OP_fclosure8)
+                return FALSE;
+            closed = TRUE;
+            break;
+        case OP_FMT_const:
+            if (get_u32(code + pos + 1) != index)
+                break;
+            if (op != OP_fclosure)
+                return FALSE;
+            closed = TRUE;
+            break;
+        default:
+            break;
+        }
+    }
+    return closed;
+}
+
 static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
 {
     JSFunctionBytecode *b = JS_VALUE_GET_PTR(obj);
@@ -50407,8 +50491,20 @@ static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
 
     s->source_parent = b;
     for(i = 0; i < b->cpool_count; i++) {
+        size_t start = s->dbuf.size, size;
         if (JS_WriteObjectRec(s, b->cpool[i]))
             goto fail;
+        /* Read in place, a function can wait there until it is wanted:
+           put its size between the tag and the rest. */
+        if (s->pinned_atoms && !s->allow_reference &&
+            js_function_only_closed(b, i) && !dbuf_error(&s->dbuf)) {
+            size = s->dbuf.size - start - 1;
+            if (size > UINT32_MAX || dbuf_put_u32(&s->dbuf, 0))
+                goto fail;
+            memmove(s->dbuf.buf + start + 5, s->dbuf.buf + start + 1, size);
+            s->dbuf.buf[start] = BC_TAG_SPARE_FUNCTION;
+            put_u32(s->dbuf.buf + start + 1, is_be() ? bswap32(size) : size);
+        }
     }
     s->source_parent = parent;
     return 0;
@@ -52195,6 +52291,25 @@ static JSValue JS_ReadObjectRec(BCReaderState *s)
             goto invalid_tag;
         obj = JS_ReadFunctionTag(s);
         break;
+    case BC_TAG_SPARE_FUNCTION:
+        {
+            const uint8_t *start = s->ptr;
+            uint32_t size;
+            if (!s->allow_bytecode || !s->source_parent)
+                goto invalid_tag;
+            if (bc_get_u32(s, &size))
+                return JS_EXCEPTION;
+            if (!s->is_rom_data || s->idx_to_atom_count != 0) {
+                obj = JS_ReadFunctionTag(s);
+                break;
+            }
+            if (size > s->buf_end - s->ptr)
+                return JS_ThrowSyntaxError(ctx, "invalid function size");
+            s->ptr += size;
+            /* No constant has this tag: js_nested_closure() */
+            obj = JS_MKPTR(JS_TAG_CATCH_OFFSET, (void *)start);
+        }
+        break;
     case BC_TAG_MODULE:
         if (!s->allow_bytecode)
             goto invalid_tag;
@@ -52248,6 +52363,34 @@ static JSValue JS_ReadObjectRec(BCReaderState *s)
                                    tag, (unsigned int)(s->ptr - s->buf_start));
     }
     bc_read_trace(s, "}\n");
+    return obj;
+}
+
+/* Tilefinch: the function at `index` in the constant pool, for its first
+   closure read from where JS_ReadObjectRec() left it: nearly half of the
+   browser's functions are inside ones no page calls. */
+static __attribute__((noinline)) JSValue js_read_spare_function(
+    JSContext *ctx, JSFunctionBytecode *b, uint32_t index)
+{
+    BCReaderState ss, *s = &ss;
+    JSValue obj;
+    uint32_t size;
+
+    memset(s, 0, sizeof(*s));
+    s->ctx = ctx;
+    s->buf_start = s->ptr = JS_VALUE_GET_PTR(b->cpool[index]);
+    s->buf_end = s->ptr + 4;
+    if (bc_get_u32(s, &size))
+        return JS_EXCEPTION;
+    s->buf_end += size;
+    s->allow_bytecode = TRUE;
+    s->is_rom_data = TRUE;
+    s->platform_methods = b->trusted;
+    s->first_atom = JS_ATOM_END + ctx->rt->pinned_atom_count;
+    s->source_parent = b;
+    obj = JS_ReadFunctionTag(s);
+    if (!JS_IsException(obj))
+        b->cpool[index] = JS_DupValue(ctx, obj);
     return obj;
 }
 
@@ -61628,6 +61771,97 @@ static force_inline int js_regexp_set_lastIndex(JSContext *ctx, JSValueConst thi
     return 0;
 }
 
+/* Remember a successful match for the legacy statics: two references, no
+   copy and no allocation. A long input is not kept alive for them. */
+#define REGEXP_LEGACY_INPUT_MAX (16 * 1024)
+
+static force_inline void js_regexp_note_match(JSContext *ctx, JSRegExp *re,
+                                              JSString *str, int last_index)
+{
+    JSValue input = ctx->regexp_last_input;
+    JSValue bytecode = ctx->regexp_last_bytecode;
+
+    ctx->regexp_last_index = last_index;
+    if (JS_VALUE_GET_TAG(input) == JS_TAG_STRING
+    &&  JS_VALUE_GET_STRING(input) == str
+    &&  JS_VALUE_GET_STRING(bytecode) == re->bytecode)
+        return;
+    if (str->len > REGEXP_LEGACY_INPUT_MAX) {
+        ctx->regexp_last_input = JS_UNDEFINED;
+        ctx->regexp_last_bytecode = JS_UNDEFINED;
+    } else {
+        ctx->regexp_last_input =
+            JS_DupValue(ctx, JS_MKPTR(JS_TAG_STRING, str));
+        ctx->regexp_last_bytecode =
+            JS_DupValue(ctx, JS_MKPTR(JS_TAG_STRING, re->bytecode));
+    }
+    JS_FreeValue(ctx, input);
+    JS_FreeValue(ctx, bytecode);
+}
+
+enum {
+    /* 0 to 9: that capture */
+    REGEXP_LEGACY_LAST_PAREN = 10,
+    REGEXP_LEGACY_LEFT,
+    REGEXP_LEGACY_RIGHT,
+    REGEXP_LEGACY_INPUT,
+};
+
+/* The legacy static properties of RegExp (Annex B proposal). */
+static JSValue js_regexp_get_legacy(JSContext *ctx, JSValueConst this_val,
+                                    int magic)
+{
+    JSValue ret, input, bytecode;
+    JSString *str;
+    uint8_t **capture = NULL, *re_bytecode, *str_buf, **match;
+    int alloc_count, capture_count, shift, start, end, group;
+
+    if (JS_VALUE_GET_TAG(ctx->regexp_last_input) != JS_TAG_STRING)
+        return JS_AtomToString(ctx, JS_ATOM_empty_string);
+    input = JS_DupValue(ctx, ctx->regexp_last_input);
+    if (magic == REGEXP_LEGACY_INPUT)
+        return input;
+    bytecode = JS_DupValue(ctx, ctx->regexp_last_bytecode);
+    ret = JS_EXCEPTION;
+    str = JS_VALUE_GET_STRING(input);
+    re_bytecode = JS_VALUE_GET_STRING(bytecode)->u.str8;
+    alloc_count = lre_get_alloc_count(re_bytecode);
+    if (alloc_count > 0) {
+        capture = js_malloc_array(ctx, alloc_count, sizeof(capture[0]));
+        if (!capture)
+            goto done;
+    }
+    capture_count = lre_get_capture_count(re_bytecode);
+    shift = str->is_wide_char;
+    str_buf = str->u.str8;
+    start = end = 0;
+    if (lre_exec(capture, re_bytecode, str_buf, ctx->regexp_last_index,
+                 str->len, shift, ctx) == 1) {
+        group = magic == REGEXP_LEGACY_LAST_PAREN ? capture_count - 1
+            : magic < REGEXP_LEGACY_LAST_PAREN ? magic : 0;
+        if (group == 0 && magic == REGEXP_LEGACY_LAST_PAREN)
+            group = capture_count; /* no group to name */
+        match = &capture[2 * group];
+        if (group < capture_count && match[0] && match[1]) {
+            start = (match[0] - str_buf) >> shift;
+            end = (match[1] - str_buf) >> shift;
+        }
+        if (magic == REGEXP_LEGACY_LEFT) {
+            end = start;
+            start = 0;
+        } else if (magic == REGEXP_LEGACY_RIGHT) {
+            start = end;
+            end = str->len;
+        }
+    }
+    ret = js_sub_string(ctx, str, start, end);
+ done:
+    js_free(ctx, capture);
+    JS_FreeValue(ctx, bytecode);
+    JS_FreeValue(ctx, input);
+    return ret;
+}
+
 static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
                               int argc, JSValueConst *argv)
 {
@@ -61701,6 +61935,7 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
         int prop_flags;
         JSProperty props[4];
         
+        js_regexp_note_match(ctx, re, str, last_index);
         if (re_flags & (LRE_FLAG_GLOBAL | LRE_FLAG_STICKY)) {
             if (js_regexp_set_lastIndex(ctx, this_val,
                                         (capture[1] - str_buf) >> shift) < 0)
@@ -61927,6 +62162,7 @@ static JSValue js_regexp_replace(JSContext *ctx, JSValueConst this_val, JSValueC
         }
         start = (capture[0] - str_buf) >> shift;
         end = (capture[1] - str_buf) >> shift;
+        js_regexp_note_match(ctx, re, str, last_index);
         last_index = end;
         if (next_src_pos < start) {
             if (string_buffer_concat(b, str, next_src_pos, start))
@@ -62734,6 +62970,25 @@ done:
 
 static const JSCFunctionListEntry js_regexp_funcs[] = {
     JS_CFUNC_DEF("escape", 1, js_regexp_escape ),
+    JS_CGETSET_MAGIC_DEF("$1", js_regexp_get_legacy, NULL, 1 ),
+    JS_CGETSET_MAGIC_DEF("$2", js_regexp_get_legacy, NULL, 2 ),
+    JS_CGETSET_MAGIC_DEF("$3", js_regexp_get_legacy, NULL, 3 ),
+    JS_CGETSET_MAGIC_DEF("$4", js_regexp_get_legacy, NULL, 4 ),
+    JS_CGETSET_MAGIC_DEF("$5", js_regexp_get_legacy, NULL, 5 ),
+    JS_CGETSET_MAGIC_DEF("$6", js_regexp_get_legacy, NULL, 6 ),
+    JS_CGETSET_MAGIC_DEF("$7", js_regexp_get_legacy, NULL, 7 ),
+    JS_CGETSET_MAGIC_DEF("$8", js_regexp_get_legacy, NULL, 8 ),
+    JS_CGETSET_MAGIC_DEF("$9", js_regexp_get_legacy, NULL, 9 ),
+    JS_CGETSET_MAGIC_DEF("lastMatch", js_regexp_get_legacy, NULL, 0 ),
+    JS_CGETSET_MAGIC_DEF("$&", js_regexp_get_legacy, NULL, 0 ),
+    JS_CGETSET_MAGIC_DEF("lastParen", js_regexp_get_legacy, NULL, REGEXP_LEGACY_LAST_PAREN ),
+    JS_CGETSET_MAGIC_DEF("$+", js_regexp_get_legacy, NULL, REGEXP_LEGACY_LAST_PAREN ),
+    JS_CGETSET_MAGIC_DEF("leftContext", js_regexp_get_legacy, NULL, REGEXP_LEGACY_LEFT ),
+    JS_CGETSET_MAGIC_DEF("$`", js_regexp_get_legacy, NULL, REGEXP_LEGACY_LEFT ),
+    JS_CGETSET_MAGIC_DEF("rightContext", js_regexp_get_legacy, NULL, REGEXP_LEGACY_RIGHT ),
+    JS_CGETSET_MAGIC_DEF("$'", js_regexp_get_legacy, NULL, REGEXP_LEGACY_RIGHT ),
+    JS_CGETSET_MAGIC_DEF("input", js_regexp_get_legacy, NULL, REGEXP_LEGACY_INPUT ),
+    JS_CGETSET_MAGIC_DEF("$_", js_regexp_get_legacy, NULL, REGEXP_LEGACY_INPUT ),
     JS_CGETSET_DEF("[Symbol.species]", js_get_this, NULL ),
 };
 
@@ -75060,19 +75315,17 @@ void JS_FreeWeakTarget(JSRuntime *rt, JSValue target)
    it has an own property outside the host's `plain` ones. Private names
    don't count: the host's own slots use them. Allocates nothing, so a GC hook
    can ask. */
-int JS_WeakTargetCarriesState(JSRuntime *rt, JSValueConst target,
-                              const JSAtom *plain, int plain_count)
+static int weak_target_has_state(JSRuntime *rt, JSValueConst target,
+                                 const JSAtom *plain, int plain_count)
 {
     JSObject *p;
     JSShape *sh;
     JSShapeProperty *pr;
     int i, j;
 
-    if (JS_VALUE_GET_TAG(target) != JS_TAG_OBJECT ||
-        !js_weakref_is_live(target))
-        return FALSE;
     p = JS_VALUE_GET_OBJ(target);
-    if (p->weakref_count > 1)
+    /* A replacement wrapper would also undo preventExtensions. */
+    if (p->weakref_count > 1 || !p->extensible)
         return TRUE;
     sh = p->shape;
     pr = get_shape_prop(sh);
@@ -75094,6 +75347,30 @@ int JS_WeakTargetCarriesState(JSRuntime *rt, JSValueConst target,
 }
 
 TILEFINCH_SIZE_REGION_BEGIN
+
+int JS_WeakTargetCarriesState(JSRuntime *rt, JSValueConst target,
+                              const JSAtom *plain, int plain_count)
+{
+    return JS_IsObject(target) && js_weakref_is_live(target) &&
+        weak_target_has_state(rt, target, plain, plain_count);
+}
+
+void JS_TraceWeakEdges(JSRuntime *rt, JSGCWeakTrace *trace)
+{
+    rt->gc_weak_trace = trace;
+}
+
+int JS_GCPendingStatefulTarget(JSRuntime *rt, JSValueConst target,
+                               const JSAtom *plain, int plain_count)
+{
+    /* Only objects on tmp_obj_list have zero trial refs and mark set.
+       A weak reference to an already freed object has mark clear; never
+       inspect its former shape. */
+    if (!JS_IsObject(target)) return FALSE;
+    JSObject *p = JS_VALUE_GET_OBJ(target);
+    return js_rc(p)->mark && !js_rc(p)->ref_count &&
+        weak_target_has_state(rt, target, plain, plain_count);
+}
 
 static const JSCFunctionListEntry js_weakref_proto_funcs[] = {
     JS_CFUNC_DEF("deref", 0, js_weakref_deref ),

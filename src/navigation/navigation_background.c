@@ -177,7 +177,8 @@ static TILEFINCH_OUT_OF_LINE bool navigation_fallback_web_fonts(NavigationSessio
     uint8_t icon_families = 0;
     if (session->web_font_mode == WEB_FONTS_SMART) {
         for (size_t i = 0; i < session->page.layout.count; i++) {
-            const DrawCommand *command = &session->page.layout.commands[i];
+            const DrawCommand *command = layout_drawn_command(
+                &session->page.layout, &session->page.layout.commands[i]);
             if (command->type != DRAW_TEXT || command->text == NULL
                 || command->text_length > 4) continue;
             FontFamily family = draw_command_font_family(command);
@@ -236,13 +237,10 @@ static TILEFINCH_OUT_OF_LINE bool navigation_fallback_web_fonts(NavigationSessio
     /* Equal advances do not imply equal glyph pixels. Both display lists
        borrow the same now-empty font set, so command equality cannot detect
        the old face. Invalidate every retained tile once on successful drop. */
-    session->relayout_damage_valid = true;
-    session->relayout_damage_left = session->relayout_damage_top = 0;
-    session->relayout_damage_right = session->page.layout.scroll_width > next.scroll_width
+    int width = session->page.layout.scroll_width > next.scroll_width
         ? session->page.layout.scroll_width : next.scroll_width;
-    if (session->relayout_damage_right < next.width) session->relayout_damage_right = next.width;
-    session->relayout_damage_bottom = session->page.layout.height > next.height
-        ? session->page.layout.height : next.height;
+    navigation_set_damage(session, 0, 0, width < next.width ? next.width : width,
+        session->page.layout.height > next.height ? session->page.layout.height : next.height);
     layout_destroy(&session->page.layout);
     session->page.layout = next;
     session->page.external_fonts.retained_encoded_bytes = 0;
@@ -254,7 +252,7 @@ static TILEFINCH_OUT_OF_LINE bool navigation_fallback_web_fonts(NavigationSessio
             else if (face->loaded)
                 session->page.external_fonts.retained_encoded_bytes += face->data_length;
         }
-    session->incremental_relayouts++;
+    navigation_publish_layout(session);
     session->performance.fast_relayouts++;
     uint64_t elapsed = navigation_record_layout_slices(session, started, &next);
     session->performance.layout_us += elapsed;
@@ -299,12 +297,8 @@ static size_t navigation_layout_generation(const NavigationSession *session)
    damaged, and the fixed layer stays when its images prove unchanged. */
 static void navigation_publish_undamaged_generation(NavigationSession *session)
 {
-    session->relayout_damage_valid = false;
-    session->relayout_damage_left = 0;
-    session->relayout_damage_top = 0;
-    session->relayout_damage_right = 0;
-    session->relayout_damage_bottom = 0;
-    session->incremental_relayouts++;
+    navigation_set_damage(session, 0, 0, 0, 0);
+    navigation_publish_layout(session);
     session->fixed_paint_relayout_generation = session->incremental_relayouts;
 }
 
@@ -396,25 +390,45 @@ static NavigationResourceWork navigation_next_image(
     return navigation_viewport_images_due(session) ? RESOURCE_VIEWPORT : RESOURCE_NONE;
 }
 
+/* Whether images near the reader are still loading or not yet shown. */
+static bool navigation_near_images_settling(const NavigationSession *session)
+{
+    const NavigationPage *page = &session->page;
+    if (page->visual_image_publication_pending
+        || page->visual_batch_targets != NULL
+        || page->deferred_image_job != NULL) return true;
+    if (fetch_scheduler_held(page->resource_scheduler)) return false;
+    NavigationResourceWork next = navigation_next_image(session, false);
+    if (next == RESOURCE_NONE) return false;
+    return !(next == RESOURCE_DEFERRED_IMAGE
+             && navigation_deferred_images_only_far(session));
+}
+
+bool navigation_load_event_waits(const NavigationSession *session)
+{
+    const NavigationPage *page = &session->page;
+    if ((!page->stylesheet_events_swept && session->external_resources_enabled)
+        || navigation_near_images_settling(session)) return true;
+    for (size_t i = 0; i < page->frame_count; i++) {
+        const NavigationFrame *frame = page->frames[i];
+        if (!frame->retired && !frame->loaded
+            && (frame->fetch_pending
+                || (frame->local && frame->request != NULL))) return true;
+    }
+    return false;
+}
+
 bool navigation_image_retarget_resources_settling(
     const NavigationSession *session)
 {
     if (!session || !session->page.loaded) return false;
     const NavigationPage *page = &session->page;
-    if (page->static_layout_retry_pending
+    return page->static_layout_retry_pending
         || navigation_web_font_fallback_pending(session)
         || page->web_font_publication_pending
-        || page->visual_image_publication_pending
-        || page->visual_batch_targets != NULL
-        || page->deferred_image_job != NULL)
-        return true;
-    if (fetch_scheduler_held(page->resource_scheduler)) return false;
-    if (fonts_external_loader_pending(&page->external_font_loader))
-        return true;
-    NavigationResourceWork next = navigation_next_image(session, false);
-    if (next == RESOURCE_NONE) return false;
-    return !(next == RESOURCE_DEFERRED_IMAGE
-             && navigation_deferred_images_only_far(session));
+        || (!fetch_scheduler_held(page->resource_scheduler)
+            && fonts_external_loader_pending(&page->external_font_loader))
+        || navigation_near_images_settling(session);
 }
 
 bool navigation_background_resources_pending(
@@ -477,10 +491,36 @@ bool navigation_prepare_near_vector_images(NavigationSession *session)
     return true;
 }
 
+/* The tiles that show a surface just enlarged, or averaged down, were painted
+   from worse pixels: they are the generation's damage. */
+static void navigation_damage_retargeted_image(NavigationSession *session)
+{
+    const NavigationPage *page = &session->page;
+    const unsigned char *pixels = page->images.retarget.repaint;
+    int left = INT_MAX, top = INT_MAX, right = INT_MIN, bottom = INT_MIN;
+    for (size_t i = 0; pixels != NULL && i < page->layout.count; i++) {
+        const DrawCommand *command = &page->layout.commands[i];
+        if (command->type != DRAW_IMAGE || command->image == NULL
+            || command->image->pixels != pixels
+            || command->width <= 0 || command->height <= 0
+            || command->x > INT_MAX - command->width
+            || command->y > INT_MAX - command->height) continue;
+        if (command->x < left) left = command->x;
+        if (command->y < top) top = command->y;
+        if (command->x + command->width > right)
+            right = command->x + command->width;
+        if (command->y + command->height > bottom)
+            bottom = command->y + command->height;
+    }
+    if (right <= left || bottom <= top) return;
+    navigation_set_damage(session, left, top, right, bottom);
+    navigation_owe_damage(session);
+}
+
 /* One bounded display-retarget step once the page's image loading is done.
    A changed surface publishes an empty-damage layout generation, so the
    render shell drops scaled and decoded copies keyed by the old surface
-   while every painted tile stays valid. */
+   while painted tiles stay valid, but for those that would look better. */
 bool navigation_run_image_retarget_work(NavigationSession *session)
 {
     if (!navigation_image_retarget_pending(session)) return false;
@@ -498,6 +538,7 @@ bool navigation_run_image_retarget_work(NavigationSession *session)
     switch (step) {
     case IMAGE_RETARGET_CHANGED:
         navigation_publish_retargeted_images(session);
+        navigation_damage_retargeted_image(session);
         images_retarget_plan_rebase(&page->images,
             session->incremental_relayouts + session->performance.fast_relayouts
                 + session->performance.full_relayouts);
@@ -534,7 +575,7 @@ bool navigation_store_pending_script_bytecode(NavigationSession *session)
                                               &session->page.script_result))
         return true;
     for (size_t i = 0; i < session->page.frame_count; i++) {
-        NavigationFrame *frame = &session->page.frames[i];
+        NavigationFrame *frame = session->page.frames[i];
         if (navigation_store_one_pending_bytecode(frame->runtime,
                                                   &frame->script_result))
             return true;
@@ -549,11 +590,9 @@ bool navigation_script_bytecode_pending(const NavigationSession *session)
         return true;
     for (size_t i = 0; i < session->page.frame_count; i++)
         if (script_runtime_pending_bytecode_count(
-                session->page.frames[i].runtime) != 0) return true;
+                session->page.frames[i]->runtime) != 0) return true;
     return false;
 }
-
-static void navigation_deferred_images_finish(NavigationSession *session);
 
 size_t navigation_cancel_network_work(
     NavigationSession *session, const char *reason)
@@ -565,21 +604,9 @@ size_t navigation_cancel_network_work(
         session->page.runtime, reason);
     for (size_t i = 0; i < session->page.frame_count; i++) {
         cancelled += script_runtime_cancel_network(
-            session->page.frames[i].runtime, reason);
+            session->page.frames[i]->runtime, reason);
     }
-    NavigationPage *page = &session->page;
-    /* Consume the cancelled request, not the whole font plan. Its source
-       was charged at admission; untried faces retain their original deadline. */
-    if (page->external_font_loader.request_id) {
-        fetch_scheduler_release_request(page->resource_scheduler,
-            &page->external_font_loader.request_id, reason);
-        page->external_fonts.failed++;
-    }
-    navigation_release_image_job(page, IMAGE_JOB_RETIRE);
-    (void) fetch_scheduler_release_parked(page->resource_scheduler, true);
-    navigation_deferred_images_finish(session);
-    navigation_destroy_linked_video_preview(session, &session->page);
-    session->page.linked_video_preview_attempts = LINKED_VIDEO_PREVIEW_ATTEMPTS;
+    navigation_end_page_jobs(session, &session->page, PAGE_JOBS_STOP, reason);
     return cancelled;
 }
 
@@ -593,33 +620,66 @@ size_t navigation_hold_network_work(
         session->page.runtime);
     for (size_t i = 0; i < session->page.frame_count; i++) {
         stopped += script_runtime_requeue_dynamic_scripts(
-            session->page.frames[i].runtime);
+            session->page.frames[i]->runtime);
     }
     stopped += navigation_cancel_network_work(session, reason);
     fetch_scheduler_domain_set_held(session->page.fetch_domain, true);
     return stopped;
 }
 
+/* Batches with no new picture publish nothing, but their failures still owe
+   the page its error events. */
+static void navigation_queue_image_failures(NavigationPage *page)
+{
+    if (page->runtime != NULL && page->images.failure_count != 0)
+        script_runtime_set_images(page->runtime, &page->images);
+}
+
+/* The job may end while one of its decoded images is still waiting for
+   the queue's shared relayout. Consume that debt exactly once. */
+static void navigation_flush_deferred_batch(NavigationPage *page, const char *reason)
+{
+    navigation_queue_image_failures(page);
+    if (!page->deferred_image_publication_age) return;
+    page->deferred_image_publication_age = 0;
+    page->visual_image_publication_pending = true;
+    (void) reason;
+    NAVIGATION_VISUAL_REASON(reason);
+}
+
+/* Stop leaves a readable page. Retirement may be disposing an old page
+   after a swap: use only its own scheduler and never publish into the new one. */
+void navigation_end_page_jobs(NavigationSession *session, NavigationPage *page,
+                              NavigationPageJobEnd mode, const char *reason)
+{
+    if (mode == PAGE_JOBS_RETIRE) {
+        fonts_external_loader_cancel(&page->external_font_loader,
+            page->resource_scheduler, &page->external_fonts);
+        budget_free(session->budget, page->visual_batch_targets);
+        page->visual_batch_targets = NULL;
+        page->visual_batch_count = 0;
+    } else if (page->external_font_loader.request_id) {
+        /* Preserve untried faces and the original deadline. */
+        fetch_scheduler_release_request(page->resource_scheduler,
+            &page->external_font_loader.request_id, reason);
+        page->external_fonts.failed++;
+    }
+    navigation_release_image_job(page, IMAGE_JOB_RETIRE);
+    navigation_destroy_linked_video_preview(session, page);
+    if (mode == PAGE_JOBS_STOP) {
+        page->linked_video_preview_attempts = LINKED_VIDEO_PREVIEW_ATTEMPTS;
+        (void) fetch_scheduler_release_parked(page->resource_scheduler, true);
+        navigation_flush_deferred_batch(page, "finish");
+    }
+    navigation_clear_image_targets(session->budget, page);
+}
+
 static void navigation_deferred_images_finish(NavigationSession *session)
 {
     if (session == NULL) return;
-    /* A batch held for its queue's shared flow (see
-       navigation_publish_deferred_images) still gets it. */
-    if (session->page.deferred_image_publication_age != 0) {
-        session->page.visual_image_publication_pending = true;
-        NAVIGATION_VISUAL_REASON("finish");
-    }
+    navigation_flush_deferred_batch(&session->page, "finish");
     navigation_release_image_job(&session->page, IMAGE_JOB_FINISHED);
-    session->page.deferred_image_publication_age = 0;
-    budget_free(session->budget, session->page.deferred_image_targets);
-    session->page.deferred_image_targets = NULL;
-    session->page.deferred_image_count = 0;
-    session->page.deferred_image_cursor = 0;
-    session->page.deferred_image_rank_scroll_y = 0;
-    session->page.deferred_image_rank_valid = false;
-    session->page.deferred_images_from_viewport = false;
-    session->page.deferred_images_replan = false;
-    session->page.image_continuation_pending = false;
+    navigation_clear_image_targets(session->budget, &session->page);
 }
 
 static void navigation_deferred_image_failed(
@@ -851,8 +911,9 @@ bool navigation_image_target_visible(
             &session->page.stylesheet, session->fonts, ancestors[--count],
             &style, &next);
         if (next.display == DISPLAY_NONE || next.hidden
-            || (painted_only && (next.opacity == 0
-                || next.content_visibility == STYLE_CONTENT_VISIBILITY_HIDDEN))) return false;
+            || (painted_only && next.opacity == 0)
+            || ((painted_only || count != 0)
+                && computed_style_skips_content(&next))) return false;
         style = next;
     }
     return !painted_only || !style.visibility_hidden;
@@ -916,10 +977,15 @@ static void navigation_rank_deferred_images(NavigationSession *session, int scro
         if (visible) {
             distance = navigation_deferred_image_distance(session, &presentation,
                 scroll_y, &target->display_width, &target->display_height);
-            /* Unknown inline geometry remains admissible for eager images.
-               Explicit lazy images wait for positive viewport evidence. */
+            /* Once scripts stop the page can no longer warm the next
+               screen. Admit that band behind visible images, never an
+               unknown distance or a speculative eviction. */
             if (navigation_attribute_equals(target->node, "loading", "lazy")) {
-                if (distance != 0) distance = UINT64_MAX;
+                if (distance != 0 && (page->runtime != NULL
+                    || !page->script_stop.reason
+                    || page->deferred_images_from_viewport
+                    || distance > (uint64_t) session->viewport.css_height))
+                    distance = UINT64_MAX;
             } else if (distance == UINT64_MAX) distance--;
         }
         distances[i - start] = distance;
@@ -979,6 +1045,27 @@ static const ImageResource *navigation_paint_document_image(
     return slot == NULL || *slot == 0 ? NULL : &images->items[*slot - 1u];
 }
 
+/* Only an exact, newly appended layer may fill a reserved inline sprite.
+   Its visual target borrows the same stylesheet source as the original
+   layer. A table move preserves indices, not ImageResource pointers. */
+static const ImageResource *navigation_paint_background(
+    const LayoutDocument *layout, const ImageResources *images,
+    const DrawCommand *command)
+{
+    for (size_t i = 0; i < layout->visual_priority_count; i++) {
+        const ImagePriorityTarget *target = &layout->visual_priority_targets[i];
+        if (target->kind != IMAGE_PRIORITY_KIND_BACKGROUND
+            || target->pseudo != PSEUDO_NONE
+            || (const char *) target->node != command->text) continue;
+        const ImageResource *image = images_find_background_source(
+            images, target->node, target->source, PSEUDO_NONE);
+        return image != NULL && image->source_hash != 0
+            && image >= images->items + layout->image_resource_count
+            ? image : NULL;
+    }
+    return NULL;
+}
+
 static bool navigation_publish_fixed_image_paint(NavigationSession *session)
 {
     NavigationPage *page = &session->page;
@@ -1025,6 +1112,9 @@ static bool navigation_publish_fixed_image_paint(NavigationSession *session)
     struct { int64_t l, t, r, b; } blur_rects[64];
     size_t blur_count = 0;
     bool blur_overflow = false;
+    /* Match every new background in this existing command pass, avoiding
+       another scan of the whole page per icon. No binding until all pass. */
+    uint8_t covered[(IMAGE_TRACKED_NODE_LIMIT + 7u) / 8u] = {0};
     for (size_t i = 0; i < layout->count; i++) {
         const DrawCommand *command = &layout->commands[i];
         unsigned blur = draw_command_backdrop_blur(command);
@@ -1042,12 +1132,26 @@ static bool navigation_publish_fixed_image_paint(NavigationSession *session)
             }
         }
         if (command->type == DRAW_IMAGE && command->image == NULL
+            && (command->font_family & LAYOUT_IMAGE_SLOT_BACKGROUND) != 0) {
+            const ImageResource *next =
+                navigation_paint_background(layout, images, command);
+            if (next == NULL) continue;
+            if (command->image_fit != LAYOUT_IMAGE_FIT_SPRITE
+                || !image_resource_available(next)
+                || image_resource_intrinsic_width(next) <= 0
+                || image_resource_intrinsic_width(next)
+                    != image_resource_intrinsic_height(next))
+                return NAVIGATION_FIXED_REFUSED("background-geometry");
+            size_t index = (size_t) (next - images->items);
+            covered[index / 8u] |= (uint8_t) (1u << (index % 8u));
+        }
+        if (command->type == DRAW_IMAGE && command->image == NULL
             && (command->font_family & LAYOUT_IMAGE_SLOT_RATIO) != 0) {
             lxb_dom_node_t *node = (lxb_dom_node_t *) command->text;
             const ImageResource *next = navigation_paint_document_image(
                 slots, images, node);
             if (image_resource_available(next)
-                && !layout_ratio_image_matches(node, next))
+                && !layout_ratio_image_matches(&page->stylesheet, node, next))
                 return NAVIGATION_FIXED_REFUSED("ratio-size");
         }
     }
@@ -1056,9 +1160,13 @@ static bool navigation_publish_fixed_image_paint(NavigationSession *session)
        navigation_rebind_appended_images before reaching this publication. */
     for (size_t i = layout->image_resource_count; i < page->images.count; i++) {
         const ImageResource *image = &page->images.items[i];
-        if (image->is_background || image->is_canvas)
-            return NAVIGATION_FIXED_REFUSED(image->is_background
-                ? "background" : "canvas");
+        if (image->is_background) {
+            if (blur_count != 0 || blur_overflow
+                || !(covered[i / 8u] & (1u << (i % 8u))))
+                return NAVIGATION_FIXED_REFUSED("background");
+            continue;
+        }
+        if (image->is_canvas) return NAVIGATION_FIXED_REFUSED("canvas");
         if (image->is_mask && (image->pseudo != PSEUDO_NONE
             || image != images_find_mask_node(&page->images, image->node)))
             return NAVIGATION_FIXED_REFUSED("mask");
@@ -1126,8 +1234,12 @@ static bool navigation_publish_fixed_image_paint(NavigationSession *session)
         }
         if (command->type != DRAW_IMAGE || command->text == NULL) continue;
         bool mask_slot = (command->font_family & LAYOUT_IMAGE_SLOT_MASK) != 0;
-        if (!mask_slot && command->text_length != 0) continue;
-        const ImageResource *next = mask_slot
+        bool background =
+            (command->font_family & LAYOUT_IMAGE_SLOT_BACKGROUND) != 0;
+        if (!mask_slot && !background && command->text_length != 0) continue;
+        const ImageResource *next = background
+            ? navigation_paint_background(layout, images, command)
+            : mask_slot
             ? images_find_mask_node(&page->images, (lxb_dom_node_t *) command->text)
             : navigation_paint_document_image(
                 slots, images, (lxb_dom_node_t *) command->text);
@@ -1147,11 +1259,18 @@ static bool navigation_publish_fixed_image_paint(NavigationSession *session)
                intrinsic dimensions only affect paint, never this box. */
             (void) layout_bind_fixed_mask_image(&page->stylesheet, command, next);
         } else command->image = available ? next : NULL;
+        if (background && available) {
+            command->text = NULL;
+            command->font_family &= (uint8_t) ~LAYOUT_IMAGE_SLOT_BACKGROUND;
+        }
         if (!available) unresolved = true;
     }
     for (size_t i = 0; i < layout->visual_priority_count; i++) {
         const ImagePriorityTarget *target = &layout->visual_priority_targets[i];
-        const ImageResource *image = target->kind == IMAGE_PRIORITY_KIND_MASK
+        const ImageResource *image = target->kind == IMAGE_PRIORITY_KIND_BACKGROUND
+            ? images_find_background_source(&page->images, target->node,
+                target->source, target->pseudo)
+            : target->kind == IMAGE_PRIORITY_KIND_MASK
             ? images_find_mask_source(&page->images, target->node,
                 target->source, target->pseudo)
             : target->kind == IMAGE_PRIORITY_KIND_DOCUMENT
@@ -1175,14 +1294,10 @@ static bool navigation_publish_fixed_image_paint(NavigationSession *session)
         right = right > INT_MAX - alt_margin ? INT_MAX : right + alt_margin;
         bottom = bottom > INT_MAX - alt_margin ? INT_MAX : bottom + alt_margin;
     }
-    session->relayout_damage_valid = right > left && bottom > top;
-    session->relayout_damage_left = session->relayout_damage_valid ? left : 0;
-    session->relayout_damage_top = session->relayout_damage_valid ? top : 0;
-    session->relayout_damage_right = session->relayout_damage_valid ? right : 0;
-    session->relayout_damage_bottom = session->relayout_damage_valid ? bottom : 0;
+    navigation_set_damage(session, left, top, right, bottom);
     session->canvas_paint_damage_pending = true;
     layout->image_resource_count = page->images.count;
-    session->incremental_relayouts++;
+    navigation_publish_layout(session);
     /* Publish availability to DOM image consumers too. This queues load
        tasks for a later runtime turn; it must not invoke onload in the
        middle of the retained-paint transaction. */
@@ -1378,12 +1493,7 @@ static void navigation_replan_retired_document_images(
         }
     }
     navigation_release_image_job(page, IMAGE_JOB_FINISHED);
-    budget_free(session->budget, page->deferred_image_targets);
-    page->deferred_image_targets = NULL;
-    page->deferred_image_count = 0;
-    page->deferred_image_cursor = 0;
-    page->deferred_image_rank_valid = false;
-    page->deferred_images_from_viewport = false;
+    navigation_clear_image_targets(session->budget, page);
     if (count == 0) {
         budget_free(session->budget, targets);
         navigation_deferred_images_finish(session);
@@ -1464,11 +1574,7 @@ static bool navigation_run_deferred_image(NavigationSession *session)
         }
         if (page->deferred_image_rank_valid
             && page->deferred_image_cursor >= page->deferred_image_eligible_end) {
-            if (page->deferred_image_publication_age != 0) {
-                page->deferred_image_publication_age = 0;
-                page->visual_image_publication_pending = true;
-                NAVIGATION_VISUAL_REASON("eligible-end");
-            }
+            navigation_flush_deferred_batch(page, "eligible-end");
             page->image_continuation_pending = false;
             return true;
         }
@@ -1485,16 +1591,10 @@ static bool navigation_run_deferred_image(NavigationSession *session)
            prefix does not crowd an offscreen thumbnail out while a large
            document still cannot turn the retry rule into extra successes.
            The loader also clamps this value to the view's attempt limit. */
-        size_t maximum_attempts = session->maximum_images;
-        if (page->images.stats.failed <= SIZE_MAX - maximum_attempts) {
-            maximum_attempts += page->images.stats.failed;
-        } else {
-            maximum_attempts = SIZE_MAX;
-        }
         const ExternalImageStats *stats = &page->images.stats;
-        size_t spent = stats->attempted
-            - (stats->count_exempt <= stats->attempted
-               ? stats->count_exempt : stats->attempted);
+        size_t maximum_attempts = image_attempt_window(
+            session->budget, session->maximum_images, stats->failed);
+        size_t spent = image_attempts_spent(stats);
         /* Past a spent count, the queue a commit planned would only start
            refused batches, each with its retry, while the looks at the
            reader's position it holds back wait. Nearest first, its head
@@ -1510,8 +1610,10 @@ static bool navigation_run_deferred_image(NavigationSession *session)
         }
         /* The reader's position bounds this queue, and what is on screen of
            a spent plan, not the image count. */
-        if ((page->deferred_images_from_viewport || spent_plan)
-            && spent + 2u > maximum_attempts) maximum_attempts = spent + 2u;
+        if (page->deferred_images_from_viewport || spent_plan) {
+            size_t pair = image_attempt_window(session->budget, spent, 2);
+            if (pair > maximum_attempts) maximum_attempts = pair;
+        }
         size_t batch_count = 1u;
         uint64_t near_distance = (uint64_t) session->viewport.css_height * 2u;
         uint64_t current_distance = navigation_deferred_image_distance(
@@ -1843,14 +1945,12 @@ static void navigation_admit_viewport_images(NavigationSession *session)
     size_t queued = page->deferred_image_targets == NULL ? 0
         : page->deferred_image_count - page->deferred_image_cursor;
     bool more = false, queue_reached = false;
-    if (reveal)
+    if (!fallbacks_only)
         navigation_queue_revealed_visuals(session, band_top, band_bottom, &more);
-    /* The boxes, and once fallbacks may be taken, the <img>s with no source
-       of their own that have no box, only an empty place on their line (an
-       inline fragment, 0 high), where the fallback would show. */
+    /* The boxes, and the <img>s that have none, only a place on their line
+       (an inline fragment): an empty one, or their alternative text. */
     size_t boxes = page->layout.node_box_count;
-    size_t fragments = page->noscript_ready
-        ? layout_inline_fragment_count(&page->layout) : 0;
+    size_t fragments = layout_inline_fragment_count(&page->layout);
     for (size_t i = 0; i < boxes + fragments; i++) {
         LayoutNodeBox place;
         const LayoutNodeBox *box = &place;
@@ -1862,9 +1962,8 @@ static void navigation_admit_viewport_images(NavigationSession *session)
             if (!document_node_is_tag(fragment->node, LXB_TAG_IMG)
                 || layout_inline_fragment_first(&page->layout, fragment->node)
                        != fragment
-                || layout_box_for_node(&page->layout, fragment->node) != NULL
-                || !image_noscript_fallback_shown(&page->stylesheet,
-                                                  fragment->node)) continue;
+                || layout_box_for_node(&page->layout, fragment->node) != NULL)
+                continue;
             memset(&place, 0, sizeof(place));
             place.node = fragment->node;
             place.x = fragment->x;
@@ -1890,10 +1989,8 @@ static void navigation_admit_viewport_images(NavigationSession *session)
         bool fallback = placeholder || (document_image
             && image_noscript_fallback_shown(&page->stylesheet, box->node));
         if (fallback ? !page->noscript_ready : fallbacks_only) continue;
-        /* A revealed <img> with no size of its own has no height until it
-           loads. */
-        if ((box->width <= 0 || box->height <= 0)
-            && !((reveal || fallback) && document_image)) continue;
+        /* An <img> the page gives no size has none until it loads. */
+        if ((box->width <= 0 || box->height <= 0) && !document_image) continue;
         if ((!document_image && !placeholder
              && !document_node_is_tag(box->node, LXB_TAG_SVG))
             || images_find_node(&page->images, box->node) != NULL
@@ -1964,9 +2061,6 @@ static void navigation_admit_viewport_images(NavigationSession *session)
         };
     }
     const ExternalImageStats *stats = &page->images.stats;
-    size_t spent = stats->attempted
-        - (stats->count_exempt <= stats->attempted
-           ? stats->count_exempt : stats->attempted);
     size_t room = page->images.count < IMAGE_TRACKED_NODE_LIMIT
         ? IMAGE_TRACKED_NODE_LIMIT - page->images.count : 0;
     size_t wanted = inline_count + documents;
@@ -1990,7 +2084,8 @@ static void navigation_admit_viewport_images(NavigationSession *session)
             &page->document, &page->stylesheet, &page->images, inline_svgs,
             inline_count, session->budget, page->resource_base_url,
             page->document_url, page->referrer_policy,
-            spent + inline_count, session->maximum_image_bytes,
+            image_attempt_window(session->budget, image_attempts_spent(stats),
+                                 inline_count), session->maximum_image_bytes,
             session->maximum_image_file_bytes,
             session->maximum_decoded_image_bytes,
             session->resource_timeout_ms, page->resource_scheduler,
@@ -2070,6 +2165,14 @@ bool navigation_image_publication_allowed(const NavigationSession *session)
         || session->page.layout.layout_work_units <= session->maximum_publication_work_units);
 }
 
+/* Requests that ended, with a picture or with a recorded failure. */
+static size_t navigation_settled_images(const ImageResources *images)
+{
+    const ExternalImageStats *stats = &images->stats;
+    return stats->loaded + stats->duplicate + stats->failed
+        + stats->unsupported;
+}
+
 /* Loads the backgrounds and masks a look queued
    (navigation_queue_revealed_visuals) and publishes what arrived. */
 static NavigationBackgroundWorkOutcome navigation_load_visual_batch(
@@ -2081,6 +2184,7 @@ static NavigationBackgroundWorkOutcome navigation_load_visual_batch(
     page->visual_batch_targets = NULL;
     page->visual_batch_count = 0;
     size_t loaded_before = page->images.stats.loaded;
+    size_t settled_before = navigation_settled_images(&page->images);
     uintptr_t image_base = (uintptr_t) page->images.items;
     size_t image_count = page->images.count;
     ImageLayoutBoxes image_scale;
@@ -2089,13 +2193,21 @@ static NavigationBackgroundWorkOutcome navigation_load_visual_batch(
         &page->document, &page->stylesheet, &page->images, targets,
         count, session->budget, page->resource_base_url,
         page->document_url, page->referrer_policy,
-        session->maximum_images, session->maximum_image_bytes,
-        session->maximum_image_file_bytes,
+        image_attempt_window(session->budget,
+                             image_attempts_spent(&page->images.stats), count),
+        session->maximum_image_bytes, session->maximum_image_file_bytes,
         session->maximum_decoded_image_bytes,
         session->resource_timeout_ms, page->resource_scheduler,
         session->browser_session);
     navigation_return_image_boxes(session, &image_scale);
     budget_free(session->budget, targets);
+    /* Limits refused the whole batch: another look now would find and refuse
+       it again, so the next one waits for the reader to move. */
+    if (loaded && page->images.count == image_count
+        && navigation_settled_images(&page->images) == settled_before) {
+        page->viewport_images_pending = false;
+        page->image_reveal_look = false;
+    }
     navigation_rebind_appended_images(session, image_base, image_count);
     session->images = &page->images;
     navigation_ensure_layout_reuse(session);
@@ -2130,6 +2242,8 @@ static NavigationBackgroundWorkOutcome navigation_web_font_turn(NavigationSessio
     NavigationBackgroundWorkOutcome outcome = NAVIGATION_BACKGROUND_WORK_SUCCESS;
     size_t faces_loaded = 0;
     size_t failures_before = session->page.external_fonts.failed;
+    uint64_t shown_faces = web_font_set_shown_faces(
+        stylesheet_web_font_set(&session->page.stylesheet));
     uint64_t started = navigation_now_us();
     bool held = fetch_scheduler_held(session->page.resource_scheduler);
     /* Coalesce back-to-back ready/cached font faces within a short slice so
@@ -2186,6 +2300,9 @@ static NavigationBackgroundWorkOutcome navigation_web_font_turn(NavigationSessio
     session->performance.font_resource_us += elapsed;
     if (faces_loaded != 0) {
         session->performance.background_fonts_loaded += faces_loaded;
+        /* The publication relayout below shows them. */
+        web_font_set_show_faces(stylesheet_owned_web_font_set(&session->page.stylesheet),
+                                shown_faces);
         if (!session->page.web_font_publication_pending) {
             session->page.web_font_publication_pending = true;
             session->page.web_font_publication_started_us = navigation_now_us();

@@ -484,7 +484,7 @@
   /* A canvas larger than the PSP surface keeps its layout: a viewport and
      scissor given in canvas units (as three.js does) are scaled to the
      clamped drawing buffer instead of overrunning it and losing the
-     context. */
+     context, and pixels are read where the page drew them. */
   const largeShader = (type, source) => {
     const shader = largeContext.createShader(type);
     largeContext.shaderSource(shader, source);
@@ -514,17 +514,24 @@
   largeContext.drawArrays(largeContext.TRIANGLES, 0, 3);
   largeContext.finish();
   const scaledViewportDraws = !largeContext.isContextLost()
-    && largePixel(0, 0) > 240 && largePixel(361, 271) > 240;
+    && largePixel(0, 0) > 240 && largePixel(639, 479) > 240;
   largeContext.enable(largeContext.SCISSOR_TEST);
   largeContext.scissor(0, 0, 320, 480);
   largeContext.clear(largeContext.COLOR_BUFFER_BIT);
   largeContext.disable(largeContext.SCISSOR_TEST);
   largeContext.finish();
   const scaledScissorWorks = !largeContext.isContextLost()
-    && largePixel(178, 100) < 10 && largePixel(184, 100) > 240;
+    && largePixel(314, 176) < 10 && largePixel(326, 176) > 240;
   const viewportReadsBack = Array.from(
     largeContext.getParameter(largeContext.VIEWPORT)).join() === "0,0,480,272";
-  const largeCanvasScaled = scaledViewportDraws && scaledScissorWorks
+  const wholeCanvas = new Uint8Array(640 * 480 * 4);
+  largeContext.readPixels(0, 0, 640, 480, largeContext.RGBA,
+    largeContext.UNSIGNED_BYTE, wholeCanvas);
+  const wholeCanvasRead = large.width === 640 && large.height === 480
+    && wholeCanvas[(470 * 640 + 310) * 4 + 1] < 10
+    && wholeCanvas[(470 * 640 + 630) * 4 + 1] > 240;
+  const largeCanvasScaled = scaledViewportDraws && wholeCanvasRead
+    && scaledScissorWorks
     && viewportReadsBack && lostEvents === 0;
   largeContext._commands.push({
     kind:"draw", mode:0x7fffffff, first:0, count:0, index:null,

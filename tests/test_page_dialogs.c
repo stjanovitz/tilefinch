@@ -957,7 +957,7 @@ static int test_navigation_frames(void)
     CHECK(navigation->page.frame_count == 4u);
     size_t loaded = 0;
     for (size_t at = 0; at < navigation->page.frame_count; at++) {
-        NavigationFrame *frame = &navigation->page.frames[at];
+        NavigationFrame *frame = navigation->page.frames[at];
         if (!frame->loaded || frame->runtime == NULL) continue;
         loaded++;
         PageDialogPolicy policy;

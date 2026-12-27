@@ -35,9 +35,6 @@ typedef struct {
     /* Parses of the current text so far: the form is kept from the second
        on, so a sheet that is parsed once never pays for a cache. */
     uint16_t parses;
-    /* Whether a parse of the current text declared @keyframes: 0 not yet
-       recorded, 1 no, 2 yes (document_constructed_sheet_note_keyframes). */
-    uint8_t keyframes;
 } DocumentConstructedSheet;
 
 typedef struct {
@@ -45,8 +42,9 @@ typedef struct {
     lxb_dom_node_t *root;
     uint8_t count;
     /* Indices into the bounded shared sheet table, not sixteen pointers
-       duplicated for every component instance. */
-    uint8_t sheets[DOCUMENT_ADOPTED_SHEETS_PER_ROOT];
+       duplicated for every component instance. The document's own list is
+       in document_list instead (adopted_list_sheets). */
+    uint8_t sheets[DOCUMENT_ADOPTED_SHEETS_PER_SHADOW];
 } DocumentAdoptionList;
 
 _Static_assert(DOCUMENT_CONSTRUCTED_SHEET_LIMIT <= 256u,
@@ -55,8 +53,9 @@ _Static_assert(DOCUMENT_ADOPTION_ROOT_LIMIT <= 65536u,
                "sorted root indices must fit 16 bits");
 
 struct DocumentAdoptedSheets {
-    DocumentConstructedSheet sheets[DOCUMENT_CONSTRUCTED_SHEET_LIMIT];
-    size_t sheet_count;
+    DocumentConstructedSheet *sheets;
+    size_t sheet_count, sheet_capacity;
+    uint8_t document_list[DOCUMENT_ADOPTED_SHEETS_PER_ROOT];
     /* In the order each root's list was first set: the cascade order. */
     DocumentAdoptionList *lists;
     size_t list_count, list_capacity;
@@ -69,6 +68,13 @@ struct DocumentAdoptedSheets {
     /* Lists whose root is a shadow-root carrier (not the document). */
     size_t shadow_lists;
 };
+
+static uint8_t *adopted_list_sheets(const DocumentAdoptedSheets *registry,
+                                    const DocumentAdoptionList *list)
+{
+    return (uint8_t *) (list->root == NULL ? registry->document_list
+                                           : list->sheets);
+}
 
 static void adopted_cache_release(const PocDocument *document,
                                   DocumentAdoptedSheets *registry,
@@ -90,6 +96,25 @@ static DocumentAdoptedSheets *adopted_ensure(PocDocument *document)
         document->budget, 1, sizeof(*document->adopted_sheets));
     document_allocation_owner_leave(document, previous);
     return document->adopted_sheets;
+}
+
+static bool adopted_reserve_sheet(PocDocument *document,
+                                  DocumentAdoptedSheets *registry)
+{
+    if (registry->sheet_count < registry->sheet_capacity) return true;
+    if (registry->sheet_count == DOCUMENT_CONSTRUCTED_SHEET_LIMIT) return false;
+    size_t capacity = registry->sheet_capacity == 0 ? 16u
+        : registry->sheet_capacity * 2u;
+    if (capacity > DOCUMENT_CONSTRUCTED_SHEET_LIMIT)
+        capacity = DOCUMENT_CONSTRUCTED_SHEET_LIMIT;
+    BudgetAllocationOwner previous = document_allocation_owner_enter(document);
+    DocumentConstructedSheet *sheets = budget_realloc(
+        document->budget, registry->sheets, capacity * sizeof(*sheets));
+    document_allocation_owner_leave(document, previous);
+    if (sheets == NULL) return false;
+    registry->sheets = sheets;
+    registry->sheet_capacity = capacity;
+    return true;
 }
 
 static bool adopted_reserve_list(PocDocument *document,
@@ -420,6 +445,53 @@ bool document_cssom_sheet_set_text(PocDocument *document, lxb_dom_node_t *node,
     return ok;
 }
 
+bool document_cssom_sheet_insert_text(PocDocument *document,
+                                      lxb_dom_node_t *node,
+                                      uint32_t revision, size_t tail,
+                                      const char *text, size_t length,
+                                      bool constructed, bool *active)
+{
+    if (active != NULL) *active = false;
+    if (document == NULL || document->budget == NULL || node == NULL
+        || document->html == NULL || text == NULL
+        || node->owner_document != &document->html->dom_document
+        || length > DOCUMENT_CONSTRUCTED_TEXT_LIMIT) return false;
+    DocumentCssomSheet *entry = cssom_find(node);
+    struct DocumentCssomSheets *registry = document->cssom_sheets;
+    if (entry == NULL || registry == NULL || !entry->active
+        || entry->revision != revision
+        || length + entry->length >= entry->capacity
+        || length > DOCUMENT_CONSTRUCTED_TEXT_LIMIT - entry->length
+        || registry->bytes > document->budget->limit
+        || length > document->budget->limit - registry->bytes) return false;
+    /* A lead byte starts one unit, a four-byte one two. */
+    char *at = entry->text + entry->length;
+    size_t units = 0;
+    while (units < tail && at > entry->text) {
+        unsigned char byte = (unsigned char) *--at;
+        if ((byte & 0xc0u) != 0x80u) units += byte >= 0xf0u ? 2u : 1u;
+    }
+    if (units != tail) return false;
+    if (constructed) {
+        /* Its parsed form goes, as when the whole text is set. */
+        BudgetAllocationOwner previous =
+            document_allocation_owner_enter(document);
+        bool noted = document_constructed_sheet_note_text(
+            document, node, entry->length + length, active);
+        document_allocation_owner_leave(document, previous);
+        if (!noted) return false;
+    } else if (active != NULL) {
+        *active = node_connected(node);
+    }
+    memmove(at + length, at,
+            (size_t) (entry->text + entry->length - at) + 1u);
+    memcpy(at, text, length);
+    entry->length += length;
+    registry->bytes += length;
+    entry->revision++;
+    return true;
+}
+
 void document_cssom_sheet_reset(const lxb_dom_node_t *node)
 {
     /* A style's sheet is its direct Text children only, so only the style
@@ -489,7 +561,7 @@ static bool list_active(const DocumentAdoptionList *list)
 static lxb_dom_node_t *list_sheet(const DocumentAdoptedSheets *registry,
                                  const DocumentAdoptionList *list, size_t at)
 {
-    return registry->sheets[list->sheets[at]].node;
+    return registry->sheets[adopted_list_sheets(registry, list)[at]].node;
 }
 
 static bool list_names(const DocumentAdoptedSheets *registry,
@@ -536,8 +608,11 @@ bool document_constructed_sheet_note_text(PocDocument *document,
     if (registry == NULL) return false;
     DocumentConstructedSheet *entry = adopted_sheet_find(registry, sheet);
     if (entry == NULL) {
-        if (registry->sheet_count == DOCUMENT_CONSTRUCTED_SHEET_LIMIT)
+        if (!adopted_reserve_sheet(document, registry)) {
+            if (registry->sheet_capacity == 0 && registry->list_capacity == 0)
+                document_adopted_sheets_destroy(document);
             return false;
+        }
         entry = &registry->sheets[registry->sheet_count++];
         *entry = (DocumentConstructedSheet) {.node = sheet};
     }
@@ -546,7 +621,6 @@ bool document_constructed_sheet_note_text(PocDocument *document,
     entry->text_bytes = text_bytes;
     entry->revision++;
     entry->parses = 0;
-    entry->keyframes = 0;
     /* The parsed form is of the old text. */
     adopted_cache_release(document, registry, entry);
     if (active != NULL) *active = sheet_active(registry, sheet);
@@ -588,7 +662,8 @@ static size_t adopted_release_list(DocumentAdoptedSheets *registry,
 {
     size_t count = 0;
     for (size_t i = 0; i < list->count; i++) {
-        DocumentConstructedSheet *entry = &registry->sheets[list->sheets[i]];
+        DocumentConstructedSheet *entry = &registry->sheets[
+            adopted_list_sheets(registry, list)[i]];
         if (entry->references == 0) continue;
         entry->references--;
         if (entry->references == 0 && released != NULL && count < capacity)
@@ -603,7 +678,9 @@ bool document_adoption_set(PocDocument *document, lxb_dom_node_t *root,
                            size_t *released_count)
 {
     if (released_count != NULL) *released_count = 0;
-    if (document == NULL || count > DOCUMENT_ADOPTED_SHEETS_PER_ROOT
+    if (document == NULL
+        || count > (root == NULL ? DOCUMENT_ADOPTED_SHEETS_PER_ROOT
+                                 : DOCUMENT_ADOPTED_SHEETS_PER_SHADOW)
         || (sheets == NULL && count != 0)) return false;
     DocumentAdoptedSheets *registry = count == 0
         ? document->adopted_sheets : adopted_ensure(document);
@@ -641,7 +718,8 @@ bool document_adoption_set(PocDocument *document, lxb_dom_node_t *root,
     DocumentAdoptionList *list = &registry->lists[index];
     list->count = (uint8_t) count;
     for (size_t i = 0; i < count; i++)
-        list->sheets[i] = (uint8_t) (adopted_sheet_find(registry, sheets[i]) - registry->sheets);
+        adopted_list_sheets(registry, list)[i] = (uint8_t)
+            (adopted_sheet_find(registry, sheets[i]) - registry->sheets);
     return true;
 }
 
@@ -719,7 +797,8 @@ uint64_t document_adopted_sheets_signature(const PocDocument *document)
         hash = document_adopted_tier_hash(hash, list->root, list->count);
         for (size_t j = 0; j < list->count; j++) {
             const DocumentConstructedSheet *entry =
-                &registry->sheets[list->sheets[j]];
+                &registry->sheets[
+                    adopted_list_sheets(registry, list)[j]];
             hash = document_adopted_tier_hash(
                 hash, entry->node, entry->revision);
         }
@@ -772,10 +851,10 @@ size_t document_adoptions_discard_subtree(PocDocument *document,
         if (!node_inside(entry->node, root)) continue;
         for (size_t l = registry->list_count; l > 0; l--) {
             DocumentAdoptionList *list = &registry->lists[l - 1u];
+            uint8_t *named = adopted_list_sheets(registry, list);
             size_t write = 0;
             for (size_t s = 0; s < list->count; s++) {
-                if (list->sheets[s] != i - 1u)
-                    list->sheets[write++] = list->sheets[s];
+                if (named[s] != i - 1u) named[write++] = named[s];
             }
             list->count = (uint8_t) write;
             if (write == 0) adopted_list_remove(registry, l - 1u);
@@ -791,10 +870,13 @@ size_t document_adoptions_discard_subtree(PocDocument *document,
         /* Removal swaps the final sheet slot into this one. Repoint every
            surviving list before the slot's previous index becomes invalid. */
         if (i - 1u != registry->sheet_count - 1u) {
-            for (size_t l = 0; l < registry->list_count; l++)
+            for (size_t l = 0; l < registry->list_count; l++) {
+                uint8_t *named = adopted_list_sheets(registry,
+                                                     &registry->lists[l]);
                 for (size_t s = 0; s < registry->lists[l].count; s++)
-                    if (registry->lists[l].sheets[s] == registry->sheet_count - 1u)
-                        registry->lists[l].sheets[s] = (uint8_t) (i - 1u);
+                    if (named[s] == registry->sheet_count - 1u)
+                        named[s] = (uint8_t) (i - 1u);
+            }
         }
         *entry = registry->sheets[--registry->sheet_count];
     }
@@ -898,26 +980,6 @@ bool document_constructed_sheet_note_parse(const PocDocument *document,
     return entry->parses > 1u;
 }
 
-void document_constructed_sheet_note_keyframes(const PocDocument *document,
-                                               const lxb_dom_node_t *sheet,
-                                               uint32_t revision,
-                                               bool keyframes)
-{
-    DocumentConstructedSheet *entry = document == NULL ? NULL
-        : adopted_sheet_find(document->adopted_sheets, sheet);
-    if (entry != NULL && entry->revision == revision)
-        entry->keyframes = keyframes ? 2u : 1u;
-}
-
-int document_constructed_sheet_keyframes(const PocDocument *document,
-                                         const lxb_dom_node_t *sheet)
-{
-    const DocumentConstructedSheet *entry = document == NULL ? NULL
-        : adopted_sheet_find(document->adopted_sheets, sheet);
-    return entry == NULL || entry->keyframes == 0 ? -1
-        : entry->keyframes == 2u;
-}
-
 bool document_constructed_sheet_revision(const PocDocument *document,
                                          const lxb_dom_node_t *sheet,
                                          uint32_t *revision)
@@ -940,6 +1002,7 @@ void document_adopted_sheets_destroy(PocDocument *document)
     for (size_t i = 0; i < document->adopted_sheets->sheet_count; i++)
         adopted_cache_release(document, document->adopted_sheets,
                               &document->adopted_sheets->sheets[i]);
+    budget_free(document->budget, document->adopted_sheets->sheets);
     budget_free(document->budget, document->adopted_sheets->lists);
     budget_free(document->budget, document->adopted_sheets);
     document->adopted_sheets = NULL;

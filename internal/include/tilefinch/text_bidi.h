@@ -7,14 +7,11 @@
 
 #include "tilefinch/budget.h"
 
-/* Paragraph analysis is deliberately smaller than the document limits. A
-   larger paragraph degrades to logical-order text instead of growing scratch
-   storage or monopolising the PSP browser thread. */
-#define TEXT_BIDI_PARAGRAPH_BYTE_LIMIT 8192u
-#define TEXT_BIDI_CODEPOINT_LIMIT 2048u
-#define TEXT_BIDI_RUN_LIMIT 256u
-/* One inline flow may cross explicit Unicode paragraph separators. */
-#define TEXT_BIDI_SEGMENT_LIMIT 32u
+/* Analysis memory follows the text and comes from the caller's Budget; these
+   bounds only stop runaway input. Unit indices fit uint16_t. */
+#define TEXT_BIDI_CODEPOINT_LIMIT 32768u
+#define TEXT_BIDI_PARAGRAPH_BYTE_LIMIT (4u * TEXT_BIDI_CODEPOINT_LIMIT)
+#define TEXT_BIDI_RUN_LIMIT 4096u
 
 typedef enum {
     TEXT_BIDI_BASE_AUTO_LTR = 0,
@@ -56,7 +53,10 @@ TextBidiParagraph *text_bidi_paragraph_create(
 void text_bidi_paragraph_destroy(TextBidiParagraph *paragraph);
 
 size_t text_bidi_paragraph_count(const TextBidiParagraph *paragraph);
+/* The base level of the first paragraph, and of the one that holds `unit`:
+   explicit separators divide the text into paragraphs of their own. */
 unsigned text_bidi_paragraph_level(const TextBidiParagraph *paragraph);
+unsigned text_bidi_level_at(const TextBidiParagraph *paragraph, size_t unit);
 const TextBidiUnit *text_bidi_paragraph_units(
     const TextBidiParagraph *paragraph);
 

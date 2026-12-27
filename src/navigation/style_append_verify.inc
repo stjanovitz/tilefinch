@@ -56,8 +56,8 @@ static uint64_t navigation_verify_layout_digest(const LayoutDocument *layout)
    a math-program tag (STYLE_LENGTH_PROGRAM_TAG + index into the sheet's
    interned programs) can sit; each must be 32 bits. Every other word is
    compared as bytes: a packed word can fall in the tag range by
-   coincidence (grid_columns with its column-gap bit and a column count
-   reads as "program <count>"), and the program at that index is an
+   coincidence (grid_columns with its column-gap bit alone reads as
+   "program 0"), and the program at that index is an
    unrelated one whose position the in-place path legitimately changed. */
 #define NAVIGATION_VERIFY_LENGTH(field)                                     \
     (offsetof(ComputedStyle, field)                                       \
@@ -82,7 +82,6 @@ static const size_t navigation_verify_length_fields[] = {
     NAVIGATION_VERIFY_LENGTH(border_radius),
     NAVIGATION_VERIFY_LENGTH(gap),
     NAVIGATION_VERIFY_LENGTH(row_gap),
-    NAVIGATION_VERIFY_LENGTH(grid_min_column_width),
     NAVIGATION_VERIFY_LENGTH(flex_basis),
     NAVIGATION_VERIFY_LENGTH(flex_basis_offset),
     NAVIGATION_VERIFY_LENGTH(width),
@@ -195,12 +194,23 @@ static uint64_t navigation_verify_style_digest(NavigationSession *session,
                 hash = navigation_verify_fold(
                     hash, &sheet->border_color_sets[colors - 1],
                     sizeof(sheet->border_color_sets[0]));
+            for (unsigned mark = 0; mark < STYLE_MARK_COUNT; mark++) {
+                const char *text = style_mark(sheet, style.marks_id, mark);
+                hash = navigation_verify_string(
+                    hash, text, text == NULL ? 0 : strlen(text));
+            }
+            bare.marks_id = 0;
             if (computed_style_paint_stack_id(&style) != 0) {
                 const StyleGradient *gradient =
                     stylesheet_background_gradient(sheet, &style);
-                if (gradient != NULL)
-                    hash = navigation_verify_fold(hash, gradient,
-                                                  sizeof(*gradient));
+                if (gradient != NULL) {
+                    StyleGradient shape = *gradient;
+                    shape.stops = NULL;
+                    hash = navigation_verify_fold(hash, &shape, sizeof(shape));
+                    hash = navigation_verify_fold(
+                        hash, gradient->stops,
+                        gradient->stop_count * sizeof(*gradient->stops));
+                }
                 size_t shadows = stylesheet_box_shadow_count(sheet, &style);
                 hash = navigation_verify_fold(hash, &shadows,
                                               sizeof(shadows));
@@ -215,24 +225,29 @@ static uint64_t navigation_verify_style_digest(NavigationSession *session,
                 hash = navigation_verify_fold(hash, &radius, sizeof(radius));
                 computed_style_set_paint_stack_id(&bare, 0);
             }
-            if (computed_style_grid_column_template_id(&style) != 0
-                || computed_style_grid_row_template_id(&style) != 0
-                || computed_style_grid_template_area_id(&style) != 0) {
+            uint16_t *tracks[] = {
+                &bare.grid_column_template, &bare.grid_row_template,
+                &bare.grid_auto_column_template, &bare.grid_auto_row_template
+            };
+            for (size_t k = 0; k < sizeof(tracks) / sizeof(tracks[0]); k++) {
+                if (*tracks[k] == 0) continue;
+                char text[512] = "";
+                ComputedStyle listed = style;
+                listed.grid_column_template = *tracks[k];
+                stylesheet_serialize_grid_template_tracks(
+                    sheet, &listed, false, text, sizeof(text));
+                hash = navigation_verify_fold(hash, &k, sizeof(k));
+                hash = navigation_verify_string(
+                    hash, text, strnlen(text, sizeof(text)));
+                *tracks[k] = 0;
+            }
+            if (computed_style_grid_template_area_id(&style) != 0) {
                 char text[512];
-                for (int rows = 0; rows < 2; rows++) {
-                    text[0] = 0;
-                    stylesheet_serialize_grid_template_tracks(
-                        sheet, &style, rows != 0, text, sizeof(text));
-                    hash = navigation_verify_string(
-                        hash, text, strnlen(text, sizeof(text)));
-                }
                 text[0] = 0;
                 stylesheet_serialize_grid_template_areas(sheet, &style, text,
                                                          sizeof(text));
                 hash = navigation_verify_string(
                     hash, text, strnlen(text, sizeof(text)));
-                computed_style_set_grid_column_template_id(&bare, 0);
-                computed_style_set_grid_row_template_id(&bare, 0);
                 computed_style_set_grid_template_area_id(&bare, 0);
             }
             hash = navigation_verify_math_lengths(hash, sheet, &bare);

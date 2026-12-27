@@ -1,11 +1,12 @@
-/* Selector syntax check for querySelector(), matches(), closest() and
-   CSS.supports(selector()): a recursive descent over the CSS tokens a
+/* Selector syntax check for style rules, querySelector(), matches(),
+   closest() and CSS.supports(selector()): a recursive descent over the CSS tokens a
    selector may contain, following the grammar of Selectors Level 4
    section 18. Names compare ASCII case-insensitively. Each step advances
    the cursor, and a ")" at nesting depth above zero ends the argument being
    parsed, so the whole check is one pass over the text. */
 #include "tilefinch/selector_syntax.h"
 
+#include <stdint.h>
 #include <string.h>
 
 typedef struct {
@@ -14,56 +15,42 @@ typedef struct {
     size_t at;
     unsigned depth;
     bool forgiving;
+    bool supports;
 } SelectorScan;
 
-/* Argument grammars of functional pseudos, as the last character of a
-   kind string: an empty kind takes no argument, a kind starting with "?"
-   may be written with or without one.
+/* The pseudo-classes and pseudo-elements there are, each after a space. One
+   that takes an argument says after a colon what kind, with a "?" when the
+   argument may be left out. The engine parses those after the "|" but does
+   nothing for them:
      s complex selector list      r relative selector list
      f :is()/:where() list        c compound selector
      C compound selector list     n An+B [of S]       a An+B
      i one identifier             p identifiers       l :lang() ranges
-     d integers */
-typedef struct {
-    const char *name;
-    const char *kind;
-} SelectorPseudo;
+     v an identifier or * */
+static const char selector_pseudo_classes[] =
+    " active any-link autofill checked current default defined dir:i disabled"
+    " empty enabled first-child first-of-type focus focus-visible"
+    " focus-within fullscreen has:r host:?c host-context:c hover"
+    " indeterminate in-range invalid is:f lang:l last-child last-of-type link"
+    " modal not:s nth-child:n nth-last-child:n nth-last-of-type:a"
+    " nth-of-type:a only-child only-of-type open optional out-of-range"
+    " picture-in-picture placeholder-shown popover-open read-only read-write"
+    " required root scope state:i target user-invalid user-valid valid visited"
+    " where:f -webkit-any:C -webkit-any-link -webkit-autofill"
+    " -webkit-full-screen | active-view-transition corner-present decrement"
+    " double-button end future horizontal increment interest-source"
+    " interest-target no-button past single-button start target-after"
+    " target-before target-current vertical window-inactive xr-overlay"
+    " -webkit-drag -webkit-full-page-media -webkit-full-screen-ancestor ";
 
-static const SelectorPseudo selector_pseudo_classes[] = {
-    { "active", "" }, { "any-link", "" }, { "autofill", "" },
-    { "buffering", "" }, { "checked", "" }, { "current", "?C" },
-    { "default", "" }, { "defined", "" }, { "dir", "i" },
-    { "disabled", "" }, { "empty", "" }, { "enabled", "" },
-    { "first-child", "" }, { "first-of-type", "" }, { "focus", "" },
-    { "focus-visible", "" }, { "focus-within", "" }, { "fullscreen", "" },
-    { "future", "" }, { "has", "r" }, { "heading", "?d" },
-    { "host", "?c" }, { "host-context", "c" }, { "hover", "" },
-    { "indeterminate", "" }, { "in-range", "" }, { "invalid", "" },
-    { "is", "f" }, { "lang", "l" }, { "last-child", "" },
-    { "last-of-type", "" }, { "link", "" }, { "local-link", "" },
-    { "modal", "" }, { "muted", "" }, { "not", "s" },
-    { "nth-child", "n" }, { "nth-col", "a" }, { "nth-last-child", "n" },
-    { "nth-last-col", "a" }, { "nth-last-of-type", "a" },
-    { "nth-of-type", "a" }, { "only-child", "" }, { "only-of-type", "" },
-    { "open", "" }, { "optional", "" }, { "out-of-range", "" },
-    { "past", "" }, { "paused", "" }, { "picture-in-picture", "" },
-    { "placeholder-shown", "" }, { "playing", "" }, { "popover-open", "" },
-    { "read-only", "" }, { "read-write", "" }, { "required", "" },
-    { "root", "" }, { "scope", "" }, { "seeking", "" }, { "stalled", "" },
-    { "state", "i" }, { "target", "" }, { "target-current", "" },
-    { "user-invalid", "" }, { "user-valid", "" }, { "valid", "" },
-    { "visited", "" }, { "volume-locked", "" }, { "where", "f" },
-    { "-webkit-any-link", "" }, { "-webkit-autofill", "" },
-    { "-webkit-full-screen", "" },
-};
-
-static const SelectorPseudo selector_pseudo_elements[] = {
-    { "after", "" }, { "backdrop", "" }, { "before", "" }, { "cue", "?s" },
-    { "cue-region", "?s" }, { "file-selector-button", "" },
-    { "first-letter", "" }, { "first-line", "" }, { "marker", "" },
-    { "part", "p" }, { "placeholder", "" }, { "selection", "" },
-    { "slotted", "c" },
-};
+static const char selector_pseudo_elements[] =
+    " after backdrop before file-selector-button first-letter first-line"
+    " marker part:p placeholder selection slotted:c | checkmark column cue:?s"
+    " details-content grammar-error highlight:i picker:i picker-icon"
+    " scroll-button:v scroll-marker scroll-marker-group search-text"
+    " spelling-error target-text view-transition view-transition-group:v"
+    " view-transition-group-children:v view-transition-image-pair:v"
+    " view-transition-new:v view-transition-old:v ";
 
 static int byte_at(const SelectorScan *scan, size_t at)
 {
@@ -233,11 +220,14 @@ static bool consume_anb(SelectorScan *scan)
     return true;
 }
 
-static const char *pseudo_kind(const SelectorPseudo *table, size_t count,
-                               const char *name)
+const char *selector_word_find(const char *list, const char *word,
+                               size_t length)
 {
-    for (size_t i = 0; i < count; i++)
-        if (strcmp(table[i].name, name) == 0) return table[i].kind;
+    for (const char *at = list; (at = strchr(at, ' ')) != NULL;) {
+        at++;
+        if (strncmp(at, word, length) == 0
+            && (at[length] == ' ' || at[length] == ':')) return at + length;
+    }
     return NULL;
 }
 
@@ -334,7 +324,7 @@ static bool parse_argument(SelectorScan *scan, char grammar, bool in_has,
         return parse_list(scan, true, false, in_has, compound_context);
     case 'f':
         if (!scan->forgiving)
-            return at_end(scan)
+            return (at_end(scan) && !scan->supports)
                 || parse_list(scan, false, false, in_has, compound_context);
         while (!at_end(scan)) {
             size_t start = scan->at;
@@ -377,16 +367,20 @@ static bool parse_argument(SelectorScan *scan, char grammar, bool in_has,
             if (!spaced) return false;
         }
         return false;
+    case 'v':
+        if (byte_at(scan, scan->at) == '*') scan->at++;
+        else if (ident_at(scan, scan->at)) consume_name(scan, NULL, 0);
+        else return false;
+        skip_space(scan);
+        return at_end(scan);
     default:
         break;
     }
-    /* Comma-separated lists of compounds, :lang() ranges or integers. */
+    /* Comma-separated lists of compounds or :lang() ranges. */
     while (scan->at < scan->length) {
         int c = byte_at(scan, scan->at);
         if (grammar == 'C') {
             if (parse_compound(scan, false, in_has, true) != 1) return false;
-        } else if (grammar == 'd') {
-            if (!consume_digits(scan)) return false;
         } else if (grammar == 'l' && (c == '"' || c == '\'')) {
             if (!consume_string(scan)) return false;
         } else if (grammar == 'l' && ident_at(scan, scan->at)) {
@@ -403,14 +397,24 @@ static bool parse_argument(SelectorScan *scan, char grammar, bool in_has,
     return false;
 }
 
-/* Returns 0 (invalid), 1 (pseudo-class) or 2 (pseudo-element). */
+/* What may follow a pseudo-element: its own ::marker, any sub-element, for
+   those that stand for a real box the state of that box, and where it is
+   among others. */
+enum {
+    AFTER_ANY = 1, AFTER_MARKER = 4, AFTER_ELEMENT = 8, AFTER_STATE = 16,
+    AFTER_PLACE = 32
+};
+
+/* Returns 0 (invalid), `follows` for a pseudo-class, or 2 plus what may
+   follow for a pseudo-element. `follows` is what the pseudo-element before
+   it in the compound allows, AFTER_ANY for none. */
 static int parse_pseudo(SelectorScan *scan, bool allow_element, bool in_has,
-                        bool compound_context)
+                        bool compound_context, int follows)
 {
     bool element = byte_at(scan, ++scan->at) == ':';
     if (element) scan->at++;
     if (!ident_at(scan, scan->at)) return 0;
-    char name[24];
+    char name[36];
     consume_name(scan, name, sizeof(name));
     /* CSS 2 spells these four pseudo-elements with one colon too. */
     if (!element
@@ -418,24 +422,51 @@ static int parse_pseudo(SelectorScan *scan, bool allow_element, bool in_has,
             || !strcmp(name, "first-line") || !strcmp(name, "first-letter")))
         element = true;
     if (element && !allow_element) return 0;
-    const char *kind = element
-        ? pseudo_kind(selector_pseudo_elements,
-                      sizeof(selector_pseudo_elements)
-                          / sizeof(selector_pseudo_elements[0]), name)
-        : pseudo_kind(selector_pseudo_classes,
-                      sizeof(selector_pseudo_classes)
-                          / sizeof(selector_pseudo_classes[0]), name);
-    if (kind == NULL) return 0;
-    int result = element ? 2 : 1;
+    const char *list = element ? selector_pseudo_elements
+                               : selector_pseudo_classes;
+    const char *kind = selector_word_find(list, name, strlen(name));
+    bool unknown = kind == NULL;
+    /* Browsers take any ::-webkit- name but a pseudo-class's, so that a list
+       which names one still applies. */
+    if (unknown && (!element || !scan->forgiving
+                    || strncmp(name, "-webkit-", 8) != 0
+                    || selector_word_find(selector_pseudo_classes, name,
+                                          strlen(name)) != NULL)) return 0;
+    bool parsed_only = unknown || kind > strchr(list, '|');
+    if (parsed_only && scan->supports) return 0;
+    kind = unknown || kind[0] != ':' ? "" : kind + 1;
+    if (follows == AFTER_ANY) {
+    } else if (element) {
+        if ((follows & (strcmp(name, "marker") == 0
+                            ? AFTER_MARKER | AFTER_ELEMENT
+                            : AFTER_ELEMENT)) == 0) return 0;
+    } else if (kind[0] != 'f' || !scan->forgiving) {
+        static const char place[] =
+            " empty first-child first-of-type has last-child last-of-type"
+            " nth-child nth-last-child nth-last-of-type nth-of-type"
+            " only-child only-of-type root ";
+        if ((follows & (selector_word_find(place, name, strlen(name)) != NULL
+                            ? AFTER_PLACE : AFTER_STATE)) == 0) return 0;
+    }
+    int result = follows;
+    if (element) {
+        result = 2 | (parsed_only ? AFTER_ELEMENT | AFTER_STATE | AFTER_PLACE
+            : !strcmp(name, "part") ? AFTER_ELEMENT | AFTER_STATE
+            : !strcmp(name, "slotted") ? AFTER_ELEMENT
+            : !strcmp(name, "file-selector-button") ? AFTER_STATE
+            : !strcmp(name, "before") || !strcmp(name, "after")
+                ? AFTER_MARKER : 0);
+    }
     if (byte_at(scan, scan->at) != '(')
         return kind[0] == '\0' || kind[0] == '?' ? result : 0;
+    if (kind[0] == '?') kind++;
     bool has = strcmp(name, "has") == 0;
     if (kind[0] == '\0' || (has && in_has)
         || scan->depth >= SELECTOR_SYNTAX_NESTING_LIMIT)
         return 0;
     scan->at++;
     scan->depth++;
-    bool valid = parse_argument(scan, kind[strlen(kind) - 1u],
+    bool valid = parse_argument(scan, kind[0],
                                 in_has || has, compound_context);
     scan->depth--;
     if (!valid || byte_at(scan, scan->at) != ')') return 0;
@@ -449,28 +480,30 @@ static int parse_compound(SelectorScan *scan, bool allow_element,
                           bool in_has, bool compound_context)
 {
     size_t start = scan->at;
-    int kind = 1;
+    int kind = AFTER_ANY;
     if (byte_at(scan, scan->at) == '*') scan->at++;
     else if (ident_at(scan, scan->at)) consume_name(scan, NULL, 0);
     while (scan->at < scan->length) {
         int c = byte_at(scan, scan->at);
         if (c == '#' || c == '.') {
-            if (kind == 2) return 0;
+            if (kind != AFTER_ANY) return 0;
             /* An ID selector's hash must be an identifier: "#1" is not. */
             if (!ident_at(scan, ++scan->at)) return 0;
             consume_name(scan, NULL, 0);
         } else if (c == '[') {
-            if (kind == 2 || !parse_attribute(scan)) return 0;
+            if (kind != AFTER_ANY || !parse_attribute(scan)) return 0;
+        } else if (c == '&') {
+            if (kind != AFTER_ANY) return 0;
+            scan->at++;
         } else if (c == ':') {
-            int pseudo = parse_pseudo(scan, allow_element, in_has,
-                                      compound_context);
-            if (pseudo == 0) return 0;
-            if (pseudo == 2) kind = 2;
+            kind = parse_pseudo(scan, allow_element, in_has,
+                                compound_context, kind);
+            if (kind == 0) return 0;
         } else {
             break;
         }
     }
-    return scan->at > start ? kind : 0;
+    return scan->at <= start ? 0 : kind == AFTER_ANY ? 1 : 2;
 }
 
 static bool is_combinator(int c) { return c == '>' || c == '+' || c == '~'; }
@@ -508,17 +541,131 @@ static bool parse_list(SelectorScan *scan, bool relative,
     while (parse_complex(scan, relative, allow_element, in_has,
                          compound_context)) {
         if (at_end(scan)) return true;
+        if (scan->supports && scan->depth == 0) return false;
         scan->at++; /* the comma */
     }
     return false;
 }
 
-bool selector_syntax_valid_mode(const char *text, size_t length, bool forgiving)
+bool selector_syntax_valid_mode(const char *text, size_t length,
+                                unsigned mode)
 {
     if (text == NULL) return false;
     SelectorScan scan = {
         .text = (const unsigned char *) text, .length = length,
-        .forgiving = forgiving,
+        .forgiving = (mode & SELECTOR_SYNTAX_FORGIVING) != 0,
+        .supports = (mode & SELECTOR_SYNTAX_SUPPORTS) != 0,
     };
-    return parse_list(&scan, false, true, false, false);
+    return parse_list(&scan, (mode & SELECTOR_SYNTAX_RELATIVE) != 0, true,
+                      false, false);
+}
+
+bool selector_syntax_plain(const char *text, size_t length)
+{
+    bool begins = true;
+    for (size_t at = 0; at < length; at++) {
+        int c = (unsigned char) text[at];
+        if (is_name_start(c) && c != 0) {
+            begins = false;
+        } else if (c == '.' || c == '#') {
+            int next = at + 1u < length ? (unsigned char) text[at + 1u] : 0;
+            if (next == 0 || !is_name_start(next)) return false;
+            begins = false;
+        } else if (c == ',' || is_combinator(c)) {
+            if (begins) return false;
+            begins = true;
+        } else if (!is_space(c)
+                   && ((!is_digit(c) && c != '-') || begins
+                       || !is_name_char((unsigned char) text[at - 1u]))) {
+            return false;
+        }
+    }
+    return !begins;
+}
+
+bool selector_text_is_normal(const char *text, size_t length, bool nested)
+{
+    bool pseudo = false;
+    unsigned depth = 0;
+    char quote = 0;
+    for (size_t at = 0; at < length; at++) {
+        char c = text[at];
+        char next = at + 1u < length ? text[at + 1u] : '\0';
+        if (c == '\\') at++;
+        else if (quote != 0) {
+            if (c == quote) quote = 0;
+        } else if (c == '"' || c == '\'') quote = c;
+        else if ((c == '/' && next == '*') || (c == '|' && next != '=')
+                 || (c == '&' && !nested)
+                 || (pseudo && c >= 'A' && c <= 'Z')) return false;
+        else if (c == '(' || c == '[') depth++;
+        else if (c == ')' || c == ']') depth -= depth != 0;
+        pseudo = c == ':' || (pseudo && is_name_char((unsigned char) c));
+    }
+    return quote == 0 && depth == 0;
+}
+
+size_t selector_text_normalize(const char *text, size_t length, char *out,
+                               bool nested)
+{
+    uint64_t square = 0;
+    unsigned depth = 0;
+    size_t used = 0;
+    char quote = 0;
+    for (size_t at = 0; at < length;) {
+        char c = text[at++];
+        char next = at < length ? text[at] : '\0';
+        if (c == '\\' && at < length) {
+            out[used++] = c;
+            c = next;
+            at++;
+        } else if (quote != 0) {
+            if (c == quote) quote = 0;
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+        } else if (c == '/' && next == '*') {
+            for (at++; at < length; at++)
+                if (text[at] == '*' && at + 1u < length
+                    && text[at + 1u] == '/') break;
+            at = at < length ? at + 2u : length;
+            /* It still parts two names, which then make no selector. */
+            next = at < length ? text[at] : '\0';
+            if (used == 0 || !is_name_char((unsigned char) out[used - 1u])
+                || next == '\0'
+                || !(is_name_char((unsigned char) next) || next == '\\'
+                     || next == '(')) continue;
+        } else if (c == ':') {
+            out[used++] = c;
+            if (next == ':') out[used++] = text[at++];
+            while (at < length && is_name_char((unsigned char) text[at])) {
+                c = text[at++];
+                out[used++] = c >= 'A' && c <= 'Z' ? (char) (c + 32) : c;
+            }
+            continue;
+        } else if (next == '|' && c == '*' && at + 1u < length
+                   && text[at + 1u] != '=' && text[at + 1u] != '|') {
+            /* Any namespace is what a name without one means. */
+            at++;
+            continue;
+        } else if (c == '|' && next != '=' && used != 0
+                   && out[used - 1u] == '[') {
+            continue;
+        } else if (c == '&' && !nested) {
+            memcpy(out + used, ":scope", 6);
+            used += 6u;
+            continue;
+        } else if (c == '(' || c == '[') {
+            square = square << 1 | (c == '[');
+            depth++;
+        } else if ((c == ')' || c == ']') && depth != 0) {
+            square >>= 1;
+            depth--;
+        }
+        out[used++] = c;
+    }
+    /* What the end of the text leaves open, it closes. */
+    if (quote != 0) out[used++] = quote;
+    for (; depth != 0; depth--, square >>= 1)
+        out[used++] = (square & 1u) != 0 ? ']' : ')';
+    return used;
 }

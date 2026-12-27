@@ -84,6 +84,7 @@ the script itself changes:
 ./scripts/dev.sh static          # static renderer only
 ./scripts/dev.sh unit foundation # one aggregate unit-suite filter
 ./scripts/dev.sh unit            # core: foundation + runtime + layout
+./scripts/dev.sh focus           # edit-loop selection for uncommitted changes
 ./scripts/dev.sh test            # build registered test binaries + CTest
 ./scripts/dev.sh release         # optimized interactive lab
 ./scripts/dev.sh test-release    # optimized local test gate
@@ -92,6 +93,35 @@ the script itself changes:
 ./scripts/dev.sh psp             # the named-target PSP cross-build
 ```
 
+- `focus [base] [--list]` compares the working tree to a commit (default
+  `HEAD`), including untracked files. Use the branch point as base to
+  include committed edits. `--list` configures if needed but does not build
+  or execute the tests.
+  - Selection combines subsystem labels, required tests, prerequisites and
+    test ownership in this build. A shared test executable includes its
+    other registered modes. Engine edits keep the configured pixel checks.
+    The standalone video analyzer and Chromium reference driver still run
+    for their own changes, explicit dependencies and full runs.
+  - A private header listed in this build's core compiler dependency files
+    or a bootstrap script listed in its source manifest keeps every engine
+    test, including unlabelled ones. Unverified headers, generated-only
+    changes, bootstrap manifest changes and the locale script shared with
+    the reference environment select the full suite.
+  - Focus builds selected executables using CMake’s local target model.
+    Pure script tests can skip compilation. Broad Make builds use the
+    aggregate target to avoid repeated dependency walks.
+  - Within a selection, failures recorded by CTest in the same tree run
+    first, then direct matches, then the rest. Failures do not stop later
+    groups. Dependencies stay together.
+  - No changes, unknown paths, fixtures, a missing model
+    or missing required tests select everything. This is a development
+    shortcut, not proof that omitted tests pass. Run the full optimized
+    gate for integration and release.
+- `test` and `focus` default to at most four CTest workers, bounded by
+  the build job count and `CMAKE_BUILD_PARALLEL_LEVEL`. An explicit
+  `CTEST_PARALLEL_LEVEL` or compute pool reservation takes precedence.
+  Set `CTEST_PARALLEL_LEVEL=1` for serial execution. These defaults do not
+  apply to `test-release` or `verify`.
 - Its default tree, `build-dev`, is `Debug` with `-O0 -g0` for short compile
   latency. Optimized commands use `build-release`; live-site, performance,
   and final validation belong there. The release and sanitizer trees reuse
@@ -110,6 +140,29 @@ the script itself changes:
 
 Release, sanitizer, network/replay, and long-session qualification stay
 explicit gates rather than part of every edit.
+
+### Sharing a host between worktrees
+
+On macOS and Linux, wrap each foreground job in the same private, local
+pool. For example, allow eight workers and 8192 MiB across the pool,
+reserving four workers and 3072 MiB for one build:
+
+```sh
+python3 scripts/compute.py --pool "$HOME/.tilefinch-compute" \
+  --capacity 8 8192 --reserve 4 3072 -- ./scripts/dev.sh unit layout
+```
+
+The wrapper waits for both reservations before starting the command. A
+capacity mismatch, impossible reservation, or admission timeout (default
+1800 seconds; `--timeout 0` for no waiting) fails explicitly. Each job
+still needs its own build tree. Exit and signals release the file lock.
+
+This coordinates participating jobs, not machine-wide usage. Budget for
+peak memory and nested tools; there is no hard RSS limit. The reservation
+sets `PSP_BROWSER_JOBS`, `CMAKE_BUILD_PARALLEL_LEVEL`, and
+`CTEST_PARALLEL_LEVEL`; explicit parallel flags and presets can override
+them. Reserve the full pool for exclusive runs. Don't nest wrappers,
+detach jobs, close inherited descriptors, or remove pool files in use.
 
 ## Presets and build trees
 
@@ -186,6 +239,28 @@ leave the vendored QuickJS sources' contents and mtimes unchanged
 (`--reconfigure` asserts this); otherwise every consumer of `quickjs.h`
 rebuilds. A compiler cache speeds repeated identical compiles and branch
 switches, not a genuinely new edit.
+
+For concurrent host worktrees with the same build layout, opt in at
+configure time with a single private, writable directory outside the trees:
+
+```sh
+cmake --preset release -DTILEFINCH_WORKTREE_CCACHE="$HOME/.cache/tilefinch"
+```
+
+Use a recent ccache 4 with command-line configuration support. Paths under
+each checkout become relative (including diagnostics and `__FILE__`); use
+this for development builds, not release qualification. Each lookup runs
+the preprocessor in the current tree so different generated headers are
+accounted for. No hash checks are relaxed. Keep separate build directories;
+share the cache only between trusted checkouts. An explicit compiler
+launcher or `PSP_BROWSER_USE_COMPILER_CACHE=OFF` takes precedence, and
+cross-builds retain their ordinary settings. To opt out, reconfigure with
+`-DTILEFINCH_WORKTREE_CCACHE=`.
+
+The same opt-in covers the pinned FreeType and Brotli builds. Reuse is
+per compiled object, not by library name or version. Each checkout keeps
+its own headers, dependency files and static archives. A cold build pays
+for populating the cache; use it for repeated work in compatible trees.
 
 ## Local experiments
 
@@ -433,6 +508,13 @@ size check fails and names the option. To link one anyway, also set the
 experiment override `PSP_BROWSER_PSP_TEXT_LIMIT_OVERRIDE`; never ship or
 baseline that tree. Switching the option in either direction on an existing
 tree reconfigures and rebuilds both libraries without deleting any cache.
+
+For a separate size experiment, keep transport LTO enabled and configure
+a fresh PSP tree with `-DTILEFINCH_PSP_MBEDTLS_LTO=ON`. This compiles Mbed TLS
+to fat LTO objects too. Compare both browser images and also build
+`tilefinch-launcher` and `psp-crypto-selftest`, which consume the same archives.
+Leave this option off for release and baseline builds pending device
+qualification of the self-test, connections and update verification.
 
 ### Build the PSP frontend against a local SDK
 

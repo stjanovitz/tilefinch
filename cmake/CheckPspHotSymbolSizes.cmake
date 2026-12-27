@@ -177,6 +177,7 @@ check_hot_set("page frame" ${PSP_FRAME_SET_LIMIT} ${page_frame_steps})
 check_hot_set("media frame" ${PSP_FRAME_SET_LIMIT} ${media_frame_steps})
 # Every block runs layout_block_impl and its child-flow phase. Rare arms
 # (controls, replaced content, list markers, <hr>, motion scenes, masks,
+# generated boxes before the flow, table rows, items, containing blocks,
 # clip paths, positioned finalization) live in noinline helpers behind their
 # guards; keep them there rather than growing the recursive hot path.
 # Measured 2026-10-26: 11,768 + 7,240 bytes.

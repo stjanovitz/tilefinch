@@ -856,8 +856,83 @@ static int test_audio_clock(void)
     return 0;
 }
 
+/* Run the production startup steps against a component and firmware that
+   can refuse independently or schedule the audio thread immediately. */
+static int setup_result, create_result, start_result;
+static unsigned binds, starts;
+static bool present_at_start;
+static void bind_audio(void *arena, size_t bytes)
+{
+    if (arena && bytes == 64) binds++;
+}
+static int setup_audio(void) { return setup_result; }
+typedef struct {
+    void (*bind_aux_arena)(void *, size_t);
+    int (*audio_setup)(void);
+} AudioApi;
+typedef struct {
+    const AudioApi *api;
+    void *audio_packets, *aux_arena;
+    size_t aux_arena_bytes;
+    int audio_thread;
+    bool audio_arena_bound, audio_started;
+    SwdecAudioFence audio_fence;
+} PspSwdecBackend;
+enum { TILEFINCH_PSP_THREAD_PRIORITY_AUDIO, SWDEC_AUDIO_STACK_BYTES,
+       PSP_THREAD_ATTR_USER };
+static void swdec_audio_main(void) {}
+static int sceKernelCreateThread(const char *name, void (*entry)(void),
+                                 int priority, int stack, int attr, void *opt)
+{
+    (void) name; (void) priority; (void) stack; (void) attr; (void) opt;
+    return entry == swdec_audio_main ? create_result : -1;
+}
+static int sceKernelStartThread(int id, size_t bytes, void *args)
+{
+    starts++;
+    if (id != create_result || bytes != sizeof(PspSwdecBackend *)) return -1;
+    PspSwdecBackend *backend = *(PspSwdecBackend **) args;
+    present_at_start = !atomic_load(&backend->audio_fence.absent);
+    return start_result;
+}
+#include "../src/swdec/swdec_audio_start.inc"
+
+static int test_audio_start(void)
+{
+    const AudioApi api = {bind_audio, setup_audio};
+    unsigned char arena[64];
+    PspSwdecBackend backend = {.api = &api, .aux_arena = arena,
+        .aux_arena_bytes = sizeof(arena), .audio_thread = -1};
+    swdec_audio_fence_init(&backend.audio_fence);
+    CHECK(!swdec_setup_audio(&backend));
+    CHECK(!backend.audio_arena_bound && binds == 0);
+    backend.audio_packets = arena;
+    setup_result = -1;
+    CHECK(!swdec_setup_audio(&backend));
+    CHECK(backend.audio_arena_bound && binds == 1);
+    backend.audio_arena_bound = false; /* owner completed shutdown */
+    setup_result = 0;
+    CHECK(swdec_setup_audio(&backend) && backend.audio_arena_bound && binds == 2);
+    create_result = -1;
+    CHECK(!swdec_start_audio_worker(&backend));
+    CHECK(!backend.audio_started && starts == 0 && atomic_load(&backend.audio_fence.absent));
+    create_result = 7;
+    start_result = -1;
+    CHECK(!swdec_start_audio_worker(&backend));
+    CHECK(starts == 1 && present_at_start && !backend.audio_started);
+    CHECK(backend.audio_thread == 7 && atomic_load(&backend.audio_fence.absent));
+    backend.audio_thread = -1; /* owner deleted the unstarted thread */
+    present_at_start = false;
+    start_result = 0;
+    CHECK(swdec_start_audio_worker(&backend));
+    CHECK(starts == 2 && present_at_start && backend.audio_started);
+    CHECK(!atomic_load(&backend.audio_fence.absent));
+    return 0;
+}
+
 int main(void)
 {
+    if (test_audio_start() != 0) return 1;
     if (test_audio_clock() != 0) return 1;
     if (test_publication() != 0) return 1;
     if (test_audio_fence() != 0) return 1;

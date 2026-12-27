@@ -213,6 +213,7 @@ void psp_boot_config_disable_automation(PspBootConfig *config)
     boot_config_preconnect = 1;
     boot_config_keyboard_warmup = 1;
     boot_config_slice_parser_progress = 1;
+    tilefinch_input_reference = false;
     tilefinch_frame_lite_reset();
 #endif
 }
@@ -270,6 +271,7 @@ static BootConfigLoad psp_boot_config_load_one(
     long loaded_preconnect = boot_config_preconnect;
     long loaded_keyboard_warmup = boot_config_keyboard_warmup;
     long loaded_slice_parser_progress = boot_config_slice_parser_progress;
+    bool input_reference = tilefinch_input_reference;
     /* Frame-realm prototype switches (frame_lite_* keys, frame_lite.h):
        applied as they parse and restored if the file is not accepted. */
     TilefinchFrameLiteSwitches loaded_frame_lite = *tilefinch_frame_lite();
@@ -484,6 +486,12 @@ static BootConfigLoad psp_boot_config_load_one(
             loaded_keyboard_warmup = atol(value);
         } else if (strcmp(line, "validation_slice_parser_progress") == 0) {
             loaded_slice_parser_progress = atol(value);
+        } else if (strcmp(line, "validation_input_reference") == 0) {
+            if (strcmp(value, "0") && strcmp(value, "1")) {
+                complete = false;
+                break;
+            }
+            input_reference = *value == '1';
         } else if (strncmp(line, "frame_lite_", 11) == 0
                    && tilefinch_frame_lite_set(line + 11, value)) {
             /* applied; restored below unless the load is accepted */
@@ -508,6 +516,7 @@ static BootConfigLoad psp_boot_config_load_one(
     boot_config_preconnect = loaded_preconnect;
     boot_config_keyboard_warmup = loaded_keyboard_warmup;
     boot_config_slice_parser_progress = loaded_slice_parser_progress;
+    tilefinch_input_reference = input_reference;
 #endif
     if (may_need_file_kb_migration != NULL) {
         *may_need_file_kb_migration = !saw_migrated_mark

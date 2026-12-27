@@ -8,6 +8,11 @@ mechanics.
 
 ## Unreleased
 
+## 0.1.69 — 2026-12-26
+
+- Improved website layout, image loading, and form controls.
+- Smoother scrolling, more responsive link navigation, and improved reliability while pages load.
+
 ## 0.1.68 — 2026-12-23
 
 - Change YouTube video quality or switch to Audio-only during playback. Videos opened from their details page can also show Up next when they finish.

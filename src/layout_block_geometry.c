@@ -160,39 +160,52 @@ void layout_block_style_paint_box_insets(const ComputedStyle *style,
     }
 }
 
-void layout_block_set_paint_layer_object_position(
-    DrawCommand *command, const StylePaintLayer *layer)
+int layout_background_percent(int basis, int value)
 {
-    bool x_pixels =
-        (layer->flags & STYLE_BACKGROUND_POSITION_PIXELS) != 0
-        || (layer->position_edges
-            & STYLE_PAINT_POSITION_X_PIXELS) != 0;
-    bool y_pixels =
-        (layer->flags & STYLE_BACKGROUND_POSITION_PIXELS) != 0
-        || (layer->position_edges
-            & STYLE_PAINT_POSITION_Y_PIXELS) != 0;
-    bool from_right =
-        (layer->position_edges
-         & STYLE_PAINT_POSITION_FROM_RIGHT) != 0;
-    bool from_bottom =
-        (layer->position_edges
-         & STYLE_PAINT_POSITION_FROM_BOTTOM) != 0;
-    int x_percent = x_pixels ? (from_right ? 100 : 0)
-                             : (from_right
-                                ? 100 - layer->position_x
-                                : layer->position_x);
-    int y_percent = y_pixels ? (from_bottom ? 100 : 0)
-                             : (from_bottom
-                                ? 100 - layer->position_y
-                                : layer->position_y);
-    int x_offset = x_pixels
-        ? (from_right ? -layer->position_x : layer->position_x) : 0;
-    int y_offset = y_pixels
-        ? (from_bottom ? -layer->position_y : layer->position_y) : 0;
+    int offset = 0;
+    int percent = style_percent_offset_split(value, &offset);
+    return (int) ((int64_t) basis * percent / 100) + offset;
+}
+
+int layout_paint_layer_offset(const StylePaintLayer *layer, bool vertical,
+                              int area, int size)
+{
+    int value = vertical ? layer->position_y : layer->position_x;
+    if ((layer->flags & STYLE_BACKGROUND_POSITION_PIXELS) == 0
+        && (layer->position_edges
+            & (vertical ? STYLE_PAINT_POSITION_Y_PIXELS
+                        : STYLE_PAINT_POSITION_X_PIXELS)) == 0)
+        value = layout_background_percent(area - size, value);
+    return (layer->position_edges
+            & (vertical ? STYLE_PAINT_POSITION_FROM_BOTTOM
+                        : STYLE_PAINT_POSITION_FROM_RIGHT)) != 0
+        ? area - size - value : value;
+}
+
+/* One axis of `layer` as an object-position. */
+static uint16_t paint_layer_object_position(const StylePaintLayer *layer,
+                                            bool vertical)
+{
+    int value = vertical ? layer->position_y : layer->position_x;
+    int percent = 0, offset = value;
+    if ((layer->flags & STYLE_BACKGROUND_POSITION_PIXELS) == 0
+        && (layer->position_edges
+            & (vertical ? STYLE_PAINT_POSITION_Y_PIXELS
+                        : STYLE_PAINT_POSITION_X_PIXELS)) == 0)
+        percent = style_percent_offset_split(value, &offset);
+    bool from_end = (layer->position_edges
+                     & (vertical ? STYLE_PAINT_POSITION_FROM_BOTTOM
+                                 : STYLE_PAINT_POSITION_FROM_RIGHT)) != 0;
+    return style_object_position_encode(from_end ? 100 - percent : percent,
+                                        from_end ? -offset : offset);
+}
+
+void layout_layer_object_position(DrawCommand *command,
+                                  const StylePaintLayer *layer)
+{
     draw_command_set_object_position(
-        command,
-        style_object_position_encode(x_percent, x_offset),
-        style_object_position_encode(y_percent, y_offset));
+        command, paint_layer_object_position(layer, false),
+        paint_layer_object_position(layer, true));
 }
 
 bool layout_declared_box_size(const Stylesheet *sheet,
@@ -221,11 +234,11 @@ void layout_size_mask_visual(LayoutContext *context,
     const StylePaintStack *paint = stylesheet_paint_stack(
         context->sheet, computed_style_paint_stack_id(style));
     int width = 0, height = 0;
-    if (paint == NULL || paint->mask_count != 1
+    if (paint == NULL || paint->masks.count != 1
         || !layout_declared_box_size(context->sheet, style,
                                      context->layout->viewport.css_width,
                                      &width, &height)) return;
-    const StylePaintLayer *layer = &paint->masks[0];
+    const StylePaintLayer *layer = style_paint_layer(&paint->masks, 0);
     target->display_width =
         width > UINT16_MAX ? UINT16_MAX : (uint16_t) width;
     target->display_height =
@@ -270,10 +283,10 @@ void layout_background_tile_size(unsigned flags, int width, int height,
     bool height_auto = (flags & STYLE_BACKGROUND_HEIGHT_AUTO) != 0;
     int resolved_width = width_auto ? 0
         : ((flags & STYLE_BACKGROUND_WIDTH_PERCENT) != 0
-           ? layout_scale_dimension(area_width, width, 100) : width);
+           ? layout_background_percent(area_width, width) : width);
     int resolved_height = height_auto ? 0
         : ((flags & STYLE_BACKGROUND_HEIGHT_PERCENT) != 0
-           ? layout_scale_dimension(area_height, height, 100) : height);
+           ? layout_background_percent(area_height, height) : height);
     int natural_width = image_resource_intrinsic_width(image);
     int natural_height = image_resource_intrinsic_height(image);
     if (width_auto && height_auto) {
@@ -366,93 +379,256 @@ bool layout_background_raster_size(
     return true;
 }
 
-void layout_block_size_paint_image_command(
-    DrawCommand *command, const StylePaintLayer *layer,
-    const ImageResource *image, int area_width, int area_height)
+const StylePaintLayers *layout_background_layers(const Stylesheet *sheet,
+                                                 const ComputedStyle *style,
+                                                 StylePaintLayers *scratch)
 {
-    if (command == NULL || layer == NULL || image == NULL
-        || area_width <= 0 || area_height <= 0) return;
-    command->image_fit = layer->fit;
-    if ((layer->flags & STYLE_BACKGROUND_SIZE_EXPLICIT) != 0) {
-        int width = 0, height = 0;
-        layout_background_tile_size(layer->flags, layer->width,
-                                    layer->height, area_width, area_height,
-                                    image, &width, &height);
-        bool x_pixels =
-            (layer->flags & STYLE_BACKGROUND_POSITION_PIXELS) != 0
-            || (layer->position_edges
-                & STYLE_PAINT_POSITION_X_PIXELS) != 0;
-        bool y_pixels =
-            (layer->flags & STYLE_BACKGROUND_POSITION_PIXELS) != 0
-            || (layer->position_edges
-                & STYLE_PAINT_POSITION_Y_PIXELS) != 0;
-        int offset_x = x_pixels
-            ? layer->position_x
-            : (area_width - width) * layer->position_x / 100;
-        int offset_y = y_pixels
-            ? layer->position_y
-            : (area_height - height) * layer->position_y / 100;
-        if ((layer->position_edges
-             & STYLE_PAINT_POSITION_FROM_RIGHT) != 0) {
-            offset_x = area_width - width - offset_x;
+    const StylePaintStack *stack = stylesheet_paint_stack(
+        sheet, computed_style_paint_stack_id(style));
+    if (stack != NULL
+        && (stack->components & STYLE_PAINT_COMPONENT_BACKGROUND_IMAGE) != 0)
+        return &stack->backgrounds;
+    *scratch = (StylePaintLayers) {
+        .one = style_first_background_layer(sheet, style)};
+    if (style->background_image_kind == STYLE_BACKGROUND_IMAGE_URL) {
+        scratch->count = 1;
+        scratch->one.kind = STYLE_PAINT_IMAGE_URL;
+        scratch->one.image = style->background_image;
+    }
+    return scratch;
+}
+
+/* The size of one tile of `layer` in an area of `width` by `height`. */
+static void layout_layer_size(const StylePaintLayer *layer,
+                              const ImageResource *image, int area_width,
+                              int area_height, int *width, int *height)
+{
+    int natural_width = image_resource_intrinsic_width(image);
+    int natural_height = image_resource_intrinsic_height(image);
+    unsigned flags = layer->flags;
+    bool explicit_size = (flags & STYLE_BACKGROUND_SIZE_EXPLICIT) != 0;
+    *width = area_width;
+    *height = area_height;
+    if (image == NULL && explicit_size) {
+        if ((flags & STYLE_BACKGROUND_WIDTH_AUTO) == 0)
+            *width = (flags & STYLE_BACKGROUND_WIDTH_PERCENT) != 0
+                ? layout_background_percent(area_width, layer->width)
+                : layer->width;
+        if ((flags & STYLE_BACKGROUND_HEIGHT_AUTO) == 0)
+            *height = (flags & STYLE_BACKGROUND_HEIGHT_PERCENT) != 0
+                ? layout_background_percent(area_height, layer->height)
+                : layer->height;
+    } else if (explicit_size) {
+        layout_background_tile_size(flags, layer->width, layer->height,
+                                    area_width, area_height, image, width,
+                                    height);
+    } else if (image != NULL && layer->fit == 0) {
+        layout_image_auto_size(image, area_width, area_height, width, height);
+    } else if (image != NULL && natural_width > 0 && natural_height > 0) {
+        bool wide = (int64_t) area_width * natural_height
+            > (int64_t) area_height * natural_width;
+        if (wide == (layer->fit == LAYOUT_IMAGE_FIT_COVER))
+            *height = layout_scale_dimension(area_width, natural_height,
+                                             natural_width);
+        else *width = layout_scale_dimension(area_height, natural_width,
+                                             natural_height);
+    }
+    /* `round` fits whole tiles; an automatic other side keeps the ratio. */
+    int old_width = *width, old_height = *height;
+    unsigned tiling = layer->tiling;
+    if ((tiling & STYLE_LAYER_ROUND_X) != 0 && old_width > 0) {
+        int count = (area_width + old_width / 2) / old_width;
+        if (count > 1) *width = (area_width + count - 1) / count;
+        else *width = area_width;
+        if ((tiling & STYLE_LAYER_ROUND_Y) == 0
+            && (!explicit_size || (flags & STYLE_BACKGROUND_HEIGHT_AUTO) != 0))
+            *height = layout_scale_dimension(old_height, *width, old_width);
+    }
+    if ((tiling & STYLE_LAYER_ROUND_Y) != 0 && old_height > 0) {
+        int count = (area_height + old_height / 2) / old_height;
+        if (count > 1) *height = (area_height + count - 1) / count;
+        else *height = area_height;
+        if ((tiling & STYLE_LAYER_ROUND_X) == 0
+            && (!explicit_size || (flags & STYLE_BACKGROUND_WIDTH_AUTO) != 0))
+            *width = layout_scale_dimension(old_width, *height, old_height);
+    }
+}
+
+/* Where the first tile lies along one axis of the area, and the room after
+   each. */
+static int layout_layer_axis(const StylePaintLayer *layer, bool vertical,
+                             int area, int size, int *gap)
+{
+    *gap = 0;
+    if ((layer->tiling & (vertical ? STYLE_LAYER_SPACE_Y
+                                   : STYLE_LAYER_SPACE_X)) != 0 && size > 0) {
+        int count = area / size;
+        if (count > 1) {
+            *gap = (area - count * size) / (count - 1);
+            return 0;
         }
-        if ((layer->position_edges
-             & STYLE_PAINT_POSITION_FROM_BOTTOM) != 0) {
-            offset_y = area_height - height - offset_y;
-        }
-        bool tile_x = (layer->flags & STYLE_BACKGROUND_NO_REPEAT_X) == 0;
-        bool tile_y = (layer->flags & STYLE_BACKGROUND_NO_REPEAT_Y) == 0;
-        command->image_fit =
-            tile_x && tile_y ? LAYOUT_IMAGE_FIT_SPRITE_TILE_XY
-            : (tile_x ? LAYOUT_IMAGE_FIT_SPRITE_TILE_X
-               : (tile_y ? LAYOUT_IMAGE_FIT_SPRITE_TILE_Y
-                         : LAYOUT_IMAGE_FIT_SPRITE));
-        draw_command_set_image_offset(command, offset_x, offset_y);
-        draw_command_set_image_sprite_size(command, width, height);
-        return;
+        *gap = INT16_MAX;
     }
-    if (layer->fit != 0) {
-        layout_block_set_paint_layer_object_position(command, layer);
-        return;
+    return layout_paint_layer_offset(layer, vertical, area, size);
+}
+
+/* The part of layout_place_layer() for a gradient: `x`, `y`, `width`,
+   `height` is one image. */
+static bool layout_place_gradient(LayoutDocument *layout,
+                                  DrawCommand *command,
+                                  const StylePaintLayer *layer,
+                                  const int origin[4], int x, int y, int width,
+                                  int height, int gap_x, int gap_y,
+                                  uint32_t current)
+{
+    const StyleGradient *gradient = &layer->gradient;
+    unsigned angle = gradient->angle & STYLE_GRADIENT_ANGLE_MASK;
+    bool linear = (gradient->angle
+                   & (STYLE_GRADIENT_RADIAL | STYLE_GRADIENT_CONIC)) == 0;
+    bool repeats = gap_x != 0 || gap_y != 0;
+    bool flat = !repeats;
+    bool canvas = (layer->tiling & STYLE_LAYER_CANVAS) != 0;
+    for (unsigned i = 1; flat && i < gradient->stop_count; i++)
+        flat = gradient->stops[i].argb == gradient->stops[0].argb;
+    int left = command->x, right = command->x + command->width;
+    int top = command->y, bottom = command->y + command->height;
+    /* Repeats of a ramp that does not change in a direction join up. Where
+       the image covers its origin area and only the border shows a repeat,
+       the end colors go on under the border instead. */
+    if ((layer->flags & STYLE_BACKGROUND_NO_REPEAT_X) != 0) {
+        if (x > left) left = x;
+        if (x + width < right) right = x + width;
+    } else if (gap_x == 0 && (flat || (linear && angle % 180u == 0u))) {
+        x = left;
+        width = right - left;
+    } else if (x > origin[0] || x + width < (canvas ? right
+                                             : origin[0] + origin[2])) {
+        repeats = true;
     }
-    int natural_width = 0, natural_height = 0;
-    layout_image_auto_size(image, area_width, area_height,
-                           &natural_width, &natural_height);
-    bool x_pixels =
-        (layer->flags & STYLE_BACKGROUND_POSITION_PIXELS) != 0
-        || (layer->position_edges
-            & STYLE_PAINT_POSITION_X_PIXELS) != 0;
-    bool y_pixels =
-        (layer->flags & STYLE_BACKGROUND_POSITION_PIXELS) != 0
-        || (layer->position_edges
-            & STYLE_PAINT_POSITION_Y_PIXELS) != 0;
-    int offset_x = x_pixels
-        ? layer->position_x
-        : (area_width - natural_width) * layer->position_x / 100;
-    int offset_y = y_pixels
-        ? layer->position_y
-        : (area_height - natural_height) * layer->position_y / 100;
-    if ((layer->position_edges
-         & STYLE_PAINT_POSITION_FROM_RIGHT) != 0) {
-        offset_x = area_width - natural_width - offset_x;
+    if ((layer->flags & STYLE_BACKGROUND_NO_REPEAT_Y) != 0) {
+        if (y > top) top = y;
+        if (y + height < bottom) bottom = y + height;
+    } else if (gap_y == 0 && (flat || (linear && angle % 180u == 90u))) {
+        y = top;
+        height = bottom - top;
+    } else if (y > origin[1] || y + height < (canvas ? bottom
+                                              : origin[1] + origin[3])) {
+        repeats = true;
     }
-    if ((layer->position_edges
-         & STYLE_PAINT_POSITION_FROM_BOTTOM) != 0) {
-        offset_y = area_height - natural_height - offset_y;
+    if (right <= left || bottom <= top) return false;
+    LayoutGradientTile tile = {0};
+    if (repeats || left != x || top != y || right != x + width
+        || bottom != y + height)
+        tile = (LayoutGradientTile) {x - left, y - top, width, height,
+                                     gap_x, gap_y, repeats};
+    if (left != command->x || top != command->y
+        || right != command->x + command->width
+        || bottom != command->y + command->height) command->radius = 0;
+    command->x = left;
+    command->y = top;
+    command->width = right - left;
+    command->height = bottom - top;
+    command->type = DRAW_FILL_RECT;
+    command->scale = 1;
+    layout_set_command_gradient(layout, command, gradient, tile, current);
+    return true;
+}
+
+/* A picture that keeps its ratio lies in the middle of a tile of another
+   shape. */
+static __attribute__((noinline)) void layout_letterbox_tile(
+    const ImageResource *image, int *x, int *y, int *width, int *height,
+    int *gap_x, int *gap_y)
+{
+    int natural_width = image_resource_intrinsic_width(image);
+    int natural_height = image_resource_intrinsic_height(image);
+    if (natural_width <= 0 || natural_height <= 0) return;
+    int contained_width = layout_scale_dimension(*height, natural_width,
+                                                 natural_height);
+    int contained_height = layout_scale_dimension(*width, natural_height,
+                                                  natural_width);
+    if (contained_width >= 1 && contained_width + 1 < *width) {
+        *x += (*width - contained_width) / 2;
+        *gap_x += *width - contained_width;
+        *width = contained_width;
+    } else if (contained_height >= 1 && contained_height + 1 < *height) {
+        *y += (*height - contained_height) / 2;
+        *gap_y += *height - contained_height;
+        *height = contained_height;
     }
-    bool tile_x = (layer->flags & STYLE_BACKGROUND_NO_REPEAT_X) == 0;
-    bool tile_y = (layer->flags & STYLE_BACKGROUND_NO_REPEAT_Y) == 0;
+}
+
+bool layout_place_layer(LayoutDocument *layout, DrawCommand *command,
+                        const StylePaintLayer *layer,
+                        const ImageResource *image, const int origin[4],
+                        uint32_t current)
+{
+    int width = 0, height = 0, gap_x = 0, gap_y = 0;
+    if (command->width <= 0 || command->height <= 0 || origin[2] <= 0
+        || origin[3] <= 0) return false;
+    layout_layer_size(layer, image, origin[2], origin[3], &width, &height);
+    if (width <= 0 || height <= 0) return false;
+    int x = origin[0] + layout_layer_axis(layer, false, origin[2], width,
+                                          &gap_x);
+    int y = origin[1] + layout_layer_axis(layer, true, origin[3], height,
+                                          &gap_y);
+    if (image == NULL)
+        return layout_place_gradient(layout, command, layer, origin, x, y,
+                                     width, height, gap_x, gap_y, current);
+    /* A mask has no gaps between its tiles, so a letterboxed one that
+       covers the box in one tile is not repeated. */
+    bool letterboxed_mask = image->is_mask && image->keeps_ratio;
+    bool tile_x = (layer->flags & STYLE_BACKGROUND_NO_REPEAT_X) == 0
+        && (!letterboxed_mask || x > command->x
+            || x + width < command->x + command->width);
+    bool tile_y = (layer->flags & STYLE_BACKGROUND_NO_REPEAT_Y) == 0
+        && (!letterboxed_mask || y > command->y
+            || y + height < command->y + command->height);
+    command->type = DRAW_IMAGE;
+    command->image = image;
+    command->scale = command->radius;
+    command->radius = 0;
+    /* A picture that fills the area it is painted in, or stands in it once,
+       is scaled into it. */
+    if (layer->fit != 0 && origin[0] == command->x && origin[1] == command->y
+        && origin[2] == command->width && origin[3] == command->height
+        && (layer->tiling & STYLE_LAYER_TILING_MASK) == 0
+        && (layer->fit == LAYOUT_IMAGE_FIT_COVER || (!tile_x && !tile_y))) {
+        command->image_fit = layer->fit;
+        layout_layer_object_position(command, layer);
+        return true;
+    }
     command->image_fit =
         tile_x && tile_y ? LAYOUT_IMAGE_FIT_SPRITE_TILE_XY
         : (tile_x ? LAYOUT_IMAGE_FIT_SPRITE_TILE_X
            : (tile_y ? LAYOUT_IMAGE_FIT_SPRITE_TILE_Y
                      : LAYOUT_IMAGE_FIT_SPRITE));
-    draw_command_set_image_offset(command, offset_x, offset_y);
-    if (image->no_natural_size)
-        draw_command_set_image_sprite_size(command, natural_width,
-                                           natural_height);
+    if (image->keeps_ratio)
+        layout_letterbox_tile(image, &x, &y, &width, &height, &gap_x, &gap_y);
+    draw_command_set_image_offset(command, x - command->x, y - command->y);
+    if (layer->fit != 0 || image->no_natural_size || image->keeps_ratio
+        || (layer->flags & STYLE_BACKGROUND_SIZE_EXPLICIT) != 0
+        || (layer->tiling & (STYLE_LAYER_ROUND_X | STYLE_LAYER_ROUND_Y)) != 0)
+        draw_command_set_image_sprite_size(command, width, height);
+    size_t slot = 0;
+    if ((gap_x != 0 || gap_y != 0) && !image->is_mask
+        && layout_intern_gradient(layout, &(StyleGradient) {0},
+                                  (LayoutGradientTile) {
+                                      .gap_x = gap_x, .gap_y = gap_y}, &slot))
+        draw_command_set_color_gradient(command, slot);
+    return true;
 }
 
+void layout_place_mask(DrawCommand *command, const StylePaintLayer *layer,
+                       const ImageResource *image)
+{
+    const int area[4] = {command->x, command->y, command->width,
+                         command->height};
+    command->radius = command->scale;
+    /* Only gaps between tiles need the document, and a mask has none. */
+    if (!layout_place_layer(NULL, command, layer, image, area, 0))
+        command->opacity_scale = UINT16_MAX;
+}
 
 bool layout_bind_fixed_mask_image(const Stylesheet *sheet,
                                   DrawCommand *command,
@@ -461,15 +637,15 @@ bool layout_bind_fixed_mask_image(const Stylesheet *sheet,
     if (command == NULL || command->type != DRAW_IMAGE
         || (command->font_family & LAYOUT_IMAGE_SLOT_MASK) == 0
         || command->image != NULL || !image_resource_available(image)
-        || !image->is_mask || command->text_length > UINT8_MAX) return false;
+        || !image->is_mask || command->text_length > STYLE_PAINT_STACK_LIMIT)
+        return false;
     const StylePaintStack *stack = stylesheet_paint_stack(
-        sheet, (uint8_t) command->text_length);
-    if (stack == NULL || stack->mask_count != 1
-        || stack->masks[0].kind != STYLE_PAINT_IMAGE_URL) return false;
+        sheet, (uint16_t) command->text_length);
+    if (stack == NULL || stack->masks.count != 1
+        || stack->masks.one.kind != STYLE_PAINT_IMAGE_URL) return false;
     command->text_length = 0;
-    layout_block_size_paint_image_command(command, &stack->masks[0], image,
-        command->width, command->height);
-    command->image = image;
+    layout_place_mask(command, &stack->masks.one, image);
+    if (command->opacity_scale == UINT16_MAX) command->opacity_scale = 0;
     return true;
 }
 
@@ -540,7 +716,7 @@ int style_content_height(const Stylesheet *sheet,
         if (maximum < 0) maximum = 0;
         /* max-height constrains an auto height after normal-flow content is
            measured; it does not turn auto into the maximum itself. */
-        if (style->has_height && declared > maximum) declared = maximum;
+        if (declared > maximum) declared = maximum;
     }
     int minimum_height = 0;
     if (!style->min_height_percent || containing_height > 0) {
@@ -709,8 +885,8 @@ int constrain_border_box_width(
             || style->min_width == STYLE_LENGTH_MAX_CONTENT
             || style->min_width == STYLE_LENGTH_FIT_CONTENT;
         if (intrinsic_minimum && context->intrinsic_constraint_node == NULL) {
-            int measure_limit = style->min_width == STYLE_LENGTH_MAX_CONTENT
-                ? LAYOUT_COORDINATE_LIMIT : containing_width;
+            int measure_limit = style->min_width == STYLE_LENGTH_FIT_CONTENT
+                ? containing_width : LAYOUT_COORDINATE_LIMIT;
             context->intrinsic_constraint_node = node;
             minimum = style->min_width == STYLE_LENGTH_MIN_CONTENT
                 ? intrinsic_min_text_width_ignoring_own_width(

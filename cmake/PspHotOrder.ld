@@ -164,7 +164,7 @@
   *libtilefinch_core.a:style_sheet_variables.c.obj(.text.custom_rule_winner_filtered .text.custom_rule_winner_filtered.*)  /* custom_rule_winner_filtered 0.5306% */
   *libtilefinch_core.a:style_sheet_rule_index.c.obj(.text.stylesheet_prepare_rule_index .text.stylesheet_prepare_rule_index.*)  /* stylesheet_prepare_rule_index 0.5246% */
   *libtilefinch_core.a:style_sheet_variables.c.obj(.text.style_fnv1a .text.style_fnv1a.*)  /* style_fnv1a 0.6239% */
-  *libtilefinch_core.a:style_sheet_rule_index.c.obj(.text.style_selector_last_combinator .text.style_selector_last_combinator.*)  /* style_selector_last_combinator 0.5224% */
+  *libtilefinch_core.a:style_match.c.obj(.text.style_selector_last_combinator .text.style_selector_last_combinator.*)  /* style_selector_last_combinator 0.5224% */
   *libtilefinch_core.a:style_scopes.c.obj(.text.style_adopted_source_bit .text.style_adopted_source_bit.*)  /* style_adopted_source_bit 0.3849% */
   *libtilefinch_core.a:style_sheet_rules.c.obj(.text.style_sparse_property_index .text.style_sparse_property_index.*)  /* style_sparse_property_index 0.2366% */
   *libtilefinch_core.a:style_sheet_variables.c.obj(.text.inline_variable_value .text.inline_variable_value.*)  /* inline_variable_value 0.1543% */
@@ -210,7 +210,6 @@
   *libtilefinch_core.a:style_resolve.c.obj(.text.style_rule_index_plan .text.style_rule_index_plan.*)  /* style_rule_index_plan 0.1282% */
   *libtilefinch_core.a:style_scopes.c.obj(.text.style_subject_near_shadow_tree .text.style_subject_near_shadow_tree.*)  /* style_subject_near_shadow_tree 0.1066% */
   *libtilefinch_core.a:style_has_invalidation.c.obj(.text.has_select_entry .text.has_select_entry.*)  /* has_select_entry 0.1321% */
-  *libtilefinch_core.a:style_match.c.obj(.text.relative_descendant_matches .text.relative_descendant_matches.*)  /* relative_descendant_matches 0.1303% */
   *libtilefinch_core.a:render_raster.c.obj(.text.render_rasterize_command .text.render_rasterize_command.*)  /* render_rasterize_command 0.1097% */
   *libtilefinch_core.a:render_raster.c.obj(.text.rounded_rect_coverage_quarters .text.rounded_rect_coverage_quarters.*)  /* rounded_rect_coverage_quarters 0.3393% */
   *libtilefinch_core.a:render_raster.c.obj(.text.rasterize_truetype_text .text.rasterize_truetype_text.*)  /* rasterize_truetype_text 0.1937% */
@@ -229,7 +228,6 @@
   *libtilefinch_core.a:style_has_invalidation.c.obj(.text.has_compounds .text.has_compounds.*)  /* has_compounds 0.1206% */
   *libtilefinch_core.a:document_adopted_sheets.c.obj(.text.list_active .text.list_active.*)  /* list_active 0.1178% */
   *libtilefinch_core.a:navigation_history.c.obj(.text.navigation_urls_share_document .text.navigation_urls_share_document.*)  /* navigation_urls_share_document 0.1172% */
-  *libtilefinch_core.a:js_dom_bindings.c.obj(.text.js_dom_get_style_attribute_prefix .text.js_dom_get_style_attribute_prefix.*)  /* js_dom_get_style_attribute_prefix 0.1120% */
   *libtilefinch_core.a:style_retained_matches.c.obj(.text.style_retained_forget_node .text.style_retained_forget_node.*)  /* style_retained_forget_node 0.1098% */
   *libtilefinch_core.a:navigation_mutations.c.obj(.text.navigation_document_order_next .text.navigation_document_order_next.*)  /* navigation_document_order_next 0.1085% */
   *libtilefinch_core.a:js_runtime_data.c.obj(.text.js_rt_utf8_encode .text.js_rt_utf8_encode.*)  /* js_rt_utf8_encode 0.1069% */
@@ -237,7 +235,7 @@
   *libtilefinch_core.a:style_sheet_rules.c.obj(.text.style_hash_bytes .text.style_hash_bytes.*)  /* style_hash_bytes 0.0978% */
   *libtilefinch_core.a:js_runtime.c.obj(.text.js_rt_node_owner_identity .text.js_rt_node_owner_identity.*)  /* js_rt_node_owner_identity 0.0974% */
   *libtilefinch_core.a:style_properties.c.obj(.text.style_property_background .text.style_property_background.*)  /* style_property_background 0.3118% */
-  *libtilefinch_core.a:style_values.c.obj(.text.style_parse_background_shorthand_image .text.style_parse_background_shorthand_image.*)  /* style_parse_background_shorthand_image 0.0441% */
+  *libtilefinch_core.a:style_values.c.obj(.text.style_parse_layer_shorthand .text.style_parse_layer_shorthand.*)  /* style_parse_layer_shorthand 0.0441% */
   *libtilefinch_core.a:browser_engine.c.obj(.text.browser_idle_startup_deferral .text.browser_idle_startup_deferral.*)  /* browser_idle_startup_deferral 0.0949% */
   *libtilefinch_core.a:fetch_policy.c.obj(.text.fetch_response_security_metadata_reset .text.fetch_response_security_metadata_reset.*)  /* fetch_response_security_metadata_reset 0.0940% */
   *libtilefinch_core.a:style_sheet_rules.c.obj(.text.transition_parse_lists .text.transition_parse_lists.*)  /* transition_parse_lists 0.1193% */
@@ -261,7 +259,7 @@
   *libtilefinch_core.a:style_properties.c.obj(.text.find_declaration_end .text.find_declaration_end.*)  /* find_declaration_end 0.2778% */
   *libtilefinch_core.a:style_properties.c.obj(.text.declaration_value_length .text.declaration_value_length.*)  /* declaration_value_length 0.0651% */
   *libtilefinch_core.a:style_values.c.obj(.text.style_font_family_component .text.style_font_family_component.*)  /* style_font_family_component 0.0744% */
-  *libtilefinch_core.a:image.c.obj(.text.image_now_ms .text.image_now_ms.*)  /* image_now_ms 0.0743% */
+  *libtilefinch_core.a:image.c.obj(.text.resource_now_ms .text.resource_now_ms.*)  /* resource_now_ms 0.0743% */
   *libtilefinch_core.a:navigation_commit.c.obj(.text.commit_scripts .text.commit_scripts.*)  /* commit_scripts 0.1747% */
   *libtilefinch_core.a:content_security_policy.c.obj(.text.nonce_source_visit .text.nonce_source_visit.*)  /* nonce_source_visit 0.0713% */
   *libtilefinch_core.a:navigation_mutations.c.obj(.text.navigation_retire_subtree .text.navigation_retire_subtree.*)  /* navigation_retire_subtree 0.0688% */

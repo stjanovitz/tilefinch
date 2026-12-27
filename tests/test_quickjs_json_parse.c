@@ -21,20 +21,7 @@
 
 #include "tilefinch/budget.h"
 #include "tilefinch/budget_quickjs.h"
-
-#define MIB (1024u * 1024u)
-
-static size_t test_stack_limit(void)
-{
-#if defined(__has_feature)
-#if __has_feature(address_sanitizer)
-    return 4u * MIB;
-#endif
-#elif defined(__SANITIZE_ADDRESS__)
-    return 4u * MIB;
-#endif
-    return 256u * 1024u;
-}
+#include "quickjs_test_limits.h"
 
 typedef struct {
     Budget budget;

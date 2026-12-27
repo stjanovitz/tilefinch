@@ -157,6 +157,27 @@ static bool test_failed_image_waits_for_new_source(void)
     return close_page();
 }
 
+/* Nor does a rebuild of the whole table ask for it again; the page setting
+   the same source again does. */
+static bool test_rebuild_leaves_failed_image(void)
+{
+    CHECK(open_page("", "<img id=bad src='" BROKEN "'><img id=good src='" GIF
+                    "'>", 3000, ""));
+    const ImageResources *images = &navigation.page.images;
+    lxb_dom_node_t *bad = by_id("bad");
+    CHECK(images_node_failed(images, bad));
+    navigation.style_rebuild_required = true;
+    CHECK(step("document.body.className='on'"));
+    CHECK(images_node_failed(images, bad));
+    CHECK(images_find_node(images, by_id("good")) != NULL);
+    CHECK(images->stats.unsupported == 0 && images->stats.failed == 1);
+    navigation.style_rebuild_required = true;
+    CHECK(step("document.getElementById('bad').src='" BROKEN "'"));
+    CHECK(images_node_failed(images, bad));
+    CHECK(images->stats.unsupported == 1);
+    return close_page();
+}
+
 /* Insertions are walked by themselves, CSS images in them included, and a
    hidden parent still hides what is put in it. */
 static bool test_inserted_subtrees_are_walked(void)
@@ -466,7 +487,7 @@ static bool test_unaccounted_images_after_read_dropped_sheet(void)
    sources it records. */
 static const char *many_styles(size_t count)
 {
-    static char styles[4096];
+    static char styles[12288];
     size_t used = 0;
     for (size_t i = 0; i < count && used + 32u < sizeof(styles); i++)
         used += (size_t) snprintf(styles + used, sizeof(styles) - used,
@@ -488,7 +509,7 @@ static const char *many_styles(size_t count)
    the read installed it. */
 static bool test_read_then_part_way_append_rebuilds(void)
 {
-    static char body[8192];
+    static char body[16384];
     snprintf(body, sizeof(body), "<p id=pa>Alpha</p><p id=probe>Probe</p>"
              "<div id=host></div><style>#pa{color:#222222}</style>%s",
              many_styles(STYLE_SOURCE_NODE_LIMIT - 6u));
@@ -543,7 +564,7 @@ static bool test_read_then_part_way_append_rebuilds(void)
    root's rules must be the ones it adopts, not its neighbour's. */
 static bool test_read_after_part_way_append_keeps_scopes(void)
 {
-    static char body[8192];
+    static char body[16384];
     snprintf(body, sizeof(body), "<div id=h0></div><div id=h1></div>"
              "<p id=light>Light</p>%s",
              many_styles(STYLE_SOURCE_NODE_LIMIT - 6u));
@@ -740,30 +761,34 @@ static bool test_equal_style_replacement(void)
     return true;
 }
 
+static bool animated(const char *opacity)
+{
+    return evaluate("pocSummary=getComputedStyle("
+                    "document.getElementById('t')).opacity")
+        && strcmp(navigation.page.script_result.summary, opacity) == 0;
+}
+
 /* The keyframes and animation rules of a <style> that leaves no longer
    animate anything. */
 static bool test_motion_leaves_with_style(void)
 {
-    CHECK(open_page("", "<style id=k>@keyframes g{from{opacity:.5}}</style>"
+    CHECK(open_page("", "<style id=k>@keyframes g{to{opacity:.5}}</style>"
                     "<style id=a>#t{animation:g 9s}</style>"
-                    "<style id=h>@keyframes h{from{opacity:.4}}</style>"
+                    "<style id=h>@keyframes h{to{opacity:.4}}</style>"
                     "<p id=t>Text</p>", 10, ""));
     const Stylesheet *sheet = &navigation.page.stylesheet;
-    CHECK(sheet->motion_css_keyframes == 2 && sheet->motion_css_rules == 1);
+    CHECK(sheet->has_motion_keyframes && animated("0.5"));
     size_t full = navigation.performance.full_relayouts;
     CHECK(step("document.getElementById('k').remove()"));
-    CHECK(sheet->motion_css_keyframes == 1);
+    CHECK(sheet->has_motion_keyframes && animated("1"));
     /* A framework that rewrites a <style> does not add its text again. */
     CHECK(step("document.getElementById('a').textContent="
                "'#t{animation:h 8s}p{color:red}'"));
-    CHECK(sheet->motion_css_keyframes == 1 && sheet->motion_css_rules == 1);
-    CHECK(strcmp(sheet->motion_css, "@keyframes h{from{opacity:.4}}\n"
-                                    "#t{animation:h 8s;}\n") == 0);
+    CHECK(sheet->has_motion_keyframes && animated("0.4"));
     CHECK(step("document.getElementById('a').remove()"));
-    CHECK(sheet->motion_css_keyframes == 1 && sheet->motion_css_rules == 0
-          && sheet->has_motion_keyframes);
+    CHECK(sheet->has_motion_keyframes && animated("1"));
     CHECK(step("document.getElementById('h').remove()"));
-    CHECK(sheet->motion_css_length == 0 && !sheet->has_motion_keyframes);
+    CHECK(!sheet->has_motion_keyframes);
     /* Removing the last <style> with @keyframes also clears
        has_motion_keyframes when a keyframes-free adopted sheet remains. */
     CHECK(step("const s=new CSSStyleSheet();s.replaceSync('p{color:blue}');"
@@ -833,6 +858,36 @@ static bool test_script_reads(void)
          "<p id=c>out</p>",
          "R=S(a).color+S(b).color+S(a).paddingLeft+S(c).paddingLeft",
          "rgb(0, 0, 0)rgb(1, 2, 3)7px0px"},
+        {"review-12-24 css syntax, var normalization, layer/revert-layer, animations, file url, dsd",
+         "<style>"
+         ":root{--ov:HIDDEN}"
+         "#ov{overflow:var(--ov)}"
+         "#badnum{width:40px;width:0x10px;background-position:left 0 top 0}"
+         "@property --len{syntax:'<length>';inherits:true;initial-value:0px}"
+         "@layer a{#rl{color:rgb(0,128,0)}}"
+         "@layer b{#rl{color:rgb(255,0,0);--len:2em;margin-top:var(--len)}"
+         "#rl.x{color:revert-layer}}"
+         "@layer c{#anim{animation:a 1s!important}}"
+         "#anim2{animation:spin 1s}"
+         "#tl{animation-timeline:--a, --b}"
+         "@container (width > 10px) or (unknown-feat: 1){#cq{color:rgb(1,2,3)}}"
+         "</style>"
+         "<div id=ov></div><div id=badnum></div>"
+         "<div id=rl class=x></div>"
+         "<div id=anim style='animation:b 2s!important'></div>"
+         "<div id=anim2 style='animation:1s 2s 3s'></div>"
+         "<div id=tl></div>"
+         "<div style='container-type:inline-size;width:200px'><p id=cq>c</p></div>"
+         "<div id=dsd><template shadowrootmode=open>"
+         "<svg><template></template></svg><p id=after>ok</p></template></div>",
+         "const u=new URL('file:///a');u.host='localhost:80';"
+         "R=[S(ov).overflowX,S(badnum).width,S(rl).color,"
+         "S(anim).animationName,S(anim2).animationName,S(tl).animationTimeline,"
+         "S(cq).color,CSS.supports('color','rgb(255, 0, 0) garbage'),"
+         "CSS.supports('(color: red) and (display: block) (margin: 0)'),"
+         "u.href,dsd.children.length,dsd.shadowRoot.mode,dsd.shadowRoot.children.length,"
+         "dsd.shadowRoot.querySelector('#after').textContent].join('|')",
+         "hidden|40px|rgb(0, 128, 0)|b|spin|--a, --b|rgb(0, 0, 0)|false|false|file:///a|0|open|2|ok"},
         {"slotted rule of a host inside a shadow tree",
          "<div id=a></div>",
          "const s=new CSSStyleSheet();s.replaceSync('::slotted(p)"
@@ -2095,6 +2150,49 @@ static bool test_painting_page_loads_revealed_images(void)
     return close_page();
 }
 
+#define SIZE_SVG "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/" \
+    "svg' width='80' height='60'%3E%3Cpath d='M0 0h80v60H0z'/%3E%3C/svg%3E"
+/* img.width and height are the size a loaded picture is shown at, without
+   its padding and border; attributes and natural size stand in for it. */
+static bool test_image_size_is_the_rendered_one(void)
+{
+    CHECK(open_page("img{display:block}"
+                    "#pad{padding:5px;border:2px solid}",
+                    "<img id=tall height=120 src=\"" SIZE_SVG "\">"
+                    "<img id=pad height=30 src=\"" SIZE_SVG "\">"
+                    "<img id=css width=10 style=width:40px src=\"" SIZE_SVG "\">"
+                    "<img id=none width=70 height=9>", 3000, ""));
+    static const char *const sizes[] = {
+        "document.getElementById('tall').width===160"
+        "&&document.getElementById('tall').height===120",
+        "document.getElementById('pad').width===40"
+        "&&document.getElementById('pad').height===30",
+        "document.getElementById('css').width===40"
+        "&&document.getElementById('css').height===30",
+        "document.getElementById('none').width===70"
+        "&&document.getElementById('none').height===9"
+    };
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++)
+        CHECK(script_holds(sizes[i]));
+    return close_page();
+}
+
+/* The picture of the video a page declares stands in for a player's poster,
+   not for one of a muted loop that decorates the page. */
+static bool test_decoration_video_has_no_declared_picture(void)
+{
+    CHECK(open_page("video{display:block;width:80px;height:60px}",
+                    "<video id=player src=/a.mp4></video>"
+                    "<video id=loop loop muted src=/b.mp4></video>"
+                    "<script type=application/ld+json>{\"@type\":"
+                    "\"VideoObject\",\"name\":\"Film\",\"thumbnailUrl\":\""
+                    GIF "\",\"contentUrl\":\"/a.mp4\"}</script>", 3000, ""));
+    const ImageResources *images = &navigation.page.images;
+    CHECK(images_find_node(images, by_id("player")) != NULL);
+    CHECK(images_find_node(images, by_id("loop")) == NULL);
+    return close_page();
+}
+
 /* An <img> whose pixels arrive late, with width and height attributes and
    one specified width: its box comes from the attributes' ratio, so when
    the natural size is exactly that pair it paints in place
@@ -2687,6 +2785,7 @@ int main(int argc, char **argv)
         {"new source", test_new_source_examines_one_image},
         {"reveal", test_revealed_image_is_found},
         {"failed image", test_failed_image_waits_for_new_source},
+        {"failed image rebuild", test_rebuild_leaves_failed_image},
         {"inserted subtrees", test_inserted_subtrees_are_walked},
         {"inserted relatives", test_insertion_styles_relatives},
         {"revealed later images", test_revealed_later_images_resolve},
@@ -2735,6 +2834,8 @@ int main(int argc, char **argv)
         {"inserted wrapper svg", test_inserted_wrapper_finds_inline_svg},
         {"evicted stays loaded", test_evicted_image_stays_loaded_to_script},
         {"evicted new source", test_evicted_image_new_source_loads_again},
+        {"image size", test_image_size_is_the_rendered_one},
+        {"decoration video", test_decoration_video_has_no_declared_picture},
         {"ratio slot", test_ratio_slot_matches_fresh_build},
         {"ratio mismatch", test_ratio_slot_size_mismatch_relayouts},
         {"ratio 2x", test_ratio_slot_scaled_source_relayouts},

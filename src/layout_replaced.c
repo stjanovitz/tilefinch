@@ -50,6 +50,15 @@ static TILEFINCH_OUT_OF_LINE bool layout_svg_view_box_size(
     return true;
 }
 
+/* An <svg>'s width or height in pixels, or -1 for a percentage or none. */
+static int layout_svg_attribute_size(lxb_dom_node_t *node, const char *name)
+{
+    size_t length = 0;
+    const char *value = document_attribute(node, name, &length);
+    return value != NULL && memchr(value, '%', length) != NULL
+        ? -1 : html_dimension_attribute(node, name);
+}
+
 void layout_replaced_info(LayoutContext *context, lxb_dom_node_t *node,
                           const ComputedStyle *style,
                           LayoutReplacedInfo *info)
@@ -64,14 +73,51 @@ void layout_replaced_info(LayoutContext *context, lxb_dom_node_t *node,
        lengths; canvas as a 300x150 bitmap with that ratio. */
     bool default_lengths = tag == LXB_TAG_VIDEO || tag == LXB_TAG_IFRAME
                            || audio_controls;
-    int width = available ? image_resource_intrinsic_width(image) : 0;
-    int height = available ? image_resource_intrinsic_height(image) : 0;
-    if ((default_lengths || canvas) && (width <= 0 || height <= 0)) {
+    /* A frame's picture is drawn to the box it got, so it says nothing of
+       the size the frame should have. */
+    bool natural = available && tag != LXB_TAG_IFRAME;
+    int width = natural ? image_resource_intrinsic_width(image) : 0;
+    int height = natural ? image_resource_intrinsic_height(image) : 0;
+    if (canvas) {
+        /* A published bitmap may hold fewer pixels than the page asked for. */
+        width = html_dimension_attribute(node, "width");
+        height = html_dimension_attribute(node, "height");
+        if (width < 0) width = 300;
+        if (height < 0) height = 150;
+    } else if (default_lengths && (width <= 0 || height <= 0)) {
         width = 300;
         height = audio_controls ? 54 : 150;
     }
+    /* An <svg> without a viewBox has a ratio only from two sizes in
+       pixels; a side without one is as long as the default object. */
+    size_t length = 0;
+    /* One without a width or a height shows nothing: pages keep symbols and
+       filters in such an element. */
+    int across = tag == LXB_TAG_SVG
+        ? layout_svg_attribute_size(node, "width") : -1;
+    int down = tag == LXB_TAG_SVG
+        ? layout_svg_attribute_size(node, "height") : -1;
+    bool nothing = tag == LXB_TAG_SVG
+        && ((style->has_width ? !style->width_percent && style->width == 0
+                                    && style->width_offset == 0
+                              : across == 0)
+            || (style->has_height ? !style->height_percent
+                                        && style->height == 0 : down == 0));
+    if (nothing) {
+        available = false;
+        width = height = 0;
+    }
+    bool sides = tag == LXB_TAG_SVG && !nothing && (available
+        ? image->svg_box == IMAGE_SVG_BOX_CUT
+            || image->svg_box == IMAGE_SVG_BOX_FOLLOWED
+        : document_attribute(node, "viewBox", &length) == NULL);
+    if (sides) {
+        sides = across <= 0 || down <= 0;
+        width = across > 0 ? across : 300;
+        height = down > 0 ? down : 150;
+    }
     enum { PAST_ANY_CONTAINER = 8192 };
-    bool ratio_only = (available
+    bool ratio_only = !nothing && (available
             || (tag == LXB_TAG_SVG
                 && layout_svg_view_box_size(node, &width, &height)))
         && !(style->aspect_width > 0 && style->aspect_height > 0)
@@ -91,9 +137,55 @@ void layout_replaced_info(LayoutContext *context, lxb_dom_node_t *node,
         .canvas = canvas,
         .audio_controls = audio_controls,
         .ratio_only = ratio_only,
-        .fallback_dimensions = !available && default_lengths
+        .fallback_dimensions = (sides || (!natural && default_lengths))
             && !(style->aspect_width > 0 && style->aspect_height > 0)
     };
+}
+
+bool layout_replaced_overflows(const lxb_dom_node_t *node,
+                               const ComputedStyle *style,
+                               const LayoutReplacedInfo *info)
+{
+    return node->local_name == LXB_TAG_SVG
+        && (!info->ratio_only || style->has_width || style->has_height);
+}
+
+void layout_place_inline_svg(DrawCommand *command, const ComputedStyle *style)
+{
+    const ImageResource *image = command->image;
+    if (image == NULL || image->svg_box == IMAGE_SVG_BOX_STRETCHED) return;
+    int width = image_resource_intrinsic_width(image);
+    int height = image_resource_intrinsic_height(image);
+    if (image->svg_box == IMAGE_SVG_BOX_CUT) {
+        if (image->svg_overflows) {
+            command->x = layout_add_coordinate(command->x, -image->svg_left);
+            command->y = layout_add_coordinate(command->y, -image->svg_above);
+            command->width = image->full_width;
+            command->height = image->full_height;
+            return;
+        }
+        if (width == command->width && height == command->height) return;
+        command->image_fit = LAYOUT_IMAGE_FIT_SPRITE;
+        draw_command_set_image_offset(command, 0, 0);
+        draw_command_set_image_sprite_size(command, width, height);
+        return;
+    }
+    /* A picture of a size of its own, or without its markup to draw it
+       again from, is scaled as it is. */
+    int64_t apart = (int64_t) width * command->height
+        - (int64_t) height * command->width;
+    if (apart < 0) apart = -apart;
+    bool sized = style->has_width && !style->width_percent
+        && style->has_height && !style->height_percent;
+    if (image->svg_box == IMAGE_SVG_BOX_RATIO
+        && (sized || image->encoded == NULL)) {
+        if (apart > width && apart > height)
+            command->image_fit = LAYOUT_IMAGE_FIT_CONTAIN;
+        return;
+    }
+    /* The CSS size of the box, for the raster (RetargetNeed.box). */
+    draw_command_set_image_sprite_size(command, command->width,
+                                       command->height);
 }
 
 void layout_replaced_note_unresolved(LayoutContext *context,

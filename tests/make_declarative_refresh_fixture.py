@@ -68,13 +68,14 @@ PAGES = [
      "<!doctype html><title>Base</title><base href=\"https://refresh.test/sub/\">"
      "<meta http-equiv=\"refresh\" content=\" 0 ; url = 'page' \"><p>Base.</p>", []),
     ("/sub/page", "<!doctype html><title>Sub page</title><p>Resolved against the base.</p>", []),
-    # Page-script navigations: only location.replace() replaces the entry.
+    # Page-script navigations: once the page has loaded, only
+    # location.replace() replaces the entry.
     ("/assign",
      "<!doctype html><title>Assign</title><p>Assigning.</p><script>"
-     "setTimeout(function(){location.assign('/target')},0)</script>", []),
+     "onload=function(){setTimeout(function(){location.assign('/target')},0)}</script>", []),
     ("/href",
      "<!doctype html><title>Href</title><p>Setting href.</p><script>"
-     "setTimeout(function(){location.href='/target'},0)</script>", []),
+     "onload=function(){setTimeout(function(){location.href='/target'},0)}</script>", []),
     ("/replace-state",
      "<!doctype html><title>Replace state</title><p>Same document.</p>"
      "<script>history.replaceState(null,'','/replaced-state')</script>", []),
@@ -88,6 +89,10 @@ PAGES = [
     ("/long-meta",
      "<!doctype html><title>Long meta</title><meta http-equiv=\"refresh\" "
      "content=\"0; url=" + H + "/target?" + "a" * 2100 + "\"><p>Stays.</p>", []),
+    # A tall page with an autofocus field at its top.
+    ("/tall",
+     "<!doctype html><title>Tall</title><body style=\"margin:0;height:3000px\">"
+     "<input id=\"field\" autofocus><script>var ready=1</script>", []),
 ]
 if os.path.isdir(OUT):
     shutil.rmtree(OUT)

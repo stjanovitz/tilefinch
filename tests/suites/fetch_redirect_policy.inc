@@ -371,8 +371,6 @@ static bool test_numeric_hosts_classified_by_address(Budget *budget,
         "8.8.2056",           /* a.b.c */
         "010.010.010.010",    /* octal parts */
         "0x8.0x8.0x8.0x8",
-        "4294967296",         /* out of range: no address, never local */
-        "08",                 /* a stray octal digit: never local */
         "[2001:db8::1]"       /* a public IPv6 literal has no dot either */
     };
     static const char *const private_hosts[] = {
@@ -405,6 +403,23 @@ static bool test_numeric_hosts_classified_by_address(Budget *budget,
                     public_hosts[i], numeric_host_seen_url);
             return false;
         }
+    }
+    /* Out of range, and a stray octal digit: no address, so no request. */
+    static const char *const no_hosts[] = {
+        "http://4294967296/", "http://08/"
+    };
+    for (size_t i = 0; i < sizeof(no_hosts) / sizeof(no_hosts[0]); i++) {
+        FetchRequest navigation = {
+            .method = "GET",
+            .sec_fetch_dest = "document",
+            .sec_fetch_mode = "navigate",
+            .redirect_url_validator = numeric_host_record_and_refuse
+        };
+        numeric_host_seen_url[0] = '\0';
+        FetchResult result = {.budget = budget};
+        CHECK(!fetch_redirect(budget, no_hosts[i], &navigation, &result));
+        fetch_result_destroy(&result);
+        CHECK(numeric_host_seen_url[0] == '\0');
     }
     for (size_t i = 0;
          i < sizeof(private_hosts) / sizeof(private_hosts[0]); i++) {
@@ -561,7 +576,7 @@ static bool test_script_form_private_network_admission(unsigned port)
     bool started = browser_engine_begin_navigation_url(
         engine, script_url, 65536, 1000, record_history);
     budget_clear_failure_injection(navigation->budget);
-    CHECK(!started && navigation->pending_navigation_referer[0] == '\0');
+    CHECK(!started && navigation->intent.initiator_url[0] == '\0');
     browser_engine_restore_script_navigation_attribution(
         engine, &attribution);
     /* Now exercise that retry too. It must keep the restored initiator. */

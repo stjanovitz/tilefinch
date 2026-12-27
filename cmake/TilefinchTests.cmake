@@ -22,6 +22,15 @@ if(PSP_BROWSER_BUILD_TESTS)
         add_executable(${target} ${ARGN})
         set_property(GLOBAL APPEND PROPERTY TILEFINCH_TEST_BINARIES ${target})
     endfunction()
+    # Keep the common case together. Calling the existing binary helper also
+    # registers the dependency in the aggregate development build.
+    function(tilefinch_unit_test target source library labels timeout)
+        tilefinch_add_test_binary(${target} ${source})
+        target_link_libraries(${target} PRIVATE ${library})
+        add_test(NAME ${target} COMMAND ${target})
+        set_tests_properties(${target} PROPERTIES LABELS "${labels}" TIMEOUT ${timeout})
+    endfunction()
+
     # A test decided by its output and its exit status together:
     #   tilefinch_add_output_test(<name> COMMAND <program> <args>...
     #       EXPECT <pattern>... [REJECT <pattern>...] TIMEOUT <seconds>)
@@ -94,11 +103,9 @@ if(PSP_BROWSER_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/http-preview-scroll-ahead")
     set_tests_properties(tilefinch-device-view-tests PROPERTIES
         LABELS "tilefinch;embedder;psp" TIMEOUT 20)
-    tilefinch_add_test_binary(tilefinch-shared-helper-tests tests/test_shared_helpers.c)
-    target_link_libraries(tilefinch-shared-helper-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-shared-helper-tests COMMAND tilefinch-shared-helper-tests)
-    set_tests_properties(tilefinch-shared-helper-tests PROPERTIES
-        LABELS "tilefinch;unit;media;storage" TIMEOUT 20)
+    tilefinch_unit_test(tilefinch-shared-helper-tests
+        tests/test_shared_helpers.c tilefinch_core
+        "tilefinch;unit;media;storage" 20)
     tilefinch_add_test_binary(tilefinch-lexbor-table-tests tests/test_lexbor_tables.c)
     target_link_libraries(tilefinch-lexbor-table-tests PRIVATE lexbor_static)
     target_include_directories(tilefinch-lexbor-table-tests PRIVATE "${TILEFINCH_LEXBOR_TABLE_DIR}")
@@ -118,48 +125,32 @@ if(PSP_BROWSER_BUILD_TESTS)
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_apply_patch.cmake)
     set_tests_properties(tilefinch-apply-patch-tests PROPERTIES
         LABELS "tilefinch;unit;tooling" TIMEOUT 30)
-    tilefinch_add_test_binary(tilefinch-youtube-playlist-tests tests/test_youtube_playlist.c)
-    target_link_libraries(tilefinch-youtube-playlist-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-youtube-playlist-tests COMMAND tilefinch-youtube-playlist-tests)
-    set_tests_properties(tilefinch-youtube-playlist-tests PROPERTIES
-        LABELS "tilefinch;unit;provider;media;journey" TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-youtube-playlist-tests
+        tests/test_youtube_playlist.c tilefinch_core
+        "tilefinch;unit;provider;media;journey" 30)
     if(NOT PSP)
-        tilefinch_add_test_binary(tilefinch-youtube-feed-auth-tests tests/test_youtube_feed_auth.c)
-        target_link_libraries(tilefinch-youtube-feed-auth-tests PRIVATE tilefinch_core)
-        add_test(NAME tilefinch-youtube-feed-auth-tests COMMAND tilefinch-youtube-feed-auth-tests)
-        set_tests_properties(tilefinch-youtube-feed-auth-tests PROPERTIES
-            LABELS "tilefinch;unit;provider" TIMEOUT 20)
+        tilefinch_unit_test(tilefinch-youtube-feed-auth-tests
+            tests/test_youtube_feed_auth.c tilefinch_core
+            "tilefinch;unit;provider" 20)
     endif()
-    tilefinch_add_test_binary(tilefinch-linked-video-preview-tests tests/test_linked_video_preview.c)
-    target_link_libraries(tilefinch-linked-video-preview-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-linked-video-preview-tests COMMAND tilefinch-linked-video-preview-tests)
-    set_tests_properties(tilefinch-linked-video-preview-tests PROPERTIES
-        LABELS "tilefinch;unit;navigation;resources" TIMEOUT 30)
-    tilefinch_add_test_binary(tilefinch-compact-controls-tests tests/test_compact_controls.c)
-    target_link_libraries(tilefinch-compact-controls-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-compact-controls-tests COMMAND tilefinch-compact-controls-tests)
-    set_tests_properties(tilefinch-compact-controls-tests PROPERTIES
-        LABELS "tilefinch;unit;layout;controls" TIMEOUT 20)
-    tilefinch_add_test_binary(tilefinch-layout-shared-model-tests tests/test_layout_shared_models.c)
-    target_link_libraries(tilefinch-layout-shared-model-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-layout-shared-model-tests COMMAND tilefinch-layout-shared-model-tests)
-    set_tests_properties(tilefinch-layout-shared-model-tests PROPERTIES
-        LABELS "tilefinch;unit;layout;controls" TIMEOUT 20)
-    tilefinch_add_test_binary(tilefinch-media-queries-tests tests/test_media_queries.c)
-    target_link_libraries(tilefinch-media-queries-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-media-queries-tests COMMAND tilefinch-media-queries-tests)
-    set_tests_properties(tilefinch-media-queries-tests PROPERTIES
-        LABELS "tilefinch;unit;script;style" TIMEOUT 20)
-    tilefinch_add_test_binary(tilefinch-dom-intrinsics-tests tests/test_dom_intrinsics.c)
-    target_link_libraries(tilefinch-dom-intrinsics-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-dom-intrinsics-tests COMMAND tilefinch-dom-intrinsics-tests)
-    set_tests_properties(tilefinch-dom-intrinsics-tests PROPERTIES
-        LABELS "tilefinch;unit;script;dom" TIMEOUT 20)
-    tilefinch_add_test_binary(tilefinch-dom-native-reentry-tests tests/test_dom_native_reentry.c)
-    target_link_libraries(tilefinch-dom-native-reentry-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-dom-native-reentry-tests COMMAND tilefinch-dom-native-reentry-tests)
-    set_tests_properties(tilefinch-dom-native-reentry-tests PROPERTIES
-        LABELS "tilefinch;unit;script;dom" TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-linked-video-preview-tests
+        tests/test_linked_video_preview.c tilefinch_core
+        "tilefinch;unit;navigation;resources" 30)
+    tilefinch_unit_test(tilefinch-compact-controls-tests
+        tests/test_compact_controls.c tilefinch_core
+        "tilefinch;unit;layout;controls" 20)
+    tilefinch_unit_test(tilefinch-layout-shared-model-tests
+        tests/test_layout_shared_models.c tilefinch_core
+        "tilefinch;unit;layout;controls" 20)
+    tilefinch_unit_test(tilefinch-media-queries-tests
+        tests/test_media_queries.c tilefinch_core
+        "tilefinch;unit;script;style" 20)
+    tilefinch_unit_test(tilefinch-dom-intrinsics-tests
+        tests/test_dom_intrinsics.c tilefinch_core
+        "tilefinch;unit;script;dom" 20)
+    tilefinch_unit_test(tilefinch-dom-native-reentry-tests
+        tests/test_dom_native_reentry.c tilefinch_core
+        "tilefinch;unit;script;dom" 30)
     tilefinch_add_test_binary(tilefinch-web-crypto-tests tests/test_web_crypto.c)
     target_link_libraries(tilefinch-web-crypto-tests PRIVATE tilefinch_core)
     target_compile_definitions(tilefinch-web-crypto-tests PRIVATE
@@ -239,6 +230,15 @@ if(PSP_BROWSER_BUILD_TESTS)
         add_test(NAME tilefinch-indic-sequence-tests
             COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_indic_sequences.py")
         set_tests_properties(tilefinch-indic-sequence-tests PROPERTIES LABELS "tilefinch" TIMEOUT 30)
+        if(UNIX)
+            foreach(suite IN ITEMS runner_guards fixture_server_lifecycle)
+                string(REPLACE "_" "-" test_name "${suite}")
+                add_test(NAME tilefinch-${test_name}-tests
+                    COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_${suite}.py")
+                set_tests_properties(tilefinch-${test_name}-tests PROPERTIES
+                    LABELS "tilefinch;unit;tooling" TIMEOUT 30)
+            endforeach()
+        endif()
         # Every shipped literal status toast has an active-catalog key, and
         # the catalog keeps no key the browser no longer looks up.
         add_test(NAME tilefinch-ui-toast-catalog-tests
@@ -259,7 +259,7 @@ if(PSP_BROWSER_BUILD_TESTS)
             COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ui_translation_resources.py)
         set_tests_properties(tilefinch-ui-translation-resources-tests PROPERTIES
-            LABELS "tilefinch;unit;ui;tooling" TIMEOUT 10)
+            LABELS "tilefinch;unit;ui;tooling" TIMEOUT 30)
         if(TARGET tilefinch-offline-library-fixture)
             add_test(NAME tilefinch-offline-app-fixture-tests
                 COMMAND ${Python3_EXECUTABLE}
@@ -290,6 +290,13 @@ if(PSP_BROWSER_BUILD_TESTS)
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_js_profile_report.py)
         set_tests_properties(tilefinch-js-profile-report-tests PROPERTIES
             LABELS "tilefinch;unit;javascript;tooling" TIMEOUT 10)
+        if(UNIX AND TILEFINCH_WORKTREE_CCACHE AND _tilefinch_ccache)
+            add_test(NAME tilefinch-worktree-cache-tests
+                COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_worktree_ccache.py)
+            set_tests_properties(tilefinch-worktree-cache-tests PROPERTIES
+                LABELS "tilefinch;unit;tooling" TIMEOUT 60)
+        endif()
         add_test(NAME tilefinch-work-vector-report-tests
             COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_work_vector_report.py)
@@ -305,6 +312,20 @@ if(PSP_BROWSER_BUILD_TESTS)
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_perf_journey_metrics.py)
         set_tests_properties(tilefinch-perf-journey-metrics-tests PROPERTIES
             LABELS "tilefinch;unit;performance;tooling" TIMEOUT 10)
+        if(UNIX)
+            add_test(NAME tilefinch-compute-tests
+                COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_compute.py)
+            set_tests_properties(tilefinch-compute-tests PROPERTIES
+                LABELS "tilefinch;unit;tooling" TIMEOUT 30)
+            add_test(NAME tilefinch-release-verification-tests
+                COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_release_verification.py)
+            set_tests_properties(tilefinch-release-verification-tests PROPERTIES
+                LABELS "tilefinch;unit;tooling" TIMEOUT 60)
+        endif()
+        add_test(NAME tilefinch-focus-selection-tests
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_focus_selection.py)
+        set_tests_properties(tilefinch-focus-selection-tests PROPERTIES
+            LABELS "tilefinch;unit;tooling" TIMEOUT 30)
         add_test(NAME tilefinch-storage-tests
             COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_storage.py)
@@ -407,6 +428,11 @@ if(PSP_BROWSER_BUILD_TESTS)
                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_psplink_basic_view.py)
             set_tests_properties(tilefinch-psplink-basic-view-tooling-tests PROPERTIES
                 LABELS "tilefinch;unit;navigation;tooling" TIMEOUT 30)
+            add_test(NAME tilefinch-psplink-responsiveness-tooling-tests
+                COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_psplink_responsiveness.py)
+            set_tests_properties(tilefinch-psplink-responsiveness-tooling-tests PROPERTIES
+                LABELS "tilefinch;unit;navigation;tooling" TIMEOUT 30)
             add_test(NAME tilefinch-declarative-refresh-lab-tests
                 COMMAND ${Python3_EXECUTABLE}
                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_declarative_refresh_lab.py
@@ -480,7 +506,7 @@ if(PSP_BROWSER_BUILD_TESTS)
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_computed_style_registry.py
                 ${CMAKE_CURRENT_SOURCE_DIR})
         set_tests_properties(tilefinch-computed-style-registry-tests
-            PROPERTIES LABELS "tilefinch;unit;architecture" TIMEOUT 20)
+            PROPERTIES LABELS "tilefinch;unit;architecture;style" TIMEOUT 20)
         add_test(NAME tilefinch-diagnostic-switch-registry-tests
             COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_diagnostic_switches.py
@@ -566,17 +592,13 @@ if(PSP_BROWSER_BUILD_TESTS)
         TILEFINCH_TEST_METRIC_SANS_FONT="${PSP_BROWSER_METRIC_SANS_FONT}"
         TILEFINCH_TEST_METRIC_SANS_BOLD_FONT="${PSP_BROWSER_METRIC_SANS_BOLD_FONT}")
 
-    tilefinch_add_test_binary(tilefinch-gamepad-tests tests/test_gamepad.c)
-    target_link_libraries(tilefinch-gamepad-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-gamepad-tests COMMAND tilefinch-gamepad-tests)
-    set_tests_properties(tilefinch-gamepad-tests PROPERTIES
-        LABELS "tilefinch;unit;javascript;input" TIMEOUT 10)
+    tilefinch_unit_test(tilefinch-gamepad-tests
+        tests/test_gamepad.c tilefinch_core
+        "tilefinch;unit;javascript;input" 10)
 
-    tilefinch_add_test_binary(tilefinch-multiplayer-tests tests/test_multiplayer.c)
-    target_link_libraries(tilefinch-multiplayer-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-multiplayer-tests COMMAND tilefinch-multiplayer-tests)
-    set_tests_properties(tilefinch-multiplayer-tests PROPERTIES
-        LABELS "tilefinch;unit;javascript;network" TIMEOUT 10)
+    tilefinch_unit_test(tilefinch-multiplayer-tests
+        tests/test_multiplayer.c tilefinch_core
+        "tilefinch;unit;javascript;network" 10)
     if(NOT PSP)
         find_program(TILEFINCH_TEST_NODE_EXECUTABLE NAMES node)
         # Treadline's Node tests. Without node they are still registered,
@@ -691,20 +713,13 @@ if(PSP_BROWSER_BUILD_TESTS)
         TILEFINCH_TEST_METRIC_SANS_FONT="${PSP_BROWSER_METRIC_SANS_FONT}"
         TILEFINCH_TEST_METRIC_SANS_BOLD_FONT="${PSP_BROWSER_METRIC_SANS_BOLD_FONT}")
 
-    tilefinch_add_test_binary(tilefinch-text-bidi-tests tests/test_text_bidi.c)
-    target_link_libraries(tilefinch-text-bidi-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-text-bidi-tests COMMAND tilefinch-text-bidi-tests)
-    set_tests_properties(tilefinch-text-bidi-tests PROPERTIES
-        LABELS "tilefinch;unit;layout;unicode" TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-text-bidi-tests
+        tests/test_text_bidi.c tilefinch_core
+        "tilefinch;unit;layout;unicode" 30)
 
-    tilefinch_add_test_binary(tilefinch-paint-image-geometry-tests
-        tests/test_paint_image_geometry.c)
-    target_link_libraries(tilefinch-paint-image-geometry-tests PRIVATE
-        tilefinch_core)
-    add_test(NAME tilefinch-paint-image-geometry-tests
-        COMMAND tilefinch-paint-image-geometry-tests)
-    set_tests_properties(tilefinch-paint-image-geometry-tests PROPERTIES
-        LABELS "tilefinch;unit;layout;image" TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-paint-image-geometry-tests
+        tests/test_paint_image_geometry.c tilefinch_core
+        "tilefinch;unit;layout;image" 30)
 
     tilefinch_add_test_binary(tilefinch-svg-raster-parity-tests
         tests/test_svg_raster_parity.c)
@@ -749,14 +764,9 @@ if(PSP_BROWSER_BUILD_TESTS)
         COMMAND tilefinch-swdec-fmp4-sizing-tests)
     set_tests_properties(tilefinch-swdec-fmp4-sizing-tests PROPERTIES
         LABELS "tilefinch;unit;media" TIMEOUT 10)
-    tilefinch_add_test_binary(tilefinch-media-seek-prime-tests
-        tests/test_media_seek_prime.c)
-    target_link_libraries(tilefinch-media-seek-prime-tests PRIVATE
-        tilefinch_core)
-    add_test(NAME tilefinch-media-seek-prime-tests
-        COMMAND tilefinch-media-seek-prime-tests)
-    set_tests_properties(tilefinch-media-seek-prime-tests PROPERTIES
-        LABELS "tilefinch;unit;media" TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-media-seek-prime-tests
+        tests/test_media_seek_prime.c tilefinch_core
+        "tilefinch;unit;media" 30)
     tilefinch_add_test_binary(tilefinch-swdec-sync-tests
         tests/test_swdec_sync.c src/swdec/swdec_csc.c)
     target_include_directories(tilefinch-swdec-sync-tests PRIVATE
@@ -766,33 +776,18 @@ if(PSP_BROWSER_BUILD_TESTS)
         COMMAND tilefinch-swdec-sync-tests)
     set_tests_properties(tilefinch-swdec-sync-tests PROPERTIES
         LABELS "tilefinch;unit;media" TIMEOUT 30)
-    tilefinch_add_test_binary(tilefinch-media-candidates-tests
-        tests/test_media_candidates.c)
-    target_link_libraries(tilefinch-media-candidates-tests PRIVATE
-        tilefinch_core)
-    add_test(NAME tilefinch-media-candidates-tests
-        COMMAND tilefinch-media-candidates-tests)
-    set_tests_properties(tilefinch-media-candidates-tests PROPERTIES
-        LABELS "tilefinch;unit;media" TIMEOUT 10)
-    tilefinch_add_test_binary(tilefinch-media-failure-message-tests
-        tests/test_media_failure_message.c)
-    target_link_libraries(tilefinch-media-failure-message-tests PRIVATE
-        tilefinch_core)
-    add_test(NAME tilefinch-media-failure-message-tests
-        COMMAND tilefinch-media-failure-message-tests)
-    set_tests_properties(tilefinch-media-failure-message-tests PROPERTIES
-        LABELS "tilefinch;unit;media;ui" TIMEOUT 10)
-    tilefinch_add_test_binary(tilefinch-media-open-memory-tests
-        tests/test_media_open_memory.c)
-    target_link_libraries(tilefinch-media-open-memory-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-media-open-memory-tests COMMAND tilefinch-media-open-memory-tests)
-    set_tests_properties(tilefinch-media-open-memory-tests PROPERTIES
-        LABELS "tilefinch;unit;media;memory;state" TIMEOUT 10)
-    tilefinch_add_test_binary(tilefinch-media-hls-tests tests/test_media_hls.c)
-    target_link_libraries(tilefinch-media-hls-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-media-hls-tests COMMAND tilefinch-media-hls-tests)
-    set_tests_properties(tilefinch-media-hls-tests PROPERTIES
-        LABELS "tilefinch;unit;media;network;parser" TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-media-candidates-tests
+        tests/test_media_candidates.c tilefinch_core
+        "tilefinch;unit;media" 10)
+    tilefinch_unit_test(tilefinch-media-failure-message-tests
+        tests/test_media_failure_message.c tilefinch_core
+        "tilefinch;unit;media;ui" 10)
+    tilefinch_unit_test(tilefinch-media-open-memory-tests
+        tests/test_media_open_memory.c tilefinch_core
+        "tilefinch;unit;media;memory;state" 10)
+    tilefinch_unit_test(tilefinch-media-hls-tests
+        tests/test_media_hls.c tilefinch_core
+        "tilefinch;unit;media;network;parser" 30)
     tilefinch_add_test_binary(tilefinch-media-mp3-tests tests/test_media_mp3.c)
     target_link_libraries(tilefinch-media-mp3-tests PRIVATE tilefinch_core)
     target_compile_definitions(tilefinch-media-mp3-tests PRIVATE
@@ -800,14 +795,9 @@ if(PSP_BROWSER_BUILD_TESTS)
     add_test(NAME tilefinch-media-mp3-tests COMMAND tilefinch-media-mp3-tests)
     set_tests_properties(tilefinch-media-mp3-tests PROPERTIES
         LABELS "tilefinch;unit;media;network;parser" TIMEOUT 30)
-    tilefinch_add_test_binary(tilefinch-media-worker-request-tests
-        tests/test_media_worker_request.c)
-    target_link_libraries(tilefinch-media-worker-request-tests PRIVATE
-        tilefinch_core)
-    add_test(NAME tilefinch-media-worker-request-tests
-        COMMAND tilefinch-media-worker-request-tests)
-    set_tests_properties(tilefinch-media-worker-request-tests PROPERTIES
-        LABELS "tilefinch;unit;media;network;security" TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-media-worker-request-tests
+        tests/test_media_worker_request.c tilefinch_core
+        "tilefinch;unit;media;network;security" 30)
     tilefinch_add_test_binary(tilefinch-psp-hls-gzip-tests
         tests/test_psp_hls_gzip.c src/psp_hls_gzip.c)
     target_include_directories(tilefinch-psp-hls-gzip-tests PRIVATE
@@ -862,11 +852,9 @@ if(PSP_BROWSER_BUILD_TESTS)
     add_test(NAME tilefinch-feed-view-tests COMMAND tilefinch-feed-view-tests)
     set_tests_properties(tilefinch-feed-view-tests PROPERTIES
         LABELS "tilefinch;unit;reader;navigation" TIMEOUT 30)
-    tilefinch_add_test_binary(tilefinch-reader-mode-tests tests/test_reader_mode.c)
-    target_link_libraries(tilefinch-reader-mode-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-reader-mode-tests COMMAND tilefinch-reader-mode-tests)
-    set_tests_properties(tilefinch-reader-mode-tests PROPERTIES
-        LABELS "tilefinch;unit;reader;performance" TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-reader-mode-tests
+        tests/test_reader_mode.c tilefinch_core
+        "tilefinch;unit;reader;performance" 30)
     tilefinch_add_test_binary(tilefinch-host-media-timing-tests
         tests/test_host_media_timing.c)
     add_test(NAME tilefinch-host-media-timing-tests
@@ -892,11 +880,9 @@ if(PSP_BROWSER_BUILD_TESTS)
         DEPENDS tilefinch-host-media-timing-tests
         COMMENT "Running opt-in one-hour virtual media timing simulation"
         VERBATIM)
-    tilefinch_add_test_binary(tilefinch-media-dom-tests tests/test_media_dom.c)
-    target_link_libraries(tilefinch-media-dom-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-media-dom-tests COMMAND tilefinch-media-dom-tests)
-    set_tests_properties(tilefinch-media-dom-tests PROPERTIES
-        LABELS "tilefinch;unit;media;javascript" TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-media-dom-tests
+        tests/test_media_dom.c tilefinch_core
+        "tilefinch;unit;media;javascript" 30)
 
     function(tilefinch_add_unit_suite test_name)
         if(ARGC GREATER 1)
@@ -950,42 +936,22 @@ if(PSP_BROWSER_BUILD_TESTS)
             TIMEOUT 120)
     endif()
 
-    tilefinch_add_test_binary(tilefinch-url-tests tests/test_url.c)
-    target_link_libraries(tilefinch-url-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-url-tests COMMAND tilefinch-url-tests)
-    set_tests_properties(tilefinch-url-tests PROPERTIES
-        LABELS "tilefinch;unit;security"
-        TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-url-tests
+        tests/test_url.c tilefinch_core
+        "tilefinch;unit;security" 30)
 
     # Per-site storage: RAM allowances and growth, the Memory Stick offer,
     # both stick tiers across a reboot, torn logs and compaction.
-    tilefinch_add_test_binary(tilefinch-session-site-storage-tests
-        tests/test_session_site_storage.c)
-    target_link_libraries(tilefinch-session-site-storage-tests
-        PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-session-site-storage-tests
-        COMMAND tilefinch-session-site-storage-tests)
-    set_tests_properties(tilefinch-session-site-storage-tests PROPERTIES
-        LABELS "tilefinch;unit;storage"
-        TIMEOUT 30)
-    tilefinch_add_test_binary(tilefinch-session-security-tests
-        tests/test_session_security.c)
-    target_link_libraries(tilefinch-session-security-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-session-security-tests
-        COMMAND tilefinch-session-security-tests)
-    set_tests_properties(tilefinch-session-security-tests PROPERTIES
-        LABELS "tilefinch;unit;security"
-        TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-session-site-storage-tests
+        tests/test_session_site_storage.c tilefinch_core
+        "tilefinch;unit;storage" 30)
+    tilefinch_unit_test(tilefinch-session-security-tests
+        tests/test_session_security.c tilefinch_core
+        "tilefinch;unit;security" 30)
 
-    tilefinch_add_test_binary(tilefinch-content-security-policy-tests
-        tests/test_content_security_policy.c)
-    target_link_libraries(tilefinch-content-security-policy-tests
-        PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-content-security-policy-tests
-        COMMAND tilefinch-content-security-policy-tests)
-    set_tests_properties(tilefinch-content-security-policy-tests PROPERTIES
-        LABELS "tilefinch;unit;security;web-platform"
-        TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-content-security-policy-tests
+        tests/test_content_security_policy.c tilefinch_core
+        "tilefinch;unit;security;web-platform" 30)
 
     tilefinch_add_test_binary(tilefinch-csp-page-tests
         tests/test_csp_pages.c)
@@ -997,45 +963,21 @@ if(PSP_BROWSER_BUILD_TESTS)
         ENVIRONMENT "TILEFINCH_TEST_SCRATCH_DIR=${CMAKE_BINARY_DIR}/test-scratch"
         TIMEOUT 60)
 
-    tilefinch_add_test_binary(tilefinch-document-write-tests
-        tests/test_document_write_scripts.c)
-    target_link_libraries(tilefinch-document-write-tests
-        PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-document-write-tests
-        COMMAND tilefinch-document-write-tests)
-    set_tests_properties(tilefinch-document-write-tests PROPERTIES
-        LABELS "tilefinch;unit;web-platform"
-        TIMEOUT 60)
+    tilefinch_unit_test(tilefinch-document-write-tests
+        tests/test_document_write_scripts.c tilefinch_core
+        "tilefinch;unit;web-platform" 60)
 
-    tilefinch_add_test_binary(tilefinch-script-error-event-tests
-        tests/test_script_error_events.c)
-    target_link_libraries(tilefinch-script-error-event-tests
-        PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-script-error-event-tests
-        COMMAND tilefinch-script-error-event-tests)
-    set_tests_properties(tilefinch-script-error-event-tests PROPERTIES
-        LABELS "tilefinch;unit;web-platform"
-        TIMEOUT 60)
+    tilefinch_unit_test(tilefinch-script-error-event-tests
+        tests/test_script_error_events.c tilefinch_core
+        "tilefinch;unit;web-platform" 60)
 
-    tilefinch_add_test_binary(tilefinch-resource-integrity-tests
-        tests/test_resource_integrity.c)
-    target_link_libraries(tilefinch-resource-integrity-tests
-        PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-resource-integrity-tests
-        COMMAND tilefinch-resource-integrity-tests)
-    set_tests_properties(tilefinch-resource-integrity-tests PROPERTIES
-        LABELS "tilefinch;unit;security;web-platform"
-        TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-resource-integrity-tests
+        tests/test_resource_integrity.c tilefinch_core
+        "tilefinch;unit;security;web-platform" 30)
 
-    tilefinch_add_test_binary(tilefinch-frame-sandbox-tests
-        tests/test_frame_sandbox.c)
-    target_link_libraries(tilefinch-frame-sandbox-tests
-        PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-frame-sandbox-tests
-        COMMAND tilefinch-frame-sandbox-tests)
-    set_tests_properties(tilefinch-frame-sandbox-tests PROPERTIES
-        LABELS "tilefinch;unit;security;web-platform"
-        TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-frame-sandbox-tests
+        tests/test_frame_sandbox.c tilefinch_core
+        "tilefinch;unit;security;web-platform" 30)
 
     # Semantic proof for the Allegrex bignum core in
     # patches/mbedtls-3.6.6-psp-bnmul.patch. Pure arithmetic, no
@@ -1051,21 +993,13 @@ if(PSP_BROWSER_BUILD_TESTS)
         LABELS "tilefinch;unit;security;psp;tls"
         TIMEOUT 60)
 
-    tilefinch_add_test_binary(tilefinch-update-tests tests/test_update.c)
-    target_link_libraries(tilefinch-update-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-update-tests COMMAND tilefinch-update-tests)
-    set_tests_properties(tilefinch-update-tests PROPERTIES
-        LABELS "tilefinch;unit;security;update"
-        TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-update-tests
+        tests/test_update.c tilefinch_core
+        "tilefinch;unit;security;update" 30)
 
-    tilefinch_add_test_binary(tilefinch-voice-component-tests
-        tests/test_voice_component.c)
-    target_link_libraries(tilefinch-voice-component-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-voice-component-tests
-        COMMAND tilefinch-voice-component-tests)
-    set_tests_properties(tilefinch-voice-component-tests PROPERTIES
-        LABELS "tilefinch;unit;psp;update;storage;security"
-        TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-voice-component-tests
+        tests/test_voice_component.c tilefinch_core
+        "tilefinch;unit;psp;update;storage;security" 30)
     tilefinch_add_test_binary(tilefinch-component-session-tests
         tests/test_component_session.c)
     target_link_libraries(tilefinch-component-session-tests
@@ -1104,21 +1038,12 @@ if(PSP_BROWSER_BUILD_TESTS)
         LABELS "tilefinch;security;update;release"
         SKIP_RETURN_CODE 77
         TIMEOUT 60)
-    tilefinch_add_test_binary(tilefinch-component-store-tests
-        tests/test_component_store.c)
-    target_link_libraries(tilefinch-component-store-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-component-store-tests
-        COMMAND tilefinch-component-store-tests)
-    set_tests_properties(tilefinch-component-store-tests PROPERTIES
-        LABELS "tilefinch;unit;storage;psp;update"
-        TIMEOUT 10)
-    tilefinch_add_test_binary(tilefinch-install-path-tests tests/test_install_paths.c)
-    target_link_libraries(tilefinch-install-path-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-install-path-tests
-        COMMAND tilefinch-install-path-tests)
-    set_tests_properties(tilefinch-install-path-tests PROPERTIES
-        LABELS "tilefinch;unit;storage;psp;update"
-        TIMEOUT 10)
+    tilefinch_unit_test(tilefinch-component-store-tests
+        tests/test_component_store.c tilefinch_core
+        "tilefinch;unit;storage;psp;update" 10)
+    tilefinch_unit_test(tilefinch-install-path-tests
+        tests/test_install_paths.c tilefinch_core
+        "tilefinch;unit;storage;psp;update" 10)
     add_test(NAME tilefinch-update-tool-tests
         COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_update_tool.py")
@@ -1178,15 +1103,9 @@ if(PSP_BROWSER_BUILD_TESTS)
             SKIP_RETURN_CODE 77)
     endif()
 
-    tilefinch_add_test_binary(tilefinch-session-persistence-tests
-        tests/test_session_persistence.c)
-    target_link_libraries(tilefinch-session-persistence-tests
-        PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-session-persistence-tests
-        COMMAND tilefinch-session-persistence-tests)
-    set_tests_properties(tilefinch-session-persistence-tests PROPERTIES
-        LABELS "tilefinch;unit;session"
-        TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-session-persistence-tests
+        tests/test_session_persistence.c tilefinch_core
+        "tilefinch;unit;session" 30)
 
     tilefinch_add_test_binary(tilefinch-youtube-login-tests tests/test_youtube_login.c)
     target_link_libraries(tilefinch-youtube-login-tests PRIVATE tilefinch_core tilefinch_psp_ui)
@@ -1201,6 +1120,9 @@ if(PSP_BROWSER_BUILD_TESTS)
     # Contents links and Find laid out only through their target.
     add_test(NAME tilefinch-layout-jump-tests COMMAND tilefinch-browser-engine-tests --layout-jump-only)
     set_tests_properties(tilefinch-layout-jump-tests PROPERTIES LABELS "tilefinch;unit;layout;navigation" TIMEOUT 60)
+    # What page script and the reader see of scrolling, geometry and style.
+    add_test(NAME tilefinch-page-behaviour-tests COMMAND tilefinch-browser-engine-tests --page-behaviour-only)
+    set_tests_properties(tilefinch-page-behaviour-tests PROPERTIES LABELS "tilefinch;unit;layout;navigation" TIMEOUT 60)
     add_test(NAME tilefinch-basic-view-journey COMMAND tilefinch-browser-engine-tests --basic-ux-only)
     set_tests_properties(tilefinch-basic-view-journey PROPERTIES LABELS "tilefinch;journey;navigation" TIMEOUT 30)
 
@@ -1209,29 +1131,17 @@ if(PSP_BROWSER_BUILD_TESTS)
     # not link curl or Mbed TLS. Covers the round-trip, corruption -> miss,
     # LRU eviction, expiry/wrong-RTC pruning, over-cap skip, and the
     # store-version and crypto-pin mismatch gates.
-    tilefinch_add_test_binary(tilefinch-tls-session-store-tests
-        tests/test_tls_session_store.c)
-    target_link_libraries(tilefinch-tls-session-store-tests
-        PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-tls-session-store-tests
-        COMMAND tilefinch-tls-session-store-tests)
-    set_tests_properties(tilefinch-tls-session-store-tests PROPERTIES
-        LABELS "tilefinch;unit;session;tls"
-        TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-tls-session-store-tests
+        tests/test_tls_session_store.c tilefinch_core
+        "tilefinch;unit;session;tls" 30)
 
     # Speculative preconnect (docs/engineering/PSP_TRANSPORT.md): the
     # pure dwell/eligibility state machine -- one outstanding, ~300 ms dwell,
     # cancel-on-focus-change, gated on network-ready/not-quiescing -- plus the
     # transport API's callable/inert-safe accounting (started/reused/cancelled).
-    tilefinch_add_test_binary(tilefinch-fetch-preconnect-tests
-        tests/test_fetch_preconnect.c)
-    target_link_libraries(tilefinch-fetch-preconnect-tests
-        PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-fetch-preconnect-tests
-        COMMAND tilefinch-fetch-preconnect-tests)
-    set_tests_properties(tilefinch-fetch-preconnect-tests PROPERTIES
-        LABELS "tilefinch;unit;fetch;tls"
-        TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-fetch-preconnect-tests
+        tests/test_fetch_preconnect.c tilefinch_core
+        "tilefinch;unit;fetch;tls" 30)
 
     tilefinch_add_test_binary(tilefinch-fetch-stream-scheduler-tests
         tests/test_fetch_stream_scheduler.c)
@@ -1266,12 +1176,9 @@ if(PSP_BROWSER_BUILD_TESTS)
             LABELS "tilefinch;unit;network;size" TIMEOUT 10)
     endif()
 
-    tilefinch_add_test_binary(tilefinch-style-index-tests tests/test_style_index.c)
-    target_link_libraries(tilefinch-style-index-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-style-index-tests COMMAND tilefinch-style-index-tests)
-    set_tests_properties(tilefinch-style-index-tests PROPERTIES
-        LABELS "tilefinch;unit;style;performance"
-        TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-style-index-tests
+        tests/test_style_index.c tilefinch_core
+        "tilefinch;unit;style;performance" 30)
     # The same bounds on the stylesheet's work counts with the cache
     # checkers on: a check's recomputation is not counted as the page's.
     if(NOT PSP_BROWSER_DISABLE_TRACE)
@@ -1442,14 +1349,9 @@ if(PSP_BROWSER_BUILD_TESTS)
         LABELS "tilefinch;unit;security;web-platform;audio"
         TIMEOUT 60)
 
-    tilefinch_add_test_binary(tilefinch-browser-profile-tests
-        tests/test_browser_profile.c)
-    target_link_libraries(tilefinch-browser-profile-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-browser-profile-tests
-        COMMAND tilefinch-browser-profile-tests)
-    set_tests_properties(tilefinch-browser-profile-tests PROPERTIES
-        LABELS "tilefinch;unit;storage;psp"
-        TIMEOUT 10)
+    tilefinch_unit_test(tilefinch-browser-profile-tests
+        tests/test_browser_profile.c tilefinch_core
+        "tilefinch;unit;storage;psp" 10)
 
     tilefinch_add_test_binary(tilefinch-img-relayout-tests tests/test_img_relayout.c)
     target_link_libraries(tilefinch-img-relayout-tests PRIVATE tilefinch_core)
@@ -1457,50 +1359,30 @@ if(PSP_BROWSER_BUILD_TESTS)
     tilefinch_add_test_binary(tilefinch-author-css-tests tests/test_author_css.c)
     target_link_libraries(tilefinch-author-css-tests PRIVATE tilefinch_core)
     add_test(NAME tilefinch-author-css-tests COMMAND tilefinch-author-css-tests)
+    set_tests_properties(tilefinch-author-css-tests PROPERTIES LABELS "tilefinch;unit;style")
     tilefinch_add_test_binary(tilefinch-page-press-preview-tests tests/test_page_press_preview.c)
     target_link_libraries(tilefinch-page-press-preview-tests PRIVATE tilefinch_core)
     add_test(NAME tilefinch-page-press-preview-tests COMMAND tilefinch-page-press-preview-tests)
-    tilefinch_add_test_binary(tilefinch-page-zoom-tests tests/test_page_zoom.c)
-    target_link_libraries(tilefinch-page-zoom-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-page-zoom-tests COMMAND tilefinch-page-zoom-tests)
-    set_tests_properties(tilefinch-page-zoom-tests PROPERTIES
-        LABELS "tilefinch;unit;layout;navigation;psp"
-        TIMEOUT 60)
+    set_tests_properties(tilefinch-page-press-preview-tests PROPERTIES LABELS "tilefinch;unit;navigation;input")
+    tilefinch_unit_test(tilefinch-page-zoom-tests
+        tests/test_page_zoom.c tilefinch_core
+        "tilefinch;unit;layout;navigation;psp" 60)
 
-    tilefinch_add_test_binary(tilefinch-page-find-tests tests/test_page_find.c)
-    target_link_libraries(tilefinch-page-find-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-page-find-tests COMMAND tilefinch-page-find-tests)
-    set_tests_properties(tilefinch-page-find-tests PROPERTIES
-        LABELS "tilefinch;unit;navigation;layout;psp"
-        TIMEOUT 10)
+    tilefinch_unit_test(tilefinch-page-find-tests
+        tests/test_page_find.c tilefinch_core
+        "tilefinch;unit;navigation;layout;psp" 10)
 
-    tilefinch_add_test_binary(tilefinch-content-blocker-tests
-        tests/test_content_blocker.c)
-    target_link_libraries(tilefinch-content-blocker-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-content-blocker-tests
-        COMMAND tilefinch-content-blocker-tests)
-    set_tests_properties(tilefinch-content-blocker-tests PROPERTIES
-        LABELS "tilefinch;unit;network;security;psp"
-        TIMEOUT 10)
+    tilefinch_unit_test(tilefinch-content-blocker-tests
+        tests/test_content_blocker.c tilefinch_core
+        "tilefinch;unit;network;security;psp" 10)
 
-    tilefinch_add_test_binary(tilefinch-content-blocker-page-tests
-        tests/test_content_blocker_pages.c)
-    target_link_libraries(tilefinch-content-blocker-page-tests
-        PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-content-blocker-page-tests
-        COMMAND tilefinch-content-blocker-page-tests)
-    set_tests_properties(tilefinch-content-blocker-page-tests PROPERTIES
-        LABELS "tilefinch;unit;network;web-platform"
-        TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-content-blocker-page-tests
+        tests/test_content_blocker_pages.c tilefinch_core
+        "tilefinch;unit;network;web-platform" 30)
 
-    tilefinch_add_test_binary(tilefinch-browser-tabs-tests
-        tests/test_browser_tabs.c)
-    target_link_libraries(tilefinch-browser-tabs-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-browser-tabs-tests
-        COMMAND tilefinch-browser-tabs-tests)
-    set_tests_properties(tilefinch-browser-tabs-tests PROPERTIES
-        LABELS "tilefinch;unit;navigation;psp"
-        TIMEOUT 10)
+    tilefinch_unit_test(tilefinch-browser-tabs-tests
+        tests/test_browser_tabs.c tilefinch_core
+        "tilefinch;unit;navigation;psp" 10)
 
     tilefinch_add_test_binary(tilefinch-offline-library-tests
         tests/test_offline_library.c src/psp_offline_store.c)
@@ -1525,21 +1407,13 @@ if(PSP_BROWSER_BUILD_TESTS)
         LABELS "tilefinch;unit;storage;media;psp"
         TIMEOUT 20)
 
-    tilefinch_add_test_binary(tilefinch-popunder-guard-tests
-        tests/test_popunder_guard.c)
-    target_link_libraries(tilefinch-popunder-guard-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-popunder-guard-tests
-        COMMAND tilefinch-popunder-guard-tests)
-    set_tests_properties(tilefinch-popunder-guard-tests PROPERTIES
-        LABELS "tilefinch;unit;navigation;security" TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-popunder-guard-tests
+        tests/test_popunder_guard.c tilefinch_core
+        "tilefinch;unit;navigation;security" 30)
 
-    tilefinch_add_test_binary(tilefinch-input-events-tests
-        tests/test_input_events.c)
-    target_link_libraries(tilefinch-input-events-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-input-events-tests
-        COMMAND tilefinch-input-events-tests)
-    set_tests_properties(tilefinch-input-events-tests PROPERTIES
-        LABELS "tilefinch;unit;script;controls" TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-input-events-tests
+        tests/test_input_events.c tilefinch_core
+        "tilefinch;unit;script;controls" 30)
 
     tilefinch_add_test_binary(tilefinch-file-download-tests
         tests/test_file_download.c src/psp_offline_store.c)
@@ -1615,12 +1489,9 @@ if(PSP_BROWSER_BUILD_TESTS)
         LABELS "tilefinch;unit;psp;ui;input"
         TIMEOUT 10)
 
-    tilefinch_add_test_binary(tilefinch-omnibox-tests tests/test_omnibox.c)
-    target_link_libraries(tilefinch-omnibox-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-omnibox-tests COMMAND tilefinch-omnibox-tests)
-    set_tests_properties(tilefinch-omnibox-tests PROPERTIES
-        LABELS "tilefinch;unit;navigation;psp"
-        TIMEOUT 10)
+    tilefinch_unit_test(tilefinch-omnibox-tests
+        tests/test_omnibox.c tilefinch_core
+        "tilefinch;unit;navigation;psp" 10)
 
     tilefinch_add_test_binary(tilefinch-stt-component-loader-tests
         tests/test_stt_component_loader.c src/stt/stt_component_loader.c)
@@ -1643,20 +1514,12 @@ if(PSP_BROWSER_BUILD_TESTS)
     set_tests_properties(tilefinch-game-audio-mix-tests PROPERTIES
         LABELS "tilefinch;unit;audio;performance" TIMEOUT 30)
 
-    tilefinch_add_test_binary(tilefinch-game-audio-timeline-tests
-        tests/test_game_audio_timeline.c)
-    target_link_libraries(tilefinch-game-audio-timeline-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-game-audio-timeline-tests
-        COMMAND tilefinch-game-audio-timeline-tests)
-    set_tests_properties(tilefinch-game-audio-timeline-tests PROPERTIES
-        LABELS "tilefinch;unit;audio" TIMEOUT 30)
-    tilefinch_add_test_binary(tilefinch-game-audio-program-tests
-        tests/test_game_audio_program.c)
-    target_link_libraries(tilefinch-game-audio-program-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-game-audio-program-tests
-        COMMAND tilefinch-game-audio-program-tests)
-    set_tests_properties(tilefinch-game-audio-program-tests PROPERTIES
-        LABELS "tilefinch;unit;audio" TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-game-audio-timeline-tests
+        tests/test_game_audio_timeline.c tilefinch_core
+        "tilefinch;unit;audio" 30)
+    tilefinch_unit_test(tilefinch-game-audio-program-tests
+        tests/test_game_audio_program.c tilefinch_core
+        "tilefinch;unit;audio" 30)
 
     tilefinch_add_test_binary(tilefinch-validation-phase-tests
         tests/test_validation_phase.c)
@@ -1666,61 +1529,29 @@ if(PSP_BROWSER_BUILD_TESTS)
     set_tests_properties(tilefinch-validation-phase-tests PROPERTIES
         LABELS "tilefinch;unit;performance" TIMEOUT 30)
 
-    tilefinch_add_test_binary(tilefinch-voice-frontend-tests
-        tests/test_voice_frontend.c)
-    target_link_libraries(
-        tilefinch-voice-frontend-tests PRIVATE tilefinch_voice_frontend)
-    add_test(NAME tilefinch-voice-frontend-tests
-        COMMAND tilefinch-voice-frontend-tests)
-    set_tests_properties(tilefinch-voice-frontend-tests PROPERTIES
-        LABELS "tilefinch;unit;psp;audio"
-        TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-voice-frontend-tests
+        tests/test_voice_frontend.c tilefinch_voice_frontend
+        "tilefinch;unit;psp;audio" 30)
 
-    tilefinch_add_test_binary(tilefinch-psp-basic-fallback-tests
-        tests/test_psp_basic_fallback.c)
-    target_link_libraries(tilefinch-psp-basic-fallback-tests
-        PRIVATE tilefinch_psp_ui)
-    add_test(NAME tilefinch-psp-basic-fallback-tests
-        COMMAND tilefinch-psp-basic-fallback-tests)
-    set_tests_properties(tilefinch-psp-basic-fallback-tests PROPERTIES
-        LABELS "tilefinch;unit;psp;ui"
-        TIMEOUT 10)
+    tilefinch_unit_test(tilefinch-psp-basic-fallback-tests
+        tests/test_psp_basic_fallback.c tilefinch_psp_ui
+        "tilefinch;unit;psp;ui" 10)
 
-    tilefinch_add_test_binary(tilefinch-psp-youtube-login-consent-tests
-        tests/test_psp_youtube_login_consent.c)
-    target_link_libraries(tilefinch-psp-youtube-login-consent-tests
-        PRIVATE tilefinch_psp_ui)
-    add_test(NAME tilefinch-psp-youtube-login-consent-tests
-        COMMAND tilefinch-psp-youtube-login-consent-tests)
-    set_tests_properties(tilefinch-psp-youtube-login-consent-tests PROPERTIES
-        LABELS "tilefinch;unit;psp;ui"
-        TIMEOUT 10)
+    tilefinch_unit_test(tilefinch-psp-youtube-login-consent-tests
+        tests/test_psp_youtube_login_consent.c tilefinch_psp_ui
+        "tilefinch;unit;psp;ui" 10)
 
-    tilefinch_add_test_binary(tilefinch-psp-local-route-tests
-        tests/test_psp_local_route.c)
-    target_link_libraries(tilefinch-psp-local-route-tests
-        PRIVATE tilefinch_psp_ui)
-    add_test(NAME tilefinch-psp-local-route-tests
-        COMMAND tilefinch-psp-local-route-tests)
-    set_tests_properties(tilefinch-psp-local-route-tests PROPERTIES
-        LABELS "tilefinch;unit;psp;ui"
-        TIMEOUT 10)
+    tilefinch_unit_test(tilefinch-psp-local-route-tests
+        tests/test_psp_local_route.c tilefinch_psp_ui
+        "tilefinch;unit;psp;ui" 10)
 
-    tilefinch_add_test_binary(tilefinch-psp-reader-policy-tests
-        tests/test_psp_reader_policy.c)
-    target_link_libraries(tilefinch-psp-reader-policy-tests
-        PRIVATE tilefinch_psp_ui)
-    add_test(NAME tilefinch-psp-reader-policy-tests
-        COMMAND tilefinch-psp-reader-policy-tests)
-    set_tests_properties(tilefinch-psp-reader-policy-tests PROPERTIES
-        LABELS "tilefinch;unit;psp;ui"
-        TIMEOUT 10)
+    tilefinch_unit_test(tilefinch-psp-reader-policy-tests
+        tests/test_psp_reader_policy.c tilefinch_psp_ui
+        "tilefinch;unit;psp;ui" 10)
 
-    tilefinch_add_test_binary(tilefinch-psp-modal-tests tests/test_psp_modal.c)
-    target_link_libraries(tilefinch-psp-modal-tests PRIVATE tilefinch_psp_ui)
-    add_test(NAME tilefinch-psp-modal-tests COMMAND tilefinch-psp-modal-tests)
-    set_tests_properties(tilefinch-psp-modal-tests PROPERTIES
-        LABELS "tilefinch;unit;psp;ui" TIMEOUT 10)
+    tilefinch_unit_test(tilefinch-psp-modal-tests
+        tests/test_psp_modal.c tilefinch_psp_ui
+        "tilefinch;unit;psp;ui" 10)
 
     tilefinch_add_test_binary(tilefinch-image-view-tests tests/test_image_view.c
         src/screenshot_png.c)
@@ -1744,25 +1575,13 @@ if(PSP_BROWSER_BUILD_TESTS)
         LABELS "tilefinch;unit;psp;ui"
         TIMEOUT 10)
 
-    tilefinch_add_test_binary(tilefinch-psp-media-presentation-tests
-        tests/test_psp_media_presentation.c)
-    target_link_libraries(tilefinch-psp-media-presentation-tests PRIVATE
-        tilefinch_psp_ui)
-    add_test(NAME tilefinch-psp-media-presentation-tests
-        COMMAND tilefinch-psp-media-presentation-tests)
-    set_tests_properties(tilefinch-psp-media-presentation-tests PROPERTIES
-        LABELS "tilefinch;unit;psp;media;ui;state"
-        TIMEOUT 10)
+    tilefinch_unit_test(tilefinch-psp-media-presentation-tests
+        tests/test_psp_media_presentation.c tilefinch_psp_ui
+        "tilefinch;unit;psp;media;ui;state" 10)
 
-    tilefinch_add_test_binary(tilefinch-diagnostic-qr-tests
-        tests/test_diagnostic_qr.c)
-    target_link_libraries(tilefinch-diagnostic-qr-tests PRIVATE
-        tilefinch_diagnostic_qr)
-    add_test(NAME tilefinch-diagnostic-qr-tests
-        COMMAND tilefinch-diagnostic-qr-tests)
-    set_tests_properties(tilefinch-diagnostic-qr-tests PROPERTIES
-        LABELS "tilefinch;unit;psp;diagnostics"
-        TIMEOUT 10)
+    tilefinch_unit_test(tilefinch-diagnostic-qr-tests
+        tests/test_diagnostic_qr.c tilefinch_diagnostic_qr
+        "tilefinch;unit;psp;diagnostics" 10)
     if(NOT PSP)
         add_test(NAME tilefinch-diagnostic-qr-decoder-tests
             COMMAND "${Python3_EXECUTABLE}"
@@ -1772,15 +1591,9 @@ if(PSP_BROWSER_BUILD_TESTS)
             TIMEOUT 10)
     endif()
 
-    tilefinch_add_test_binary(tilefinch-bootstrap-footprint-tests
-        tests/test_bootstrap_footprint.c)
-    target_link_libraries(tilefinch-bootstrap-footprint-tests
-        PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-bootstrap-footprint-tests
-        COMMAND tilefinch-bootstrap-footprint-tests)
-    set_tests_properties(tilefinch-bootstrap-footprint-tests PROPERTIES
-        LABELS "tilefinch;unit;javascript;budget"
-        TIMEOUT 60)
+    tilefinch_unit_test(tilefinch-bootstrap-footprint-tests
+        tests/test_bootstrap_footprint.c tilefinch_core
+        "tilefinch;unit;javascript;budget" 60)
 
     # The generated bootstrap compiled outside tilefinch_core, as the
     # shipping PSP build compiles it and as every other build does
@@ -1836,42 +1649,21 @@ if(PSP_BROWSER_BUILD_TESTS)
         ENVIRONMENT "TILEFINCH_TEST_SCRATCH_DIR=${CMAKE_BINARY_DIR}/test-scratch"
         TIMEOUT 60)
 
-    tilefinch_add_test_binary(tilefinch-blob-memory-budget-tests
-        tests/test_blob_memory_budget.c)
-    target_link_libraries(tilefinch-blob-memory-budget-tests
-        PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-blob-memory-budget-tests
-        COMMAND tilefinch-blob-memory-budget-tests)
-    set_tests_properties(tilefinch-blob-memory-budget-tests PROPERTIES
-        LABELS "tilefinch;unit;javascript;budget"
-        TIMEOUT 60)
+    tilefinch_unit_test(tilefinch-blob-memory-budget-tests
+        tests/test_blob_memory_budget.c tilefinch_core
+        "tilefinch;unit;javascript;budget" 60)
 
-    tilefinch_add_test_binary(tilefinch-psp-boot-config-tests
-        tests/test_psp_boot_config.c)
-    target_link_libraries(tilefinch-psp-boot-config-tests
-        PRIVATE tilefinch_psp_app_support)
-    add_test(NAME tilefinch-psp-boot-config-tests
-        COMMAND tilefinch-psp-boot-config-tests)
-    set_tests_properties(tilefinch-psp-boot-config-tests PROPERTIES
-        LABELS "tilefinch;unit;psp;config"
-        TIMEOUT 10)
+    tilefinch_unit_test(tilefinch-psp-boot-config-tests
+        tests/test_psp_boot_config.c tilefinch_psp_app_support
+        "tilefinch;unit;psp;config" 10)
 
-    tilefinch_add_test_binary(tilefinch-psp-boot-handoff-tests
-        tests/test_psp_boot_handoff.c)
-    target_link_libraries(tilefinch-psp-boot-handoff-tests PRIVATE tilefinch_boot_handoff)
-    add_test(NAME tilefinch-psp-boot-handoff-tests COMMAND tilefinch-psp-boot-handoff-tests)
-    set_tests_properties(tilefinch-psp-boot-handoff-tests PROPERTIES
-        LABELS "tilefinch;unit;psp;lifecycle;update" TIMEOUT 10)
+    tilefinch_unit_test(tilefinch-psp-boot-handoff-tests
+        tests/test_psp_boot_handoff.c tilefinch_boot_handoff
+        "tilefinch;unit;psp;lifecycle;update" 10)
 
-    tilefinch_add_test_binary(tilefinch-psp-boot-order-tests
-        tests/test_psp_boot_order.c)
-    target_link_libraries(tilefinch-psp-boot-order-tests
-        PRIVATE tilefinch_psp_app_support)
-    add_test(NAME tilefinch-psp-boot-order-tests
-        COMMAND tilefinch-psp-boot-order-tests)
-    set_tests_properties(tilefinch-psp-boot-order-tests PROPERTIES
-        LABELS "tilefinch;unit;psp;config"
-        TIMEOUT 10)
+    tilefinch_unit_test(tilefinch-psp-boot-order-tests
+        tests/test_psp_boot_order.c tilefinch_psp_app_support
+        "tilefinch;unit;psp;config" 10)
 
     # Scripted-input harness. The parser and stepper are host-neutral on
     # purpose: this replays the checked-in scenario through the same object
@@ -1891,27 +1683,17 @@ if(PSP_BROWSER_BUILD_TESTS)
         LABELS "tilefinch;unit;psp;input"
         TIMEOUT 30)
 
-    tilefinch_add_test_binary(tilefinch-psp-tabs-tests tests/test_psp_tabs.c)
-    target_link_libraries(tilefinch-psp-tabs-tests PRIVATE tilefinch_psp_app_support)
-    add_test(NAME tilefinch-psp-tabs-tests COMMAND tilefinch-psp-tabs-tests)
-    set_tests_properties(tilefinch-psp-tabs-tests PROPERTIES
-        LABELS "tilefinch;unit;psp;state;navigation" TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-psp-tabs-tests
+        tests/test_psp_tabs.c tilefinch_psp_app_support
+        "tilefinch;unit;psp;state;navigation" 30)
 
-    tilefinch_add_test_binary(tilefinch-psp-bookmark-tests tests/test_psp_bookmarks.c)
-    target_link_libraries(tilefinch-psp-bookmark-tests PRIVATE tilefinch_psp_ui)
-    add_test(NAME tilefinch-psp-bookmark-tests COMMAND tilefinch-psp-bookmark-tests)
-    set_tests_properties(tilefinch-psp-bookmark-tests PROPERTIES
-        LABELS "tilefinch;unit;psp;profile;ui" TIMEOUT 10)
+    tilefinch_unit_test(tilefinch-psp-bookmark-tests
+        tests/test_psp_bookmarks.c tilefinch_psp_ui
+        "tilefinch;unit;psp;profile;ui" 10)
 
-    tilefinch_add_test_binary(tilefinch-psp-profile-store-tests
-        tests/test_psp_profile_store.c)
-    target_link_libraries(tilefinch-psp-profile-store-tests
-        PRIVATE tilefinch_psp_app_support)
-    add_test(NAME tilefinch-psp-profile-store-tests
-        COMMAND tilefinch-psp-profile-store-tests)
-    set_tests_properties(tilefinch-psp-profile-store-tests PROPERTIES
-        LABELS "tilefinch;unit;psp;profile"
-        TIMEOUT 10)
+    tilefinch_unit_test(tilefinch-psp-profile-store-tests
+        tests/test_psp_profile_store.c tilefinch_psp_app_support
+        "tilefinch;unit;psp;profile" 10)
 
     tilefinch_add_test_binary(tilefinch-psp-ui-language-repair-tests
         tests/test_psp_ui_language_repair.c)
@@ -1929,15 +1711,9 @@ if(PSP_BROWSER_BUILD_TESTS)
         LABELS "tilefinch;unit;psp;ui;storage"
         TIMEOUT 20)
 
-    tilefinch_add_test_binary(tilefinch-psp-lifecycle-tests
-        tests/test_psp_lifecycle.c)
-    target_link_libraries(tilefinch-psp-lifecycle-tests
-        PRIVATE tilefinch_psp_app_support)
-    add_test(NAME tilefinch-psp-lifecycle-tests
-        COMMAND tilefinch-psp-lifecycle-tests)
-    set_tests_properties(tilefinch-psp-lifecycle-tests PROPERTIES
-        LABELS "tilefinch;unit;psp;lifecycle"
-        TIMEOUT 10)
+    tilefinch_unit_test(tilefinch-psp-lifecycle-tests
+        tests/test_psp_lifecycle.c tilefinch_psp_app_support
+        "tilefinch;unit;psp;lifecycle" 10)
 
     # The recorded update route's sidecar (validation-only seam in
     # src/psp_update_e2e.c): refusals that keep it off the user's install.
@@ -1953,15 +1729,9 @@ if(PSP_BROWSER_BUILD_TESTS)
         LABELS "tilefinch;unit;psp;update"
         TIMEOUT 10)
 
-    tilefinch_add_test_binary(tilefinch-psp-update-session-tests
-        tests/test_psp_update_session.c)
-    target_link_libraries(tilefinch-psp-update-session-tests
-        PRIVATE tilefinch_psp_app_support)
-    add_test(NAME tilefinch-psp-update-session-tests
-        COMMAND tilefinch-psp-update-session-tests)
-    set_tests_properties(tilefinch-psp-update-session-tests PROPERTIES
-        LABELS "tilefinch;unit;psp;update"
-        TIMEOUT 10)
+    tilefinch_unit_test(tilefinch-psp-update-session-tests
+        tests/test_psp_update_session.c tilefinch_psp_app_support
+        "tilefinch;unit;psp;update" 10)
 
     add_library(tilefinch_psp_power_test_ui STATIC
         src/psp_ui.c
@@ -1978,38 +1748,17 @@ if(PSP_BROWSER_BUILD_TESTS)
         tilefinch_psp_power_test_ui PUBLIC tilefinch_core)
     target_compile_definitions(tilefinch_psp_power_test_ui PRIVATE
         TILEFINCH_PSP_POWER_TEST_MENU=1)
-    tilefinch_add_test_binary(
-        tilefinch-psp-power-menu-tests tests/test_psp_power_menu.c)
-    target_link_libraries(
-        tilefinch-psp-power-menu-tests
-        PRIVATE tilefinch_psp_power_test_ui)
-    add_test(
-        NAME tilefinch-psp-power-menu-tests
-        COMMAND tilefinch-psp-power-menu-tests)
-    set_tests_properties(
-        tilefinch-psp-power-menu-tests PROPERTIES
-        LABELS "tilefinch;unit;psp;ui;power"
-        TIMEOUT 10)
+    tilefinch_unit_test(tilefinch-psp-power-menu-tests
+        tests/test_psp_power_menu.c tilefinch_psp_power_test_ui
+        "tilefinch;unit;psp;ui;power" 10)
 
-    tilefinch_add_test_binary(tilefinch-psp-media-scale-tests
-        tests/test_psp_media_scale.c)
-    target_link_libraries(tilefinch-psp-media-scale-tests PRIVATE
-        tilefinch_psp_media_scale)
-    add_test(NAME tilefinch-psp-media-scale-tests
-        COMMAND tilefinch-psp-media-scale-tests)
-    set_tests_properties(tilefinch-psp-media-scale-tests PROPERTIES
-        LABELS "tilefinch;unit;psp;media"
-        TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-psp-media-scale-tests
+        tests/test_psp_media_scale.c tilefinch_psp_media_scale
+        "tilefinch;unit;psp;media" 30)
 
-    tilefinch_add_test_binary(tilefinch-psp-media-present-tests
-        tests/test_psp_media_present.c)
-    target_link_libraries(tilefinch-psp-media-present-tests PRIVATE
-        tilefinch_psp_media_present)
-    add_test(NAME tilefinch-psp-media-present-tests
-        COMMAND tilefinch-psp-media-present-tests)
-    set_tests_properties(tilefinch-psp-media-present-tests PROPERTIES
-        LABELS "tilefinch;unit;psp;media"
-        TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-psp-media-present-tests
+        tests/test_psp_media_present.c tilefinch_psp_media_present
+        "tilefinch;unit;psp;media" 30)
 
     tilefinch_add_test_binary(tilefinch-present-chrome-stability-tests
         tests/test_present_chrome_stability.c)
@@ -2040,14 +1789,9 @@ if(PSP_BROWSER_BUILD_TESTS)
         LABELS "tilefinch;unit;psp;ui"
         TIMEOUT 10)
 
-    tilefinch_add_test_binary(tilefinch-dynamic-script-async-tests
-        tests/test_dynamic_script_async.c)
-    target_link_libraries(tilefinch-dynamic-script-async-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-dynamic-script-async-tests
-        COMMAND tilefinch-dynamic-script-async-tests)
-    set_tests_properties(tilefinch-dynamic-script-async-tests PROPERTIES
-        LABELS "tilefinch;unit;javascript;network;async"
-        TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-dynamic-script-async-tests
+        tests/test_dynamic_script_async.c tilefinch_core
+        "tilefinch;unit;javascript;network;async" 30)
 
     tilefinch_add_test_binary(tilefinch-image-decode-scaled-tests
         tests/test_image_decode_scaled.c)
@@ -2061,30 +1805,17 @@ if(PSP_BROWSER_BUILD_TESTS)
         LABELS "tilefinch;unit;image;memory"
         TIMEOUT 60)
 
-    tilefinch_add_test_binary(tilefinch-json-scan-tests
-        tests/test_json_scan.c)
-    target_link_libraries(tilefinch-json-scan-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-json-scan-tests
-        COMMAND tilefinch-json-scan-tests)
-    set_tests_properties(tilefinch-json-scan-tests PROPERTIES
-        LABELS "tilefinch;unit;security" TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-json-scan-tests
+        tests/test_json_scan.c tilefinch_core
+        "tilefinch;unit;security" 30)
 
-    tilefinch_add_test_binary(tilefinch-text-encoding-tests
-        tests/test_text_encoding.c)
-    target_link_libraries(tilefinch-text-encoding-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-text-encoding-tests
-        COMMAND tilefinch-text-encoding-tests)
-    set_tests_properties(tilefinch-text-encoding-tests PROPERTIES
-        LABELS "tilefinch;unit" TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-text-encoding-tests
+        tests/test_text_encoding.c tilefinch_core
+        "tilefinch;unit" 30)
 
-    tilefinch_add_test_binary(tilefinch-dom-bridge-call-tests
-        tests/test_dom_bridge_calls.c)
-    target_link_libraries(tilefinch-dom-bridge-call-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-dom-bridge-call-tests
-        COMMAND tilefinch-dom-bridge-call-tests)
-    set_tests_properties(tilefinch-dom-bridge-call-tests PROPERTIES
-        LABELS "tilefinch;unit;javascript"
-        TIMEOUT 60)
+    tilefinch_unit_test(tilefinch-dom-bridge-call-tests
+        tests/test_dom_bridge_calls.c tilefinch_core
+        "tilefinch;unit;javascript" 60)
 
     tilefinch_add_test_binary(tilefinch-js-responsiveness-tests
         tests/test_js_responsiveness.c)
@@ -2104,47 +1835,25 @@ if(PSP_BROWSER_BUILD_TESTS)
         LABELS "tilefinch;unit;javascript;memory"
         TIMEOUT 30)
 
-    tilefinch_add_test_binary(tilefinch-game-audio-slots-tests
-        tests/test_game_audio_slots.c)
-    target_link_libraries(tilefinch-game-audio-slots-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-game-audio-slots-tests
-        COMMAND tilefinch-game-audio-slots-tests)
-    set_tests_properties(tilefinch-game-audio-slots-tests PROPERTIES
-        LABELS "tilefinch;unit;javascript;audio"
-        TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-game-audio-slots-tests
+        tests/test_game_audio_slots.c tilefinch_core
+        "tilefinch;unit;javascript;audio" 30)
 
-    tilefinch_add_test_binary(tilefinch-game-audio-slots-fault-tests
-        tests/test_game_audio_slots_faults.c)
-    target_link_libraries(tilefinch-game-audio-slots-fault-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-game-audio-slots-fault-tests
-        COMMAND tilefinch-game-audio-slots-fault-tests)
-    set_tests_properties(tilefinch-game-audio-slots-fault-tests PROPERTIES
-        LABELS "tilefinch;unit;javascript;audio"
-        TIMEOUT 120)
+    tilefinch_unit_test(tilefinch-game-audio-slots-fault-tests
+        tests/test_game_audio_slots_faults.c tilefinch_core
+        "tilefinch;unit;javascript;audio" 120)
 
-    tilefinch_add_test_binary(tilefinch-game-audio-selection-tests
-        tests/test_game_audio_selection.c)
-    target_link_libraries(tilefinch-game-audio-selection-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-game-audio-selection-tests
-        COMMAND tilefinch-game-audio-selection-tests)
-    set_tests_properties(tilefinch-game-audio-selection-tests PROPERTIES
-        LABELS "tilefinch;unit;javascript;audio"
-        TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-game-audio-selection-tests
+        tests/test_game_audio_selection.c tilefinch_core
+        "tilefinch;unit;javascript;audio" 30)
 
-    tilefinch_add_test_binary(tilefinch-async-lifecycle-tests tests/test_async_lifecycle.c)
-    target_link_libraries(tilefinch-async-lifecycle-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-async-lifecycle-tests COMMAND tilefinch-async-lifecycle-tests)
-    set_tests_properties(tilefinch-async-lifecycle-tests PROPERTIES
-        LABELS "tilefinch;unit;state;javascript" TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-async-lifecycle-tests
+        tests/test_async_lifecycle.c tilefinch_core
+        "tilefinch;unit;state;javascript" 30)
 
-    tilefinch_add_test_binary(tilefinch-web-conformance-tests
-        tests/test_web_conformance.c)
-    target_link_libraries(tilefinch-web-conformance-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-web-conformance-tests
-        COMMAND tilefinch-web-conformance-tests)
-    set_tests_properties(tilefinch-web-conformance-tests PROPERTIES
-        LABELS "tilefinch;unit;javascript;conformance"
-        TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-web-conformance-tests
+        tests/test_web_conformance.c tilefinch_core
+        "tilefinch;unit;javascript;conformance" 30)
 
     tilefinch_add_test_binary(tilefinch-web-forms-dom-tests
         tests/test_web_forms_dom.c)
@@ -2157,43 +1866,21 @@ if(PSP_BROWSER_BUILD_TESTS)
         LABELS "tilefinch;unit;javascript;conformance"
         TIMEOUT 60)
 
-    tilefinch_add_test_binary(tilefinch-web-platform-conformance-tests
-        tests/test_web_platform_conformance.c)
-    target_link_libraries(tilefinch-web-platform-conformance-tests
-        PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-web-platform-conformance-tests
-        COMMAND tilefinch-web-platform-conformance-tests)
-    set_tests_properties(tilefinch-web-platform-conformance-tests PROPERTIES
-        LABELS "tilefinch;unit;javascript;conformance"
-        TIMEOUT 60)
+    tilefinch_unit_test(tilefinch-web-platform-conformance-tests
+        tests/test_web_platform_conformance.c tilefinch_core
+        "tilefinch;unit;javascript;conformance" 60)
 
-    tilefinch_add_test_binary(tilefinch-module-bytecode-tests
-        tests/test_module_bytecode.c)
-    target_link_libraries(tilefinch-module-bytecode-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-module-bytecode-tests
-        COMMAND tilefinch-module-bytecode-tests)
-    set_tests_properties(tilefinch-module-bytecode-tests PROPERTIES
-        LABELS "tilefinch;unit;javascript;memory"
-        TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-module-bytecode-tests
+        tests/test_module_bytecode.c tilefinch_core
+        "tilefinch;unit;javascript;memory" 30)
 
-    tilefinch_add_test_binary(tilefinch-function-source-store-tests
-        tests/test_function_source_store.c)
-    target_link_libraries(tilefinch-function-source-store-tests
-        PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-function-source-store-tests
-        COMMAND tilefinch-function-source-store-tests)
-    set_tests_properties(tilefinch-function-source-store-tests PROPERTIES
-        LABELS "tilefinch;unit;javascript;memory"
-        TIMEOUT 60)
+    tilefinch_unit_test(tilefinch-function-source-store-tests
+        tests/test_function_source_store.c tilefinch_core
+        "tilefinch;unit;javascript;memory" 60)
 
-    tilefinch_add_test_binary(tilefinch-classic-bytecode-tests
-        tests/test_classic_bytecode.c)
-    target_link_libraries(tilefinch-classic-bytecode-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-classic-bytecode-tests
-        COMMAND tilefinch-classic-bytecode-tests)
-    set_tests_properties(tilefinch-classic-bytecode-tests PROPERTIES
-        LABELS "tilefinch;unit;javascript;memory"
-        TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-classic-bytecode-tests
+        tests/test_classic_bytecode.c tilefinch_core
+        "tilefinch;unit;javascript;memory" 30)
 
     # The persistent compiled-script tier, in host directories under the
     # build tree only (the tier refuses device paths on host builds).
@@ -2401,21 +2088,13 @@ if(PSP_BROWSER_BUILD_TESTS)
             LABELS "tilefinch;unit;javascript;diagnostic")
     endif()
 
-    tilefinch_add_test_binary(tilefinch-script-admission-tests
-        tests/test_script_admission.c)
-    target_link_libraries(tilefinch-script-admission-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-script-admission-tests
-        COMMAND tilefinch-script-admission-tests)
-    set_tests_properties(tilefinch-script-admission-tests PROPERTIES
-        LABELS "tilefinch;unit;javascript;memory"
-        TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-script-admission-tests
+        tests/test_script_admission.c tilefinch_core
+        "tilefinch;unit;javascript;memory" 30)
 
-    tilefinch_add_test_binary(tilefinch-script-lazy-tests tests/test_script_lazy.c)
-    target_link_libraries(tilefinch-script-lazy-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-script-lazy-tests COMMAND tilefinch-script-lazy-tests)
-    set_tests_properties(tilefinch-script-lazy-tests PROPERTIES
-        LABELS "tilefinch;unit;javascript;memory"
-        TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-script-lazy-tests
+        tests/test_script_lazy.c tilefinch_core
+        "tilefinch;unit;javascript;memory" 30)
 
     if(Python3_Interpreter_FOUND AND CMAKE_C_COMPILER_ID MATCHES "Clang|GNU"
        AND EXISTS "${tilefinch_freetype_source}/src/truetype/ttgxvar.c")
@@ -2428,95 +2107,45 @@ if(PSP_BROWSER_BUILD_TESTS)
             LABELS "tilefinch;unit;font;sanitizer" TIMEOUT 30)
     endif()
 
-    tilefinch_add_test_binary(tilefinch-quickjs-array-buffer-owner-tests
-        tests/test_quickjs_array_buffer_owner.c)
-    target_link_libraries(tilefinch-quickjs-array-buffer-owner-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-quickjs-array-buffer-owner-tests
-        COMMAND tilefinch-quickjs-array-buffer-owner-tests)
-    set_tests_properties(tilefinch-quickjs-array-buffer-owner-tests PROPERTIES
-        LABELS "tilefinch;unit;javascript;allocator;sanitizer" TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-quickjs-array-buffer-owner-tests
+        tests/test_quickjs_array_buffer_owner.c tilefinch_core
+        "tilefinch;unit;javascript;allocator;sanitizer" 30)
 
-    tilefinch_add_test_binary(tilefinch-quickjs-unused-locals-tests
-        tests/test_quickjs_unused_locals.c)
-    target_link_libraries(tilefinch-quickjs-unused-locals-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-quickjs-unused-locals-tests
-        COMMAND tilefinch-quickjs-unused-locals-tests)
-    set_tests_properties(tilefinch-quickjs-unused-locals-tests PROPERTIES
-        LABELS "tilefinch;unit;javascript;memory;sanitizer" TIMEOUT 60)
+    tilefinch_unit_test(tilefinch-quickjs-unused-locals-tests
+        tests/test_quickjs_unused_locals.c tilefinch_core
+        "tilefinch;unit;javascript;memory;sanitizer" 60)
 
-    tilefinch_add_test_binary(tilefinch-quickjs-atomics-tests
-        tests/test_quickjs_atomics.c)
-    target_link_libraries(tilefinch-quickjs-atomics-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-quickjs-atomics-tests
-        COMMAND tilefinch-quickjs-atomics-tests)
-    set_tests_properties(tilefinch-quickjs-atomics-tests PROPERTIES
-        LABELS "tilefinch;unit;javascript;sanitizer" TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-quickjs-atomics-tests
+        tests/test_quickjs_atomics.c tilefinch_core
+        "tilefinch;unit;javascript;sanitizer" 30)
 
-    tilefinch_add_test_binary(tilefinch-quickjs-read-refusal-tests
-        tests/test_quickjs_read_refusal.c)
-    target_link_libraries(tilefinch-quickjs-read-refusal-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-quickjs-read-refusal-tests
-        COMMAND tilefinch-quickjs-read-refusal-tests)
-    set_tests_properties(tilefinch-quickjs-read-refusal-tests PROPERTIES
-        LABELS "tilefinch;unit;javascript;allocator;sanitizer"
-        TIMEOUT 40)
+    tilefinch_unit_test(tilefinch-quickjs-read-refusal-tests
+        tests/test_quickjs_read_refusal.c tilefinch_core
+        "tilefinch;unit;javascript;allocator;sanitizer" 40)
 
-    tilefinch_add_test_binary(tilefinch-quickjs-compact-map-tests
-        tests/test_quickjs_compact_map.c)
-    target_link_libraries(tilefinch-quickjs-compact-map-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-quickjs-compact-map-tests
-        COMMAND tilefinch-quickjs-compact-map-tests)
-    set_tests_properties(tilefinch-quickjs-compact-map-tests PROPERTIES
-        LABELS "tilefinch;unit;javascript;allocator;sanitizer" TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-quickjs-compact-map-tests
+        tests/test_quickjs_compact_map.c tilefinch_core
+        "tilefinch;unit;javascript;allocator;sanitizer" 30)
 
-    tilefinch_add_test_binary(tilefinch-quickjs-pinned-atoms-tests
-        tests/test_quickjs_pinned_atoms.c)
-    target_link_libraries(tilefinch-quickjs-pinned-atoms-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-quickjs-pinned-atoms-tests
-        COMMAND tilefinch-quickjs-pinned-atoms-tests)
-    set_tests_properties(tilefinch-quickjs-pinned-atoms-tests PROPERTIES
-        LABELS "tilefinch;unit;javascript;allocator;sanitizer"
-        TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-quickjs-pinned-atoms-tests
+        tests/test_quickjs_pinned_atoms.c tilefinch_core
+        "tilefinch;unit;javascript;allocator;sanitizer" 30)
 
-    tilefinch_add_test_binary(tilefinch-quickjs-interface-snapshot-tests
-        tests/test_quickjs_interface_snapshot.c)
-    target_link_libraries(tilefinch-quickjs-interface-snapshot-tests
-        PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-quickjs-interface-snapshot-tests
-        COMMAND tilefinch-quickjs-interface-snapshot-tests)
-    set_tests_properties(tilefinch-quickjs-interface-snapshot-tests PROPERTIES
-        LABELS "tilefinch;unit;javascript;allocator;sanitizer"
-        TIMEOUT 60)
+    tilefinch_unit_test(tilefinch-quickjs-interface-snapshot-tests
+        tests/test_quickjs_interface_snapshot.c tilefinch_core
+        "tilefinch;unit;javascript;allocator;sanitizer" 60)
 
-    tilefinch_add_test_binary(tilefinch-quickjs-oom-tests
-        tests/test_quickjs_oom.c)
-    target_link_libraries(tilefinch-quickjs-oom-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-quickjs-oom-tests
-        COMMAND tilefinch-quickjs-oom-tests)
-    set_tests_properties(tilefinch-quickjs-oom-tests PROPERTIES
-        LABELS "tilefinch;unit;javascript;allocator;sanitizer"
-        TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-quickjs-oom-tests
+        tests/test_quickjs_oom.c tilefinch_core
+        "tilefinch;unit;javascript;allocator;sanitizer" 30)
 
-    tilefinch_add_test_binary(tilefinch-quickjs-property-creation-tests
-        tests/test_quickjs_property_creation.c)
-    target_link_libraries(tilefinch-quickjs-property-creation-tests
-        PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-quickjs-property-creation-tests
-        COMMAND tilefinch-quickjs-property-creation-tests)
-    set_tests_properties(tilefinch-quickjs-property-creation-tests
-        PROPERTIES
-        LABELS "tilefinch;unit;javascript;memory;sanitizer"
-        TIMEOUT 60)
+    tilefinch_unit_test(tilefinch-quickjs-property-creation-tests
+        tests/test_quickjs_property_creation.c tilefinch_core
+        "tilefinch;unit;javascript;memory;sanitizer" 60)
 
-    tilefinch_add_test_binary(tilefinch-quickjs-json-parse-tests
-        tests/test_quickjs_json_parse.c)
-    target_link_libraries(tilefinch-quickjs-json-parse-tests
-        PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-quickjs-json-parse-tests
-        COMMAND tilefinch-quickjs-json-parse-tests)
-    set_tests_properties(tilefinch-quickjs-json-parse-tests PROPERTIES
-        LABELS "tilefinch;unit;javascript;allocator;sanitizer"
-        TIMEOUT 120)
+    tilefinch_unit_test(tilefinch-quickjs-json-parse-tests
+        tests/test_quickjs_json_parse.c tilefinch_core
+        "tilefinch;unit;javascript;allocator;sanitizer" 120)
 
     # Error.stack and error positions from the compact line tables, against
     # a golden file written with upstream's encoding.
@@ -2533,39 +2162,21 @@ if(PSP_BROWSER_BUILD_TESTS)
 
     # Class-field initializer positions: unchanged stacks, and a compile
     # time that does not grow with the class's offset in the file.
-    tilefinch_add_test_binary(tilefinch-quickjs-class-field-position-tests
-        tests/test_quickjs_class_field_positions.c)
-    target_link_libraries(tilefinch-quickjs-class-field-position-tests
-        PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-quickjs-class-field-position-tests
-        COMMAND tilefinch-quickjs-class-field-position-tests)
-    set_tests_properties(tilefinch-quickjs-class-field-position-tests PROPERTIES
-        LABELS "tilefinch;unit;javascript"
-        TIMEOUT 120)
+    tilefinch_unit_test(tilefinch-quickjs-class-field-position-tests
+        tests/test_quickjs_class_field_positions.c tilefinch_core
+        "tilefinch;unit;javascript" 120)
 
-    tilefinch_add_test_binary(tilefinch-quickjs-native-call-tests
-        tests/test_quickjs_native_calls.c)
-    target_link_libraries(tilefinch-quickjs-native-call-tests
-        PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-quickjs-native-call-tests
-        COMMAND tilefinch-quickjs-native-call-tests)
-    set_tests_properties(tilefinch-quickjs-native-call-tests PROPERTIES
-        LABELS "tilefinch;unit;javascript;sanitizer"
-        TIMEOUT 60)
+    tilefinch_unit_test(tilefinch-quickjs-native-call-tests
+        tests/test_quickjs_native_calls.c tilefinch_core
+        "tilefinch;unit;javascript;sanitizer" 60)
 
     tilefinch_add_test_binary(tilefinch-quickjs-lazy-function-tests
         tests/test_quickjs_lazy_functions.c)
     target_link_libraries(tilefinch-quickjs-lazy-function-tests
         PRIVATE tilefinch_core)
-    tilefinch_add_test_binary(tilefinch-quickjs-external-source-tests
-        tests/test_quickjs_external_source.c)
-    target_link_libraries(tilefinch-quickjs-external-source-tests
-        PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-quickjs-external-source-tests
-        COMMAND tilefinch-quickjs-external-source-tests)
-    set_tests_properties(tilefinch-quickjs-external-source-tests PROPERTIES
-        LABELS "tilefinch;unit;javascript;memory"
-        TIMEOUT 60)
+    tilefinch_unit_test(tilefinch-quickjs-external-source-tests
+        tests/test_quickjs_external_source.c tilefinch_core
+        "tilefinch;unit;javascript;memory" 60)
     # One iteration per kernel: proves every kernel compiles and runs
     # on this engine build, so a PSP bench run cannot fail on a kernel
     # the host never exercised.
@@ -2886,14 +2497,9 @@ if(PSP_BROWSER_BUILD_TESTS)
             TIMEOUT 300)
     endif()
 
-    tilefinch_add_test_binary(tilefinch-psp-media-state-tests
-        tests/test_psp_media_state.c)
-    target_link_libraries(tilefinch-psp-media-state-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-psp-media-state-tests
-        COMMAND tilefinch-psp-media-state-tests)
-    set_tests_properties(tilefinch-psp-media-state-tests PROPERTIES
-        LABELS "tilefinch;unit;media;psp;state"
-        TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-psp-media-state-tests
+        tests/test_psp_media_state.c tilefinch_core
+        "tilefinch;unit;media;psp;state" 30)
 
     # Rule 2 as a gate: the unlocked Budget ledger aborts host tests when a
     # thread other than its owner mutates it. This binary provokes the
@@ -2912,15 +2518,9 @@ if(PSP_BROWSER_BUILD_TESTS)
     # The resident loop's optional pumps are admitted through one declared
     # policy table. The test proves table order, each admission rule, and the
     # exact set of pump pairs able to contend for one resource in a frame.
-    tilefinch_add_test_binary(tilefinch-frame-pumps-tests
-        tests/test_frame_pumps.c)
-    target_link_libraries(tilefinch-frame-pumps-tests
-        PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-frame-pumps-tests
-        COMMAND tilefinch-frame-pumps-tests)
-    set_tests_properties(tilefinch-frame-pumps-tests PROPERTIES
-        LABELS "tilefinch;unit;psp;state"
-        TIMEOUT 60)
+    tilefinch_unit_test(tilefinch-frame-pumps-tests
+        tests/test_frame_pumps.c tilefinch_core
+        "tilefinch;unit;psp;state" 60)
 
     # The probe macros (src/tf_probe.h): gone with their arguments unless
     # validation logging is on, one call when it is.
@@ -2954,7 +2554,7 @@ if(PSP_BROWSER_BUILD_TESTS)
     add_test(NAME tilefinch-script-split-tests
         COMMAND tilefinch-script-split-tests)
     set_tests_properties(tilefinch-script-split-tests PROPERTIES
-        LABELS "tilefinch;unit;state"
+        LABELS "tilefinch;unit;state;javascript"
         TIMEOUT 10)
     tilefinch_add_test_binary(tilefinch-script-census-tests
         tests/test_script_census.c)
@@ -2967,64 +2567,35 @@ if(PSP_BROWSER_BUILD_TESTS)
 
     # The background update check's state machine is pure data shared with
     # the PSP frontend; its eligibility and sign-in pause rules live here.
-    tilefinch_add_test_binary(tilefinch-psp-update-check-tests
-        tests/test_psp_update_check.c)
-    target_link_libraries(tilefinch-psp-update-check-tests
-        PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-psp-update-check-tests
-        COMMAND tilefinch-psp-update-check-tests)
-    set_tests_properties(tilefinch-psp-update-check-tests PROPERTIES
-        LABELS "tilefinch;unit;psp;state"
-        TIMEOUT 10)
+    tilefinch_unit_test(tilefinch-psp-update-check-tests
+        tests/test_psp_update_check.c tilefinch_core
+        "tilefinch;unit;psp;state" 10)
 
     # When a streaming load preview is (re)built and how deep: the pure
     # state machine behind navigation's pre-EOF previews.
-    tilefinch_add_test_binary(tilefinch-preview-policy-tests
-        tests/test_preview_policy.c)
-    target_link_libraries(tilefinch-preview-policy-tests
-        PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-preview-policy-tests
-        COMMAND tilefinch-preview-policy-tests)
-    set_tests_properties(tilefinch-preview-policy-tests PROPERTIES
-        LABELS "tilefinch;unit;state"
-        TIMEOUT 10)
+    tilefinch_unit_test(tilefinch-preview-policy-tests
+        tests/test_preview_policy.c tilefinch_core
+        "tilefinch;unit;state" 10)
 
     # Where a button press goes while the PSP input supervisor owns input
     # (loading page, page service, media); pure routing behind the
     # supervisor tick.
-    tilefinch_add_test_binary(tilefinch-psp-input-route-tests
-        tests/test_psp_input_route.c)
-    target_link_libraries(tilefinch-psp-input-route-tests
-        PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-psp-input-route-tests
-        COMMAND tilefinch-psp-input-route-tests)
-    set_tests_properties(tilefinch-psp-input-route-tests PROPERTIES
-        LABELS "tilefinch;unit;psp;state"
-        TIMEOUT 10)
+    tilefinch_unit_test(tilefinch-psp-input-route-tests
+        tests/test_psp_input_route.c tilefinch_core
+        "tilefinch;unit;psp;state" 10)
 
     # What a page press ends in, from src/psp_app/psp_app_page_press.inc: a
     # real engine's refused form and the status it leaves on a real PspUiState.
-    tilefinch_add_test_binary(tilefinch-psp-page-press-tests
-        tests/test_psp_page_press.c)
-    target_link_libraries(tilefinch-psp-page-press-tests
-        PRIVATE tilefinch_psp_ui)
-    add_test(NAME tilefinch-psp-page-press-tests
-        COMMAND tilefinch-psp-page-press-tests)
-    set_tests_properties(tilefinch-psp-page-press-tests PROPERTIES
-        LABELS "tilefinch;unit;psp;ui"
-        TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-psp-page-press-tests
+        tests/test_psp_page_press.c tilefinch_psp_ui
+        "tilefinch;unit;psp;ui" 30)
 
     # The media session's presentation gate
     # (psp_media_presentation_gate.h): startup preroll, seek floor and
     # audio hold.
-    tilefinch_add_test_binary(tilefinch-psp-media-presentation-gate-tests
-        tests/test_psp_media_presentation_gate.c)
-    target_link_libraries(tilefinch-psp-media-presentation-gate-tests
-        PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-psp-media-presentation-gate-tests
-        COMMAND tilefinch-psp-media-presentation-gate-tests)
-    set_tests_properties(tilefinch-psp-media-presentation-gate-tests
-        PROPERTIES LABELS "tilefinch;unit;psp;state" TIMEOUT 10)
+    tilefinch_unit_test(tilefinch-psp-media-presentation-gate-tests
+        tests/test_psp_media_presentation_gate.c tilefinch_core
+        "tilefinch;unit;psp;state;media" 10)
 
     tilefinch_add_test_binary(tilefinch-psp-media-resume-tests
         tests/test_psp_media_resume.c src/psp_media_resume.c)
@@ -3035,7 +2606,7 @@ if(PSP_BROWSER_BUILD_TESTS)
     add_test(NAME tilefinch-psp-media-resume-tests
         COMMAND tilefinch-psp-media-resume-tests)
     set_tests_properties(tilefinch-psp-media-resume-tests PROPERTIES
-        LABELS "tilefinch;unit;psp;state" TIMEOUT 10)
+        LABELS "tilefinch;unit;psp;state;media" TIMEOUT 10)
 
     # The media session's scrub and pending-target machines
     tilefinch_add_test_binary(tilefinch-psp-media-retry-tests
@@ -3045,7 +2616,7 @@ if(PSP_BROWSER_BUILD_TESTS)
     add_test(NAME tilefinch-psp-media-retry-tests
         COMMAND tilefinch-psp-media-retry-tests)
     set_tests_properties(tilefinch-psp-media-retry-tests PROPERTIES
-        LABELS "tilefinch;unit;psp;state" TIMEOUT 10)
+        LABELS "tilefinch;unit;psp;state;media" TIMEOUT 10)
 
     # (psp_media_scrub.h): what the user asked of the timeline across
     # pipeline rebuilds.
@@ -3056,7 +2627,7 @@ if(PSP_BROWSER_BUILD_TESTS)
     add_test(NAME tilefinch-psp-media-scrub-tests
         COMMAND tilefinch-psp-media-scrub-tests)
     set_tests_properties(tilefinch-psp-media-scrub-tests PROPERTIES
-        LABELS "tilefinch;unit;psp;state"
+        LABELS "tilefinch;unit;psp;state;media"
         TIMEOUT 10)
 
     # The PSP DNS stub's pure half (src/psp_dns_stub.h): query encoding,
@@ -3126,6 +2697,7 @@ if(PSP_BROWSER_BUILD_TESTS)
             PRIVATE TILEFINCH_PSP_ENTROPY_CAPTURE=1)
         add_library(tilefinch-psp-entropy-shipping-probe OBJECT
             src/psp_entropy.c)
+        add_dependencies(tilefinch-psp-entropy-capture-driver tilefinch-psp-entropy-shipping-probe)
         target_include_directories(tilefinch-psp-entropy-shipping-probe
             BEFORE PRIVATE "${_tilefinch_entropy_stubs}" src include internal/include)
         add_test(NAME tilefinch-entropy-capture-report-tests
@@ -3140,15 +2712,9 @@ if(PSP_BROWSER_BUILD_TESTS)
 
     # Load-time reach and scroll responsiveness, reported by validation
     # builds; pure data shared with the PSP frontend.
-    tilefinch_add_test_binary(tilefinch-psp-load-experience-tests
-        tests/test_psp_load_experience.c)
-    target_link_libraries(tilefinch-psp-load-experience-tests
-        PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-psp-load-experience-tests
-        COMMAND tilefinch-psp-load-experience-tests)
-    set_tests_properties(tilefinch-psp-load-experience-tests PROPERTIES
-        LABELS "tilefinch;unit;psp;state"
-        TIMEOUT 10)
+    tilefinch_unit_test(tilefinch-psp-load-experience-tests
+        tests/test_psp_load_experience.c tilefinch_core
+        "tilefinch;unit;psp;state" 10)
 
     # The emulator scenario that exercises the restore pumps boots from a
     # checked-in Memory Stick seed. Loading it here with the shipping readers
@@ -3165,31 +2731,17 @@ if(PSP_BROWSER_BUILD_TESTS)
         LABELS "tilefinch;unit;psp;state"
         TIMEOUT 30)
 
-    tilefinch_add_test_binary(tilefinch-psp-network-supervisor-tests
-        tests/test_psp_network_supervisor.c)
-    target_link_libraries(tilefinch-psp-network-supervisor-tests
-        PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-psp-network-supervisor-tests
-        COMMAND tilefinch-psp-network-supervisor-tests)
-    set_tests_properties(tilefinch-psp-network-supervisor-tests PROPERTIES
-        LABELS "tilefinch;unit;network;psp;state"
-        TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-psp-network-supervisor-tests
+        tests/test_psp_network_supervisor.c tilefinch_core
+        "tilefinch;unit;network;psp;state" 30)
 
-    tilefinch_add_test_binary(tilefinch-psp-network-restart-tests
-        tests/test_psp_network_restart.c)
-    target_link_libraries(tilefinch-psp-network-restart-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-psp-network-restart-tests
-        COMMAND tilefinch-psp-network-restart-tests)
-    set_tests_properties(tilefinch-psp-network-restart-tests PROPERTIES
-        LABELS "tilefinch;unit;network;psp;state" TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-psp-network-restart-tests
+        tests/test_psp_network_restart.c tilefinch_core
+        "tilefinch;unit;network;psp;state" 30)
 
-    tilefinch_add_test_binary(tilefinch-psp-multiplayer-lifecycle-tests
-        tests/test_psp_multiplayer_lifecycle.c)
-    target_link_libraries(tilefinch-psp-multiplayer-lifecycle-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-psp-multiplayer-lifecycle-tests
-        COMMAND tilefinch-psp-multiplayer-lifecycle-tests)
-    set_tests_properties(tilefinch-psp-multiplayer-lifecycle-tests PROPERTIES
-        LABELS "tilefinch;unit;network;psp;state" TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-psp-multiplayer-lifecycle-tests
+        tests/test_psp_multiplayer_lifecycle.c tilefinch_core
+        "tilefinch;unit;network;psp;state" 30)
 
     tilefinch_add_test_binary(tilefinch-psp-clock-worker-lifecycle-tests
         tests/test_psp_clock_worker_lifecycle.c)
@@ -3199,22 +2751,13 @@ if(PSP_BROWSER_BUILD_TESTS)
     set_tests_properties(tilefinch-psp-clock-worker-lifecycle-tests PROPERTIES
         LABELS "tilefinch;unit;power;psp;state" TIMEOUT 10)
 
-    tilefinch_add_test_binary(tilefinch-psp-multiplayer-protocol-state-tests
-        tests/test_psp_multiplayer_protocol_state.c)
-    target_link_libraries(tilefinch-psp-multiplayer-protocol-state-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-psp-multiplayer-protocol-state-tests
-        COMMAND tilefinch-psp-multiplayer-protocol-state-tests)
-    set_tests_properties(tilefinch-psp-multiplayer-protocol-state-tests PROPERTIES
-        LABELS "tilefinch;unit;network;psp;state" TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-psp-multiplayer-protocol-state-tests
+        tests/test_psp_multiplayer_protocol_state.c tilefinch_core
+        "tilefinch;unit;network;psp;state" 30)
 
-    tilefinch_add_test_binary(tilefinch-captive-portal-tests
-        tests/test_captive_portal.c)
-    target_link_libraries(tilefinch-captive-portal-tests PRIVATE tilefinch_core)
-    add_test(NAME tilefinch-captive-portal-tests
-        COMMAND tilefinch-captive-portal-tests)
-    set_tests_properties(tilefinch-captive-portal-tests PROPERTIES
-        LABELS "tilefinch;unit;network;security"
-        TIMEOUT 30)
+    tilefinch_unit_test(tilefinch-captive-portal-tests
+        tests/test_captive_portal.c tilefinch_core
+        "tilefinch;unit;network;security" 30)
 
     add_test(NAME tilefinch-memory-ledger-tests
         COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_memory_ledger.sh)
@@ -3471,6 +3014,10 @@ if(PSP_BROWSER_BUILD_TESTS)
 
     # Non-test executables used by Python/interactive acceptance drivers.
     set(TILEFINCH_TEST_BINARY_TARGETS psp-browser-interactive-lab)
+    list(APPEND TILEFINCH_TEST_BINARY_TARGETS tilefinch-js-bench)
+    if(TARGET tilefinch-video-motion)
+        list(APPEND TILEFINCH_TEST_BINARY_TARGETS tilefinch-video-motion tilefinch-video-blink)
+    endif()
     if(TARGET tilefinch-offline-library-fixture)
         list(APPEND TILEFINCH_TEST_BINARY_TARGETS tilefinch-offline-library-fixture)
     endif()
@@ -3559,6 +3106,7 @@ if(PSP_BROWSER_BUILD_TESTS)
             ${CMAKE_CURRENT_BINARY_DIR}
             ${CMAKE_CURRENT_BINARY_DIR}/interactive-acceptance)
     set_tests_properties(interactive-loop-tests PROPERTIES
+        LABELS "tilefinch;lab;navigation"
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
         TIMEOUT 30)
 
@@ -3631,11 +3179,19 @@ if(PSP_BROWSER_BUILD_TESTS)
     set_tests_properties(tilefinch-web-correctness-js-regressions-tests PROPERTIES
         LABELS "tilefinch;lab" TIMEOUT 60)
 
+    add_test(NAME tilefinch-web-network-regressions-tests
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_web_network_regressions.py
+            $<TARGET_FILE:psp-browser-interactive-lab>)
+    set_tests_properties(tilefinch-web-network-regressions-tests PROPERTIES
+        LABELS "tilefinch;lab" TIMEOUT 120)
+
     add_test(NAME selected-web-platform-tests
         COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/run-web-platform-correctness.sh
             ${CMAKE_CURRENT_BINARY_DIR}
             ${CMAKE_CURRENT_BINARY_DIR}/selected-web-platform)
     set_tests_properties(selected-web-platform-tests PROPERTIES
+        LABELS "tilefinch;lab;web-platform"
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
         TIMEOUT 30)
 
@@ -3969,6 +3525,25 @@ if(PSP_BROWSER_BUILD_TESTS)
         endif()
         set_tests_properties(${_test} PROPERTIES COST ${_tenths})
     endwhile()
+
+    option(TILEFINCH_TEST_CONTENTION_GUARD "Reserve slots for time-sensitive host tests on busy machines" OFF)
+    if(TILEFINCH_TEST_CONTENTION_GUARD)
+        # COST orders the queue, but does not stop multiple CPU-heavy fixtures
+        # from consuming one another's wall-clock deadlines. Reserve slots without
+        # changing the tests, their timeouts or the number of workers they start.
+        foreach(_test IN ITEMS tilefinch-dom-native-reentry-tests tilefinch-web-crypto-tests
+                               tilefinch-ui-translation-resources-tests)
+            if(TEST ${_test})
+                set_tests_properties(${_test} PROPERTIES PROCESSORS 4)
+            endif()
+        endforeach()
+        # Short wall-clock checks (style query latency and close-handshake echo).
+        foreach(_test IN ITEMS tilefinch-style-index-verify-tests tilefinch-websocket-loopback-tests)
+            if(TEST ${_test})
+                set_tests_properties(${_test} PROPERTIES RUN_SERIAL TRUE)
+            endif()
+        endforeach()
+    endif()
 
     include(${CMAKE_CURRENT_LIST_DIR}/TilefinchPrivateTests.cmake)
     get_property(registered_test_binaries GLOBAL PROPERTY TILEFINCH_TEST_BINARIES)

@@ -251,7 +251,9 @@ static bool cache_verify_strings_equal(const char *a, const char *b,
     F(background_position_y) F(background_size_flags) F(object_fit) \
     F(font_scale) F(line_height_factor) F(font_size) F(font_size_fraction) \
     F(font_size_unit) F(root_font_size) F(root_font_size_fraction) \
-    F(font_family) F(font_weight) F(font_bold) F(font_italic) \
+    F(font_family) F(font_weight) B(font_bold) \
+    B(font_size_absolute) B(font_monospace) B(caption_side) B(text_align_last) \
+    B(font_italic) B(font_family_inline) \
     F(vertical_align) F(word_spacing) F(vertical_raise) F(line_height) F(text_indent) \
     F(text_align) F(float_mode) F(clear_mode) F(white_space_mode) \
     F(overflow_wrap) F(word_break_mode) F(letter_spacing_fixed) F(margin) \
@@ -260,8 +262,8 @@ static bool cache_verify_strings_equal(const char *a, const char *b,
     B(margin_right_percent) B(margin_bottom_percent) F(padding) F(border) \
     F(border_color) F(border_alpha) F(line_clamp) F(outline_state) \
     F(border_radius) F(gap) F(row_gap) F(grid_columns) \
-    F(grid_min_column_width) F(flex_direction) F(flex_wrap) \
-    F(flex_wrap_reverse) F(overflow_clip_margin) F(clip_path_state) \
+    F(flex_direction) B(flex_wrap) \
+    B(flex_wrap_reverse) B(color_scheme_dark) F(grid_template_area) F(overflow_clip_margin) F(clip_path_state) \
     F(grid_placement) F(flex_grow) F(order) F(flex_shrink) \
     F(has_flex_basis) F(flex_basis_percent) F(flex_basis) \
     F(flex_basis_offset) F(has_width) F(width_max_content) \
@@ -272,7 +274,7 @@ static bool cache_verify_strings_equal(const char *a, const char *b,
     F(min_width) F(min_width_offset) F(min_height) F(max_width) \
     F(max_width_offset) F(max_height) F(box_sizing_border_box) \
     F(align_items) F(justify_items) F(align_self) F(align_content) \
-    F(justify_content) F(list_style_none) F(generated_content) \
+    F(justify_content) F(generated_content) \
     F(generated_text_length) F(table_layout_fixed) F(outline_color) \
     F(generated_attr_length) F(outline_alpha) F(border_color_set) \
     F(generated_image) F(has_top) F(has_right) F(has_bottom) F(has_left) \
@@ -280,22 +282,25 @@ static bool cache_verify_strings_equal(const char *a, const char *b,
     B(clip_rect_empty) B(out_of_flow) B(relative_position) \
     B(sticky_position) B(fixed_position) B(overflow_x_scroll) \
     B(overflow_y_scroll) B(overflow_x_clip_only) B(overflow_y_clip_only) \
-    B(has_z_index) B(grid_auto_column_type) B(grid_auto_row_type) \
-    B(visibility_hidden) B(shadow_host) B(overflow_y_hidden) \
-    F(grid_auto_column_value) F(grid_auto_row_value) \
-    F(grid_auto_column_second) F(grid_auto_row_second) F(z_index) \
+    B(has_z_index) \
+    B(visibility_hidden) B(shadow_host) B(overflow_y_hidden) B(tab_stop) \
+    B(clip_rect) \
+    F(grid_column_template) F(grid_row_template) \
+    F(grid_auto_column_template) F(grid_auto_row_template) F(z_index) \
     F(opacity) B(has_transform) B(has_perspective) B(has_filter) \
-    B(has_layout_containment) B(will_change_transform) \
+    B(has_layout_containment) B(contain_size) \
+    B(contain_inline_size) B(contain_words) B(will_change_transform) \
     B(pointer_events_none) B(pointer_events_inherit) B(table_border_collapse) B(list_item) \
     B(containing_block_reserved) B(individual_rotate_quadrants) \
-    B(transform_mirrored) B(transform_turned_over) \
+    B(transform_mirrored) B(transform_turned_over) B(transform_hides) \
     B(resize_mode) B(touch_action) B(content_visibility) \
     F(transform_scale_q14) F(transform_x_percent) F(transform_y_percent) \
     F(transform_x) F(transform_y) F(appearance) F(text_transform) \
-    F(paint_stack_state) F(filter_code) F(counter_reset_id) \
-    F(counter_increment_id) F(counter_set_id) B(list_style_type) \
+    F(paint_stack_state) F(filter_code) F(list_style_type) F(marks_id) \
     B(list_style_inside) B(generated_expression) B(unicode_bidi) \
-    B(scrollbar_gutter_stable) F(object_position_x) F(object_position_y)
+    B(scrollbar_gutter_stable) B(field_sizing_content) B(quotes_none) \
+    B(box_decoration_clone) \
+    F(object_position_x) F(object_position_y)
 
 /* The style with its borrowed strings cleared (they compare by value). */
 static ComputedStyle cache_verify_bare(const ComputedStyle *style)

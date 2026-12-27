@@ -11,6 +11,8 @@
 #include "tilefinch/font.h"
 #include "tilefinch/utf8_encode.h"
 
+/* Enough for an ordinary paragraph; what a longer one needs beyond it is
+   allocated from the Budget. */
 #define TEXT_BIDI_SCRATCH_BYTES (12u * 1024u)
 #define TEXT_BIDI_SCRATCH_ALIGNMENT _Alignof(max_align_t)
 
@@ -39,7 +41,7 @@ typedef struct {
 struct TextBidiParagraph {
     Budget *budget;
     SBAlgorithmRef algorithm;
-    SBParagraphRef paragraphs[TEXT_BIDI_SEGMENT_LIMIT];
+    SBParagraphRef *paragraphs;
     size_t paragraph_count;
     TextBidiUnit *units;
     uint32_t *codepoints;
@@ -172,6 +174,14 @@ static size_t bidi_cluster_end(const TextBidiParagraph *paragraph,
         join_next = codepoint == 0x200du;
     }
     return cursor;
+}
+
+/* Class B of UAX #9: each ends a paragraph (CR LF together end one). */
+static bool bidi_separator(unsigned codepoint)
+{
+    return codepoint == 0x0au || codepoint == 0x0du
+        || (codepoint >= 0x1cu && codepoint <= 0x1eu)
+        || codepoint == 0x85u || codepoint == 0x2029u;
 }
 
 bool text_bidi_maybe_needed(const char *text, size_t length)
@@ -367,11 +377,12 @@ TextBidiParagraph *text_bidi_paragraph_create(
         if (status != NULL) *status = TEXT_BIDI_LIMIT_EXCEEDED;
         return NULL;
     }
-    size_t count = 0;
+    size_t count = 0, segments = 1;
     for (size_t at = 0; at < length;) {
         unsigned codepoint = 0;
         size_t used = font_utf8_next(text + at, length - at, &codepoint);
         if (used == 0 || used > UINT8_MAX) return NULL;
+        if (bidi_separator(codepoint)) segments++;
         if (++count > TEXT_BIDI_CODEPOINT_LIMIT) {
             if (status != NULL) *status = TEXT_BIDI_LIMIT_EXCEEDED;
             return NULL;
@@ -380,18 +391,13 @@ TextBidiParagraph *text_bidi_paragraph_create(
     }
     size_t units_bytes = count * sizeof(TextBidiUnit);
     size_t codepoints_bytes = count * sizeof(uint32_t);
-    size_t allocation_size = sizeof(TextBidiParagraph);
+    size_t segments_bytes = segments * sizeof(SBParagraphRef);
     const size_t scratch_padding = TEXT_BIDI_SCRATCH_ALIGNMENT - 1u;
-    if (units_bytes > SIZE_MAX - allocation_size
-        || codepoints_bytes > SIZE_MAX - allocation_size - units_bytes
-        || TEXT_BIDI_SCRATCH_BYTES
-               > SIZE_MAX - allocation_size - units_bytes - codepoints_bytes
-                 - scratch_padding) {
-        if (status != NULL) *status = TEXT_BIDI_LIMIT_EXCEEDED;
-        return NULL;
-    }
-    allocation_size += units_bytes + codepoints_bytes + scratch_padding
-                       + TEXT_BIDI_SCRATCH_BYTES;
+    _Static_assert(TEXT_BIDI_CODEPOINT_LIMIT <= UINT16_MAX,
+                   "unit indices fit uint16_t and these sizes any size_t");
+    size_t allocation_size = sizeof(TextBidiParagraph) + segments_bytes
+        + units_bytes + codepoints_bytes + scratch_padding
+        + TEXT_BIDI_SCRATCH_BYTES;
     TextBidiParagraph *result = budget_malloc_category(
         budget, BUDGET_CATEGORY_LAYOUT, allocation_size);
     if (result == NULL) {
@@ -402,7 +408,9 @@ TextBidiParagraph *text_bidi_paragraph_create(
     result->budget = budget;
     result->count = count;
     result->allocation_size = allocation_size;
-    result->units = (TextBidiUnit *) (result + 1);
+    result->paragraphs = (SBParagraphRef *) (result + 1);
+    result->units = (TextBidiUnit *) (
+        (unsigned char *) result->paragraphs + segments_bytes);
     result->codepoints = (uint32_t *) (
         (unsigned char *) result->units + units_bytes);
     uintptr_t scratch_unaligned = (uintptr_t) (
@@ -448,7 +456,7 @@ TextBidiParagraph *text_bidi_paragraph_create(
               ? SBLevelDefaultRTL : SBLevelDefaultLTR));
     size_t resolved = 0;
     while (result->algorithm != NULL && resolved < count
-           && result->paragraph_count < TEXT_BIDI_SEGMENT_LIMIT) {
+           && result->paragraph_count < segments) {
         SBParagraphRef segment = SBAlgorithmCreateParagraph(
             result->algorithm, resolved, count - resolved, level);
         if (segment == NULL) break;
@@ -469,14 +477,11 @@ TextBidiParagraph *text_bidi_paragraph_create(
         }
         resolved += segment_count;
     }
-    bool segment_limit = resolved < count
-        && result->paragraph_count == TEXT_BIDI_SEGMENT_LIMIT;
     if (resolved == count) arabic_shape(result);
     bidi_allocator_leave(previous);
     if (resolved != count) {
         text_bidi_paragraph_destroy(result);
-        if (status != NULL) *status = segment_limit
-            ? TEXT_BIDI_LIMIT_EXCEEDED : TEXT_BIDI_OUT_OF_MEMORY;
+        if (status != NULL) *status = TEXT_BIDI_OUT_OF_MEMORY;
         return NULL;
     }
     if (status != NULL) *status = TEXT_BIDI_OK;
@@ -501,10 +506,29 @@ size_t text_bidi_paragraph_count(const TextBidiParagraph *paragraph)
     return paragraph == NULL ? 0 : paragraph->count;
 }
 
+/* The paragraph that holds `unit`, or the last one. */
+static size_t bidi_segment_at(const TextBidiParagraph *paragraph, size_t unit)
+{
+    size_t low = 0, high = paragraph->paragraph_count;
+    while (high - low > 1u) {
+        size_t middle = low + (high - low) / 2u;
+        if (SBParagraphGetOffset(paragraph->paragraphs[middle]) <= unit)
+            low = middle;
+        else high = middle;
+    }
+    return low;
+}
+
 unsigned text_bidi_paragraph_level(const TextBidiParagraph *paragraph)
 {
+    return text_bidi_level_at(paragraph, 0);
+}
+
+unsigned text_bidi_level_at(const TextBidiParagraph *paragraph, size_t unit)
+{
     return paragraph == NULL || paragraph->paragraph_count == 0 ? 0
-        : SBParagraphGetBaseLevel(paragraph->paragraphs[0]);
+        : SBParagraphGetBaseLevel(
+              paragraph->paragraphs[bidi_segment_at(paragraph, unit)]);
 }
 
 const TextBidiUnit *text_bidi_paragraph_units(
@@ -530,7 +554,8 @@ bool text_bidi_line_visual_order(
     size_t output = 0;
     size_t runs = 0;
     bool okay = true;
-    for (size_t segment = 0; segment < paragraph->paragraph_count; segment++) {
+    for (size_t segment = bidi_segment_at(paragraph, line_start);
+         segment < paragraph->paragraph_count; segment++) {
         SBParagraphRef part = paragraph->paragraphs[segment];
         size_t start = SBParagraphGetOffset(part);
         size_t end = start + SBParagraphGetLength(part);

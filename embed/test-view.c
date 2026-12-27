@@ -187,6 +187,28 @@ int main(int argc, char **argv)
           && defaults->maximum_document_bytes == 2u * 1024u * 1024u
           && defaults->navigation_timeout_ms == 10000);
     if (argc == 3) {
+        const char timers[] = "<iframe srcdoc='<p>Child</p><script>window.fired=false</script>'></iframe>"
+            "<script>window.fired=false</script>";
+        CHECK(tilefinch_view_load_html(view, old_url, timers, sizeof(timers)-1));
+        const NavigationPage *page = &browser_engine_navigation_view(tilefinch_view_engine(view))->page;
+        for (unsigned i = 0; i < 10; i++) (void)tilefinch_view_step(view, 0);
+        CHECK(page->frame_count && page->runtime);
+        ScriptResult probe = {0};
+        CHECK(script_runtime_evaluate_probe(page->runtime,
+            "setTimeout(()=>window.fired=true,5)", old_url, &probe));
+        unsigned wake = tilefinch_view_step(view, 0).next_wakeup_ms;
+        CHECK(wake == 5);
+        (void)tilefinch_view_step(view, wake);
+        CHECK(script_runtime_evaluate_probe(page->runtime,
+            "if(!window.fired)throw Error('timer missed')", old_url, &probe));
+        CHECK(page->frames[0]->loaded && page->frames[0]->runtime);
+        CHECK(script_runtime_evaluate_probe(page->frames[0]->runtime,
+            "setTimeout(()=>window.fired=true,7)", old_url, &probe));
+        CHECK(tilefinch_view_step(view, 0).next_wakeup_ms == 7);
+        (void)tilefinch_view_step(view, 7);
+        CHECK(script_runtime_evaluate_probe(page->frames[0]->runtime,
+            "if(!window.fired)throw Error('frame timer missed')", old_url, &probe));
+        CHECK(tilefinch_view_step(view, 0).next_wakeup_ms == 16);
         CHECK(!tilefinch_check_api(TILEFINCH_EMBED_API_VERSION, 0, sizeof(config),
               offsetof(TilefinchHostServices, storage) + 1, sizeof(TilefinchStep),
               sizeof(TilefinchEvent)));
@@ -355,6 +377,17 @@ int main(int argc, char **argv)
             tilefinch_view_cancel_contacts(view);
         }
 #endif
+        /* Resting pointer: the steps count its time. */
+        const char menu[] = "<style>body{margin:0}p{margin:0;height:60px}i{display:none}"
+            "p:hover i{display:block}</style><p>Menu<i id=m>open</i></p>"
+            "<script>setInterval(()=>document.title=getComputedStyle(m).display,20)</script>";
+        CHECK(tilefinch_view_load_html(view, old_url, menu, sizeof(menu)-1));
+        for (unsigned i = 0; i < 40; ++i) {
+            if (i <= 10) CHECK(tilefinch_view_pointer(view, TILEFINCH_POINTER_MOVE, 10+(int)i, 10));
+            tilefinch_view_step(view, 20);
+            if (i == 10) CHECK(tilefinch_view_title(view, title, sizeof(title)) && !strcmp(title, "none"));
+        }
+        CHECK(tilefinch_view_title(view, title, sizeof(title)) && !strcmp(title, "block"));
 #ifdef TILEFINCH_DRAG_AND_DROP
         CHECK(tilefinch_features() & TILEFINCH_FEATURE_DRAG_AND_DROP);
         const char drag[] = "<body style='margin:0'><button draggable=true style='width:80px;height:50px'"

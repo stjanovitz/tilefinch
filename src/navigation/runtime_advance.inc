@@ -26,7 +26,7 @@ bool navigation_layout_is_visually_blank(
             || draw_command_backdrop_blur(command) != 0u
             || draw_command_filter_code(command) != 0u
             || draw_command_rotation_quadrants(command) != 0u
-            || draw_command_blend_mode(command) != LAYOUT_MIX_BLEND_NORMAL
+            || draw_command_blend_code(command) != 0
             || command->radius != 0
             || command->opacity_scale != 256u
             || command->x > 0 || command->y > 0
@@ -140,7 +140,7 @@ static void navigation_collect_for_challenge_frame(
         return;
     (void) script_runtime_collect_idle(session->page.runtime);
     for (size_t i = 0; i < session->page.frame_count; i++) {
-        const NavigationFrame *other = &session->page.frames[i];
+        const NavigationFrame *other = session->page.frames[i];
         if (other != running && other->loaded)
             (void) script_runtime_collect_idle(other->runtime);
     }
@@ -214,6 +214,11 @@ bool navigation_advance_runtime(NavigationSession *session,
     bool advanced = script_runtime_advance(
         session->page.runtime, elapsed_ms, callback_budget,
         &session->page.script_result);
+    if (advanced && script_runtime_waits_for_load(session->page.runtime)
+        && !script_runtime_has_pending_navigation(session->page.runtime))
+        advanced = script_runtime_settle_load(
+            session->page.runtime, navigation_load_event_waits(session),
+            &session->page.script_result);
     uint64_t page_script_finished = navigation_now_us();
     if (page_script_finished > runtime_started)
         session->performance.advance_page_script_us +=
@@ -391,7 +396,7 @@ bool navigation_advance_runtime(NavigationSession *session,
         session->performance.advance_frame_setup_us +=
             frames_started - page_script_finished;
     for (size_t i = 0; i < session->page.frame_count; i++) {
-        NavigationFrame *frame = &session->page.frames[i];
+        NavigationFrame *frame = session->page.frames[i];
         if (!frame->loaded || frame->runtime == NULL) continue;
         navigation_collect_for_challenge_frame(session, frame);
         uint64_t frame_script_started = navigation_now_us();
@@ -410,6 +415,7 @@ bool navigation_advance_runtime(NavigationSession *session,
         }
         if (navigation_retire_failed_document_refresh(
                 session, frame->runtime)) return false;
+        navigation_follow_frame(session, frame);
         /* A child realm that ran out of memory stops on its own; the page
            and its other frames go on. One kept after a refusal runs on, as
            the page's does. */
@@ -500,20 +506,31 @@ bool navigation_advance_runtime(NavigationSession *session,
         && !navigation_sweep_stylesheet_events(session)) return false;
 consume_script_navigation:
     ;
-    if (session->defer_script_navigation
-        && script_runtime_has_pending_navigation(session->page.runtime)) {
+    bool leaving = script_runtime_has_pending_navigation(session->page.runtime);
+    /* The entry records where the page's script last put the reader. */
+    if (leaving) (void) navigation_publish_script_scroll(session);
+    if (session->defer_script_navigation && leaving) {
         session->performance.runtime_us += navigation_record_slice(
             session, NAVIGATION_SLICE_RUNTIME, runtime_started,
             callback_budget);
         return true;
     }
     char navigation_url[NAVIGATION_URL_LIMIT];
-    bool replace = false;
+    bool replace = false, reload = false;
     bool user_activated = false;
+    int delta = script_runtime_navigation_delta(session->page.runtime);
+    const char *entry_url = navigation_traversal_url(session, delta);
     if (script_runtime_consume_navigation(session->page.runtime,
                                           navigation_url,
                                           sizeof(navigation_url),
-                                          &replace, &user_activated)) {
+                                          &replace, &reload,
+                                          &user_activated)
+        && (delta == 0 || entry_url != NULL)) {
+        if (reload) navigation_note_reload(session);
+        if (delta != 0) {
+            snprintf(navigation_url, sizeof(navigation_url), "%s", entry_url);
+            replace = true;
+        }
         if (NAVIGATION_TRACES_FRAME_CAPABILITIES(session)) {
             (void) navigation_collect_frame_capability_trace(session);
         }
@@ -523,18 +540,32 @@ consume_script_navigation:
                      sizeof(session->previous_page_trace), "%s",
                      session->last_page_trace);
         }
-        navigation_note_script_initiator(session, navigation_url,
-                                         user_activated, replace);
+        navigation_note_intent(session, navigation_url, NAV_INTENT_SCRIPT,
+                                           user_activated,
+                                           replace && !reload && delta == 0);
+        /* A page come back to has no referrer in the one it is left from. */
+        if (delta != 0) session->intent.initiator_url[0] = '\0';
         navigation_retire_large_incumbent_realm(session);
+        /* An entry of another document lies in the window itself. */
+        size_t from = session->history_index;
+        session->next_visit = delta != 0 ? SCRIPT_VISIT_TRAVERSE
+            : reload ? SCRIPT_VISIT_RELOAD : SCRIPT_VISIT_NAVIGATE;
         uint64_t generation = navigation_begin(session);
+        if (delta && !navigation_move_history(session, delta)) {
+            navigation_cancel(session, generation);
+            return false;
+        }
         session->performance.runtime_us += navigation_record_slice(
             session, NAVIGATION_SLICE_RUNTIME, runtime_started,
             callback_budget);
-        return navigation_load_url(session, generation, navigation_url,
+        bool loaded = navigation_load_url(session, generation, navigation_url,
                                    4 * 1024 * 1024, 30000,
                                    session->viewport.device_width,
                                    session->fonts, session->images,
                                    !replace);
+        if (!loaded) navigation_restore_history_index(session, from);
+        else if (delta != 0 || reload) navigation_bind_history_document(session);
+        return loaded;
     }
     size_t heap_rejections_after = script_runtime_heap_rejections(
         session->page.runtime);
@@ -579,12 +610,24 @@ bool navigation_take_script_navigation(NavigationSession *session,
     if (session == NULL || url == NULL || capacity == 0
         || !session->defer_script_navigation || !session->page.loaded
         || session->page.runtime == NULL) return false;
-    bool replace = false;
+    bool replace = false, reload = false;
     bool user_activated = false;
+    int delta = script_runtime_navigation_delta(session->page.runtime);
+    const char *entry_url = navigation_traversal_url(session, delta);
     if (!script_runtime_consume_navigation(session->page.runtime, url,
-                                           capacity, &replace,
-                                           &user_activated)) return false;
-    navigation_note_script_initiator(session, url, user_activated, replace);
+                                           capacity, &replace, &reload,
+                                           &user_activated)
+        || (delta != 0
+            && (entry_url == NULL || strlen(entry_url) >= capacity)))
+        return false;
+    if (reload) navigation_note_reload(session);
+    if (delta != 0) {
+        snprintf(url, capacity, "%s", entry_url);
+        replace = true;
+    }
+    navigation_note_intent(session, url, NAV_INTENT_SCRIPT, user_activated,
+                                       replace && !reload && delta == 0);
+    session->intent.history_delta = delta;
     if (record_history != NULL) *record_history = !replace;
     return true;
 }

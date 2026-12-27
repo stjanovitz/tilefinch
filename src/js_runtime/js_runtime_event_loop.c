@@ -145,16 +145,23 @@ static void runtime_log_reentrant_checkpoint(ScriptRuntime *runtime)
 }
 #endif
 
-static bool runtime_run_jobs_checkpoint(ScriptRuntime *runtime);
+static bool runtime_run_jobs_checkpoint(ScriptRuntime *runtime, bool resumable);
 
 bool js_rt_runtime_run_jobs(ScriptRuntime *runtime)
+{
+    return js_rt_runtime_checkpoint(runtime, false);
+}
+
+bool js_rt_runtime_checkpoint(ScriptRuntime *runtime, bool resumable)
 {
 #if defined(__PSP__) && defined(TILEFINCH_PSP_VALIDATION_LOG)
     js_rt_validation_cpu_enter(runtime, SCRIPT_RUNTIME_CPU_JOBS);
 #endif
     unsigned ledger = work_ledger_enter(WORK_LEDGER_SCRIPT);
     unsigned split = script_split_enter(SCRIPT_SPLIT_JS);
-    bool ok = runtime_run_jobs_checkpoint(runtime);
+    bool ok = runtime_run_jobs_checkpoint(runtime, resumable);
+    if (runtime->scroll_waits_for_jobs && !js_rt_runtime_checkpoint_pending(runtime))
+        runtime->scroll_waits_for_jobs = false;
     script_split_leave(split);
     work_ledger_leave(ledger);
 #if defined(__PSP__) && defined(TILEFINCH_PSP_VALIDATION_LOG)
@@ -163,7 +170,7 @@ bool js_rt_runtime_run_jobs(ScriptRuntime *runtime)
     return ok;
 }
 
-static bool runtime_run_jobs_checkpoint(ScriptRuntime *runtime)
+static bool runtime_run_jobs_checkpoint(ScriptRuntime *runtime, bool resumable)
 {
     /* HTML performs a microtask checkpoint only once the JavaScript
        execution context stack is empty. A host path reached from script
@@ -206,6 +213,12 @@ static bool runtime_run_jobs_checkpoint(ScriptRuntime *runtime)
     uint64_t continuation_us = 0, continuation_max_us = 0;
     uint64_t recovery_us = 0;
     while (work < 64) {
+        if (resumable && !tilefinch_input_reference && js_rt_runtime_checkpoint_pending(runtime)
+            && !tilefinch_platform_cooperate_at("page-job-boundary", work,
+                                                TILEFINCH_COOPERATE_PAGE_JOB)) {
+            runtime->scroll_waits_for_jobs = true;
+            break;
+        }
 #ifdef TILEFINCH_LIBRARY
         /* Like the existing 64-job boundary, leave jobs in the VM queue;
            no later task may pass an unfinished checkpoint. Only yield in
@@ -466,7 +479,9 @@ bool script_runtime_has_pending_author_work(ScriptRuntime *runtime)
        a finite quiescent state. A timer is deliberately conservative: it may
        be the page's bounded delayed hydration root. */
     return runtime != NULL
-        && (runtime->image_load_pending != 0u
+        && (runtime->bridge.load_waiting
+            || runtime->image_load_pending != 0u
+            || runtime->bridge.link_event_count != 0u
             || runtime->pending_timer_tasks != 0u
             || runtime->pending_network_tasks != 0u
             || runtime->bridge.async_fetch_count != 0u
@@ -497,6 +512,7 @@ static const char *const runtime_host_callback_names[] = {
     [SCRIPT_HOST_SET_FRAME_WINDOW_STATE] = "__tilefinchSetFrameWindowState",
     [SCRIPT_HOST_INTERSECTION_RECHECK] = "__tilefinchIntersectionRecheck",
     [SCRIPT_HOST_MEDIA_RECHECK] = "__tilefinchMediaRecheck",
+    [SCRIPT_HOST_MAYBE_START_MOTION] = "__tilefinchMaybeStartMotion",
     [SCRIPT_HOST_RECORD_RESOURCE_TIMING] = "__tilefinchRecordResourceTiming",
     [SCRIPT_HOST_RECORD_NAVIGATION_TIMING] = "__tilefinchRecordNavigationTiming",
     [SCRIPT_HOST_DELIVER_NETWORK] = "__tilefinchDeliverNetwork",
@@ -505,6 +521,8 @@ static const char *const runtime_host_callback_names[] = {
     [SCRIPT_HOST_COMMIT_SAME_DOCUMENT] = "__tilefinchCommitSameDocument",
     [SCRIPT_HOST_RESTORE_SAME_DOCUMENT] = "__tilefinchRestoreSameDocument",
     [SCRIPT_HOST_UPDATE_GAMEPAD] = "__tilefinchUpdateGamepad",
+    [SCRIPT_HOST_ENTRY_STATE] = "__tilefinchEntryState",
+    [SCRIPT_HOST_PICTURE_BLOB] = "__tilefinchPictureBlob",
     [SCRIPT_HOST_APPLY_PAGE_SCROLL] = "__tilefinchApplyPageScroll",
     [SCRIPT_HOST_FLUSH_PAGE_SCROLL] = "__tilefinchFlushPageScroll",
     [SCRIPT_HOST_DISPATCH_AT] = "__tilefinchDispatchAt",
@@ -513,6 +531,7 @@ static const char *const runtime_host_callback_names[] = {
     [SCRIPT_HOST_DISPATCH_INPUT_HANDLE] = "__tilefinchDispatchInputHandle",
     [SCRIPT_HOST_DISPATCH_SUBMIT_HANDLE] = "__tilefinchDispatchSubmitHandle",
     [SCRIPT_HOST_DISPATCH_DOM_CONTENT_LOADED] = "__tilefinchDispatchDOMContentLoaded",
+    [SCRIPT_HOST_DISPATCH_LOAD] = "__tilefinchDispatchLoad",
     [SCRIPT_HOST_MEDIA_STATE_FOR] = "__tilefinchMediaStateFor",
     [SCRIPT_HOST_APPLY_PAGE_VISIBILITY] = "__tilefinchApplyPageVisibility",
     [SCRIPT_HOST_EXIT_FULLSCREEN] = "__tilefinchExitFullscreenFromHost",
@@ -795,6 +814,8 @@ static JSValue runtime_parser_insertion_batch(ScriptRuntime *runtime,
 bool script_runtime_parser_mutation_checkpoint(ScriptRuntime *runtime)
 {
     if (runtime == NULL || runtime->context == NULL) return false;
+    if (runtime->document->declared_shadow_root_count != 0
+        && !script_runtime_refresh_named_properties(runtime)) return false;
     /* With nothing journaled (no observer armed it, or the parser inserted
        nothing) the checkpoint is only the microtask checkpoint. */
     if (document_parser_insertions_pending(runtime->document)) {
@@ -858,6 +879,87 @@ void script_runtime_watch_frame_sources(ScriptRuntime *runtime,
 {
     if (runtime != NULL && runtime->bridge.post_message != NULL)
         runtime->bridge.frame_source_changed = callback;
+}
+
+ScriptFrameNavigation *script_frame_navigation_create(
+    Budget *budget, ScriptFrameNavigationKind kind, const char *url,
+    const char *initiator, const char *content_type, const char *body, size_t body_length)
+{
+    size_t url_size = strlen(url) + 1u, type_size = strlen(content_type) + 1u;
+    size_t initiator_size = initiator == NULL ? 0u : strlen(initiator) + 1u;
+    if (body_length > SCRIPT_FRAME_DOCUMENT_LIMIT
+        || url_size > SCRIPT_FRAME_DOCUMENT_LIMIT) return NULL;
+    ScriptFrameNavigation *navigation = budget_calloc(
+        budget, 1u, sizeof(*navigation) + url_size + initiator_size
+                        + type_size + body_length + 1u);
+    if (navigation == NULL) return NULL;
+    char *text = (char *) (navigation + 1);
+    navigation->kind = kind;
+    navigation->url = memcpy(text, url, url_size);
+    text += url_size;
+    if (initiator != NULL)
+        navigation->initiator = memcpy(text, initiator, initiator_size);
+    text += initiator_size;
+    navigation->content_type = memcpy(text, content_type, type_size);
+    text += type_size;
+    navigation->body = text;
+    navigation->body_length = body_length;
+    if (body_length != 0) memcpy(text, body, body_length);
+    return navigation;
+}
+
+bool script_runtime_frame_navigations_wait(const ScriptRuntime *runtime)
+{
+    return runtime != NULL && runtime->bridge.frame_navigations != NULL;
+}
+
+ScriptFrameNavigation *script_runtime_take_frame_navigation(
+    ScriptRuntime *runtime, long handle)
+{
+    if (runtime == NULL) return NULL;
+    for (ScriptFrameNavigation **at = &runtime->bridge.frame_navigations;
+         *at != NULL; at = &(*at)->next) {
+        ScriptFrameNavigation *found = *at;
+        if (found->handle != handle) continue;
+        *at = found->next;
+        found->next = NULL;
+        return found;
+    }
+    return NULL;
+}
+
+void script_runtime_queue_frame_navigation(ScriptRuntime *runtime,
+                                           long handle,
+                                           ScriptFrameNavigation *navigation)
+{
+    budget_free(runtime->bridge.budget,
+                script_runtime_take_frame_navigation(runtime, handle));
+    navigation->handle = handle;
+    navigation->next = runtime->bridge.frame_navigations;
+    runtime->bridge.frame_navigations = navigation;
+}
+
+void script_runtime_offer_frame_navigations(ScriptRuntime *runtime)
+{
+    for (ScriptFrameNavigation *at = runtime->bridge.frame_navigations;
+         at != NULL; at = at->next) at->offered = true;
+}
+
+void script_runtime_drop_frame_navigations(ScriptRuntime *runtime,
+                                           bool offered)
+{
+    if (runtime == NULL) return;
+    for (ScriptFrameNavigation **at = &runtime->bridge.frame_navigations;
+         *at != NULL;) {
+        ScriptFrameNavigation *found = *at;
+        if (offered
+            && (!found->offered || found->handle == SCRIPT_FRAME_SELF)) {
+            at = &found->next;
+            continue;
+        }
+        *at = found->next;
+        budget_free(runtime->bridge.budget, found);
+    }
 }
 
 bool script_runtime_configure_messaging(
@@ -1029,10 +1131,10 @@ void script_runtime_relocate_messaging_opaque(ScriptRuntime *runtime,
    network turn. Release borrowed arguments before this checkpoint. The
    job runner defers nested checkpoints to the outer JavaScript stack. */
 RuntimeEventCompletion js_runtime_complete_event(
-    ScriptRuntime *runtime, bool called, uint64_t *jobs_us)
+    ScriptRuntime *runtime, bool called, bool resumable, uint64_t *jobs_us)
 {
     RuntimeEventCompletion status = called ? EVENT_COMPLETE : EVENT_CALL_FAILED;
-    if (called && !js_rt_runtime_run_jobs(runtime))
+    if (called && !js_rt_runtime_checkpoint(runtime, resumable))
         status = EVENT_JOBS_FAILED;
     if (jobs_us != NULL) *jobs_us = tilefinch_platform_monotonic_time_us();
     if (status == EVENT_COMPLETE && !js_rt_runtime_refresh(runtime))
@@ -1125,7 +1227,7 @@ bool script_runtime_dispatch_message_with_keys(ScriptRuntime *runtime,
         JS_DetachArrayBuffer(context, buffer);
     JS_FreeValue(context, buffer);
     for (size_t i = 0; i < 4; i++) JS_FreeValue(context, arguments[i]);
-    RuntimeEventCompletion status = js_runtime_complete_event(runtime, ok, NULL);
+    RuntimeEventCompletion status = js_runtime_complete_event(runtime, ok, false, NULL);
     js_rt_runtime_update_result(runtime, result);
     return status == EVENT_COMPLETE;
 }
@@ -1179,6 +1281,13 @@ void script_runtime_intersection_recheck(ScriptRuntime *runtime)
     if (runtime == NULL) return;
     (void) js_runtime_call_host(runtime, SCRIPT_HOST_INTERSECTION_RECHECK, 0, NULL,
                         NULL);
+    /* What the layout resolved may have begun or ended an animation. */
+    const StyleAnimations *animations = runtime->document == NULL
+            || runtime->document->html == NULL ? NULL
+        : document_animations(lxb_dom_interface_node(runtime->document->html));
+    if (animations != NULL && animations->first != NULL)
+        (void) js_runtime_call_host(runtime, SCRIPT_HOST_MAYBE_START_MOTION, 0,
+                                    NULL, NULL);
 }
 
 void script_runtime_media_recheck(ScriptRuntime *runtime)
@@ -1605,6 +1714,19 @@ lxb_dom_node_t *script_runtime_node_handle_resolve(
             ? runtime->bridge.nodes[slot] : NULL;
 }
 
+unsigned script_runtime_take_focus_news(ScriptRuntime *runtime, long *handle)
+{
+    *handle = 0;
+    if (runtime == NULL) return 0;
+    double news = runtime->host_state[SCRIPT_HOST_STATE_FOCUS_NEWS];
+    /* The focused element may be one the layout does not hold yet. */
+    if (news == 0 || runtime->relayout_dirty) return 0;
+    runtime->host_state[SCRIPT_HOST_STATE_FOCUS_NEWS] = 0;
+    double focused = runtime->host_state[SCRIPT_HOST_STATE_FOCUS_HANDLE];
+    if (focused > 0 && focused <= (double) LONG_MAX) *handle = (long) focused;
+    return SCRIPT_FOCUS_MOVED | (news > 1 ? SCRIPT_FOCUS_KEEPS_SCROLL : 0u);
+}
+
 lxb_dom_node_t *script_runtime_node_handle_resolve_connected(
     const ScriptRuntime *runtime, long handle)
 {
@@ -1664,7 +1786,8 @@ bool script_runtime_script_parser_inserted(
     const DomBridge *bridge = &runtime->bridge;
     for (size_t i = 0; i < bridge->script_element_count; i++) {
         const ScriptElementState *state = &bridge->script_elements[i];
-        if (state->node == node) return !state->programmatic;
+        if (state->node == node)
+            return !state->programmatic || state->written;
     }
     return true;
 }
@@ -1793,6 +1916,193 @@ size_t script_runtime_requeue_dynamic_scripts(ScriptRuntime *runtime)
         : js_rt_dynamic_requeue_fetching(&runtime->bridge);
 }
 
+/* What script learns of a response before its body. `filtered`: an opaque
+   one, which shows neither its address nor its headers. */
+static bool fetch_response_field(JSContext *context, JSValueConst payload,
+                                 const char *name, JSValue value)
+{
+    return !JS_IsException(value)
+        && js_rt_define_field(context, payload, name, value) > 0;
+}
+
+static JSValue fetch_response_payload(ScriptRuntime *runtime,
+                                      const FetchResult *fetched,
+                                      const ScriptAsyncFetch *request,
+                                      const char *response_url, bool filtered)
+{
+    DomBridge *bridge = &runtime->bridge;
+    JSContext *context = runtime->context;
+    char headers[FETCH_RESPONSE_HEADERS_LIMIT];
+    size_t headers_length = filtered ? 0u
+        : js_rt_script_visible_response_headers(
+              bridge, fetched, request->credentials, headers, sizeof(headers));
+    JSValue payload = JS_NewObject(context);
+    if (JS_IsException(payload)) return payload;
+    if (!fetch_response_field(context, payload, "status",
+        JS_NewInt64(context, filtered ? 0 : fetched->status_code))) goto refused;
+    if (!fetch_response_field(context, payload, "statusText",
+        JS_NewString(context, filtered ? "" : fetched->status_text))) goto refused;
+    if (!fetch_response_field(context, payload, "url",
+        JS_NewString(context, filtered ? "" : response_url))) goto refused;
+    if (!fetch_response_field(context, payload, "contentType",
+        JS_NewString(context, filtered ? "" : fetched->content_type))) goto refused;
+    if (!fetch_response_field(context, payload, "headers",
+        JS_NewStringLen(context, headers, headers_length))) goto refused;
+    if (!fetch_response_field(context, payload, "redirected",
+        JS_NewBool(context, fetched->redirected))) goto refused;
+    if (!fetch_response_field(context, payload, "type",
+        JS_NewString(context,
+            fetched->opaque_redirect ? "opaqueredirect"
+                : filtered ? "opaque"
+                : request->mode == TILEFINCH_REQUEST_MODE_CORS
+                    && (bridge->opaque_origin
+                        || !tilefinch_url_same_origin(
+                               bridge->document_url, response_url))
+                  ? "cors" : "basic"))) goto refused;
+    return payload;
+
+refused:
+    JS_FreeValue(context, payload);
+    return JS_EXCEPTION;
+}
+
+/* A body is delivered with its response when it ends this soon after the
+   headers: most do, and one delivery costs less than two. */
+#define FETCH_ARRIVING_BODY_US UINT64_C(30000)
+/* A reader can stop after any chunk. Let the remaining body finish under
+   its existing byte cap after an idle interval, freeing the transfer slot
+   even when the page keeps the response for a later read. */
+#define FETCH_UNREAD_BODY_US UINT64_C(1000000)
+
+static bool fetch_content_type_is_json(const char *type)
+{
+    size_t length = strcspn(type, "; \t");
+    return length >= 5u && strncasecmp(type + length - 5u, "/json", 5u) == 0;
+}
+
+/* Whether delivery has something of a response still arriving to hand over:
+   its headers, or bytes the page asked for. A JSON body says nothing before
+   its end, and the video page's reader needs it whole
+   (js_rt_remember_media_json), so it waits. */
+bool js_rt_arriving_fetch_ready(DomBridge *bridge, ScriptAsyncFetch *request)
+{
+    if (!request->on_arrival) return false;
+    if (request->headers_delivered && !request->body_wanted) {
+        if (request->delivery_us && tilefinch_platform_monotonic_time_us()
+                - request->delivery_us >= FETCH_UNREAD_BODY_US) {
+            fetch_scheduler_partial_decline(bridge->fetch_scheduler,
+                                            request->id);
+            request->delivery_us = 0;
+        }
+        return false;
+    }
+    const FetchResult *arriving = fetch_scheduler_partial_result(
+        bridge->fetch_scheduler, request->id);
+    if (arriving == NULL) return false;
+    if (request->headers_delivered) return arriving->length != 0;
+    uint64_t now_us = tilefinch_platform_monotonic_time_us();
+    if (request->delivery_us == 0) {
+        if (fetch_content_type_is_json(arriving->content_type)) {
+            request->on_arrival = false;
+            fetch_scheduler_partial_decline(bridge->fetch_scheduler,
+                                            request->id);
+        }
+        request->delivery_us = now_us == 0 ? 1u : now_us;
+        return false;
+    }
+    return now_us - request->delivery_us >= FETCH_ARRIVING_BODY_US;
+}
+
+static uint32_t fetch_decoded_size(uint32_t delivered, size_t buffered)
+{
+    return buffered > UINT32_MAX - delivered
+        ? UINT32_MAX : delivered + (uint32_t) buffered;
+}
+
+JSValue js_rt_async_fetch_chunk(JSContext *context, ScriptAsyncFetch *request,
+                                const FetchResult *arriving)
+{
+    /* A refused copy has not satisfied the reader. */
+    JSValue chunk = JS_NewArrayBufferCopy(
+        context, (const uint8_t *) arriving->data, arriving->length);
+    if (JS_IsException(chunk)) return chunk;
+    request->body_wanted = false;
+    request->delivered_bytes = fetch_decoded_size(
+        request->delivered_bytes, arriving->length);
+    return chunk;
+}
+
+/* Hands over what js_rt_arriving_fetch_ready found. Page script runs here
+   and may change the table of requests. */
+static bool deliver_arriving_fetch(ScriptRuntime *runtime,
+                                   ScriptAsyncFetch *request)
+{
+    DomBridge *bridge = &runtime->bridge;
+    JSContext *context = runtime->context;
+    uint64_t id = request->id;
+    const FetchResult *arriving = fetch_scheduler_partial_result(
+        bridge->fetch_scheduler, id);
+    const char *url = arriving->effective_url[0] != '\0'
+        ? arriving->effective_url : request->url;
+    JSValue value;
+    if (request->headers_delivered) {
+        value = js_rt_async_fetch_chunk(context, request, arriving);
+        if (JS_IsException(value)) goto refused;
+        fetch_scheduler_partial_consume(
+            bridge->fetch_scheduler, id, arriving->length);
+    } else {
+        /* A refusal is reported once the request ends. */
+        if (!js_rt_script_response_origin_allowed(
+                bridge, arriving, url, request->destination, request->mode,
+                request->credentials)) {
+            request->on_arrival = false;
+            fetch_scheduler_partial_decline(bridge->fetch_scheduler, id);
+            return true;
+        }
+        value = fetch_response_payload(runtime, arriving, request, url, false);
+        if (JS_IsException(value)) goto refused;
+        if (js_rt_define_field(context, value, "arriving", JS_TRUE) < 0) {
+            JS_FreeValue(context, value);
+            goto refused;
+        }
+        js_rt_script_store_response_cookies(
+            bridge, arriving, url, request->mode, request->credentials,
+            request->destination);
+        request->headers_delivered = true;
+    }
+    if (request->delivery_us)
+        request->delivery_us = tilefinch_platform_monotonic_time_us();
+    JSValue arguments[3] = {
+        JS_NewInt64(context, (int64_t) id), JS_TRUE, value
+    };
+    bool delivered = js_runtime_call_host(
+        runtime, SCRIPT_HOST_DELIVER_NETWORK, 3, arguments, NULL);
+    JS_FreeValue(context, value);
+    return delivered;
+
+refused:
+    js_rt_record_exception(context, &runtime->result);
+    return false;
+}
+
+static void async_fetch_release(DomBridge *bridge, ScriptAsyncFetch *request)
+{
+    budget_free(bridge->budget, request->integrity);
+    budget_free(bridge->budget, request->url);
+}
+
+void js_rt_async_fetch_retire(DomBridge *bridge, size_t slot,
+                              ScriptAsyncFetch *receiver)
+{
+    ScriptAsyncFetch *entry = &bridge->async_fetches[slot];
+    if (receiver) *receiver = *entry;
+    else async_fetch_release(bridge, entry);
+    size_t last = --bridge->async_fetch_count;
+    if (slot < last)
+        memmove(entry, entry + 1, (last - slot) * sizeof(*entry));
+    bridge->async_fetches[last] = (ScriptAsyncFetch){0};
+}
+
 bool js_runtime_pump_network(ScriptRuntime *runtime,
                                  size_t completion_budget,
                                  unsigned wait_ms,
@@ -1886,6 +2196,12 @@ bool js_runtime_pump_network(ScriptRuntime *runtime,
         bool success = false;
         if (!fetch_scheduler_request_complete(bridge->fetch_scheduler,
                                               bridge->async_fetches[i].id)) {
+            if (js_rt_arriving_fetch_ready(bridge, &bridge->async_fetches[i])) {
+                if (!deliver_arriving_fetch(runtime, &bridge->async_fetches[i]))
+                    return false;
+                author_tasks = 1;
+                break;
+            }
             i++;
             continue;
         }
@@ -1894,8 +2210,7 @@ bool js_runtime_pump_network(ScriptRuntime *runtime,
             js_rt_note_delivery_refusal(runtime);
             break;
         }
-        ScriptAsyncFetch async_fetch = bridge->async_fetches[i];
-        uint64_t id = async_fetch.id;
+        uint64_t id = bridge->async_fetches[i].id;
         if (!fetch_scheduler_take(bridge->fetch_scheduler, id,
                                   &success, fetched)) {
             fetch_result_free(fetched);
@@ -1907,12 +2222,9 @@ bool js_runtime_pump_network(ScriptRuntime *runtime,
            request and so remove and shift records of this same table; an
            index kept across that call would retire the wrong request, or
            underflow the move length once the table shrank below it. The
-           local copy owns the integrity metadata from here on. */
-        bridge->async_fetch_count--;
-        memmove(bridge->async_fetches + i,
-                bridge->async_fetches + i + 1,
-                (bridge->async_fetch_count - i)
-                    * sizeof(bridge->async_fetches[0]));
+           local copy owns the integrity metadata and address from here on. */
+        ScriptAsyncFetch async_fetch;
+        js_rt_async_fetch_retire(bridge, i, &async_fetch);
         if (success && !fetched->opaque_redirect
             && async_fetch.integrity_length != 0u) {
             TilefinchIntegrityResult integrity =
@@ -1928,21 +2240,20 @@ bool js_runtime_pump_network(ScriptRuntime *runtime,
                              : "invalid response integrity metadata");
             }
         }
+        const char *response_url = fetched->effective_url[0] != '\0'
+            ? fetched->effective_url : async_fetch.url;
         if (success && !js_rt_script_response_origin_allowed(
-                bridge, fetched, async_fetch.target_origin,
+                bridge, fetched, async_fetch.url,
                 async_fetch.destination, async_fetch.mode,
                 async_fetch.credentials)) {
             success = false;
             snprintf(fetched->error, sizeof(fetched->error), "%s",
                      "CORS or cross-origin redirect response blocked");
         }
-        const char *response_url = fetched->effective_url[0] != '\0'
-            ? fetched->effective_url : async_fetch.target_origin;
         bool opaque_response = success && !fetched->opaque_redirect
             && async_fetch.destination == TILEFINCH_DESTINATION_FETCH
             && async_fetch.mode == TILEFINCH_REQUEST_MODE_NO_CORS
             && (bridge->opaque_origin || bridge->document_url == NULL
-                || response_url == NULL
                 || !tilefinch_url_same_origin(
                        bridge->document_url, response_url));
         JSValue payload;
@@ -1962,43 +2273,15 @@ bool js_runtime_pump_network(ScriptRuntime *runtime,
             if (!fetched->opaque_redirect && !opaque_response)
                 js_rt_remember_media_json(
                     bridge, fetched, async_fetch.destination);
-            js_rt_script_store_response_cookies(
-                bridge, fetched, fetched->effective_url,
-                async_fetch.mode, async_fetch.credentials,
-                async_fetch.destination);
-            char visible_headers[FETCH_RESPONSE_HEADERS_LIMIT];
-            size_t visible_headers_length = js_rt_script_visible_response_headers(
-                bridge, fetched, async_fetch.credentials, visible_headers,
-                sizeof(visible_headers));
-            payload = JS_NewObject(runtime->context);
+            if (!async_fetch.headers_delivered)
+                js_rt_script_store_response_cookies(
+                    bridge, fetched, response_url,
+                    async_fetch.mode, async_fetch.credentials,
+                    async_fetch.destination);
+            bool filtered = fetched->opaque_redirect || opaque_response;
+            payload = fetch_response_payload(
+                runtime, fetched, &async_fetch, response_url, filtered);
             if (!JS_IsException(payload)) {
-                bool filtered = fetched->opaque_redirect || opaque_response;
-                (void) js_rt_define_field(runtime->context, payload, "status",
-                    JS_NewInt64(runtime->context,
-                        filtered ? 0 : fetched->status_code));
-                (void) js_rt_define_field(runtime->context, payload, "url",
-                    JS_NewString(runtime->context,
-                        filtered ? "" : fetched->effective_url));
-                (void) js_rt_define_field(runtime->context, payload,
-                    "contentType", JS_NewString(runtime->context,
-                        filtered ? "" : fetched->content_type));
-                (void) js_rt_define_field(runtime->context, payload,
-                    "headers", JS_NewStringLen(
-                        runtime->context, visible_headers,
-                        filtered ? 0u : visible_headers_length));
-                (void) js_rt_define_field(runtime->context, payload,
-                    "redirected", JS_NewBool(runtime->context,
-                                               fetched->redirected));
-                (void) js_rt_define_field(runtime->context, payload, "type",
-                    JS_NewString(runtime->context,
-                        fetched->opaque_redirect ? "opaqueredirect"
-                            : opaque_response ? "opaque"
-                            : async_fetch.mode == TILEFINCH_REQUEST_MODE_CORS
-                                && (bridge->opaque_origin
-                                    || !tilefinch_url_same_origin(
-                                           bridge->document_url,
-                                           fetched->effective_url))
-                              ? "cors" : "basic"));
                 if (!filtered) {
                     if (!js_rt_script_set_response_body(
                             runtime->context, payload, fetched,
@@ -2020,26 +2303,30 @@ bool js_runtime_pump_network(ScriptRuntime *runtime,
                                    ? "network request failed"
                                    : fetched->error);
         }
+        /* A taken response cannot be retried. Reject its promise instead
+           of passing an exception sentinel to the delivery callback. */
+        if (JS_IsException(payload)) {
+            JS_FreeValue(runtime->context, JS_GetException(runtime->context));
+            js_rt_note_delivery_refusal(runtime);
+            success = false;
+            payload = JS_UNDEFINED;
+        }
         char timing_content_type[128] = {0};
-        const char *timing_response_url = fetched->effective_url[0] != '\0'
-            ? fetched->effective_url : NULL;
         bool timing_body_info_visible = success
-            && timing_response_url != NULL
             && js_rt_resource_timing_body_info_visible(
-                bridge, async_fetch.mode, timing_response_url,
+                bridge, async_fetch.mode, response_url,
                 fetched->redirect_origin_tainted);
         if (timing_body_info_visible && fetched->content_type[0] != '\0') {
             (void) js_rt_resource_timing_minimize_content_type(
                 fetched->content_type, timing_content_type,
                 sizeof(timing_content_type));
         }
+        uint32_t timing_decoded_bytes = fetch_decoded_size(
+            async_fetch.delivered_bytes, fetched->length);
         uint32_t timing_encoded_bytes =
             fetched->transport_timing.encoded_body_bytes_measured
                 ? fetched->transport_timing.encoded_body_bytes
-                : fetched->length > UINT32_MAX
-                    ? UINT32_MAX : (uint32_t) fetched->length;
-        uint32_t timing_decoded_bytes = fetched->length > UINT32_MAX
-            ? UINT32_MAX : (uint32_t) fetched->length;
+                : timing_decoded_bytes;
         uint16_t timing_response_status = timing_body_info_visible
             && fetched->status_code > 0
             && fetched->status_code <= UINT16_MAX
@@ -2066,9 +2353,8 @@ bool js_runtime_pump_network(ScriptRuntime *runtime,
             JS_NewBool(runtime->context, false),
             JS_NewBool(runtime->context, fetched->status_code == 304),
             JS_NewBool(runtime->context,
-                       timing_response_url != NULL
-                       && js_rt_script_resource_timing_allowed(
-                              bridge, fetched, timing_response_url)),
+                       js_rt_script_resource_timing_allowed(
+                           bridge, fetched, response_url)),
             JS_NewUint32(runtime->context,
                          js_rt_script_resource_timing_protocol(
                              fetched->negotiated_http_version)),
@@ -2089,7 +2375,7 @@ bool js_runtime_pump_network(ScriptRuntime *runtime,
         for (size_t value = 0; value < 18; value++) {
             JS_FreeValue(runtime->context, arguments[value]);
         }
-        budget_free(bridge->budget, async_fetch.integrity);
+        async_fetch_release(bridge, &async_fetch);
         if (bridge->result != NULL) {
             bridge->result->async_network_completed++;
         }

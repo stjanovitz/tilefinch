@@ -14,6 +14,7 @@
   const wrap = globalThis.__tilefinchWrap,
     __tilefinchTraverse = globalThis.__tilefinchTraverse,
     nativeDescendants = globalThis.__tilefinchDescendants,
+    nativeShapeAt = globalThis.__tilefinchShapeAt,
     /* Loaded after the page may have replaced the global. */
     { Document, Node } = globalThis.__tilefinchEventInterfaces;
   if (typeof wrap !== "function" || typeof __tilefinchTraverse !== "function")
@@ -60,7 +61,29 @@
     if (!Number.isFinite(x) || !Number.isFinite(y))
       throw new TypeError("Coordinates must be finite");
     if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return [];
+    /* A shadow root answers for its own elements and those of the scopes
+       around it. */
+    const scopes = [owner];
+    while (owner.nodeType === 11 && owner.host)
+      scopes.unshift(owner = owner.host.getRootNode());
+    if (owner.nodeType !== 9) return [];
+    const flatParent = at =>
+      at.assignedSlot || at.parentElement || at.parentNode?.host;
+    /* Whether `a` paints before `b`, both at the same level. */
+    const paintsBefore = (a, b) => {
+      if (scopes.length > 1 && a.getRootNode() !== b.getRootNode()) {
+        for (let at = b, steps = 0; at && steps < 256; at = flatParent(at), steps++)
+          if (at === a) return true;
+        return a.getRootNode() === owner;
+      }
+      return a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING;
+    };
     const hits = [], ancestors = new Map();
+    /* Everything outside the top modal dialog is inert. */
+    let modal = null;
+    for (const dialog of document.querySelectorAll("dialog[data-tilefinch-modal][open]"))
+      if (!modal || Number(dialog.getAttribute("data-tilefinch-modal")) >=
+          Number(modal.getAttribute("data-tilefinch-modal"))) modal = dialog;
     const positioned = style => /^(?:relative|absolute|fixed|sticky)$/.test(style.position);
     const placement = (node, style, order = 0) => {
       const z = Number.parseInt(style.zIndex, 10) || 0;
@@ -101,10 +124,9 @@
     };
     const paintPath = (element, own) => {
       const path = [];
-      let containing = "";
+      let containing = "", flow = false, reachable = false;
       for (let at = element, steps = 0; at && steps < 256;
-           at = at.assignedSlot || at.parentElement || at.parentNode?.host,
-           steps++) {
+           at = flatParent(at), steps++) {
         let info = ancestors.get(at);
         if (!info) {
           const style = at === element ? own : getComputedStyle(at),
@@ -116,11 +138,15 @@
               style.zIndex !== "auto" && positioned(style) || style.isolation === "isolate";
           const clips = v => /^(?:hidden|clip|scroll|auto|overlay)$/.test(v);
           info = {clip, key: context ? placement(at, style) : null,
+            /* Without a context, only its own flow paints with it. */
+            unit: context || !positioned(style) ? null : placement(at, style),
             clipX: clips(style.overflowX), clipY: clips(style.overflowY),
             position: style.position, transformed: transform && transform !== "none",
             overflowRect: null};
           ancestors.set(at, info);
         }
+        if (!reachable && at.hasAttribute("inert")) return null;
+        reachable ||= at === modal;
         if (info.clip && info.clip !== "none" && !insideClip(info.clip, at.getBoundingClientRect()))
           return null;
         if (at !== element) {
@@ -142,12 +168,20 @@
         }
         if (!containing && (info.position === "absolute" || info.position === "fixed"))
           containing = info.position;
-        if (info.key && at !== element) path.push(info.key);
+        if (at === element) {
+          flow = !info.key && !info.unit;
+        } else if (info.key || flow && info.unit) {
+          path.push(info.key || info.unit);
+          flow = false;
+        }
       }
+      if (modal && !reachable) return null;
       return path.reverse();
     };
     let sequence = 0;
-    for (const element of owner.querySelectorAll("*")) {
+    for (const scope of scopes) for (const element of scope.querySelectorAll("*")) {
+      /* The picture is one box; what is at the point in it comes last. */
+      if (element.ownerSVGElement) continue;
       const style = getComputedStyle(element);
       if (
         style.display === "none" ||
@@ -181,11 +215,17 @@
           pseudoStyle.pointerEvents === "none"
         )
           continue;
-        const width = parseFloat(pseudoStyle.width),
-          height = parseFloat(pseudoStyle.height);
+        const block = pseudoStyle.position === "absolute" && !positioned(style) &&
+            element.offsetParent, base = block ? block.getBoundingClientRect() : rect,
+          /* An auto size between two insets, which its style leaves auto. */
+          span = (size, from, to) => size - parseFloat(from) - parseFloat(to),
+          width = parseFloat(pseudoStyle.width) ||
+            block && span(block.clientWidth, pseudoStyle.left, pseudoStyle.right),
+          height = parseFloat(pseudoStyle.height) ||
+            block && span(block.clientHeight, pseudoStyle.top, pseudoStyle.bottom);
         if (!(width > 0 && height > 0)) continue;
-        const left = rect.left + (parseFloat(pseudoStyle.left) || 0),
-          top = rect.top + (parseFloat(pseudoStyle.top) || 0);
+        const left = base.left + (block ? block.clientLeft : 0) + (parseFloat(pseudoStyle.left) || 0),
+          top = base.top + (block ? block.clientTop : 0) + (parseFloat(pseudoStyle.top) || 0);
         if (
           x >= left &&
           x <= left + width &&
@@ -202,11 +242,19 @@
       if (a.node === b.node)
         return left.path.length - right.path.length || a.order - b.order;
       return a.phase - b.phase || a.z - b.z ||
-        (a.node.compareDocumentPosition(b.node) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
+        (paintsBefore(a.node, b.node) ? -1 : 1);
     });
-    /* The root is under every point of the viewport. */
-    if (owner.documentElement) hits.unshift({element: owner.documentElement});
-    return [...new Set(hits.reverse().map(hit => hit.element))];
+    /* The root, or the dialog's backdrop, is under every point. */
+    const under = modal || owner.documentElement;
+    if (under) hits.unshift({element: under});
+    const found = [...new Set(hits.reverse().map(hit => hit.element))],
+      top = found[0];
+    if (top && (top.localName === "svg" || top.localName === "img")) {
+      const box = top.getBoundingClientRect(),
+        shape = wrap(nativeShapeAt(top.__handle, x - box.left, y - box.top));
+      if (shape) found.unshift(shape);
+    }
+    return found;
   };
   {
     const nativeTraverse = __tilefinchTraverse,

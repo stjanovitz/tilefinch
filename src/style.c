@@ -100,6 +100,7 @@ size_t stylesheet_retained_bytes(const Stylesheet *sheet)
     size_t paint_bytes = 0;
     if (sheet->paint_storage != NULL) {
         paint_bytes = sizeof(*sheet->paint_storage)
+            + sheet->paint_storage->run_bytes
             + sheet->paint_storage->capacity
                 * (sizeof(*sheet->paint_storage->blocks)
                    + STYLE_PAINT_STACK_BLOCK_SIZE
@@ -123,8 +124,26 @@ size_t stylesheet_retained_bytes(const Stylesheet *sheet)
             }
         }
     }
+    size_t grid_area_bytes = 0;
+    if (sheet->grid_areas != NULL) {
+        const StyleGridAreas *areas = sheet->grid_areas;
+        grid_area_bytes = sizeof(*areas)
+            + (areas->name_capacity + areas->line_name_capacity)
+                * sizeof(StyleGridName)
+            + areas->template_capacity * sizeof(StyleGridAreaTemplate);
+        for (unsigned i = 0; i < areas->name_count; i++)
+            grid_area_bytes += strlen(areas->names[i]) + 1u;
+        for (unsigned i = 0; i < areas->line_name_count; i++)
+            grid_area_bytes += strlen(areas->line_names[i]) + 1u;
+        for (unsigned i = 0; i < areas->template_count; i++)
+            grid_area_bytes += (areas->templates[i].area_count + 1u)
+                * sizeof(StyleGridAreaRect);
+    }
     return sheet->capacity * sizeof(*sheet->rules)
         + sheet->focus_rule_count * sizeof(*sheet->focus_rule_indices)
+        + sheet->focus_custom_rule_count
+              * sizeof(*sheet->focus_custom_rule_indices)
+        + sheet->pointer_rule_count * sizeof(*sheet->pointer_rule_indices)
         + sheet->has_rule_count * sizeof(*sheet->has_rule_indices)
         + sheet->has_custom_rule_count
             * sizeof(*sheet->has_custom_rule_indices)
@@ -136,6 +155,7 @@ size_t stylesheet_retained_bytes(const Stylesheet *sheet)
         + sheet->declaration_value_capacity
         + sheet->revert_rule_mask_capacity
             * sizeof(*sheet->revert_rule_masks)
+        + (sheet->layer_base == NULL ? 0 : sizeof(*sheet->layer_base))
         + sheet->declaration_index_slot_count
             * sizeof(*sheet->declaration_index_slots)
         + sheet->selector_program_bytes
@@ -144,10 +164,11 @@ size_t stylesheet_retained_bytes(const Stylesheet *sheet)
         + sheet->custom_rule_capacity * sizeof(*sheet->custom_rules)
         + sheet->registered_property_capacity
             * sizeof(*sheet->registered_properties)
+        + sheet->layer_capacity * sizeof(*sheet->layers)
         + sheet->transition_rule_capacity * sizeof(*sheet->transition_rules)
         + sheet->generated_text_capacity * sizeof(*sheet->generated_texts)
-        + sheet->counter_operation_set_capacity
-            * sizeof(*sheet->counter_operation_sets)
+        + sheet->generated_text_slot_count
+            * sizeof(*sheet->generated_text_slots)
         + sheet->image_url_capacity * sizeof(*sheet->image_urls)
         + sheet->math_instruction_capacity
             * sizeof(*sheet->math_instructions)
@@ -156,8 +177,12 @@ size_t stylesheet_retained_bytes(const Stylesheet *sheet)
             * sizeof(*sheet->deferred_instructions)
         + sheet->custom_rule_index_bytes + sheet->shadow_carrier_bytes
         + (sheet->conditional_queries == NULL ? 0
-           : sizeof(*sheet->conditional_queries))
-        + (sheet->grid_areas == NULL ? 0 : sizeof(*sheet->grid_areas))
+           : sizeof(*sheet->conditional_queries)
+             + sheet->conditional_queries->query_capacity
+                 * sizeof(StyleContainerQuery)
+             + sheet->conditional_queries->name_list_capacity
+                 * sizeof(char *))
+        + grid_area_bytes
         + sheet->border_color_set_capacity
             * sizeof(*sheet->border_color_sets)
         + (sheet->resolve_scratch == NULL ? 0

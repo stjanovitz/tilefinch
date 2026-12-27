@@ -73,14 +73,60 @@ static bool navigation_collect_image_descendants(
     return true;
 }
 
+/* Added elements looked at for that; past them it is taken for granted. */
+#define NAVIGATION_SVG_DEFINITION_WORK 2048u
+
+/* Whether this turn may have brought what an inline SVG drawn without some
+   of its content refers to: SVG content with an id. */
+static bool navigation_svg_definition_arrived(
+    const ImageResources *images, const ScriptMutationJournal *mutations)
+{
+    size_t lacking = 0;
+    while (lacking < images->count && !images->items[lacking].lacks_definition)
+        lacking++;
+    if (lacking == images->count || mutations == NULL) return false;
+    size_t work = 0;
+    for (size_t i = 0; i < mutations->count; i++) {
+        const ScriptMutationRecord *record = &mutations->records[i];
+        lxb_dom_node_t *root = record->node;
+        bool named = record->kind == SCRIPT_MUTATION_ATTRIBUTE
+            && strcmp(record->attribute, "id") == 0;
+        if (root == NULL || (!named
+                && record->kind != SCRIPT_MUTATION_CHILD_LIST
+                && record->kind != SCRIPT_MUTATION_INNER_HTML)) continue;
+        for (lxb_dom_node_t *node = root; node != NULL;) {
+            if (++work > NAVIGATION_SVG_DEFINITION_WORK) return true;
+            if (node->ns == LXB_NS_SVG && node->type == LXB_DOM_NODE_TYPE_ELEMENT
+                && lxb_dom_interface_element(node)->attr_id != NULL)
+                return true;
+            if (named) break;
+            if (node->first_child != NULL) { node = node->first_child; continue; }
+            while (node != root && node->next == NULL) node = node->parent;
+            node = node == root ? NULL : node->next;
+        }
+    }
+    return false;
+}
+
 static size_t navigation_mutation_image_refresh_nodes(
-    const ScriptMutationJournal *mutations, lxb_dom_node_t **nodes,
+    const ImageResources *images, const ScriptMutationJournal *mutations,
+    lxb_dom_node_t **nodes,
     size_t capacity, bool *bounded_out, bool *cancelled)
 {
     if (bounded_out != NULL) *bounded_out = false;
     *cancelled = false;
     if (mutations == NULL || nodes == NULL || capacity == 0) return 0;
     size_t count = 0, work = 0;
+    bool arrived = navigation_svg_definition_arrived(images, mutations);
+    for (size_t i = 0; arrived && i < images->count; i++) {
+        if (images->items[i].lacks_definition
+            && !navigation_image_refresh_add(
+                   nodes, &count, capacity,
+                   (lxb_dom_node_t *) images->items[i].node)) {
+            if (bounded_out != NULL) *bounded_out = true;
+            return count;
+        }
+    }
     for (size_t i = 0; i < mutations->count; i++) {
         const ScriptMutationRecord *record = &mutations->records[i];
         if (record->node == NULL) continue;
@@ -385,13 +431,9 @@ static bool navigation_mutations_are_canvas_paint_only(
             if (box_bottom > bottom) bottom = box_bottom;
         }
     }
-    session->relayout_damage_valid = right > left && bottom > top;
-    session->relayout_damage_left = left;
-    session->relayout_damage_top = top;
-    session->relayout_damage_right = right;
-    session->relayout_damage_bottom = bottom;
+    navigation_set_damage(session, left, top, right, bottom);
     session->canvas_paint_damage_pending = true;
-    session->incremental_relayouts++;
+    navigation_publish_layout(session);
     return true;
 }
 
@@ -534,16 +576,6 @@ static void navigation_log_prepare_phases(
 }
 #endif
 
-/* The deferred job gives up its batch, which it reloads later against the
-   table the caller is about to change. What it already published stays, and
-   so does what other paths added to the table while it waited: destroying a
-   job that has not finished rolls the table back to the job's last commit. */
-static void navigation_deferred_image_job_release(NavigationSession *session)
-{
-    navigation_release_image_job(&session->page, IMAGE_JOB_REPLAN);
-    session->page.deferred_image_publication_age = 0;
-}
-
 /* The reader's band, as a viewport look takes it: a viewport either side. */
 static void navigation_reader_band(const NavigationSession *session,
                                    int64_t *top, int64_t *bottom)
@@ -685,7 +717,7 @@ static void navigation_make_image_room(NavigationSession *session,
     /* Eviction compacts the table the deferred job borrows, and the job's
        rollback point would then name other entries and older counters. A
        viewport look waits for the job; this gives the batch up instead. */
-    navigation_deferred_image_job_release(session);
+    navigation_release_image_job(&session->page, IMAGE_JOB_REPLAN);
     int64_t band_top = 0, band_bottom = 0;
     navigation_reader_band(session, &band_top, &band_bottom);
     navigation_evict_far_images(session, band_top, band_bottom, wanted - room);
@@ -702,7 +734,7 @@ static bool navigation_rebuild_images(NavigationSession *session)
     uint64_t started = navigation_now_us();
 #endif
     /* The job borrows this image table (see the full rebuild). */
-    navigation_deferred_image_job_release(session);
+    navigation_release_image_job(&session->page, IMAGE_JOB_REPLAN);
     lxb_dom_node_t *deferred[NAVIGATION_VISIBLE_IMAGE_PRIORITY_LIMIT];
     size_t deferred_count =
         navigation_live_deferred_nodes(&session->page, deferred);
@@ -803,6 +835,17 @@ static void navigation_restore_scrolls(const NavigationRelayoutRecovery *state,
             state->scrolls[i].x, state->scrolls[i].y);
 }
 
+/* Only a new allocator refusal in this attempt warrants escalation.
+   A cancelled or fault-injected retry is not exhaustion, even if the
+   first attempt really did run out of room. */
+static bool layout_pressure(const NavigationSession *session,
+                            size_t failures, size_t injections)
+{
+    return !session->layout_build_cancelled
+        && session->budget->failure_count > failures
+        && session->budget->injected_failure_count == injections;
+}
+
 /* A consumed author mutation makes the incumbent unsafe to publish. Give
    the replacement one attempt without it on a real Budget refusal. */
 static bool navigation_retry_mutation_layout_under_pressure(
@@ -832,7 +875,8 @@ static bool navigation_rebuild_static_after_layout_refusal(
     session->page.layout_reuse = NULL;
     if (!navigation_stop_script_realms_for_memory(session, true))
         return false;
-    session->performance.mutation_layout_script_retirements++;
+    if (next != &session->page.layout)
+        session->performance.mutation_layout_script_retirements++;
     return navigation_build_layout(session, next, session->fonts,
                                    session->images);
 }
@@ -1296,6 +1340,29 @@ bool navigation_layout_completion_awaited(const NavigationSession *session)
 
 static void navigation_settle_layout_jump(NavigationSession *session);
 
+/* The caller has measured damage and released the previous layout.
+   Adopt without allocation; scroll anchoring remains specific to the pass. */
+static void adopt_fast_layout(NavigationSession *session, LayoutDocument *next,
+                              uint64_t started, bool geometry_adopted)
+{
+    session->page.layout = *next;
+    navigation_publish_layout(session);
+    session->performance.fast_relayouts++;
+    uint64_t elapsed = geometry_adopted ? navigation_now_us() - started
+        : navigation_record_layout_slices(session, started, &session->page.layout);
+    session->performance.layout_us += elapsed;
+    session->performance.relayout_us += elapsed;
+    navigation_attach_layout(session);
+}
+
+static void publish_full_layout(NavigationSession *session, int old_height)
+{
+    navigation_set_damage(session, 0, 0, session->viewport.css_width,
+        old_height > session->page.layout.height ? old_height : session->page.layout.height);
+    navigation_publish_layout(session);
+    session->performance.full_relayouts++;
+}
+
 static NavigationLayoutCompletion navigation_complete_layout_step(
     NavigationSession *session, bool allow_extend,
     const lxb_dom_node_t *const *through, size_t through_count)
@@ -1398,15 +1465,7 @@ static NavigationLayoutCompletion navigation_complete_layout_step(
     layout_transfer_scroll_state(&session->page.layout, &next);
     navigation_measure_damage(session, &session->page.layout, &next, NULL);
     layout_destroy(&session->page.layout);
-    session->page.layout = next;
-    session->incremental_relayouts++;
-    session->performance.fast_relayouts++;
-    uint64_t elapsed = adopted ? navigation_now_us() - started
-        : navigation_record_layout_slices(
-              session, started, &session->page.layout);
-    session->performance.layout_us += elapsed;
-    session->performance.relayout_us += elapsed;
-    navigation_attach_layout(session);
+    adopt_fast_layout(session, &next, started, adopted);
     session->page.layout_prefetch_start = prefetch_start;
     navigation_clamp_scroll_to_layout(session);
     if (discover && !session->page.layout_provisional)
@@ -1526,6 +1585,235 @@ static void navigation_settle_layout_jump(NavigationSession *session)
         : (scroll > maximum ? maximum : (int) scroll));
 }
 
+/* ---- Scroll anchoring (css-scroll-anchoring-1) --------------------------
+
+   A change above the screen must not move what the reader is looking at:
+   the first box in view that both layouts hold is the anchor, and the
+   scroll position follows it. */
+
+/* Whether a box moves with the page, or with the content of `scroller` (a
+   pinned one does not). */
+static bool navigation_box_scrolls(const LayoutDocument *layout,
+                                   const LayoutNodeBox *scroller,
+                                   const LayoutNodeBox *box)
+{
+    size_t at = box->command_start;
+    const StickyRange *sticky = layout_sticky_range_at(layout, at);
+    if (scroller != NULL)
+        return sticky == NULL
+            || sticky->command_start < scroller->scroll_command_start
+            || sticky->command_end > scroller->scroll_command_end;
+    for (size_t i = 0; i < layout->fixed_count; i++)
+        if (at >= layout->fixed_ranges[i].command_start
+            && at < layout->fixed_ranges[i].command_end) return false;
+    return sticky == NULL;
+}
+
+/* The outermost box around `box` that is wholly in view, or the scroller
+   that holds it: content of an inner scroller moves for its own reasons.
+   NULL when the anchor is not really in view. The node is in the new
+   layout, so its ancestors are live. */
+static const LayoutNodeBox *navigation_scroll_anchor_widen(
+    const LayoutDocument *layout, const LayoutNodeBox *scroller,
+    const LayoutNodeBox *box, int64_t top, int64_t bottom)
+{
+    const LayoutNodeBox *anchor = box;
+    for (lxb_dom_node_t *node = box->node->parent;
+         node != NULL && (scroller == NULL || node != scroller->node);
+         node = node->parent) {
+        const LayoutNodeBox *outer = layout_box_for_node(layout, node);
+        if (outer == NULL) continue;
+        int64_t outer_bottom = (int64_t) outer->y + outer->height;
+        if (outer->clips_y) {
+            if (outer->y >= bottom || outer_bottom <= top) return NULL;
+            anchor = outer;
+        } else if (outer->y >= top && outer_bottom <= bottom) {
+            anchor = outer;
+        }
+    }
+    return anchor;
+}
+
+/* Whether the page opted the anchor out, or this change is to the anchor's
+   own position or that of a box around it: such a move is meant to be
+   seen. An attribute change counts without asking which property it set. */
+static bool navigation_scroll_anchor_suppressed(
+    const NavigationSession *session, lxb_dom_node_t *anchor,
+    const ScriptMutationJournal *journal)
+{
+    for (lxb_dom_node_t *node = anchor; node != NULL; node = node->parent) {
+        if (node->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
+        char value[32];
+        if (style_retained_property_value(
+                &session->page.stylesheet, node, "overflow-anchor",
+                sizeof("overflow-anchor") - 1u, value, sizeof(value))
+            && strcasecmp(value, "none") == 0) return true;
+        for (size_t i = 0; i < journal->count; i++)
+            if (journal->records[i].node == node
+                && (journal->records[i].effects
+                    & (SCRIPT_MUTATION_EFFECTS_ATTRIBUTES
+                       | SCRIPT_MUTATION_EFFECT_INLINE_STYLE)) != 0)
+                return true;
+    }
+    return false;
+}
+
+/* Whether the change took the node out, or parsed it anew: a moved node no
+   longer marks the reader's place, and a new one may have the address of
+   another that was freed. The new layout holds the node, so its parents
+   are live. */
+static bool navigation_scroll_anchor_replaced(
+    const lxb_dom_node_t *node, const ScriptMutationJournal *journal)
+{
+    uint16_t effects = SCRIPT_MUTATION_EFFECT_CHILD_LIST;
+    for (const lxb_dom_node_t *at = node; at != NULL; at = at->parent) {
+        for (size_t i = 0; i < journal->count; i++)
+            if (journal->records[i].node == at
+                && (journal->records[i].effects & effects) != 0) return true;
+        effects |= SCRIPT_MUTATION_EFFECT_MARKUP;
+    }
+    return false;
+}
+
+/* Whether a box of `from` that is out of the flow is in the flow of `to`.
+   Pages take a header out of the flow by the scroll position: following
+   that change would undo its cause, and the two would alternate. */
+static bool navigation_flow_changed(const LayoutDocument *from,
+                                    const LayoutDocument *to)
+{
+    for (size_t i = 0; i < from->node_box_count; i++) {
+        if (from->node_boxes[i].positioned_ancestor_distance == 0) continue;
+        const LayoutNodeBox *other =
+            layout_box_for_node(to, from->node_boxes[i].node);
+        if (other != NULL && other->positioned_ancestor_distance == 0)
+            return true;
+    }
+    return false;
+}
+
+/* The place in view that a relayout must not move: what [top, bottom) shows
+   of the page, or of `scroller`. */
+typedef struct {
+    const LayoutNodeBox *was, *is;
+} NavigationScrollAnchor;
+
+/* Only the first few boxes in view are tried: a page that replaced all of
+   them has no place to keep. */
+#define NAVIGATION_SCROLL_ANCHOR_TRIES 32u
+static TILEFINCH_OUT_OF_LINE bool navigation_scroll_anchor_find(
+    const NavigationSession *session, const LayoutDocument *next,
+    const ScriptMutationJournal *journal, const LayoutNodeBox *scroller,
+    int64_t top, int64_t bottom, NavigationScrollAnchor *result)
+{
+    const LayoutDocument *layout = &session->page.layout;
+    unsigned tries = 0;
+    size_t end = scroller == NULL ? layout->node_box_count
+        : (size_t) (scroller - layout->node_boxes);
+    /* Boxes are in DOM post-order: the first in view is the innermost of
+       the first content in view. */
+    for (size_t i = 0; i < end; i++) {
+        const LayoutNodeBox *box = &layout->node_boxes[i];
+        if (box->y >= bottom || (int64_t) box->y + box->height <= top
+            || box->width <= 0
+            || (scroller != NULL
+                && (box->command_start < scroller->scroll_command_start
+                    || box->command_end > scroller->scroll_command_end
+                    || box->positioned_ancestor_distance != 0))
+            /* Only what a positioned box draws tells whether it is pinned. */
+            || (box->command_end <= box->command_start
+                && box->positioned_ancestor_distance != 0)
+            || !navigation_box_scrolls(layout, scroller, box)) continue;
+        /* The change may have removed the node: only the new layout says
+           that the pointer is live. */
+        bool live = layout_box_for_node(next, box->node) != NULL
+            && !navigation_scroll_anchor_replaced(box->node, journal);
+        if (live && scroller != NULL
+            && !document_flat_node_within(box->node, scroller->node)) continue;
+        const LayoutNodeBox *anchor = !live ? NULL
+            : navigation_scroll_anchor_widen(layout, scroller, box, top,
+                                             bottom);
+        const LayoutNodeBox *moved = anchor == NULL ? NULL
+            : layout_box_for_node(next, anchor->node);
+        if (moved != NULL) {
+            *result = (NavigationScrollAnchor) { anchor, moved };
+            return !navigation_scroll_anchor_suppressed(
+                session, anchor->node, journal);
+        }
+        if (++tries == NAVIGATION_SCROLL_ANCHOR_TRIES) return false;
+    }
+    return false;
+}
+
+/* How far the reader's place moved between the published layout and the one
+   about to replace it. */
+static TILEFINCH_OUT_OF_LINE int navigation_scroll_anchor_shift(
+    const NavigationSession *session, const LayoutDocument *next,
+    const ScriptMutationJournal *journal)
+{
+    const LayoutDocument *layout = &session->page.layout;
+    const NavigationEntry *entry = navigation_current(session);
+    if (entry == NULL || entry->scroll_y <= 0 || layout->content_limit_y != 0
+        || next->content_limit_y != 0
+        || journal->overflowed
+        || script_runtime_scroll_requested(session->page.runtime)) return 0;
+    int64_t top = entry->scroll_y;
+    int64_t bottom = top + session->viewport.css_height;
+    /* Nothing above the end of the screen was drawn anew, so nothing in
+       view moved. */
+    if (session->relayout_damage_valid
+        && session->relayout_damage_top >= bottom) return 0;
+    NavigationScrollAnchor anchor;
+    if (!navigation_scroll_anchor_find(session, next, journal, NULL, top,
+                                       bottom, &anchor)) return 0;
+    /* A transform moves what is seen, not the place in the page. */
+    LayoutNodeBox was, is;
+    layout_box_untransformed(layout, anchor.was, &was);
+    layout_box_untransformed(next, anchor.is, &is);
+    int64_t shift = (int64_t) is.y - was.y;
+    if (shift == 0 || shift < INT_MIN || shift > INT_MAX
+        || !navigation_box_scrolls(next, NULL, anchor.is)
+        || navigation_flow_changed(layout, next)
+        || navigation_flow_changed(next, layout)) return 0;
+    return (int) shift;
+}
+
+/* The same for the scrolled boxes of the page: one that snaps stays at the
+   box it rests at, any other keeps its first content in view in place. */
+static TILEFINCH_OUT_OF_LINE void navigation_keep_scrollers(
+    const NavigationSession *session, LayoutDocument *next,
+    const ScriptMutationJournal *journal)
+{
+    const LayoutDocument *layout = &session->page.layout;
+    if (journal->count == 0 || journal->overflowed
+        || layout->content_limit_y != 0 || next->content_limit_y != 0) return;
+    for (size_t i = 0; i < layout->scroll_container_count; i++) {
+        size_t index = layout->scroll_containers[i].node_box_index;
+        if (index >= layout->node_box_count) continue;
+        const LayoutNodeBox *box = &layout->node_boxes[index];
+        const LayoutNodeBox *own = layout_box_for_node(next, box->node);
+        if (own == NULL) continue;
+        const LayoutNodeBox *rest = layout_scroll_snapped_box(layout, box);
+        if (rest != NULL) {
+            if (layout_box_for_node(next, rest->node) != NULL
+                && !navigation_scroll_anchor_replaced(rest->node, journal))
+                layout_scroll_snap_to(next, box->node, rest->node);
+            continue;
+        }
+        if (box->scroll_y == 0) continue;
+        int64_t top = (int64_t) box->y + box->clip_inset_top + box->scroll_y;
+        NavigationScrollAnchor anchor;
+        if (!navigation_scroll_anchor_find(session, next, journal, box, top,
+                                           top + box->client_height, &anchor))
+            continue;
+        int64_t shift = ((int64_t) anchor.is->y - own->y)
+            - ((int64_t) anchor.was->y - box->y);
+        if (shift != 0 && shift + box->scroll_y > INT_MIN
+            && shift + box->scroll_y < INT_MAX)
+            (void) layout_scroll_node(next, box->node, own->scroll_x,
+                                      (int) (shift + box->scroll_y));
+    }
+}
+
 /* ---- Changes inside content that renders nothing -----------------------
 
    A consent stub inserting a display:none <iframe>, a script appended to
@@ -1562,23 +1850,6 @@ bool navigation_journal_inserted(void *context,
     return false;
 }
 
-/* Elements whose hidden content still reaches the page outside the box
-   tree: the head (viewport and other metadata), inline SVG (rasterized
-   from its DOM), form option lists, media and picture sources, plugins,
-   and image maps. */
-static bool navigation_hidden_content_escapes(const lxb_dom_node_t *element)
-{
-    switch (element->local_name) {
-    case LXB_TAG_HEAD: case LXB_TAG_SVG: case LXB_TAG_SELECT:
-    case LXB_TAG_DATALIST: case LXB_TAG_OPTION: case LXB_TAG_OPTGROUP:
-    case LXB_TAG_VIDEO: case LXB_TAG_AUDIO: case LXB_TAG_PICTURE:
-    case LXB_TAG_OBJECT: case LXB_TAG_EMBED: case LXB_TAG_MAP:
-        return true;
-    default:
-        return false;
-    }
-}
-
 /* The outermost element on the path from the root to `node` (inclusive)
    that computes display:none, or NULL when the path renders, leaves the
    document, crosses a non-element (a shadow root), or passes through an
@@ -1606,7 +1877,7 @@ static lxb_dom_node_t *navigation_display_none_root(
          at = at->parent) {
         if (at->type != LXB_DOM_NODE_TYPE_ELEMENT
             || count == sizeof(path) / sizeof(path[0])
-            || navigation_hidden_content_escapes(at)) return NULL;
+            || layout_hidden_content_escapes(at)) return NULL;
         path[count++] = at;
     }
     if (at == NULL) return NULL;
@@ -1998,9 +2269,7 @@ bool navigation_relayout(NavigationSession *session)
        it: the frontend otherwise has only "page update failed". Synthetic
        faults keep that generic report. */
     if (!ok && was_loaded && !session->page.loaded
-        && !session->layout_build_cancelled
-        && session->budget->failure_count - failures_before
-               > session->budget->injected_failure_count - injections_before)
+        && layout_pressure(session, failures_before, injections_before))
         snprintf(session->last_error, sizeof(session->last_error), "%s",
                  NAVIGATION_PAGE_OUT_OF_MEMORY_ERROR);
 #ifndef TILEFINCH_NO_TRACE
@@ -2117,19 +2386,23 @@ static NavigationRelayoutPlan navigation_relayout_plan(
         || mutations->conservative_resource_scan;
     plan.full_rebuild = style_rebuild_required
         || mutations->resource_rebuild_required;
-    /* image_rebuild (re-derive the image table alone, keeping the sheet,
-       its external CSS, stylesheet events and web fonts) starts false. */
     plan.style_append_tried = mutation_driven
         && !style_rebuild_required
         && mutations->resource_rebuild_required
         && !mutations->retirement_unobserved;
-    plan.pause_image_preloads = plan.full_rebuild || plan.conservative_scan
-        || mutations->image_resource_scan_required
-        || mutations->image_resource_refresh_required;
     plan.image_resource_scan = mutation_driven
         && mutations->image_resource_scan_required;
     plan.image_resource_refresh = mutation_driven
-        && mutations->image_resource_refresh_required;
+        && (mutations->image_resource_refresh_required
+            || navigation_svg_definition_arrived(&session->page.images,
+                                                 mutations));
+    /* Include work inferred from the live image table, not just the
+       journal's explicit refresh flags. */
+    plan.pause_image_preloads = plan.full_rebuild || plan.conservative_scan
+        || plan.image_resource_scan || plan.image_resource_refresh;
+    /* A dropped record can hide another SVG root requiring refresh. */
+    plan.image_rebuild = plan.image_resource_refresh
+        && script_mutations_trust(mutations) != SCRIPT_MUTATIONS_COMPLETE;
     /* Decide before append/settlement can clear the outstanding work.
        No paint, skip or viewport-only proof may waive these obligations. */
     plan.can_keep_geometry = mutation_driven && mutations->count != 0
@@ -2347,16 +2620,14 @@ static TILEFINCH_OUT_OF_LINE bool navigation_relayout_incremental(
     if (injected_refusal)
         budget_clear_failure_injection(session->budget);
 #endif
-    if (!built && plan->mutation_driven && !session->layout_build_cancelled
-        && session->budget->failure_count > failures_before
-        && session->budget->injected_failure_count == injected_failures_before) {
+    if (!built && plan->mutation_driven
+        && layout_pressure(session, failures_before, injected_failures_before)) {
         navigation_capture_scrolls(pass->recovery, &session->page.layout);
         incumbent_released = true;
+        size_t retry_failures = session->budget->failure_count;
         built = navigation_retry_mutation_layout_under_pressure(session, &next);
-        if (!built && !session->layout_build_cancelled
-            && session->page.runtime != NULL
-            && session->budget->injected_failure_count
-                   == injected_failures_before) {
+        if (!built && session->page.runtime
+            && layout_pressure(session, retry_failures, injected_failures_before)) {
             built = navigation_rebuild_static_after_layout_refusal(session, &next);
             realm_retired = session->page.runtime == NULL;
         }
@@ -2367,29 +2638,15 @@ static TILEFINCH_OUT_OF_LINE bool navigation_relayout_incremental(
         return navigation_relayout_failed(session, plan->mutation_driven);
     }
     layout_transfer_scroll_state(&session->page.layout, &next);
+    if (!incumbent_released)
+        navigation_keep_scrollers(session, &next, mutations);
     TF_PROBE_SNAPSHOT(uint64_t, relayout_transferred, navigation_now_us());
     if (incumbent_released) {
-        session->relayout_damage_valid = true;
-        session->relayout_damage_left = 0;
-        session->relayout_damage_top = 0;
-        session->relayout_damage_right = session->viewport.css_width;
-        session->relayout_damage_bottom = incumbent_height > next.height
-            ? incumbent_height : next.height;
+        navigation_set_damage(session, 0, 0, session->viewport.css_width,
+            incumbent_height > next.height ? incumbent_height : next.height);
     } else {
         navigation_measure_damage(session, &session->page.layout, &next, mutations);
-        const int *image = pass->image_damage;
-        if (image[2] > image[0] && image[3] > image[1]) {
-            bool valid = session->relayout_damage_valid;
-            if (!valid || image[0] < session->relayout_damage_left)
-                session->relayout_damage_left = image[0];
-            if (!valid || image[1] < session->relayout_damage_top)
-                session->relayout_damage_top = image[1];
-            if (!valid || image[2] > session->relayout_damage_right)
-                session->relayout_damage_right = image[2];
-            if (!valid || image[3] > session->relayout_damage_bottom)
-                session->relayout_damage_bottom = image[3];
-            session->relayout_damage_valid = true;
-        }
+        navigation_include_damage(session, pass->image_damage);
         bool attributes_only = plan->mutation_driven && !plan->full_rebuild
             && !plan->style_append_tried
             && script_mutations_trust(mutations) == SCRIPT_MUTATIONS_COMPLETE
@@ -2416,27 +2673,19 @@ static TILEFINCH_OUT_OF_LINE bool navigation_relayout_incremental(
             session->fixed_paint_relayout_generation =
                 session->incremental_relayouts + 1u;
     }
+    int anchor_shift = incumbent_released ? 0
+        : navigation_scroll_anchor_shift(session, &next, mutations);
     TF_PROBE_SNAPSHOT(uint64_t, relayout_damaged, navigation_now_us());
     layout_destroy(&session->page.layout);
     TF_PROBE_SNAPSHOT(uint64_t, relayout_destroyed, navigation_now_us());
-    session->page.layout = next;
-    session->incremental_relayouts++;
-    session->performance.fast_relayouts++;
-    if (plan->mutation_driven) {
-        session->performance.mutation_fast_relayouts++;
-    }
-    uint64_t elapsed = geometry_adopted
-        ? navigation_now_us() - started
-        : navigation_record_layout_slices(session, started, &next);
-    session->performance.layout_us += elapsed;
-    session->performance.relayout_us += elapsed;
-    navigation_attach_layout(session);
+    if (plan->mutation_driven) session->performance.mutation_fast_relayouts++;
+    adopt_fast_layout(session, &next, started, geometry_adopted);
     if (session->page.layout_provisional && bounded_region_end != 0) {
         session->page.bounded_focus_region_end = bounded_region_end;
         script_runtime_set_layout_region(session->page.runtime,
                                          bounded_region_end);
     }
-    navigation_clamp_scroll_to_layout(session);
+    navigation_shift_scroll_to_layout(session, anchor_shift);
 #if NAVIGATION_RELAYOUT_PHASE_LOG
     uint64_t events_started = navigation_now_us();
 #endif
@@ -2463,19 +2712,26 @@ static TILEFINCH_OUT_OF_LINE bool navigation_relayout_incremental(
     if (plan->mutation_driven && session->external_resources_enabled
         && !realm_retired
         && script_mutations_any(mutations, SCRIPT_MUTATION_EFFECT_CHILD_LIST
-                                    | SCRIPT_MUTATION_EFFECT_MARKUP)) {
+                                    | SCRIPT_MUTATION_EFFECT_MARKUP
+                                    | SCRIPT_MUTATION_EFFECT_CLASS)) {
+        bool resample = false;
         for (size_t i = 0; i < mutations->count; i++) {
             const ScriptMutationRecord *record = &mutations->records[i];
-            if ((record->kind != SCRIPT_MUTATION_CHILD_LIST
-                 && record->kind != SCRIPT_MUTATION_INNER_HTML)
+            bool subtree = record->kind == SCRIPT_MUTATION_CHILD_LIST
+                || record->kind == SCRIPT_MUTATION_INNER_HTML;
+            /* Classes other rules of a large sheet were left out for. */
+            if ((!subtree && (script_mutation_record_effects(record)
+                              & SCRIPT_MUTATION_EFFECT_CLASS) == 0)
                 || record->node == NULL
                 || !navigation_node_connected(record->node)) continue;
             SCRIPT_MUTATION_FACT_ACTED(
                 mutations, record, SCRIPT_MUTATION_EFFECT_CHILD_LIST
-                    | SCRIPT_MUTATION_EFFECT_MARKUP, "dynamic-tokens");
-            if (!stylesheet_document_resources_note_dynamic_tokens(
-                    &session->page.stylesheet_resources, record->node))
-                continue;
+                    | SCRIPT_MUTATION_EFFECT_MARKUP
+                    | SCRIPT_MUTATION_EFFECT_CLASS, "dynamic-tokens");
+            resample |= stylesheet_document_resources_note_dynamic_tokens(
+                &session->page.stylesheet_resources, record->node, subtree);
+        }
+        if (resample) {
             /* Use the existing presentation transaction: retained CSS
                is re-sampled against the hydrated DOM, while refusal
                leaves this already-published layout and sheet intact. */
@@ -2486,7 +2742,6 @@ static TILEFINCH_OUT_OF_LINE bool navigation_relayout_incremental(
                     NAVIGATION_PRESENTATION_AUTHOR);
             if (transaction != NULL)
                 navigation_apply_user_css_commit(session, transaction);
-            break;
         }
     }
     return true;
@@ -2502,9 +2757,7 @@ static bool navigation_full_rebuild_restart_without_scripts(
     NavigationSession *session, size_t failures_before,
     size_t injections_before, bool *restart_after_retirement)
 {
-    if (session->layout_build_cancelled || session->page.runtime == NULL
-        || session->budget->failure_count == failures_before
-        || session->budget->injected_failure_count != injections_before
+    if (!session->page.runtime || !layout_pressure(session, failures_before, injections_before)
         || !navigation_stop_script_realms_for_memory(session, false))
         return false;
     session->style_rebuild_required = true;
@@ -2613,7 +2866,6 @@ static TILEFINCH_OUT_OF_LINE bool navigation_relayout_full(
            resource rebuild replaces the table; the pending targets remain
            weak and will be re-admitted against the rebuilt stylesheet. */
         navigation_release_image_job(&session->page, IMAGE_JOB_REPLAN);
-        session->page.deferred_image_publication_age = 0;
         lxb_dom_node_t *deferred[NAVIGATION_VISIBLE_IMAGE_PRIORITY_LIMIT];
         size_t deferred_count = navigation_live_deferred_nodes(&session->page, deferred);
         /* Display-retarget counters describe the page, not one table. */
@@ -2695,8 +2947,7 @@ static TILEFINCH_OUT_OF_LINE bool navigation_relayout_full(
                 session->browser_session, session->page.layout_reuse,
                 session->fonts, session->viewport.css_width, deferred, deferred_count);
             if (images_loaded || attempt == 2u || session->page.runtime == NULL
-                || session->budget->failure_count == image_failures
-                || session->budget->injected_failure_count != image_injections)
+                || !layout_pressure(session, image_failures, image_injections))
                 break;
             if (!tilefinch_platform_cooperate("image-rebuild-retry", attempt))
                 break;
@@ -2768,10 +3019,8 @@ static TILEFINCH_OUT_OF_LINE bool navigation_relayout_full(
     if (injected_refusal)
         budget_clear_failure_injection(session->budget);
 #endif
-    if (!built && !session->layout_build_cancelled
-        && session->page.runtime != NULL
-        && session->budget->failure_count > rebuild_failures
-        && session->budget->injected_failure_count == rebuild_injections) {
+    if (!built && session->page.runtime
+        && layout_pressure(session, rebuild_failures, rebuild_injections)) {
         /* The old display list is already gone on this full-rebuild path.
            Reclaim transient VM storage once before refusing a required flow;
            never resurrect its borrowed pre-mutation pointers. */
@@ -2781,19 +3030,9 @@ static TILEFINCH_OUT_OF_LINE bool navigation_relayout_full(
         size_t retry_failures = session->budget->failure_count;
         built = navigation_build_layout(session, &session->page.layout,
                                         session->fonts, session->images);
-        if (!built && !session->layout_build_cancelled
-            && session->budget->failure_count > retry_failures
-            && session->budget->injected_failure_count == rebuild_injections) {
-            /* This is a genuine shared-budget refusal after collection,
-               not an author-thrown OOM or a synthetic fault. Stop all page
-               realms before constructing a new static display list. No
-               borrowed commands from the failed update are published. */
-            layout_reuse_cache_destroy(session->page.layout_reuse);
-            session->page.layout_reuse = NULL;
-            if (navigation_stop_script_realms_for_memory(session, true))
-                built = navigation_build_layout(session, &session->page.layout,
-                                                session->fonts, session->images);
-        }
+        if (!built && layout_pressure(session, retry_failures, rebuild_injections))
+            built = navigation_rebuild_static_after_layout_refusal(
+                session, &session->page.layout);
     }
     if (!built) {
         session->page.loaded = false;
@@ -2803,14 +3042,7 @@ static TILEFINCH_OUT_OF_LINE bool navigation_relayout_full(
     session->resource_fingerprint = fingerprint;
     navigation_note_committed_fingerprint(session);
     session->style_rebuild_required = false;
-    session->relayout_damage_valid = true;
-    session->relayout_damage_left = 0;
-    session->relayout_damage_top = 0;
-    session->relayout_damage_right = session->viewport.css_width;
-    session->relayout_damage_bottom = old_height > session->page.layout.height
-                                      ? old_height : session->page.layout.height;
-    session->incremental_relayouts++;
-    session->performance.full_relayouts++;
+    publish_full_layout(session, old_height);
     if (mutations->resource_rebuild_required) {
         session->performance.mutation_resource_rebuilds++;
     }
@@ -2898,6 +3130,330 @@ static bool navigation_keep_geometry(
     return true;
 }
 
+/* Finalize resource scope once the style append outcome is known. The
+   execution phase may escalate on refusal but cannot waive planned work. */
+static bool navigation_resolve_resource_plan(NavigationSession *session,
+    NavigationRelayoutPlan *plan, const ScriptMutationJournal *mutations,
+    bool style_append_done, uint64_t *fingerprint)
+{
+    /* A style append committed a fingerprint of this very DOM, and an
+       internal image/font relayout with matching document/style generations
+       did not touch DOM resource nodes. */
+    bool fingerprint_kept = (plan->mutation_driven && !plan->full_rebuild
+        && (style_append_done
+            || (!plan->conservative_scan
+                && navigation_mutations_keep_resource_fingerprint(
+                       mutations))))
+        || (!plan->mutation_driven && !plan->full_rebuild
+            && session->page.relayout_dom_unchanged
+            && session->page.layout.count != 0
+            && session->page.layout.image_content_generation
+                   == session->page.document.content_generation
+            && session->page.layout.image_style_generation
+                   == document_style_generation()
+            && session->page.layout.image_sheet_generation
+                   == session->page.stylesheet.build_generation
+            && (session->page.runtime == NULL
+                || !script_runtime_has_pending_mutations(
+                       session->page.runtime)));
+    if ((plan->full_rebuild || plan->conservative_scan || plan->image_resource_scan
+         || plan->image_resource_refresh || plan->image_rebuild) && !fingerprint_kept) {
+        if (!navigation_resource_fingerprint(
+                session, &session->page.document, fingerprint)) {
+            return false;
+        }
+        /* The journal could not itemize every change. A moved stylesheet
+           source needs the sheet rebuilt; moved image elements need only
+           the image table. */
+        if (!plan->full_rebuild && plan->conservative_scan
+            && *fingerprint != session->resource_fingerprint) {
+            if (plan->mutation_driven && !mutations->retirement_unobserved
+                && !navigation_fingerprint_part_changed(session, 0)) {
+                plan->image_rebuild = true;
+            } else {
+                plan->full_rebuild = true;
+            }
+        }
+        /* Overflow describes unknown mutations, not necessarily changed
+           CSS. A complete source census lets us keep the admitted cascade
+           while updating its adoption scopes. Changed source identity,
+           content, policy, order or incomplete admission keeps the rebuild. */
+        if (plan->full_rebuild && plan->mutation_driven
+            && !session->style_rebuild_required
+            && !mutations->retirement_unobserved
+            && !navigation_fingerprint_part_changed(session, 2)
+            && navigation_rescope_unchanged_sources(session)) {
+            plan->full_rebuild = false;
+            plan->image_rebuild = true;
+            session->page.compiled_stylesheet_cacheable = false;
+        }
+    }
+    return true;
+}
+
+/* A scan reports what it could publish. Only the planner can escalate
+   it to a table rebuild or a complete stylesheet/layout replacement. */
+typedef enum {
+    IMAGE_PASS_UNCHANGED, IMAGE_PASS_UPDATED, IMAGE_PASS_REBUILD_TABLE,
+    IMAGE_PASS_FAILED, IMAGE_PASS_CANCELLED
+} NavigationImagePass;
+
+static NavigationImagePass navigation_execute_image_pass(
+    NavigationSession *session, const NavigationRelayoutPlan *plan,
+    const ScriptMutationJournal *mutations, const NavigationEntry *entry,
+    const NavigationStyleImageScope *scope, int image_damage[4])
+{
+    bool rebuild_table = false;
+    /* The loads below refuse while a decode they did not start holds the
+       one JPEG decoder, and a refusal here costs a full relayout and an
+       image-table rebuild. The deferred job's thumbnail decode is the
+       one that can: give that batch up first, as a rebuild does. Its
+       decode is abandoned, and the loads wait out its tail. */
+    if (images_priority_load_holds_decoder(session->page.deferred_image_job))
+        navigation_release_image_job(&session->page, IMAGE_JOB_REPLAN);
+    const char *document_url =
+        session->page.document_url[0] == '\0'
+        ? (entry == NULL ? NULL : entry->url)
+        : session->page.document_url;
+    bool images_loaded = document_url != NULL;
+    bool scan_for_additions = plan->image_resource_scan;
+    /* A new sheet's rules can reach any element, unless the sheets
+       that changed are adopted by shadow roots alone: their rules
+       reach only those hosts' subtrees, scanned with the journal's. */
+    bool journal_scan_only = !scope || !scope->whole_document;
+    const ImageResource *images_items_before = session->page.images.items;
+    size_t images_count_before = session->page.images.count;
+    uint64_t images_fp_before =
+        images_layout_fingerprint(&session->page.images);
+    bool refresh_touched = false;
+    if (images_loaded && plan->image_resource_refresh) {
+        union {
+            lxb_dom_node_t *nodes[SCRIPT_MUTATION_JOURNAL_LIMIT];
+            uintptr_t pixels[SCRIPT_MUTATION_JOURNAL_LIMIT];
+        } candidates;
+        lxb_dom_node_t *refresh[SCRIPT_MUTATION_JOURNAL_LIMIT];
+        bool refresh_bounded_out = false, refresh_cancelled = false;
+        size_t candidate_count =
+            navigation_mutation_image_refresh_nodes(
+                &session->page.images, mutations, candidates.nodes,
+                SCRIPT_MUTATION_JOURNAL_LIMIT,
+                &refresh_bounded_out, &refresh_cancelled);
+        if (refresh_cancelled)
+            return IMAGE_PASS_CANCELLED;
+        if (refresh_bounded_out) {
+            rebuild_table = true;
+            images_loaded = false;
+        }
+        size_t refresh_count = 0, missing_count = 0;
+        for (size_t i = 0;
+             !refresh_bounded_out && i < candidate_count; i++) {
+            lxb_dom_node_t *candidate = candidates.nodes[i];
+            if (images_find_node(
+                    &session->page.images, candidate) == NULL) {
+                bool queued = false;
+                for (size_t at = session->page.deferred_image_cursor;
+                     at < session->page.deferred_image_count; at++) {
+                    const ImagePriorityTarget *target =
+                        &session->page.deferred_image_targets[at];
+                    if (target->node == candidate
+                        && navigation_deferred_target_live(&session->page, target)) {
+                        queued = true;
+                        break;
+                    }
+                }
+                /* Revealing a queued image is not new resource
+                   discovery. Let attach_layout re-rank/re-arm it; do
+                   not turn a disclosure input into synchronous fetch. */
+                if (queued) continue;
+                /* An image with no entry has no stale surface to retire:
+                   a lazy <img> a framework has just given a src, one an
+                   ancestor's change reveals, or one that failed. A few
+                   are examined by themselves below (a new subtree's CSS
+                   images are image_resource_scan's). One that failed
+                   stays failed until its source changes. */
+                if (!images_node_failed(
+                        &session->page.images, candidate)
+                    || navigation_mutations_rewrote_source(
+                           mutations, candidate)) {
+                    refresh[refresh_count++] = candidate;
+                    missing_count++;
+                }
+            } else {
+                /* Ancestor visibility/color changes need not discard a
+                   decoded photograph. Only a direct image mutation can
+                   change its source; inline SVG still needs repainting. */
+                bool direct_image_change = !node_name_is(candidate, "img");
+                for (size_t m = 0; !direct_image_change && m < mutations->count; ++m)
+                    direct_image_change = mutations->records[m].node == candidate;
+                if (direct_image_change) refresh[refresh_count++] = candidate;
+            }
+        }
+        {
+            int64_t band_top = 0, band_bottom = 0;
+            navigation_reader_band(session, &band_top, &band_bottom);
+            size_t wanted = 0;
+            for (size_t i = 0; i < refresh_count; i++)
+                if (navigation_image_wants_room(
+                        session, refresh[i], band_top, band_bottom,
+                        NULL, 0))
+                    wanted++;
+            navigation_make_image_room(session, wanted);
+        }
+        /* Many of them cost as much as the additive traversal, and only it
+           can admit part of what a table near its bound cannot hold. A
+           full table can admit nothing, whichever walks to it. */
+        size_t room = session->page.images.count < IMAGE_TRACKED_NODE_LIMIT
+            ? IMAGE_TRACKED_NODE_LIMIT - session->page.images.count : 0;
+        if (missing_count > NAVIGATION_IMAGE_DIRECT_REFRESH_LIMIT
+            || missing_count > room) {
+            scan_for_additions = scan_for_additions || room != 0;
+            journal_scan_only = false;
+            size_t kept = 0;
+            for (size_t i = 0; i < refresh_count; i++)
+                if (images_find_node(&session->page.images, refresh[i]) != NULL)
+                    refresh[kept++] = refresh[i];
+            refresh_count = kept;
+        }
+        if (!refresh_bounded_out) {
+            /* A replacement can reuse the image-table slot, so comparing
+               DrawCommands alone can mistake changed pixels in the same
+               rectangle (e.g. an inline path edit) for unchanged paint.
+               Do not read the incumbent commands' borrowed image
+               pointers after the resource table is replaced. */
+            for (size_t i = 0; i < refresh_count; i++)
+                candidates.pixels[i] = (uintptr_t)
+                    image_resource_backing_identity(images_find_node(
+                        &session->page.images, refresh[i]));
+            images_loaded =
+                refresh_count == 0
+                || images_refresh_external_nodes_reusing_layout_styles(
+                &session->page.document, &session->page.stylesheet,
+                &session->page.images, refresh, refresh_count,
+                session->budget,
+                session->page.resource_base_url, document_url,
+                session->page.referrer_policy,
+                session->maximum_images, session->maximum_image_bytes,
+                session->maximum_image_file_bytes,
+                session->maximum_decoded_image_bytes,
+                session->resource_timeout_ms,
+                session->page.resource_scheduler,
+                session->browser_session, session->page.layout_reuse,
+                session->fonts, session->viewport.css_width);
+            for (size_t i = 0; images_loaded && i < refresh_count; i++) {
+                const ImageResource *next =
+                    images_find_node(&session->page.images, refresh[i]);
+                if (candidates.pixels[i] ==
+                    (uintptr_t) image_resource_backing_identity(next))
+                    continue;
+                const LayoutNodeBox *box = layout_box_for_node(
+                    &session->page.layout, refresh[i]);
+                if (box != NULL)
+                    navigation_damage_add_rect(&image_damage[0], &image_damage[1],
+                        &image_damage[2], &image_damage[3],
+                        box->x, box->y, box->width, box->height);
+            }
+            refresh_touched = refresh_count != 0;
+        }
+    }
+    lxb_dom_node_t *scan_roots[NAVIGATION_IMAGE_SCAN_ROOT_LIMIT];
+    size_t scan_root_count = images_loaded && scan_for_additions
+        && journal_scan_only
+        ? navigation_image_scan_roots(mutations, scan_roots) : SIZE_MAX;
+    for (size_t h = 0; scope && scan_root_count != SIZE_MAX
+         && h < scope->count; h++) {
+        if (!navigation_image_scan_root_add(scan_roots, &scan_root_count,
+                                            scope->hosts[h]))
+            scan_root_count = SIZE_MAX;
+    }
+    if (images_loaded && scan_for_additions)
+        navigation_make_image_room(session,
+            navigation_untracked_image_elements(
+                session, scan_roots, scan_root_count));
+    /* A full table can admit nothing, whichever walks to it. */
+    if (session->page.images.count >= IMAGE_TRACKED_NODE_LIMIT) {
+        scan_for_additions = false;
+        scan_root_count = SIZE_MAX;
+    }
+    if (scope && scan_root_count != SIZE_MAX)
+        session->performance.style_append_scoped_image_scans++;
+    size_t image_scan_start = session->page.images.count;
+    if (scan_root_count != SIZE_MAX) {
+        navigation_ensure_layout_reuse(session);
+        lxb_dom_node_t *deferred[NAVIGATION_VISIBLE_IMAGE_PRIORITY_LIMIT];
+        size_t deferred_count = navigation_live_deferred_nodes(&session->page, deferred);
+        images_loaded = images_load_external_within_subtrees(
+            &session->page.document, &session->page.stylesheet,
+            &session->page.images, scan_roots, scan_root_count,
+            session->budget,
+            session->page.resource_base_url, document_url,
+            session->page.referrer_policy,
+            session->maximum_images, session->maximum_image_bytes,
+            session->maximum_image_file_bytes,
+            session->maximum_decoded_image_bytes,
+            session->resource_timeout_ms,
+            session->page.resource_scheduler,
+            session->browser_session, session->page.layout_reuse,
+            session->fonts, session->viewport.css_width, deferred, deferred_count);
+    } else if (images_loaded && scan_for_additions) {
+        navigation_ensure_layout_reuse(session);
+        lxb_dom_node_t *deferred[NAVIGATION_VISIBLE_IMAGE_PRIORITY_LIMIT];
+        size_t deferred_count = navigation_live_deferred_nodes(&session->page, deferred);
+        images_loaded = images_load_external_reusing_layout_styles_excluding(
+            &session->page.document, &session->page.stylesheet,
+            &session->page.images, session->budget,
+            session->page.resource_base_url, document_url,
+            session->page.referrer_policy,
+            session->maximum_images, session->maximum_image_bytes,
+            session->maximum_image_file_bytes,
+            session->maximum_decoded_image_bytes,
+            session->resource_timeout_ms,
+            session->page.resource_scheduler,
+            session->browser_session, session->page.layout_reuse,
+            session->fonts, session->viewport.css_width, deferred, deferred_count);
+    }
+    size_t free = budget_remaining(session->budget);
+    const size_t reserve = LAYOUT_REUSE_STYLE_WORKING_BYTES
+        + LAYOUT_REUSE_STYLE_RESERVE_BYTES;
+    if (images_loaded && session->page.layout_reuse != NULL
+        && free < reserve)
+        (void) images_reclaim_rebuildable_rasters(&session->page.images,
+            session->browser_session, reserve - free, image_scan_start);
+    bool unchanged = images_loaded && !refresh_touched
+        && session->page.images.items == images_items_before
+        && session->page.images.count == images_count_before
+        && images_layout_fingerprint(&session->page.images)
+               == images_fp_before;
+    /* What the refresh and the scan put in the table is the page's: a
+       deferred job still waiting must not roll it back if it fails or
+       is given up later. */
+    images_priority_load_commit_progress(session->page.deferred_image_job);
+    session->images = &session->page.images;
+    layout_reuse_cache_update_images(
+        session->page.layout_reuse, session->images);
+    session->performance.mutation_image_resource_scans++;
+    if (rebuild_table) return IMAGE_PASS_REBUILD_TABLE;
+    if (!images_loaded) return IMAGE_PASS_FAILED;
+    return unchanged ? IMAGE_PASS_UNCHANGED : IMAGE_PASS_UPDATED;
+}
+
+static bool navigation_plan_after_images(NavigationRelayoutPlan *plan,
+                                         NavigationImagePass result)
+{
+    if (result == IMAGE_PASS_CANCELLED) return false;
+    plan->image_table_unchanged = result == IMAGE_PASS_UNCHANGED;
+    plan->image_rebuild = result == IMAGE_PASS_REBUILD_TABLE;
+    plan->full_rebuild = result == IMAGE_PASS_FAILED;
+    return true;
+}
+
+/* Detached loads borrow the cascade and share the decoder across realms. */
+void navigation_pause_image_preloads(NavigationPage *page)
+{
+    script_runtime_pause_image_preloads(page->runtime);
+    for (size_t i = 0; i < page->frame_count; i++)
+        script_runtime_pause_image_preloads(page->frames[i]->runtime);
+}
+
 static bool navigation_relayout_body(NavigationSession *session,
                                      NavigationRelayoutRecovery *recovery,
                                      bool *restart_after_retirement)
@@ -2944,15 +3500,8 @@ static bool navigation_relayout_body(NavigationSession *session,
         navigation_relayout_plan(session, &mutations, mutation_driven);
     if (plan.rebuild_bounded_out_sheet)
         session->style_rebuild_required = true;
-    if (plan.pause_image_preloads) {
-        /* Detached-image jobs borrow this cascade and share the JPEG lane.
-           Requeue them before changing resources, not after the replacement
-           is attached: decoder contention is not a failed required layout.
-           Child realms share that same process-wide decoder. */
-        script_runtime_pause_image_preloads(session->page.runtime);
-        for (size_t i = 0; i < session->page.frame_count; i++)
-            script_runtime_pause_image_preloads(session->page.frames[i].runtime);
-    }
+    if (plan.pause_image_preloads)
+        navigation_pause_image_preloads(&session->page);
     bool appended_images = false, style_append_done = false;
     bool images_unaccounted = false;
     NavigationStyleImageScope appended_scope = {.whole_document = true};
@@ -2976,29 +3525,25 @@ static bool navigation_relayout_body(NavigationSession *session,
            append still walks what came after it, and commits the resource
            fingerprint of the DOM as the turn left it. If it refuses
            untouched, the read's installation stands (the fingerprint check
-           decides). If it failed part way (the fallback counter moved: it
-           had already removed adopted sources), the read's installation
-           no longer stands either: the sheet is rebuilt, as the read path
-           does (navigation_settle_read_sheets), and no rescope may keep
-           it. */
+           decides). A partial append invalidates the read's installation
+           too: rebuild it rather than attempting to rescope it. */
         bool read_settled = sheet_settled
             && session->page.read_sheet_settle.pending;
-        size_t fallbacks = session->performance.mutation_style_append_fallbacks;
-        if ((!sheet_settled || read_settled)
-            && navigation_try_append_style_sources(
-                   session, &mutations, mutations.image_rebuild_required,
-                   &images_unaccounted, &appended_images, &appended_scope,
-                   false)) {
+        NavigationStyleAppend result = STYLE_APPEND_REFUSED;
+        if (!sheet_settled || read_settled)
+            result = navigation_try_append_style_sources(
+                session, &mutations, mutations.image_rebuild_required,
+                &images_unaccounted, &appended_images, &appended_scope, false);
+        if (result == STYLE_APPEND_APPLIED) {
             sheet_settled = true;
             style_append_done = true;
-        } else if (session->performance.mutation_style_append_fallbacks
-                   != fallbacks) {
+        } else if (result == STYLE_APPEND_PARTIAL) {
             sheet_settled = false;
             session->style_rebuild_required = true;
         }
         if (sheet_settled) {
             plan.full_rebuild = false;
-            plan.image_rebuild = mutations.image_rebuild_required
+            plan.image_rebuild = plan.image_rebuild || mutations.image_rebuild_required
                 || images_unaccounted;
         }
     }
@@ -3027,10 +3572,6 @@ static bool navigation_relayout_body(NavigationSession *session,
 #endif
     plan.image_resource_scan = plan.image_resource_scan
         || (plan.mutation_driven && appended_images);
-    /* The refresh lane re-rasterizes the SVG roots the journal names; a
-       journal that dropped records cannot name them all. */
-    if (script_mutations_trust(&mutations) != SCRIPT_MUTATIONS_COMPLETE
-        && plan.image_resource_refresh) plan.image_rebuild = true;
     bool local_focus[NAVIGATION_FOCUS_PAINT_CANDIDATE_LIMIT] = {0};
     bool journal_reuse_prepared = false;
     if (plan.can_keep_geometry && navigation_keep_geometry(
@@ -3050,58 +3591,9 @@ static bool navigation_relayout_body(NavigationSession *session,
     if (plan.mutation_driven && plan.conservative_scan) {
         session->performance.mutation_conservative_scans++;
     }
-    /* A style append committed a fingerprint of this very DOM, and an
-       internal image/font relayout with matching document/style generations
-       did not touch DOM resource nodes. */
-    bool fingerprint_kept = (plan.mutation_driven && !plan.full_rebuild
-        && (style_append_done
-            || (!plan.conservative_scan
-                && navigation_mutations_keep_resource_fingerprint(
-                       &mutations))))
-        || (!plan.mutation_driven && !plan.full_rebuild
-            && session->page.relayout_dom_unchanged
-            && session->page.layout.count != 0
-            && session->page.layout.image_content_generation
-                   == session->page.document.content_generation
-            && session->page.layout.image_style_generation
-                   == document_style_generation()
-            && session->page.layout.image_sheet_generation
-                   == session->page.stylesheet.build_generation
-            && (session->page.runtime == NULL
-                || !script_runtime_has_pending_mutations(
-                       session->page.runtime)));
-    if ((plan.full_rebuild || plan.conservative_scan || plan.image_resource_scan
-         || plan.image_resource_refresh || plan.image_rebuild) && !fingerprint_kept) {
-        if (!navigation_resource_fingerprint(
-                session, &session->page.document, &fingerprint)) {
-            return navigation_relayout_failed(session, plan.mutation_driven);
-        }
-        /* The journal could not itemize every change. A moved stylesheet
-           source needs the sheet rebuilt; moved image elements need only
-           the image table. */
-        if (!plan.full_rebuild && plan.conservative_scan
-            && fingerprint != session->resource_fingerprint) {
-            if (plan.mutation_driven && !mutations.retirement_unobserved
-                && !navigation_fingerprint_part_changed(session, 0)) {
-                plan.image_rebuild = true;
-            } else {
-                plan.full_rebuild = true;
-            }
-        }
-        /* Overflow describes unknown mutations, not necessarily changed
-           CSS. A complete source census lets us keep the admitted cascade
-           while updating its adoption scopes. Changed source identity,
-           content, policy, order or incomplete admission keeps the rebuild. */
-        if (plan.full_rebuild && plan.mutation_driven
-            && !session->style_rebuild_required
-            && !mutations.retirement_unobserved
-            && !navigation_fingerprint_part_changed(session, 2)
-            && navigation_rescope_unchanged_sources(session)) {
-            plan.full_rebuild = false;
-            plan.image_rebuild = true;
-            session->page.compiled_stylesheet_cacheable = false;
-        }
-    }
+    if (!navigation_resolve_resource_plan(session, &plan, &mutations,
+                                          style_append_done, &fingerprint))
+        return navigation_relayout_failed(session, plan.mutation_driven);
 #ifndef TILEFINCH_NO_TRACE
     if (getenv("TILEFINCH_TRACE_MUTATION_JOURNAL") != NULL)
         fprintf(stderr, "relayout-decision full=%d style-required=%d "
@@ -3131,11 +3623,6 @@ static bool navigation_relayout_body(NavigationSession *session,
     layout_reuse_cache_stats(session->page.layout_reuse, &images_before);
     uint64_t image_instance = navigation_relayout_cache_instance(session);
 #endif
-    if (!plan.full_rebuild && plan.image_rebuild && session->external_resources_enabled
-        && !navigation_rebuild_images(session)) {
-        /* The table is gone; the full rebuild reloads it with everything. */
-        plan.full_rebuild = true;
-    }
     int image_damage[4] = {0};
     /* A canvas painted in a turn that also changed the DOM: its pixels
        changed in place, which no comparison of commands can see. */
@@ -3156,237 +3643,16 @@ static bool navigation_relayout_body(NavigationSession *session,
     }
     if (!plan.full_rebuild && !plan.image_rebuild && session->external_resources_enabled
         && (plan.image_resource_scan || plan.image_resource_refresh)) {
-        /* The loads below refuse while a decode they did not start holds the
-           one JPEG decoder, and a refusal here costs a full relayout and an
-           image-table rebuild. The deferred job's thumbnail decode is the
-           one that can: give that batch up first, as a rebuild does. Its
-           decode is abandoned, and the loads wait out its tail. */
-        if (images_priority_load_holds_decoder(session->page.deferred_image_job))
-            navigation_deferred_image_job_release(session);
-        const char *document_url =
-            session->page.document_url[0] == '\0'
-            ? (entry == NULL ? NULL : entry->url)
-            : session->page.document_url;
-        bool images_loaded = document_url != NULL;
-        bool scan_for_additions = plan.image_resource_scan;
-        /* A new sheet's rules can reach any element, unless the sheets
-           that changed are adopted by shadow roots alone: their rules
-           reach only those hosts' subtrees, scanned with the journal's. */
-        bool journal_scan_only = !plan.image_rebuild
-            && (!appended_images || !appended_scope.whole_document);
-        const ImageResource *images_items_before = session->page.images.items;
-        size_t images_count_before = session->page.images.count;
-        uint64_t images_fp_before =
-            images_layout_fingerprint(&session->page.images);
-        bool refresh_touched = false;
-        if (images_loaded && plan.image_resource_refresh) {
-            union {
-                lxb_dom_node_t *nodes[SCRIPT_MUTATION_JOURNAL_LIMIT];
-                uintptr_t pixels[SCRIPT_MUTATION_JOURNAL_LIMIT];
-            } candidates;
-            lxb_dom_node_t *refresh[SCRIPT_MUTATION_JOURNAL_LIMIT];
-            bool refresh_bounded_out = false, refresh_cancelled = false;
-            size_t candidate_count =
-                navigation_mutation_image_refresh_nodes(
-                    &mutations, candidates.nodes, SCRIPT_MUTATION_JOURNAL_LIMIT,
-                    &refresh_bounded_out, &refresh_cancelled);
-            if (refresh_cancelled)
-                return navigation_relayout_failed(session, true);
-            if (refresh_bounded_out) {
-                plan.image_rebuild = true;
-                images_loaded = false;
-            }
-            size_t refresh_count = 0, missing_count = 0;
-            for (size_t i = 0;
-                 !refresh_bounded_out && i < candidate_count; i++) {
-                lxb_dom_node_t *candidate = candidates.nodes[i];
-                if (images_find_node(
-                        &session->page.images, candidate) == NULL) {
-                    bool queued = false;
-                    for (size_t at = session->page.deferred_image_cursor;
-                         at < session->page.deferred_image_count; at++) {
-                        const ImagePriorityTarget *target =
-                            &session->page.deferred_image_targets[at];
-                        if (target->node == candidate
-                            && navigation_deferred_target_live(&session->page, target)) {
-                            queued = true;
-                            break;
-                        }
-                    }
-                    /* Revealing a queued image is not new resource
-                       discovery. Let attach_layout re-rank/re-arm it; do
-                       not turn a disclosure input into synchronous fetch. */
-                    if (queued) continue;
-                    /* An image with no entry has no stale surface to retire:
-                       a lazy <img> a framework has just given a src, one an
-                       ancestor's change reveals, or one that failed. A few
-                       are examined by themselves below (a new subtree's CSS
-                       images are image_resource_scan's). One that failed
-                       stays failed until its source changes. */
-                    if (!images_node_failed(
-                            &session->page.images, candidate)
-                        || navigation_mutations_rewrote_source(
-                               &mutations, candidate)) {
-                        refresh[refresh_count++] = candidate;
-                        missing_count++;
-                    }
-                } else {
-                    /* Ancestor visibility/color changes need not discard a
-                       decoded photograph. Only a direct image mutation can
-                       change its source; inline SVG still needs repainting. */
-                    bool direct_image_change = !node_name_is(candidate, "img");
-                    for (size_t m = 0; !direct_image_change && m < mutations.count; ++m)
-                        direct_image_change = mutations.records[m].node == candidate;
-                    if (direct_image_change) refresh[refresh_count++] = candidate;
-                }
-            }
-            {
-                int64_t band_top = 0, band_bottom = 0;
-                navigation_reader_band(session, &band_top, &band_bottom);
-                size_t wanted = 0;
-                for (size_t i = 0; i < refresh_count; i++)
-                    if (navigation_image_wants_room(
-                            session, refresh[i], band_top, band_bottom,
-                            NULL, 0))
-                        wanted++;
-                navigation_make_image_room(session, wanted);
-            }
-            /* Many of them cost as much as the additive traversal, and only it
-               can admit part of what a table near its bound cannot hold. A
-               full table can admit nothing, whichever walks to it. */
-            size_t room = session->page.images.count < IMAGE_TRACKED_NODE_LIMIT
-                ? IMAGE_TRACKED_NODE_LIMIT - session->page.images.count : 0;
-            if (missing_count > NAVIGATION_IMAGE_DIRECT_REFRESH_LIMIT
-                || missing_count > room) {
-                scan_for_additions = scan_for_additions || room != 0;
-                journal_scan_only = false;
-                size_t kept = 0;
-                for (size_t i = 0; i < refresh_count; i++)
-                    if (images_find_node(&session->page.images, refresh[i]) != NULL)
-                        refresh[kept++] = refresh[i];
-                refresh_count = kept;
-            }
-            if (!refresh_bounded_out) {
-                /* A replacement can reuse the image-table slot, so comparing
-                   DrawCommands alone can mistake changed pixels in the same
-                   rectangle (e.g. an inline path edit) for unchanged paint.
-                   Do not read the incumbent commands' borrowed image
-                   pointers after the resource table is replaced. */
-                for (size_t i = 0; i < refresh_count; i++)
-                    candidates.pixels[i] = (uintptr_t)
-                        image_resource_backing_identity(images_find_node(
-                            &session->page.images, refresh[i]));
-                images_loaded =
-                    refresh_count == 0
-                    || images_refresh_external_nodes_reusing_layout_styles(
-                    &session->page.document, &session->page.stylesheet,
-                    &session->page.images, refresh, refresh_count,
-                    session->budget,
-                    session->page.resource_base_url, document_url,
-                    session->page.referrer_policy,
-                    session->maximum_images, session->maximum_image_bytes,
-                    session->maximum_image_file_bytes,
-                    session->maximum_decoded_image_bytes,
-                    session->resource_timeout_ms,
-                    session->page.resource_scheduler,
-                    session->browser_session, session->page.layout_reuse,
-                    session->fonts, session->viewport.css_width);
-                for (size_t i = 0; images_loaded && i < refresh_count; i++) {
-                    const ImageResource *next =
-                        images_find_node(&session->page.images, refresh[i]);
-                    if (candidates.pixels[i] ==
-                        (uintptr_t) image_resource_backing_identity(next))
-                        continue;
-                    const LayoutNodeBox *box = layout_box_for_node(
-                        &session->page.layout, refresh[i]);
-                    if (box != NULL)
-                        navigation_damage_add_rect(&image_damage[0], &image_damage[1],
-                            &image_damage[2], &image_damage[3],
-                            box->x, box->y, box->width, box->height);
-                }
-                refresh_touched = refresh_count != 0;
-            }
-        }
-        lxb_dom_node_t *scan_roots[NAVIGATION_IMAGE_SCAN_ROOT_LIMIT];
-        size_t scan_root_count = images_loaded && scan_for_additions
-            && journal_scan_only
-            ? navigation_image_scan_roots(&mutations, scan_roots) : SIZE_MAX;
-        for (size_t h = 0; appended_images && scan_root_count != SIZE_MAX
-             && h < appended_scope.count; h++) {
-            if (!navigation_image_scan_root_add(scan_roots, &scan_root_count,
-                                                appended_scope.hosts[h]))
-                scan_root_count = SIZE_MAX;
-        }
-        if (images_loaded && scan_for_additions)
-            navigation_make_image_room(session,
-                navigation_untracked_image_elements(
-                    session, scan_roots, scan_root_count));
-        /* A full table can admit nothing, whichever walks to it. */
-        if (session->page.images.count >= IMAGE_TRACKED_NODE_LIMIT) {
-            scan_for_additions = false;
-            scan_root_count = SIZE_MAX;
-        }
-        if (appended_images && scan_root_count != SIZE_MAX)
-            session->performance.style_append_scoped_image_scans++;
-        size_t image_scan_start = session->page.images.count;
-        if (scan_root_count != SIZE_MAX) {
-            navigation_ensure_layout_reuse(session);
-            lxb_dom_node_t *deferred[NAVIGATION_VISIBLE_IMAGE_PRIORITY_LIMIT];
-            size_t deferred_count = navigation_live_deferred_nodes(&session->page, deferred);
-            images_loaded = images_load_external_within_subtrees(
-                &session->page.document, &session->page.stylesheet,
-                &session->page.images, scan_roots, scan_root_count,
-                session->budget,
-                session->page.resource_base_url, document_url,
-                session->page.referrer_policy,
-                session->maximum_images, session->maximum_image_bytes,
-                session->maximum_image_file_bytes,
-                session->maximum_decoded_image_bytes,
-                session->resource_timeout_ms,
-                session->page.resource_scheduler,
-                session->browser_session, session->page.layout_reuse,
-                session->fonts, session->viewport.css_width, deferred, deferred_count);
-        } else if (images_loaded && scan_for_additions) {
-            navigation_ensure_layout_reuse(session);
-            lxb_dom_node_t *deferred[NAVIGATION_VISIBLE_IMAGE_PRIORITY_LIMIT];
-            size_t deferred_count = navigation_live_deferred_nodes(&session->page, deferred);
-            images_loaded = images_load_external_reusing_layout_styles_excluding(
-                &session->page.document, &session->page.stylesheet,
-                &session->page.images, session->budget,
-                session->page.resource_base_url, document_url,
-                session->page.referrer_policy,
-                session->maximum_images, session->maximum_image_bytes,
-                session->maximum_image_file_bytes,
-                session->maximum_decoded_image_bytes,
-                session->resource_timeout_ms,
-                session->page.resource_scheduler,
-                session->browser_session, session->page.layout_reuse,
-                session->fonts, session->viewport.css_width, deferred, deferred_count);
-        }
-        size_t free = budget_remaining(session->budget);
-        const size_t reserve = LAYOUT_REUSE_STYLE_WORKING_BYTES
-            + LAYOUT_REUSE_STYLE_RESERVE_BYTES;
-        if (images_loaded && session->page.layout_reuse != NULL
-            && free < reserve)
-            (void) images_reclaim_rebuildable_rasters(&session->page.images,
-                session->browser_session, reserve - free, image_scan_start);
-        plan.image_table_unchanged = images_loaded && !refresh_touched
-            && session->page.images.items == images_items_before
-            && session->page.images.count == images_count_before
-            && images_layout_fingerprint(&session->page.images)
-                   == images_fp_before;
-        /* What the refresh and the scan put in the table is the page's: a
-           deferred job still waiting must not roll it back if it fails or
-           is given up later. */
-        images_priority_load_commit_progress(session->page.deferred_image_job);
-        session->images = &session->page.images;
-        layout_reuse_cache_update_images(
-            session->page.layout_reuse, session->images);
-        session->performance.mutation_image_resource_scans++;
-        if (!images_loaded && !plan.image_rebuild) plan.full_rebuild = true;
-        if (plan.image_rebuild && !navigation_rebuild_images(session)) {
-            plan.full_rebuild = true;
-        }
+        NavigationImagePass result = navigation_execute_image_pass(
+            session, &plan, &mutations, entry,
+            appended_images ? &appended_scope : NULL, image_damage);
+        if (!navigation_plan_after_images(&plan, result))
+            return navigation_relayout_failed(session, true);
+    }
+    if (!plan.full_rebuild && plan.image_rebuild && session->external_resources_enabled
+        && !navigation_rebuild_images(session)) {
+        /* The table is gone; the full rebuild reloads it with everything. */
+        plan.full_rebuild = true;
     }
 #if NAVIGATION_RELAYOUT_PHASE_LOG
     uint64_t images_done = navigation_now_us();
@@ -3414,9 +3680,16 @@ static bool navigation_relayout_body(NavigationSession *session,
         .build_instance = navigation_relayout_cache_instance(session),
 #endif
     };
+    WebFontSet *web_fonts = stylesheet_owned_web_font_set(&session->page.stylesheet);
+    if (web_font_set_holds_faces(web_fonts))
+        session->page.web_font_publication_pending = true;
     bool font_publication = session->page.web_font_publication_pending;
-    if (font_publication)
+    uint64_t shown_faces = 0;
+    if (font_publication) {
+        shown_faces = web_font_set_shown_faces(web_fonts);
+        web_font_set_show_faces(web_fonts, UINT64_MAX);
         layout_reuse_cache_begin_font_publication(session->page.layout_reuse);
+    }
     bool ok = !plan.full_rebuild
         ? navigation_relayout_incremental(session, &plan, &pass)
         : navigation_relayout_full(session, &plan, &pass,
@@ -3424,6 +3697,11 @@ static bool navigation_relayout_body(NavigationSession *session,
     if (font_publication) {
         layout_reuse_cache_end_font_publication(session->page.layout_reuse);
         if (ok) session->performance.background_font_relayouts++;
+        /* The incumbent keeps the faces it was measured with. */
+        else if (session->page.loaded)
+            web_font_set_show_faces(
+                stylesheet_owned_web_font_set(&session->page.stylesheet),
+                shown_faces);
     }
     return ok;
 }
@@ -3480,15 +3758,8 @@ static bool navigation_relayout_retaining_incumbent(
            sizeof(session->painted_canvas_damage));
     navigation_measure_damage(session, &session->page.layout, &next, NULL);
     layout_destroy(&session->page.layout);
-    session->page.layout = next;
-    session->incremental_relayouts++;
-    session->performance.fast_relayouts++;
-    uint64_t elapsed = navigation_record_layout_slices(
-        session, started, &next);
-    session->performance.layout_us += elapsed;
-    session->performance.relayout_us += elapsed;
     if (fingerprint_valid) session->resource_fingerprint = fingerprint;
-    navigation_attach_layout(session);
+    adopt_fast_layout(session, &next, started, false);
     navigation_clamp_scroll_to_layout(session);
     return true;
 }
@@ -3549,47 +3820,92 @@ int navigation_scroll_for_text_anchor(
     return fallback;
 }
 
+typedef struct {
+    char *user_css;
+    size_t user_css_length;
+    Stylesheet stylesheet;
+    StylesheetDocumentResources resources;
+    ExternalStylesheetStats external;
+    LayoutDocument layout;
+    LayoutReuseCache *layout_reuse;
+    ViewportContext viewport;
+    unsigned page_zoom_percent;
+    bool layout_provisional;
+    bool style_rebuild_required;
+    bool basic_presentation;
+} NavigationPresentation;
+
 struct NavigationUserCssTransaction {
     NavigationSession *session;
-    char *previous_user_css;
-    size_t previous_user_css_length;
-    Stylesheet previous_stylesheet;
-    StylesheetDocumentResources previous_resources;
-    ExternalStylesheetStats previous_external;
-    LayoutDocument previous_layout;
-    LayoutReuseCache *previous_layout_reuse;
-    ViewportContext previous_viewport;
-    unsigned previous_page_zoom_percent;
-    size_t previous_incremental_relayouts;
+    NavigationPresentation previous;
     int anchored_scroll;
-    bool previous_layout_provisional;
     bool history_band;
-    int previous_damage_left;
-    int previous_damage_top;
-    int previous_damage_right;
-    int previous_damage_bottom;
-    bool previous_style_rebuild_required;
-    bool previous_damage_valid;
-    bool previous_basic_presentation;
     bool previous_scripted;
     bool retains_author_resources;
-    bool active;
 };
 
-static void navigation_user_css_transaction_release(
-    NavigationSession *session, NavigationUserCssTransaction *transaction,
-    bool destroy_previous)
+static void presentation_destroy(Budget *budget, NavigationPresentation *state)
 {
-    if (session == NULL || transaction == NULL) return;
-    if (destroy_previous) {
-        layout_destroy(&transaction->previous_layout);
-        stylesheet_destroy(&transaction->previous_stylesheet);
-        stylesheet_document_resources_destroy(
-            &transaction->previous_resources);
-        layout_reuse_cache_destroy(transaction->previous_layout_reuse);
-        budget_free(session->budget, transaction->previous_user_css);
+    layout_destroy(&state->layout);
+    stylesheet_destroy(&state->stylesheet);
+    stylesheet_document_resources_destroy(&state->resources);
+    layout_reuse_cache_destroy(state->layout_reuse);
+    budget_free(budget, state->user_css);
+}
+
+/* Move directly into the existing transaction. Basic borrows the author
+   resource ledger in place; it never owns a second copy. */
+static void presentation_park(NavigationSession *session,
+                              NavigationUserCssTransaction *transaction)
+{
+    NavigationPresentation *old = &transaction->previous;
+    NavigationPage *page = &session->page;
+    old->user_css = session->user_css;
+    old->user_css_length = session->user_css_length;
+    old->stylesheet = page->stylesheet;
+    if (!transaction->retains_author_resources) {
+        old->resources = page->stylesheet_resources;
+        old->external = page->external_stylesheets;
     }
-    transaction->active = false;
+    old->layout = page->layout;
+    old->layout_reuse = page->layout_reuse;
+    old->viewport = session->viewport;
+    old->page_zoom_percent = session->page_zoom_percent;
+    old->layout_provisional = page->layout_provisional;
+    old->basic_presentation = page->basic_presentation;
+    old->style_rebuild_required = session->style_rebuild_required;
+    /* The parked sheet is unreachable by reclaim. Rebuild its optional
+       inline memo on demand if the shell refuses this candidate. */
+    (void) stylesheet_drop_inline_scans(&old->stylesheet);
+}
+
+/* Consume either a newly built candidate or the parked incumbent.
+   The caller discards the moved-from record without running its destructor. */
+static void presentation_install(NavigationSession *session,
+                                 const NavigationPresentation *state,
+                                 bool retain_resources)
+{
+    NavigationPage *page = &session->page;
+    session->user_css = state->user_css;
+    session->user_css_length = state->user_css_length;
+    page->stylesheet = state->stylesheet;
+    if (!retain_resources) {
+        page->stylesheet_resources = state->resources;
+        page->external_stylesheets = state->external;
+    }
+    page->layout = state->layout;
+    page->layout_reuse = state->layout_reuse;
+    session->viewport = state->viewport;
+    session->page_zoom_percent = state->page_zoom_percent;
+    page->layout_provisional = state->layout_provisional;
+    page->basic_presentation = state->basic_presentation;
+    session->style_rebuild_required = state->style_rebuild_required;
+}
+
+static void presentation_finish(NavigationSession *session,
+                                NavigationUserCssTransaction *transaction)
+{
+    session->presentation_pending = false;
     budget_free(session->budget, transaction);
 }
 
@@ -3601,7 +3917,8 @@ static NavigationUserCssTransaction *navigation_apply_presentation_css_begin(
     unsigned zoom_percent, NavigationPresentationMode mode)
 {
     bool basic = mode != NAVIGATION_PRESENTATION_AUTHOR;
-    if (session == NULL || session->budget == NULL || !session->page.loaded
+    if (session == NULL || session->budget == NULL || session->presentation_pending
+        || !session->page.loaded
         || (css == NULL && length != 0) || length > 128u * 1024u)
         return NULL;
     const ViewportContext *next_viewport =
@@ -3613,68 +3930,67 @@ static NavigationUserCssTransaction *navigation_apply_presentation_css_begin(
     NavigationUserCssTransaction *transaction = budget_calloc_category(
         session->budget, BUDGET_CATEGORY_STYLE, 1u, sizeof(*transaction));
     if (transaction == NULL) return NULL;
+    session->presentation_pending = true;
     transaction->session = session;
     transaction->retains_author_resources = basic;
-    char *copy = NULL;
+    NavigationPresentation next = {
+        .user_css_length = length, .viewport = *next_viewport,
+        .page_zoom_percent = zoom_percent, .basic_presentation = basic
+    };
     if (length != 0) {
-        copy = budget_malloc(session->budget, length + 1u);
-        if (copy == NULL) {
-            navigation_user_css_transaction_release(
-                session, transaction, false);
+        next.user_css = budget_malloc(session->budget, length + 1u);
+        if (next.user_css == NULL) {
+            presentation_finish(session, transaction);
             return NULL;
         }
-        memcpy(copy, css, length);
-        copy[length] = '\0';
+        memcpy(next.user_css, css, length);
+        next.user_css[length] = '\0';
     }
 
-    Stylesheet next_sheet = {0};
-    StylesheetDocumentResources next_resources = {0};
-    ExternalStylesheetStats next_external = {0};
-    LayoutDocument next_layout = {0};
     /* Changing presentation is not a new navigation. Keep validated response
        bytes and redirect/referrer provenance even after the HTTP cache evicts
        them, without mutating the incumbent ledger needed by rollback. */
     bool okay = basic || !session->external_resources_enabled
         || stylesheet_document_resources_copy_for_rebuild(
-               &next_resources, &session->page.stylesheet_resources);
+               &next.resources, &session->page.stylesheet_resources);
     if (okay) okay = basic || session->external_resources_enabled
         ? stylesheet_build_context_deferred(
-              &next_sheet, session->budget, &session->page.document,
+              &next.stylesheet, session->budget, &session->page.document,
               next_viewport)
         : stylesheet_build_context(
-              &next_sheet, session->budget, &session->page.document,
+              &next.stylesheet, session->budget, &session->page.document,
               next_viewport);
     const char *document_url = session->page.document_url[0] == '\0'
         ? NULL : session->page.document_url;
     /* Basic displays a native semantic projection, not the author tree.
        Keep the raw response ledger for leaving Basic, but don't parse any
        of it simply to lay out the projection. */
-    if (basic) next_sheet.document_rules_deferred = false;
+    if (basic) next.stylesheet.document_rules_deferred = false;
     if (okay && !basic && session->external_resources_enabled) {
         okay = document_url != NULL
             && stylesheets_load_external_tracked_with_context(
-                &session->page.document, &next_sheet, session->budget,
+                &session->page.document, &next.stylesheet, session->budget,
                 session->page.resource_base_url, document_url,
                 session->page.referrer_policy, session->maximum_stylesheets,
                 session->maximum_stylesheet_bytes,
                 session->maximum_stylesheet_file_bytes,
                 session->resource_timeout_ms,
                 session->page.resource_scheduler,
-                session->browser_session, &next_resources, &next_external);
+                session->browser_session, &next.resources, &next.external);
         if (okay && !allow_author_fallback) {
             /* Optional re-sampling must not trade existing author styling
                for a pressure-skipped response in the replacement sheet. */
             bool media_change = viewport != NULL
-                && (next_external.skipped_media != 0u
-                    || next_external.imports_skipped_conditions != 0u)
-                && next_external.skipped_limit == 0u
-                && next_external.skipped_pressure == 0u
-                && next_external.failed == 0u
-                && !next_external.deadline_exceeded;
+                && (next.external.skipped_media != 0u
+                    || next.external.imports_skipped_conditions != 0u)
+                && next.external.skipped_limit == 0u
+                && next.external.skipped_pressure == 0u
+                && next.external.failed == 0u
+                && !next.external.deadline_exceeded;
             for (size_t i = 0; i < session->page.stylesheet_resources.count; i++) {
                 if (session->page.stylesheet_resources.items[i].rules_applied
-                    && (i >= next_resources.count
-                        || !next_resources.items[i].rules_applied)
+                    && (i >= next.resources.count
+                        || !next.resources.items[i].rules_applied)
                     && !media_change) {
                     okay = false;
                     break;
@@ -3687,20 +4003,20 @@ static NavigationUserCssTransaction *navigation_apply_presentation_css_begin(
                original navigation (or has since fallen out of cache). Match
                commit-time degradation instead of making the toggle depend
                on re-fetching every author sheet. */
-            stylesheet_document_resources_destroy(&next_resources);
-            memset(&next_resources, 0, sizeof(next_resources));
-            memset(&next_external, 0, sizeof(next_external));
+            stylesheet_document_resources_destroy(&next.resources);
+            memset(&next.resources, 0, sizeof(next.resources));
+            memset(&next.external, 0, sizeof(next.external));
             okay = navigation_build_usable_stylesheet_fallback(
-                &next_sheet, session->budget, &session->page.document,
+                &next.stylesheet, session->budget, &session->page.document,
                 next_viewport);
             if (okay) session->performance.stylesheet_pressure_fallbacks++;
         }
     }
     if (okay && length != 0)
-        okay = stylesheet_add_user_css(&next_sheet, copy, length);
+        okay = stylesheet_add_user_css(&next.stylesheet, next.user_css, length);
     if (okay && session->web_fonts_enabled
         && session->web_font_mode != WEB_FONTS_OFF)
-        stylesheet_share_unchanged_web_fonts(&next_sheet,
+        stylesheet_share_unchanged_web_fonts(&next.stylesheet,
             session->page.stylesheet.web_fonts, session->maximum_font_face_backend_bytes);
     uint64_t started = navigation_now_us();
     const NavigationEntry *entry = navigation_current(session);
@@ -3720,37 +4036,33 @@ static NavigationUserCssTransaction *navigation_apply_presentation_css_begin(
         int64_t reach = old_scroll + (history_band ? 3 : 6) * (int64_t) screen;
         bool truncated = false;
         built = reach < INT_MAX && layout_build_context_preview(
-            &next_layout, session->budget, &session->page.document,
-            &next_sheet, session->fonts, session->images,
+            &next.layout, session->budget, &session->page.document,
+            &next.stylesheet, session->fonts, session->images,
             next_viewport, NULL, (int) reach, &truncated);
         int64_t visible_end = old_scroll + (history_band ? 2 : 5) * (int64_t) screen;
-        if (built && truncated && next_layout.height >= visible_end
-            && (!next_layout.preview_moved
-                || next_layout.preview_moved_top >= visible_end)) {
+        if (built && truncated && next.layout.height >= visible_end
+            && (!next.layout.preview_moved
+                || next.layout.preview_moved_top >= visible_end)) {
             /* Do not offer a scroll range containing only placeholders. */
-            next_layout.content_limit_y = next_layout.height;
+            next.layout.content_limit_y = next.layout.height;
         } else if (!built || truncated) {
             /* Never publish a band whose cut could move the reading screen.
                An unavailable band is optional, but cancellation is final. */
-            okay = !next_layout.performance.cancelled;
-            layout_destroy(&next_layout);
-            memset(&next_layout, 0, sizeof(next_layout));
+            okay = !next.layout.performance.cancelled;
+            layout_destroy(&next.layout);
+            memset(&next.layout, 0, sizeof(next.layout));
             built = false;
         }
     }
     if (okay && !built) {
         okay = layout_build_context_reuse(
-            &next_layout, session->budget, &session->page.document,
-            &next_sheet, session->fonts, session->images,
+            &next.layout, session->budget, &session->page.document,
+            &next.stylesheet, session->fonts, session->images,
             next_viewport, NULL);
     }
     if (!okay) {
-        layout_destroy(&next_layout);
-        stylesheet_destroy(&next_sheet);
-        stylesheet_document_resources_destroy(&next_resources);
-        budget_free(session->budget, copy);
-        navigation_user_css_transaction_release(
-            session, transaction, false);
+        presentation_destroy(session->budget, &next);
+        presentation_finish(session, transaction);
         return NULL;
     }
 
@@ -3774,63 +4086,17 @@ static NavigationUserCssTransaction *navigation_apply_presentation_css_begin(
     }
     if (basic == session->page.basic_presentation
         && session->page.layout.scroll_generation != 0)
-        layout_transfer_scroll_state(&session->page.layout, &next_layout);
+        layout_transfer_scroll_state(&session->page.layout, &next.layout);
     int anchored_scroll = navigation_scroll_for_text_anchor(
-        &next_layout, anchor, viewport_offset, fallback_scroll);
-    int old_height = session->page.layout.height;
-    transaction->previous_user_css = session->user_css;
-    transaction->previous_user_css_length = session->user_css_length;
-    transaction->previous_stylesheet = session->page.stylesheet;
-    /* The incumbent sheet resolves nothing while the transaction is open,
-       and the reclaim hook cannot reach it here: free its style-attribute
-       memo now (a rollback rebuilds it on first use). */
-    (void) stylesheet_drop_inline_scans(&transaction->previous_stylesheet);
-    if (!basic) {
-        transaction->previous_resources = session->page.stylesheet_resources;
-        transaction->previous_external = session->page.external_stylesheets;
-        session->page.stylesheet_resources = next_resources;
-        session->page.external_stylesheets = next_external;
-    }
-    transaction->previous_layout = session->page.layout;
-    transaction->previous_layout_reuse = session->page.layout_reuse;
-    transaction->previous_viewport = session->viewport;
-    transaction->previous_page_zoom_percent = session->page_zoom_percent;
-    transaction->previous_incremental_relayouts =
-        session->incremental_relayouts;
-    transaction->previous_layout_provisional = session->page.layout_provisional;
+        &next.layout, anchor, viewport_offset, fallback_scroll);
     transaction->history_band = history_band;
-    transaction->previous_basic_presentation = session->page.basic_presentation;
     transaction->previous_scripted = session->page.runtime != NULL;
     transaction->anchored_scroll = anchored_scroll;
-    transaction->previous_style_rebuild_required =
-        session->style_rebuild_required;
-    transaction->previous_damage_valid = session->relayout_damage_valid;
-    transaction->previous_damage_left = session->relayout_damage_left;
-    transaction->previous_damage_top = session->relayout_damage_top;
-    transaction->previous_damage_right = session->relayout_damage_right;
-    transaction->previous_damage_bottom = session->relayout_damage_bottom;
-    transaction->active = true;
-    session->page.layout_reuse = NULL;
-    session->page.layout = next_layout;
-    session->page.basic_presentation = basic;
-    /* The shell and band check inspect candidate geometry only. Do not
-       attach it to the realm, enqueue observers, reset outstanding work
-       or reflect scroll/viewport to author setters before shell admission. */
-    session->page.layout_provisional = next_layout.content_limit_y != 0;
-    session->page.stylesheet = next_sheet;
-    session->user_css = copy;
-    session->user_css_length = length;
-    if (viewport != NULL) session->viewport = *viewport;
-    session->page_zoom_percent = zoom_percent;
-    session->style_rebuild_required = false;
-    session->relayout_damage_valid = true;
-    session->relayout_damage_left = 0;
-    session->relayout_damage_top = 0;
-    session->relayout_damage_right = session->viewport.css_width;
-    session->relayout_damage_bottom = old_height > next_layout.height
-        ? old_height : next_layout.height;
-    session->incremental_relayouts++;
-    session->performance.full_relayouts++;
+    next.layout_provisional = next.layout.content_limit_y != 0;
+    /* Keep candidate geometry private to the shell until commit: no script
+       attachment, observer notification, publication or scroll change. */
+    presentation_park(session, transaction);
+    presentation_install(session, &next, transaction->retains_author_resources);
     session->performance.relayout_us += navigation_record_layout_slices(
         session, started, &session->page.layout);
     return transaction;
@@ -3930,8 +4196,17 @@ bool navigation_presentation_unchanged(const NavigationSession *session,
 void navigation_apply_user_css_commit(
     NavigationSession *session, NavigationUserCssTransaction *transaction)
 {
-    if (session == NULL || transaction == NULL || !transaction->active
+    navigation_commit_presentation(session, transaction, NULL, NULL);
+}
+
+void navigation_commit_presentation(NavigationSession *session,
+                                    NavigationUserCssTransaction *transaction,
+                                    void (*adopt_shell)(void *), void *opaque)
+{
+    if (session == NULL || transaction == NULL || !session->presentation_pending
         || transaction->session != session) return;
+    publish_full_layout(session, transaction->previous.layout.height);
+    if (adopt_shell) adopt_shell(opaque);
     session->page.layout_completion_retry_us = 0;
     session->page.layout_completion_failures = 0;
     if (session->page.runtime != NULL)
@@ -3946,7 +4221,7 @@ void navigation_apply_user_css_commit(
                 navigation_now_us() + UINT64_C(300000);
     }
     const ViewportContext *viewport = &session->viewport;
-    if (!navigation_viewport_scale_equal(viewport, &transaction->previous_viewport)) {
+    if (!navigation_viewport_scale_equal(viewport, &transaction->previous.viewport)) {
         script_runtime_set_viewport(session->page.runtime, viewport->css_width,
             viewport->css_height, viewport->device_width, viewport->device_height);
         script_runtime_notify_viewport_changed(session->page.runtime);
@@ -3955,7 +4230,7 @@ void navigation_apply_user_css_commit(
     (void) navigation_set_scroll(session, transaction->anchored_scroll > maximum
         ? maximum : transaction->anchored_scroll);
     if (session->page.basic_presentation
-        && !transaction->previous_basic_presentation) {
+        && !transaction->previous.basic_presentation) {
         /* The old author sheet is discarded by a successful Basic switch.
            Lend it to the existing single-entry cache instead, so a later
            Back can reuse it only after checking the fresh source inputs. */
@@ -3963,56 +4238,26 @@ void navigation_apply_user_css_commit(
            must not make a formerly scripted sheet eligible for reuse. */
         if (!transaction->previous_scripted && session->page.runtime == NULL)
             navigation_compiled_stylesheet_cache_store_sheet(
-                session, &session->page, &transaction->previous_stylesheet);
+                session, &session->page, &transaction->previous.stylesheet);
         session->page.compiled_stylesheet_cacheable = false;
         session->page.compiled_stylesheet_head_valid = false;
     }
-    navigation_user_css_transaction_release(session, transaction, true);
+    presentation_destroy(session->budget, &transaction->previous);
+    presentation_finish(session, transaction);
 }
 
 bool navigation_apply_user_css_rollback(
     NavigationSession *session, NavigationUserCssTransaction *transaction)
 {
-    if (session == NULL || transaction == NULL || !transaction->active
+    if (session == NULL || transaction == NULL || !session->presentation_pending
         || transaction->session != session) return false;
     layout_destroy(&session->page.layout);
     stylesheet_destroy(&session->page.stylesheet);
-    if (!transaction->retains_author_resources) {
+    if (!transaction->retains_author_resources)
         stylesheet_document_resources_destroy(&session->page.stylesheet_resources);
-        session->page.stylesheet_resources = transaction->previous_resources;
-        session->page.external_stylesheets = transaction->previous_external;
-    }
     layout_reuse_cache_destroy(session->page.layout_reuse);
     budget_free(session->budget, session->user_css);
-    session->user_css = transaction->previous_user_css;
-    session->user_css_length = transaction->previous_user_css_length;
-    session->page_zoom_percent = transaction->previous_page_zoom_percent;
-    session->viewport = transaction->previous_viewport;
-    session->page.stylesheet = transaction->previous_stylesheet;
-    session->page.layout = transaction->previous_layout;
-    session->page.basic_presentation = transaction->previous_basic_presentation;
-    session->page.layout_reuse = transaction->previous_layout_reuse;
-    session->incremental_relayouts =
-        transaction->previous_incremental_relayouts;
-    session->style_rebuild_required =
-        transaction->previous_style_rebuild_required;
-    session->relayout_damage_valid = transaction->previous_damage_valid;
-    session->relayout_damage_left = transaction->previous_damage_left;
-    session->relayout_damage_top = transaction->previous_damage_top;
-    session->relayout_damage_right = transaction->previous_damage_right;
-    session->relayout_damage_bottom = transaction->previous_damage_bottom;
-    session->page.layout_provisional = transaction->previous_layout_provisional;
-    transaction->previous_user_css = NULL;
-    transaction->previous_user_css_length = 0;
-    memset(&transaction->previous_stylesheet, 0,
-           sizeof(transaction->previous_stylesheet));
-    memset(&transaction->previous_resources, 0,
-           sizeof(transaction->previous_resources));
-    memset(&transaction->previous_external, 0,
-           sizeof(transaction->previous_external));
-    memset(&transaction->previous_layout, 0,
-           sizeof(transaction->previous_layout));
-    transaction->previous_layout_reuse = NULL;
-    navigation_user_css_transaction_release(session, transaction, false);
+    presentation_install(session, &transaction->previous, transaction->retains_author_resources);
+    presentation_finish(session, transaction);
     return true;
 }

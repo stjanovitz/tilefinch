@@ -13,9 +13,9 @@ int test_deferred_startup_journey(void)
     config.resources.web_fonts_enabled = false;
     config.resources.maximum_images = 12;
     char error[256] = {0};
-    for (unsigned mutation = 0; mutation < 8; mutation++) {
+    for (unsigned mutation = 0; mutation < 9; mutation++) {
         BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
-        CHECK(engine != NULL && fetch_trace_replay_begin(mutation == 7
+        CHECK(engine != NULL && fetch_trace_replay_begin(mutation >= 7
             ? TILEFINCH_TEST_SOURCE_DIR "/tests/fixtures/http-interactive-image-failure"
             : mutation >= 4
             ? TILEFINCH_TEST_SOURCE_DIR "/tests/fixtures/http-interactive-image-order"
@@ -64,7 +64,14 @@ int test_deferred_startup_journey(void)
                 "clearInterval(startupTimer)", "<startup-idle-finished>",
                 &nav->page.script_result));
         }
-        if (mutation == 7) {
+        if (mutation >= 7) {
+            CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
+                mutation == 7
+                    ? "globalThis.pocSummary='none';hero.onerror=()=>pocSummary='error'"
+                    /* No picture arrives to publish the failure with. */
+                    : "globalThis.pocSummary='none';hero.onerror=()=>pocSummary='error';"
+                      "tail.remove();last.remove()",
+                "<failed-image>", &nav->page.script_result));
             for (unsigned pump = 0; nav->page.image_continuation_pending && pump < 512; pump++) {
                 bool changed = false;
                 (void) browser_engine_run_deferred_image_work(engine, &changed);
@@ -73,9 +80,13 @@ int test_deferred_startup_journey(void)
             }
             CHECK(!nav->page.image_continuation_pending
                 && !image_resource_available(images_find_node(&nav->page.images, hero))
-                && image_resource_available(images_find_node(&nav->page.images, tail))
+                && (mutation == 8 || image_resource_available(
+                        images_find_node(&nav->page.images, tail)))
                 && nav->performance.background_image_failures > 0
                 && browser_engine_last_error(engine)[0] == '\0');
+            for (unsigned turn = 0; turn < 3; turn++)
+                CHECK(browser_engine_advance_runtime(engine, 0, 4, NULL));
+            CHECK(strcmp(nav->page.script_result.summary, "error") == 0);
             goto teardown;
         }
         if (mutation >= 5) {
@@ -227,7 +238,7 @@ int test_retired_realm_keeps_image_queue(void)
     config.resources.web_fonts_enabled = false;
     config.resources.maximum_images = 12;
     char error[256] = {0};
-    for (unsigned variant = 0; variant < 2; variant++) {
+    for (unsigned variant = 0; variant < 3; variant++) {
         BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
         CHECK(engine != NULL && fetch_trace_replay_begin(
             TILEFINCH_TEST_SOURCE_DIR "/tests/fixtures/http-interactive-images",
@@ -251,10 +262,20 @@ int test_retired_realm_keeps_image_queue(void)
         }
         lxb_dom_node_t *hero = test_reader_find_id(root, "hero");
         lxb_dom_node_t *tail = test_reader_find_id(root, "tail");
+        if (variant == 2) {
+            /* After the page loses script, the next screen should have its
+               photo ready but the distant page tail must still wait. */
+            CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
+                "tail.loading='lazy';last.loading='lazy';"
+                "tail.style='position:absolute;top:130vh';"
+                "last.style='position:absolute;top:400vh'",
+                "<retired-lazy>", &nav->page.script_result));
+            CHECK(navigation_relayout(nav));
+        }
         /* The relayout after a rewrite may already have found the new hero;
            the untouched tail waits in the queue either way. */
         CHECK(hero != NULL && tail != NULL
-            && (variant == 1
+            && (variant != 0
                 || images_find_node(&nav->page.images, hero) == NULL)
             && images_find_node(&nav->page.images, tail) == NULL);
         size_t attempted = nav->page.images.stats.attempted;
@@ -266,6 +287,8 @@ int test_retired_realm_keeps_image_queue(void)
             (void) browser_engine_run_deferred_image_work(engine, &changed);
             CHECK(nav->page.loaded);
         }
+        if (variant == 2) CHECK(images_find_node(&nav->page.images,
+            test_reader_find_id(root, "last")) == NULL);
         if (!image_resource_available(images_find_node(&nav->page.images, hero))
             || !image_resource_available(images_find_node(&nav->page.images, tail)))
             fprintf(stderr, "retired realm images variant=%u pending=%d "
@@ -791,9 +814,8 @@ int test_script_free_browsing_journey(void)
 }
 
 /* chatgpt.com's composer is a <label> whose click handler focuses the
-   prompt textarea from script. Controller focus stayed on the pressed
-   control, so the PSP frontend's keyboard never opened; it now adopts the
-   script-focused control after an activation. */
+   prompt textarea from script. The focus follows it there, and the frontend
+   still learns that it moved, to open its keyboard. */
 int test_script_focus_adoption(void)
 {
     BrowserDeviceProfile profile;
@@ -820,9 +842,6 @@ int test_script_focus_adoption(void)
     CHECK(open != NULL && browser_engine_focus_node(engine, open));
     ControllerAction action = {0};
     CHECK(browser_engine_activate(engine, &action));
-    ControllerTextInputInfo before = {0};
-    CHECK(!browser_engine_text_input_info(engine, &before)
-        || !before.editable);
     CHECK(browser_engine_adopt_script_focus(engine));
     ControllerTextInputInfo after = {0};
     CHECK(browser_engine_text_input_info(engine, &after)
@@ -1061,7 +1080,9 @@ static int test_textarea_rows_geometry_on_clock(void)
         "<textarea id=three class=b rows=3></textarea>"
         "<textarea id=native class=b></textarea>"
         "<div><textarea id=inline rows=1></textarea></div>"
-        "<div id=ref class=r>typed</div>";
+        "<div id=ref class=r>typed</div>"
+        "<button id=veil style='position:fixed;inset:0;opacity:0;z-index:9;"
+        "pointer-events:none'></button>";
     char error[256] = {0};
     BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
     CHECK(engine != NULL);
@@ -1109,6 +1130,46 @@ static int test_textarea_rows_geometry_on_clock(void)
     CHECK(plain_text_y != INT32_MIN && ref_text_y != INT32_MIN
           && plain_text_y - plain_top == ref_text_y - ref_top
           && plain_text_height == ref_text_height);
+    /* A press goes through a layer that takes no pointer events. */
+    lxb_dom_node_t *three = test_reader_find_id(
+        lxb_dom_interface_node(navigation->page.document.html), "three");
+    CHECK(browser_engine_focus_at(engine,
+              viewport_css_to_device(&layout->viewport, 20),
+              viewport_css_to_device(&layout->viewport, 80))
+          && controller_focused_node(browser_engine_controller(engine)) == three);
+    /* Typing past the last row keeps the caret's line in view. */
+    static const char lines[] = "one\ntwo\nthree\nfour\nfive";
+    CHECK(browser_engine_replace_text(engine, lines, sizeof(lines) - 1u));
+    CHECK(script_runtime_evaluate_diagnostic(navigation->page.runtime,
+        "globalThis.pocSummary=[three.clientHeight,three.scrollHeight,"
+        "three.scrollTop,getComputedStyle(three).whiteSpace].join()",
+        "<typed-lines>", &navigation->page.script_result));
+    CHECK(strcmp(navigation->page.script_result.summary,
+                 "72,120,48,pre-wrap") == 0);
+    /* So do the scroll containers around a field that holds all its lines. */
+    static const char composer[] =
+        "<!doctype html><style>body{margin:0;font:16px/20px sans-serif}"
+        ".view{height:40px;width:200px;overflow:auto}#field{display:block;"
+        "box-sizing:border-box;width:200px;height:100px;border:0;padding:0;"
+        "font:inherit}</style>"
+        "<div class=view id=outer><textarea id=field></textarea></div>"
+        "<div class=view id=rich><div id=edit contenteditable "
+        "style='white-space:pre-wrap'></div></div>";
+    CHECK(browser_engine_commit_html(engine, "https://composer.test/",
+                                     composer, sizeof(composer) - 1u, true));
+    navigation = browser_engine_navigation(engine);
+    static const char *const fields[] = {"field", "edit"};
+    for (size_t i = 0; i < 2; i++) {
+        CHECK(browser_engine_focus_node(engine, test_reader_find_id(
+                  lxb_dom_interface_node(navigation->page.document.html),
+                  fields[i]))
+              && browser_engine_replace_text(engine, lines,
+                                             sizeof(lines) - 1u));
+    }
+    CHECK(script_runtime_evaluate_diagnostic(navigation->page.runtime,
+        "globalThis.pocSummary=[outer.scrollTop,rich.scrollTop].join()",
+        "<composer>", &navigation->page.script_result));
+    CHECK(strcmp(navigation->page.script_result.summary, "60,60") == 0);
     browser_engine_destroy(engine);
     return 0;
 }
@@ -1946,7 +2007,7 @@ static int test_deferred_script_navigation_on_clock(void)
     CHECK(browser_engine_take_deferred_navigation(engine, &next) == BROWSER_DEFERRED_URL
         && strcmp(next.destination.url, "https://recover.test/again") == 0
         && !next.destination.record_history
-        && strcmp(navigation->pending_navigation_referer,
+        && strcmp(navigation->intent.initiator_url,
                   "https://recover.test/start") == 0);
     CHECK(browser_engine_take_deferred_navigation(engine, &next) == BROWSER_DEFERRED_REFRESH_OFFERED);
     CHECK(browser_engine_take_deferred_navigation(engine, &next) == BROWSER_DEFERRED_NONE);
@@ -1973,6 +2034,100 @@ static int test_deferred_script_navigation_on_clock(void)
     return 0;
 }
 
+/* history.go() into another document: the frontend gets the entry's address
+   and the load that follows moves the cursor. The page sees that the entry
+   exists, never where it leads. */
+static int test_deferred_script_traversal(void)
+{
+    BrowserDeviceProfile profile;
+    browser_device_profile_psp3000(&profile);
+    BrowserConfig config;
+    browser_config_init(&config, &profile);
+    config.memory_limit = 24u * MIB;
+    config.javascript.enabled = true;
+    config.javascript.document_scripts_enabled = true;
+    config.resources.enabled = false;
+    static const char first[] =
+        "<!doctype html><title>First</title><p>one</p><script>"
+        "history.replaceState({a:[1]},'');history.pushState('two','','?2')"
+        "</script>";
+    static const char second[] =
+        "<!doctype html><title>Second</title><p>two</p><script>"
+        "document.title=history.length+':'+history.state;"
+        "setTimeout(function(){history.go(9);history.back()},0)</script>";
+    char error[256] = {0};
+    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    CHECK(engine != NULL);
+    browser_engine_set_defer_script_navigation(engine, true);
+    CHECK(browser_engine_commit_html(engine, "https://one.test/a", first,
+                                     sizeof(first) - 1u, true));
+    CHECK(browser_engine_commit_html(engine, "https://two.test/b", second,
+                                     sizeof(second) - 1u, true));
+    NavigationSession *nav = browser_engine_navigation(engine);
+    CHECK(nav->history_count == 3 && nav->history_index == 2
+        && strcmp(nav->page.document.title, "3:null") == 0);
+    CHECK(nav->history[0].script_state != NULL
+        && nav->history[1].script_state != NULL
+        && strstr(nav->history[1].script_state, "two") != NULL
+        && nav->history[2].script_state == NULL);
+    for (unsigned tick = 0; tick < 4; tick++)
+        (void) browser_engine_advance_runtime(engine, 16u, 4u, NULL);
+    BrowserDeferredNavigation next;
+    CHECK(browser_engine_take_deferred_navigation(engine, &next)
+              == BROWSER_DEFERRED_URL
+        && !next.destination.record_history
+        && strcmp(next.destination.url, "https://one.test/a?2") == 0);
+    CHECK(browser_engine_begin_navigation_url(
+        engine, next.destination.url, 524288, 5000,
+        next.destination.record_history));
+    CHECK(nav->history_index == 1 && nav->history_count == 3
+        && nav->visit == SCRIPT_VISIT_TRAVERSE);
+    browser_engine_cancel_navigation(engine, "traversal cancelled");
+    CHECK(nav->history_index == 2);
+
+    /* Recreate the realm, first at the original address, then at a
+       different effective address as for a redirect. */
+    static const char restored[] =
+        "<!doctype html><title>Restored</title><p>restored</p><script>"
+        "globalThis.initial=history.state;"
+        "globalThis.initialBack=navigation.canGoBack</script>";
+    const NavigationEntry *entry;
+    CHECK(navigation_back(nav, &entry));
+    nav->next_visit = SCRIPT_VISIT_TRAVERSE;
+    CHECK(navigation_commit_html(nav, navigation_begin(nav), "https://one.test/a?2",
+        restored, sizeof(restored) - 1u, 480, NULL, NULL, false));
+    navigation_bind_history_document(nav);
+    CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
+        "if(initial!=='two')throw Error('missing state');"
+        "document.title=[initialBack,navigation.canGoBack,navigation.entries().length,"
+        "navigation.currentEntry.index].join(':');"
+        "navigation.back().finished.then(()=>{document.title+=':'+history.state.a[0]"
+        "+':'+navigation.canGoForward})",
+        "<restored-navigation>", &nav->page.script_result));
+    for (unsigned tick = 0; tick < 4; tick++)
+        (void) browser_engine_advance_runtime(engine, 16u, 4u, NULL);
+    CHECK(strcmp(nav->page.document.title, "true:true:2:1:1:true") == 0);
+    CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
+        "navigation.forward().finished.then(()=>{document.title=history.state})",
+        "<restored-forward>", &nav->page.script_result));
+    for (unsigned tick = 0; tick < 4; tick++)
+        (void) browser_engine_advance_runtime(engine, 16u, 4u, NULL);
+    CHECK(nav->history_index == 1 && strcmp(nav->page.document.title, "two") == 0);
+    for (unsigned visit = 0; visit < 2; visit++) {
+        nav->next_visit = visit ? SCRIPT_VISIT_RELOAD : SCRIPT_VISIT_TRAVERSE;
+        CHECK(navigation_commit_html(nav, navigation_begin(nav), "https://other.test/",
+            restored, sizeof(restored) - 1u, 480, NULL, NULL, false));
+        navigation_bind_history_document(nav);
+        CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
+            "document.title=String(initial)+':'+history.state+':'+initialBack",
+            "<redirected-state>", &nav->page.script_result));
+        CHECK(strcmp(nav->page.document.title, "null:null:false") == 0);
+    }
+    CHECK(nav->history[1].script_history_position == 0 && !nav->history[1].script_state);
+    browser_engine_destroy(engine);
+    return 0;
+}
+
 /* This test is about script-navigation deferral, not the script watchdog.
    A commit on a JavaScript-enabled engine creates the page realm under
    the 10 s script watchdog, which reads the platform monotonic clock. A
@@ -1986,6 +2141,7 @@ int test_deferred_script_navigation(void)
     TestCpuPacedClock clock;
     test_cpu_paced_clock_install(&clock);
     int failed = test_deferred_script_navigation_on_clock();
+    if (failed == 0) failed = test_deferred_script_traversal();
     tilefinch_platform_set_services(NULL);
     return failed;
 }

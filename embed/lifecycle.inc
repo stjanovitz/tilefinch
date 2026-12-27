@@ -201,6 +201,7 @@ static unsigned app_wakeup(TilefinchApp *a, const TilefinchStep *s)
         ScriptRunnableState js;
         tf_bridge_schedule(tf_bridge_for_view(a->view), &pending);
         if (!pending.changes && pending.next_wakeup_ms == UINT_MAX &&
+            !browser_engine_pointer_state_due(a->view->engine) &&
             !script_runtime_has_pending_author_work(runtime) &&
             !script_runtime_has_pending_navigation(runtime) &&
             !script_runtime_has_pending_mutations(runtime) &&

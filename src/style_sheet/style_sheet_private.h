@@ -17,6 +17,7 @@
      style_sheet_rules.c           rule and declaration construction
      style_sheet_rule_index.c      the rule index and quick-reject filters
      style_sheet_variables.c       custom properties and retained values
+     animations.c                  keyframes and the animation layer
      style_sheet_invalidation.c    which DOM changes can change a match */
 #include "style_budget_category.h"
 #include "style_internal.h"
@@ -37,10 +38,9 @@
 #include "tilefinch_compiler.h"
 
 #define STYLE_PARSED_IR_MAGIC UINT32_C(0x54464952)
-#define STYLE_PARSED_IR_VERSION UINT16_C(3)
+#define STYLE_PARSED_IR_VERSION UINT16_C(4)
 #define STYLE_PARSED_IR_MAX_BYTES (256u * 1024u)
 #define STYLE_PARSED_IR_CONTAINER_DEPTH 8u
-#define STYLE_PARSED_IR_HAS_MOTION_KEYFRAMES UINT16_C(1)
 /* Built while prefers-color-scheme answered dark; the IR holds rules
    selected by media queries, so it is reused only under the same answer. */
 #define STYLE_PARSED_IR_PREFERS_DARK UINT16_C(2)
@@ -78,15 +78,15 @@ typedef struct {
     size_t maximum_length;
     size_t operation_count;
     bool eligible;
-    bool has_motion_keyframes;
     /* @container scopes are recorded as operations instead of
        disqualifying the IR (replay re-registers each query). */
     bool container_scopes;
 } StyleParsedIrBuilder;
 
-/* Group-rule nesting at which a sliced parse can stop: the structure walk
-   parses style rules only to depth 8 and never stops deeper than that. */
+/* Group-rule nesting at which a sliced parse can stop. */
 #define STYLE_CSS_RESUME_DEPTH 9u
+/* How deep blocks may nest: only a bound on the parser's recursion. */
+#define STYLE_BLOCK_DEPTH 64u
 
 typedef struct {
     const char *declarations;
@@ -150,7 +150,8 @@ enum {
     STYLE_SPARSE_PRESENCE_CURSOR,
     STYLE_SPARSE_PRESENCE_SCROLL,
     STYLE_SPARSE_PRESENCE_ANCHOR,
-    STYLE_SPARSE_PRESENCE_INTRINSIC
+    STYLE_SPARSE_PRESENCE_INTRINSIC,
+    STYLE_SPARSE_PRESENCE_ACCENT
 };
 
 typedef struct {
@@ -193,10 +194,12 @@ typedef struct {
     uint8_t image_var_count;
     uint32_t image_var_hashes[8];
     uint16_t prescan_values_flags[2];
+    /* A normal or important declaration can show, hide, move or size. */
+    bool shows;
     uint8_t cached_custom_count;
     StylePrescannedRetainedDecl cached_customs[STYLE_PRESCAN_CUSTOM_CACHE_LIMIT];
-    uint64_t revert_rule_mask;
-    uint64_t revert_rule_mask_high;
+    /* What add_revert_rule_mask keeps, but for the order. */
+    StyleRevertRuleMask revert;
 } StyleParsedRuleDeclarations;
 
 static inline bool style_selector_attribute_name_byte(unsigned char value);
@@ -212,10 +215,52 @@ static inline bool style_selector_attribute_name_byte(unsigned char value)
 }
 
 /* Defined in one style_sheet unit, called from another. */
+void style_motion_rules_link(Stylesheet *sheet);
+/* transitions.inc: the declarations that win each longhand of one group for
+   an element, sheet rules and the style attribute together. `inline_rules`
+   (zeroed, a slot for the shorthand and one for each longhand) holds the
+   winners the attribute gives. */
+void style_motion_winners(const Stylesheet *sheet, lxb_dom_node_t *node,
+                          PseudoElement pseudo, unsigned base,
+                          unsigned longhands,
+                          const StyleTransitionRule **winners,
+                          StyleTransitionRule *inline_rules);
+/* The text a winner gives with var() resolved (into `resolved`), or NULL
+   when its longhands take their initial values. */
+const char *style_motion_rule_value(const Stylesheet *sheet,
+                                    lxb_dom_node_t *node,
+                                    PseudoElement pseudo,
+                                    const StyleTransitionRule *rule,
+                                    char resolved[STYLE_CUSTOM_RESOLVED_CAPACITY],
+                                    size_t *length);
+bool transition_rule_later(const StyleTransitionRule *candidate,
+                           const StyleTransitionRule *current);
+bool transition_value_is_css_wide(const char *text, size_t length);
+/* The timed longhands' <time>, in milliseconds. */
+bool transition_time_ms(const char *text, size_t length, double *ms);
+bool timing_number(const char *text, size_t length, bool integer,
+                   double *number);
+/* animations.c */
+bool style_animation_value_valid(StyleTransitionKind kind, const char *text,
+                                 size_t length);
+/* The end of the block that `css[open]` opens, or `length`. */
+size_t find_matching_brace(const char *css, size_t open, size_t length);
+/* Retains a @keyframes rule, taking one place in the rule order so that it
+   leaves with its source. */
+bool stylesheet_add_keyframes(Stylesheet *sheet, const char *name,
+                              size_t name_length, const char *body,
+                              size_t body_length);
+bool stylesheet_add_motion_rule(Stylesheet *sheet, const char *selector,
+                                size_t selector_length,
+                                StyleTransitionKind kind, const char *value,
+                                size_t value_length, unsigned specificity,
+                                unsigned order, bool important,
+                                PseudoElement pseudo);
 uint64_t stylesheet_next_generation(void);
 char *stylesheet_reserve_text(Stylesheet *sheet, size_t length);
-const char *stylesheet_store_text(Stylesheet *sheet, const char *text,
-    size_t length);
+/* A complex selector's weight; `depth` counts the functions around it. */
+unsigned style_selector_specificity(const char *text, size_t length,
+                                    unsigned depth);
 bool stylesheet_admit_custom_value(Stylesheet *sheet, size_t length);
 const char *stylesheet_store_selector(Stylesheet *sheet, const char *text,
     size_t length);
@@ -249,13 +294,12 @@ bool style_declaration_index_prepare(Stylesheet *sheet, size_t required_count);
 const char *style_retained_presentation_property(const char *name,
     size_t name_length);
 extern const StyleSparseProperty style_sparse_properties[];
-int style_sparse_property_index(const char *name, size_t name_length);
 const char *style_sparse_property_alias(const char *name,
                                                size_t name_length);
 int style_sparse_anchor_row(const char *name, size_t name_length);
 bool style_sparse_initial_keyword(const char *value, size_t length);
-bool style_sparse_declaration_valid(int sparse, const char *value,
-                                           size_t value_length);
+bool style_sparse_declaration_valid(const Stylesheet *owner, int sparse,
+                                    const char *value, size_t value_length);
 void style_selector_assign_fast_key(StyleRule *rule, const char *text,
                                      size_t length);
 bool style_selector_to_rule(StyleCssParseContext *context,
@@ -267,6 +311,8 @@ bool style_position_try_part(char *value, size_t capacity, int part);
    A control byte, which no CSS value starts with; add_custom_rule drops a
    longhand declaration that is written with it. */
 #define STYLE_POSITION_TRY_SHORTHAND_MARK '\001'
+int style_motion_value_supported(const char *name, size_t name_length,
+                                 const char *value, size_t value_length);
 bool style_supports_retained_layout_value(
     Stylesheet *sheet, size_t property,
     const char *value, size_t value_length);
@@ -296,15 +342,5 @@ bool style_rule_is_dead_never_match(const Stylesheet *sheet,
                                            size_t rule_index);
 bool stylesheet_parse_ir_body(StyleCssParseContext *parse, const void *opaque);
 
-/* A polygon's vertices make clip-path the one retained property with long
-   values, admitted beside the long custom ones. */
-static inline size_t style_retained_value_capacity(const char *name,
-                                                   size_t length)
-{
-    return length == 9u && memcmp(name, "clip-path", 9u) == 0
-        ? STYLE_CUSTOM_RESOLVED_CAPACITY : STYLE_RETAINED_VALUE_CAPACITY;
-}
-
-bool stylesheet_text_mentions_animation(const char *text, size_t length);
 
 #endif /* TILEFINCH_STYLE_SHEET_PRIVATE_H */

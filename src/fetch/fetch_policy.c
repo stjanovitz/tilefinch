@@ -261,9 +261,8 @@ bool fetch_request_mixed_override(
 /* Apply HSTS and HTTPS-first before the request target is admitted. Passive
    mixed content is auto-upgraded once and never falls back to HTTP. Active
    mixed content remains HTTP here and is rejected below. */
-/* `upgraded` is scratch of `capacity` bytes, as `output` is. `long_hop`: a
-   navigation's redirect hop, whose address may be up to
-   TILEFINCH_URL_LONG_LIMIT - 1 bytes. */
+/* `upgraded` is scratch of `capacity` bytes, as `output` is. `long_hop`: the
+   address may be up to TILEFINCH_URL_LONG_LIMIT - 1 bytes. */
 bool fetch_request_prepare_security_url_sized(
     const FetchRequest *request, BrowserSession *security_session,
     const char *url,
@@ -515,18 +514,30 @@ static bool page_request_context_matches(
     return true;
 }
 
+/* Whether two addresses make the same request. A script's long one was
+   normalized when it was resolved, so it is compared as it is. */
+bool fetch_same_request_key(const char *left, const char *right)
+{
+    if (left == NULL || right == NULL) return false;
+    if (strlen(left) >= TILEFINCH_URL_SERIALIZED_LIMIT
+        || strlen(right) >= TILEFINCH_URL_SERIALIZED_LIMIT) {
+        size_t length = strcspn(left, "#");
+        return length == strcspn(right, "#")
+            && memcmp(left, right, length) == 0;
+    }
+    char left_key[TILEFINCH_URL_SERIALIZED_LIMIT];
+    char right_key[TILEFINCH_URL_SERIALIZED_LIMIT];
+    return tilefinch_url_request_key(left, left_key, sizeof(left_key))
+        && tilefinch_url_request_key(right, right_key, sizeof(right_key))
+        && strcmp(left_key, right_key) == 0;
+}
+
 bool fetch_page_request_target_matches(const FetchRequest *request,
                                         const char *target_url)
 {
-    if (request == NULL || request->page_context == NULL) return true;
-    char expected[TILEFINCH_URL_SERIALIZED_LIMIT];
-    char actual[TILEFINCH_URL_SERIALIZED_LIMIT];
-    return request->page_context->target_url != NULL
-        && tilefinch_url_request_key(
-               request->page_context->target_url,
-               expected, sizeof(expected))
-        && tilefinch_url_request_key(target_url, actual, sizeof(actual))
-        && strcmp(expected, actual) == 0;
+    return request == NULL || request->page_context == NULL
+        || fetch_same_request_key(request->page_context->target_url,
+                                  target_url);
 }
 
 bool fetch_websocket_prepare_admission(
@@ -761,7 +772,8 @@ static bool fetch_request_validate_with_facts(
     }
     static const size_t limits[] = {
         FETCH_REQUEST_CONTENT_TYPE_MAX,
-        4095, 191, 127, 4095, 2047, 255, 63, 63, 63, 511, 63
+        BROWSER_COOKIE_HEADER_LIMIT - 1u,
+        191, 127, 4095, 2047, 255, 63, 63, 63, 511, 63
     };
     const char *values[] = {
         request->content_type, request->cookie, request->if_none_match,

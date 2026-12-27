@@ -33,6 +33,10 @@
 
 static bool controller_set_scroll(BrowserController *controller, int scroll_y,
                                   int viewport_height);
+static bool controller_reveal_rows(BrowserController *controller,
+                                   int scroll_y, int y, int height);
+static bool controller_reveal_node(BrowserController *controller,
+                                   lxb_dom_node_t *node);
 static ControllerActivationOutcome controller_dispatch_activation(
     BrowserController *controller, lxb_dom_node_t *node, bool enter_key);
 
@@ -387,12 +391,15 @@ static void serialize_form_select(lxb_dom_node_t *select,
 }
 
 static lxb_dom_node_t *form_owner(lxb_dom_node_t *node);
+static bool controller_same_radio_group(lxb_dom_node_t *left,
+                                        lxb_dom_node_t *right,
+                                        lxb_dom_node_t *owner);
 static lxb_dom_node_t *form_tree_find_id(lxb_dom_node_t *root,
                                         const char *id, size_t length);
 
 static lxb_dom_node_t *form_tree_root(lxb_dom_node_t *node)
 {
-    for (size_t depth = 0; depth < 256u; depth++) {
+    for (size_t depth = 0; depth < DOCUMENT_ANCESTOR_LIMIT; depth++) {
         if (node->parent == NULL || document_node_is_shadow_carrier(node))
             return node;
         node = node->parent;
@@ -422,6 +429,27 @@ static const char *form_explicit_owner_id(lxb_dom_node_t *form,
         && form_tree_find_id(root, id, *length) == form ? id : NULL;
 }
 
+/* An image button sends the place that was pressed (HTML 4.10.21.4), which
+   is the corner for a press without a pointer. */
+static void append_form_image_button(FormBodyWriter *writer, const char *name,
+                                     size_t name_length)
+{
+    char part[256];
+    if (name == NULL) name_length = 0;
+    if (name_length + 2u > sizeof(part)) {
+        writer->failed = true;
+        return;
+    }
+    if (name_length != 0) {
+        memcpy(part, name, name_length);
+        part[name_length++] = '.';
+    }
+    for (char axis = 'x'; axis <= 'y'; axis++) {
+        part[name_length] = axis;
+        append_form_pair(writer, part, name_length + 1u, "0", 1);
+    }
+}
+
 static void serialize_form_controls(lxb_dom_node_t *form, bool native_basic,
                                     lxb_dom_node_t *submitter,
                                     FormBodyWriter *writer)
@@ -449,6 +477,8 @@ static void serialize_form_controls(lxb_dom_node_t *form, bool native_basic,
             size_t name_length = 0;
             const char *name = (input || textarea || select || button)
                 ? document_attribute(at, "name", &name_length) : NULL;
+            if (input && at == submitter && attribute_is(at, "type", "image"))
+                append_form_image_button(writer, name, name_length);
             if (name == NULL || name_length == 0
                 || !form_control_has_owner(at, form, id, id_length)
                 || node_effectively_disabled(at)) continue;
@@ -1544,12 +1574,13 @@ static bool controller_prepare_form_action(
     char boundary[CONTROLLER_FORM_BOUNDARY_LENGTH + 1u] = {0};
     snprintf(action->method, sizeof(action->method), "%s",
              post ? "POST" : "GET");
+    /* A GET has no body to describe. */
     snprintf(action->content_type, sizeof(action->content_type), "%s",
-             plain_text ? "text/plain" : "application/x-www-form-urlencoded");
+             !post ? "" : plain_text ? "text/plain"
+             : "application/x-www-form-urlencoded");
     action->type = CONTROLLER_ACTION_FORM_SUBMIT;
     /* With a live realm the entry list comes from script: it holds control
-       values native state cannot (above DOCUMENT_CONTROL_VALUE_LIMIT) and
-       what `formdata` listeners added. A list which failed to build is
+       values native state could not and what `formdata` listeners added. A list which failed to build is
        refused, not replaced by those stale values. */
     char *entries = NULL;
     size_t entries_length = 0;
@@ -1674,6 +1705,8 @@ static lxb_dom_node_t *retained_focus_node(
     const BrowserController *controller)
 {
     if (controller == NULL || controller->navigation == NULL) return NULL;
+    if (controller->focus_kind == CONTROLLER_FOCUS_POINTER)
+        return controller_pointer_target(controller);
     ScriptRuntime *runtime = controller->navigation->page.runtime;
     if (runtime != NULL && controller->focus_handle != 0) {
         return script_runtime_node_handle_resolve(
@@ -1688,53 +1721,42 @@ static void retain_focus_node(BrowserController *controller,
     if (retained_focus_node(controller) != node
         && ++controller->focus_serial == 0) ++controller->focus_serial;
     controller->focus_node = node;
-    ScriptRuntime *runtime = controller->navigation->page.runtime;
-    controller->focus_handle = runtime == NULL || node == NULL
-        ? 0 : script_runtime_node_weak_handle(runtime, node);
+    controller->focus_handle = controller_node_snapshot_handle(controller, node);
 }
 
-static lxb_dom_node_t *retained_pointer_down_node(
-    const BrowserController *controller)
+lxb_dom_node_t *controller_pointer_target(const BrowserController *controller)
 {
-    ScriptRuntime *runtime = controller->navigation->page.runtime;
-    if (runtime != NULL) {
-        return controller->pointer_down_handle == 0 ? NULL
-            : script_runtime_node_handle_resolve(
-                  runtime, controller->pointer_down_handle);
-    }
-    return controller->pointer_down_node;
+    if (!controller || controller->focus_kind != CONTROLLER_FOCUS_POINTER) return NULL;
+    return controller_node_snapshot_resolve(
+        controller, controller->focus_handle, controller->focus_node);
+}
+
+static lxb_dom_node_t *retained_pointer_down_node(const BrowserController *controller)
+{
+    return controller_node_snapshot_resolve(controller,
+        controller->pointer_down_handle, controller->pointer_down_node);
 }
 
 static void retain_pointer_down_node(BrowserController *controller,
                                      lxb_dom_node_t *node)
 {
-    ScriptRuntime *runtime = controller->navigation->page.runtime;
-    controller->pointer_down_node = runtime == NULL ? node : NULL;
-    controller->pointer_down_handle = runtime == NULL || node == NULL
-        ? 0 : script_runtime_node_weak_handle(runtime, node);
-    controller->pointer_down_active = node != NULL
-        && (runtime == NULL || controller->pointer_down_handle != 0);
+    controller->pointer_down_node = controller->navigation->page.runtime ? NULL : node;
+    controller->pointer_down_handle = controller_node_snapshot_handle(controller, node);
+    controller->pointer_down_active = controller->pointer_down_node != NULL
+        || controller->pointer_down_handle != 0;
 }
 
-static lxb_dom_node_t *retained_pointer_hover_node(
-    const BrowserController *controller)
+static lxb_dom_node_t *retained_pointer_hover_node(const BrowserController *controller)
 {
-    ScriptRuntime *runtime = controller->navigation->page.runtime;
-    if (runtime != NULL) {
-        return controller->pointer_hover_handle == 0 ? NULL
-            : script_runtime_node_handle_resolve(
-                  runtime, controller->pointer_hover_handle);
-    }
-    return controller->pointer_hover_node;
+    return controller_node_snapshot_resolve(controller,
+        controller->pointer_hover_handle, controller->pointer_hover_node);
 }
 
 static void retain_pointer_hover_node(BrowserController *controller,
                                       lxb_dom_node_t *node)
 {
-    ScriptRuntime *runtime = controller->navigation->page.runtime;
-    controller->pointer_hover_node = runtime == NULL ? node : NULL;
-    controller->pointer_hover_handle = runtime == NULL || node == NULL
-        ? 0 : script_runtime_node_weak_handle(runtime, node);
+    controller->pointer_hover_node = controller->navigation->page.runtime ? NULL : node;
+    controller->pointer_hover_handle = controller_node_snapshot_handle(controller, node);
 }
 
 static void clear_link_focus_identity(BrowserController *controller)
@@ -1804,7 +1826,7 @@ static bool resolve_focus_node(BrowserController *controller,
     if (node == NULL && controller->focus_kind == CONTROLLER_FOCUS_LINK
         && resolve_link_focus_by_url(controller)) return true;
     if (controller->focus_kind == CONTROLLER_FOCUS_POINTER
-        && controller->pointer_node == node) return true;
+        && node && controller_pointer_target(controller) == node) return true;
     if (controller->focus_kind == CONTROLLER_FOCUS_LINK
         && controller->focus_index < layout->link_count
         && layout->links[controller->focus_index].node == node) {
@@ -1865,6 +1887,19 @@ static bool resolve_focus_node(BrowserController *controller,
            layout->focus_index == NULL ? "absent" : "miss");
 #endif
     return false;
+}
+
+/* The region that stands for the focused link `index` belongs to: itself,
+   unless it is a stretched one and the link has another. */
+static size_t link_focus_region(const LayoutDocument *layout, size_t index)
+{
+    const LinkRegion *link = &layout->links[index];
+    if (!link->stretched) return index;
+    for (size_t i = 0; i < layout->link_count; i++)
+        if (layout->links[i].node == link->node && !layout->links[i].stretched
+            && layout->links[i].width > 0 && layout->links[i].height > 0)
+            return i;
+    return index;
 }
 
 static bool current_focus_region(const BrowserController *controller,
@@ -2048,6 +2083,8 @@ static bool synchronize_dom_focus(BrowserController *controller,
        focus handlers or focus styling mutate that borrowed DOM. Do not move
        scroll or dispatch events reentrantly at this presentation boundary. */
     controller->has_authored_focus_outline = false;
+    controller->focus_indicator_hidden = false;
+    controller->pointer_modality = false;
     if (!tilefinch_platform_cooperate_at(
             "page-focus-feedback", 1, TILEFINCH_COOPERATE_FOCUS_FEEDBACK)) return false;
     if (navigation->page.runtime != NULL) {
@@ -2103,11 +2140,55 @@ static lxb_dom_node_t *flat_focus_node(const LayoutDocument *layout,
     return flat < layout->control_count ? layout->controls[flat].node : NULL;
 }
 
+/* Focus, pointer targeting and the retained press all project the same
+   unshifted box. Fixed ranges provide their own viewport translation. */
+static void controller_region_placement(const LayoutDocument *layout,
+    const LayoutScrollPlacementIndex *scrolls, const lxb_dom_node_t *node,
+    int scroll_y, int viewport_height, bool sticky, LayoutScrollPlacement *out)
+{
+    (void) layout_node_scroll_placement(layout, scrolls, node, out);
+    if (sticky && layout->sticky_count)
+        layout_apply_node_sticky(layout, node, scroll_y, viewport_height,
+                                 &out->dx, &out->dy);
+}
+
 static bool focus_region_rect(const BrowserController *controller,
                               const LayoutScrollPlacementIndex *scrolls,
                               bool control, size_t index,
                               bool require_area,
                               int *x, int *y, int *width, int *height);
+
+/* The modal dialog on top: everything outside it is inert. NULL without
+   one, and on the simplified view, which draws no dialog. A page that never
+   opened one pays for a single name lookup. */
+static const LayoutNodeBox *controller_modal(const BrowserController *controller)
+{
+    const NavigationPage *page = &controller->navigation->page;
+    if (page->basic_presentation || page->document.html == NULL
+        || lxb_dom_attr_data_by_local_name(
+               page->document.html->dom_document.attrs,
+               (const lxb_char_t *) "data-tilefinch-modal", 20u) == NULL)
+        return NULL;
+    const LayoutNodeBox *top = NULL;
+    unsigned best = 0;
+    for (size_t i = 0; i < page->layout.node_box_count; i++) {
+        const LayoutNodeBox *box = &page->layout.node_boxes[i];
+        if (box->node == NULL || box->node->local_name != LXB_TAG_DIALOG)
+            continue;
+        unsigned order = document_modal_order(box->node);
+        if (order > best) {
+            best = order;
+            top = box;
+        }
+    }
+    return top;
+}
+
+static bool controller_blocked(const LayoutNodeBox *modal,
+                               const lxb_dom_node_t *node)
+{
+    return modal != NULL && !document_flat_node_within(node, modal->node);
+}
 
 /* The engine's declared media card, when it is laid out on the current
    screen: the first forward stop from no focus. Sequential order puts
@@ -2163,8 +2244,14 @@ static bool controller_basic_focus_relative(BrowserController *controller,
     const NavigationEntry *entry = navigation_current(nav);
     int top = entry == NULL ? 0 : entry->scroll_y;
     int64_t bottom = (int64_t) top + controller->viewport_height;
-    bool adjusted = layout->fixed_count != 0 || layout->sticky_count != 0
-        || layout->scroll_container_count != 0;
+    bool adjusted = layout->fixed_count != 0 || layout->sticky_count != 0;
+    if (!adjusted && layout->scroll_container_count != 0) {
+        /* A stationary scroller moves no stops. Check once per press instead
+           of walking the ancestors of every link in a long reading view. */
+        LayoutScrollPlacementIndex offsets;
+        layout_scroll_offsets_prepare(layout, &offsets);
+        adjusted = !offsets.complete || offsets.count != 0;
+    }
     lxb_dom_node_t *current = retained_focus_node(controller);
     BasicFocusStop origin = {0};
     bool have_origin = false;
@@ -2236,6 +2323,59 @@ static lxb_dom_node_t *dial_group(lxb_dom_node_t *node)
 }
 #endif
 
+/* The region after or before AT in tab order, around the ends; SIZE_MAX is
+   where nothing has focus. A positive tabindex comes first, by its number. */
+static size_t controller_focus_step(const LayoutDocument *layout, size_t at,
+                                    size_t count, bool forward)
+{
+    if (!layout->ordered_tabindex)
+        return forward ? (at == SIZE_MAX || at + 1u == count ? 0u : at + 1u)
+            : (at == SIZE_MAX || at == 0 ? count : at) - 1u;
+    size_t next = SIZE_MAX, end = 0;
+    uint64_t here = 0, next_key = 0, end_key = 0;
+    for (size_t scan = at == SIZE_MAX ? 0 : at, step = 0; step <= count;
+         step++, scan = step - 1u) {
+        int tabindex = 0;
+        (void) document_tabindex(flat_focus_node(layout, scan), &tabindex);
+        uint64_t key = ((uint64_t) (tabindex > 0 ? tabindex : INT_MAX) << 32)
+            | scan;
+        if (step == 0) here = key;
+        if (step <= 1u || (forward ? key < end_key : key > end_key)) {
+            end = scan;
+            end_key = key;
+        }
+        if (at != SIZE_MAX && (forward ? key > here : key < here)
+            && (next == SIZE_MAX
+                || (forward ? key < next_key : key > next_key))) {
+            next = scan;
+            next_key = key;
+        }
+    }
+    return next == SIZE_MAX ? end : next;
+}
+
+/* tabindex=-1, and all of a radio group but its checked button: focus
+   enters a group there, and leaves the group from any of it. */
+static bool controller_focus_skips(const LayoutDocument *layout,
+                                   lxb_dom_node_t *node,
+                                   lxb_dom_node_t *current)
+{
+    int tabindex = 0;
+    if (document_tabindex(node, &tabindex) && tabindex < 0) return true;
+    if (!document_node_is_tag(node, LXB_TAG_INPUT)
+        || !attribute_is(node, "type", "radio")) return false;
+    lxb_dom_node_t *owner = form_owner(node);
+    if (controller_same_radio_group(node, current, owner)) return true;
+    if (document_control_checked(node)) return false;
+    for (size_t at = 0; at < layout->control_count; at++) {
+        lxb_dom_node_t *other = layout->controls[at].node;
+        if (other != node && document_node_is_tag(other, LXB_TAG_INPUT)
+            && document_control_checked(other)
+            && controller_same_radio_group(node, other, owner)) return true;
+    }
+    return false;
+}
+
 static bool controller_focus_relative(BrowserController *controller,
                                       bool forward, int dial)
 {
@@ -2243,8 +2383,9 @@ static bool controller_focus_relative(BrowserController *controller,
     if (count == 0) return false;
     bool had_focus = controller->focus_kind == CONTROLLER_FOCUS_LINK
         || controller->focus_kind == CONTROLLER_FOCUS_CONTROL;
+    const LayoutNodeBox *modal = controller_modal(controller);
     size_t card = 0u;
-    if (!dial && !had_focus && forward
+    if (!dial && !had_focus && forward && modal == NULL
         && controller_visible_media_card(controller, &card))
         return select_flat_focus(controller, card);
     if (controller->navigation->page.basic_presentation)
@@ -2256,7 +2397,7 @@ static bool controller_focus_relative(BrowserController *controller,
 #ifdef TILEFINCH_LIBRARY_BRIDGE
     lxb_dom_node_t *group = dial && resolved ? dial_group(current) : NULL;
 #endif
-    size_t candidate = forward ? count - 1u : 0u;
+    size_t candidate = SIZE_MAX;
     if (had_focus) {
         const LayoutDocument *layout = &controller->navigation->page.layout;
         if (resolved) {
@@ -2278,10 +2419,8 @@ static bool controller_focus_relative(BrowserController *controller,
      * select the next distinct DOM node without allocating a second focus map.
      */
     for (size_t visited = 0; visited < count; visited++) {
-        candidate = forward
-            ? (candidate + 1u == count ? 0u : candidate + 1u)
-            : (candidate == 0 ? count - 1u : candidate - 1u);
         const LayoutDocument *layout = &controller->navigation->page.layout;
+        candidate = controller_focus_step(layout, candidate, count, forward);
         /* Hidden regions retain identity for later CSS/DOM updates, but are
            not usable tab stops. Match the directional path's area admission;
            do not reject ordinary off-viewport targets, which reveal/scroll.
@@ -2296,7 +2435,9 @@ static bool controller_focus_relative(BrowserController *controller,
         }
         lxb_dom_node_t *node = flat_focus_node(
             layout, candidate);
-        if (node == NULL || (current != NULL && node == current)) continue;
+        if (node == NULL || (current != NULL && node == current)
+            || controller_blocked(modal, node)
+            || controller_focus_skips(layout, node, current)) continue;
 #ifdef TILEFINCH_LIBRARY_BRIDGE
         if (dial) {
             if (candidate >= layout->link_count && node_effectively_disabled(node)) continue;
@@ -2388,22 +2529,16 @@ static bool focus_region_rect(const BrowserController *controller,
     }
     if (require_area && (rw <= 0 || rh <= 0)) return false;
     LayoutScrollPlacement placement;
-    if (layout_node_scroll_placement(layout, scrolls, node, &placement)) {
-        rx = controller_add_coordinate(rx, placement.dx);
-        ry = controller_add_coordinate(ry, placement.dy);
-    }
-    const NavigationEntry *entry =
-        navigation_current(controller->navigation);
+    const NavigationEntry *entry = navigation_current(controller->navigation);
     int scroll_y = entry == NULL ? 0 : entry->scroll_y;
     int fixed_dy = 0;
-    if (fixed_region_offset(layout, control, index,
-                            controller->viewport_height, scroll_y,
-                            &fixed_dy)) {
-        ry += fixed_dy + scroll_y;
-    } else if (layout->sticky_count != 0) {
-        ry = controller_add_coordinate(ry, layout_node_sticky_offset(
-            layout, node, scroll_y, controller->viewport_height));
-    }
+    bool fixed = fixed_region_offset(layout, control, index,
+                                     controller->viewport_height, scroll_y, &fixed_dy);
+    controller_region_placement(layout, scrolls, node, scroll_y,
+                                controller->viewport_height, !fixed, &placement);
+    rx = controller_add_coordinate(rx, placement.dx);
+    ry = controller_add_coordinate(ry, placement.dy);
+    if (fixed) ry = controller_add_coordinate(ry, fixed_dy + scroll_y);
     if (x != NULL) *x = rx;
     if (y != NULL) *y = ry;
     if (width != NULL) *width = rw;
@@ -2493,6 +2628,7 @@ bool controller_focus_direction(BrowserController *controller,
     LayoutScrollPlacementIndex scrolls;
     layout_scroll_offsets_prepare(layout, &scrolls);
     lxb_dom_node_t *from_node = retained_focus_node(controller);
+    const LayoutNodeBox *modal = controller_modal(controller);
     bool found = false;
     bool best_in_beam = false;
     bool best_control = false;
@@ -2505,7 +2641,9 @@ bool controller_focus_direction(BrowserController *controller,
         for (size_t index = 0; index < region_count; index++) {
             lxb_dom_node_t *node = control ? layout->controls[index].node
                                            : layout->links[index].node;
-            if (node == NULL || node == from_node) continue;
+            if (node == NULL || node == from_node
+                || (!control && link_focus_region(layout, index) != index))
+                continue;
             int x = 0, y = 0, width = 0, height = 0;
             if (!focus_region_rect(controller, &scrolls, control, index,
                                    true, &x, &y, &width, &height)) continue;
@@ -2514,7 +2652,8 @@ bool controller_focus_direction(BrowserController *controller,
             if (!focus_candidate_score(
                     direction, from_x, from_y, from_width, from_height,
                     x, y, width, height, controller->viewport_height,
-                    &score, &in_beam)) continue;
+                    &score, &in_beam)
+                || controller_blocked(modal, node)) continue;
             /* A target aligned with the requested axis is preferable to any
                diagonal target. Without this tier, a nearer header/search
                control can steal Right from an adjacent card because its
@@ -2639,7 +2778,7 @@ bool controller_focus_move_within(const BrowserController *controller,
                                   int region_end)
 {
     if (controller == NULL || controller->navigation == NULL
-        || region_end <= 0) return false;
+        || region_end <= 0 || controller_modal(controller) != NULL) return false;
     if (relative) return focus_relative_within(controller, forward, region_end);
     const LayoutDocument *layout = &controller->navigation->page.layout;
     int from_x = 0, from_y = 0, from_width = 0, from_height = 0;
@@ -2662,7 +2801,9 @@ bool controller_focus_move_within(const BrowserController *controller,
         for (size_t index = 0; index < region_count; index++) {
             lxb_dom_node_t *node = control ? layout->controls[index].node
                                            : layout->links[index].node;
-            if (node == NULL || node == from_node) continue;
+            if (node == NULL || node == from_node
+                || (!control && link_focus_region(layout, index) != index))
+                continue;
             int x = 0, y = 0, width = 0, height = 0;
             if (!focus_region_rect(controller, &scrolls, control, index,
                                    true, &x, &y, &width, &height)) continue;
@@ -2725,6 +2866,12 @@ typedef struct {
     int scroll_dy;
     int client_x;
     int client_y;
+    bool stretched;     /* by a stretched link's box */
+    /* The innermost element at the point, which the page's events name:
+       `node` or something in it. */
+    lxb_dom_node_t *target;
+    int target_x;
+    int target_y;
 } ControllerHit;
 
 /* How far scroll containers can move any geometry: placement subtracts a
@@ -2734,8 +2881,8 @@ typedef struct {
 typedef struct {
     int64_t up_x, up_y;
     int64_t down_x, down_y;
-    /* How far the stuck sticky ranges move content up and down. */
-    int64_t sticky_up, sticky_down;
+    /* How far the stuck sticky ranges move content each way. */
+    int64_t sticky_up, sticky_down, sticky_left, sticky_right;
 } ControllerScrollReach;
 
 static void controller_scroll_reach_add(ControllerScrollReach *reach,
@@ -2751,7 +2898,7 @@ static void controller_scroll_reach_add(ControllerScrollReach *reach,
 static ControllerScrollReach controller_scroll_reach(
     const LayoutDocument *layout, const LayoutScrollPlacementIndex *scrolls)
 {
-    ControllerScrollReach reach = {0, 0, 0, 0, 0, 0};
+    ControllerScrollReach reach = {0};
     /* A complete index lists every box that can hold an offset. */
     if (scrolls->complete) {
         for (size_t i = 0; i < scrolls->count; i++) {
@@ -2782,51 +2929,36 @@ static bool controller_region_hit(const LayoutDocument *layout,
 {
     int left = *rx, top = controller_add_coordinate(*ry, shift_y);
     LayoutScrollPlacement placement;
-    *scroll_dx = 0;
     bool sticky_space = shift_y == 0 && layout->sticky_count != 0;
     int64_t sticky_up = sticky_space ? reach.sticky_up : 0;
     int64_t sticky_down = sticky_space ? reach.sticky_down : 0;
+    int64_t sticky_left = sticky_space ? reach.sticky_left : 0;
+    int64_t sticky_right = sticky_space ? reach.sticky_right : 0;
     /* Reject what no placement within the reach could bring under the
        point before the sticky and ancestor walks. */
     if ((int64_t) x >= (int64_t) left + width + reach.down_x
+                          + sticky_right
         || (int64_t) y >= (int64_t) top + height + reach.down_y + sticky_down
-        || (int64_t) x < (int64_t) left - reach.up_x
+        || (int64_t) x < (int64_t) left - reach.up_x - sticky_left
         || (int64_t) y < (int64_t) top - reach.up_y - sticky_up) return false;
-    int sticky = sticky_space
-        ? layout_node_sticky_offset(layout, node, scroll_y, viewport_height) : 0;
-    top = controller_add_coordinate(top, sticky);
-    *scroll_dy = sticky;
-    if (layout_node_scroll_placement(layout, scrolls, node, &placement)) {
-        int clip_y = y - shift_y;
-        if ((placement.clipped_x
-             && (x < placement.clip_left || x >= placement.clip_right))
-            || (placement.clipped_y
-                && (clip_y < placement.clip_top
-                    || clip_y >= placement.clip_bottom))) return false;
-        left = controller_add_coordinate(left, placement.dx);
-        top = controller_add_coordinate(top, placement.dy);
-        *scroll_dx = placement.dx;
-        *scroll_dy = controller_add_coordinate(placement.dy, sticky);
-    }
+    controller_region_placement(layout, scrolls, node, scroll_y, viewport_height,
+                                sticky_space, &placement);
+    int clip_y = y - shift_y;
+    if ((placement.clipped_x
+         && (x < placement.clip_left || x >= placement.clip_right))
+        || (placement.clipped_y
+            && (clip_y < placement.clip_top || clip_y >= placement.clip_bottom)))
+        return false;
+    left = controller_add_coordinate(left, placement.dx);
+    top = controller_add_coordinate(top, placement.dy);
+    *scroll_dx = placement.dx;
+    *scroll_dy = placement.dy;
     if ((int64_t) x < left || (int64_t) x >= (int64_t) left + width
         || (int64_t) y < top || (int64_t) y >= (int64_t) top + height)
         return false;
     *rx = left;
     *ry = top;
     return true;
-}
-
-static unsigned controller_pointer_order(const LayoutDocument *layout,
-                                         const LayoutNodeBox *box)
-{
-    unsigned order = layout_box_pointer_order(box);
-    const lxb_dom_node_t *node = box->node->parent;
-    for (unsigned depth = 0; order == 0 && node != NULL && depth < 64;
-         depth++, node = node->parent) {
-        const LayoutNodeBox *parent = layout_box_for_node(layout, node);
-        if (parent != NULL) order = layout_box_pointer_order(parent);
-    }
-    return order;
 }
 
 static ControllerScrollReach prepare_hit_regions(const LayoutDocument *layout,
@@ -2840,6 +2972,9 @@ static ControllerScrollReach prepare_hit_regions(const LayoutDocument *layout,
                                           scroll_y, height);
         if (offset > reach.sticky_down) reach.sticky_down = offset;
         if (-(int64_t) offset > reach.sticky_up) reach.sticky_up = -(int64_t) offset;
+        offset = layout_sticky_offset_x(layout, &layout->sticky_ranges[i]);
+        if (offset > reach.sticky_right) reach.sticky_right = offset;
+        if (-(int64_t) offset > reach.sticky_left) reach.sticky_left = -(int64_t) offset;
     }
     return reach;
 }
@@ -2899,6 +3034,116 @@ size_t controller_image_target(const BrowserController *controller,
     return SIZE_MAX;
 }
 
+/* The topmost link or control region under the point, into *hit. */
+/* A fixed ::before or ::after has no box: a page's full-screen layer that
+   closes its menu. Its presses are its element's. */
+static void controller_hit_generated(const BrowserController *controller,
+                                     const LayoutDocument *layout, size_t index,
+                                     const LayoutNodeBox *modal, int scroll_y,
+                                     int x, int y, ControllerHit *hit)
+{
+    const FixedRange *range = &layout->fixed_ranges[index];
+    int top = range->from_bottom
+        ? controller->viewport_height - range->inset - range->height
+        : range->inset;
+    if (!range->generated || range->pointer_transparent
+        || x < range->x || x - range->x >= range->width
+        || y < top || y - top >= range->height
+        || (range->scroll_end != INT_MAX && scroll_y >= range->scroll_end)
+        || controller_blocked(modal, range->node)) return;
+    if (hit->node != NULL) {
+        unsigned under = layout_paint_order_of(layout, hit->node);
+        if (under > range->pointer_order
+            || (under == range->pointer_order && range->generated_beneath))
+            return;
+    }
+    bool control = false;
+    size_t region = 0;
+    bool focus = layout_focus_for_node(layout, range->node, &control, &region);
+    hit->kind = !focus ? CONTROLLER_FOCUS_POINTER
+        : control ? CONTROLLER_FOCUS_CONTROL : CONTROLLER_FOCUS_LINK;
+    hit->index = focus ? region : 0;
+    hit->node = range->node;
+    hit->target = NULL;
+    hit->stretched = false;
+    hit->x = range->x;
+    hit->y = top + scroll_y;
+    hit->width = range->width;
+    hit->height = range->height;
+    hit->scroll_dx = hit->scroll_dy = 0;
+}
+
+static void controller_hit_regions(const BrowserController *controller,
+                                   const LayoutDocument *layout,
+                                   const LayoutScrollPlacementIndex *scrolls,
+                                   ControllerScrollReach reach,
+                                   const LayoutNodeBox *modal, bool control,
+                                   int scroll_y, int x, int y,
+                                   ControllerHit *hit)
+{
+    for (size_t i = control ? layout->control_count : layout->link_count;
+         i-- > 0;) {
+        if (control ? layout->controls[i].pointer_transparent
+                    : layout->links[i].pointer_transparent) continue;
+        lxb_dom_node_t *node = control ? layout->controls[i].node
+                                       : layout->links[i].node;
+        /* The image over the area answers first (controller_hit_shape). */
+        if (!control && document_node_is_tag(node, LXB_TAG_AREA)) continue;
+        int region_x = control ? layout->controls[i].x : layout->links[i].x;
+        int region_y = control ? layout->controls[i].y : layout->links[i].y;
+        int width = control ? layout->controls[i].width
+                            : layout->links[i].width;
+        int height = control ? layout->controls[i].height
+                             : layout->links[i].height;
+        int fixed_dy = 0, shift_y = 0, scroll_dx = 0, scroll_dy = 0;
+        if (fixed_region_offset(layout, control, i,
+                                controller->viewport_height, scroll_y,
+                                &fixed_dy)) shift_y = fixed_dy + scroll_y;
+        if (!controller_region_hit(layout, scrolls, reach, node,
+                                   &region_x, &region_y, width, height,
+                                   shift_y, scroll_y,
+                                   controller->viewport_height, x, y,
+                                   &scroll_dx, &scroll_dy)
+            || controller_blocked(modal, node)) continue;
+        /* pointer-events:none lets the press through to what is below. */
+        const LayoutNodeBox *own = layout_box_for_node(layout, node);
+        if (own != NULL && own->pointer_transparent) continue;
+        bool stretched = !control && layout->links[i].stretched;
+        if (hit->node != NULL) {
+            /* Of two in one unit, the one laid out later is on top, but a
+               stretched link's box is positioned: over the unit's flow. */
+            int over = layout_paint_compare(layout, node, hit->node);
+            if (over < 0 || (over == 0 && (!stretched || hit->stretched)))
+                continue;
+        }
+        hit->stretched = stretched;
+        hit->kind = control ? CONTROLLER_FOCUS_CONTROL : CONTROLLER_FOCUS_LINK;
+        hit->index = i;
+        hit->node = node;
+        hit->x = region_x;
+        hit->y = region_y;
+        hit->width = width;
+        hit->height = height;
+        hit->scroll_dx = scroll_dx;
+        hit->scroll_dy = scroll_dy;
+    }
+}
+
+/* A box in the hit region. The first one is the innermost of its unit. */
+static void controller_hit_inner(const LayoutDocument *layout,
+                                 lxb_dom_node_t *node, int x, int y,
+                                 ControllerHit *hit)
+{
+    if (node == hit->node
+        || (hit->target != NULL
+            && (document_flat_node_within(hit->target, node)
+                || layout_paint_compare(layout, node, hit->target) <= 0)))
+        return;
+    hit->target = node;
+    hit->target_x = x;
+    hit->target_y = y;
+}
+
 static bool controller_hit_test(const BrowserController *controller,
                                 int device_x, int device_y,
                                 ControllerHit *hit)
@@ -2917,93 +3162,58 @@ static bool controller_hit_test(const BrowserController *controller,
     LayoutScrollPlacementIndex scrolls;
     ControllerScrollReach reach = prepare_hit_regions(layout, &scrolls, scroll_y,
                                                        controller->viewport_height);
-    /* Later-painted overlapping regions are hit first. */
-    unsigned best_order = 0;
-    for (size_t i = layout->control_count; i-- > 0;) {
-        const ControlRegion *region = &layout->controls[i];
-        int region_x = region->x, region_y = region->y;
-        int fixed_dy = 0, shift_y = 0;
-        if (fixed_region_offset(layout, true, i, controller->viewport_height,
-                                scroll_y, &fixed_dy)) {
-            shift_y = fixed_dy + scroll_y;
-        }
-        if (!controller_region_hit(layout, &scrolls, reach, region->node,
-                                   &region_x, &region_y, region->width,
-                                   region->height, shift_y, scroll_y,
-                                   controller->viewport_height, x, y,
-                                   &hit->scroll_dx, &hit->scroll_dy))
-            continue;
-        hit->kind = CONTROLLER_FOCUS_CONTROL;
-        hit->index = i;
-        hit->node = region->node;
-        hit->x = region_x;
-        hit->y = region_y;
-        hit->width = region->width;
-        hit->height = region->height;
-#ifdef TILEFINCH_HOST_VIEWS
-        /* A frame is a surface, not an always-on-top input. A divider
-           or other stacking context painted above it owns the pointer. */
-        if (region->type == CONTROL_FRAME && layout->node_index != NULL
-            && layout->node_index_count == layout->node_box_count) {
-            const LayoutNodeBox *box = layout_box_for_node(layout, hit->node);
-            if (box) {
-                best_order = controller_pointer_order(layout, box);
-                break;
-            }
-        }
-#endif
-        return true;
-    }
-    for (size_t i = hit->node ? 0 : layout->link_count; i-- > 0;) {
-        const LinkRegion *region = &layout->links[i];
-        int region_x = region->x, region_y = region->y;
-        int fixed_dy = 0, shift_y = 0;
-        if (fixed_region_offset(layout, false, i, controller->viewport_height,
-                                scroll_y, &fixed_dy)) {
-            shift_y = fixed_dy + scroll_y;
-        }
-        if (!controller_region_hit(layout, &scrolls, reach, region->node,
-                                   &region_x, &region_y, region->width,
-                                   region->height, shift_y, scroll_y,
-                                   controller->viewport_height, x, y,
-                                   &hit->scroll_dx, &hit->scroll_dy))
-            continue;
-        hit->kind = CONTROLLER_FOCUS_LINK;
-        hit->index = i;
-        hit->node = region->node;
-        hit->x = region_x;
-        hit->y = region_y;
-        hit->width = region->width;
-        hit->height = region->height;
-        return true;
-    }
-    /* A fixed pane may contain overlapping layers (e.g. a dialog) even
-       when no element opts out of pointer events. Otherwise keep the
-       first-hit fast path until a pointer-transparent layer is crossed. */
-    bool through_layer = hit->node || layout->fixed_count != 0;
-    const bool have_order = layout->node_index != NULL
-        && layout->node_index_count == layout->node_box_count;
+    const LayoutNodeBox *modal = controller_modal(controller);
+    controller_hit_regions(controller, layout, &scrolls, reach, modal, true,
+                           scroll_y, x, y, hit);
+    controller_hit_regions(controller, layout, &scrolls, reach, modal, false,
+                           scroll_y, x, y, hit);
+    /* A region answers unless a box that is no part of it paints over it.
+       Boxes come before the boxes around them, so the first one is the
+       innermost of its unit, and only a unit painted over it is better.
+       Events go to elements: the box of a text that is a flex or grid item
+       of its own does not answer. */
+    const bool fixed = layout->fixed_count != 0
+        || layout->empty_fixed_count != 0;
     for (size_t at = 0; at < layout->node_box_count; at++) {
         const LayoutNodeBox *box = &layout->node_boxes[at];
-        if (box->node == NULL || box->width <= 0 || box->height <= 0)
+        if (box->node == NULL || box->width <= 0 || box->height <= 0
+            || box->node->type != LXB_DOM_NODE_TYPE_ELEMENT
+            || box->pointer_transparent
+            || (int64_t) x < (int64_t) box->x - reach.up_x - reach.sticky_left
+            || (int64_t) x >= (int64_t) box->x + box->width
+                + reach.down_x + reach.sticky_right)
             continue;
         int box_x = box->x, box_y = box->y;
-        int dx = 0, dy = 0;
+        int dx = 0, dy = 0, fixed_dy = 0;
+        bool may_fixed = fixed
+            && (layout->command_flags == NULL
+                || box->command_start >= box->command_end
+                || box->command_start >= layout->count
+                || (layout->command_flags[box->command_start]
+                    & LAYOUT_COMMAND_FIXED) != 0);
+        int shift_y = may_fixed && layout_fixed_box_offset(
+                layout, box->node, box, controller->viewport_height,
+                scroll_y, NULL, &fixed_dy) ? fixed_dy + scroll_y : 0;
         if (!controller_region_hit(layout, &scrolls, reach, box->node,
                                    &box_x, &box_y, box->width, box->height,
-                                   0, scroll_y, controller->viewport_height, x, y,
-                                   &dx, &dy))
+                                   shift_y, scroll_y,
+                                   controller->viewport_height, x, y,
+                                   &dx, &dy)
+            || controller_blocked(modal, box->node))
             continue;
-        if (box->pointer_transparent) {
-            through_layer = through_layer || layout->needs_pointer_order;
-            continue;
+        if (hit->node != NULL) {
+            if (hit->kind != CONTROLLER_FOCUS_POINTER
+                && document_flat_node_within(box->node, hit->node)) {
+                controller_hit_inner(layout, box->node, box_x, box_y, hit);
+                continue;
+            }
+            if (document_flat_node_within(hit->node, box->node)
+                || layout_paint_compare(layout, box->node, hit->node) <= 0)
+                continue;
         }
-        if (through_layer) {
-            unsigned order = controller_pointer_order(layout, box);
-            if (hit->node != NULL && order <= best_order) continue;
-            best_order = order;
-        }
+        hit->target = NULL;
         hit->kind = CONTROLLER_FOCUS_POINTER;
+        hit->index = 0;
         hit->node = box->node;
         hit->x = box_x;
         hit->y = box_y;
@@ -3011,10 +3221,29 @@ static bool controller_hit_test(const BrowserController *controller,
         hit->height = box->height;
         hit->scroll_dx = dx;
         hit->scroll_dy = dy;
-        if (!through_layer || !have_order) return true;
     }
-    if (hit->node != NULL) return true;
-    hit->scroll_dx = hit->scroll_dy = 0;
+    for (size_t i = 0; i < layout->fixed_count; i++)
+        controller_hit_generated(controller, layout, i, modal, scroll_y, x,
+                                 client_y, hit);
+    if (hit->node != NULL) {
+        if (hit->target == NULL) {
+            hit->target = hit->node;
+            hit->target_x = hit->x;
+            hit->target_y = hit->y;
+        }
+        return true;
+    }
+    if (modal != NULL && !modal->pointer_transparent) {
+        /* The ::backdrop: its events are the dialog's own, which a page
+           reads as a press outside the dialog. */
+        hit->kind = CONTROLLER_FOCUS_POINTER;
+        hit->node = hit->target = modal->node;
+        hit->x = hit->target_x = modal->x;
+        hit->y = hit->target_y = modal->y;
+        hit->width = modal->width;
+        hit->height = modal->height;
+        return true;
+    }
     return false;
 }
 
@@ -3032,17 +3261,15 @@ static bool controller_select_hit(BrowserController *controller,
                                   bool synchronize)
 {
     controller->has_authored_focus_outline = false;
+    controller->focus_indicator_hidden = false;
     if (hit->kind == CONTROLLER_FOCUS_LINK) {
         if (!retain_link_focus(controller, hit->index)) return false;
-        controller->pointer_node = NULL;
     } else {
         controller->focus_kind = hit->kind;
         controller->focus_index = hit->index;
         clear_link_focus_identity(controller);
         retain_focus_node(controller, hit->node);
-        controller->pointer_node =
-            hit->kind == CONTROLLER_FOCUS_POINTER ? hit->node : NULL;
-        if (controller->pointer_node != NULL) {
+        if (hit->kind == CONTROLLER_FOCUS_POINTER) {
             /* Laid-out geometry: controller_focused_rect presents it
                through the scroll containers as they are when asked. */
             controller->pointer_x = hit->x - hit->scroll_dx;
@@ -3069,13 +3296,75 @@ bool controller_focus_at(BrowserController *controller, int x, int y)
         && controller_select_hit(controller, &hit, true);
 }
 
+/* Where a link points: its href, or an SVG link's older xlink:href. */
+static const char *controller_link_address(lxb_dom_node_t *node, size_t *length)
+{
+    if (node->type != LXB_DOM_NODE_TYPE_ELEMENT
+        || (node->local_name != LXB_TAG_A && node->local_name != LXB_TAG_AREA))
+        return NULL;
+    const char *href = document_attribute(node, "href", length);
+    return href != NULL || node->ns != LXB_NS_SVG ? href
+        : document_attribute(node, "xlink:href", length);
+}
+
+/* Names the shape of an <svg>, or the area of an image map, under the
+   point, and the link around it. A shape takes a parse of the picture, so
+   the cursor passing over it leaves the <svg>. */
+static void controller_hit_shape(BrowserController *controller,
+                                 ControllerPointerPhase phase,
+                                 ControllerHit *hit)
+{
+    NavigationPage *page = &controller->navigation->page;
+    lxb_dom_node_t *box = hit->target;
+    if (!layout_node_has_shapes(box)) return;
+    bool svg = box->ns == LXB_NS_SVG;
+    if (svg && phase == CONTROLLER_POINTER_MOVE) return;
+    const NavigationEntry *entry = navigation_current(controller->navigation);
+    int x = hit->client_x - hit->target_x;
+    int y = hit->client_y + (entry == NULL ? 0 : entry->scroll_y)
+        - hit->target_y;
+    uint64_t generation = page->document.content_generation;
+    lxb_dom_node_t *shape;
+    if (svg && phase == CONTROLLER_POINTER_UP && controller->shape_svg == box
+        && controller->shape_x == x && controller->shape_y == y
+        && controller->shape_generation == generation) {
+        shape = controller->shape_node;
+    } else {
+        shape = images_shape_at(&page->document, &page->stylesheet,
+                                &page->layout, box, x, y);
+        if (svg) {
+            controller->shape_svg = box;
+            controller->shape_node = shape;
+            controller->shape_x = x;
+            controller->shape_y = y;
+            controller->shape_generation = generation;
+        }
+    }
+    if (shape == NULL) return;
+    hit->target = shape;
+    for (; shape != NULL && shape != box; shape = shape->parent) {
+        size_t length = 0;
+        if (controller_link_address(shape, &length) == NULL) continue;
+        bool control = false;
+        size_t index = 0;
+        hit->kind = layout_focus_for_node(&page->layout, shape, &control, &index)
+            && !control ? CONTROLLER_FOCUS_LINK : CONTROLLER_FOCUS_POINTER;
+        hit->index = hit->kind == CONTROLLER_FOCUS_LINK ? index : 0;
+        hit->node = shape;
+        return;
+    }
+}
+
 /* Only presses and releases gain an empty-area target. Hover, keyboard
    focus and inspection still require a box. Use the same fallback when
    checking a tap again after the page has handled touchend. */
 static bool controller_event_hit(BrowserController *c, ControllerPointerPhase phase,
                                  int x, int y, ControllerHit *hit)
 {
-    if (controller_hit_test(c, x, y, hit)) return true;
+    if (controller_hit_test(c, x, y, hit)) {
+        controller_hit_shape(c, phase, hit);
+        return true;
+    }
     if (phase != CONTROLLER_POINTER_DOWN && phase != CONTROLLER_POINTER_UP)
         return false;
     const NavigationPage *page = &c->navigation->page;
@@ -3086,10 +3375,45 @@ static bool controller_event_hit(BrowserController *c, ControllerPointerPhase ph
     if (!root) return false;
     const NavigationEntry *entry = navigation_current(c->navigation);
     hit->kind = CONTROLLER_FOCUS_POINTER;
-    hit->node = lxb_dom_interface_node(root);
+    hit->node = hit->target = lxb_dom_interface_node(root);
     hit->width = page->layout.viewport.css_width;
     hit->height = (entry ? entry->scroll_y : 0) + c->viewport_height;
     return true;
+}
+
+static long controller_target_handle(const BrowserController *controller,
+                                     lxb_dom_node_t *target)
+{
+    ScriptRuntime *runtime = controller->navigation->page.runtime;
+    return runtime == NULL || target == NULL ? 0
+        : script_runtime_node_weak_handle(runtime, target);
+}
+
+static lxb_dom_node_t *controller_target_resolve(
+    const BrowserController *controller, long handle)
+{
+    ScriptRuntime *runtime = controller->navigation->page.runtime;
+    return runtime == NULL || handle == 0 ? NULL
+        : script_runtime_node_handle_resolve_connected(runtime, handle);
+}
+
+/* What holds the elements a press went down and up on; 0 when the page has
+   removed either. */
+static long controller_click_target(const BrowserController *controller,
+                                    long down_handle, long up_handle)
+{
+    if (down_handle == up_handle) return down_handle;
+    lxb_dom_node_t *at = controller_target_resolve(controller, down_handle);
+    lxb_dom_node_t *up = controller_target_resolve(controller, up_handle);
+    if (up == NULL) return 0;
+    for (unsigned depth = 0; at != NULL && depth < 512u;
+         depth++, at = document_flat_parent(at)) {
+        if (at->type == LXB_DOM_NODE_TYPE_ELEMENT
+            && !document_node_is_shadow_carrier(at)
+            && document_flat_node_within(up, at))
+            return controller_target_handle(controller, at);
+    }
+    return 0;
 }
 
 #ifdef TILEFINCH_MULTITOUCH
@@ -3100,13 +3424,14 @@ bool controller_contact(BrowserController *c, unsigned id, ControllerPointerPhas
     ControllerHit hit;
     bool found = controller_event_hit(c, phase, x, y, &hit);
     const NavigationEntry *entry = navigation_current(nav);
-    int dx = found ? hit.client_x - hit.x : 0;
-    int dy = found ? hit.client_y + (entry ? entry->scroll_y : 0) - hit.y : 0;
+    int dx = found ? hit.client_x - hit.target_x : 0;
+    int dy = found
+        ? hit.client_y + (entry ? entry->scroll_y : 0) - hit.target_y : 0;
     if (nav->page.runtime && !nav->page.basic_presentation) {
         long handle = tap && found ? controller_node_snapshot_handle(c, hit.node) : 0;
         /* Phases 10..13 use the final argument for a bounded pointer ID.
            Empty hits still need to reach the original contact target. */
-        if (!navigation_dispatch_node_pointer(nav, found ? hit.node : NULL, 9u + phase,
+        if (!navigation_dispatch_node_pointer(nav, found ? hit.target : NULL, 9u + phase,
                                               hit.client_x, hit.client_y, dx, dy, id)) return false;
         *claimed = nav->page.script_result.last_event_cancelled;
         if (!tap || *claimed || !handle || !nav->page.runtime) return true;
@@ -3119,11 +3444,146 @@ bool controller_contact(BrowserController *c, unsigned id, ControllerPointerPhas
         c->pointer_click_y = hit.client_y;
         c->pointer_click_offset_x = dx;
         c->pointer_click_offset_y = dy;
+        c->pointer_click_target = controller_target_handle(c, hit.target);
         c->touch_click = c->pointer_click_pending = *activate = true;
     }
     return true;
 }
 #endif
+
+/* A press released on another element clicks what holds both. The release
+   point is hit again: the page has handled the release since. */
+static bool controller_select_common(BrowserController *controller,
+                                     lxb_dom_node_t *down, int x, int y)
+{
+    ControllerHit hit;
+    const ViewportContext *viewport = &controller->navigation->page.layout.viewport;
+    if (!controller_event_hit(controller, CONTROLLER_POINTER_UP,
+                              viewport_css_to_device(viewport, x),
+                              viewport_css_to_device(viewport, y), &hit)
+        || hit.node == NULL) return false;
+    lxb_dom_node_t *at = down;
+    for (unsigned depth = 0; at != NULL && depth < 512u;
+         depth++, at = document_flat_parent(at)) {
+        if (at->type != LXB_DOM_NODE_TYPE_ELEMENT
+            || document_node_is_shadow_carrier(at)
+            || !document_flat_node_within(hit.node, at)) continue;
+        const LayoutNodeBox *box = layout_box_for_node(
+            &controller->navigation->page.layout, at);
+        bool control = false;
+        size_t index = 0;
+        if (layout_focus_for_node(&controller->navigation->page.layout, at,
+                                  &control, &index)) {
+            hit.kind = control ? CONTROLLER_FOCUS_CONTROL : CONTROLLER_FOCUS_LINK;
+            hit.index = index;
+        } else {
+            hit.kind = CONTROLLER_FOCUS_POINTER;
+            hit.x = box == NULL ? 0 : box->x;
+            hit.y = box == NULL ? 0 : box->y;
+            hit.width = box == NULL ? 0 : box->width;
+            hit.height = box == NULL ? 0 : box->height;
+        }
+        hit.node = at;
+        hit.scroll_dx = hit.scroll_dy = 0;
+        if (box != NULL) {
+            const NavigationEntry *entry =
+                navigation_current(controller->navigation);
+            controller->pointer_click_offset_x = x - box->x;
+            controller->pointer_click_offset_y =
+                y + (entry == NULL ? 0 : entry->scroll_y) - box->y;
+        }
+        bool selected = controller_select_hit(controller, &hit, false);
+        controller->focus_indicator_hidden = true;
+        return selected;
+    }
+    return false;
+}
+
+/* How long the pointer rests before it hovers, so that passing over a menu
+   does nothing, and how long a press is held before it shows: a tap does
+   not wait for a layout of the page that its release undoes. */
+#define CONTROLLER_HOVER_REST_MS 300u
+#define CONTROLLER_ACTIVE_HOLD_MS 100u
+
+bool controller_advance_pointer(BrowserController *controller,
+                                unsigned elapsed_ms)
+{
+    if (controller->pointer_state_ms > elapsed_ms) {
+        controller->pointer_state_ms -= (uint16_t) elapsed_ms;
+        return true;
+    }
+    controller->pointer_state_ms = 0;
+    ControllerHit hit;
+    bool active = controller->pointer_down_active;
+    bool found = controller_hit_test(controller, controller->pointer_rest_x,
+                                     controller->pointer_rest_y, &hit);
+    return navigation_set_pointer_state(controller->navigation,
+                                        found ? hit.target : NULL, active);
+}
+
+/* What a press does to :hover once the page and its defaults have had it. */
+typedef struct {
+    const void *document;
+    const ScriptRuntime *runtime;
+    lxb_dom_node_t *node;
+    long handle;
+} ControllerPress;
+
+/* Before the press is handled: the element it is on. */
+static ControllerPress controller_press_begin(BrowserController *controller)
+{
+    ControllerPress press = {0};
+    NavigationSession *navigation = controller->navigation;
+    if (!navigation_pointer_states_used(navigation)) return press;
+    const ViewportContext *viewport = &navigation->page.layout.viewport;
+    ControllerHit hit;
+    if (!controller->pointer_click_pending)
+        press.node = retained_focus_node(controller);
+    else if (controller_hit_test(
+                 controller,
+                 viewport_css_to_device(viewport, controller->pointer_click_x),
+                 viewport_css_to_device(viewport, controller->pointer_click_y),
+                 &hit))
+        press.node = hit.target;
+    press.document = navigation->page.document.html;
+    press.runtime = navigation->page.runtime;
+    press.handle = controller_target_handle(controller, press.node);
+    return press;
+}
+
+/* After it: the element hovers, as on a touch screen, which opens a menu
+   that waits for :hover and closes one the press is not in. A press that
+   leaves for another page changes nothing here: it always follows its link. */
+static bool controller_press_end(BrowserController *controller,
+                                 const ControllerPress *press,
+                                 const ControllerAction *action)
+{
+    NavigationSession *navigation = controller->navigation;
+    if (press->document == NULL || !navigation->page.loaded
+        || press->document != (const void *) navigation->page.document.html
+        || press->runtime != navigation->page.runtime
+        || (action != NULL
+            && (action->type == CONTROLLER_ACTION_FORM_SUBMIT
+                || (action->type == CONTROLLER_ACTION_NAVIGATE
+                    && !navigation_url_is_same_document(navigation,
+                                                        action->url)))))
+        return true;
+    controller->pointer_state_ms = 0;
+    return navigation_set_pointer_state(
+        navigation, press->runtime == NULL ? press->node
+            : controller_target_resolve(controller, press->handle), false);
+}
+
+/* A second down can supersede a drag without an intervening up. No
+   following press may inherit its target, resize mode or pending click. */
+static void controller_end_gesture(BrowserController *controller)
+{
+    retain_pointer_down_node(controller, NULL);
+    controller->pointer_down_target = 0;
+    controller->pointer_resize_active = false;
+    controller->pointer_state_ms = 0;
+    controller_pointer_discard_click(controller);
+}
 
 bool controller_pointer_event(BrowserController *controller,
                               ControllerPointerPhase phase,
@@ -3140,33 +3600,44 @@ bool controller_pointer_event(BrowserController *controller,
     if (have_hit) {
         const NavigationEntry *entry =
             navigation_current(controller->navigation);
-        offset_x = hit.client_x - hit.x;
+        offset_x = hit.client_x - hit.target_x;
         offset_y = hit.client_y + (entry == NULL ? 0 : entry->scroll_y)
-                   - hit.y;
+                   - hit.target_y;
     }
     NavigationSession *navigation = controller->navigation;
     if (phase == CONTROLLER_POINTER_MOVE) {
         if (controller->pointer_resize_active) return true;
         retain_pointer_hover_node(controller, have_hit ? hit.node : NULL);
+        if (!controller->pointer_down_active
+            && navigation_pointer_states_used(navigation)) {
+            controller->pointer_state_ms = CONTROLLER_HOVER_REST_MS;
+            controller->pointer_rest_x = x;
+            controller->pointer_rest_y = y;
+        }
         if (navigation->page.runtime == NULL) return true;
         return navigation_dispatch_node_pointer(
-            navigation, have_hit ? hit.node : NULL, 1,
+            navigation, have_hit ? hit.target : NULL, 1,
             have_hit ? hit.client_x : client_x,
             have_hit ? hit.client_y : client_y,
             offset_x, offset_y,
             controller->pointer_down_active ? 1u : 0u);
     }
     if (phase == CONTROLLER_POINTER_DOWN) {
-#ifdef TILEFINCH_MULTITOUCH
-        controller->touch_click = false;
-#endif
-        controller->pointer_click_pending = false;
-        retain_pointer_down_node(controller, NULL);
-        if (!have_hit || !controller_select_hit(controller, &hit, false)) {
-            return true;
-        }
+        controller->pointer_modality = true;
+        controller_end_gesture(controller);
+        /* A press on nothing leaves what hovers. */
+        if (!have_hit)
+            return navigation_set_pointer_state(navigation, NULL, false);
+        if (!controller_select_hit(controller, &hit, false)) return true;
         retain_pointer_down_node(controller, hit.node);
         if (!controller->pointer_down_active) return false;
+        if (navigation_pointer_states_used(navigation)) {
+            controller->pointer_state_ms = CONTROLLER_ACTIVE_HOLD_MS;
+            controller->pointer_rest_x = x;
+            controller->pointer_rest_y = y;
+        }
+        controller->pointer_down_target =
+            controller_target_handle(controller, hit.target);
         if (hit.kind == CONTROLLER_FOCUS_CONTROL
             && hit.index < layout->control_count
             && layout->controls[hit.index].type == CONTROL_RESIZE) {
@@ -3195,22 +3666,21 @@ bool controller_pointer_event(BrowserController *controller,
         }
         if (navigation->page.runtime != NULL
             && !navigation_dispatch_node_pointer(
-                navigation, hit.node, 2, hit.client_x, hit.client_y,
+                navigation, hit.target, 2, hit.client_x, hit.client_y,
                 offset_x, offset_y, 1)) {
-            retain_pointer_down_node(controller, NULL);
+            controller_end_gesture(controller);
             return false;
         }
         return true;
     }
     lxb_dom_node_t *down = retained_pointer_down_node(controller);
+    if (controller->pointer_down_active) controller->pointer_state_ms = 0;
     if (phase == CONTROLLER_POINTER_CANCEL) {
         bool ok = down == NULL || navigation->page.runtime == NULL
             || navigation_dispatch_node_pointer(
                 navigation, down, 4, client_x, client_y, 0, 0, 0);
-        retain_pointer_down_node(controller, NULL);
-        controller->pointer_resize_active = false;
-        controller->pointer_click_pending = false;
-        return ok;
+        controller_end_gesture(controller);
+        return navigation_set_pointer_state(navigation, NULL, true) && ok;
     }
     if (phase != CONTROLLER_POINTER_UP) return false;
     if (controller->pointer_resize_active) {
@@ -3233,9 +3703,7 @@ bool controller_pointer_event(BrowserController *controller,
             ? layout->viewport.css_height * 3 : 816;
         if (width > maximum_width) width = maximum_width;
         if (height > maximum_height) height = maximum_height;
-        controller->pointer_resize_active = false;
-        retain_pointer_down_node(controller, NULL);
-        controller->pointer_click_pending = false;
+        controller_end_gesture(controller);
         if (resize_node == NULL
             || !document_control_resize_set(
                 &navigation->page.document, resize_node, width, height)
@@ -3243,27 +3711,62 @@ bool controller_pointer_event(BrowserController *controller,
             || !resolve_focus_node(controller, resize_node)) return false;
         return controller_reveal_focus(controller);
     }
-    lxb_dom_node_t *up = have_hit ? hit.node : down;
-    bool same = down != NULL && have_hit && up == down;
+    lxb_dom_node_t *up = have_hit ? hit.target : down;
+    bool had_runtime = navigation->page.runtime != NULL;
+    long down_handle = controller->pointer_down_handle;
+    long hit_node_handle = have_hit && had_runtime
+        ? controller_target_handle(controller, hit.node) : 0;
+    long up_target = have_hit
+        ? controller_target_handle(controller, hit.target) : 0;
     bool ok = up == NULL || navigation->page.runtime == NULL
         || navigation_dispatch_node_pointer(
             navigation, up, 3,
             have_hit ? hit.client_x : client_x,
             have_hit ? hit.client_y : client_y,
             offset_x, offset_y, 0);
-    retain_pointer_down_node(controller, NULL);
-    controller->pointer_click_pending = same && ok;
+    long down_target = controller->pointer_down_target;
+    controller_end_gesture(controller);
     controller->pointer_click_x = have_hit ? hit.client_x : client_x;
     controller->pointer_click_y = have_hit ? hit.client_y : client_y;
     controller->pointer_click_offset_x = offset_x;
     controller->pointer_click_offset_y = offset_y;
+    /* The handlers above may have removed either element or retired the
+       realm (freeing detached nodes). */
+    if (had_runtime) {
+        if (navigation->page.runtime == NULL) {
+            down = NULL;
+            hit.node = NULL;
+        } else {
+            down = down_handle == 0 ? NULL
+                : script_runtime_node_handle_resolve_connected(
+                      navigation->page.runtime, down_handle);
+            hit.node = hit_node_handle == 0 ? NULL
+                : script_runtime_node_handle_resolve_connected(
+                      navigation->page.runtime, hit_node_handle);
+        }
+    }
+    if (ok && down != NULL && have_hit && hit.node == down) {
+        controller->pointer_click_target = controller_click_target(
+            controller, down_target, up_target);
+        controller->pointer_click_pending = true;
+    } else {
+        controller->pointer_click_pending = ok && down != NULL && have_hit
+            && hit.node != NULL
+            && controller_select_common(controller, down, client_x, client_y);
+    }
     if (activate != NULL) *activate = controller->pointer_click_pending;
-    return ok;
+    /* What the press clicks is settled: a layout may move it now. */
+    return navigation_set_pointer_state(navigation, NULL, true) && ok;
 }
 
 void controller_pointer_discard_click(BrowserController *controller)
 {
-    if (controller != NULL) controller->pointer_click_pending = false;
+    if (controller == NULL) return;
+    controller->pointer_click_pending = false;
+    controller->pointer_click_target = 0;
+#ifdef TILEFINCH_MULTITOUCH
+    controller->touch_click = false;
+#endif
 }
 
 /* One phase of an Enter press (7: focus, keydown and keypress; 8: keyup),
@@ -3333,7 +3836,12 @@ static ControllerActivationOutcome controller_dispatch_activation(
 {
     NavigationSession *navigation = controller->navigation;
     bool click_only = controller->pointer_click_pending;
-    controller->pointer_click_pending = false;
+    long click_target = controller->pointer_click_target;
+    unsigned click_source = 0;
+#ifdef TILEFINCH_MULTITOUCH
+    if (controller->touch_click) click_source = 2;
+#endif
+    controller_pointer_discard_click(controller);
     if (node == NULL) return CONTROLLER_ACTIVATION_NOT_DISPATCHED;
     if (document_element_name_is(node, "iframe")) {
         bool frame_activated = click_only
@@ -3366,11 +3874,12 @@ static ControllerActivationOutcome controller_dispatch_activation(
         node = controller_node_snapshot_resolve(controller, handle, node);
         if (node == NULL) return CONTROLLER_ACTIVATION_CANCELLED;
     }
-    unsigned click_source = 0;
-#ifdef TILEFINCH_MULTITOUCH
-    if (controller->touch_click) click_source = 2;
-    controller->touch_click = false;
-#endif
+    if (click_only) {
+        lxb_dom_node_t *target = controller_target_resolve(
+            controller, click_target);
+        if (target != NULL && document_flat_node_within(target, node))
+            node = target;
+    }
     bool dispatched = click_only
         ? navigation_dispatch_node_pointer(
               navigation, node, 5, controller->pointer_click_x,
@@ -3397,13 +3906,15 @@ bool controller_commit_pointer_click(BrowserController *controller)
     if (!controller->pointer_click_pending) return true;
     lxb_dom_node_t *node = retained_focus_node(controller);
     if (node == NULL) {
-        controller->pointer_click_pending = false;
+        controller_pointer_discard_click(controller);
         return true;
     }
+    ControllerPress press = controller_press_begin(controller);
     ControllerActivationOutcome outcome =
         controller_dispatch_activation(controller, node, false);
     return outcome != CONTROLLER_ACTIVATION_NOT_DISPATCHED
-        && outcome != CONTROLLER_ACTIVATION_RUNTIME_FAILED;
+        && outcome != CONTROLLER_ACTIVATION_RUNTIME_FAILED
+        && controller_press_end(controller, &press, NULL);
 }
 
 typedef enum {
@@ -3411,6 +3922,17 @@ typedef enum {
     CONTROLLER_NATIVE_DEFAULT_CHANGED,
     CONTROLLER_NATIVE_DEFAULT_FAILED
 } ControllerNativeDefaultResult;
+
+static bool controller_publish_default(BrowserController *controller)
+{
+    NavigationSession *nav = controller->navigation;
+    if (navigation_relayout(nav)) return true;
+    if (nav->page.loaded) {
+        document_style_changed();
+        layout_reuse_cache_reset(nav->page.layout_reuse);
+    }
+    return false;
+}
 
 static bool controller_native_default_refresh_changed(
     BrowserController *controller, lxb_dom_node_t *changed)
@@ -3426,7 +3948,7 @@ static bool controller_native_default_refresh_changed(
             controller->navigation->page.layout_reuse, changed, false);
         layout_reuse_cache_flush_invalidations(controller->navigation->page.layout_reuse);
     } else layout_reuse_cache_reset(controller->navigation->page.layout_reuse);
-    return navigation_relayout(controller->navigation);
+    return controller_publish_default(controller);
 }
 
 static bool controller_native_default_refresh(BrowserController *controller)
@@ -3445,7 +3967,7 @@ static bool controller_native_default_refresh_checked(
     tilefinch_platform_trace_step("checked-invalidate");
     layout_reuse_cache_invalidate_checked(
         controller->navigation->page.layout_reuse, nodes, count);
-    return navigation_relayout(controller->navigation);
+    return controller_publish_default(controller);
 }
 
 static lxb_dom_node_t *controller_next_node(lxb_dom_node_t *node,
@@ -3479,20 +4001,68 @@ static bool controller_attribute_remove(lxb_dom_node_t *node,
                (const lxb_char_t *) name, strlen(name)) == LXB_STATUS_OK;
 }
 
+/* The layout still borrows the incumbent DOM until a native change
+   publishes. Keep removed attributes and their position, so rollback
+   never creates another value or repeats the failed layout. Only for
+   open and the option marker, never id/class or across script calls. */
+typedef struct {
+    lxb_dom_attr_t *attr, *next;
+} ParkedAttribute;
+
+static ParkedAttribute park_attribute(lxb_dom_node_t *node, const char *name)
+{
+    lxb_dom_attr_t *attr = lxb_dom_element_attr_by_name(
+        lxb_dom_interface_element(node), (const lxb_char_t *) name, strlen(name));
+    ParkedAttribute saved = {attr, attr ? attr->next : NULL};
+    if (attr) lxb_dom_attr_remove(attr);
+    return saved;
+}
+
+static void finish_attribute(lxb_dom_node_t *node, ParkedAttribute saved, bool commit)
+{
+    lxb_dom_attr_t *attr = saved.attr;
+    if (!attr) return;
+    if (commit) {
+        lxb_dom_attr_interface_destroy(attr);
+        return;
+    }
+    lxb_dom_element_t *element = lxb_dom_interface_element(node);
+    if (!saved.next) {
+        (void) lxb_dom_element_attr_append(element, attr);
+        return;
+    }
+    attr->owner = element;
+    attr->next = saved.next;
+    attr->prev = saved.next->prev;
+    if (attr->prev) attr->prev->next = attr;
+    else element->first_attr = attr;
+    saved.next->prev = attr;
+}
+
+static bool controller_set_open(BrowserController *controller,
+                                lxb_dom_node_t *node, bool open)
+{
+    ParkedAttribute saved = {0};
+    if (!open) saved = park_attribute(node, "open");
+    else if (!controller_attribute_set(node, "open", "")) return false;
+    bool ok = controller_native_default_refresh_changed(controller, node);
+    if (controller->navigation->page.loaded) {
+        if (!ok && open) controller_attribute_remove(node, "open");
+        finish_attribute(node, saved, ok);
+    }
+    return ok;
+}
+
 static bool controller_close_native_dialog(BrowserController *controller,
                                            lxb_dom_node_t *form)
 {
     lxb_dom_node_t *at = form->parent;
-    for (unsigned depth = 0; at != NULL && depth < 256;
+    for (unsigned depth = 0; at != NULL && depth < DOCUMENT_ANCESTOR_LIMIT;
          depth++, at = at->parent) {
         if (document_node_is_shadow_carrier(at)) break;
         if (!document_element_name_is(at, "dialog")) continue;
         if (!has_attribute(at, "open")) return true;
-        if (!controller_attribute_remove(at, "open")) return false;
-        if (controller_native_default_refresh_changed(controller, at)) return true;
-        (void) controller_attribute_set(at, "open", "");
-        (void) controller_native_default_refresh_changed(controller, at);
-        return false;
+        return controller_set_open(controller, at, false);
     }
     return true;
 }
@@ -3511,6 +4081,43 @@ static bool controller_same_radio_group(lxb_dom_node_t *left,
         && right_name != NULL && left_length == right_length
         && memcmp(left_name, right_name, left_length) == 0
         && owner == form_owner(right);
+}
+
+/* Walks the elements after AT for a checked radio button; NULL at the end. */
+static lxb_dom_node_t *next_checked_radio(lxb_dom_node_t *at,
+                                          lxb_dom_node_t *root)
+{
+    while ((at = form_tree_next(at, root, false)) != NULL)
+        if (document_node_is_tag(at, LXB_TAG_INPUT)
+            && document_control_checked(at)
+            && attribute_is(at, "type", "radio")) return at;
+    return NULL;
+}
+
+void controller_settle_parsed_radios(PocDocument *document)
+{
+    lxb_dom_node_t *root = lxb_dom_interface_node(document->html);
+    size_t count = 0, at = 0;
+    for (lxb_dom_node_t *radio = root;
+         (radio = next_checked_radio(radio, root)) != NULL;) count++;
+    if (count < 2u) return;
+    lxb_dom_node_t **radios = budget_malloc(document->budget,
+                                            count * sizeof(*radios));
+    if (radios == NULL) return;
+    for (lxb_dom_node_t *radio = root;
+         at < count && (radio = next_checked_radio(radio, root)) != NULL;)
+        radios[at++] = radio;
+    while (at-- > 0) {
+        lxb_dom_node_t *owner = form_owner(radios[at]);
+        for (size_t later = at + 1u; later < count; later++) {
+            if (!controller_same_radio_group(radios[at], radios[later], owner))
+                continue;
+            (void) document_control_checked_set(document, radios[at], 0);
+            document_style_changed();
+            break;
+        }
+    }
+    budget_free(document->budget, radios);
 }
 
 typedef struct {
@@ -3605,9 +4212,8 @@ static ControllerNativeDefaultResult controller_toggle_choice(
         }
         if (controller_native_default_refresh_checked(controller, &node, 1))
             return CONTROLLER_NATIVE_DEFAULT_CHANGED;
-        (void) document_control_checked_restore(
-            &controller->navigation->page.document, node, &state_snapshot);
-        (void) controller_native_default_refresh_checked(controller, &node, 1);
+        if (controller->navigation->page.loaded)
+            (void) document_control_checked_restore(document, node, &state_snapshot);
         return CONTROLLER_NATIVE_DEFAULT_FAILED;
     }
     lxb_dom_node_t *root = lxb_dom_interface_node(
@@ -3653,13 +4259,12 @@ static ControllerNativeDefaultResult controller_toggle_choice(
     if (controller_native_default_refresh_checked(
             controller, members, member_count))
         return CONTROLLER_NATIVE_DEFAULT_CHANGED;
+    if (!controller->navigation->page.loaded) return CONTROLLER_NATIVE_DEFAULT_FAILED;
     for (size_t at = 0; at < member_count; at++) {
         (void) document_control_checked_restore(
             &controller->navigation->page.document, members[at],
             &state_snapshots[at]);
     }
-    (void) controller_native_default_refresh_checked(
-        controller, members, member_count);
     return CONTROLLER_NATIVE_DEFAULT_FAILED;
 }
 
@@ -3686,44 +4291,60 @@ static size_t controller_select_options(lxb_dom_node_t *select,
     return visited >= 1024u ? SIZE_MAX : count;
 }
 
-static void controller_select_restore_markers(lxb_dom_node_t **options,
-                                              const char *previous, size_t count)
+static const char option_marker[] = "data-tilefinch-option-selected";
+
+static bool controller_option_marker_valid(lxb_dom_node_t *node)
 {
-    for (size_t at = 0; at < count; at++) {
-        if (previous[at] == 0)
-            (void) controller_attribute_remove(options[at], "data-tilefinch-option-selected");
-        else
-            (void) controller_attribute_set(options[at], "data-tilefinch-option-selected",
-                                           previous[at] == 2 ? "true" : "false");
-    }
+    size_t n = 0;
+    const char *marker = document_attribute(node, option_marker, &n);
+    return marker == NULL || (n == 4 && !memcmp(marker, "true", 4))
+        || (n == 5 && !memcmp(marker, "false", 5));
 }
 
 static bool controller_select_apply(lxb_dom_node_t **options, size_t count,
-                                     const char *state, char *previous)
+                                     const char *state, BrowserController *controller)
 {
-    for (size_t at = 0; at < count; at++) {
-        size_t n = 0;
-        const char *marker = document_attribute(options[at], "data-tilefinch-option-selected", &n);
-        if (state[at] != '0' && state[at] != '1') return false;
-        if (marker != NULL && !((n == 4 && !memcmp(marker, "true", 4))
-            || (n == 5 && !memcmp(marker, "false", 5)))) return false;
-        previous[at] = marker == NULL ? 0 : n == 4 ? 2 : 1;
-    }
-    for (size_t at = 0; at < count; at++) {
-        if (!controller_attribute_set(options[at], "data-tilefinch-option-selected",
-                                       state[at] == '1' ? "true" : "false")) {
-            controller_select_restore_markers(options, previous, at);
-            return false;
+    /* A changed marker keeps its attribute and its original string
+       until commit. Missing markers only need removal on rollback. */
+    lexbor_str_t previous[128];
+    size_t applied = 0;
+    for (; applied < count; applied++) {
+        lxb_dom_node_t *option = options[applied];
+        if ((state[applied] != '0' && state[applied] != '1')
+            || !controller_option_marker_valid(option)) break;
+        lxb_dom_attr_t *attr = lxb_dom_element_attr_by_name(
+            lxb_dom_interface_element(option), (const lxb_char_t *) option_marker,
+            sizeof(option_marker) - 1);
+        lexbor_str_t *value = attr ? attr->value : NULL;
+        if (attr && (!value || !value->data)) break;
+        previous[applied] = value ? *value : (lexbor_str_t){0};
+        if (value) *value = (lexbor_str_t){0};
+        if (!controller_attribute_set(option, option_marker,
+                                      state[applied] == '1' ? "true" : "false")) {
+            if (value) *value = previous[applied];
+            break;
         }
     }
-    return true;
+    bool ok = applied == count
+        && (!controller || controller_native_default_refresh(controller));
+    if (controller && !controller->navigation->page.loaded) return false;
+    for (size_t i = 0; i < applied; i++) {
+        if (previous[i].data) {
+            lexbor_str_t *value = &previous[i];
+            if (!ok) value = lxb_dom_element_attr_by_name(
+                lxb_dom_interface_element(options[i]), (const lxb_char_t *) option_marker,
+                sizeof(option_marker) - 1)->value;
+            lexbor_str_destroy(value, options[i]->owner_document->text, false);
+            if (!ok) *value = previous[i];
+        } else if (!ok) controller_attribute_remove(options[i], option_marker);
+    }
+    return ok;
 }
 
 static size_t controller_select_history_state(lxb_dom_node_t *select, char *state,
                                                size_t length, bool restore, bool edited_only)
 {
     lxb_dom_node_t *options[128];
-    char previous[128];
     if (!document_element_name_is(select, "select") || state == NULL) return 0;
     size_t count = controller_select_options(select, options);
     if (count == 0 || count > 128u || (restore ? count != length : count > length)) return 0;
@@ -3738,16 +4359,13 @@ static size_t controller_select_history_state(lxb_dom_node_t *select, char *stat
     bool changed = false;
     for (size_t at = 0; at < count; at++) {
         if (state[at] != '0' && state[at] != '1') return SIZE_MAX;
-        size_t n = 0;
-        const char *marker = document_attribute(options[at], "data-tilefinch-option-selected", &n);
-        if (marker != NULL && !((n == 4 && !memcmp(marker, "true", 4))
-            || (n == 5 && !memcmp(marker, "false", 5)))) return SIZE_MAX;
+        if (!controller_option_marker_valid(options[at])) return SIZE_MAX;
         changed |= document_option_selected(options[at]) != (state[at] == '1');
     }
     /* A successful history no-op must not allocate selectedness markers or
        force the caller to rebuild an already-correct label and focus map. */
     if (!changed) return 0;
-    return controller_select_apply(options, count, state, previous) ? count : SIZE_MAX;
+    return controller_select_apply(options, count, state, NULL) ? count : SIZE_MAX;
 }
 
 size_t controller_select_history(lxb_dom_node_t *select, char *state,
@@ -3837,14 +4455,14 @@ size_t controller_select_restore_choice(lxb_dom_node_t *select, uint64_t choice)
         match = at;
     }
     if (match == SIZE_MAX) return 0;
-    char state[128], previous[128];
+    char state[128];
     bool changed = false;
     for (size_t at = 0; at < count; at++) {
         state[at] = at == match ? '1' : '0';
         changed |= document_option_selected(options[at]) != (at == match);
     }
     if (!changed) return 0;
-    return controller_select_apply(options, count, state, previous) ? count : SIZE_MAX;
+    return controller_select_apply(options, count, state, NULL) ? count : SIZE_MAX;
 }
 
 static ControllerNativeDefaultResult controller_advance_select(
@@ -3867,15 +4485,10 @@ static ControllerNativeDefaultResult controller_advance_select(
         }
     }
     if (!found || next == selected) return CONTROLLER_NATIVE_DEFAULT_NONE;
-    char previous[128], state[128];
+    char state[128];
     for (size_t at = 0; at < count; at++) state[at] = at == next ? '1' : '0';
-    if (!controller_select_apply(options, count, state, previous))
-        return CONTROLLER_NATIVE_DEFAULT_FAILED;
-    if (controller_native_default_refresh(controller))
-        return CONTROLLER_NATIVE_DEFAULT_CHANGED;
-    controller_select_restore_markers(options, previous, count);
-    (void) controller_native_default_refresh(controller);
-    return CONTROLLER_NATIVE_DEFAULT_FAILED;
+    return controller_select_apply(options, count, state, controller)
+        ? CONTROLLER_NATIVE_DEFAULT_CHANGED : CONTROLLER_NATIVE_DEFAULT_FAILED;
 }
 
 static bool controller_parse_number(const char *text, size_t length,
@@ -3942,9 +4555,10 @@ static ControllerNativeDefaultResult controller_advance_range(
         document_control_mark_user_edit(node);
         return CONTROLLER_NATIVE_DEFAULT_CHANGED;
     }
-    (void) document_control_value_restore(
-        &controller->navigation->page.document, node, &state_snapshot);
-    (void) controller_native_default_refresh(controller);
+    if (controller->navigation->page.loaded)
+        (void) document_control_value_restore(
+            &controller->navigation->page.document, node, &state_snapshot);
+    else budget_free(controller->navigation->budget, state_snapshot.retained_value);
     return CONTROLLER_NATIVE_DEFAULT_FAILED;
 }
 
@@ -3958,38 +4572,12 @@ typedef enum {
 typedef struct {
     lxb_dom_node_t *node;
     ControllerResetKind kind;
-    bool attribute_present;
-    bool attribute_true;
-    DocumentControlValueSnapshot value_state;
-    DocumentControlCheckedSnapshot checked_state;
+    union {
+        DocumentControlValueSnapshot value_state;
+        DocumentControlCheckedSnapshot checked_state;
+        ParkedAttribute marker;
+    };
 } ControllerResetSnapshot;
-
-static void controller_reset_restore(
-    BrowserController *controller, ControllerResetSnapshot *snapshots,
-    size_t count)
-{
-    for (size_t at = 0; at < count; at++) {
-        ControllerResetSnapshot *snapshot = &snapshots[at];
-        if (snapshot->kind == CONTROLLER_RESET_CHECKED) {
-            (void) document_control_checked_restore(
-                &controller->navigation->page.document, snapshot->node,
-                &snapshot->checked_state);
-        } else if (snapshot->kind == CONTROLLER_RESET_VALUE) {
-            if (snapshot->value_state.transaction_active) {
-                (void) document_control_value_restore(
-                    &controller->navigation->page.document, snapshot->node,
-                    &snapshot->value_state);
-            }
-        } else if (snapshot->attribute_present) {
-            (void) controller_attribute_set(
-                snapshot->node, "data-tilefinch-option-selected",
-                snapshot->attribute_true ? "true" : "false");
-        } else {
-            (void) controller_attribute_remove(
-                snapshot->node, "data-tilefinch-option-selected");
-        }
-    }
-}
 
 static ControllerNativeDefaultResult controller_reset_form(
     BrowserController *controller, lxb_dom_node_t *form)
@@ -4000,35 +4588,16 @@ static ControllerNativeDefaultResult controller_reset_form(
     size_t admitted_count = 0;
     size_t visited = 0;
     for (lxb_dom_node_t *at = form->first_child;
-         at != NULL && visited++ < 65536u;) {
+         at != NULL && visited++ < 65536u;
+         at = controller_next_node(at, form, false)) {
         bool admitted = document_element_name_is(at, "input")
             || document_element_name_is(at, "textarea")
             || (document_element_name_is(at, "option")
-                && has_attribute(
-                    at, "data-tilefinch-option-selected"));
+                && has_attribute(at, option_marker));
         if (admitted && ++admitted_count > 128u)
             return CONTROLLER_NATIVE_DEFAULT_FAILED;
-        if (document_element_name_is(at, "option")
-            && has_attribute(at, "data-tilefinch-option-selected")) {
-            size_t marker_length = 0;
-            const char *marker = document_attribute(
-                at, "data-tilefinch-option-selected", &marker_length);
-            if (marker == NULL
-                || !((marker_length == 4u
-                      && memcmp(marker, "true", 4u) == 0)
-                     || (marker_length == 5u
-                         && memcmp(marker, "false", 5u) == 0))) {
-                return CONTROLLER_NATIVE_DEFAULT_FAILED;
-            }
-        }
-        if (at->first_child != NULL) {
-            at = at->first_child;
-            continue;
-        }
-        while (at != NULL && at != form && at->next == NULL)
-            at = at->parent;
-        if (at == NULL || at == form) break;
-        at = at->next;
+        if (document_element_name_is(at, "option") && !controller_option_marker_valid(at))
+            return CONTROLLER_NATIVE_DEFAULT_FAILED;
     }
     if (visited >= 65536u) return CONTROLLER_NATIVE_DEFAULT_FAILED;
     if (admitted_count == 0) return CONTROLLER_NATIVE_DEFAULT_NONE;
@@ -4038,13 +4607,15 @@ static ControllerNativeDefaultResult controller_reset_form(
     size_t snapshot_count = 0;
     visited = 0;
     for (lxb_dom_node_t *at = form->first_child;
-         at != NULL && visited++ < 65536u;) {
-        if (document_element_name_is(at, "input")) {
+         at != NULL && visited++ < 65536u;
+         at = controller_next_node(at, form, false)) {
+        bool input = document_element_name_is(at, "input");
+        if (input || document_element_name_is(at, "textarea")) {
             ControllerResetSnapshot *snapshot =
                 &snapshots[snapshot_count++];
             snapshot->node = at;
-            if (attribute_is(at, "type", "checkbox")
-                || attribute_is(at, "type", "radio")) {
+            if (input && (attribute_is(at, "type", "checkbox")
+                || attribute_is(at, "type", "radio"))) {
                 if (!document_control_checked_snapshot(
                         &controller->navigation->page.document, at,
                         &snapshot->checked_state)) goto failed;
@@ -4062,40 +4633,13 @@ static ControllerNativeDefaultResult controller_reset_form(
                     snapshot->kind = CONTROLLER_RESET_VALUE;
                 }
             }
-        } else if (document_element_name_is(at, "textarea")) {
-            ControllerResetSnapshot *snapshot =
-                &snapshots[snapshot_count++];
-            snapshot->node = at;
-            if (!document_control_value_snapshot(
-                    &controller->navigation->page.document, at,
-                    &snapshot->value_state)) goto failed;
-            if (snapshot->value_state.state_present
-                && snapshot->value_state.value_present) {
-                if (!snapshot->value_state.default_value_known) goto failed;
-                snapshot->kind = CONTROLLER_RESET_VALUE;
-            }
         } else if (document_element_name_is(at, "option")
-                   && has_attribute(
-                          at, "data-tilefinch-option-selected")) {
+                   && has_attribute(at, option_marker)) {
             ControllerResetSnapshot *snapshot =
                 &snapshots[snapshot_count++];
             snapshot->node = at;
             snapshot->kind = CONTROLLER_RESET_OPTION;
-            snapshot->attribute_present = true;
-            size_t marker_length = 0;
-            const char *marker = document_attribute(
-                at, "data-tilefinch-option-selected", &marker_length);
-            snapshot->attribute_true = marker != NULL && marker_length == 4u
-                && memcmp(marker, "true", 4u) == 0;
         }
-        if (at->first_child != NULL) {
-            at = at->first_child;
-            continue;
-        }
-        while (at != NULL && at != form && at->next == NULL)
-            at = at->parent;
-        if (at == NULL || at == form) break;
-        at = at->next;
     }
     if (visited >= 65536u || snapshot_count != admitted_count) goto failed;
     bool changed = false;
@@ -4121,39 +4665,38 @@ static ControllerNativeDefaultResult controller_reset_form(
                 changed = true;
             }
         } else if (snapshot->kind == CONTROLLER_RESET_OPTION) {
-            if (!controller_attribute_remove(
-                    snapshot->node,
-                    "data-tilefinch-option-selected")) goto rollback;
+            snapshot->marker = park_attribute(snapshot->node, option_marker);
             changed = true;
         }
     }
-    if (!changed) {
-        for (size_t at = 0; at < snapshot_count; at++) {
-            if (snapshots[at].value_state.transaction_active) {
-                document_control_value_commit(
-                    &controller->navigation->page.document,
-                    &snapshots[at].value_state);
-            }
+    if (changed) document_style_changed();
+    if (!changed || controller_native_default_refresh(controller)) {
+        for (size_t i = 0; i < snapshot_count; i++) {
+            ControllerResetSnapshot *item = &snapshots[i];
+            if (item->kind == CONTROLLER_RESET_VALUE && item->value_state.transaction_active)
+                document_control_value_commit(&controller->navigation->page.document, &item->value_state);
+            if (item->kind == CONTROLLER_RESET_OPTION)
+                finish_attribute(item->node, item->marker, true);
         }
         budget_free(controller->navigation->budget, snapshots);
-        return CONTROLLER_NATIVE_DEFAULT_NONE;
+        return changed ? CONTROLLER_NATIVE_DEFAULT_CHANGED : CONTROLLER_NATIVE_DEFAULT_NONE;
     }
-    document_style_changed();
-    if (!controller_native_default_refresh(controller)) goto rollback;
-    for (size_t at = 0; at < snapshot_count; at++) {
-        if (snapshots[at].value_state.transaction_active) {
-            document_control_value_commit(
-                &controller->navigation->page.document,
-                &snapshots[at].value_state);
+rollback:
+    for (size_t i = 0; i < snapshot_count; i++) {
+        ControllerResetSnapshot *item = &snapshots[i];
+        PocDocument *doc = &controller->navigation->page.document;
+        if (item->kind == CONTROLLER_RESET_VALUE && item->value_state.transaction_active) {
+            if (controller->navigation->page.loaded)
+                (void) document_control_value_restore(doc, item->node, &item->value_state);
+            else budget_free(controller->navigation->budget, item->value_state.retained_value);
+        } else if (controller->navigation->page.loaded) {
+            if (item->kind == CONTROLLER_RESET_CHECKED)
+                (void) document_control_checked_restore(doc, item->node, &item->checked_state);
+            if (item->kind == CONTROLLER_RESET_OPTION && item->marker.attr)
+                finish_attribute(item->node, item->marker, false);
         }
     }
-    budget_free(controller->navigation->budget, snapshots);
-    return CONTROLLER_NATIVE_DEFAULT_CHANGED;
-
-rollback:
-    controller_reset_restore(controller, snapshots, snapshot_count);
     document_style_changed();
-    (void) controller_native_default_refresh(controller);
 failed:
     budget_free(controller->navigation->budget, snapshots);
     return CONTROLLER_NATIVE_DEFAULT_FAILED;
@@ -4209,30 +4752,15 @@ static ControllerNativeDefaultResult controller_native_default(
         lxb_dom_node_t *form = form_owner(node);
         result = form == NULL ? CONTROLLER_NATIVE_DEFAULT_NONE
                               : controller_reset_form(controller, form);
-    } else if (document_element_name_is(node, "summary")
-               && node->parent != NULL
-               && document_element_name_is(node->parent, "details")) {
-        lxb_dom_node_t *first_summary = NULL;
-        for (lxb_dom_node_t *child = node->parent->first_child;
-             child != NULL; child = child->next) {
-            if (document_element_name_is(child, "summary")) {
-                first_summary = child;
-                break;
-            }
-        }
-        if (first_summary == node) {
-            bool open = has_attribute(node->parent, "open");
-            bool changed = open
-                ? controller_attribute_remove(node->parent, "open")
-                : controller_attribute_set(node->parent, "open", "");
-            if (!changed) return CONTROLLER_NATIVE_DEFAULT_FAILED;
-            if (controller_native_default_refresh_changed(controller, node->parent))
-                return CONTROLLER_NATIVE_DEFAULT_CHANGED;
-            (void) (open
-                ? controller_attribute_set(node->parent, "open", "")
-                : controller_attribute_remove(node->parent, "open"));
-            (void) controller_native_default_refresh_changed(controller, node->parent);
-            return CONTROLLER_NATIVE_DEFAULT_FAILED;
+    } else if (document_node_is_tag(node, LXB_TAG_SUMMARY)
+               || document_node_is_tag(node, LXB_TAG_DETAILS)) {
+        /* The engine's own label is a control of the <details> itself. */
+        bool own = document_node_is_tag(node, LXB_TAG_DETAILS);
+        lxb_dom_node_t *details = own ? node : node->parent;
+        if (document_node_is_tag(details, LXB_TAG_DETAILS)
+            && document_details_summary(details) == (own ? NULL : node)) {
+            return controller_set_open(controller, details, !has_attribute(details, "open"))
+                ? CONTROLLER_NATIVE_DEFAULT_CHANGED : CONTROLLER_NATIVE_DEFAULT_FAILED;
         }
     } else if (document_element_name_is(node, "label")) {
         lxb_dom_node_t *control = controller_label_control(controller, node);
@@ -4300,6 +4828,48 @@ bool controller_restore_focus_node(BrowserController *controller,
     return true;
 }
 
+bool controller_follow_page_focus(BrowserController *controller,
+                                  lxb_dom_node_t *node, bool reveal)
+{
+    if (controller == NULL || controller->navigation == NULL) return false;
+    bool region = controller->focus_kind == CONTROLLER_FOCUS_LINK
+        || controller->focus_kind == CONTROLLER_FOCUS_CONTROL;
+    lxb_dom_node_t *current = region || controller->focus_kind
+            == CONTROLLER_FOCUS_POINTER ? retained_focus_node(controller) : NULL;
+    bool was_hidden = controller->focus_indicator_hidden;
+    if (node == NULL) {
+        if (region) controller->focus_indicator_hidden = true;
+        return region && !was_hidden;
+    }
+    /* The input that is being handled focused what it pressed. */
+    if (current != NULL && (node == current
+            || (!region && document_flat_node_within(current, node)))) {
+        if (!region || !was_hidden) return false;
+        /* Blurred since, and focused again. */
+        controller->focus_indicator_hidden = false;
+        if (reveal) (void) controller_reveal_focus(controller);
+        return true;
+    }
+    const LayoutDocument *layout = &controller->navigation->page.layout;
+    bool control = false;
+    size_t index = 0;
+    if (!layout_focus_for_node(layout, node, &control, &index)
+        || !resolve_focus_node(controller, node)) {
+        /* Focused, but nothing a press could act on (a heading, a panel). */
+        if (region) controller->focus_indicator_hidden = true;
+        bool moved = reveal && controller_reveal_node(controller, node);
+        return moved || (region && !was_hidden);
+    }
+    ControlType type = control ? layout->controls[index].type : CONTROL_BUTTON;
+    controller->focus_moves++;
+    controller->focus_indicator_hidden = controller->pointer_modality
+        && type != CONTROL_INPUT && type != CONTROL_TEXTAREA
+        && type != CONTROL_EDITABLE;
+    controller_refresh_authored_focus_outline(controller, node);
+    if (reveal) (void) controller_reveal_focus(controller);
+    return true;
+}
+
 bool controller_rebind_focus(BrowserController *controller)
 {
     if (controller == NULL || controller->navigation == NULL) return false;
@@ -4344,6 +4914,9 @@ static bool focused_rect_shifted(const BrowserController *controller,
     bool region = current_focus_region(
         controller, &control_focus, &region_index);
     if (region) {
+        if (!control_focus)
+            region_index = link_focus_region(
+                &controller->navigation->page.layout, region_index);
         if (!focus_region_rect(
                 controller, NULL, control_focus, region_index, false,
                                &rx, &ry, &rw, &rh)) return false;
@@ -4428,7 +5001,8 @@ static bool focused_rect_shifted(const BrowserController *controller,
             int right = rx + rw, bottom = ry + rh;
             for (size_t i = 0; node != NULL && i < layout->link_count; i++) {
                 const LinkRegion *link = &layout->links[i];
-                if (link->node != node) continue;
+                if (link->node != node
+                    || link_focus_region(layout, i) != i) continue;
                 int part_x = link->x + sx;
                 int part_y = link->y + sy;
                 if (part_x < rx) rx = part_x;
@@ -4441,15 +5015,16 @@ static bool focused_rect_shifted(const BrowserController *controller,
             rw = right - rx;
             rh = bottom - ry;
         }
-    } else if (controller->focus_kind == CONTROLLER_FOCUS_POINTER
-               && controller->pointer_node != NULL) {
+    } else if (controller->focus_kind == CONTROLLER_FOCUS_POINTER) {
+        lxb_dom_node_t *pointer = controller_pointer_target(controller);
+        if (!pointer) return false;
         LayoutScrollPlacement placement;
-        if (layout_node_scroll_placement(
-                &controller->navigation->page.layout, NULL,
-                controller->pointer_node, &placement)) {
-            sx = placement.dx;
-            sy = placement.dy;
-        }
+        const NavigationEntry *entry = navigation_current(controller->navigation);
+        controller_region_placement(&controller->navigation->page.layout, NULL,
+            pointer, entry ? entry->scroll_y : 0, controller->viewport_height,
+            true, &placement);
+        sx = placement.dx;
+        sy = placement.dy;
         rx = controller_add_coordinate(controller->pointer_x, sx);
         ry = controller_add_coordinate(controller->pointer_y, sy);
         rw = controller->pointer_width; rh = controller->pointer_height;
@@ -4486,7 +5061,7 @@ bool controller_focused_clip(const BrowserController *controller,
     const LayoutDocument *layout = &controller->navigation->page.layout;
     LayoutScrollPlacement placement;
     if (!layout_node_overflow_placement(
-            layout, controller_focused_node(controller), &placement))
+            layout, retained_focus_node(controller), &placement))
         return true;
     /* The clips sit in the scrolled document space the focus geometry
        reaches before any viewport-fixed pinning; pin them alike. */
@@ -4602,9 +5177,11 @@ bool controller_activate(BrowserController *controller,
     if (controller == NULL || controller->navigation == NULL
         || action == NULL) return false;
     controller->enter_release_pending = false;
+    ControllerPress press = controller_press_begin(controller);
     bool activated = controller_activate_press(controller, action);
+    if (controller->pointer_click_pending) controller_pointer_discard_click(controller);
     controller_enter_up(controller);
-    return activated;
+    return controller_press_end(controller, &press, action) && activated;
 }
 
 static bool controller_activate_press(BrowserController *controller,
@@ -4616,15 +5193,35 @@ static bool controller_activate_press(BrowserController *controller,
     NavigationSession *navigation = controller->navigation;
     if (controller->focus_kind != CONTROLLER_FOCUS_NONE
         && !resolve_focus_node(controller, retained_focus_node(controller))) {
-        controller->pointer_click_pending = false;
+        controller_pointer_discard_click(controller);
         return false;
     }
+    /* What a pointer pressed was not behind a dialog when it went down, and
+       its click goes ahead though the page opened one since. A key press on
+       what is behind one does nothing. */
+    if (!controller->pointer_click_pending
+        && controller->focus_kind != CONTROLLER_FOCUS_NONE
+        && controller_blocked(controller_modal(controller),
+                              retained_focus_node(controller))) return true;
     const LayoutDocument *layout = &navigation->page.layout;
+    lxb_dom_node_t *link = NULL;
+    const char *address = NULL;
+    size_t address_length = 0;
     if (controller->focus_kind == CONTROLLER_FOCUS_LINK
         && controller->focus_index < layout->link_count) {
-        const LinkRegion *link = &layout->links[controller->focus_index];
+        const LinkRegion *region = &layout->links[controller->focus_index];
+        link = region->node;
+        address = region->url;
+        address_length = region->url_length;
+    } else if (controller->focus_kind == CONTROLLER_FOCUS_POINTER
+               && retained_focus_node(controller) != NULL) {
+        /* A link without a region: around a shape in an <svg>. */
+        link = retained_focus_node(controller);
+        address = controller_link_address(link, &address_length);
+    }
+    if (address != NULL) {
         const NavigationEntry *current = navigation_current(navigation);
-        lxb_dom_node_t *node = link->node;
+        lxb_dom_node_t *node = link;
         /* An engine shortcut is local even if the author's <base> points
            to a different page or origin. Authored links still use <base>. */
         bool native_skip = has_attribute(node, READER_BASIC_SKIP_MARKER)
@@ -4636,19 +5233,19 @@ static bool controller_activate_press(BrowserController *controller,
         /* An over-limit URL cannot be represented as a navigation target;
            copying a prefix would follow a different address. The click
            still reaches page handlers below. */
-        bool oversized = link->url_length >= sizeof(action->url);
+        bool oversized = address_length >= sizeof(action->url);
         bool resolved = !oversized && current != NULL
-            && fetch_resolve_url(resolution_base, link->url, action->url,
+            && fetch_resolve_url(resolution_base, address, action->url,
                                  sizeof(action->url));
         if (native_skip && !resolved) return false;
         if (!resolved && !oversized) {
-            size_t length = link->url_length;
+            size_t length = address_length;
             if (length >= sizeof(action->url)) length = sizeof(action->url) - 1;
-            memcpy(action->url, link->url, length);
+            memcpy(action->url, address, length);
             action->url[length] = '\0';
         }
         bool javascript_reference = controller_javascript_reference(
-            link->url, link->url_length);
+            address, address_length);
         action->type = javascript_reference
             ? CONTROLLER_ACTION_CONTROL : CONTROLLER_ACTION_NAVIGATE;
         if (javascript_reference) action->url[0] = '\0';
@@ -4686,9 +5283,12 @@ static bool controller_activate_press(BrowserController *controller,
            control after its ordinary click handler runs, never a fetch. */
         return true;
     }
-    if (controller->focus_kind == CONTROLLER_FOCUS_CONTROL
-        && controller->focus_index < layout->control_count) {
-        lxb_dom_node_t *node = layout->controls[controller->focus_index].node;
+    bool control = controller->focus_kind == CONTROLLER_FOCUS_CONTROL
+        && controller->focus_index < layout->control_count;
+    lxb_dom_node_t *node = control ? layout->controls[controller->focus_index].node
+        : (controller->focus_kind == CONTROLLER_FOCUS_POINTER
+            ? retained_focus_node(controller) : NULL);
+    if (node != NULL) {
         /* Engine-marked recovery controls are browser chrome embedded in the
            page flow, not author controls. Dispatching their activation into
            a degraded realm would let the failed page cancel or remove the
@@ -4705,10 +5305,10 @@ static bool controller_activate_press(BrowserController *controller,
            here only on a readonly field, which the PSP cannot type into: in
            a form it submits as Enter does, and outside one it stays a
            press that clicks (a readonly field that opens a picker). */
-        if (input_blocks_implicit_submission(node)
+        if (control && input_blocks_implicit_submission(node)
             && (form_owner(node) != NULL
                 || !has_attribute(node, "readonly"))) {
-            controller->pointer_click_pending = false;
+            controller_pointer_discard_click(controller);
             controller->activations++;
             return controller_enter_in_field(controller, node, action);
         }
@@ -4730,8 +5330,8 @@ static bool controller_activate_press(BrowserController *controller,
            page's handler cancels it or fails (a page player whose own
            play() has nothing the PSP can open would otherwise leave Cross
            doing nothing). */
-        bool media_element = document_element_name_is(node, "video")
-            || document_element_name_is(node, "audio");
+        bool media_element = control && (document_element_name_is(node, "video")
+            || document_element_name_is(node, "audio"));
         action->activation_outcome =
             controller_dispatch_activation(controller, node, true);
         if (action->activation_outcome == CONTROLLER_ACTIVATION_CANCELLED
@@ -4775,88 +5375,18 @@ static bool controller_activate_press(BrowserController *controller,
             return controller_build_media_action(
                 controller, node, action);
         }
-        bool submit = node_is_submit_button(node);
-        lxb_dom_node_t *form = submit ? form_owner(node) : NULL;
-        if (form != NULL) {
-            return controller_build_form_action_with_outcome(
-                controller, form, node, true,
-                action->activation_outcome, action);
-        }
-        (void) controller_try_structured_audio_fallback(
-            controller, node, handlers_before, action);
-        controller_note_stopped_scripts(controller, node, native_nothing, action);
-        return true;
-    }
-    if (controller->focus_kind == CONTROLLER_FOCUS_POINTER
-        && retained_focus_node(controller) != NULL) {
-        lxb_dom_node_t *node = retained_focus_node(controller);
-        if (controller_is_declared_media_card(controller, node)) {
-            controller->activations++;
-            return controller_build_document_media_action(
-                controller, action);
-        }
-        ControllerChoiceSnapshot choice_snapshots[128];
-        size_t choice_snapshot_count = 0;
-        if (!controller_choice_snapshot(
-                controller, node, choice_snapshots,
-                &choice_snapshot_count)) return false;
-        long activation_handle = controller_node_snapshot_handle(
-            controller, node);
-        if (navigation->page.runtime != NULL && activation_handle == 0)
-            return false;
-        size_t handlers_before = navigation->page.script_result
-            .event_handlers_invoked;
-        action->type = CONTROLLER_ACTION_CONTROL;
-        controller->activations++;
-        bool native_nothing = false;
-        action->activation_outcome =
-            controller_dispatch_activation(controller, node, true);
-        if (action->activation_outcome == CONTROLLER_ACTIVATION_CANCELLED) {
-            action->type = CONTROLLER_ACTION_NONE;
-        } else {
-            node = controller_node_snapshot_resolve(
-                controller, activation_handle, node);
-            if (node == NULL) {
-                if (action->activation_outcome
-                        == CONTROLLER_ACTIVATION_RUNTIME_FAILED) {
-                    controller_choice_restore(
-                        controller, choice_snapshots,
-                        choice_snapshot_count);
-                }
-                action->type = CONTROLLER_ACTION_NONE;
-                return true;
-            }
-            if (action->activation_outcome
-                    == CONTROLLER_ACTIVATION_RUNTIME_UNAVAILABLE
-                || action->activation_outcome
-                    == CONTROLLER_ACTIVATION_RUNTIME_REFUSED) {
-                ControllerNativeDefaultResult default_result =
-                    controller_native_default(controller, node, 0);
-                if (default_result == CONTROLLER_NATIVE_DEFAULT_FAILED)
-                    return false;
-                native_nothing =
-                    default_result == CONTROLLER_NATIVE_DEFAULT_NONE;
-            }
-            if (action->activation_outcome
-                    == CONTROLLER_ACTIVATION_RUNTIME_FAILED) {
-                controller_choice_restore(
-                    controller, choice_snapshots, choice_snapshot_count);
-                action->type = CONTROLLER_ACTION_NONE;
-                return true;
-            }
-        }
-        if (action->type == CONTROLLER_ACTION_NONE) {
-            return true;
-        } else if (document_element_name_is(node, "video")
-                   || document_element_name_is(node, "audio")) {
-            return controller_build_media_action(
-                controller, node, action);
+        if (control) {
+            lxb_dom_node_t *form = node_is_submit_button(node) ? form_owner(node) : NULL;
+            if (form != NULL)
+                return controller_build_form_action_with_outcome(
+                    controller, form, node, true,
+                    action->activation_outcome, action);
         } else {
             /* A painted descendant of a control without a ControlRegion
                still activates that control. The click above targets the
                descendant; only its uncancelled default walks to the button. */
             lxb_dom_node_t *at = node;
-            for (unsigned depth = 0; at != NULL && depth < 256;
+            for (unsigned depth = 0; at != NULL && depth < DOCUMENT_ANCESTOR_LIMIT;
                  depth++, at = at->parent) {
                 if (node_is_submit_button(at)) {
                     lxb_dom_node_t *form = node_effectively_disabled(at)
@@ -4872,11 +5402,10 @@ static bool controller_activate_press(BrowserController *controller,
                     || document_element_name_is(at, "form")
                     || document_node_is_shadow_carrier(at)) break;
             }
-            (void) controller_try_structured_audio_fallback(
-                controller, node, handlers_before, action);
-            controller_note_stopped_scripts(
-                controller, node, native_nothing, action);
         }
+        (void) controller_try_structured_audio_fallback(
+            controller, node, handlers_before, action);
+        controller_note_stopped_scripts(controller, node, native_nothing, action);
         return true;
     }
     return false;
@@ -4891,93 +5420,354 @@ static void controller_abort_edit_events(BrowserController *controller)
         || navigation->page.document.html == NULL) return;
     (void) navigation_dispatch_node_input_event(
         navigation, lxb_dom_interface_node(navigation->page.document.html),
-        "inputabort", NULL, "", NULL);
+        "inputabort", NULL, "", NULL, -1);
 }
 
-/* A keyboard replacement describes the whole plain text. Only change a
-   single text run when the unchanged prefix and suffix prove the target.
-   Never flatten paragraphs, inline formatting or embedded controls. */
-static lxb_dom_node_t *editable_run(lxb_dom_node_t *root,
-                                    const char **value, size_t *length)
+/* Bytes of TEXT that hold *UNITS UTF-16 units, or all of it when it holds
+   fewer; *UNITS becomes what those bytes hold. */
+static size_t text_units(const char *text, size_t length, size_t *units)
 {
-    if (!root->first_child) return root;
-    size_t visited = 0, total = 0, start = 0;
-    lxb_dom_node_t *target = NULL;
-    char old[CONTROLLER_EDIT_LIMIT + 1];
-    bool prefix = true;
-    for (lxb_dom_node_t *at = root->first_child; at; at = form_tree_next(at, root, false)) {
-        if (++visited > CONTROLLER_FORM_NODE_LIMIT) return NULL;
-        if (at->type != LXB_DOM_NODE_TYPE_TEXT) continue;
-        lexbor_str_t text = lxb_dom_interface_character_data(at)->data;
-        if (text.length > CONTROLLER_EDIT_LIMIT - total) return NULL;
-        if (text.length) memcpy(old + total, text.data, text.length);
-        if (prefix) {
-            start = total;
-            target = at;
-            prefix = text.length <= *length - total &&
-                !memcmp(old + total, *value + total, text.length);
-        }
-        total += text.length;
+    size_t at = 0, held = 0;
+    while (at < length && held < *units) {
+        unsigned char lead = (unsigned char) text[at];
+        size_t step = lead < 0x80u ? 1u : lead < 0xe0u ? 2u
+            : lead < 0xf0u ? 3u : 4u;
+        held += step == 4u ? 2u : 1u;
+        at += step < length - at ? step : length - at;
     }
-    if (!target) {
-        /* Empty editors often contain a paragraph with a placeholder
-           break. Insert before it rather than replacing the paragraph. */
-        target = root;
-        while (target->first_child) {
-            lxb_dom_node_t *child = target->first_child;
-            if (child->next || attribute_is(child, "contenteditable", "false")) return NULL;
-            if (document_node_is_tag(child, LXB_TAG_BR)) return child;
-            if (!document_node_is_tag(child, LXB_TAG_P)
-                && !document_node_is_tag(child, LXB_TAG_DIV)
-                && !document_node_is_tag(child, LXB_TAG_SPAN)) return NULL;
-            target = child;
-        }
-        return target;
+    *units = held;
+    return at;
+}
+
+/* An empty editor often contains a paragraph with a placeholder break.
+   Insert before it rather than replacing the paragraph. */
+static lxb_dom_node_t *editable_empty_target(lxb_dom_node_t *target)
+{
+    while (target->first_child) {
+        lxb_dom_node_t *child = target->first_child;
+        if (child->next || attribute_is(child, "contenteditable", "false")) return NULL;
+        if (document_node_is_tag(child, LXB_TAG_BR)) return child;
+        if (!document_node_is_tag(child, LXB_TAG_P)
+            && !document_node_is_tag(child, LXB_TAG_DIV)
+            && !document_node_is_tag(child, LXB_TAG_SPAN)) return NULL;
+        target = child;
     }
-    size_t tail = total - start - lxb_dom_interface_character_data(target)->data.length;
-    if (tail > *length - start || memcmp(old + total - tail, *value + *length - tail, tail))
-        return NULL;
-    for (lxb_dom_node_t *at = target->parent; at != root; at = at->parent)
-        if (attribute_is(at, "contenteditable", "false")
-            || document_element_name_is(at, "script") || document_element_name_is(at, "style"))
-            return NULL;
-    *value += start;
-    *length -= start + tail;
     return target;
 }
 
-static bool set_control_value(BrowserController *controller,
-                              const char *value, size_t length,
-                              const char *data, const char *input_type)
+/* The old display list may borrow a text node's actual bytes. Swap
+   strings, never overwrite them. The common one-node edit needs no
+   allocated undo record; more records are bounded by the form walk. */
+typedef struct EditableChange {
+    lxb_dom_node_t *node;
+    lexbor_str_t old;
+    bool inserted;
+    struct EditableChange *next;
+} EditableChange;
+
+static void editable_finish(Budget *budget, EditableChange *change,
+                            bool live, bool commit)
+{
+    EditableChange *first = change;
+    while (change != NULL) {
+        EditableChange *next = change->next;
+        /* When an unrelated author mutation retired the document, its
+           text arena went with it. Only the undo records remain ours. */
+        if (live && change->node) {
+            lxb_dom_node_t *node = change->node;
+            if (change->inserted) {
+                if (!commit) lxb_dom_node_destroy(node);
+            } else {
+                lexbor_str_t *current = &lxb_dom_interface_character_data(node)->data;
+                lexbor_str_destroy(commit ? &change->old : current,
+                                   node->owner_document->text, false);
+                if (!commit) *current = change->old;
+            }
+        }
+        if (change != first) budget_free(budget, change);
+        change = next;
+    }
+}
+
+/* Puts TYPED over the bytes [LO, HI) of ROOT's text, in the text nodes that
+   hold them: paragraphs, inline formatting and embedded controls stay. A
+   keyboard's replacement of the whole text (WHOLE) must fall within one
+   node, since its text does not say where the others begin. */
+static bool editable_splice(lxb_dom_node_t *root, Budget *budget,
+                            EditableChange *change,
+                            size_t lo, size_t hi, bool whole,
+                            const char *typed, size_t typed_length)
+{
+    bool placed = false, writing = false;
+    for (;;) {
+        size_t visited = 0, start = 0;
+        for (lxb_dom_node_t *at = root->first_child; at;) {
+            lxb_dom_node_t *next = form_tree_next(at, root, false);
+            if (++visited > CONTROLLER_FORM_NODE_LIMIT) return false;
+            if (at->type != LXB_DOM_NODE_TYPE_TEXT) { at = next; continue; }
+            lexbor_str_t text = lxb_dom_interface_character_data(at)->data;
+            size_t end = start + text.length;
+            /* Typing at the edge of two nodes extends the first. */
+            bool touched = !placed ? lo <= end : start < hi;
+            if (touched) {
+                size_t from = lo > start ? lo - start : 0;
+                size_t to = hi < end ? hi - start : text.length;
+                size_t insert = placed ? 0 : typed_length;
+                if (whole && hi > end) return false;
+                if (!writing) {
+                    for (lxb_dom_node_t *up = at->parent; up != root; up = up->parent)
+                        if (attribute_is(up, "contenteditable", "false")
+                            || document_element_name_is(up, "script")
+                            || document_element_name_is(up, "style")) return false;
+                } else {
+                    size_t length = from + insert + text.length - to;
+                    if (change->node) {
+                        change->next = budget_calloc(budget, 1, sizeof(*change));
+                        if (!change->next) return false;
+                        change = change->next;
+                    }
+                    lexbor_str_t replacement = {0};
+                    lxb_char_t *joined = lexbor_str_init(&replacement,
+                        at->owner_document->text, length);
+                    if (!joined) return false;
+                    if (from) memcpy(joined, text.data, from);
+                    if (insert) memcpy(joined + from, typed, insert);
+                    if (text.length > to)
+                        memcpy(joined + from + insert, text.data + to, text.length - to);
+                    joined[length] = 0;
+                    replacement.length = length;
+                    change->node = at;
+                    change->old = text;
+                    lxb_dom_interface_character_data(at)->data = replacement;
+                }
+                placed = true;
+            }
+            start = end;
+            at = next;
+        }
+        if (writing) return placed;
+        if (!placed) break;
+        placed = false;
+        writing = true;
+    }
+    lxb_dom_node_t *target = root->first_child ? editable_empty_target(root) : root;
+    if (target == NULL) return false;
+    lxb_dom_text_t *text = lxb_dom_document_create_text_node(
+        target->owner_document, (const lxb_char_t *) typed, typed_length);
+    if (!text) return false;
+    change->node = lxb_dom_interface_node(text);
+    change->inserted = true;
+    if (document_node_is_tag(target, LXB_TAG_BR))
+        lxb_dom_node_insert_before(target, change->node);
+    else lxb_dom_node_insert_child(target, change->node);
+    return true;
+}
+
+/* An edit ends at the caret, which the field and the scroll containers
+   around it keep in view. */
+static __attribute__((noinline)) void reveal_edit_end(
+    LayoutDocument *layout, lxb_dom_node_t *node, bool after_break)
+{
+    const LayoutNodeBox *box = layout_box_for_node(layout, node);
+    if (box == NULL) return;
+    bool textarea = document_node_is_tag(node, LXB_TAG_TEXTAREA);
+    if (textarea) (void) layout_scroll_node(layout, node, 0, INT_MAX);
+    size_t at = box->command_end < layout->count
+        ? box->command_end : layout->count;
+    while (at > box->command_start && layout->commands[at - 1].type != DRAW_TEXT)
+        at--;
+    if (at <= box->command_start) return;
+    const DrawCommand *last = &layout->commands[at - 1];
+    if (textarea)
+        (void) layout_scroll_rect_reveal(
+            layout, node, box->x,
+            last->y + (after_break ? last->height : 0) - box->scroll_y,
+            1, last->height);
+    else
+        (void) layout_scroll_command_reveal(layout, at - 1, last->x, last->y,
+                                            1, last->height);
+}
+
+/* The field's text. A NULL output only measures it. False when it is not a
+   text field, or its text is longer than an edit may hold or is one memory
+   could not copy from script: an edit built on what is left would lose the
+   rest. */
+static bool control_text_copy(const BrowserController *controller,
+                              const ControlRegion *control,
+                              char *output, size_t *length)
+{
+    if (control->type != CONTROL_INPUT && control->type != CONTROL_TEXTAREA
+        && control->type != CONTROL_EDITABLE) return false;
+    *length = 0;
+    if (control->type != CONTROL_EDITABLE) {
+        if (document_control_value_refused(
+                &controller->navigation->page.document, control->node))
+            return false;
+        const char *source = document_control_value(control->node, length);
+        if (source == NULL && control->type == CONTROL_INPUT)
+            source = document_attribute(control->node, "value", length);
+        if (source != NULL || control->type == CONTROL_INPUT) {
+            if (*length > DOCUMENT_CONTROL_VALUE_LIMIT
+                || (*length != 0 && memchr(source, 0, *length))) return false;
+            if (output != NULL && *length != 0) memcpy(output, source, *length);
+            return true;
+        }
+    }
+    size_t visited = 0;
+    for (lxb_dom_node_t *at = control->node->first_child; at;
+         at = form_tree_next(at, control->node, false)) {
+        if (++visited > CONTROLLER_FORM_NODE_LIMIT) return false;
+        if (at->type != LXB_DOM_NODE_TYPE_TEXT) continue;
+        lexbor_str_t text = lxb_dom_interface_character_data(at)->data;
+        if (text.length > DOCUMENT_CONTROL_VALUE_LIMIT - *length) return false;
+        if (!text.length) continue;
+        if (memchr(text.data, 0, text.length)) return false;
+        if (output != NULL) memcpy(output + *length, text.data, text.length);
+        *length += text.length;
+    }
+    return true;
+}
+
+/* The field's text with ROOM bytes and a terminator after it, from the page
+   budget: the caller frees it. NULL when there is none or no memory. */
+static char *control_text_take(const BrowserController *controller,
+                               const ControlRegion *control, size_t room,
+                               size_t *length)
+{
+    if (!control_text_copy(controller, control, NULL, length)
+        || room > DOCUMENT_CONTROL_VALUE_LIMIT - *length) return NULL;
+    char *text = budget_malloc(controller->navigation->budget,
+                               *length + room + 1u);
+    if (text == NULL) return NULL;
+    (void) control_text_copy(controller, control, text, length);
+    text[*length] = '\0';
+    return text;
+}
+
+static const ControlRegion *focused_field(const BrowserController *controller)
+{
+    bool control = false;
+    size_t index = 0;
+    return current_focus_region(controller, &control, &index) && control
+        ? &controller->navigation->page.layout.controls[index] : NULL;
+}
+
+/* The page's realm answers for this field's events and selection. */
+static bool field_scripted(const BrowserController *controller,
+                           lxb_dom_node_t *node)
+{
+    return controller->navigation->page.runtime != NULL
+        && !controller_node_in_native_basic_root(controller, node);
+}
+
+/* Where the field's selection began and its caret, in bytes of TEXT. The
+   page's own is what the last input dispatch reported. A field without one
+   has its caret at the end: none is drawn, so that is where a reader
+   expects typing to go. */
+static void field_selection(const BrowserController *controller,
+                            lxb_dom_node_t *node, const char *text,
+                            size_t length, size_t *anchor, size_t *caret)
+{
+    *anchor = *caret = length;
+    if (field_scripted(controller, node)) {
+        double packed = controller->navigation->page.script_result.input_selection;
+        if (packed < 0) return;
+        size_t end = (size_t) (packed / SCRIPT_INPUT_SELECTION_SCALE);
+        size_t start = (size_t) (packed - (double) end * SCRIPT_INPUT_SELECTION_SCALE);
+        *anchor = text_units(text, length, &start);
+        *caret = text_units(text, length, &end);
+    } else if (controller->edit_serial != 0
+               && controller->edit_serial == controller->focus_serial) {
+        if (controller->edit_anchor < length) *anchor = controller->edit_anchor;
+        if (controller->edit_caret < length) *caret = controller->edit_caret;
+    }
+}
+
+static double pack_selection(const char *text, size_t length,
+                             size_t anchor, size_t caret)
+{
+    size_t start = SIZE_MAX, end = SIZE_MAX;
+    (void) text_units(text, anchor < length ? anchor : length, &start);
+    (void) text_units(text, caret < length ? caret : length, &end);
+    return (double) start + (double) end * SCRIPT_INPUT_SELECTION_SCALE;
+}
+
+static size_t text_adjacent(const char *text, size_t length, size_t at,
+                            bool forward)
+{
+    if (forward ? at >= length : at == 0) return at;
+    do at += forward ? 1u : SIZE_MAX;
+    while (at > 0 && at < length
+           && ((unsigned char) text[at] & 0xc0u) == 0x80u);
+    return at;
+}
+
+/* How much of TYPED the field takes over [LO, HI): maxlength counts UTF-16
+   units and limits typing alone, never what a script stores. */
+static size_t field_admits(lxb_dom_node_t *node, const char *text,
+                           size_t length, size_t lo, size_t hi,
+                           char *typed, size_t typed_length)
+{
+    size_t limit_length = 0;
+    const char *limit = document_attribute(node, "maxlength", &limit_length);
+    if (limit == NULL || limit_length == 0 || !isdigit((unsigned char) limit[0]))
+        return typed_length;
+    size_t maximum = (size_t) strtoul(limit, NULL, 10);
+    size_t before = SIZE_MAX, after = SIZE_MAX;
+    (void) text_units(text, lo, &before);
+    (void) text_units(text + hi, length - hi, &after);
+    size_t room = maximum > before + after ? maximum - before - after : 0;
+    size_t units = room;
+    size_t fits = text_units(typed, typed_length, &units);
+    /* A pair that would end past the limit does not fit. */
+    if (units > room) fits = text_adjacent(typed, fits, fits, false);
+    typed[fits] = '\0';
+    return fits;
+}
+
+/* What one edit does to the focused field's text. */
+typedef enum {
+    FIELD_EDIT_REPLACE, /* a keyboard's Done: the whole text */
+    FIELD_EDIT_INSERT, /* over the selection */
+    FIELD_EDIT_BACKSPACE,
+    FIELD_EDIT_DELETE
+} FieldEdit;
+
+/* The edit in field order: keydown and beforeinput, the change where the
+   caret is once they have run, then input. TYPED is the caller's copy of
+   the inserted text, cut here to what the field takes; *SCRATCH holds the
+   new text, for the caller to free. */
+static bool edit_field_with(BrowserController *controller, FieldEdit edit,
+                            char *typed, size_t typed_length,
+                            const char *input_type, char **scratch)
 {
     NavigationSession *navigation = controller->navigation;
     LayoutDocument *layout = &navigation->page.layout;
+    const char *data = typed;
     if (!resolve_focus_node(controller, retained_focus_node(controller))) {
         return false;
     }
     if (controller->focus_kind != CONTROLLER_FOCUS_CONTROL
         || controller->focus_index >= layout->control_count) return false;
     ControlRegion control = layout->controls[controller->focus_index];
-    if (control.type != CONTROL_INPUT && control.type != CONTROL_TEXTAREA
-        && control.type != CONTROL_EDITABLE) {
+    if (controller_blocked(controller_modal(controller), control.node))
         return false;
-    }
     /* Readonly is part of the native mutation boundary, not merely an OSK
        presentation hint. This also protects callers that invoke replacement
        directly without first consulting controller_text_input_info(). */
-    if ((control.type == CONTROL_INPUT
-         || control.type == CONTROL_TEXTAREA)
+    if (control.type != CONTROL_EDITABLE
         && has_attribute(control.node, "readonly")) return false;
-    bool native_basic = controller_node_in_native_basic_root(
-        controller, control.node);
+    size_t length = 0;
+    if (!control_text_copy(controller, &control, NULL, &length)
+        || (typed == NULL && length == 0)) return false;
     long control_handle = 0;
-    if (navigation->page.runtime != NULL && !native_basic) {
+    if (field_scripted(controller, control.node)) {
         control_handle = controller_node_snapshot_handle(
             controller, control.node);
         if (control_handle == 0) return false;
         if (!navigation_dispatch_node_input_event(
-                navigation, control.node, "beforeinput", data, input_type,
-                NULL)) {
+                navigation, control.node, "beforeinput", typed, input_type,
+                NULL, -1)) {
             return false;
         }
         if (navigation->page.script_result.last_event_cancelled) return true;
@@ -4991,17 +5781,47 @@ static bool set_control_value(BrowserController *controller,
             return true;
         }
     }
-    const char *run = value;
-    size_t run_length = length;
-    lxb_dom_node_t *target = control.type == CONTROL_EDITABLE
-        ? editable_run(control.node, &run, &run_length) : control.node;
-    if (!target || node_effectively_disabled(control.node)
-        || (control.type != CONTROL_EDITABLE && has_attribute(control.node, "readonly"))) {
+    bool retained_value = control.type != CONTROL_EDITABLE;
+    char *value = NULL;
+    if (!node_effectively_disabled(control.node)
+        && (!retained_value || !has_attribute(control.node, "readonly")))
+        value = *scratch = control_text_take(controller, &control,
+                                             typed_length, &length);
+    if (value == NULL) {
         if (control_handle != 0) controller_abort_edit_events(controller);
         return false;
     }
-    bool retained_value = control.type == CONTROL_INPUT
-        || control.type == CONTROL_TEXTAREA;
+    size_t lo = 0, hi = length;
+    if (edit != FIELD_EDIT_REPLACE) {
+        field_selection(controller, control.node, value, length, &lo, &hi);
+        if (lo > hi) { size_t low = hi; hi = lo; lo = low; }
+        if (lo == hi && edit == FIELD_EDIT_BACKSPACE)
+            lo = text_adjacent(value, length, lo, false);
+        if (lo == hi && edit == FIELD_EDIT_DELETE)
+            hi = text_adjacent(value, length, hi, true);
+    } else if (!retained_value) {
+        /* Only what differs, so that the text around it keeps its nodes. */
+        size_t tail = 0;
+        while (lo < length && lo < typed_length && value[lo] == typed[lo]) lo++;
+        while (lo > 0 && lo < length
+               && ((unsigned char) value[lo] & 0xc0u) == 0x80u) lo--;
+        while (tail < length - lo && tail < typed_length - lo
+               && value[length - tail - 1u] == typed[typed_length - tail - 1u])
+            tail++;
+        while (tail > 0
+               && ((unsigned char) value[length - tail] & 0xc0u) == 0x80u) tail--;
+        hi = length - tail;
+        typed += lo;
+        typed_length -= lo + tail;
+    }
+    if (typed != NULL && retained_value)
+        typed_length = field_admits(control.node, value, length, lo, hi,
+                                    typed, typed_length);
+    if (lo == hi && typed_length == 0) {
+        /* Nothing before the caret to delete, or no room to type. */
+        if (control_handle != 0) controller_abort_edit_events(controller);
+        return true;
+    }
     DocumentControlValueSnapshot value_snapshot = {0};
     if (retained_value
         && !document_control_value_snapshot(
@@ -5009,38 +5829,42 @@ static bool set_control_value(BrowserController *controller,
         if (control_handle != 0) controller_abort_edit_events(controller);
         return false;
     }
+    EditableChange edits = {0};
+    size_t previous_length = length, inserted = typed_length;
     BudgetAllocationOwner previous_owner =
         document_allocation_owner_enter(&navigation->page.document);
-    lxb_status_t status = LXB_STATUS_OK;
-    if (retained_value) {
-        status = document_control_value_transaction_set(
-            &navigation->page.document, control.node, value, length,
-            &value_snapshot)
-            ? LXB_STATUS_OK : LXB_STATUS_ERROR;
-    } else if (document_node_is_tag(target, LXB_TAG_BR)) {
-        lxb_dom_text_t *text = lxb_dom_document_create_text_node(
-            target->owner_document, (const lxb_char_t *)run, run_length);
-        if (text) lxb_dom_node_insert_before(target, lxb_dom_interface_node(text));
-        else status = LXB_STATUS_ERROR_MEMORY_ALLOCATION;
-    } else if (control.type == CONTROL_EDITABLE) {
-        status = lxb_dom_node_text_content_set(
-            target, (const lxb_char_t *) run, run_length);
-    }
-    bool refreshed = status == LXB_STATUS_OK
-        && document_refresh(&navigation->page.document);
+    memmove(value + lo + typed_length, value + hi, length - hi + 1u);
+    if (typed_length != 0) memcpy(value + lo, typed, typed_length);
+    length = length - (hi - lo) + typed_length;
+    bool changed = retained_value
+        ? document_control_value_transaction_set(
+              &navigation->page.document, control.node, value, length,
+              &value_snapshot)
+        : editable_splice(control.node, navigation->budget, &edits, lo, hi,
+                          edit == FIELD_EDIT_REPLACE, typed, typed_length);
+    bool refreshed = changed && document_refresh(&navigation->page.document);
     document_allocation_owner_leave(&navigation->page.document,
                                     previous_owner);
-    if (!refreshed || !navigation_relayout(navigation)) {
-        if (retained_value) {
-            (void) document_control_value_restore(
-                &navigation->page.document, control.node, &value_snapshot);
-            (void) document_refresh(&navigation->page.document);
-            (void) navigation_relayout(navigation);
-        } else {
-            /* contenteditable mutates Lexbor text storage in place. Once its
-               replacement layout is refused, no incumbent DOM-backed shell
-               can remain safely published. */
-            navigation_discard_current_page(navigation);
+    bool emptied = (previous_length == 0) != (length == 0);
+    if (changed && retained_value && layout_reuse_cache_reads_value(
+            navigation->page.layout_reuse, emptied))
+        layout_reuse_cache_invalidate_checked(
+            navigation->page.layout_reuse, &control.node, 1);
+    bool published = refreshed && navigation_relayout(navigation);
+    if (!retained_value)
+        editable_finish(navigation->budget, &edits, navigation->page.loaded, published);
+    if (!published) {
+        if (changed && navigation->page.loaded) {
+            if (retained_value)
+                (void) document_control_value_restore(
+                    &navigation->page.document, control.node, &value_snapshot);
+            else if (refreshed)
+                (void) document_refresh_restored_text(&navigation->page.document);
+            /* The incumbent still owns its original strings and boxes.
+               Do not spend the failed allocation again just to recover. */
+            layout_reuse_cache_reset(navigation->page.layout_reuse);
+        } else if (value_snapshot.transaction_active) {
+            budget_free(navigation->budget, value_snapshot.retained_value);
         }
         if (control_handle != 0) controller_abort_edit_events(controller);
         return false;
@@ -5049,9 +5873,22 @@ static bool set_control_value(BrowserController *controller,
         document_control_value_commit(
             &navigation->page.document, &value_snapshot);
         document_control_mark_user_edit(control.node);
+        /* Asked again: the relayout has read the page's selectors when
+           there was no cache before it. */
+        if (layout_reuse_cache_reads_value(
+                navigation->page.layout_reuse, emptied))
+            document_style_changed();
     }
+    if (control.type == CONTROL_TEXTAREA || control.type == CONTROL_EDITABLE)
+        reveal_edit_end(&navigation->page.layout, control.node,
+                        length != 0 && value[length - 1] == '\n');
     controller->text_edits++;
-    if (navigation->page.runtime != NULL && !native_basic) {
+    size_t caret = lo + inserted;
+    if (control_handle == 0) {
+        controller->edit_anchor = controller->edit_caret = caret;
+        controller->edit_serial = controller->focus_serial;
+    }
+    if (control_handle != 0) {
         control.node = controller_node_snapshot_resolve(
             controller, control_handle, control.node);
         if (control.node == NULL) {
@@ -5067,71 +5904,51 @@ static bool set_control_value(BrowserController *controller,
             }
         }
         if (!navigation_dispatch_node_input_event(
-                navigation, control.node, "input", data, input_type, value)) {
+                navigation, control.node, "input", data, input_type, value,
+                pack_selection(value, length, caret, caret))) {
             return false;
         }
     }
     return true;
 }
 
-static bool current_control_value(const BrowserController *controller,
-                                  char output[CONTROLLER_EDIT_LIMIT + 1],
-                                  size_t *length)
+static bool edit_field(BrowserController *controller, FieldEdit edit,
+                       const char *data, size_t length,
+                       const char *input_type)
 {
-    const LayoutDocument *layout = &controller->navigation->page.layout;
-    bool control_focus = false;
-    size_t index = 0;
-    if (!current_focus_region(controller, &control_focus, &index)
-        || !control_focus) return false;
-    const ControlRegion *control = &layout->controls[index];
-    size_t source_length = 0;
-    const char *source =
-        document_control_value(control->node, &source_length);
-    if (source == NULL && control->type == CONTROL_INPUT) {
-        source = document_attribute(
-            control->node, "value", &source_length);
+    if (controller == NULL || controller->navigation == NULL
+        || (data != NULL
+            && (length > DOCUMENT_CONTROL_VALUE_LIMIT || memchr(data, 0, length)
+                || !tilefinch_utf8_valid((const unsigned char *) data, length))))
+        return false;
+    /* Page handlers may retire the page; its budget outlives them. */
+    Budget *budget = controller->navigation->budget;
+    char *typed = NULL, *scratch = NULL;
+    if (data != NULL) {
+        typed = budget_malloc(budget, length + 1u);
+        if (typed == NULL) return false;
+        memcpy(typed, data, length);
+        typed[length] = '\0';
     }
-    if ((control->type == CONTROL_TEXTAREA && !source)
-        || control->type == CONTROL_EDITABLE) {
-        /* Don't allocate textContent for a large editor only to reject it. */
-        source_length = 0;
-        size_t visited = 0;
-        for (lxb_dom_node_t *at = control->node->first_child; at;
-             at = form_tree_next(at, control->node, false)) {
-            if (++visited > CONTROLLER_FORM_NODE_LIMIT) return false;
-            if (at->type != LXB_DOM_NODE_TYPE_TEXT) continue;
-            lexbor_str_t text = lxb_dom_interface_character_data(at)->data;
-            if (text.length > CONTROLLER_EDIT_LIMIT - source_length) return false;
-            if (!text.length) continue;
-            if (memchr(text.data, 0, text.length)) return false;
-            memcpy(output + source_length, text.data, text.length);
-            source_length += text.length;
-        }
-    } else if (source) {
-        if (source_length > CONTROLLER_EDIT_LIMIT || memchr(source, 0, source_length))
-            return false;
-        memcpy(output, source, source_length);
-    } else source_length = 0;
-    output[source_length] = '\0';
-    *length = source_length;
-    return control->type == CONTROL_INPUT || control->type == CONTROL_TEXTAREA
-           || control->type == CONTROL_EDITABLE;
+    bool edited = edit_field_with(controller, edit, typed, length, input_type,
+                                  &scratch);
+    budget_free(budget, scratch);
+    budget_free(budget, typed);
+    return edited;
 }
 
 bool controller_text_value(const BrowserController *controller,
                            char *output, size_t capacity, size_t *length)
 {
     if (controller == NULL || output == NULL || capacity == 0) return false;
-#ifdef TILEFINCH_LIBRARY
-    if (capacity > CONTROLLER_EDIT_LIMIT && length)
-        return current_control_value(controller, output, length);
-#endif
-    char value[CONTROLLER_EDIT_LIMIT + 1];
-    size_t value_length = 0;
-    if (!current_control_value(controller, value, &value_length)) return false;
-    if (value_length >= capacity) return false;
-    memcpy(output, value, value_length + 1);
-    if (length != NULL) *length = value_length;
+    const ControlRegion *control = focused_field(controller);
+    size_t text_length = 0;
+    if (control == NULL
+        || !control_text_copy(controller, control, NULL, &text_length)
+        || text_length >= capacity) return false;
+    (void) control_text_copy(controller, control, output, &text_length);
+    output[text_length] = '\0';
+    if (length != NULL) *length = text_length;
     return true;
 }
 
@@ -5237,50 +6054,29 @@ bool controller_keyboard_done_submits(const BrowserController *controller)
         && (submitter == NULL || !node_effectively_disabled(submitter));
 }
 
-#ifdef TILEFINCH_HOST_VIEWS
-bool controller_edit_text(BrowserController *controller, const char *value, size_t length,
-                          const char *data, size_t bytes, bool composition)
-{
-    if (!controller || !value || !data || length > CONTROLLER_EDIT_LIMIT ||
-        bytes > CONTROLLER_EDIT_LIMIT || memchr(value, 0, length) ||
-        !tilefinch_utf8_valid((const unsigned char *)value, length)) return false;
-    char next[CONTROLLER_EDIT_LIMIT + 1], inserted[CONTROLLER_EDIT_LIMIT + 1];
-    memcpy(next, value, length);
-    next[length] = 0;
-    memcpy(inserted, data, bytes);
-    inserted[bytes] = 0;
-    return set_control_value(controller, next, length, bytes ? inserted : NULL,
-        composition ? "insertCompositionText" : bytes ? "insertText" : "deleteContentBackward");
-}
-#endif
-
 bool controller_replace_text(BrowserController *controller,
                              const char *utf8, size_t length)
 {
     if (controller == NULL || utf8 == NULL) return false;
-    char previous[CONTROLLER_EDIT_LIMIT + 1];
+    const ControlRegion *control = focused_field(controller);
     size_t previous_length = 0;
-    if (!current_control_value(controller, previous, &previous_length)) {
-        return false;
-    }
-    if (length > CONTROLLER_EDIT_LIMIT || memchr(utf8, 0, length)
-        || !tilefinch_utf8_valid((const unsigned char *) utf8, length)) return false;
-    char value[CONTROLLER_EDIT_LIMIT + 1];
-    if (length > 0) memcpy(value, utf8, length);
-    value[length] = '\0';
+    char *previous = control == NULL ? NULL
+        : control_text_take(controller, control, 0, &previous_length);
+    if (previous == NULL) return false;
+    bool same = previous_length == length && memcmp(previous, utf8, length) == 0;
+    budget_free(controller->navigation->budget, previous);
     /* Done with the text unchanged: nothing was typed. */
     ControllerTextInputInfo info;
-    if (previous_length == length && memcmp(previous, value, length) == 0)
+    if (same)
         return controller_text_input_info(controller, &info) && info.editable;
     /* The keyboard session's Done commits its text as one composition, as
        a phone keyboard's does. */
-    if (!set_control_value(controller, value, length, value,
-                           "insertCompositionText")) return false;
+    if (!edit_field(controller, FIELD_EDIT_REPLACE, utf8, length,
+                    "insertCompositionText")) return false;
     /* The native keyboard's Done commits the edit, which is what `change`
        reports: pages enable their Next button or validate on it. */
     lxb_dom_node_t *node = retained_focus_node(controller);
-    if (node != NULL && (previous_length != length
-                         || memcmp(previous, value, length) != 0)) {
+    if (node != NULL) {
         (void) navigation_dispatch_node_event(
             controller->navigation, node, "change");
     }
@@ -5290,36 +6086,137 @@ bool controller_replace_text(BrowserController *controller,
 bool controller_insert_text(BrowserController *controller,
                             const char *utf8, size_t length)
 {
-    if (controller == NULL || utf8 == NULL) return false;
-    char value[CONTROLLER_EDIT_LIMIT + 1];
-    size_t current = 0;
-    if (!current_control_value(controller, value, &current)) return false;
-    if (length > CONTROLLER_EDIT_LIMIT - current || memchr(utf8, 0, length)
-        || !tilefinch_utf8_valid((const unsigned char *) utf8, length)) return false;
-    memcpy(value + current, utf8, length);
-    current += length;
-    value[current] = '\0';
-    char data[CONTROLLER_EDIT_LIMIT + 1];
-    memcpy(data, utf8, length);
-    data[length] = '\0';
-    return set_control_value(controller, value, current, data, "insertText");
+    return utf8 != NULL && edit_field(controller, FIELD_EDIT_INSERT, utf8,
+                                      length, "insertText");
 }
 
 bool controller_backspace(BrowserController *controller)
 {
-    if (controller == NULL) return false;
-    char value[CONTROLLER_EDIT_LIMIT + 1];
-    size_t length = 0;
-    if (!current_control_value(controller, value, &length) || length == 0) {
-        return false;
-    }
-    do {
-        length--;
-    } while (length > 0 && ((unsigned char) value[length] & 0xc0u) == 0x80u);
-    value[length] = '\0';
-    return set_control_value(controller, value, length, NULL,
-                             "deleteContentBackward");
+    return edit_field(controller, FIELD_EDIT_BACKSPACE, NULL, 0,
+                      "deleteContentBackward");
 }
+
+#ifdef TILEFINCH_HOST_VIEWS
+bool controller_insert_composed(BrowserController *controller,
+                                const char *utf8, size_t length)
+{
+    return utf8 != NULL && edit_field(controller, FIELD_EDIT_INSERT, utf8,
+                                      length, "insertCompositionText");
+}
+
+bool controller_delete_forward(BrowserController *controller)
+{
+    return edit_field(controller, FIELD_EDIT_DELETE, NULL, 0,
+                      "deleteContentForward");
+}
+
+/* The focused field's text and its selection in bytes of it, after the key
+   events of an arrow MOVE. NULL when the page took the key. The caller frees
+   the text. */
+static char *take_selection(BrowserController *controller,
+                            const ControllerCaretMove *move, size_t *length,
+                            size_t *anchor, size_t *caret)
+{
+    const ControlRegion *control = controller == NULL
+            || controller->navigation == NULL ? NULL : focused_field(controller);
+    if (control == NULL) return NULL;
+    lxb_dom_node_t *node = control->node;
+    if (field_scripted(controller, node)) {
+        if (move != NULL && *move <= CONTROLLER_CARET_RIGHT
+            && navigation_dispatch_page_arrow(
+                   controller->navigation, *move == CONTROLLER_CARET_LEFT ? 2 : 3))
+            return NULL;
+        control = focused_field(controller);
+        if (control == NULL) return NULL;
+        node = control->node;
+        long handle = controller_node_snapshot_handle(controller, node);
+        if (!navigation_dispatch_node_input_event(
+                controller->navigation, node, "selection", NULL, "", NULL, -1)
+            || (control = focused_field(controller)) == NULL
+            || control->node != controller_node_snapshot_resolve(
+                                    controller, handle, node)) return NULL;
+        node = control->node;
+    }
+    char *text = control_text_take(controller, control, 0, length);
+    if (text != NULL)
+        field_selection(controller, node, text, *length, anchor, caret);
+    return text;
+}
+
+static bool select_text(BrowserController *controller, const char *text,
+                        size_t length, size_t anchor, size_t caret)
+{
+    const ControlRegion *control = focused_field(controller);
+    if (control == NULL) return false;
+    if (field_scripted(controller, control->node))
+        return navigation_dispatch_node_input_event(
+            controller->navigation, control->node, "select", NULL, "", NULL,
+            pack_selection(text, length, anchor, caret));
+    controller->edit_anchor = anchor;
+    controller->edit_caret = caret;
+    controller->edit_serial = controller->focus_serial;
+    return true;
+}
+
+static bool text_boundary(const char *text, size_t length, size_t at)
+{
+    return at <= length && ((unsigned char) text[at] & 0xc0u) != 0x80u;
+}
+
+bool controller_select_text(BrowserController *controller, size_t anchor,
+                            size_t caret)
+{
+    size_t length = 0, old_anchor, old_caret;
+    char *text = take_selection(controller, NULL, &length, &old_anchor,
+                                &old_caret);
+    if (text == NULL) return false;
+    bool selected = text_boundary(text, length, anchor)
+        && text_boundary(text, length, caret)
+        && select_text(controller, text, length, anchor, caret);
+    budget_free(controller->navigation->budget, text);
+    return selected;
+}
+
+bool controller_move_caret(BrowserController *controller,
+                           ControllerCaretMove move, bool extend)
+{
+    size_t length = 0, anchor = 0, caret = 0;
+    char *text = take_selection(controller, &move, &length, &anchor, &caret);
+    if (text == NULL) return false;
+    bool forward = move == CONTROLLER_CARET_RIGHT;
+    if (move == CONTROLLER_CARET_START) caret = 0;
+    else if (move == CONTROLLER_CARET_END || move == CONTROLLER_CARET_ALL)
+        caret = length;
+    else if (anchor == caret || extend)
+        caret = text_adjacent(text, length, caret, forward);
+    /* An arrow over a selection goes to that end of it. */
+    else if (forward == (anchor > caret)) caret = anchor;
+    if (move == CONTROLLER_CARET_ALL) anchor = 0;
+    else if (!extend) anchor = caret;
+    bool moved = select_text(controller, text, length, anchor, caret);
+    budget_free(controller->navigation->budget, text);
+    return moved;
+}
+
+bool controller_selected_text(BrowserController *controller, char *output,
+                              size_t capacity)
+{
+    size_t length = 0, anchor = 0, caret = 0;
+    if (output == NULL || capacity == 0) return false;
+    output[0] = '\0';
+    char *text = take_selection(controller, NULL, &length, &anchor, &caret);
+    if (text == NULL) return false;
+    size_t lo = anchor < caret ? anchor : caret;
+    size_t count = anchor < caret ? caret - anchor : anchor - caret;
+    bool copied = count != 0 && count < capacity;
+    if (copied) {
+        memcpy(output, text + lo, count);
+        output[count] = '\0';
+    }
+    budget_free(controller->navigation->budget, text);
+    return copied;
+}
+#endif
 
 bool controller_reveal_focus(BrowserController *controller)
 {
@@ -5354,6 +6251,15 @@ bool controller_reveal_focus(BrowserController *controller)
         && fixed_region_offset(layout, control, index,
                                controller->viewport_height, scroll_y,
                                &fixed_dy)) return true;
+    return controller_reveal_rows(controller, scroll_y, y, height)
+        || nested_changed;
+}
+
+/* Scrolls the page no further than it takes to show the rows; true when
+   they are shown. */
+static bool controller_reveal_rows(BrowserController *controller,
+                                   int scroll_y, int y, int height)
+{
     int visible_top = scroll_y + controller->focus_margin;
     int visible_bottom = scroll_y + controller->viewport_height
                          - controller->focus_margin;
@@ -5365,10 +6271,37 @@ bool controller_reveal_focus(BrowserController *controller)
                  + controller->focus_margin;
     }
     return target == scroll_y
-        ? true
-        : controller_set_scroll(controller, target,
-                                controller->viewport_height)
-              || nested_changed;
+        || controller_set_scroll(controller, target,
+                                 controller->viewport_height);
+}
+
+/* An element the page focused that no press could act on: a heading, or
+   the message that replaces a form. */
+static bool controller_reveal_node(BrowserController *controller,
+                                   lxb_dom_node_t *node)
+{
+    LayoutDocument *layout = &controller->navigation->page.layout;
+    const NavigationEntry *entry = navigation_current(controller->navigation);
+    const LayoutNodeBox *box = layout_box_for_node(layout, node);
+    if (entry == NULL || controller->viewport_height <= 0 || box == NULL
+        || box->height <= 0) return false;
+    bool nested = layout_scroll_node_reveal(layout, node);
+    for (size_t i = 0; i < layout->fixed_count; i++)
+        if (document_flat_node_within(node, layout->fixed_ranges[i].node))
+            return nested;
+    LayoutScrollPlacement placement = {0};
+    (void) layout_node_scroll_placement(layout, NULL, node, &placement);
+    int scroll_y = entry->scroll_y;
+    int y = controller_add_coordinate(box->y, placement.dy);
+    int height = box->height;
+    /* Of a box the screen can't hold, its start. */
+    if (height > controller->viewport_height - 2 * controller->focus_margin) {
+        if (y < scroll_y && y + height > scroll_y + controller->viewport_height)
+            return nested;
+        height = 1;
+    }
+    (void) controller_reveal_rows(controller, scroll_y, y, height);
+    return nested || entry->scroll_y != scroll_y;
 }
 
 static bool controller_set_scroll(BrowserController *controller, int scroll_y,
@@ -5384,12 +6317,42 @@ static bool controller_set_scroll(BrowserController *controller, int scroll_y,
     return navigation_set_scroll(controller->navigation, scroll_y);
 }
 
+static bool controller_range_spans_width(const LayoutDocument *layout,
+                                         size_t start, size_t end,
+                                         int viewport_width);
+
+/* Whether the page keeps the reader from scrolling it: the viewport's
+   overflow (the root element's, or the body's while the root's is visible)
+   is hidden, and the layer that lock is for covers most of the screen. A
+   page whose layer never showed, or was blocked, keeps its lock with
+   nothing to close, and must stay readable. Script may still scroll. */
+__attribute__((noinline))
+static bool controller_viewport_locked(const BrowserController *controller)
+{
+    const NavigationSession *navigation = controller->navigation;
+    const LayoutDocument *layout = &navigation->page.layout;
+    if (!layout->viewport_overflow_hidden) return false;
+    const NavigationEntry *entry = navigation_current(navigation);
+    int width = navigation->viewport.css_width;
+    int height = navigation->viewport.css_height;
+    for (size_t i = 0; i < layout->fixed_count; i++) {
+        const FixedRange *range = &layout->fixed_ranges[i];
+        if (range->height >= height / 2
+            && (entry == NULL || range->scroll_end == INT_MAX
+                || entry->scroll_y < range->scroll_end)
+            && controller_range_spans_width(
+                   layout, range->command_start, range->command_end, width))
+            return true;
+    }
+    return false;
+}
+
 /* Whether the document can still move in direction (-1 up, 1 down). */
 static bool controller_document_can_scroll(
     const BrowserController *controller, int direction)
 {
     const NavigationEntry *entry = navigation_current(controller->navigation);
-    if (entry == NULL) return false;
+    if (entry == NULL || controller_viewport_locked(controller)) return false;
     if (direction < 0) return entry->scroll_y > 0;
     return entry->scroll_y < viewport_max_scroll_css(
         &controller->navigation->viewport,
@@ -5421,10 +6384,12 @@ static lxb_dom_node_t *controller_dominant_scroller(
         if (box->node == NULL || !box->clips_y || box->clip_only_y
             || box->scroll_hidden_y
             || box->client_width * 2 < viewport->css_width
-            || box->client_height * 2 < viewport->css_height
-            || (direction > 0
-                ? box->scroll_y >= box->content_height - box->client_height
-                : box->scroll_y <= 0)) continue;
+            || box->client_height * 2 < viewport->css_height) continue;
+        int minimum_x, maximum_x, minimum_y, maximum_y;
+        layout_scroll_range(box, &minimum_x, &maximum_x, &minimum_y,
+                            &maximum_y);
+        if (direction > 0 ? box->scroll_y >= maximum_y
+                          : box->scroll_y <= minimum_y) continue;
         LayoutScrollPlacement placement;
         (void) layout_node_overflow_placement(layout, box->node,
                                               &placement);
@@ -5486,7 +6451,7 @@ static bool controller_scroll_dominant(BrowserController *controller,
     }
     int before_x = box->scroll_x, before_y = box->scroll_y;
     long long target = (long long) before_y + delta;
-    if (target < 0) target = 0;
+    if (target < INT_MIN) target = INT_MIN;
     if (target > INT_MAX) target = INT_MAX;
     (void) layout_scroll_node(layout, node, before_x, (int) target);
     if (page) (void) layout_scroll_node_settle(layout, node);
@@ -5511,6 +6476,7 @@ bool controller_scroll_by(BrowserController *controller, int delta_y,
     if (entry == NULL) return nested;
     if (controller_scroll_dominant(
             controller, remaining_y < 0 ? -1 : 1, remaining_y, false)) return true;
+    if (controller_viewport_locked(controller)) return true;
     long long requested = (long long) entry->scroll_y + remaining_y;
     if (requested < 0) requested = 0;
     if (requested > INT_MAX) requested = INT_MAX;
@@ -5559,7 +6525,7 @@ bool controller_scroll_step(BrowserController *controller, int direction,
                                 viewport_height);
 }
 
-/* Horizontal paint extent of a fixed range, bounded so a fixed app shell
+/* Horizontal extent of what a fixed range shows, bounded so a fixed app shell
    cannot make a page press walk the whole display list. */
 static bool controller_range_spans_width(const LayoutDocument *layout,
                                          size_t start, size_t end,
@@ -5572,7 +6538,8 @@ static bool controller_range_spans_width(const LayoutDocument *layout,
     int left = INT_MAX, right = INT_MIN;
     for (size_t i = start; i < end; i++) {
         const DrawCommand *command = &layout->commands[i];
-        if (command->width <= 0 || command->height <= 0) continue;
+        if (command->width <= 0 || command->height <= 0
+            || command->opacity_scale == 0) continue;
         if (command->x < left) left = command->x;
         int command_right = controller_add_coordinate(
             command->x, command->width);
@@ -5599,13 +6566,16 @@ typedef struct {
     int bottom;
 } ControllerPageBar;
 
+/* More bars than the edges of the screen can show. */
+#define CONTROLLER_PAGE_BAR_LIMIT 128u
+
 static void controller_note_page_bar(int top, int bottom,
                                      int viewport_height,
                                      ControllerPageBar *bars, size_t *count)
 {
     if (bottom <= top || bottom <= 0 || top >= viewport_height
         || !controller_page_bar_height(bottom - top, viewport_height)
-        || *count >= LAYOUT_FIXED_RANGE_LIMIT + LAYOUT_STICKY_RANGE_LIMIT)
+        || *count >= CONTROLLER_PAGE_BAR_LIMIT)
         return;
     bars[(*count)++] = (ControllerPageBar) { top, bottom };
 }
@@ -5626,8 +6596,7 @@ void controller_page_obstructions(const LayoutDocument *layout,
     *covered_top = 0;
     *covered_bottom = 0;
     if (layout == NULL || viewport_height <= 0) return;
-    ControllerPageBar bars[LAYOUT_FIXED_RANGE_LIMIT
-                           + LAYOUT_STICKY_RANGE_LIMIT];
+    ControllerPageBar bars[CONTROLLER_PAGE_BAR_LIMIT];
     size_t bar_count = 0;
     for (size_t i = 0; i < layout->fixed_count; i++) {
         const FixedRange *range = &layout->fixed_ranges[i];
@@ -5759,6 +6728,7 @@ bool controller_scroll_page(BrowserController *controller, int direction,
     int dominant_delta = remaining_y == requested_delta ? 0 : remaining_y;
     if (controller_scroll_dominant(controller, direction, dominant_delta, true))
         return true;
+    if (controller_viewport_locked(controller)) return true;
     if (remaining_y == requested_delta) {
         remaining_y = direction * controller_page_step(
             &controller->navigation->page.layout, viewport,
@@ -5776,7 +6746,8 @@ int controller_page_press_preview_step(const BrowserController *controller)
     if (controller == NULL || controller->navigation == NULL
         || controller->focus_handle != 0 || controller->focus_node != NULL
         || controller->pointer_hover_handle != 0
-        || controller->pointer_hover_node != NULL) return 0;
+        || controller->pointer_hover_node != NULL
+        || controller_viewport_locked(controller)) return 0;
     const ViewportContext *viewport = &controller->navigation->viewport;
     int css_overlap = viewport->css_height / 8;
     int minimum_overlap = viewport_device_to_css(viewport, 16);
@@ -5787,6 +6758,8 @@ int controller_page_press_preview_step(const BrowserController *controller)
 bool controller_scroll_to_top(BrowserController *controller,
                               int viewport_height)
 {
+    if (controller == NULL || controller->navigation == NULL) return false;
+    if (controller_viewport_locked(controller)) return true;
     return controller_set_scroll(controller, 0, viewport_height);
 }
 
@@ -5794,6 +6767,7 @@ bool controller_scroll_to_bottom(BrowserController *controller,
                                  int viewport_height)
 {
     if (controller == NULL || controller->navigation == NULL) return false;
+    if (controller_viewport_locked(controller)) return true;
     return controller_set_scroll(controller,
                                  controller->navigation->page.layout.height,
                                  viewport_height);
@@ -5812,14 +6786,9 @@ bool controller_execute_action_handoff(
             && action->type != CONTROLLER_ACTION_FORM_SUBMIT)) return false;
     NavigationSession *navigation = controller->navigation;
     ControllerAction copy = *action;
-    const NavigationEntry *current = navigation_current(navigation);
-    if (current != NULL) {
-        snprintf(navigation->pending_navigation_referer,
-                 sizeof(navigation->pending_navigation_referer), "%s",
-                 current->url);
-    }
-    navigation->pending_navigation_user_activated =
-        action->navigation_source == CONTROLLER_NAVIGATION_USER;
+    navigation_note_intent(navigation, copy.url,
+        copy.type == CONTROLLER_ACTION_FORM_SUBMIT ? NAV_INTENT_FORM : NAV_INTENT_LINK,
+        copy.navigation_source == CONTROLLER_NAVIGATION_USER, false);
     uint64_t generation = navigation_begin(navigation);
     const char *method = copy.type == CONTROLLER_ACTION_FORM_SUBMIT
                          ? copy.method : "GET";
@@ -5840,9 +6809,10 @@ bool controller_execute_action_handoff(
         controller->focus_handle = 0;
         controller->has_authored_focus_outline = false;
         clear_link_focus_identity(controller);
-        controller->pointer_node = NULL;
-        controller->pointer_hover_node = NULL;
-        controller->pointer_hover_handle = 0;
+        retain_pointer_hover_node(controller, NULL);
+        controller_end_gesture(controller);
+        controller->shape_svg = controller->shape_node = NULL;
+        controller->edit_serial = 0;
     }
     return loaded;
 }

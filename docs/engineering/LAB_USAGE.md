@@ -84,9 +84,9 @@ unsupported.
 
 External stylesheets may recursively import up to four levels while sharing
 the same URL-count, byte, timeout, cache, and page-memory limits; conditional
-imports use the media/supports evaluators. Quoted and single-`attr(name)`
-pseudo-element content is decoded locally under a 64-string/63-byte-per-string
-cap; live attribute values reuse the DOM's bytes. The static renderer uses
+imports use the media/supports evaluators. Pseudo-element content lists
+(strings, `attr()`, counters and quotes) are decoded locally and bounded by page
+memory; live attribute values reuse the DOM's bytes. The static renderer uses
 its configured local fonts; use the [interactive lab](#page-fonts) to
 exercise page-provided fonts and its separate quota-controlled
 external-script pipeline.
@@ -444,7 +444,7 @@ OpenType pair kerning. The default build uses the pinned FreeType;
 configured version floor and drops WOFF2, and
 `-DPSP_BROWSER_ENABLE_WEB_FONTS=OFF` removes page fonts from the build.
 
-`BrowserConfig` defaults allow eight attempts, 256 KiB aggregate encoded
+`BrowserConfig` defaults allow 24 attempts, 256 KiB aggregate encoded
 input, 128 KiB per response, and 256 KiB retained backend allocation per face.
 The realistic PSP profile lets a single response use the same shared 256 KiB
 encoded allowance; strict mode keeps the 128 KiB per-response limit. There

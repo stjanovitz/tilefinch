@@ -1,6 +1,7 @@
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import json
+import os
 import time
 import urllib.parse
 import urllib.request
@@ -247,4 +248,7 @@ class FixtureHandler(SimpleHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    ThreadingHTTPServer(("127.0.0.1", 8765), FixtureHandler).serve_forever()
+    server = ThreadingHTTPServer(("127.0.0.1", 8765), FixtureHandler)
+    # The benchmark launcher reads this only after bind and listen succeeded.
+    print(os.getpid(), flush=True)
+    server.serve_forever()

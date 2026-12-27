@@ -2,29 +2,45 @@
 #include "../src/clip_shape.h"
 #include "../src/image_svg_decode_internal.h"
 
+static Budget clip_budget;
+
+static bool clip_parse(const char *text, ClipShape *shape)
+{
+    return clip_shape_parse(NULL, text, shape);
+}
+
+static void clip_resolve(const ClipShape *shape, int width, int height,
+                         float font_px, ClipShapeRegion *region)
+{
+    static const int border_box[4];
+    clip_shape_resolve(NULL, shape, width, height, border_box, font_px,
+                       &clip_budget, region);
+}
+
 /* Rows and pixels agree on every shape and scale, invalid shapes are
    refused, and a scaled shape covers the scaled area. */
 static int test_clip_shapes(void)
 {
+    budget_init(&clip_budget, 1u << 20);
     static const char *const shapes[] = {
         "circle(50%)", "circle(12px at 10px 30px)", "circle(farthest-side)",
         "ellipse(50% 25%)", "ellipse(10px 40%)",
         "inset(4px 0 10px 7px)", "inset(calc(10% + 2px) 3px 0 0)",
-        "polygon(50% 0, 100% 100%, 0 100%)",
-        "polygon(0 50%, 50% 0, 100% 50%, 50% 100%)"
+        "rect(4px 30px auto 7px)", "xywh(3px 10% 20px 50%)"
     };
     static const char *const invalid[] = {
         "", "circle(", "circle(-4px)", "ellipse(50%)", "polygon(0 0,)",
-        "inset()", "inset(1px 2px 3px 4px 5px)", "circle(50%) x", "path('M0')"
+        "inset()", "inset(1px 2px 3px 4px 5px)", "circle(50%) x", "path(M0 0)",
+        "path('L9 9')", "xywh(0 0 -1px 0)", "rect(0 0 0)", "url(a.svg#b)"
     };
     ClipShape shape;
     ClipShapeRegion region;
     for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++)
-        CHECK(!clip_shape_parse(invalid[i], &shape));
+        CHECK(!clip_parse(invalid[i], &shape));
     for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
-        CHECK(clip_shape_parse(shapes[i], &shape));
+        CHECK(clip_parse(shapes[i], &shape));
         CHECK(!clip_shape_always_empty(&shape));
-        clip_shape_resolve(&shape, 40, 40, 16.0f, &region);
+        clip_resolve(&shape, 40, 40, 16.0f, &region);
         CHECK(!region.empty && region.clips);
         long area[2] = {0, 0};
         for (int half = 0; half < 2; half++) {
@@ -47,17 +63,17 @@ static int test_clip_shapes(void)
         CHECK(area[0] > 0 && area[0] < 1600);
         CHECK(labs(area[1] * 4 - area[0]) < area[0] / 4);
     }
-    CHECK(clip_shape_parse("circle(0)", &shape)
+    CHECK(clip_parse("circle(0)", &shape)
           && clip_shape_always_empty(&shape));
-    CHECK(clip_shape_parse("polygon(0 0, 0 0, 0 0)", &shape)
+    CHECK(clip_parse("polygon(0 0, 0 0, 0 0)", &shape)
           && clip_shape_always_empty(&shape));
-    CHECK(clip_shape_parse("inset(100%)", &shape));
-    clip_shape_resolve(&shape, 40, 40, 16.0f, &region);
+    CHECK(clip_parse("inset(100%)", &shape));
+    clip_resolve(&shape, 40, 40, 16.0f, &region);
     CHECK(region.empty);
     /* Asymmetric inset whose |left - right| exceeds the packed axis mask
        falls back to an exact 4-vertex polygon instead of clamping. */
-    CHECK(clip_shape_parse("inset(0 0 0 9000px)", &shape));
-    clip_shape_resolve(&shape, 10000, 40, 16.0f, &region);
+    CHECK(clip_parse("inset(0 0 0 9000px)", &shape));
+    clip_resolve(&shape, 10000, 40, 16.0f, &region);
     CHECK(!region.empty && region.clips && region.polygon.count == 4u);
     {
         int x0 = 0, x1 = 10000;
@@ -65,11 +81,12 @@ static int test_clip_shapes(void)
                                       clip_shape_polygon_code(0),
                                       10000, 40, 20, 0, &x0, &x1));
         CHECK(x0 >= 8995 && x0 <= 9005 && x1 == 10000);
+        budget_free(&clip_budget, region.polygon.vertex);
     }
     /* A page may name any size: nothing overflows. */
-    CHECK(clip_shape_parse("ellipse(1e30px 1e30px at -1e30px 1e30px)",
+    CHECK(clip_parse("ellipse(1e30px 1e30px at -1e30px 1e30px)",
                            &shape));
-    clip_shape_resolve(&shape, INT_MAX, INT_MAX, 1e30f, &region);
+    clip_resolve(&shape, INT_MAX, INT_MAX, 1e30f, &region);
     return 0;
 }
 
@@ -83,15 +100,18 @@ static int test_clip_outlines(void)
         {"polygon(evenodd,50% 0,79% 91%,2% 35%,98% 35%,21% 91%)", {2, 2}},
         {"polygon(25% 0,75% 0,100% 50%,75% 100%,25% 100%,0 50%)", {1, 1}},
         {"polygon(0 0,75% 0,100% 50%,75% 100%,0 100%,25% 50%)", {1, 2}},
-        {"polygon(-9px 0,120% 0,50% 120%)", {1, 1}}
+        {"polygon(-9px 0,120% 0,50% 120%)", {1, 1}},
+        {"polygon(0 50%, 50% 0, 100% 50%, 50% 100%)", {1, 1}},
+        {"inset(5px 10px round 0 12px 50% 1em/4px)", {1, 1}},
+        {"ellipse(80% 60% at 50% 0)", {1, 1}}
     };
     for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
         ClipShape shape;
         ClipShapeRegion region;
-        CHECK(clip_shape_parse(shapes[i].text, &shape));
-        clip_shape_resolve(&shape, 40, 40, 16.0f, &region);
+        CHECK(clip_parse(shapes[i].text, &shape));
+        clip_resolve(&shape, 40, 40, 16.0f, &region);
         const ClipShapePolygon *polygon = &region.polygon;
-        CHECK(!region.empty && region.clips && polygon->count == shape.count);
+        CHECK(!region.empty && region.clips && polygon->count != 0);
         CHECK(polygon->runs[0] == shapes[i].runs[0]
               && polygon->runs[1] == shapes[i].runs[1]);
         int code = clip_shape_polygon_code(255u);
@@ -129,21 +149,40 @@ static int test_clip_outlines(void)
         CHECK(memcmp(shown[0], shown[1], sizeof(shown[0])) == 0);
         for (unsigned turn = 1; turn < 5; turn++)
             CHECK(area[0] > 100 && abs(area[turn] - area[0]) < 60);
+        budget_free(&clip_budget, region.polygon.vertex);
     }
     /* Any numbers: nothing overflows. */
     ClipShape shape;
     ClipShapeRegion region;
-    CHECK(clip_shape_parse("polygon(-700% -700%,700% -700%,700% 700%,0 0,"
+    CHECK(clip_parse("polygon(-700% -700%,700% -700%,700% 700%,0 0,"
                            "-700% 700%)", &shape));
-    clip_shape_resolve(&shape, 1 << 24, 1 << 24, 16.0f, &region);
+    clip_resolve(&shape, 1 << 24, 1 << 24, 16.0f, &region);
     CHECK(region.polygon.count == 5);
     int first = 0, last = INT_MAX;
     (void) clip_shape_polygon_span(&region.polygon, clip_shape_polygon_code(0),
                                    1 << 24, 1 << 24, 1 << 23, 0, &first, &last);
-    CHECK(clip_shape_parse("polygon(-900% 0,9e9% 0,1e30px 1px,0 0,1px 1px)",
+    budget_free(&clip_budget, region.polygon.vertex);
+    CHECK(clip_parse("polygon(-900% 0,9e9% 0,1e30px 1px,0 0,1px 1px)",
                            &shape));
-    clip_shape_resolve(&shape, 40, 40, 16.0f, &region);
-    CHECK(region.polygon.count == 0 && !region.clips);
+    clip_resolve(&shape, 40, 40, 16.0f, &region);
+    CHECK(region.polygon.count == 5 && region.clips);
+    budget_free(&clip_budget, region.polygon.vertex);
+    /* A frame: the way in and out of the hole covers nothing. */
+    CHECK(clip_parse("polygon(evenodd,0 0,100% 0,100% 100%,0 100%,0 0,"
+                     "7px 9px,7px 30px,31px 30px,31px 9px,7px 9px)", &shape));
+    clip_resolve(&shape, 40, 40, 16.0f, &region);
+    for (int y = 0; y < 40; y++) {
+        int shown = 0;
+        for (unsigned run = 1; run <= region.polygon.runs[0]; run++) {
+            int x0 = 0, x1 = 40;
+            if (clip_shape_polygon_span(&region.polygon,
+                                        clip_shape_polygon_code(0), 40, 40,
+                                        y, run, &x0, &x1)) shown += x1 - x0;
+        }
+        CHECK(shown == (y >= 9 && y < 30 ? 16 : 40));
+    }
+    budget_free(&clip_budget, region.polygon.vertex);
+    CHECK(clip_budget.current == 0);
     return 0;
 }
 

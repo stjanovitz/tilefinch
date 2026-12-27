@@ -1,12 +1,18 @@
-#define LAYOUT_MULTICOLUMN_LIMIT 8u
+#define LAYOUT_MULTICOLUMN_LIMIT 1000u
 #define LAYOUT_MULTICOLUMN_ITEM_LIMIT 2048u
 
 typedef struct {
     size_t item_count;
     int column_width;
     int gap;
-    uint8_t count;
+    /* The room for the columns without their gaps. */
+    int available;
+    uint16_t count;
     bool active;
+    /* A child reaches across the columns. */
+    bool spanned;
+    /* Columns fill one after the other instead of evenly. */
+    bool sequential;
 } MulticolumnLayout;
 
 static void multicolumn_trim(const char **text, size_t *length)
@@ -45,9 +51,11 @@ static bool multicolumn_parse_count(const char *text, size_t length,
     return true;
 }
 
+/* `reference` is what a percentage is a part of, or -1 where there are
+   none. */
 static bool multicolumn_parse_length(const ComputedStyle *style,
                                      const char *text, size_t length,
-                                     int *pixels)
+                                     int reference, int *pixels)
 {
     multicolumn_trim(&text, &length);
     if (length == 0 || length >= 48
@@ -68,6 +76,8 @@ static bool multicolumn_parse_length(const ComputedStyle *style,
         scale = (double) computed_style_root_font_size_fixed(style) / 64.0;
     } else if (strcasecmp(end, "ch") == 0) {
         scale = (double) computed_style_font_size_fixed(style) / 128.0;
+    } else if (strcmp(end, "%") == 0 && reference >= 0) {
+        scale = (double) reference / 100.0;
     } else {
         return false;
     }
@@ -117,10 +127,45 @@ static void multicolumn_parse_shorthand(const ComputedStyle *style,
         if (multicolumn_parse_count(value + start, at - start, &parsed)) {
             *count = parsed;
         } else if (multicolumn_parse_length(
-                       style, value + start, at - start, &parsed)) {
+                       style, value + start, at - start, -1, &parsed)) {
             *width = parsed;
         }
     }
+}
+
+/* Whether the element's `name` has this keyword. */
+static bool multicolumn_keyword(const Stylesheet *sheet, lxb_dom_node_t *node,
+                                const char *name, const char *wanted)
+{
+    char value[96];
+    if (node->type != LXB_DOM_NODE_TYPE_ELEMENT
+        || !style_retained_presentation_value(
+               sheet, node, name, strlen(name), value, sizeof(value)))
+        return false;
+    const char *text = value;
+    size_t length = strlen(value);
+    multicolumn_trim(&text, &length);
+    return multicolumn_case_equal(text, length, wanted);
+}
+
+/* The width a child of the columns is laid out in. */
+__attribute__((noinline))
+static int multicolumn_child_width(const LayoutContext *context,
+                                   const MulticolumnLayout *multi,
+                                   lxb_dom_node_t *child, int content_width)
+{
+    return multi->spanned && multicolumn_keyword(context->sheet, child,
+                                                 "column-span", "all")
+        ? content_width : multi->column_width;
+}
+
+/* Where column `index` starts: the columns share the room to the pixel, and
+   those past the last one, beside a box that is full, follow on. */
+static int multicolumn_start(const MulticolumnLayout *multi, unsigned index)
+{
+    return layout_clamp_coordinate((int64_t) multi->available * index
+                                       / multi->count
+                                   + (int64_t) multi->gap * index);
 }
 
 /* Out of line: inlined, its frame would join the recursive block frame. */
@@ -164,7 +209,7 @@ static MulticolumnLayout multicolumn_prepare(
             width_value, sizeof(width_value))) {
         int parsed = 0;
         requested_width = multicolumn_parse_length(
-            style, width_value, strlen(width_value), &parsed) ? parsed : 0;
+            style, width_value, strlen(width_value), -1, &parsed) ? parsed : 0;
     }
     if (requested_count == 0 && requested_width == 0) return result;
 
@@ -174,7 +219,8 @@ static MulticolumnLayout multicolumn_prepare(
             gap_value, sizeof(gap_value))) {
         int parsed = 0;
         if (multicolumn_parse_length(
-                style, gap_value, strlen(gap_value), &parsed)) gap = parsed;
+                style, gap_value, strlen(gap_value), content_width,
+                &parsed)) gap = parsed;
     }
     if (gap < 0) gap = 0;
     int64_t fit64 = requested_width > 0
@@ -202,6 +248,8 @@ static MulticolumnLayout multicolumn_prepare(
         if (++result.item_count > LAYOUT_MULTICOLUMN_ITEM_LIMIT) {
             return (MulticolumnLayout) {0};
         }
+        result.spanned = result.spanned || multicolumn_keyword(
+            context->sheet, item.node, "column-span", "all");
         if ((result.item_count & 31u) == 0
             && !layout_cooperate(context, item.node)) {
             return (MulticolumnLayout) {0};
@@ -211,10 +259,13 @@ static MulticolumnLayout multicolumn_prepare(
     if ((size_t) count > result.item_count) count = (int) result.item_count;
     int64_t available64 = (int64_t) content_width
         - (int64_t) gap * (int64_t) (count - 1);
-    if (available64 < (int64_t) count * 8) return (MulticolumnLayout) {0};
+    if (available64 < (int64_t) count) return (MulticolumnLayout) {0};
     result.column_width = (int) (available64 / count);
     result.gap = gap;
-    result.count = (uint8_t) count;
+    result.available = (int) available64;
+    result.count = (uint16_t) count;
+    result.sequential = multicolumn_keyword(context->sheet, node,
+                                            "column-fill", "auto");
     result.active = true;
     return result;
 }
@@ -268,7 +319,7 @@ static bool multicolumn_rules(LayoutContext *context, lxb_dom_node_t *node,
                 &part_width, &part_color, &part_alpha, &part_line, 1u) == 0)
             continue;
         if (i == 0 || i == 1) width = part_width;
-        if (i == 0 || i == 2) line = part_line;
+        if (i == 0 || i == 2) line = style_border_line_plain(part_line);
         if (i == 0 || i == 3) {
             color = part_color;
             alpha = part_alpha;
@@ -282,7 +333,7 @@ static bool multicolumn_rules(LayoutContext *context, lxb_dom_node_t *node,
     for (unsigned i = 1; i < columns; i++) {
         DrawCommand rule = {
             .type = DRAW_FILL_RECT,
-            .x = x + (int) i * (multi->column_width + multi->gap)
+            .x = x + multicolumn_start(multi, i)
                  - (multi->gap + width) / 2,
             .y = y, .width = width, .height = height,
             .color = color, .opacity_scale = alpha_opacity_scale(alpha)
@@ -292,39 +343,51 @@ static bool multicolumn_rules(LayoutContext *context, lxb_dom_node_t *node,
     return true;
 }
 
-__attribute__((noinline))
-static bool multicolumn_redistribute(
-    LayoutContext *context, lxb_dom_node_t *node,
-    const ComputedStyle *style, const MulticolumnLayout *multi,
-    int content_x, int content_top, int definite_height, int *flow_bottom)
+/* The next item of the columns with its margins, if it was laid out. */
+static LayoutNodeBox *multicolumn_next(LayoutContext *context,
+                                       const MulticolumnLayout *multi,
+                                       FlexItemIterator *iterator,
+                                       FlatItem *item, int *outer,
+                                       bool *spans)
 {
-    if (multi == NULL || !multi->active || flow_bottom == NULL) return true;
+    while (flex_iterator_next(iterator, item)) {
+        if (item->style.out_of_flow || item->style.fixed_position) continue;
+        LayoutNodeBox *box = layout_box_for_node_mutable(
+            context->layout, item->node);
+        if (box == NULL) continue;
+        *spans = multi->spanned && multicolumn_keyword(
+            context->sheet, item->node, "column-span", "all");
+        resolve_margin(context->sheet, &item->style, multi->column_width);
+        *outer = item->style.margin.top + box->height
+                 + item->style.margin.bottom;
+        if (*outer < 0) *outer = 0;
+        return box;
+    }
+    return NULL;
+}
+
+/* The height of the columns that hold the items from the one `outer` high,
+   which `iterator` stands behind, up to the next that reaches across them. */
+static int multicolumn_balance(LayoutContext *context,
+                               const MulticolumnLayout *multi,
+                               FlexItemIterator iterator, int outer,
+                               size_t count)
+{
     int total = 0;
     int largest = 0;
     size_t height_count = 0;
-    int *heights = definite_height <= 0
-        ? budget_malloc(context->layout->budget,
-                        multi->item_count * sizeof(*heights)) : NULL;
-    FlexItemIterator iterator;
+    int *heights = budget_malloc(context->layout->budget,
+                                 count * sizeof(*heights));
     FlatItem item;
-    flex_iterator_init(&iterator, context, node, style, NULL);
-    iterator.source.include_whitespace = false;
-    while (flex_iterator_next(&iterator, &item)) {
-        if (item.style.out_of_flow || item.style.fixed_position) continue;
-        LayoutNodeBox *box = layout_box_for_node_mutable(
-            context->layout, item.node);
-        if (box == NULL) continue;
-        resolve_margin(context->sheet, &item.style, multi->column_width);
-        int outer = item.style.margin.top + box->height
-                    + item.style.margin.bottom;
-        if (outer < 0) outer = 0;
+    bool spans = false;
+    do {
         total = layout_add_coordinate(total, outer);
         if (outer > largest) largest = outer;
-        if (heights != NULL && height_count < multi->item_count)
+        if (heights != NULL && height_count < count)
             heights[height_count++] = outer;
-    }
-    int target = definite_height > 0 ? definite_height
-        : (int) (((int64_t) total + multi->count - 1) / multi->count);
+    } while (multicolumn_next(context, multi, &iterator, &item, &outer, &spans)
+                 != NULL && !spans);
+    int target = (int) (((int64_t) total + multi->count - 1) / multi->count);
     if (target < 1) target = 1;
     if (heights != NULL && height_count != 0) {
         int low = target > largest ? target : largest;
@@ -341,52 +404,88 @@ static bool multicolumn_redistribute(
         target = low;
     }
     budget_free(context->layout->budget, heights);
+    return target;
+}
 
+__attribute__((noinline))
+static bool multicolumn_redistribute(
+    LayoutContext *context, lxb_dom_node_t *node,
+    const ComputedStyle *style, const MulticolumnLayout *multi,
+    int content_x, int content_top, int definite_height, int *flow_bottom)
+{
+    if (multi == NULL || !multi->active || flow_bottom == NULL) return true;
+    bool rtl = computed_style_direction_rtl(style);
     size_t item_index = 0;
-    unsigned column = 0;
-    int used = 0;
-    int maximum = 0;
+    int top = content_top;
+    int bottom = content_top;
+    FlexItemIterator iterator;
+    FlatItem item;
+    int outer = 0;
+    bool spans = false;
     flex_iterator_init(&iterator, context, node, style, NULL);
     iterator.source.include_whitespace = false;
-    while (flex_iterator_next(&iterator, &item)) {
-        if (item.style.out_of_flow || item.style.fixed_position) continue;
-        LayoutNodeBox *box = layout_box_for_node_mutable(
-            context->layout, item.node);
-        if (box == NULL) continue;
-        resolve_margin(context->sheet, &item.style, multi->column_width);
-        int outer = item.style.margin.top + box->height
-                    + item.style.margin.bottom;
-        if (outer < 0) outer = 0;
-        /* The last columns stay empty when the earlier ones hold it all. */
-        if (column + 1u < multi->count && used != 0
-            && (outer > target || used > target - outer)) {
-            if (used > maximum) maximum = used;
-            column++;
-            used = 0;
+    LayoutNodeBox *box = multicolumn_next(context, multi, &iterator, &item,
+                                          &outer, &spans);
+    while (box != NULL) {
+        if (spans) {
+            translate_node_subtree(
+                context->layout, item.node,
+                content_x + item.style.margin.left - box->x,
+                top + item.style.margin.top - box->y);
+            top = bottom = layout_add_coordinate(top, outer);
+            item_index++;
+            box = multicolumn_next(context, multi, &iterator, &item, &outer,
+                                   &spans);
+            continue;
         }
-        unsigned physical_column = computed_style_direction_rtl(style)
-            ? multi->count - column - 1u : column;
-        int target_x = content_x
-            + (int) physical_column * (multi->column_width + multi->gap)
-            + item.style.margin.left;
-        int target_y = content_top + used + item.style.margin.top;
-        int dx = target_x - box->x;
-        int dy = target_y - box->y;
-        if (dx != 0 || dy != 0) {
-            translate_node_subtree(context->layout, item.node, dx, dy);
+        int room = definite_height <= 0 ? 0 : layout_subtract_coordinate(
+            layout_add_coordinate(content_top, definite_height), top);
+        if (definite_height > 0 && room < 1) room = 1;
+        int target = room > 0 && multi->sequential ? room
+            : multicolumn_balance(context, multi, iterator, outer,
+                                  multi->item_count > item_index
+                                      ? multi->item_count - item_index : 1u);
+        if (room > 0 && target > room) target = room;
+        unsigned column = 0;
+        int used = 0;
+        int maximum = 0;
+        while (box != NULL && !spans) {
+            /* The last columns stay empty when the earlier ones hold it
+               all. What a full box has no column for goes beside it. */
+            if ((column + 1u < multi->count || room > 0) && used != 0
+                && (outer > target || used > target - outer)) {
+                if (used > maximum) maximum = used;
+                column++;
+                used = 0;
+            }
+            int start = multicolumn_start(multi, column);
+            int target_x = content_x + item.style.margin.left
+                + (rtl ? multicolumn_start(multi, multi->count - 1u) - start
+                       : start);
+            int target_y = top + used + item.style.margin.top;
+            int dx = target_x - box->x;
+            int dy = target_y - box->y;
+            if (dx != 0 || dy != 0)
+                translate_node_subtree(context->layout, item.node, dx, dy);
+            used = layout_add_coordinate(used, outer);
+            item_index++;
+            if ((item_index & 31u) == 0
+                && !layout_cooperate(context, item.node)) return false;
+            box = multicolumn_next(context, multi, &iterator, &item, &outer,
+                                   &spans);
         }
-        used = layout_add_coordinate(used, outer);
-        item_index++;
-        if ((item_index & 31u) == 0
-            && !layout_cooperate(context, item.node)) return false;
+        if (used > maximum) maximum = used;
+        bottom = layout_add_coordinate(top, maximum);
+        /* Columns fill from the other side in right-to-left text. */
+        int first = rtl
+            ? multicolumn_start(multi, multi->count - 1u)
+                  - multicolumn_start(multi, column)
+            : 0;
+        if (!multicolumn_rules(
+                context, node, style, multi, column + 1u, content_x + first,
+                top, room > 0 && box == NULL ? room : maximum)) return false;
+        top = bottom;
     }
-    if (used > maximum) maximum = used;
-    *flow_bottom = layout_add_coordinate(content_top, maximum);
-    /* Columns fill from the other side in right-to-left text. */
-    unsigned first = computed_style_direction_rtl(style)
-        ? multi->count - column - 1u : 0;
-    return multicolumn_rules(
-        context, node, style, multi, column + 1u,
-        content_x + (int) first * (multi->column_width + multi->gap),
-        content_top, definite_height > 0 ? definite_height : maximum);
+    *flow_bottom = bottom;
+    return true;
 }

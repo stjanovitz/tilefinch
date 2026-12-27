@@ -36,6 +36,65 @@ class PlatformTest(unittest.TestCase):
           });</script>
         """, "out.length>=4"), [1,3,2,'#three'])
 
+    def test_tables_grow_while_memory_lasts(self):
+        # A page may hold as many of these as its memory allows.
+        self.assertEqual(self.probe("made", """<p id=p></p><script>
+          globalThis.made=[];const p=document.getElementById('p'),keep=[],
+            count=make=>{let n=0;try{for(;n<700;n++)keep.push(make(n))}
+              catch(_){}made.push(n)};
+          count(()=>new MessageChannel());
+          count(()=>{const o=new MutationObserver(()=>{});
+            o.observe(p,{attributes:true});return o});
+          count(()=>{const o=new IntersectionObserver(()=>{});
+            o.observe(p);return o});
+          count(n=>{const s=document.createElement('script');
+            s.type='text/plain';document.body.append(s);return s});
+          count(()=>{const id=setTimeout(count,1e6);
+            if(!id)throw 0;return id});</script>"""), [700] * 5)
+
+    def test_supports_every_property_before_a_sheet_exists(self):
+        # A script may ask before the page's style is built.
+        self.assertEqual(self.probe("asked", """<p id=p></p><script>
+          const s=document.documentElement.style,names=[];
+          for(const n in s)names.push(n);
+          names.push('inline-size','block-size','min-inline-size',
+            'max-block-size','margin-inline','inset-block-start',
+            'border-inline-start-width','font-size','background-image');
+          for(const n of names)for(const v of['1px','red','url(a.png)',
+            'calc(1ch + 1lh)','none','var(--x)'])CSS.supports(n,v);
+          globalThis.asked=[CSS.supports('inline-size','10px'),
+            CSS.supports('(block-size:10px)'),names.length>9];</script>"""),
+            [True, True, True])
+
+    def test_long_canvas_paths_fill(self):
+        self.assertEqual(self.probe("drawn", """
+          <canvas id=c width=100 height=100></canvas><script>
+          const x=document.getElementById('c').getContext('2d');
+          x.beginPath();x.moveTo(0,99);
+          for(let i=0;i<2000;i++)x.lineTo(i/20,i%2?20:22);
+          x.lineTo(99,99);x.closePath();x.fillStyle='#f00';x.fill();
+          globalThis.drawn=[10,50,90].map(at=>
+            [...x.getImageData(at,60,1,1).data]);</script>"""),
+          [[255, 0, 0, 255]] * 3)
+
+    def test_styles_added_in_bulk_apply_at_once(self):
+        self.assertEqual(self.probe("width", """<p id=p class=s199></p><script>
+          setTimeout(()=>{for(let i=0;i<200;i++){
+            const s=document.createElement('style');
+            s.textContent=`.s${i}{width:${i}px}`;document.head.append(s)}
+            globalThis.width=getComputedStyle(
+              document.getElementById('p')).width},50);</script>""",
+          "globalThis.width"), "199px")
+
+    def test_inserted_keyframes_animate(self):
+        self.assertEqual(self.probe("ended", """<style id=s>p{top:0}</style>
+          <p id=p>x</p><script>const sheet=document.getElementById('s').sheet;
+          setTimeout(()=>{sheet.insertRule('@keyframes k{to{opacity:.5}}');
+            sheet.insertRule('.k{animation:k .05s}');const p=
+              document.getElementById('p');p.addEventListener('animationend',
+              e=>globalThis.ended=e.animationName);p.className='k'},50);
+          </script>""", "globalThis.ended"), "k")
+
     def test_command_cancellation_and_explicit_target(self):
         self.assertEqual(self.probe("""
           (()=>{let b=document.querySelector('button'),d=document.querySelector('dialog');
@@ -65,6 +124,32 @@ class PlatformTest(unittest.TestCase):
               getSelection()===document.getSelection(),getSelection() instanceof Selection]})()
         ""","<p>ABCDEFGHIJ</p>"),[True,True,True,0,True,True])
 
+    def test_canvas_paints_modes_and_text_settings(self):
+        # A canvas larger than its stored surface answers in its own units.
+        self.assertEqual(self.probe(r"""
+          (()=>{const c=document.createElement('canvas');c.width=600;c.height=300;
+          const x=c.getContext('2d'),at=(a,b)=>[...x.getImageData(a,b,1,1).data].map(v=>Math.round(v/8)).join('/');
+          const modes=[];for(const m of ['multiply','screen','difference','color-dodge','hue','luminosity','nonsense']){
+           x.globalCompositeOperation='source-over';x.fillStyle='#c08040';x.fillRect(0,0,10,10);
+           x.globalCompositeOperation=m;x.fillStyle='#4060c0';x.fillRect(0,0,10,10);modes.push(at(5,5))}
+          x.globalCompositeOperation='source-over';
+          x.fillStyle='#0a0';x.fillRect(590,290,10,10);const far=at(595,295);
+          const g=x.createLinearGradient(0,0,100,0);g.addColorStop(0,'red');g.addColorStop(1,'blue');
+          x.strokeStyle=g;x.lineWidth=20;x.beginPath();x.moveTo(0,50);x.lineTo(100,50);x.stroke();
+          const line=[at(10,50),at(90,50)];
+          const t=document.createElement('canvas');t.width=t.height=4;const y=t.getContext('2d');y.fillStyle='#00f';y.fillRect(0,0,2,4);
+          const p=x.createPattern(t,'repeat');p.setTransform(new DOMMatrix([2,0,0,2,0,0]));x.fillStyle=p;x.fillRect(0,100,40,20);
+          const tile=[at(1,110),at(6,110),at(9,110)];
+          x.font='20px sans-serif';const w=x.measureText('abcd').width;x.letterSpacing='5px';
+          const spaced=Math.round(x.measureText('abcd').width-w);x.letterSpacing='bad';
+          const kept=x.letterSpacing;x.font='nonsense';
+          const m=x.measureText('x');
+          return [modes,far,line,tile,spaced,kept,x.font,m instanceof TextMetrics,m.fontBoundingBoxAscent>10,x.isContextLost()]})()
+        """),[["6/6/6/32","26/22/26/32","16/4/16/32","32/26/32/32",
+               "13/17/29/32","19/11/3/32","8/12/24/32"],"0/21/0/32",
+              ["29/0/3/32","3/0/29/32"],["0/0/32/32","0/0/0/0","0/0/32/32"],
+              20,"5px","20px sans-serif",True,True,False])
+
     def test_offscreen_resize_and_limits(self):
         self.assertEqual(self.probe("""
           (()=>{const s=new OffscreenCanvas(4,3),c=s.getContext('2d');
@@ -73,7 +158,7 @@ class PlatformTest(unittest.TestCase):
             const width=s.width;s.height=5;
             return [failed,width,s.height,c.getImageData(0,0,1,1).data[3],
                     s.getContext('webgl')===null]})()
-        """),["QuotaExceededError",4,5,0,True])
+        """),[None,100000000,5,0,True])
 
     def test_history_stages_privately_and_ignores_invalid_restoration(self):
         self.assertEqual(self.probe("""
@@ -178,6 +263,9 @@ class PlatformTest(unittest.TestCase):
                 const c=new AbortController();let callbacks=0;
                 for(let i=0;i<128;i++) scheduler.postTask(()=>callbacks++,
                   {delay:10000,signal:c.signal}).catch(()=>{});
+                // A refusal may first find memory to collect: fill what it frees too.
+                const idle=()=>callbacks++;
+                for(let full=0;full<8;)if(!setTimeout(idle,10000))full++;
                 scheduler.postTask(()=>callbacks++).catch(e=>globalThis.refused=e.name);
                 c.abort();
                 scheduler.postTask(()=>globalThis.done=true);

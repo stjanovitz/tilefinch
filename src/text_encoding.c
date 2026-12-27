@@ -1,4 +1,12 @@
 #include "tilefinch/text_encoding.h"
+#include "tilefinch/utf8_encode.h"
+
+/* C11 external definitions: keep inlining available but share one copy
+   when a caller does not inline the operation. */
+extern inline size_t tilefinch_utf8_encode(unsigned codepoint,
+                                          unsigned char bytes[4]);
+extern inline size_t tilefinch_utf8_complete_prefix(const char *text,
+                                                   size_t length);
 
 #include <string.h>
 

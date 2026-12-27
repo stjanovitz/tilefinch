@@ -392,6 +392,85 @@ static void image_free(void *pointer)
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
 
+/* How a camera held the picture, 1 to 8, from a JPEG's Exif record (tag
+   0x0112): from 5 on its rows are the columns of what is shown. 1 is upright,
+   and anything else that does not say. */
+static unsigned image_jpeg_orientation(const unsigned char *data, size_t size)
+{
+    if (data == NULL || size < 4u || data[0] != 0xffu || data[1] != 0xd8u)
+        return 1u;
+    size_t at = 2u;
+    while (size - at >= 4u && data[at] == 0xffu) {
+        unsigned marker = data[at + 1u];
+        if (marker == 0xffu) {
+            at++;
+            continue;
+        }
+        size_t length = (size_t) data[at + 2u] << 8 | data[at + 3u];
+        /* The records come before the first scan. */
+        if (marker == 0xdau || marker == 0xd9u || length < 2u
+            || length > size - at - 2u) break;
+        const unsigned char *body = data + at + 4u;
+        length -= 2u;
+        at += length + 4u;
+        if (marker != 0xe1u || length < 20u || memcmp(body, "Exif\0", 6) != 0)
+            continue;
+        body += 6;
+        length -= 6u;
+        bool little = body[0] == 'I';
+#define EXIF_16(offset) \
+    ((unsigned) body[(offset) + (little ? 1u : 0u)] << 8 \
+     | body[(offset) + (little ? 0u : 1u)])
+        size_t entry = little ? EXIF_16(4) | (size_t) EXIF_16(6) << 16
+                              : (size_t) EXIF_16(4) << 16 | EXIF_16(6);
+        if (entry > length - 2u) break;
+        size_t count = EXIF_16(entry);
+        entry += 2u;
+        for (; count != 0 && length - entry >= 12u; count--, entry += 12u) {
+            if (EXIF_16(entry) != 0x0112u) continue;
+            unsigned value = EXIF_16(entry + 8u);
+            return value >= 1u && value <= 8u ? value : 1u;
+        }
+#undef EXIF_16
+        break;
+    }
+    return 1u;
+}
+
+static void image_swap(int *width, int *height)
+{
+    int kept = *width;
+    *width = *height;
+    *height = kept;
+}
+
+/* Takes RGBA pixels as the file holds them, width by height, and gives them
+   upright, or NULL without the memory for both. */
+static unsigned char *image_turn_upright(Budget *budget, unsigned char *pixels,
+                                         unsigned orientation, int width,
+                                         int height)
+{
+    bool turned = orientation >= 5u;
+    bool flip_x = orientation == 2u || orientation == 3u || orientation >= 7u;
+    bool flip_y = orientation == 3u || orientation == 4u || orientation == 6u
+        || orientation == 7u;
+    unsigned char *upright = budget_malloc(
+        budget, (size_t) width * (size_t) height * 4u);
+    unsigned char *to = upright;
+    int rows = turned ? width : height, columns = turned ? height : width;
+    for (int y = 0; to != NULL && y < rows; y++) {
+        for (int x = 0; x < columns; x++, to += 4) {
+            int from_x = turned ? y : x, from_y = turned ? x : y;
+            if (flip_x) from_x = width - 1 - from_x;
+            if (flip_y) from_y = height - 1 - from_y;
+            memcpy(to, pixels + ((size_t) from_y * (size_t) width
+                                 + (size_t) from_x) * 4u, 4);
+        }
+    }
+    budget_free(budget, pixels);
+    return upright;
+}
+
 ImageDecodeProbeResult image_decode_probe_info(
     Budget *budget, const unsigned char *encoded, size_t encoded_length,
     int *width, int *height, int *components, bool *is_webp)
@@ -414,6 +493,8 @@ ImageDecodeProbeResult image_decode_probe_info(
         && stbi_info_from_memory(encoded, (int) encoded_length,
                                  width, height, components) != 0;
     image_decode_end();
+    if (supported && image_jpeg_orientation(encoded, encoded_length) >= 5u)
+        image_swap(width, height);
     return supported ? IMAGE_DECODE_PROBE_SUPPORTED
                      : IMAGE_DECODE_PROBE_UNSUPPORTED;
 }
@@ -738,6 +819,8 @@ typedef struct {
     int expected_source_height;
     int source_width;
     int source_height;
+    /* The sizes above are the file's; the result is turned upright. */
+    unsigned orientation;
     ImageDecodeStatus result_status;
     uint32_t abandoned_generation;
     bool initialized;
@@ -868,6 +951,8 @@ static bool image_jpeg_worker_scratch(
     if (encoded == NULL || length < 4u || target_width <= 0
         || target_height <= 0
         || encoded[0] != 0xffu || encoded[1] != 0xd8u) return false;
+    if (image_jpeg_orientation(encoded, length) >= 5u)
+        image_swap(&target_width, &target_height);
     size_t at = 2u;
     while (at + 1u < length) {
         while (at < length && encoded[at] != 0xffu) at++;
@@ -1108,6 +1193,13 @@ ImageDecodeSubmitResult image_decode_worker_submit(
     worker->target_height = resource->height;
     worker->expected_source_width = resource->source_width;
     worker->expected_source_height = resource->source_height;
+    worker->orientation = image_jpeg_orientation(resource->encoded,
+                                                 resource->encoded_length);
+    if (worker->orientation >= 5u) {
+        image_swap(&worker->target_width, &worker->target_height);
+        image_swap(&worker->expected_source_width,
+                   &worker->expected_source_height);
+    }
     worker->source_width = 0;
     worker->source_height = 0;
     worker->result_status = IMAGE_DECODE_TRANSIENT_FAILURE;
@@ -1154,6 +1246,15 @@ bool image_decode_worker_collect(
         result->pixels = shrunk != NULL
             ? shrunk : worker->arena_storage;
         worker->arena_storage = NULL;
+        if (worker->orientation >= 5u)
+            image_swap(&result->source_width, &result->source_height);
+        if (worker->orientation > 1u) {
+            result->pixels = image_turn_upright(
+                worker->budget, result->pixels, worker->orientation,
+                worker->target_width, worker->target_height);
+            if (result->pixels == NULL)
+                result->status = IMAGE_DECODE_TRANSIENT_FAILURE;
+        }
     }
     image_decode_worker_release_job(worker);
     return true;
@@ -1237,16 +1338,11 @@ ImageDecodeStatus image_resource_decode_checked(
     return image_decode_with_poll(image, budget, decoded, NULL, NULL);
 }
 
-ImageDecodeStatus image_decode_with_poll(const ImageResource *image, Budget *budget,
-    unsigned char **decoded, bool (*poll)(void *), void *context)
+/* The pixels as the file holds them. */
+static ImageDecodeStatus image_decode_stored(const ImageResource *image,
+    Budget *budget, unsigned char **decoded, bool (*poll)(void *),
+    void *context)
 {
-    if (decoded == NULL) return IMAGE_DECODE_DETERMINISTIC_FAILURE;
-    *decoded = NULL;
-    if (image == NULL || budget == NULL || image->encoded == NULL
-        || image->encoded_length == 0
-        || image->encoded_length > INT32_MAX) {
-        return IMAGE_DECODE_DETERMINISTIC_FAILURE;
-    }
     if ((image->retarget_flags & IMAGE_RETARGET_VECTOR) != 0) {
         /* Vector markup is rasterized straight at the size wanted. */
         int width = image->width, height = image->height;
@@ -1385,6 +1481,33 @@ ImageDecodeStatus image_decode_with_poll(const ImageResource *image, Budget *bud
     return IMAGE_DECODE_SUCCEEDED;
 }
 
+ImageDecodeStatus image_decode_with_poll(const ImageResource *image, Budget *budget,
+    unsigned char **decoded, bool (*poll)(void *), void *context)
+{
+    if (decoded == NULL) return IMAGE_DECODE_DETERMINISTIC_FAILURE;
+    *decoded = NULL;
+    if (image == NULL || budget == NULL || image->encoded == NULL
+        || image->encoded_length == 0
+        || image->encoded_length > INT32_MAX) {
+        return IMAGE_DECODE_DETERMINISTIC_FAILURE;
+    }
+    unsigned orientation = image_jpeg_orientation(image->encoded,
+                                                  image->encoded_length);
+    if (orientation == 1u || image->width <= 0 || image->height <= 0)
+        return image_decode_stored(image, budget, decoded, poll, context);
+    ImageResource stored = *image;
+    if (orientation >= 5u) {
+        image_swap(&stored.width, &stored.height);
+        image_swap(&stored.source_width, &stored.source_height);
+    }
+    ImageDecodeStatus status = image_decode_stored(&stored, budget, decoded,
+                                                   poll, context);
+    if (status != IMAGE_DECODE_SUCCEEDED) return status;
+    *decoded = image_turn_upright(budget, *decoded, orientation, stored.width,
+                                  stored.height);
+    return *decoded == NULL ? IMAGE_DECODE_TRANSIENT_FAILURE : status;
+}
+
 ImageDecodeStatus image_resource_decode_gray_checked(
     const ImageResource *image, Budget *budget, unsigned char **decoded)
 {
@@ -1392,6 +1515,7 @@ ImageDecodeStatus image_resource_decode_gray_checked(
     *decoded = NULL;
     if (image == NULL || budget == NULL || image->width <= 0 || image->height <= 0
         || image->encoded == NULL || image->encoded_length > INT_MAX
+        || image_jpeg_orientation(image->encoded, image->encoded_length) != 1u
         || !image_jpeg_gray_rows_eligible(image->encoded, image->encoded_length))
         return IMAGE_DECODE_DETERMINISTIC_FAILURE;
     int width = image->source_width > 0 ? image->source_width : image->width;

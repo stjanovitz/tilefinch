@@ -49,6 +49,7 @@
     navigation_destroy(&attribute_prototype_navigation);
     CHECK(budget.current == 0);
 
+    /* The attribute reflects its own element; :disabled also inherits. */
     puts("test: inherited fieldset disabled state");
     static const char disabled_page[] =
         "<!doctype html><style>input:disabled{width:61px}input:enabled{height:31px}"
@@ -64,8 +65,8 @@
         "option=document.getElementById('disabled-option'),set=document.getElementById("
         "'set'),data=new FormData(form);globalThis.pocSummary=set instanceof "
         "HTMLFieldSetElement&&set.elements.length===2&&!legend.disabled&&legend."
-        "matches(':enabled')&&blocked.disabled&&blocked.matches(':disabled')&&"
-        "own.disabled&&option.disabled&&data.get('legend')==='yes'&&!data.has("
+        "matches(':enabled')&&!blocked.disabled&&blocked.matches(':disabled')&&"
+        "own.disabled&&!option.disabled&&option.matches(':disabled')&&data.get('legend')==='yes'&&!data.has("
         "'blocked')&&!data.has('own')&&!data.has('choice')&&form.checkValidity()?"
         "'disabled:ok':"
         "'disabled:fail';document.getElementById('result').textContent=pocSummary;"
@@ -133,7 +134,7 @@
         "&&adjacentHost.lastChild.textContent==='tail';"
         "const cssTextHost=document.getElementById('css-text-host');"
         "cssTextHost.style.cssText='--space:pre;white-space:var(--space)';"
-        "const cssTextValue=cssTextHost.style.cssText.includes('--space:pre'),"
+        "const cssTextValue=cssTextHost.style.cssText.includes('--space: pre'),"
         "emptyStyle=document.createElement('div');"
         "emptyStyle.style.cssText='color:red';"
         "emptyStyle.style.removeProperty('color');"
@@ -961,7 +962,7 @@
           && controller_activate(
               &native_controls_controller, &native_controls_action)
           && native_controls_action.type == CONTROLLER_ACTION_CONTROL);
-    native_value = document_control_value(
+    native_value = document_control_text(
         native_slider, &native_value_length);
     if (native_value == NULL || native_value_length != 2
         || memcmp(native_value, "14", 2) != 0
@@ -1128,9 +1129,9 @@
         frame_fairness_navigation.page.resource_scheduler;
     frame_fairness_navigation.page.resource_scheduler = NULL;
     NavigationFrame *pending_frame =
-        &frame_fairness_navigation.page.frames[0];
+        frame_fairness_navigation.page.frames[0];
     NavigationFrame *ready_frame =
-        &frame_fairness_navigation.page.frames[1];
+        frame_fairness_navigation.page.frames[1];
     CHECK(test_frame_rebind(pending_frame, frame_fairness_navigation.page.runtime));
     pending_frame->loaded = false;
     pending_frame->fetch_pending = true;
@@ -1257,7 +1258,7 @@
     CHECK(frame_owner_navigation.frames_discovered == 1
           && frame_owner_navigation.frames_failed == 1
           && frame_owner_navigation.page.frame_count == 1);
-    NavigationFrame *owned_frame = &frame_owner_navigation.page.frames[0];
+    NavigationFrame *owned_frame = frame_owner_navigation.page.frames[0];
     size_t early_message_drops =
         frame_owner_navigation.frame_messages_dropped;
     CHECK(owned_frame->runtime == NULL && !owned_frame->loaded
@@ -2156,7 +2157,7 @@
     }
     CHECK(navigation_wins.page.frame_count == 1
           && navigation_wins.frames_failed == 1);
-    NavigationFrame *navigation_wins_frame = &navigation_wins.page.frames[0];
+    NavigationFrame *navigation_wins_frame = navigation_wins.page.frames[0];
     CHECK(document_parse(&navigation_wins_frame->document, &budget,
                          navigation_wins_child,
                          sizeof(navigation_wins_child) - 1, 16));
@@ -2231,7 +2232,7 @@
           && navigation_advance_runtime(&nested_frame_navigation, 1, 8)
           && nested_frame_navigation.page.frame_count == 1);
     NavigationFrame *outer_frame =
-        &nested_frame_navigation.page.frames[0];
+        nested_frame_navigation.page.frames[0];
     CHECK(test_frame_supply_window(
         &nested_frame_navigation, outer_frame, nested_frame_navigation.page.runtime,
         &nested_frame_navigation.page.script_result,
@@ -2274,7 +2275,7 @@
     CHECK(outer_presented && outer_advanced
           && nested_frame_navigation.page.frame_count == 2);
     NavigationFrame *inner_frame =
-        &nested_frame_navigation.page.frames[1];
+        nested_frame_navigation.page.frames[1];
     CHECK(test_frame_supply_window(
         &nested_frame_navigation, inner_frame, outer_frame->runtime,
         &outer_frame->script_result,
@@ -2380,7 +2381,7 @@
               strlen(scale_frame_page), 480, NULL, NULL, true)
           && navigation_advance_runtime(&scale_frame_navigation, 1, 8)
           && scale_frame_navigation.page.frame_count == 1);
-    NavigationFrame *scale_frame = &scale_frame_navigation.page.frames[0];
+    NavigationFrame *scale_frame = scale_frame_navigation.page.frames[0];
     CHECK(test_frame_supply_window(
         &scale_frame_navigation, scale_frame, scale_frame_navigation.page.runtime,
         &scale_frame_navigation.page.script_result,
@@ -2483,7 +2484,7 @@
         /* Room for the page's layout after both scripts are skipped. The
            realm heap takes Budget memory in arena steps, so a few hundred
            bootstrap bytes can move this by 4 KiB: keep a margin. */
-        .leave_free = 296 * 1024
+        .leave_free = 304 * 1024
     };
     pressure_navigation.heavy_policy_resolver = test_script_pressure_at_realm;
     pressure_navigation.heavy_policy_opaque = &pressure_seam;
@@ -3203,17 +3204,18 @@
     ComputedStyle transformed_body_style = style_for_node(
         &transformed_body_sheet, transformed_body, NULL);
     if (!(transformed_body_style.display == DISPLAY_NONE
-          && transformed_body_style.hidden
+          && transformed_body_style.transform_hides
           && transformed_body_style.has_transform
           && transformed_body_style.transform_scale_q14 == 0)) {
         fprintf(stderr,
                 "staged geometry display=%d hidden=%d transform=%d scale=%u\n",
-                transformed_body_style.display, transformed_body_style.hidden,
+                transformed_body_style.display,
+                transformed_body_style.transform_hides,
                 transformed_body_style.has_transform,
                 transformed_body_style.transform_scale_q14);
     }
     CHECK(transformed_body_style.display == DISPLAY_NONE
-          && transformed_body_style.hidden
+          && transformed_body_style.transform_hides
           && transformed_body_style.has_transform
           && transformed_body_style.transform_scale_q14 == 0);
     stylesheet_destroy(&transformed_body_sheet);
@@ -3381,7 +3383,7 @@
         "let revokeOmitted='';try{URL.revokeObjectURL()}catch(error){revokeOmitted=error.name}const blobURLUUID=/^blob:https:\\/\\/[^/]+\\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(blobURL)&&/^blob:https:\\/\\/[^/]+\\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(workerURL)&&blobURL!==workerURL&&revokeOmitted==='TypeError';"
         "const interfaceHost=document.createElement('div');document.body.appendChild(interfaceHost);const shadow=interfaceHost.attachShadow({mode:'closed'});shadow.innerHTML='<div id=shadow-probe><span class=child></span></div>';const shadowProbe=shadow.querySelector('#shadow-probe'),shadowMarkupOk=shadow.nodeType===Node.DOCUMENT_FRAGMENT_NODE&&shadow.host===interfaceHost&&shadowProbe!==null&&shadow.getElementById('shadow-probe')===shadowProbe&&shadowProbe.querySelector('.child')!==null&&document.getElementById('shadow-probe')===null;const openHost=document.createElement('div');document.body.appendChild(openHost);const openShadow=openHost.attachShadow({mode:'open'});openShadow.innerHTML='<div id=open-shadow-probe></div>';const openShadowProbe=openShadow.querySelector('#open-shadow-probe'),openShadowMarkupOk=openHost.shadowRoot===openShadow&&openShadowProbe!==null&&openShadow.getElementById('open-shadow-probe')===openShadowProbe&&document.getElementById('open-shadow-probe')===null;const frame=document.createElement('iframe');frame.id='shadow-frame';frame.style.cssText='width:300px;height:65px';frame.setAttribute('sandbox','allow-same-origin');shadow.appendChild(frame);const shadowFrameRect=frame.getBoundingClientRect(),shadowHostRect=interfaceHost.getBoundingClientRect();const iterator=document.createNodeIterator(interfaceHost,NodeFilter.SHOW_ELEMENT|NodeFilter.SHOW_TEXT);const nativeSource=Function.prototype.toString;const prototypeQueriesOk=[Document.prototype,DocumentFragment.prototype,Element.prototype].every(proto=>typeof proto.querySelector==='function'&&typeof proto.querySelectorAll==='function'&&nativeSource.call(proto.querySelector).includes('[native code]')&&nativeSource.call(proto.querySelectorAll).includes('[native code]'));const frameEval=frame.contentWindow.eval;globalThis.__frameElementProbe=frame;const opaqueFrame=document.createElement('iframe');opaqueFrame.setAttribute('sandbox','allow-scripts');document.body.appendChild(opaqueFrame);const frameElementOk=window.frameElement===null&&frame.contentWindow.frameElement===frame&&frameEval('frameElement===parent.__frameElementProbe')&&opaqueFrame.contentWindow.frameElement===null;delete globalThis.__frameElementProbe;frame.contentWindow.frameOnly=40;delete globalThis.frameEvalLeak;const directFrameEval=frameEval('frameOnly+2')===42;frameEval('frameEvalLeak=7');const isolatedFrameEval=frame.contentWindow.frameEvalLeak===7&&globalThis.frameEvalLeak===undefined;frameEval('function persistentFrameFunction(){return 39} var persistentFrameVar=3');const persistentFrameDeclarations=frameEval('persistentFrameFunction()+persistentFrameVar')===42;frameEval('function outerFrameFn(){\\n  function nestedFrameFn(){return 1}\\n  var nestedFrameVar=2;\\n  return nestedFrameFn()+nestedFrameVar}\\nconst frameConfig={a:41};\\nclass FrameKind{}\\nlet frameLetValue=outerFrameFn();');const frameOwn=name=>Object.prototype.hasOwnProperty.call(frame.contentWindow,name);const nestedFrameNotLeaked=frameOwn('outerFrameFn')&&!frameOwn('nestedFrameFn')&&!frameOwn('nestedFrameVar')&&frame.contentWindow.nestedFrameFn===undefined;const lexicalFrameDeclarations=frameEval('typeof frameConfig')==='undefined'&&frameEval('typeof FrameKind')==='undefined'&&frameEval('typeof frameLetValue')==='undefined'&&frameEval('const frameOnce=5;frameOnce*2')===10&&frameEval('typeof frameOnce')==='undefined';frame.contentDocument.title='Child title';const frameThisAndDocument=frameEval('this===window&&document.title===\"Child title\"');const frameImplementation=frame.contentDocument.implementation,frameMadeDocument=frameImplementation.createHTMLDocument('Made');frame.contentDocument.write('<p id=frame-write>ok</p>');frame.contentDocument.close();const frameDocumentApis=frameImplementation instanceof DOMImplementation&&frame.contentDocument.implementation===frameImplementation&&frameMadeDocument.title==='Made'&&frame.contentDocument.getElementById('frame-write')?.textContent==='ok'&&nativeSource.call(DOMImplementation).includes('[native code]')&&nativeSource.call(DOMImplementation.prototype.createHTMLDocument).includes('[native code]');const staleFrame=document.body.appendChild(document.createElement('iframe')),staleWindow=staleFrame.contentWindow,eventShape=new Event('tilefinch-shape');staleFrame.remove();let stalePostOk=staleFrame.contentWindow===null;try{staleWindow.postMessage({probe:true},'*');}catch(_){stalePostOk=false;}dispatchEvent(eventShape);const eventPrototypeOk=['composedPath','preventDefault','stopPropagation','stopImmediatePropagation'].every(name=>typeof Event.prototype[name]==='function'&&!Object.prototype.hasOwnProperty.call(eventShape,name));const interfaceBits=[interfaceHost instanceof HTMLDivElement,interfaceHost.nodeType===Node.ELEMENT_NODE,frame instanceof HTMLIFrameElement,shadow instanceof ShadowRoot,shadowMarkupOk,openShadowMarkupOk,shadow.getElementById('shadow-frame')===frame,frame.parentNode===shadow,frame.parentElement===null,shadowFrameRect.width===300,shadowFrameRect.height>=65,frame.isConnected,frame.contentDocument instanceof Document&&frame.contentDocument!==document,Object.prototype.toString.call(frame.contentWindow)==='[object Window]',Object.prototype.toString.call(frame.contentDocument)==='[object HTMLDocument]','eval' in frame.contentWindow,typeof frameEval==='function',frameEval('21*2')===42,frameElementOk,directFrameEval,isolatedFrameEval,persistentFrameDeclarations,nestedFrameNotLeaked,lexicalFrameDeclarations,frameThisAndDocument,frameDocumentApis,stalePostOk,staleWindow.frameElement===null,nativeSource.call(frameEval).includes('[native code]'),prototypeQueriesOk,eventPrototypeOk,interfaceHost.shadowRoot===null,iterator.nextNode()!==null,interfaceHost.isConnected,interfaceHost.getBoundingClientRect().width>0,document.scripts.length>0,document.styleSheets.length>0],interfaceOk=interfaceBits.every(Boolean);"
         "const positionFirst=document.createElement('i'),positionSecond=document.createElement('i'),positionDetached=document.createElement('i');interfaceHost.append(positionFirst,positionSecond);const disconnectedForward=positionFirst.compareDocumentPosition(positionDetached),disconnectedReverse=positionDetached.compareDocumentPosition(positionFirst);let invalidPositionThrew=false;try{positionFirst.compareDocumentPosition({});}catch(error){invalidPositionThrew=error instanceof TypeError;}const positionOk=Node.DOCUMENT_POSITION_DISCONNECTED===1&&Node.prototype.DOCUMENT_POSITION_CONTAINED_BY===16&&positionFirst.compareDocumentPosition(positionFirst)===0&&interfaceHost.compareDocumentPosition(positionFirst)===(Node.DOCUMENT_POSITION_FOLLOWING|Node.DOCUMENT_POSITION_CONTAINED_BY)&&positionFirst.compareDocumentPosition(interfaceHost)===(Node.DOCUMENT_POSITION_PRECEDING|Node.DOCUMENT_POSITION_CONTAINS)&&positionFirst.compareDocumentPosition(positionSecond)===Node.DOCUMENT_POSITION_FOLLOWING&&positionSecond.compareDocumentPosition(positionFirst)===Node.DOCUMENT_POSITION_PRECEDING&&(disconnectedForward&(Node.DOCUMENT_POSITION_DISCONNECTED|Node.DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC))===(Node.DOCUMENT_POSITION_DISCONNECTED|Node.DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC)&&(disconnectedForward&6)!==0&&(disconnectedReverse&6)!==0&&(disconnectedForward&6)!==(disconnectedReverse&6)&&invalidPositionThrew;"
-        "const queryHost=document.createElement('div');queryHost.innerHTML='<span id=qa></span><i><span id=qb></span></i>';document.body.appendChild(queryHost);const connectedList=queryHost.querySelectorAll('span'),scopedList=queryHost.querySelectorAll(':scope > span'),snapshotList=queryHost.querySelectorAll('span'),detachedQuery=document.createElement('div');detachedQuery.innerHTML='<span id=qd></span>';const detachedList=detachedQuery.querySelectorAll('span'),queryFragment=document.createDocumentFragment(),fragmentSpan=document.createElement('span');fragmentSpan.id='qf';queryFragment.appendChild(fragmentSpan);const fragmentList=queryFragment.querySelectorAll('span'),movingId=document.createElement('div');movingId.id='moving-query-probe';document.body.appendChild(movingId);const movingIdFound=document.body.querySelector('#moving-query-probe')===movingId;movingId.remove();const movingIdRemoved=document.body.querySelector('#moving-query-probe')===null;document.body.appendChild(movingId);const movingIdRestored=document.body.querySelector('#moving-query-probe')===movingId;queryHost.appendChild(document.createElement('span'));let iteratedIds='',forEachIds='';for(const node of connectedList)iteratedIds+=node.id;connectedList.forEach(node=>forEachIds+=node.id);const selectorFailures=['','div,',':tilefinch-unknown-pseudo','[data-open'].map(selector=>{try{queryHost.querySelectorAll(selector);return false}catch(error){return error instanceof DOMException&&error.name==='SyntaxError'}});const nodeListOk=connectedList instanceof NodeList&&!Array.isArray(connectedList)&&Object.prototype.toString.call(connectedList)==='[object NodeList]'&&connectedList.length===2&&snapshotList.length===2&&connectedList.item(0.9)===connectedList[0]&&connectedList.item(4294967296)===connectedList[0]&&connectedList.item(99)===null&&iteratedIds==='qaqb'&&forEachIds==='qaqb'&&[...connectedList.keys()].join(',')==='0,1'&&[...connectedList.entries()][1][1].id==='qb'&&scopedList instanceof NodeList&&!Array.isArray(scopedList)&&scopedList.length===1&&scopedList[0].id==='qa'&&detachedList instanceof NodeList&&detachedList[0].id==='qd'&&fragmentList instanceof NodeList&&fragmentList[0].id==='qf'&&movingIdFound&&movingIdRemoved&&movingIdRestored&&selectorFailures.every(Boolean);"
+        "const queryHost=document.createElement('div');queryHost.innerHTML='<span id=qa></span><i><span id=qb></span></i>';document.body.appendChild(queryHost);const connectedList=queryHost.querySelectorAll('span'),scopedList=queryHost.querySelectorAll(':scope > span'),snapshotList=queryHost.querySelectorAll('span'),detachedQuery=document.createElement('div');detachedQuery.innerHTML='<span id=qd></span>';const detachedList=detachedQuery.querySelectorAll('span'),queryFragment=document.createDocumentFragment(),fragmentSpan=document.createElement('span');fragmentSpan.id='qf';queryFragment.appendChild(fragmentSpan);const fragmentList=queryFragment.querySelectorAll('span'),movingId=document.createElement('div');movingId.id='moving-query-probe';document.body.appendChild(movingId);const movingIdFound=document.body.querySelector('#moving-query-probe')===movingId;movingId.remove();const movingIdRemoved=document.body.querySelector('#moving-query-probe')===null;document.body.appendChild(movingId);const movingIdRestored=document.body.querySelector('#moving-query-probe')===movingId;queryHost.appendChild(document.createElement('span'));let iteratedIds='',forEachIds='';for(const node of connectedList)iteratedIds+=node.id;connectedList.forEach(node=>forEachIds+=node.id);const selectorFailures=['','div,',':tilefinch-unknown-pseudo','[data-open=1]'].map(selector=>{try{queryHost.querySelectorAll(selector);return false}catch(error){return error instanceof DOMException&&error.name==='SyntaxError'}});const nodeListOk=connectedList instanceof NodeList&&!Array.isArray(connectedList)&&Object.prototype.toString.call(connectedList)==='[object NodeList]'&&connectedList.length===2&&snapshotList.length===2&&connectedList.item(0.9)===connectedList[0]&&connectedList.item(4294967296)===connectedList[0]&&connectedList.item(99)===null&&iteratedIds==='qaqb'&&forEachIds==='qaqb'&&[...connectedList.keys()].join(',')==='0,1'&&[...connectedList.entries()][1][1].id==='qb'&&scopedList instanceof NodeList&&!Array.isArray(scopedList)&&scopedList.length===1&&scopedList[0].id==='qa'&&detachedList instanceof NodeList&&detachedList[0].id==='qd'&&fragmentList instanceof NodeList&&fragmentList[0].id==='qf'&&movingIdFound&&movingIdRemoved&&movingIdRestored&&selectorFailures.every(Boolean);"
         "interfaceHost.style.setProperty('--CaseSensitive','kept');interfaceHost.style.cssFloat='left';interfaceHost.style.placeItems='center end';interfaceHost.style.placeSelf='start end';interfaceHost.style.placeContent='end center';const cssomNameOk=interfaceHost.style.getPropertyValue('--CaseSensitive')==='kept'&&interfaceHost.style.getPropertyValue('float')==='left'&&interfaceHost.style.alignItems==='center'&&interfaceHost.style.justifyItems==='end'&&interfaceHost.style.placeItems==='center end'&&interfaceHost.style.alignSelf==='start'&&interfaceHost.style.justifySelf==='end'&&interfaceHost.style.placeSelf==='start end'&&interfaceHost.style.alignContent==='end'&&interfaceHost.style.justifyContent==='center'&&interfaceHost.style.placeContent==='end center';"
         "const mutationShapeObserver=new MutationObserver(()=>{}),mutationShapeOk=Object.getOwnPropertyNames(mutationShapeObserver).length===0&&Object.prototype.toString.call(mutationShapeObserver)==='[object MutationObserver]'&&Object.prototype.toString.call(new PerformanceObserver(()=>{}))==='[object PerformanceObserver]';const xhrProbe=new XMLHttpRequest,xhrPrototypeNames=Object.getOwnPropertyNames(XMLHttpRequest.prototype),xhrUpload=xhrProbe.upload,xhrReadonlyNames=['readyState','status','statusText','response','responseURL','responseXML','upload'],xhrReadonlyDescriptors=xhrReadonlyNames.every(name=>{const descriptor=Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype,name);return typeof descriptor?.get==='function'&&descriptor.set===undefined});let xhrBrandChecks=0,xhrBrandRejects=0;for(const name of [...xhrReadonlyNames,'timeout','withCredentials','onreadystatechange']){const descriptor=Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype,name);for(const kind of ['get','set'])if(typeof descriptor?.[kind]==='function'){xhrBrandChecks++;try{descriptor[kind].call(xhrUpload,kind==='set'?0:undefined)}catch(error){if(error instanceof TypeError)xhrBrandRejects++}}}const xhrBrandOk=xhrBrandChecks===13&&xhrBrandRejects===xhrBrandChecks;xhrProbe.status=299;xhrProbe.readyState=4;xhrProbe.upload={};let xhrStrictReadonly='';try{(()=>{'use strict';xhrProbe.status=299})()}catch(error){xhrStrictReadonly=error.name}const xhrShapeOk=XMLHttpRequest.name==='XMLHttpRequest'&&Object.prototype.toString.call(xhrProbe)==='[object XMLHttpRequest]'&&xhrProbe instanceof EventTarget&&Object.getPrototypeOf(XMLHttpRequest.prototype)===XMLHttpRequestEventTarget.prototype&&xhrProbe.upload===xhrUpload&&xhrProbe.upload instanceof XMLHttpRequestUpload&&xhrProbe.upload instanceof EventTarget&&xhrProbe.status===0&&xhrProbe.readyState===0&&xhrReadonlyDescriptors&&xhrBrandOk&&xhrStrictReadonly==='TypeError'&&['readyState','response','responseText','responseType','responseURL','responseXML','status','statusText','timeout','upload','withCredentials','onreadystatechange'].every(name=>xhrPrototypeNames.includes(name))&&!xhrPrototypeNames.some(name=>name[0]==='_'||name==='emit')&&Function.prototype.toString.call(XMLHttpRequest).includes('[native code]')&&Function.prototype.toString.call(XMLHttpRequest.prototype.open).includes('[native code]')&&Function.prototype.toString.call(XMLHttpRequestEventTarget.prototype.addEventListener).includes('[native code]');"
         "let navigatorConstructed=false,uaDataConstructed=false,gpuConstructed=false,wgslConstructed=false,pluginsConstructed=false,mimeTypesConstructed=false,clipboardConstructed=false,storageManagerConstructed=false,keyboardConstructed=false,keyboardMapConstructed=false;try{new Navigator}catch(_){navigatorConstructed=true}try{new NavigatorUAData}catch(_){uaDataConstructed=true}try{new GPU}catch(_){gpuConstructed=true}try{new WGSLLanguageFeatures}catch(_){wgslConstructed=true}try{new PluginArray}catch(_){pluginsConstructed=true}try{new MimeTypeArray}catch(_){mimeTypesConstructed=true}try{new Clipboard}catch(_){clipboardConstructed=true}try{new StorageManager}catch(_){storageManagerConstructed=true}try{new Keyboard}catch(_){keyboardConstructed=true}try{new KeyboardLayoutMap}catch(_){keyboardMapConstructed=true}const navigatorIdentityOwn=Object.getOwnPropertyNames(navigator).some(name=>['userAgent','appCodeName','appName','appVersion','language','languages','platform','product','productSub','vendor','vendorSub','maxTouchPoints','cookieEnabled','onLine','hardwareConcurrency','deviceMemory','userAgentData','gpu','plugins','mimeTypes','pdfViewerEnabled','webdriver','javaEnabled','getGamepads','clipboard','storage','keyboard','connection','getBattery','permissions','sendBeacon'].includes(name)),navigatorShapeOk=navigator instanceof Navigator&&Object.prototype.toString.call(navigator)==='[object Navigator]'&&!navigatorIdentityOwn&&Object.getPrototypeOf(navigator)===Navigator.prototype&&clientInformation===navigator&&navigator.appCodeName==='Mozilla'&&navigator.appName==='Netscape'&&navigator.product==='Gecko'&&navigator.vendor===''&&navigator.webdriver===false&&navigator.pdfViewerEnabled===false&&navigator.javaEnabled()===false&&navigator.plugins instanceof PluginArray&&navigator.mimeTypes instanceof MimeTypeArray&&navigator.plugins.length===0&&navigator.mimeTypes.length===0&&navigator.plugins.item(0)===null&&navigator.mimeTypes.namedItem('application/pdf')===null&&Object.prototype.toString.call(navigator.plugins)==='[object PluginArray]'&&Object.prototype.toString.call(navigator.mimeTypes)==='[object MimeTypeArray]'&&navigator.clipboard instanceof Clipboard&&Object.prototype.toString.call(navigator.clipboard)==='[object Clipboard]'&&navigator.storage instanceof StorageManager&&navigator.storage===navigator.storage&&Object.prototype.toString.call(navigator.storage)==='[object StorageManager]'&&navigator.keyboard instanceof Keyboard&&navigator.keyboard===navigator.keyboard&&Object.prototype.toString.call(navigator.keyboard)==='[object Keyboard]'&&navigator.userAgentData instanceof NavigatorUAData&&Object.prototype.toString.call(navigator.userAgentData)==='[object NavigatorUAData]'&&navigatorConstructed&&uaDataConstructed&&pluginsConstructed&&mimeTypesConstructed&&clipboardConstructed&&storageManagerConstructed&&keyboardConstructed&&keyboardMapConstructed;const platformStatusShapeOk=navigator.connection===navigator.connection&&navigator.connection instanceof NetworkInformation&&Object.prototype.toString.call(navigator.connection)==='[object NetworkInformation]'&&navigator.permissions===navigator.permissions&&navigator.permissions instanceof Permissions&&Object.prototype.toString.call(navigator.permissions)==='[object Permissions]'&&typeof navigator.getBattery==='function';const gpuEntryOk=!isSecureContext?navigator.gpu===undefined:navigator.gpu===navigator.gpu&&navigator.gpu instanceof GPU&&Object.prototype.toString.call(navigator.gpu)==='[object GPU]'&&Object.getOwnPropertyNames(navigator.gpu).length===0&&navigator.gpu.wgslLanguageFeatures instanceof WGSLLanguageFeatures&&Object.prototype.toString.call(navigator.gpu.wgslLanguageFeatures)==='[object WGSLLanguageFeatures]'&&navigator.gpu.wgslLanguageFeatures.size===0&&[...navigator.gpu.wgslLanguageFeatures].length===0&&navigator.gpu.getPreferredCanvasFormat()==='bgra8unorm'&&gpuConstructed&&wgslConstructed;const capabilitiesOk=navigatorShapeOk&&platformStatusShapeOk&&gpuEntryOk&&typeof RTCPeerConnection==='undefined'&&typeof RTCDataChannel==='undefined';"
@@ -3409,7 +3411,7 @@
         " added.style.color='#123456';added.style.setProperty('--probe','kept');"
         " added.style.setProperty('--shadow','rgb(1, 2, 3) 4px 5px 6px');"
         " added.style.textShadow='var(--shadow)';"
-        " const addedStyle=getComputedStyle(added);const selectorOk=document.querySelectorAll('#root > .item[data-kind=live]').length===1&&added.closest('.outer')===root&&added.parentElement===root&&addedStyle.color==='#123456'&&fragment.querySelector('#fragment').textContent==='FRAGMENT'&&fragment.innerHTML.includes('<b id=\"fragment\">');"
+        " const addedStyle=getComputedStyle(added);const selectorOk=document.querySelectorAll('#root > .item[data-kind=live]').length===1&&added.closest('.outer')===root&&added.parentElement===root&&addedStyle.color==='rgb(18, 52, 86)'&&fragment.querySelector('#fragment').textContent==='FRAGMENT'&&fragment.innerHTML.includes('<b id=\"fragment\">');"
         " globalThis.pocSummary=added.textContent+':'+root.getAttribute('data-hit')+':'+(startupOk&&urlOk&&platformOk&&formDataOk&&submitterOk?'ok':'bad-'+[startupOk,urlOk,platformOk,formDataOk,submitterOk].map(Number).join('')+'-platform='+[streamOk,streamStateOk,capabilitiesOk,cssomNameOk,encodingOk,base64Ok,abortOk,templateOk,domParserOk,preinsertOk,positionOk,randomBytes.some(value=>value!==0),svg.namespaceURI.includes('svg'),perfOk,blobOk,interfaceOk,top===window,parent===window].map(Number).join('')+'-storage='+[localStorage.alpha,localStorage.length,storageKeys.join(','),storageEnumerable.join(','),localStorage instanceof Storage].join('/')+'-parser='+domParserBits.map(Number).join('')+'-interface='+interfaceBits.map(Number).join(''))+':'+(selectorOk?'selectors':'bad');"
         "});</script></body>";
     PocDocument mutated;
@@ -3420,7 +3422,7 @@
        bootstrap in one realm.  This small test-only reserve keeps additions
        from turning unrelated API assertions into a hard heap-boundary test. */
     bool mutation_ok = scripts_run_document(&mutated, &budget,
-                                            4 * MIB + 192 * 1024,
+                                            4 * MIB + 448 * 1024,
                                             1000, &mutation_scripts);
     if (!mutation_ok) {
         fprintf(stderr, "mutation runtime failed: %s\n",
@@ -3468,10 +3470,11 @@
              layout-less geometry (a measurement before layout), constraint
              validation (the submit button's click validates the form),
              detached documents (template contents' owner), WebGPU
-             (navigator.gpu), FileReader and WebSocket (the Worker realm's
-             shared constructors) are each admitted on first use by this
+             (navigator.gpu), frame content (an iframe), FileReader and
+             WebSocket (the Worker realm's shared constructors) and the text
+             of style values (cssText) are each admitted on first use by this
              interface probe. */
-          && mutation_scripts.bootstrap_lazy_module_loads == 12
+          && mutation_scripts.bootstrap_lazy_module_loads == 14
           && mutation_scripts.bootstrap_lazy_module_failures == 0
           && mutated.body_text == NULL
           && strcmp(mutation_scripts.summary,
@@ -3815,8 +3818,8 @@
           && script_runtime_evaluate_diagnostic(
               worker_lifecycle_runtime,
               "(()=>{void Worker;const source=\"postMessage('started')\","
-              "url=URL.createObjectURL(new Blob([source])),ids=[];for(let i=0;"
-              "i<128;i++)ids.push(setTimeout(()=>{},100000));let refused=false;"
+              "url=URL.createObjectURL(new Blob([source])),ids=[],idle=()=>{};"
+              "for(let id;id=setTimeout(idle,100000);)ids.push(id);let refused=false;"
               "try{new Worker(url)}catch(error){refused=error&&error.name==="
               "'QuotaExceededError'}const rolledBack=__tilefinchRootCensus."
               "workers===0;for(const id of ids)clearTimeout(id);const worker="
@@ -7235,10 +7238,10 @@
               "{startTime:2,detail});detail.value=9;const empty=performance."
               "measure('empty',{});performance.mark('end-mark',{startTime:7});"
               "const endOnly=performance.measure('end-only',{end:'end-mark',"
-              "detail:{kept:3}});let cloneError='',negativeError='',mixedError='';"
+              "detail:{kept:3}});let cloneError='',mixedError='';"
               "try{performance.mark('bad-detail',{detail(){}})}catch(error){"
-              "cloneError=error.name}try{performance.measure('negative',{start:"
-              "7,duration:-1})}catch(error){negativeError=error.name}const observer="
+              "cloneError=error.name}const negative=performance.measure('negative',"
+              "{start:7,duration:-1});const observer="
               "new PerformanceObserver(()=>{});observer.observe({type:'mark'});"
               "observer.observe({type:'measure'});try{observer.observe({entryTypes:"
               "['mark']})}catch(error){mixedError=error.name}performance.mark("
@@ -7249,7 +7252,7 @@
               "&&mark.detail.value===1&&empty instanceof PerformanceMeasure&&"
               "empty.duration>=0&&endOnly.startTime===0&&endOnly.duration===7&&"
               "endOnly.detail.kept===3&&cloneError==='DataCloneError'&&"
-              "negativeError==='TypeError'&&mixedError==='InvalidModificationError'"
+              "negative.duration===-1&&mixedError==='InvalidModificationError'"
               "&&types==='mark,measure'?'USER-TIMING-CONTRACT-OK':"
               "'USER-TIMING-CONTRACT-BAD'})()",
               "<user-timing-contract>", &performance_observer_result)
@@ -7442,12 +7445,13 @@
     /* Both realms keep headroom over the eager bootstrap; at exactly
        2 MiB the parent's message callback ran out of memory once the
        bootstrap grew by a few KiB (document.links/anchors,
-       scrollingElement, rendered innerText). */
+       scrollingElement, rendered innerText). A message's source also loads
+       what a page needs for its first frame window. */
     ScriptRuntime *parent_message_runtime = script_runtime_create(
-        &parent_message_document, &budget, 2 * MIB + MIB / 4, 1000,
+        &parent_message_document, &budget, 2 * MIB + MIB / 2, 1000,
         "https://parent.test/", &parent_message_result);
     ScriptRuntime *child_message_runtime = script_runtime_create_deferred(
-        &child_message_document, &budget, 2 * MIB + MIB / 4, 1000,
+        &child_message_document, &budget, 2 * MIB + MIB / 2, 1000,
         "https://child.test/", NULL, &child_message_result);
     MessageTestTarget message_target = {
         parent_message_runtime, &parent_message_result

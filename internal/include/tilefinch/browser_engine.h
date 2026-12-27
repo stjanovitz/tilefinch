@@ -444,13 +444,13 @@ bool browser_engine_shutdown(BrowserEngine *engine);
 void browser_engine_destroy(BrowserEngine *engine);
 
 const BrowserConfig *browser_engine_config(const BrowserEngine *engine);
-/* Changes the global author-script policy for subsequent navigations. The
-   frontend reloads the active page after changing it. */
 /* Arm (or disarm) the installed-app heap floor for the next top-level
    realm. Callers arm immediately before committing an offline app's
    document and disarm right after, so the floor can only reach that app. */
 void browser_engine_arm_installed_app_heap(BrowserEngine *engine, bool armed);
 bool browser_engine_set_web_font_mode(BrowserEngine *engine, WebFontMode mode);
+/* Changes author-script policy for subsequent navigations. The PSP settings
+   UI requests a reload of the active page after changing it. */
 bool browser_engine_set_javascript_enabled(
     BrowserEngine *engine, bool enabled);
 const char *browser_engine_last_error(const BrowserEngine *engine);
@@ -479,7 +479,7 @@ bool browser_engine_content_blocker_set_allowed_sites(
     BrowserEngine *engine, const char *const *sites, size_t count);
 bool browser_engine_content_blocker_metrics(
     const BrowserEngine *engine, ContentBlockerMetrics *metrics);
-/* content_blocker_set_paywall_scripts on the engine's blocker. */
+/* Only BASIC mode uses this setting; see content_blocker_set_paywall_scripts. */
 bool browser_engine_content_blocker_set_paywall_scripts(
     BrowserEngine *engine, bool blocked);
 
@@ -557,9 +557,6 @@ bool browser_engine_page_network_held(const BrowserEngine *engine);
 BrowserNavigationJobStatus browser_engine_navigation_status(
     const BrowserEngine *engine);
 bool browser_engine_navigation_pending(const BrowserEngine *engine);
-/* While a navigation loads: parser-blocking JavaScript time spent against
-   its stage allowance (a running turn included). Pages that exhaust it keep
-   their server content but lose JavaScript, so frontends can show it. */
 /* Heavy pages (include/tilefinch/script_admission.h, js_runtime.h). The
    policy applies to the next page realm and to the current one. The state
    is the committed page's; false without a live page realm. Answering runs
@@ -618,6 +615,9 @@ bool browser_engine_page_memory_rescued(const BrowserEngine *engine);
    page has replaced it. */
 bool browser_engine_take_page_memory_retirement(BrowserEngine *engine);
 
+/* While a navigation loads: parser-blocking JavaScript time spent against
+   its stage allowance (a running turn included). Pages that exhaust it keep
+   their server content but lose JavaScript, so frontends can show it. */
 bool browser_engine_parser_script_time(const BrowserEngine *engine,
                                       uint64_t *used_us, uint64_t *limit_us);
 typedef enum {
@@ -957,8 +957,16 @@ bool browser_engine_text_input_info(
 /* controller_keyboard_done_submits for the page's focused field. */
 bool browser_engine_keyboard_done_submits(const BrowserEngine *engine);
 #ifdef TILEFINCH_HOST_VIEWS
-bool browser_engine_edit_text(BrowserEngine *, const char *value, size_t length,
-                              const char *data, size_t bytes, bool composition);
+/* controller.h describes these. */
+bool browser_engine_insert_composed(BrowserEngine *engine, const char *utf8,
+                                    size_t length);
+bool browser_engine_delete_forward(BrowserEngine *engine);
+bool browser_engine_select_text(BrowserEngine *engine, size_t anchor,
+                                size_t caret);
+bool browser_engine_move_caret(BrowserEngine *engine, ControllerCaretMove move,
+                               bool extend);
+bool browser_engine_selected_text(BrowserEngine *engine, char *output,
+                                  size_t capacity);
 #endif
 bool browser_engine_replace_text(BrowserEngine *engine, const char *utf8,
                                  size_t length);
@@ -1029,12 +1037,7 @@ void browser_engine_note_user_input(BrowserEngine *engine);
 /* Preserve the initiator, activation and history "replace" if a platform
    retries the same deferred script navigation after reclaiming optional
    memory. A fresh URL navigation must not inherit this attribution. */
-typedef struct {
-    char initiator_url[NAVIGATION_URL_LIMIT];
-    bool user_activated;
-    bool replace_history;
-    uint64_t replace_url_hash;
-} BrowserScriptNavigationAttribution;
+typedef NavigationIntent BrowserScriptNavigationAttribution;
 bool browser_engine_capture_script_navigation_attribution(
     const BrowserEngine *engine, BrowserScriptNavigationAttribution *out);
 void browser_engine_restore_script_navigation_attribution(
@@ -1078,6 +1081,8 @@ bool browser_engine_advance_runtime(BrowserEngine *engine,
                                     unsigned elapsed_ms,
                                     size_t maximum_callbacks,
                                     bool *visible_layout_changed);
+/* Whether page time has to pass for :hover or :active to appear. */
+bool browser_engine_pointer_state_due(const BrowserEngine *engine);
 bool browser_engine_page_gamepad_available(const BrowserEngine *engine);
 bool browser_engine_set_gamepad_state(
     BrowserEngine *engine, const TilefinchGamepadState *state);
@@ -1182,7 +1187,11 @@ bool browser_engine_render_frame_pending(const BrowserEngine *engine);
 bool browser_engine_canvas_frame_pending(const BrowserEngine *engine);
 /* Whether the committed page or one of its frames has a task its next
    runtime advance could run now (script_runtime_task_runnable). */
-bool browser_engine_page_task_runnable(const BrowserEngine *engine);
+bool browser_engine_poll_tasks(const BrowserEngine *engine, ScriptTaskSchedule *schedule);
+static inline bool browser_engine_page_task_runnable(const BrowserEngine *engine)
+{
+    return browser_engine_poll_tasks(engine, NULL);
+}
 /* The committed top realm's virtual frame-timer head, without JS entry;
    see script_runtime_frame_clock_delay_ms. */
 bool browser_engine_frame_clock_delay_ms(const BrowserEngine *engine,
@@ -1486,7 +1495,9 @@ BrowserBlankReaderRecovery browser_engine_prepare_blank_reader_recovery(
 /* Offer Basic after author work settles and current-page
    degradation is proven: either memory prevented script initialization, or
    the page is blank/has no positive-size actionable region. Surviving header
-   links do not suppress measured memory failure. Preparation does not apply
+   links alone do not suppress measured memory failure. After a memory
+   stop, leave readable content with a working link in normal view.
+   Preparation does not apply
    CSS or hide raw pixels; the frontend decides whether to switch and calls
    prepare_basic_view. A shortened probe can be analysis-only so accepting
    it can reclaim the heap before installing the view. */

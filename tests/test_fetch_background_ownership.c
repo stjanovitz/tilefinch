@@ -2,7 +2,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#include "../src/fetch/background_slot_policy.h"
+#include "../src/fetch/background_request_slot.h"
 #include "../src/psp_media_hls_policy.h"
 
 typedef enum {
@@ -696,8 +696,72 @@ static void test_worker_timing_rules(void)
               10, 20));
 }
 
+static void test_reused_request_slot(void)
+{
+    static FetchBackgroundSlot slots[FETCH_BACKGROUND_REQUEST_LIMIT];
+    FetchBackgroundEnqueueStatus status;
+    FetchRequest request = {.force_fresh_connection = true,
+        .block_private_network = true, .connect_timeout_ms = 25,
+        .worker_timing = FETCH_WORKER_TIMING_STREAM};
+    FetchBackgroundSlot *slot = fetch_background_claim_slot(
+        slots, FETCH_BACKGROUND_LANE_MEDIA, false, true, &status);
+    CHECK(slot == slots && slot->streaming);
+    if (slot != slots) return;
+    strcpy(slot->if_none_match, "tag");
+    strcpy(slot->if_modified_since, "date");
+    strcpy(slot->client_hint_tokens, "token");
+    strcpy(slot->client_hint_origin, "origin");
+    unsigned first = fetch_background_publish_slot(
+        slot, &request, 4096, 50, true, 2048, 1000);
+    CHECK(slot->if_none_match[0] && slot->if_modified_since[0]);
+    for (unsigned i = 1; i < FETCH_BACKGROUND_REQUEST_LIMIT - 3u; ++i)
+        CHECK(fetch_background_claim_slot(slots, FETCH_BACKGROUND_LANE_ORDINARY,
+                                          true, true, &status) == &slots[i]);
+    CHECK(!fetch_background_claim_slot(slots, FETCH_BACKGROUND_LANE_ORDINARY,
+                                       true, true, &status));
+    for (unsigned i = 0; i < 2u; ++i)
+        CHECK(fetch_background_claim_slot(slots, FETCH_BACKGROUND_LANE_MEDIA,
+                                          true, false, &status));
+    CHECK(!fetch_background_claim_slot(slots, FETCH_BACKGROUND_LANE_MEDIA,
+                                       true, false, &status));
+    CHECK(fetch_background_claim_slot(slots, FETCH_BACKGROUND_LANE_BLOCKING,
+                                      true, true, &status));
+    CHECK(!fetch_background_claim_slot(slots, FETCH_BACKGROUND_LANE_BLOCKING,
+                                      false, false, &status));
+    CHECK(status == FETCH_BACKGROUND_ENQUEUE_SATURATED);
+    CHECK(first && slot->stream_chunk_target == 2048 && slot->single_hop
+          && slot->private_network.required && slot->force_fresh_connection);
+    atomic_store(&slot->cancel_requested, 1);
+    atomic_store(&slot->headers_state, FETCH_BACKGROUND_HEADERS_READY);
+    atomic_store(&slot->chunk_bytes, 20);
+    slot->private_network.blocked = true;
+    slot->curl_paused = slot->response_headers_complete = true;
+    slot->location_present = true;
+    /* Worker retirement followed by refusal of the fixed slab. */
+    atomic_store(&slot->state, FETCH_BACKGROUND_SLOT_FREE);
+    CHECK(fetch_background_claim_slot(slots, FETCH_BACKGROUND_LANE_MEDIA,
+                                      false, false, &status) == slot);
+    CHECK(!slot->streaming && atomic_load(&slot->state) == FETCH_BACKGROUND_SLOT_PREPARING);
+    CHECK(!fetch_background_abort_claim(slot, &status, FETCH_BACKGROUND_ENQUEUE_MEMORY));
+    CHECK(status == FETCH_BACKGROUND_ENQUEUE_MEMORY && atomic_load(&slot->generation) == first);
+    CHECK(fetch_background_claim_slot(slots, FETCH_BACKGROUND_LANE_MEDIA,
+                                      false, false, &status) == slot);
+    unsigned next = fetch_background_publish_slot(
+        slot, &request, 1024, 50, false, 0, 2000);
+    CHECK(!slot->if_none_match[0] && !slot->if_modified_since[0]
+          && !slot->client_hint_origin[0] && !slot->client_hint_tokens[0]);
+    CHECK(next != first && atomic_load(&slot->state) == FETCH_BACKGROUND_SLOT_QUEUED
+          && !atomic_load(&slot->cancel_requested) && !atomic_load(&slot->chunk_bytes)
+          && atomic_load(&slot->headers_state) == FETCH_BACKGROUND_HEADERS_EMPTY
+          && !slot->curl_paused && !slot->response_headers_complete
+          && !slot->location_present && !slot->single_hop && !slot->streaming
+          && slot->force_fresh_connection && slot->private_network.required
+          && !slot->private_network.blocked && slot->deadline_us == 52000);
+}
+
 int main(void)
 {
+    test_reused_request_slot();
     test_terminal_tls_metadata();
     CHECK(fetch_background_scheduler_chunk_capacity(1u) == 1u);
     CHECK(fetch_background_scheduler_chunk_capacity(4096u) == 4096u);

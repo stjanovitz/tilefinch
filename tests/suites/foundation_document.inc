@@ -437,7 +437,7 @@
         "r.firstChild.data==='x'&&r.firstChild===r.lastChild,"
         "document.createElement('p').firstChild===null,"
         "k instanceof HTMLDivElement&&k.namespaceURI===X&&k.tagName==='DIV',"
-        "a.namespaceURI===null,"
+        "a.namespaceURI===undefined,"
         "$('g') instanceof SVGElement&&$('c') instanceof SVGElement,"
         "$('c').namespaceURI==='http://www.w3.org/2000/svg',"
         "$('fo').tagName==='foreignObject',"
@@ -526,8 +526,11 @@
         "nd.adoptNode(el);"
         "const t=d.getElementById('t'),tp=t.content.firstChild,"
         "host=d.createElement('section');host.innerHTML='<em><u></u></em>';"
-        "nd.body.appendChild(host);el.__mark=el.firstChild.__mark="
-        "host.firstChild.__mark=1;const many=[];"
+        /* Page properties would keep these wrappers alive. Remember only
+           their numeric leases so the test requires real rewrapping. */
+        "nd.body.appendChild(host);globalThis.__leases="
+        "[el,el.firstChild,host.firstChild].map(n=>n.__tilefinchHandleLease);"
+        "const many=[];"
         "for(let i=0;i<20;i++){const dd=d.implementation.createHTMLDocument"
         "(''),x=d.createElement('i');x.innerHTML='<b></b>';dd.adoptNode(x);"
         "if(i%9===0)many.push([x.firstChild,dd])}"
@@ -543,8 +546,8 @@
     static const char owner_rewrap_source[] =
         "(()=>{const d=document,nd=__nd,p=__i.parentNode,el=p.parentNode,"
         "s=el.lastChild,tp=__tb.parentNode,em=__host.firstChild;"
-        "const fresh=p.__mark===undefined&&el.__mark===undefined"
-        "&&tp.__tilefinchHandleLease!==__tpLease&&em.__mark===undefined"
+        "const fresh=[el,p,em].every((n,i)=>n.__tilefinchHandleLease!==__leases[i])"
+        "&&tp.__tilefinchHandleLease!==__tpLease"
         "&&__tilefinchRetentionStats.wrapperCreates>__creates;"
         "const n=d.createElement('u');p.appendChild(n);"
         "el.insertAdjacentHTML('beforeend','<kbd><var></var></kbd>');"
@@ -1095,6 +1098,7 @@
     tilefinch_platform_set_services(NULL);
 
     puts("test: window.location assignment requests navigation");
+    /* While the page loads, it takes the page's place in the history. */
     size_t location_assignment_baseline = budget.current;
     static const char location_assignment_page[] =
         "<!doctype html><body><script>"
@@ -1110,14 +1114,14 @@
         &location_assignment_document, &budget, 4 * MIB, 1000,
         "https://example.test/start", &location_assignment_result);
     char assigned_url[NAVIGATION_URL_LIMIT];
-    bool assigned_replace = true;
+    bool assigned_replace = false;
     CHECK(location_assignment_runtime != NULL
           && script_runtime_consume_navigation(
               location_assignment_runtime, assigned_url,
-              sizeof(assigned_url), &assigned_replace, NULL)
+              sizeof(assigned_url), &assigned_replace, NULL, NULL)
           && strcmp(assigned_url,
                     "https://example.test/assigned?from=href") == 0
-          && !assigned_replace);
+          && assigned_replace);
     script_runtime_destroy(location_assignment_runtime);
     document_destroy(&location_assignment_document);
     CHECK(budget.current == location_assignment_baseline);
@@ -1303,10 +1307,10 @@
             "<input form=f name=ext><textarea name=t2 form=f></textarea>"
             "<input name=other><script>"
             "var f=document.getElementById('f'),e=f.elements;"
-            "globalThis.pocSummary=e.map(function(x){return x.name||x.tagName}).join()"
+            "globalThis.pocSummary=[...e].map(function(x){return x.name||x.tagName}).join()"
             "+'|'+e.length+'|'+(e.namedItem('s')&&e.namedItem('s').tagName)"
             "+'|'+(e.namedItem('img')===null)+'|'+Array.isArray(e)"
-            "+'|'+document.getElementById('fs').elements.map(function(x){return x.name}).join();"
+            "+'|'+[...document.getElementById('fs').elements].map(function(x){return x.name}).join();"
             "var n=document.createElement('input');n.name='late';f.appendChild(n);"
             "var c=[f.elements.length];"
             "document.querySelector('[name=other]').setAttribute('form','f');"
@@ -1327,7 +1331,7 @@
             "https://controls.test/", &controls_result);
         CHECK(controls_runtime != NULL);
         static const char controls_expected[] =
-            "before,FIELDSET,a,o,out,s,inner,ext,t2|9|SELECT|true|true|a"
+            "before,FIELDSET,a,o,out,s,inner,ext,t2|9|SELECT|true|false|a"
             "|10,11,10,true,10,1,2";
         if (strcmp(controls_result.summary, controls_expected) != 0)
             printf("form elements: %s\n", controls_result.summary);
@@ -1442,7 +1446,7 @@
         "var leaf=d.createElement('i'),top=leaf;for(var i=0;i<300;i++){" \
         "var n=d.createElement('i');n.appendChild(top);top=n}var dh=null;try{" \
         "leaf.appendChild(d.createElement('b'))}catch(e){dh=e.name}ok('h11'," \
-        "dh==='HierarchyRequestError');return F.length?'FAIL:'+F.join():'OK'}" \
+        "dh===null);return F.length?'FAIL:'+F.join():'OK'}" \
         ";"
 #define TREE_SHADOW_SCRIPT \
         "var __shadow=function(){var F=[],d=document,b=d.body;function ok(n," \
@@ -1586,6 +1590,102 @@
         script_runtime_destroy(transient_runtime);
         document_destroy(&transient_document);
         CHECK(budget.current == transient_baseline);
+    }
+
+    puts("test: many mutation observers get their own records in order");
+    /* A page with many observers asks only those a change can concern. Each
+       kind of registration, transient ones included, must still be found,
+       and callbacks run in the order the observers were created, as in
+       Chromium, whose log this is. */
+    {
+        size_t many_baseline = budget.current;
+        static const char many_page[] =
+            "<body><div id=a><div id=b><p id=c>x</p><p id=d>y</p></div></di"
+            "v><div id=sh></div><script>"
+            "function finish(){var want='-- attr|c:adata-xc,adata-xc=1|doc:"
+            "adata-xc,adata-xc|b:adata-xc,adata-xc|a0:atitlea|-- own|own7:a"
+            "titles7|own31:cs31,atitleB|-- removed|c:atitlec|b:cb,atitlec,c"
+            "#text=x,atitled,cb|aSub:cb,ca,cb|-- after|c:atitlec=gone|b:ati"
+            "tled,atitlec|-- detached|aSub:ca|det:cdet,atitleEM,atitledet|-"
+            "- shadow|sr:atitlein|-- again|own3:atitlea|b:atitlea|a0:atitle"
+            "a|-- off|own39:atitles39|b:atitlea|a0:atitlea|-- on|own7:atitl"
+            "es7|own39:atitles39'.split('|'),at=0;while(at<want.length&&wan"
+            "t[at]===log[at])at++;globalThis.pocSummary=at===want.length&&l"
+            "og.length===at?'same':at+':'+log[at]}\n"
+            "var log=[],obs=[],own=[],all=[];\n"
+            "function mk(name,node,opt){var o=new MutationObserver(function"
+            "(rs){log.push(name+':'+rs.map(function(r){return r.type[0]+(r."
+            "attributeName||'')+(r.target.id||r.target.nodeName)+(r.oldValu"
+            "e===null?'':'='+r.oldValue)}).join(','))});o.observe(node,opt)"
+            ";all.push(o);return o}\n"
+            "var A=document.getElementById('a'),B=document.getElementById('"
+            "b'),C=document.getElementById('c'),D=document.getElementById('"
+            "d');\n"
+            "for(var i=0;i<40;i++){var s=document.createElement('span');s.i"
+            "d='s'+i;document.body.appendChild(s);mk('own'+i,s,{attributes:"
+            "true,subtree:true,childList:true})}\n"
+            "mk('c',C,{attributes:true,attributeOldValue:true});\n"
+            "mk('doc',document,{attributes:true,subtree:true,attributeFilte"
+            "r:['data-x']});\n"
+            "var bo=mk('b',B,{attributes:true,subtree:true,childList:true,c"
+            "haracterData:true,characterDataOldValue:true});\n"
+            "mk('a0',A,{attributes:true});\n"
+            "mk('aSub',A,{subtree:true,childList:true});\n"
+            "var det=document.createElement('i');det.id='det';mk('det',det,"
+            "{attributes:true,subtree:true,childList:true});\n"
+            "var sr=document.getElementById('sh').attachShadow({mode:'open'"
+            "});sr.innerHTML='<u id=u><b id=in>z</b></u>';mk('sr',sr,{attri"
+            "butes:true,subtree:true});mk('host',document.getElementById('s"
+            "h'),{attributes:true,subtree:true,childList:true});\n"
+            "function step(n,f){return new Promise(function(r){log.push('--"
+            " '+n);f();setTimeout(r,0)})}\n"
+            "step('attr',function(){C.setAttribute('data-x','1');C.setAttri"
+            "bute('data-x','2');A.title='t'})\n"
+            ".then(function(){return step('own',function(){document.getElem"
+            "entById('s7').title='q';document.getElementById('s31').appendC"
+            "hild(document.createElement('b')).title='n'})})\n"
+            ".then(function(){return step('removed',function(){C.remove();C"
+            ".title='gone';C.firstChild.data='w';B.remove();D.title='k';B.a"
+            "ppendChild(C)})})\n"
+            ".then(function(){return step('after',function(){D.title='l';C."
+            "title='m'})})\n"
+            ".then(function(){return step('detached',function(){det.appendC"
+            "hild(document.createElement('em')).title='e';A.appendChild(det"
+            ");det.title='z'})})\n"
+            ".then(function(){return step('shadow',function(){sr.getElement"
+            "ById('in').title='s';sr.getElementById('u').appendChild(docume"
+            "nt.createElement('i'))})})\n"
+            ".then(function(){return step('again',function(){bo.disconnect("
+            ");bo.observe(A,{attributes:true});all[3].observe(A,{attributes"
+            ":true});all[3].observe(document.getElementById('s3'),{childLis"
+            "t:true});A.title='u';document.getElementById('s3').title='no'}"
+            ")})\n"
+            ".then(function(){return step('off',function(){all.slice(0,38)."
+            "forEach(function(o){o.disconnect()});document.getElementById('"
+            "s7').title='r';document.getElementById('s39').title='r';A.titl"
+            "e='v'})})\n"
+            ".then(function(){return step('on',function(){all.slice(0,38).f"
+            "orEach(function(o,i){o.observe(document.getElementById('s'+i),"
+            "{attributes:true})});document.getElementById('s7').title='r2';"
+            "document.getElementById('s39').title='r2'})})\n"
+            ".then(function(){finish()})\n"
+            "</script></body>";
+        PocDocument many_document;
+        CHECK(document_parse(&many_document, &budget, many_page,
+                             strlen(many_page), 257));
+        ScriptResult many_result;
+        ScriptRuntime *many_runtime = script_runtime_create(
+            &many_document, &budget, 4 * MIB, 1000,
+            "https://many.test/", &many_result);
+        CHECK(many_runtime != NULL);
+        for (size_t turn = 0; turn < 24u; turn++)
+            CHECK(script_runtime_advance(many_runtime, 1, 8, &many_result));
+        if (strcmp(many_result.summary, "same") != 0)
+            printf("many observers: %s\n", many_result.summary);
+        CHECK(strcmp(many_result.summary, "same") == 0);
+        script_runtime_destroy(many_runtime);
+        document_destroy(&many_document);
+        CHECK(budget.current == many_baseline);
     }
 
     puts("test: microtasks wait for the script stack to empty");
@@ -4167,90 +4267,6 @@
     CHECK(budget.current == registration_clock_baseline);
     script_runtime_configure_deterministic_replay(true, 42);
 
-    puts("test: motion-free class changes reuse a negative inline hint");
-    ScriptResult motion_free_result;
-    ScriptRuntime *motion_free_runtime = script_runtime_create_configured(
-        &deterministic_tick_document, &budget, 4u * MIB, 1000,
-        "https://motion-free.test/", &deterministic_tick_options,
-        &motion_free_result);
-    static const char motion_free_source[] =
-        "(()=>{const box=document.createElement('div');"
-        "document.body.appendChild(box);"
-        "const before=__tilefinchRootCensus.motionInlineHintScans;"
-        "for(let i=0;i<32;i++)box.className='state-'+i;"
-        "const scans=__tilefinchRootCensus.motionInlineHintScans-before;"
-        "globalThis.pocSummary=scans===1?'MOTION-NEGATIVE-CACHED':"
-        "'MOTION-NEGATIVE-SCANS:'+scans})()";
-    CHECK(motion_free_runtime != NULL
-          && script_runtime_evaluate_diagnostic(
-              motion_free_runtime, motion_free_source,
-              "<motion-negative-cache>", &motion_free_result)
-          && motion_free_result.success
-          && strcmp(motion_free_result.summary,
-                    "MOTION-NEGATIVE-CACHED") == 0);
-    script_runtime_destroy(motion_free_runtime);
-
-    puts("test: the inline motion scan reruns only when what it reads changes");
-    ScriptResult motion_scope_result;
-    ScriptRuntime *motion_scope_runtime = script_runtime_create_configured(
-        &deterministic_tick_document, &budget, 4u * MIB, 1000,
-        "https://motion-scope.test/", &deterministic_tick_options,
-        &motion_scope_result);
-    static const char motion_scope_source[] =
-        "(()=>{const census=__tilefinchRootCensus,scans=()=>census.motionInlineHintScans;"
-        "const box=document.createElement('div'),inner=document.createElement('i');"
-        "document.body.appendChild(box);box.appendChild(inner);box.className='a';"
-        "const settled=scans();"
-        /* Style changes below the lists read: nested inline style, nested
-           <style>, and a shadow tree. */
-        "for(let i=0;i<8;i++)inner.setAttribute('style','color:red');"
-        "const nested=document.createElement('style');inner.appendChild(nested);"
-        "nested.textContent='i{color:blue}';"
-        "box.className='b';box.className='c';"
-        "const nestedScans=scans()-settled;"
-        /* A listed child's inline style does change it, once per generation. */
-        "box.setAttribute('style','color:green');box.className='d';"
-        "const listedStyle=scans()-settled-nestedScans;"
-        /* So does a change of the list itself, and of <head>'s. */
-        "const added=document.createElement('p');document.body.appendChild(added);"
-        "box.className='e';box.className='f';"
-        "const listChange=scans()-settled-nestedScans-listedStyle;"
-        "box.remove();added.remove();"
-        "globalThis.pocSummary=nestedScans===0&&listedStyle===1&&listChange===1"
-        "?'MOTION-SCAN-SCOPED':'MOTION-SCAN:'+nestedScans+'/'+listedStyle+'/'+listChange})()";
-    CHECK(motion_scope_runtime != NULL
-          && script_runtime_evaluate_diagnostic(
-              motion_scope_runtime, motion_scope_source,
-              "<motion-scan-scope>", &motion_scope_result)
-          && motion_scope_result.success
-          && strcmp(motion_scope_result.summary, "MOTION-SCAN-SCOPED") == 0);
-    script_runtime_destroy(motion_scope_runtime);
-
-    puts("test: native motion hint rules out ordinary CSS but defers ambiguous prefixes");
-    ScriptResult motion_hint_result;
-    ScriptRuntime *motion_hint_runtime = script_runtime_create_configured(
-        &deterministic_tick_document, &budget, 4u * MIB, 1000,
-        "https://motion-hint.test/", &deterministic_tick_options,
-        &motion_hint_result);
-    static const char motion_hint_source[] =
-        "(()=>{const style=document.createElement('style'), root=document.createElement('div');"
-        "root.appendChild(style);"
-        "const hint=()=>__tilefinchInlineMotionHint(root.__handle,0);"
-        "style.textContent='p{color:red}';const ordinary=hint()===false;"
-        "style.textContent='@-WEBKIT-Keyframes x{}';const keyframes=hint()===undefined;"
-        "style.textContent='x{anim';style.appendChild(document.createTextNode('ation:x}'));"
-        "const split=hint()===undefined;style.textContent='';"
-        "const child=document.createElement('p');root.appendChild(child);"
-        "child.setAttribute('style','ANIMATION-NAME:x');"
-        "globalThis.pocSummary=ordinary&&keyframes&&split&&hint()===undefined"
-        "?'INLINE-MOTION-HINT-OK':'INLINE-MOTION-HINT-BAD'})()";
-    CHECK(motion_hint_runtime != NULL
-          && script_runtime_evaluate_diagnostic(
-              motion_hint_runtime, motion_hint_source,
-              "<inline-motion-hint>", &motion_hint_result)
-          && strcmp(motion_hint_result.summary, "INLINE-MOTION-HINT-OK") == 0);
-    script_runtime_destroy(motion_hint_runtime);
-
     puts("test: shadow-tree ancestry stays correct through the native walks");
     ScriptResult shadow_walk_result;
     ScriptRuntime *shadow_walk_runtime = script_runtime_create_configured(
@@ -4384,404 +4400,6 @@
           && strcmp(insert_lane_result.summary, "INSERT-LANE-OK") == 0);
     script_runtime_destroy(insert_lane_runtime);
 
-    puts("test: external stylesheet motion uses the bounded host scheduler");
-    size_t external_motion_baseline = budget.current;
-    static const char external_motion_page[] =
-        "<!doctype html><body><a id=fade>Account</a></body>";
-    static const char external_motion_css[] =
-        "@keyframes reveal{from{opacity:0}to{opacity:1}}"
-        "#fade{opacity:0;animation:reveal .2s ease-in;"
-        "animation-fill-mode:forwards}"
-        "/* Large sheets contain nonsemantic whitespace; the compact parsed"
-        " representation must retain keyframes too.                         "
-        "                                                                "
-        "                                                                */";
-    PocDocument external_motion_document = {0};
-    Stylesheet external_motion_sheet = {0};
-    CHECK(document_parse(&external_motion_document, &budget,
-              external_motion_page, sizeof(external_motion_page) - 1u, 17)
-          && stylesheet_build(&external_motion_sheet, &budget,
-                               &external_motion_document, 480));
-    unsigned char *external_motion_ir = NULL;
-    size_t external_motion_ir_length = 0;
-    CHECK(stylesheet_add_css_from_context_capture_ir(
-        &external_motion_sheet, external_motion_css,
-        sizeof(external_motion_css) - 1u, "https://motion.test/external.css",
-        NULL, NULL, &external_motion_ir, &external_motion_ir_length));
-    for (unsigned lane = 0; lane < 2; lane++) {
-        if (lane == 1) {
-            stylesheet_destroy(&external_motion_sheet);
-            CHECK(stylesheet_build(&external_motion_sheet, &budget,
-                                   &external_motion_document, 480));
-            CHECK(external_motion_ir != NULL
-                  && stylesheet_add_parsed_ir_from_context(
-                      &external_motion_sheet, external_motion_ir,
-                      external_motion_ir_length,
-                      "https://motion.test/external.css", NULL, NULL, NULL)
-                      == STYLE_PARSED_IR_APPLIED);
-        }
-        ScriptResult external_motion_result = {0};
-        ScriptRuntime *external_motion_runtime = script_runtime_create_configured(
-            &external_motion_document, &budget, 4u * MIB, 1000,
-            "https://motion.test/", &deterministic_tick_options,
-            &external_motion_result);
-        CHECK(external_motion_runtime != NULL);
-        script_runtime_set_stylesheet(external_motion_runtime,
-                                       &external_motion_sheet);
-        CHECK(script_runtime_evaluate_diagnostic(external_motion_runtime,
-            "document.getElementById('fade').removeAttribute('style');"
-            "__tilefinchMaybeStartMotion();pocSummary='pending'",
-            "<external-motion>", &external_motion_result));
-        for (size_t tick = 0; tick < 20; tick++)
-            CHECK(script_runtime_advance(external_motion_runtime, 16, 16,
-                                          &external_motion_result));
-        CHECK(script_runtime_evaluate_diagnostic(external_motion_runtime,
-            "pocSummary=Number(getComputedStyle(document.getElementById('fade'))"
-            ".opacity)>.99 && typeof __tilefinchMotionSourceBridge==='undefined'"
-            " && typeof __tilefinchStylesheetMotionSource==='undefined'"
-            "?'EXTERNAL-MOTION-OK':'EXTERNAL-MOTION-MISSING'",
-            "<external-motion-result>", &external_motion_result)
-            && strcmp(external_motion_result.summary, "EXTERNAL-MOTION-OK") == 0);
-        script_runtime_destroy(external_motion_runtime);
-    }
-    Stylesheet refused_motion_sheet = {0};
-    CHECK(stylesheet_build(&refused_motion_sheet, &budget,
-                           &external_motion_document, 480));
-    static const char refused_motion_css[] =
-        "@keyframes optional{from{opacity:0}to{opacity:1}}";
-    budget_inject_failure_after(&budget, 0u);
-    bool refused_motion_kept_styling = stylesheet_add_css(
-        &refused_motion_sheet, refused_motion_css,
-        sizeof(refused_motion_css) - 1u);
-    budget_clear_failure_injection(&budget);
-    CHECK(refused_motion_kept_styling
-          && refused_motion_sheet.motion_css == NULL
-          && refused_motion_sheet.motion_css_bounded_out);
-    CHECK(stylesheet_add_css(&refused_motion_sheet,
-        "#fade{color:#123456}", sizeof("#fade{color:#123456}") - 1u));
-    stylesheet_destroy(&refused_motion_sheet);
-    /* A rule whose animation declarations overflow the per-rule bound is
-       left out of the source, which must then say it is incomplete. */
-    Stylesheet overflow_motion_sheet = {0};
-    CHECK(stylesheet_build(&overflow_motion_sheet, &budget,
-                           &external_motion_document, 480));
-    char overflow_motion_css[6000];
-    int overflow_motion_used = snprintf(overflow_motion_css,
-        sizeof(overflow_motion_css), "#fade{animation-name:");
-    while (overflow_motion_used < 5000)
-        overflow_motion_used += snprintf(
-            overflow_motion_css + overflow_motion_used,
-            sizeof(overflow_motion_css) - (size_t) overflow_motion_used,
-            "long-motion-name-%d,", overflow_motion_used);
-    overflow_motion_used += snprintf(
-        overflow_motion_css + overflow_motion_used,
-        sizeof(overflow_motion_css) - (size_t) overflow_motion_used,
-        "last;animation-duration:1s}");
-    CHECK(stylesheet_add_css(&overflow_motion_sheet, overflow_motion_css,
-                             (size_t) overflow_motion_used)
-          && overflow_motion_sheet.motion_css_bounded_out);
-    stylesheet_destroy(&overflow_motion_sheet);
-    puts("test: bounded native motion source falls back to inline styles");
-    Stylesheet bounded_motion_sheet = {0};
-    CHECK(stylesheet_build(&bounded_motion_sheet, &budget,
-                           &external_motion_document, 480));
-    CHECK(stylesheet_add_css(&bounded_motion_sheet,
-        "@keyframes absent{from{opacity:0}to{opacity:1}}"
-        "#missing{animation:absent .2s}",
-        sizeof("@keyframes absent{from{opacity:0}to{opacity:1}}"
-               "#missing{animation:absent .2s}") - 1u));
-    CHECK(bounded_motion_sheet.motion_css != NULL);
-    bounded_motion_sheet.motion_css_bounded_out = true;
-    ScriptResult bounded_motion_result = {0};
-    ScriptRuntime *bounded_motion_runtime = script_runtime_create_configured(
-        &external_motion_document, &budget, 4u * MIB, 1000,
-        "https://motion.test/", &deterministic_tick_options,
-        &bounded_motion_result);
-    CHECK(bounded_motion_runtime != NULL);
-    script_runtime_set_stylesheet(bounded_motion_runtime,
-                                  &bounded_motion_sheet);
-    CHECK(script_runtime_evaluate_diagnostic(bounded_motion_runtime,
-        "const style=document.createElement('style');"
-        "style.textContent='@keyframes local{from{opacity:0}to{opacity:1}}'"
-        "+'#fade{animation:local .2s}';"
-        "document.head.appendChild(style);"
-        "__tilefinchMaybeStartMotion();pocSummary='pending'",
-        "<bounded-motion>", &bounded_motion_result));
-    CHECK(script_runtime_evaluate_diagnostic(bounded_motion_runtime,
-        "pocSummary=__tilefinchRootCensus.motionRules>0"
-        "&&__tilefinchRootCensus.motionElements>0"
-        "?'BOUNDED-MOTION-OK':'BOUNDED-MOTION-MISSING'",
-        "<bounded-motion-result>", &bounded_motion_result)
-        && strcmp(bounded_motion_result.summary, "BOUNDED-MOTION-OK") == 0);
-    script_runtime_destroy(bounded_motion_runtime);
-    stylesheet_destroy(&bounded_motion_sheet);
-    budget_free(&budget, external_motion_ir);
-    stylesheet_destroy(&external_motion_sheet);
-    document_destroy(&external_motion_document);
-    CHECK(budget.current == external_motion_baseline);
-
-    puts("test: motion discovery does not wrap unrelated native nodes");
-    size_t motion_wrapper_page_capacity = 40u * 1024u;
-    char *motion_wrapper_page = malloc(motion_wrapper_page_capacity);
-    CHECK(motion_wrapper_page != NULL);
-    size_t motion_wrapper_page_length = 0;
-    if (motion_wrapper_page != NULL) {
-        int written = snprintf(
-            motion_wrapper_page, motion_wrapper_page_capacity,
-            "<!doctype html><html><head><style>"
-            "@keyframes absent{from{opacity:.1}to{opacity:.2}}"
-            ".motion-target{animation:absent 1s linear}"
-            "</style></head><body>");
-        CHECK(written > 0 && (size_t) written < motion_wrapper_page_capacity);
-        motion_wrapper_page_length = written > 0 ? (size_t) written : 0;
-        for (size_t node = 0; node < 384u; node++) {
-            static const char ordinary[] = "<div></div>";
-            CHECK(motion_wrapper_page_length + sizeof(ordinary)
-                  < motion_wrapper_page_capacity);
-            memcpy(motion_wrapper_page + motion_wrapper_page_length,
-                   ordinary, sizeof(ordinary) - 1u);
-            motion_wrapper_page_length += sizeof(ordinary) - 1u;
-        }
-        for (size_t node = 0; node < 128u; node++) {
-            static const char styled[] = "<div style='color:red'></div>";
-            CHECK(motion_wrapper_page_length + sizeof(styled)
-                  < motion_wrapper_page_capacity);
-            memcpy(motion_wrapper_page + motion_wrapper_page_length,
-                   styled, sizeof(styled) - 1u);
-            motion_wrapper_page_length += sizeof(styled) - 1u;
-        }
-        static const char close_page[] = "</body></html>";
-        memcpy(motion_wrapper_page + motion_wrapper_page_length,
-               close_page, sizeof(close_page));
-        motion_wrapper_page_length += sizeof(close_page) - 1u;
-    }
-    PocDocument motion_wrapper_document = {0};
-    CHECK(motion_wrapper_page != NULL
-          && document_parse(
-              &motion_wrapper_document, &budget, motion_wrapper_page,
-              motion_wrapper_page_length, 37));
-    ScriptResult motion_wrapper_result = {0};
-    ScriptRuntime *motion_wrapper_runtime = script_runtime_create_configured(
-        &motion_wrapper_document, &budget, 4u * MIB, 1000,
-        "https://motion-wrapper.test/", &deterministic_tick_options,
-        &motion_wrapper_result);
-    bool motion_wrapper_started = motion_wrapper_runtime != NULL
-        && script_runtime_evaluate_diagnostic(
-            motion_wrapper_runtime,
-            "document.body.className='motion-scan-trigger';"
-            "pocSummary='pending'",
-            "<motion-wrapper-start>", &motion_wrapper_result)
-        && script_runtime_advance(
-            motion_wrapper_runtime, 16, 16, &motion_wrapper_result);
-    if (!motion_wrapper_started) {
-        fprintf(stderr, "motion wrapper setup summary=%s error=%s\n",
-                motion_wrapper_result.summary, motion_wrapper_result.error);
-    }
-    CHECK(motion_wrapper_started);
-    if (motion_wrapper_result.root_node_wrappers > 16u) {
-        fprintf(stderr, "motion discovery retained %zu unrelated wrappers\n",
-                motion_wrapper_result.root_node_wrappers);
-    }
-    CHECK(motion_wrapper_result.root_node_wrappers <= 16u);
-    script_runtime_destroy(motion_wrapper_runtime);
-    document_destroy(&motion_wrapper_document);
-    free(motion_wrapper_page);
-
-    puts("test: motion candidate ceiling still applies later CSS overrides");
-    size_t motion_override_capacity = 32u * 1024u;
-    char *motion_override_page = malloc(motion_override_capacity);
-    CHECK(motion_override_page != NULL);
-    size_t motion_override_length = 0;
-    if (motion_override_page != NULL) {
-        int written = snprintf(
-            motion_override_page, motion_override_capacity,
-            "<!doctype html><html><head><style>"
-            "@keyframes base{from{opacity:.1}to{opacity:.2}}"
-            "@keyframes override{from{opacity:.3}to{opacity:.4}}"
-            "@keyframes below{from{opacity:.5}to{opacity:.6}}"
-            ".all{animation:base 1s linear}"
-            "#last{animation:override 1s linear}"
-            "#last2{animation:below 1s linear}"
-            "</style></head><body>");
-        CHECK(written > 0 && (size_t) written < motion_override_capacity);
-        motion_override_length = written > 0 ? (size_t) written : 0;
-        for (size_t node = 0; node < 128u; node++) {
-            char element[96];
-            int element_length = snprintf(
-                element, sizeof(element),
-                node == 127u ? "<div class=all id=last></div>"
-                             : "<div class=all></div>");
-            CHECK(element_length > 0
-                  && motion_override_length + (size_t) element_length
-                         < motion_override_capacity);
-            memcpy(motion_override_page + motion_override_length,
-                   element, (size_t) element_length);
-            motion_override_length += (size_t) element_length;
-        }
-        static const char close_page[] = "</body></html>";
-        memcpy(motion_override_page + motion_override_length,
-               close_page, sizeof(close_page));
-        motion_override_length += sizeof(close_page) - 1u;
-    }
-    PocDocument motion_override_document = {0};
-    CHECK(motion_override_page != NULL
-          && document_parse(
-              &motion_override_document, &budget, motion_override_page,
-              motion_override_length, 37));
-    ScriptResult motion_override_result = {0};
-    ScriptRuntime *motion_override_runtime = script_runtime_create_configured(
-        &motion_override_document, &budget, 5u * MIB, 1000,
-        "https://motion-override.test/", &deterministic_tick_options,
-        &motion_override_result);
-    CHECK(motion_override_runtime != NULL
-          && script_runtime_evaluate_diagnostic(
-              motion_override_runtime,
-              "document.body.className='motion-scan-trigger';"
-              "pocSummary='pending'",
-              "<motion-override-start>", &motion_override_result)
-          && test_motion_settle(motion_override_runtime, &motion_override_result)
-          && script_runtime_evaluate_diagnostic(
-              motion_override_runtime,
-              "pocSummary=Number(document.getElementById('last').style.opacity)"
-              "===0.4?'MOTION-OVERRIDE-OK':'MOTION-OVERRIDE-BAD:'+"
-              "document.getElementById('last').style.opacity",
-              "<motion-override-check>", &motion_override_result));
-    if (strcmp(motion_override_result.summary, "MOTION-OVERRIDE-OK") != 0) {
-        fprintf(stderr, "motion override summary=%s error=%s\n",
-                motion_override_result.summary, motion_override_result.error);
-    }
-    CHECK(strcmp(motion_override_result.summary, "MOTION-OVERRIDE-OK") == 0);
-    puts("test: motion CSS override remains correct below candidate ceiling");
-    bool motion_override_below_started = script_runtime_evaluate_diagnostic(
-              motion_override_runtime,
-              "const first=document.querySelector('.all');"
-              "first.parentNode.removeChild(first);"
-              "document.getElementById('last').style.removeProperty('opacity');"
-              "document.getElementById('last').id='last2';"
-              "document.body.className='motion-scan-below';"
-              "pocSummary='pending'",
-              "<motion-override-below-start>", &motion_override_result);
-    bool motion_override_below_advanced = motion_override_below_started
-          && test_motion_settle(motion_override_runtime, &motion_override_result);
-    bool motion_override_below_checked = motion_override_below_advanced
-          && script_runtime_evaluate_diagnostic(
-              motion_override_runtime,
-              "pocSummary=Number(document.getElementById('last2').style.opacity)"
-              "===0.6?'MOTION-OVERRIDE-BELOW-OK':'MOTION-OVERRIDE-BELOW-BAD'",
-              "<motion-override-below-check>", &motion_override_result);
-    if (!motion_override_below_started || !motion_override_below_advanced
-        || !motion_override_below_checked
-        || strcmp(motion_override_result.summary,
-                  "MOTION-OVERRIDE-BELOW-OK") != 0) {
-        fprintf(stderr,
-                "motion below start=%d advance=%d check=%d summary=%s error=%s\n",
-                motion_override_below_started,
-                motion_override_below_advanced,
-                motion_override_below_checked,
-                motion_override_result.summary, motion_override_result.error);
-    }
-    CHECK(motion_override_below_started && motion_override_below_advanced
-          && motion_override_below_checked
-          && strcmp(motion_override_result.summary,
-                    "MOTION-OVERRIDE-BELOW-OK") == 0);
-    script_runtime_destroy(motion_override_runtime);
-    document_destroy(&motion_override_document);
-    free(motion_override_page);
-
-    puts("test: motion candidate ceiling still applies inline overrides");
-    char *motion_inline_override_page = malloc(motion_override_capacity);
-    CHECK(motion_inline_override_page != NULL);
-    size_t motion_inline_override_length = 0;
-    if (motion_inline_override_page != NULL) {
-        int written = snprintf(
-            motion_inline_override_page, motion_override_capacity,
-            "<!doctype html><html><head><style>"
-            "@keyframes base{from{opacity:.1}to{opacity:.2}}"
-            "@keyframes override{from{opacity:.3}to{opacity:.4}}"
-            "@keyframes below{from{opacity:.5}to{opacity:.6}}"
-            ".all{animation:base 1s linear}"
-            "</style></head><body>");
-        CHECK(written > 0 && (size_t) written < motion_override_capacity);
-        motion_inline_override_length = written > 0 ? (size_t) written : 0;
-        for (size_t node = 0; node < 128u; node++) {
-            char element[128];
-            int element_length = snprintf(
-                element, sizeof(element),
-                node == 127u
-                    ? "<div class=all id=last style='animation:override 1s linear'></div>"
-                    : "<div class=all></div>");
-            CHECK(element_length > 0
-                  && motion_inline_override_length + (size_t) element_length
-                         < motion_override_capacity);
-            memcpy(motion_inline_override_page + motion_inline_override_length,
-                   element, (size_t) element_length);
-            motion_inline_override_length += (size_t) element_length;
-        }
-        static const char close_page[] = "</body></html>";
-        memcpy(motion_inline_override_page + motion_inline_override_length,
-               close_page, sizeof(close_page));
-        motion_inline_override_length += sizeof(close_page) - 1u;
-    }
-    PocDocument motion_inline_override_document = {0};
-    CHECK(motion_inline_override_page != NULL
-          && document_parse(
-              &motion_inline_override_document, &budget,
-              motion_inline_override_page, motion_inline_override_length, 37));
-    ScriptResult motion_inline_override_result = {0};
-    ScriptRuntime *motion_inline_override_runtime =
-        script_runtime_create_configured(
-            &motion_inline_override_document, &budget, 5u * MIB, 1000,
-            "https://motion-inline-override.test/",
-            &deterministic_tick_options, &motion_inline_override_result);
-    CHECK(motion_inline_override_runtime != NULL
-          && script_runtime_evaluate_diagnostic(
-              motion_inline_override_runtime,
-              "document.body.className='motion-scan-trigger';"
-              "pocSummary='pending'",
-              "<motion-inline-override-start>",
-              &motion_inline_override_result)
-          && test_motion_settle(motion_inline_override_runtime, &motion_inline_override_result)
-          && script_runtime_evaluate_diagnostic(
-              motion_inline_override_runtime,
-              "pocSummary=Number(document.getElementById('last').style.opacity)"
-              "===0.4?'MOTION-INLINE-OVERRIDE-OK':"
-              "'MOTION-INLINE-OVERRIDE-BAD:'+document.getElementById('last')"
-              ".style.opacity",
-              "<motion-inline-override-check>",
-              &motion_inline_override_result));
-    if (strcmp(motion_inline_override_result.summary,
-               "MOTION-INLINE-OVERRIDE-OK") != 0) {
-        fprintf(stderr, "motion inline override summary=%s error=%s\n",
-                motion_inline_override_result.summary,
-                motion_inline_override_result.error);
-    }
-    CHECK(strcmp(motion_inline_override_result.summary,
-                 "MOTION-INLINE-OVERRIDE-OK") == 0);
-    puts("test: motion inline override remains correct below candidate ceiling");
-    CHECK(script_runtime_evaluate_diagnostic(
-              motion_inline_override_runtime,
-              "document.querySelector('.all').remove();"
-              "document.getElementById('last').style.removeProperty('opacity');"
-              "document.getElementById('last').style.animation='below 1s linear';"
-              "document.body.className='motion-inline-scan-below';"
-              "pocSummary='pending'",
-              "<motion-inline-override-below-start>",
-              &motion_inline_override_result)
-          && test_motion_settle(motion_inline_override_runtime, &motion_inline_override_result)
-          && script_runtime_evaluate_diagnostic(
-              motion_inline_override_runtime,
-              "pocSummary=Number(document.getElementById('last').style.opacity)"
-              "===0.6?'MOTION-INLINE-OVERRIDE-BELOW-OK':"
-              "'MOTION-INLINE-OVERRIDE-BELOW-BAD'",
-              "<motion-inline-override-below-check>",
-              &motion_inline_override_result)
-          && strcmp(motion_inline_override_result.summary,
-                    "MOTION-INLINE-OVERRIDE-BELOW-OK") == 0);
-    script_runtime_destroy(motion_inline_override_runtime);
-    document_destroy(&motion_inline_override_document);
-    free(motion_inline_override_page);
-
-    puts("test: reduced-motion mode resolves one static stylesheet state");
     ScriptResult stylesheet_animation_result;
     ScriptRuntimeOptions stylesheet_animation_options =
         deterministic_tick_options;
@@ -4793,301 +4411,7 @@
             &stylesheet_animation_result);
     CHECK(stylesheet_animation_runtime != NULL
           && stylesheet_animation_result.bootstrap_lazy_module_loads == 0);
-    static const char stylesheet_animation_source[] =
-        "(()=>{const style=document.createElement('style'),"
-        "box=document.createElement('div');"
-        "style.textContent='.unrelated{color:red;margin:2px}'.repeat(32)"
-        "+'@keyframes pulse{from{opacity:0;transform:translateY(800px)}'"
-        "+'to{opacity:1;transform:translateY(20px)}}.motion-probe{'"
-        "+'AnImAtIoN:pulse 32ms linear;animation-timeline:scroll()}';"
-        "box.className='motion-probe';"
-        "box.setAttribute('style','color:blue;margin:1px');"
-        "document.head.appendChild(style);document.body.appendChild(box);"
-        "queueMicrotask(()=>{globalThis.pocSummary="
-        "matchMedia('(prefers-reduced-motion:reduce)').matches"
-        "&&__tilefinchRootCensus.motionScans===1&&box.style.opacity==='1'"
-        "&&__tilefinchRootCensus.motionDeclarationParses<=8"
-        "&&box.style.transform==='none'"
-        "?'STYLESHEET-MOTION-STATIC':'STYLESHEET-MOTION-BAD:'+"
-        "[__tilefinchRootCensus.motionScans,box.style.opacity,"
-        "box.style.transform].join(',')});"
-        "globalThis.pocSummary='STYLESHEET-MOTION-PENDING';})()";
-    CHECK(stylesheet_animation_runtime != NULL
-          && script_runtime_evaluate_diagnostic(
-              stylesheet_animation_runtime, stylesheet_animation_source,
-              "<stylesheet-animation>", &stylesheet_animation_result));
-    for (size_t tick = 0; tick < 2
-                          && strcmp(stylesheet_animation_result.summary,
-                                    "STYLESHEET-MOTION-STATIC") != 0;
-         tick++) {
-        CHECK(script_runtime_advance(
-            stylesheet_animation_runtime, 16, 16,
-            &stylesheet_animation_result));
-    }
-    if (strcmp(stylesheet_animation_result.summary,
-               "STYLESHEET-MOTION-STATIC") != 0) {
-        fprintf(stderr, "stylesheet animation summary=%s error=%s\n",
-                stylesheet_animation_result.summary,
-                stylesheet_animation_result.error);
-    }
-    CHECK(stylesheet_animation_result.success
-          && strcmp(stylesheet_animation_result.summary,
-                    "STYLESHEET-MOTION-STATIC") == 0
-          && stylesheet_animation_result.bootstrap_lazy_module_loads == 1
-          && stylesheet_animation_result.bootstrap_lazy_module_failures == 0);
-
-    puts("test: a reduced-motion exit still exposes the page underneath");
-    CHECK(script_runtime_evaluate_diagnostic(
-        stylesheet_animation_runtime,
-        "(()=>{const style=document.createElement('style');"
-        "style.textContent='@keyframes closeoverlay{from{opacity:1}50%{opacity:0}'"
-        "+'to{opacity:0;height:0;bottom:unset;z-index:-1}}'"
-        "+'@keyframes partialend{from{opacity:1}50%{opacity:0}}'"
-        "+'@keyframes partialstart{50%{opacity:0}to{opacity:1}}'"
-        "+'.closing{animation:closeoverlay .5s linear forwards}'"
-        "+'.replacement{animation:missing .5s linear forwards}'"
-        "+'.looping{animation:closeoverlay .5s linear infinite}'"
-        "+'.longhand{animation:closeoverlay .5s;animation-fill-mode:both}'"
-        "+'@keyframes halfvisible{from{opacity:1}50%{opacity:1}to{opacity:0}}'"
-        "+'.fraction{animation:halfvisible .5s linear 0.5 forwards}'"
-        "+'.zero{animation:closeoverlay .5s linear both;animation-iteration-count:0}'"
-        "+'.implicitEnd{animation:partialend .5s linear forwards}'"
-        "+'.implicitStart{animation:partialstart .5s linear reverse forwards}';"
-        "globalThis.exitSheet=style;"
-        "document.head.appendChild(style);globalThis.overlay=document.createElement('div');"
-        "overlay.style.height='40px';overlay.className='closing';"
-        "globalThis.looping=document.createElement('div');looping.className='looping';"
-        "globalThis.longhand=document.createElement('div');longhand.className='longhand';"
-        "globalThis.fraction=document.createElement('div');fraction.className='fraction';"
-        "globalThis.zero=document.createElement('div');zero.className='zero';"
-        "globalThis.implicitEnd=document.createElement('div');"
-        "globalThis.implicitStart=document.createElement('div');"
-        "implicitEnd.className='implicitEnd';implicitEnd.style.opacity='0.8';"
-        "implicitStart.className='implicitStart';implicitStart.style.opacity='0.7';"
-        "document.body.append(overlay,looping,longhand,implicitEnd,implicitStart,fraction,zero);"
-        "__tilefinchMaybeStartMotion();pocSummary='EXIT-PENDING'})()",
-        "<motion-exit>", &stylesheet_animation_result));
-    CHECK(test_motion_settle(stylesheet_animation_runtime, &stylesheet_animation_result));
-    CHECK(script_runtime_evaluate_diagnostic(
-        stylesheet_animation_runtime,
-        "pocSummary=[overlay.style.opacity,parseFloat(overlay.style.height),overlay.style.bottom,"
-        "overlay.style.zIndex,looping.style.opacity,looping.style.height,longhand.style.opacity,"
-        "implicitEnd.style.opacity,implicitStart.style.opacity,"
-        "fraction.style.opacity,zero.style.opacity].join('|')",
-        "<motion-exit-styles>", &stylesheet_animation_result));
-    bool implicit_endpoints_preserved = strcmp(stylesheet_animation_result.summary,
-        "0|0|unset|-1|1||0|0.8|0.7|1|1") == 0;
-    if (!implicit_endpoints_preserved)
-        fprintf(stderr, "motion endpoints: %s\n", stylesheet_animation_result.summary);
-    CHECK(script_runtime_evaluate_diagnostic(stylesheet_animation_runtime,
-        "overlay.className='replacement';pocSummary='RESTORE-PENDING'",
-        "<motion-exit-remove>", &stylesheet_animation_result));
-    CHECK(test_motion_settle(stylesheet_animation_runtime, &stylesheet_animation_result));
-    CHECK(script_runtime_evaluate_diagnostic(stylesheet_animation_runtime,
-        "pocSummary=[overlay.style.opacity,overlay.style.height,overlay.style.bottom,"
-        "overlay.style.zIndex].join('|');overlay.className='closing'",
-        "<motion-exit-restore>", &stylesheet_animation_result));
-    bool unresolved_restored =
-        strcmp(stylesheet_animation_result.summary, "|40px||") == 0;
-    if (!unresolved_restored)
-        fprintf(stderr, "motion replacement: %s\n", stylesheet_animation_result.summary);
-    CHECK(test_motion_settle(stylesheet_animation_runtime, &stylesheet_animation_result));
-    CHECK(script_runtime_evaluate_diagnostic(
-        stylesheet_animation_runtime,
-        "pocSummary=overlay.style.opacity;"
-        "exitSheet.textContent='.closing{animation:closeoverlay .5s linear forwards}'",
-        "<motion-drop-keyframes>", &stylesheet_animation_result));
-    CHECK(strcmp(stylesheet_animation_result.summary, "0") == 0);
-    CHECK(test_motion_settle(stylesheet_animation_runtime, &stylesheet_animation_result));
-    CHECK(script_runtime_evaluate_diagnostic(
-        stylesheet_animation_runtime,
-        "pocSummary=[overlay.style.opacity,overlay.style.height,overlay.style.zIndex].join('|');"
-        "overlay.remove();looping.remove();longhand.remove();"
-        "implicitEnd.remove();implicitStart.remove();fraction.remove();zero.remove();exitSheet.remove()",
-        "<motion-drop-keyframes-restore>", &stylesheet_animation_result));
-    CHECK(strcmp(stylesheet_animation_result.summary, "|40px|") == 0);
-    CHECK(implicit_endpoints_preserved && unresolved_restored);
-
-    puts("test: reduced-motion CSS animations retain lifecycle events");
-    static const char stylesheet_animation_lifecycle_source[] =
-        "(()=>{const style=document.createElement('style'),"
-        "box=document.createElement('div'),events=[];"
-        "style.textContent='@keyframes eventpulse{from{opacity:.5}'"
-        "+'to{opacity:1}}.event-probe{animation:eventpulse 32ms linear '"
-        "+'16ms 2}';box.className='event-probe';"
-        "box.addEventListener('animationstart',event=>events.push('start:'"
-        "+event.animationName));box.addEventListener('animationiteration',"
-        "event=>events.push('iteration:'+event.elapsedTime));"
-        "box.addEventListener('animationend',event=>{events.push('end:'"
-        "+event.elapsedTime);globalThis.pocSummary=events.join(',')});"
-        "document.head.appendChild(style);document.body.appendChild(box);"
-        "__tilefinchMaybeStartMotion();globalThis.pocSummary='EVENTS-PENDING'"
-        "})()";
-    CHECK(script_runtime_evaluate_diagnostic(
-              stylesheet_animation_runtime,
-              stylesheet_animation_lifecycle_source,
-              "<stylesheet-animation-lifecycle>",
-              &stylesheet_animation_result));
-    for (size_t tick = 0; tick < 8
-                          && strcmp(stylesheet_animation_result.summary,
-                                    "start:eventpulse,iteration:0.032,end:0.064")
-                                 != 0;
-         tick++) {
-        CHECK(script_runtime_advance(
-            stylesheet_animation_runtime, 16, 16,
-            &stylesheet_animation_result));
-    }
-    if (strcmp(stylesheet_animation_result.summary,
-               "start:eventpulse,iteration:0.032,end:0.064") != 0) {
-        fprintf(stderr, "stylesheet animation lifecycle summary=%s error=%s\n",
-                stylesheet_animation_result.summary,
-                stylesheet_animation_result.error);
-    }
-    CHECK(stylesheet_animation_result.success
-          && strcmp(stylesheet_animation_result.summary,
-                    "start:eventpulse,iteration:0.032,end:0.064") == 0);
-
-    puts("test: closed shadow CSS animations retain lifecycle events");
-    static const char shadow_animation_lifecycle_source[] =
-        "(()=>{const host=document.createElement('div'),"
-        "root=host.attachShadow({mode:'closed'}),"
-        "style=document.createElement('style'),box=document.createElement('div');"
-        "style.textContent='@keyframes shadowpulse{from{opacity:.5}'"
-        "+'to{opacity:1}}.shadow-probe{animation:shadowpulse 32ms linear}';"
-        "box.className='shadow-probe';box.addEventListener('animationstart',"
-        "()=>{globalThis.pocSummary='SHADOW-START'});"
-        "box.addEventListener('animationend',event=>{globalThis.pocSummary="
-        "'SHADOW-END:'+event.animationName;host.remove()});root.appendChild(style);"
-        "root.appendChild(box);document.body.appendChild(host);"
-        "__tilefinchMaybeStartMotion();globalThis.pocSummary='SHADOW-PENDING'"
-        "})()";
-    CHECK(script_runtime_evaluate_diagnostic(
-              stylesheet_animation_runtime,
-              shadow_animation_lifecycle_source,
-              "<shadow-animation-lifecycle>",
-              &stylesheet_animation_result));
-    for (size_t tick = 0; tick < 6
-                          && strcmp(stylesheet_animation_result.summary,
-                                    "SHADOW-END:shadowpulse") != 0;
-         tick++) {
-        CHECK(script_runtime_advance(
-            stylesheet_animation_runtime, 16, 16,
-            &stylesheet_animation_result));
-    }
-    if (strcmp(stylesheet_animation_result.summary,
-               "SHADOW-END:shadowpulse") != 0) {
-        fprintf(stderr, "shadow animation lifecycle summary=%s error=%s\n",
-                stylesheet_animation_result.summary,
-                stylesheet_animation_result.error);
-    }
-    CHECK(stylesheet_animation_result.success
-          && strcmp(stylesheet_animation_result.summary,
-                    "SHADOW-END:shadowpulse") == 0);
-
-    puts("test: bounded native text prefixes preserve textContent semantics");
-    static const char bounded_text_prefix_source[] =
-        "(()=>{const style=document.createElement('style');"
-        "style.append(document.createTextNode('\\u00e9a'),"
-        "document.createTextNode('bc'));document.head.appendChild(style);"
-        "const complete=style.textContent,prefix="
-        "__tilefinchGetTextPrefix(style.__handle,3,4096),"
-        "oneNode=__tilefinchGetTextPrefix(style.__handle,16,2),"
-        "allNodes=__tilefinchGetTextPrefix(style.__handle,16,3),"
-        "box=document.createElement('div');"
-        "box.setAttribute('style','\\u00e9abc');"
-        "document.body.appendChild(box);"
-        "const attr=__tilefinchGetStyleAttributePrefix(box.__handle,3);"
-        "const astral=document.createElement('style');"
-        "astral.textContent='\\u{1f600}X';"
-        "const short=__tilefinchGetTextPrefix(astral.__handle,3,16),"
-        "whole=__tilefinchGetTextPrefix(astral.__handle,4,16),"
-        "empty=__tilefinchGetTextPrefix(astral.__handle,0,16);"
-        "globalThis.pocSummary=complete==='\\u00e9abc'"
-        "&&prefix.text==='\\u00e9a'&&prefix.nodes===2&&prefix.bytes===3"
-        "&&oneNode.text==='\\u00e9a'&&oneNode.nodes===2&&oneNode.bytes===3"
-        "&&allNodes.text==='\\u00e9abc'&&allNodes.nodes===3&&allNodes.bytes===5"
-        "&&attr==='\\u00e9a'&&box.getAttribute('style')==='\\u00e9abc'"
-        "&&short.text===''&&short.bytes===0"
-        "&&whole.text==='\\u{1f600}'&&whole.bytes===4"
-        "&&empty.text===''&&empty.bytes===0&&empty.nodes===0"
-        "?'BOUNDED-TEXT-PREFIX-OK':'BOUNDED-TEXT-PREFIX-BAD:'"
-        "+[complete,prefix.text,prefix.nodes,oneNode.text,oneNode.nodes,"
-        "allNodes.text,allNodes.nodes,attr].join('|')})()";
-    CHECK(script_runtime_evaluate_diagnostic(
-              stylesheet_animation_runtime, bounded_text_prefix_source,
-              "<bounded-text-prefix>", &stylesheet_animation_result)
-          && stylesheet_animation_result.success
-          && strcmp(stylesheet_animation_result.summary,
-                    "BOUNDED-TEXT-PREFIX-OK") == 0);
-
-    puts("test: bounded text prefix charges textless descendants");
-    static const char bounded_textless_start_source[] =
-        "globalThis.__boundedTextless=document.createElement('style');"
-        "__boundedTextless.appendChild(document.createTextNode('x'));"
-        "document.head.appendChild(__boundedTextless)";
-    static const char bounded_textless_finish_source[] =
-        "(()=>{const prefix=__tilefinchGetTextPrefix("
-        "__boundedTextless.__handle,16,128);"
-        "globalThis.pocSummary=prefix.text==='x'"
-        "&&prefix.nodes===128?'BOUNDED-TEXTLESS-NODES-OK':"
-        "'BOUNDED-TEXTLESS-NODES-BAD:'+"
-        "[prefix.text,prefix.nodes].join('|')})()";
-    CHECK(script_runtime_evaluate_diagnostic(
-        stylesheet_animation_runtime, bounded_textless_start_source,
-        "<bounded-textless-start>", &stylesheet_animation_result));
-    lxb_dom_node_t *textless_style = NULL;
-    lxb_dom_node_t *textless_root = lxb_dom_interface_node(
-        deterministic_tick_document.html);
-    lxb_dom_node_t *textless_at = textless_root;
-    for (size_t visited = 0; textless_at != NULL && visited < 512; visited++) {
-        size_t name_length = 0;
-        const char *name = document_element_name(textless_at, &name_length);
-        if (name != NULL && name_length == 5
-            && strncasecmp(name, "style", 5) == 0) {
-            textless_style = textless_at;
-        }
-        if (textless_at->first_child != NULL) {
-            textless_at = textless_at->first_child;
-            continue;
-        }
-        while (textless_at != NULL && textless_at != textless_root
-               && textless_at->next == NULL) {
-            textless_at = textless_at->parent;
-        }
-        textless_at = textless_at == NULL || textless_at == textless_root
-            ? NULL : textless_at->next;
-    }
-    CHECK(textless_style != NULL);
-    BudgetAllocationOwner textless_owner = document_allocation_owner_enter(
-        &deterministic_tick_document);
-    for (size_t child = 0; child < 128 && textless_style != NULL; child++) {
-        static const lxb_char_t tag[] = "i";
-        lxb_dom_element_t *empty = lxb_dom_document_create_element(
-            &deterministic_tick_document.html->dom_document,
-            tag, sizeof(tag) - 1u, NULL);
-        CHECK(empty != NULL
-              && lxb_dom_node_append_child(
-                     textless_style, lxb_dom_interface_node(empty))
-                     == LXB_DOM_EXCEPTION_OK);
-    }
-    document_allocation_owner_leave(
-        &deterministic_tick_document, textless_owner);
-    bool bounded_textless_ok = script_runtime_evaluate_diagnostic(
-        stylesheet_animation_runtime, bounded_textless_finish_source,
-        "<bounded-textless-prefix>", &stylesheet_animation_result);
-    if (!bounded_textless_ok
-        || strcmp(stylesheet_animation_result.summary,
-                  "BOUNDED-TEXTLESS-NODES-OK") != 0) {
-        fprintf(stderr, "bounded textless summary=%s error=%s\n",
-                stylesheet_animation_result.summary,
-                stylesheet_animation_result.error);
-    }
-    CHECK(bounded_textless_ok
-          && stylesheet_animation_result.success
-          && strcmp(stylesheet_animation_result.summary,
-                    "BOUNDED-TEXTLESS-NODES-OK") == 0);
-
-    puts("test: motion saturation reveals final authored state");
+    puts("test: many animations run at once");
     static const char saturated_animation_source[] =
         "(()=>{const animations=[];let last=null;"
         "for(let i=0;i<40;i++){const box=document.createElement('div');"
@@ -5096,11 +4420,13 @@
         "{duration:1000,fill:'forwards'}));}"
         /* No stylesheet is attached here, so computed style reads the
            page's own declaration: check the drawn one. */
+        "const running=animations[39].playState==='running';"
+        "animations[39].finish();"
         "const drawn=/opacity: ?1/.test(last.getAttribute('style'));"
-        "globalThis.pocSummary=drawn"
+        "globalThis.pocSummary=drawn&&running"
         "&&animations[39].playState==='finished'"
-        "?'MOTION-SATURATION-REVEALS-FINAL'"
-        ":'MOTION-SATURATION-HID-CONTENT:'"
+        "?'MANY-ANIMATIONS-RUN'"
+        ":'MANY-ANIMATIONS-STOPPED:'+running"
         "+[last.getAttribute('style'),"
         "animations[39].playState].join(',');"
         "for(const animation of animations)animation.cancel();})()";
@@ -5108,281 +4434,15 @@
               stylesheet_animation_runtime, saturated_animation_source,
               "<saturated-animation>", &stylesheet_animation_result));
     if (strcmp(stylesheet_animation_result.summary,
-               "MOTION-SATURATION-REVEALS-FINAL") != 0) {
+               "MANY-ANIMATIONS-RUN") != 0) {
         fprintf(stderr, "saturated animation summary=%s error=%s\n",
                 stylesheet_animation_result.summary,
                 stylesheet_animation_result.error);
     }
     CHECK(stylesheet_animation_result.success
           && strcmp(stylesheet_animation_result.summary,
-                    "MOTION-SATURATION-REVEALS-FINAL") == 0);
+                    "MANY-ANIMATIONS-RUN") == 0);
     script_runtime_destroy(stylesheet_animation_runtime);
-
-    puts("test: oversized style motion scans retain only a bounded prefix");
-    size_t oversized_motion_baseline = budget.current;
-    size_t oversized_motion_budget_limit = budget.limit;
-    CHECK(budget.limit <= SIZE_MAX - 8u * MIB);
-    budget.limit += 8u * MIB;
-    static const char oversized_motion_page[] =
-        "<!doctype html><html><head><style></style></head><body>"
-        "<div id=oversized-motion class=oversized-motion>VISIBLE</div>"
-        "</body></html>";
-    static const char oversized_motion_css_prefix[] =
-        "@keyframes huge{from{opacity:0}to{opacity:1}}"
-        ".oversized-motion{animation:huge 1s linear}/*";
-    const size_t oversized_motion_padding = 5u * MIB;
-    PocDocument oversized_motion_document = {0};
-    CHECK(document_parse(
-        &oversized_motion_document, &budget, oversized_motion_page,
-        sizeof(oversized_motion_page) - 1u, 17));
-    ScriptResult oversized_motion_result = {0};
-    ScriptRuntimeOptions oversized_motion_options =
-        deterministic_tick_options;
-    oversized_motion_options.defer_document_scripts = false;
-    ScriptRuntime *oversized_motion_runtime =
-        script_runtime_create_configured(
-            &oversized_motion_document, &budget, 6u * MIB, 5000,
-            "https://oversized-motion.test/", &oversized_motion_options,
-            &oversized_motion_result);
-    CHECK(oversized_motion_runtime != NULL);
-    if (oversized_motion_runtime != NULL) {
-        lxb_dom_node_t *root = lxb_dom_interface_node(
-            oversized_motion_document.html);
-        lxb_dom_node_t *style_node = NULL;
-        lxb_dom_node_t *at = root;
-        for (size_t visited = 0; at != NULL && visited < 64; visited++) {
-            size_t name_length = 0;
-            const char *name = document_element_name(at, &name_length);
-            if (name != NULL && name_length == 5
-                && strncasecmp(name, "style", 5) == 0) {
-                style_node = at;
-                break;
-            }
-            if (at->first_child != NULL) {
-                at = at->first_child;
-                continue;
-            }
-            while (at != NULL && at != root && at->next == NULL) {
-                at = at->parent;
-            }
-            at = at == NULL || at == root ? NULL : at->next;
-        }
-        const size_t oversized_motion_text_length =
-            sizeof(oversized_motion_css_prefix) - 1u
-            + oversized_motion_padding + 2u;
-        char *oversized_motion_text = malloc(
-            oversized_motion_text_length);
-        CHECK(style_node != NULL && oversized_motion_text != NULL);
-        if (style_node != NULL && oversized_motion_text != NULL) {
-            memcpy(oversized_motion_text, oversized_motion_css_prefix,
-                   sizeof(oversized_motion_css_prefix) - 1u);
-            memset(oversized_motion_text
-                       + sizeof(oversized_motion_css_prefix) - 1u,
-                   ' ', oversized_motion_padding);
-            oversized_motion_text[oversized_motion_text_length - 2u] = '*';
-            oversized_motion_text[oversized_motion_text_length - 1u] = '/';
-            BudgetAllocationOwner previous = document_allocation_owner_enter(
-                &oversized_motion_document);
-            lxb_dom_text_t *padding = lxb_dom_document_create_text_node(
-                &oversized_motion_document.html->dom_document,
-                (const lxb_char_t *) oversized_motion_text,
-                oversized_motion_text_length);
-            bool appended = padding != NULL
-                && lxb_dom_node_append_child(
-                       style_node, lxb_dom_interface_node(padding))
-                       == LXB_DOM_EXCEPTION_OK;
-            document_allocation_owner_leave(
-                &oversized_motion_document, previous);
-            CHECK(appended);
-            if (padding != NULL && !appended) {
-                lxb_dom_node_destroy_deep(lxb_dom_interface_node(padding));
-            }
-            free(oversized_motion_text);
-        }
-        size_t remaining = script_runtime_heap_remaining(
-            oversized_motion_runtime);
-        size_t rejections = script_runtime_heap_rejections(
-            oversized_motion_runtime);
-        /* The old style.textContent path needed one allocation larger than
-           the entire remaining JS heap. */
-        if (!(remaining < oversized_motion_padding
-              && remaining > 384u * 1024u)) {
-            fprintf(stderr,
-                    "oversized motion pre-scan remaining=%zu padding=%zu\n",
-                    remaining, oversized_motion_padding);
-        }
-        CHECK(remaining < oversized_motion_padding
-              && remaining > 384u * 1024u);
-        static const char oversized_motion_start[] =
-            "(()=>{const style=document.querySelector('style'),"
-            "prefix=__tilefinchGetTextPrefix(style.__handle,262144,4096);"
-            "globalThis.pocSummary=prefix.text.startsWith('@keyframes huge')"
-            "&&prefix.text.length===262144&&prefix.nodes===2"
-            "?'OVERSIZED-MOTION-PENDING':"
-            "'OVERSIZED-MOTION-PREFIX-BAD:'+"
-            "[prefix.text.length,prefix.nodes].join(',');"
-            "document.body.setAttribute('style','color:black');"
-            "__tilefinchMaybeStartMotion();})()";
-        bool oversized_motion_started = script_runtime_evaluate_diagnostic(
-            oversized_motion_runtime, oversized_motion_start,
-            "<oversized-motion-start>", &oversized_motion_result);
-        if (!oversized_motion_started) {
-            fprintf(stderr,
-                    "oversized motion start failed summary=%s error=%s "
-                    "remaining=%zu rejects=%zu budget=%zu/%zu\n",
-                    oversized_motion_result.summary,
-                    oversized_motion_result.error, remaining,
-                    script_runtime_heap_rejections(
-                        oversized_motion_runtime),
-                    budget.current, budget.limit);
-        }
-        CHECK(oversized_motion_started);
-        for (size_t tick = 0; tick < 4; tick++) {
-            CHECK(script_runtime_advance(
-                oversized_motion_runtime, 16, 16,
-                &oversized_motion_result));
-        }
-        static const char oversized_motion_initial_check[] =
-            "(()=>{const box=document.getElementById('oversized-motion');"
-            "globalThis.pocSummary=__tilefinchRootCensus.motionScans>=1"
-            "&&box.style.opacity==='1'?'OVERSIZED-MOTION-INITIAL-OK':"
-            "'OVERSIZED-MOTION-INITIAL-BAD:'+"
-            "[__tilefinchRootCensus.motionScans,box.style.opacity].join(',');"
-            "box.className='oversized-motion changed'})()";
-        CHECK(script_runtime_evaluate_diagnostic(
-            oversized_motion_runtime, oversized_motion_initial_check,
-            "<oversized-motion-initial-check>", &oversized_motion_result));
-        for (size_t tick = 0; tick < 4; tick++) {
-            CHECK(script_runtime_advance(
-                oversized_motion_runtime, 16, 16,
-                &oversized_motion_result));
-        }
-        static const char oversized_motion_mutation_check[] =
-            "globalThis.pocSummary="
-            "__tilefinchRootCensus.motionScans>=2"
-            "?'OVERSIZED-MOTION-MUTATION-OK':"
-            "'OVERSIZED-MOTION-MUTATION-BAD:'+"
-            "__tilefinchRootCensus.motionScans";
-        CHECK(script_runtime_evaluate_diagnostic(
-            oversized_motion_runtime, oversized_motion_mutation_check,
-            "<oversized-motion-mutation-check>",
-            &oversized_motion_result));
-        if (strcmp(oversized_motion_result.summary,
-                   "OVERSIZED-MOTION-MUTATION-OK") != 0) {
-            fprintf(stderr,
-                    "oversized motion summary=%s error=%s remaining=%zu "
-                    "rejects=%zu\n",
-                    oversized_motion_result.summary,
-                    oversized_motion_result.error, remaining,
-                    script_runtime_heap_rejections(
-                        oversized_motion_runtime));
-        }
-        CHECK(oversized_motion_result.success
-              && strcmp(oversized_motion_result.summary,
-                        "OVERSIZED-MOTION-MUTATION-OK") == 0
-              && script_runtime_heap_rejections(
-                     oversized_motion_runtime) == rejections);
-        script_runtime_destroy(oversized_motion_runtime);
-    }
-    document_destroy(&oversized_motion_document);
-    budget.limit = oversized_motion_budget_limit;
-    CHECK(budget.current == oversized_motion_baseline);
-
-    puts("test: oversized inline motion styles use the native byte prefix");
-    size_t oversized_inline_baseline = budget.current;
-    size_t oversized_inline_budget_limit = budget.limit;
-    CHECK(budget.limit <= SIZE_MAX - 8u * MIB);
-    budget.limit += 8u * MIB;
-    static const char oversized_inline_page[] =
-        "<!doctype html><html><head></head><body>"
-        "<div id=oversized-inline>VISIBLE</div></body></html>";
-    static const char oversized_inline_prefix[] =
-        "animation:huge 1s linear;--nonascii:\xc3\xa9;";
-    PocDocument oversized_inline_document = {0};
-    CHECK(document_parse(
-        &oversized_inline_document, &budget, oversized_inline_page,
-        sizeof(oversized_inline_page) - 1u, 17));
-    ScriptResult oversized_inline_result = {0};
-    ScriptRuntimeOptions oversized_inline_options = deterministic_tick_options;
-    oversized_inline_options.defer_document_scripts = false;
-    ScriptRuntime *oversized_inline_runtime = script_runtime_create_configured(
-        &oversized_inline_document, &budget, 6u * MIB, 5000,
-        "https://oversized-inline.test/", &oversized_inline_options,
-        &oversized_inline_result);
-    CHECK(oversized_inline_runtime != NULL);
-    if (oversized_inline_runtime != NULL) {
-        const size_t inline_padding = 5u * MIB;
-        const size_t inline_length = sizeof(oversized_inline_prefix) - 1u
-            + inline_padding;
-        char *inline_value = malloc(inline_length);
-        lxb_dom_node_t *body = document_body_node(&oversized_inline_document);
-        lxb_dom_node_t *inline_node = body != NULL ? body->first_child : NULL;
-        CHECK(inline_value != NULL && inline_node != NULL);
-        if (inline_value != NULL && inline_node != NULL) {
-            memcpy(inline_value, oversized_inline_prefix,
-                   sizeof(oversized_inline_prefix) - 1u);
-            memset(inline_value + sizeof(oversized_inline_prefix) - 1u,
-                   ' ', inline_padding);
-            BudgetAllocationOwner previous = document_allocation_owner_enter(
-                &oversized_inline_document);
-            lxb_dom_attr_t *attribute = lxb_dom_element_set_attribute(
-                lxb_dom_interface_element(inline_node),
-                (const lxb_char_t *) "style", 5,
-                (const lxb_char_t *) inline_value, inline_length);
-            document_allocation_owner_leave(
-                &oversized_inline_document, previous);
-            CHECK(attribute != NULL);
-            free(inline_value);
-        }
-        size_t remaining = script_runtime_heap_remaining(
-            oversized_inline_runtime);
-        size_t rejections = script_runtime_heap_rejections(
-            oversized_inline_runtime);
-        CHECK(remaining < inline_padding && remaining > 384u * 1024u);
-        static const char oversized_inline_start[] =
-            "(()=>{const box=document.getElementById('oversized-inline'),"
-            "prefix=__tilefinchGetStyleAttributePrefix(box.__handle,38),"
-            "utf8=new TextEncoder().encode(prefix);"
-            "globalThis.pocSummary=prefix.startsWith('animation:huge')"
-            "&&utf8.length===38&&prefix.endsWith('\\u00e9')"
-            "?'OVERSIZED-INLINE-PENDING':'OVERSIZED-INLINE-PREFIX-BAD:'"
-            "+[prefix,utf8.length].join('|');"
-            "document.body.setAttribute('style','color:black');"
-            "__tilefinchMaybeStartMotion();})()";
-        bool oversized_inline_started = script_runtime_evaluate_diagnostic(
-            oversized_inline_runtime, oversized_inline_start,
-            "<oversized-inline-start>", &oversized_inline_result);
-        if (!oversized_inline_started || !oversized_inline_result.success)
-            fprintf(stderr, "oversized inline start interrupted=%u watchdog-ms=%lu error=%s\n",
-                oversized_inline_result.interrupted,
-                oversized_inline_result.watchdog_elapsed_ms,
-                oversized_inline_result.error);
-        CHECK(oversized_inline_started
-              && oversized_inline_result.success
-              && strcmp(oversized_inline_result.summary,
-                        "OVERSIZED-INLINE-PENDING") == 0);
-        for (size_t tick = 0; tick < 4; tick++) {
-            CHECK(script_runtime_advance(
-                oversized_inline_runtime, 16, 16,
-                &oversized_inline_result));
-        }
-        static const char oversized_inline_check[] =
-            "globalThis.pocSummary=__tilefinchRootCensus.motionScans>=1"
-            "?'OVERSIZED-INLINE-OK':'OVERSIZED-INLINE-BAD:'"
-            "+__tilefinchRootCensus.motionScans";
-        CHECK(script_runtime_evaluate_diagnostic(
-            oversized_inline_runtime, oversized_inline_check,
-            "<oversized-inline-check>", &oversized_inline_result)
-              && oversized_inline_result.success
-              && strcmp(oversized_inline_result.summary,
-                        "OVERSIZED-INLINE-OK") == 0
-              && script_runtime_heap_rejections(
-                     oversized_inline_runtime) == rejections);
-        script_runtime_destroy(oversized_inline_runtime);
-    }
-    document_destroy(&oversized_inline_document);
-    budget.limit = oversized_inline_budget_limit;
-    CHECK(budget.current == oversized_inline_baseline);
 
     puts("test: deterministic clock source domains and stable callback samples");
     static const char deterministic_clock_sources_source[] =

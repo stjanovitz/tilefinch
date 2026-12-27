@@ -12,6 +12,11 @@ void script_runtime_destroy(ScriptRuntime *runtime)
         runtime->document->content_security_policy_changed = NULL;
         runtime->document->content_security_policy_changed_opaque = NULL;
     }
+    if (runtime->document != NULL
+        && runtime->document->picture_blob_opaque == runtime) {
+        runtime->document->picture_blob = NULL;
+        runtime->document->picture_blob_opaque = NULL;
+    }
     js_rt_image_preloads_destroy(runtime);
 #ifndef TILEFINCH_NO_TRACE
     if (tilefinch_trace_gc()) {
@@ -75,6 +80,11 @@ void script_runtime_destroy(ScriptRuntime *runtime)
          i += SCRIPT_DYNAMIC_TASK_BLOCK)
         budget_free(runtime->bridge.budget, js_rt_dynamic_slot(&runtime->bridge, i));
     runtime->bridge.dynamic_capacity = 0;
+    budget_free(runtime->bridge.budget, runtime->bridge.script_elements);
+    runtime->bridge.script_elements = NULL;
+    runtime->bridge.script_element_count =
+        runtime->bridge.script_element_capacity = 0;
+    script_runtime_drop_frame_navigations(runtime, false);
     budget_free(runtime->bridge.budget, runtime->bridge.media_source);
 #ifdef TILEFINCH_LOCAL_PAYLOADS
     budget_free(runtime->bridge.budget, runtime->bridge.local_file);
@@ -96,12 +106,9 @@ void script_runtime_destroy(ScriptRuntime *runtime)
     js_rt_preloaded_scripts_destroy(&runtime->bridge);
     js_rt_websockets_destroy(&runtime->bridge);
     js_rt_multiplayer_destroy(&runtime->bridge);
-    for (size_t i = 0; i < runtime->bridge.async_fetch_count; i++) {
-        budget_free(runtime->bridge.budget,
-                    runtime->bridge.async_fetches[i].integrity);
-        runtime->bridge.async_fetches[i].integrity = NULL;
-    }
-    runtime->bridge.async_fetch_count = 0;
+    while (runtime->bridge.async_fetch_count)
+        js_rt_async_fetch_retire(&runtime->bridge,
+                                  runtime->bridge.async_fetch_count - 1u, NULL);
     fetch_scheduler_destroy(runtime->bridge.fetch_scheduler);
     runtime->bridge.fetch_scheduler = NULL;
     fetch_scheduler_domain_release(
@@ -204,14 +211,15 @@ void script_runtime_destroy(ScriptRuntime *runtime)
         runtime->game_audio_host_complete = JS_UNDEFINED;
         js_rt_audio_slots_release_values(runtime);
         runtime->bridge.current_script = JS_NULL;
-        for (size_t slot = 0; slot < SCRIPT_WORKER_REALM_LIMIT; slot++) {
+        for (size_t slot = 0; slot < runtime->worker_realm_capacity; slot++) {
             if (runtime->worker_realms[slot].context == NULL) continue;
             JS_FreeValue(runtime->worker_realms[slot].context,
                          runtime->worker_realms[slot].global);
             JS_FreeContext(runtime->worker_realms[slot].context);
-            runtime->worker_realms[slot].context = NULL;
-            runtime->worker_realms[slot].global = JS_UNDEFINED;
         }
+        budget_free(runtime->budget, runtime->worker_realms);
+        runtime->worker_realms = NULL;
+        runtime->worker_realm_capacity = 0;
         for (size_t slot = 0; slot < SCRIPT_FRAME_REALM_LIMIT; slot++) {
             if (runtime->frame_realms[slot].context == NULL) continue;
             JS_FreeValue(runtime->frame_realms[slot].context,
@@ -264,6 +272,7 @@ void script_runtime_destroy(ScriptRuntime *runtime)
     budget_free(budget, runtime->xhr_diagnostics);
 #endif
     budget_free(budget, runtime->image_load_states);
+    budget_free(budget, runtime->bridge.link_events);
     budget_free(budget, runtime);
 }
 

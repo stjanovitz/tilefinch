@@ -116,14 +116,15 @@ static bool runtime_timer_is_frame_callback(double kind)
         && kind <= SCRIPT_HOST_TIMER_RENDER_FIXUP;
 }
 
-/* Fetch responses this realm delivers whose results are complete. */
-static size_t runtime_responses_ready(const ScriptRuntime *runtime)
+/* Fetch responses this realm can deliver, or a next part of. */
+static size_t runtime_responses_ready(ScriptRuntime *runtime)
 {
-    const DomBridge *bridge = &runtime->bridge;
+    DomBridge *bridge = &runtime->bridge;
     size_t ready = 0;
     for (size_t i = 0; i < bridge->async_fetch_count; i++) {
         if (fetch_scheduler_request_complete(
-                bridge->fetch_scheduler, bridge->async_fetches[i].id))
+                bridge->fetch_scheduler, bridge->async_fetches[i].id)
+            || js_rt_arriving_fetch_ready(bridge, &bridge->async_fetches[i]))
             ready++;
     }
     return ready;
@@ -141,15 +142,36 @@ static double runtime_task_due_in_ms(ScriptRuntime *runtime)
         - runtime_timer_now_ms(runtime);
 }
 
-bool script_runtime_task_runnable(ScriptRuntime *runtime)
+static bool runtime_cleanup_pending(ScriptRuntime *runtime)
+{
+    return JS_IsCleanupJobPending(runtime->runtime)
+        || runtime->bridge.node_wrapper_sweep_remaining != 0;
+}
+
+bool script_runtime_poll_tasks(ScriptRuntime *runtime, ScriptTaskSchedule *schedule)
 {
     if (runtime == NULL || runtime->runtime == NULL) return false;
     if (js_rt_runtime_checkpoint_pending(runtime)
         || js_rt_dynamic_classic_continuation_pending(runtime))
         return true;
-    if (js_rt_image_preloads_pending(runtime) != 0 || runtime->image_load_pending != 0
-        || runtime_task_due_in_ms(runtime) <= 0) return true;
-    return runtime_responses_ready(runtime) != 0;
+    if (js_rt_image_preloads_pending(runtime) != 0 || runtime->image_load_pending != 0) return true;
+    double due = runtime_task_due_in_ms(runtime);
+    if (due <= 0 || runtime_responses_ready(runtime)) return true;
+    if (schedule) {
+        const double *host = runtime->host_state;
+        if (due < schedule->delay_ms) {
+            unsigned ms = (unsigned)due;
+            schedule->delay_ms = ms + (due > ms);
+        }
+        if (host[SCRIPT_HOST_STATE_TIMERS] != 0 &&
+            (runtime_timer_is_frame_callback(host[SCRIPT_HOST_STATE_EARLIEST_KIND])
+             || !(due < 1e9)))
+            schedule->poll = true;
+        if (!schedule->poll && fetch_scheduler_pending(runtime->bridge.fetch_scheduler))
+            schedule->poll = true;
+        if (runtime_cleanup_pending(runtime)) schedule->cleanup = true;
+    }
+    return false;
 }
 
 bool script_runtime_frame_clock_delay_ms(ScriptRuntime *runtime,
@@ -197,8 +219,7 @@ bool script_runtime_runnable_state(ScriptRuntime *runtime,
         state->task_due_in_us = (int64_t) (task_due_in_ms * 1000.0);
     }
     state->jobs_pending = js_rt_runtime_checkpoint_pending(runtime);
-    state->cleanup_pending = JS_IsCleanupJobPending(runtime->runtime)
-        || runtime->bridge.node_wrapper_sweep_remaining != 0;
+    state->cleanup_pending = runtime_cleanup_pending(runtime);
     state->continuation_pending =
         js_rt_dynamic_classic_continuation_pending(runtime);
     state->responses_ready = runtime_responses_ready(runtime);
@@ -881,6 +902,8 @@ static bool runtime_dispatch_image_load(ScriptRuntime *runtime, bool *dispatched
 {
     bool preload_ok = image_preload_dispatch(runtime, dispatched);
     if (!preload_ok || *dispatched) return preload_ok;
+    preload_ok = link_event_dispatch(runtime, dispatched);
+    if (!preload_ok || *dispatched) return preload_ok;
     *dispatched = false;
     for (size_t i = 0; i < runtime->image_load_state_count; i++) {
         ScriptImageLoadState *state = &runtime->image_load_states[i];
@@ -1023,7 +1046,7 @@ static bool runtime_app_task(ScriptRuntime *runtime, size_t *remaining,
     JS_FreeValue(runtime->context, fn);
     JS_FreeValue(runtime->context, args[0]);
     JS_FreeValue(runtime->context, args[1]);
-    if (*ok) *ok = js_rt_runtime_run_jobs(runtime);
+    if (*ok) *ok = js_rt_runtime_checkpoint(runtime, true);
     return true;
 }
 #endif
@@ -1071,7 +1094,7 @@ static size_t runtime_run_cleanup_tasks(ScriptRuntime *runtime, size_t limit,
             }
             js_runtime_record_author_job_exception(runtime);
         }
-        *ok = js_rt_runtime_run_jobs(runtime);
+        *ok = js_rt_runtime_checkpoint(runtime, true);
     }
     return ran_tasks;
 }
@@ -1211,6 +1234,7 @@ bool script_runtime_advance(ScriptRuntime *runtime, unsigned elapsed_ms,
        classic script must remain the only author task until it completes. */
     if (!classic_continuation
         && runtime->host_state[SCRIPT_HOST_STATE_SCROLL_PENDING] != 0
+        && !runtime->scroll_waits_for_jobs
 #ifdef TILEFINCH_LIBRARY
         && (!tf_turn || (!js_rt_runtime_checkpoint_pending(runtime)
                          && tf_turn_admit(TILEFINCH_PHASE_RUNTIME)))
@@ -1229,7 +1253,7 @@ bool script_runtime_advance(ScriptRuntime *runtime, unsigned elapsed_ms,
     if (!classic_continuation) {
         phase_started = js_rt_monotonic_time_ns();
         if (runtime->profile != NULL) runtime->profile->micro_site = 1;
-        ok = js_rt_runtime_run_jobs(runtime);
+        ok = js_rt_runtime_checkpoint(runtime, true);
         if (runtime->profile != NULL) runtime->profile->micro_site = 0;
         microtask_elapsed_ns += js_rt_monotonic_time_ns() - phase_started;
     }
@@ -1253,7 +1277,7 @@ bool script_runtime_advance(ScriptRuntime *runtime, unsigned elapsed_ms,
         runtime->viewport_resize_phase = visual ? 0u : 2u;
         ok = js_runtime_dispatch_viewport_resize(runtime, visual);
         remaining--;
-        if (ok) ok = js_rt_runtime_run_jobs(runtime);
+        if (ok) ok = js_rt_runtime_checkpoint(runtime, true);
     }
     if (ok && !classic_continuation
         && !js_rt_runtime_checkpoint_pending(runtime)
@@ -1264,7 +1288,7 @@ bool script_runtime_advance(ScriptRuntime *runtime, unsigned elapsed_ms,
                                         remaining, callback_budget)) {
         ok = runtime_dispatch_presentation_edge(runtime);
         remaining--;
-        if (ok) ok = js_rt_runtime_run_jobs(runtime);
+        if (ok) ok = js_rt_runtime_checkpoint(runtime, true);
     }
     while (ok && !classic_continuation
            && !js_rt_runtime_checkpoint_pending(runtime) && remaining != 0
@@ -1274,7 +1298,7 @@ bool script_runtime_advance(ScriptRuntime *runtime, unsigned elapsed_ms,
         ok = runtime_dispatch_game_audio_completion(runtime, &dispatched);
         if (!ok || !dispatched) break;
         remaining--;
-        ok = js_rt_runtime_run_jobs(runtime);
+        ok = js_rt_runtime_checkpoint(runtime, true);
     }
     for (unsigned delivery = 0; delivery < 2u && ok && !classic_continuation
          && !js_rt_runtime_checkpoint_pending(runtime) && remaining != 0
@@ -1285,7 +1309,7 @@ bool script_runtime_advance(ScriptRuntime *runtime, unsigned elapsed_ms,
         ok = runtime_dispatch_media_capture(runtime, &dispatched);
         if (!ok || !dispatched) break;
         remaining--;
-        ok = js_rt_runtime_run_jobs(runtime);
+        ok = js_rt_runtime_checkpoint(runtime, true);
     }
     /* Cleanup normally takes only the slots due tasks leave. A page whose
        timers or deliveries are due on every turn would then starve it, and
@@ -1331,7 +1355,7 @@ bool script_runtime_advance(ScriptRuntime *runtime, unsigned elapsed_ms,
             if (!classic_continuation) {
                 phase_started = js_rt_monotonic_time_ns();
                 if (runtime->profile != NULL) runtime->profile->micro_site = 2;
-                ok = js_rt_runtime_run_jobs(runtime);
+                ok = js_rt_runtime_checkpoint(runtime, true);
                 if (runtime->profile != NULL) runtime->profile->micro_site = 0;
                 microtask_elapsed_ns +=
                     js_rt_monotonic_time_ns() - phase_started;
@@ -1342,6 +1366,7 @@ bool script_runtime_advance(ScriptRuntime *runtime, unsigned elapsed_ms,
         if (!classic_continuation
             && (!image_task_ran || !runtime_timer_due(runtime))
             && (runtime->image_load_pending != 0
+                || runtime->bridge.link_event_count != 0
                 || js_rt_image_preloads_pending(runtime) != 0)) {
             bool dispatched = false;
             ok = runtime_dispatch_image_load(runtime, &dispatched);
@@ -1352,7 +1377,7 @@ bool script_runtime_advance(ScriptRuntime *runtime, unsigned elapsed_ms,
                 runtime->app_page_next = false;
 #endif
                 remaining--;
-                ok = js_rt_runtime_run_jobs(runtime);
+                ok = js_rt_runtime_checkpoint(runtime, true);
                 continue;
             }
         }
@@ -1399,7 +1424,7 @@ bool script_runtime_advance(ScriptRuntime *runtime, unsigned elapsed_ms,
         remaining -= timer_callbacks;
         phase_started = js_rt_monotonic_time_ns();
         if (runtime->profile != NULL) runtime->profile->micro_site = 3;
-        ok = js_rt_runtime_run_jobs(runtime);
+        ok = js_rt_runtime_checkpoint(runtime, true);
         if (runtime->profile != NULL) runtime->profile->micro_site = 0;
         microtask_elapsed_ns += js_rt_monotonic_time_ns() - phase_started;
     }

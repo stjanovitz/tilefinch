@@ -5,7 +5,8 @@
    at JS_ATOM_END and up, first in every runtime, and writes the modules
    naming them by index. These cases cover what that relies on: the pinned
    output runs from ROM (no function code in the heap) and behaves as the
-   ordinary serialization does, wide (UTF-16) atoms survive, an atom the
+   ordinary serialization does, an inner function stays in ROM until its first
+   closure, wide (UTF-16) atoms survive, an atom the
    table lacks still relocates, a runtime without the same table refuses the
    bytecode instead of misreading it, and a table cannot be pinned once the
    runtime has interned other atoms or when it repeats one. */
@@ -146,6 +147,100 @@ static const char *run(Realm *realm, const uint8_t *bytes, size_t length,
     return text;
 }
 
+static int64_t function_count(Realm *realm)
+{
+    JSMemoryUsage usage;
+    JS_ComputeMemoryUsage(realm->runtime, &usage);
+    return usage.js_func_count;
+}
+
+/* Calls globalThis.pinnedResult(argument) for a number. */
+static int call_result(Realm *realm, int argument)
+{
+    JSValue global = JS_GetGlobalObject(realm->context);
+    JSValue function = JS_GetPropertyStr(realm->context, global,
+                                         "pinnedResult");
+    JSValue parameter = JS_NewInt32(realm->context, argument);
+    JSValue value = JS_Call(realm->context, function, global, 1, &parameter);
+    int number = -1;
+    if (JS_ToInt32(realm->context, &number, value) != 0) number = -2;
+    JS_FreeValue(realm->context, value);
+    JS_FreeValue(realm->context, function);
+    JS_FreeValue(realm->context, global);
+    return number;
+}
+
+/* An inner function has no record until its first closure. */
+static int test_inner_functions_wait(Realm *writer,
+                                     const unsigned char *table,
+                                     size_t table_length)
+{
+    static const char nested[] =
+        "globalThis.pinnedResult = (entry) => { if (!entry) return 5;"
+        " class record { alphaName() { return entry; } };"
+        " const gammaHelper = () => (() => entry + new record().alphaName())();"
+        " return gammaHelper(); }";
+    JSValue function = JS_Eval(writer->context, nested, sizeof(nested) - 1u,
+                               "<nested>", JS_EVAL_TYPE_GLOBAL
+                                   | JS_EVAL_FLAG_COMPILE_ONLY);
+    CHECK(!JS_IsException(function));
+    size_t length = 0;
+    uint8_t *bytes = JS_WriteObject(writer->context, &length, function,
+                                    JS_WRITE_OBJ_BYTECODE
+                                        | JS_WRITE_OBJ_PINNED_ATOMS);
+    JS_FreeValue(writer->context, function);
+    CHECK(bytes != NULL);
+    for (int in_place = 0; in_place < 2; in_place++) {
+        Realm reader;
+        CHECK(realm_open(&reader, table, table_length, false));
+        int64_t before = function_count(&reader);
+        JSValue program_function = JS_ReadObject(
+            reader.context, bytes, length,
+            JS_READ_OBJ_BYTECODE | (in_place ? JS_READ_OBJ_ROM_DATA : 0));
+        CHECK(!JS_IsException(program_function));
+        int64_t all = function_count(&reader) - before;
+        CHECK(in_place ? all == 1 : all >= 6);
+        JSValue value = JS_EvalFunction(reader.context, program_function);
+        CHECK(!JS_IsException(value));
+        JS_FreeValue(reader.context, value);
+        CHECK(call_result(&reader, 0) == 5);
+        int64_t idle = function_count(&reader);
+        /* Refused memory for its record, the closure throws; the function
+           is still there to build the next time. */
+        for (unsigned nth = 1; nth <= 12u; nth++) {
+            JS_TestRefuseAllocation(nth);
+            int number = call_result(&reader, 21);
+            JS_TestRefuseAllocation(0);
+            CHECK(number == 42 || number == -2);
+            if (number == -2)
+                JS_FreeValue(reader.context,
+                             JS_GetException(reader.context));
+            if (in_place && nth == 1u) CHECK(number == -2);
+        }
+        CHECK(call_result(&reader, 21) == 42);
+        int64_t used = function_count(&reader);
+        CHECK(in_place ? used > idle : used == idle);
+        /* Later closures share the record. */
+        CHECK(call_result(&reader, 4) == 8);
+        JS_RunGC(reader.runtime);
+        CHECK(call_result(&reader, 5) == 10);
+        CHECK(function_count(&reader) == used);
+        realm_close(&reader);
+        CHECK(reader.budget.current == 0);
+    }
+    /* A size that runs past the end is refused. */
+    Realm reader;
+    CHECK(realm_open(&reader, table, table_length, false));
+    CHECK(JS_IsException(JS_ReadObject(
+        reader.context, bytes, length - 1u,
+        JS_READ_OBJ_BYTECODE | JS_READ_OBJ_ROM_DATA)));
+    JS_FreeValue(reader.context, JS_GetException(reader.context));
+    realm_close(&reader);
+    CHECK(reader.budget.current == 0);
+    js_free(writer->context, bytes);
+    return 0;
+}
+
 int main(void)
 {
     static const char expected[] =
@@ -222,6 +317,8 @@ int main(void)
     text = run(&reader, plain, plain_length, &copied);
     CHECK(text != NULL && strcmp(text, expected) == 0);
     realm_close(&reader);
+
+    CHECK(test_inner_functions_wait(&writer, table, table_length) == 0);
 
     js_free(writer.context, plain);
     js_free(writer.context, pinned);

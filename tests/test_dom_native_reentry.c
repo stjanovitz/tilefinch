@@ -162,17 +162,16 @@ static bool run_host_dispatch_case(const char *name, const char *setup,
    readystatechange as a plain Event) and MessageChannel delivery
    (MessageEvent). The case captured the bootstrap's interfaces as NE, NF,
    NT, NP and NM before it replaced any global, and defines finish(bad),
-   which runs once the three asynchronous families have reported. Every
-   event must be trusted, an instance of the bootstrap's interface, and
-   shaped as the browser fires it. */
+   which runs once the queued close and the three asynchronous families
+   have reported. Every event must be trusted, an instance of the
+   bootstrap's interface, and shaped as the browser fires it. */
 #define BROWSER_EVENTS_FIRE \
     "document.body.insertAdjacentHTML('beforeend','<input id=a><input id=b>" \
     "<dialog id=dl></dialog><div id=pp popover></div>');" \
     "const bad=[],want=(c,m)=>{if(!c)bad.push(m)},$=id=>" \
     "document.getElementById(id),a=$('a'),b=$('b'),dl=$('dl'),pp=$('pp');" \
     "const is=(e,I)=>e.isTrusted===true&&e instanceof I&&e instanceof NE," \
-    "rt=e=>e.relatedTarget===document.body?'body':" \
-    "e.relatedTarget?e.relatedTarget.id:String(e.relatedTarget);" \
+    "rt=e=>e.relatedTarget?e.relatedTarget.id:String(e.relatedTarget);" \
     "const focus=[],focusLog=e=>focus.push([e.type,e.target.id,rt(e)," \
     "e.bubbles,e.cancelable,is(e,NF)].join(':'));" \
     "for(const t of['focus','blur','focusin','focusout'])" \
@@ -188,17 +187,21 @@ static bool run_host_dispatch_case(const char *name, const char *setup,
     "try{a.focus();b.focus();b.blur();dl.show();dl.requestClose();" \
     "pp.showPopover();pp.hidePopover()}" \
     "catch(error){bad.push('sync threw '+error)}" \
-    "want(focus.join()==='focus:a:body:false:false:true," \
-    "focusin:a:body:true:false:true,blur:a:b:false:false:true," \
+    "want(focus.join()==='focus:a:null:false:false:true," \
+    "focusin:a:null:true:false:true,blur:a:b:false:false:true," \
     "focusout:a:b:true:false:true,focus:b:a:false:false:true," \
-    "focusin:b:a:true:false:true,blur:b:body:false:false:true," \
-    "focusout:b:body:true:false:true','focus '+focus);" \
-    "want(plain.join()==='cancel:false:true:true,close:false:false:true'," \
-    "'dialog '+plain);" \
+    "focusin:b:a:true:false:true,blur:b:null:false:false:true," \
+    "focusout:b:null:true:false:true','focus '+focus);" \
+    "want(plain.join()==='cancel:false:true:true','dialog '+plain);" \
     "want(toggles.join()==='beforetoggle:closed:open:false:true:true," \
-    "toggle:closed:open:false:false:true,beforetoggle:open:closed:false:" \
-    "false:true,toggle:open:closed:false:false:true','popover '+toggles);" \
-    "let pending=3;const settle=()=>{if(--pending===0)finish(bad)};" \
+    "beforetoggle:open:closed:false:false:true','popover '+toggles);" \
+    "let pending=5;const settle=()=>{if(--pending===0)finish(bad)};" \
+    "pp.addEventListener('toggle',()=>{want(toggles[2]===" \
+    "'toggle:closed:closed:false:false:true','queued toggle '+toggles);" \
+    "settle()});" \
+    "dl.addEventListener('close',()=>{want(plain.join()===" \
+    "'cancel:false:true:true,close:false:false:true','queued close '+plain);" \
+    "settle()});" \
     "const progress=(e)=>[e.type,e.lengthComputable,e.loaded,e.total," \
     "e.bubbles,e.cancelable,is(e,NP)].join(':');" \
     "const reader=new FileReader,read=[];" \
@@ -326,7 +329,9 @@ static const struct {
      "want(fonts instanceof FontFaceSet,'document.fonts');"
      "genuineTarget(fonts,'document.fonts');"
      "pending++;fonts.ready.then(f=>{want(f===fonts,'fonts.ready');settle()},"
-     "error=>{bad.push('fonts.ready '+error);settle()});"},
+     "error=>{bad.push('fonts.ready '+error);settle()});"
+     /* The page's own faces are complete once it is parsed. */
+     "document.dispatchEvent(new NE('DOMContentLoaded'));"},
     {"media-capture",
      "for(const C of[MediaStream,MediaStreamTrack,MediaDevices])"
      "parent(C,NET);parent(MediaStreamTrackEvent,NE);"
@@ -773,7 +778,8 @@ static const struct {
      "const f=()=>{bad.push('page hook ran')},names=["
      "'CanvasAttributeChanged','CanvasConnected','CanvasDimension',"
      "'CanvasReadbackState','FlushCanvasSurfaces','SetCanvasDimension',"
-     "'BeginMotionObservation','MotionRecheck','MotionTreeChanged',"
+     "'MotionRecheck',"
+     "'TransitionSettled',"
      "'TransitionsDirty','WatchTransitions','CreateWebGLContext',"
      "'FlushWebGLSurfaces','WebGLConnected','WebGLReadback','WebGLResize',"
      "'AbortIndexedDBForWorker','CloneWasmModule','WebGLInterfaces',"
@@ -788,7 +794,7 @@ static const struct {
      "document.createElement('canvas').getContext('2d');"
      "document.body.appendChild(document.createElement('div'))"
      ".addEventListener('transitionend',()=>{});"
-     "for(let i=0;i<11;i++){const n='__tilefinch'+names[i],"
+     "for(let i=0;i<10;i++){const n='__tilefinch'+names[i],"
      "v=globalThis[n];want(typeof v==='function'&&v!==f,n+' not set');"
      "try{globalThis[n]=f}catch(_){}want(globalThis[n]===v,n+' replaced')}"
      "document.body.appendChild(document.createElement('canvas'));"},
@@ -801,7 +807,8 @@ static const struct {
      "const f=()=>{bad.push('page hook ran')},names=["
      "'CanvasAttributeChanged','CanvasConnected','CanvasDimension',"
      "'CanvasReadbackState','FlushCanvasSurfaces','SetCanvasDimension',"
-     "'BeginMotionObservation','MotionRecheck','MotionTreeChanged',"
+     "'MotionRecheck',"
+     "'TransitionSettled',"
      "'TransitionsDirty','WatchTransitions','CreateWebGLContext',"
      "'FlushWebGLSurfaces','WebGLConnected','WebGLReadback','WebGLResize',"
      "'AbortIndexedDBForWorker','CloneWasmModule','WebGLInterfaces',"
@@ -1013,6 +1020,9 @@ static const struct {
     {"validation",
      "const i=document.createElement('input');i.required=true;"
      "want(!i.validity.valid&&i.validationMessage.length>0,'validity');"},
+    {"frame-content",
+     "const f=document.createElement('iframe');document.body.appendChild(f);"
+     "want(f.contentWindow.location.href==='about:blank','frame location');"},
     {"detached-documents",
      "const x=document.implementation.createDocument(null,'r');"
      "want(x.documentElement.localName==='r','createDocument');"},
@@ -1058,9 +1068,6 @@ static bool run_cases(void)
         "'attributes');"
         "const id=call('identity',()=>__tilefinchNodeIdentity(d,[],true));"
         "soft(own(id,0)&&id[0]==='SPAN'&&id[1]===1&&own(id,4),'identity');"
-        "const prefix=call('textPrefix',()=>__tilefinchGetTextPrefix(d,64,8));"
-        "soft(own(prefix,'text')&&prefix.text==='t'&&own(prefix,'nodes'),"
-        "'text prefix');"
         "const box=call('geometry',()=>__tilefinchGeometry(d));"
         "soft(own(box,'x')&&own(box,'width')&&own(box,'scrollTop'),'geometry');"
         "const names=call('styleSupport',()=>__tilefinchComputedStyleSupport());"
@@ -1736,7 +1743,8 @@ static bool run_cases(void)
         "listen=['addListener','removeListener','dispatch','defineProperty',"
         "'apply','promiseThen','promiseReject','abortController',"
         "'controllerSignal','signalReason','claimHooks',"
-        "'getOwnPropertyDescriptor','ownKeys','construct','freeze','push'];"
+        "'getOwnPropertyDescriptor','ownKeys','construct','freeze','push',"
+        "'setFontRules'];"
         "for(const key of['Event','EventTarget','Navigator','Document',"
         "'XMLHttpRequest','console',...listen])"
         "check(keys.includes(key),'keys '+keys);"
@@ -1855,6 +1863,52 @@ static bool run_cases(void)
         "'tag lost: '+__tilefinchNodeOwner(d));"
         "globalThis.pocSummary='OK'})()");
     case_handle_slots = 0;
+    /* Review 12-24: AncestorHandles and CssFontFaces must use define_index
+       (never invoke Array.prototype[0] setter) and survive coercion; lazy
+       CSSOM/element installers must survive Object.prototype pollution;
+       cssom-values custom-property fast path must ignore quoted strings;
+       named element ids must not leak out of shadow roots. */
+    ok &= run_case("review-12-24-reentry-and-hardening",
+        "(()=>{" REENTRY_BODY
+        "const st=document.createElement('style');"
+        "st.textContent='@font-face{font-family:F;src:url(a.woff2)}';"
+        "document.head.appendChild(st);"
+        "const p=__tilefinchQuery('#p'),d=__tilefinchQuery('#d');"
+        "let fired=0;"
+        "Object.defineProperty(Array.prototype,0,{configurable:true,"
+        "get(){return undefined},set(v){fired++;"
+        "Object.defineProperty(this,0,{value:v,writable:true,"
+        "configurable:true,enumerable:true});"
+        "__tilefinchSetText(p,'')}});"
+        "let n,faces;"
+        "try{n=__tilefinchAncestorHandles(d,[]);"
+        "faces=__tilefinchCssFontFaces({toString(){st.textContent='';"
+        "getComputedStyle(document.body).color;return 'F'}},400)}"
+        "finally{delete Array.prototype[0]}"
+        "check(fired===0,'Array.prototype[0] setter ran: '+fired);"
+        "check(typeof n==='number'&&n>0&&Array.isArray(faces),'results');"
+        "Object.prototype.extraHelper=1;"
+        "Object.defineProperty(Object.prototype,'writable',"
+        "{configurable:true,value:true});"
+        "try{const tbl=document.createElement('table');"
+        "check(tbl.rows.length===0,'table');"
+        "const s2=document.createElement('style');"
+        "s2.textContent='p{content:\"; --a: 1\";}';"
+        "document.head.appendChild(s2);"
+        "const r=s2.sheet.cssRules[0];"
+        "r.style.setProperty('--a','2');"
+        "check(r.style.getPropertyValue('--a').trim()==='2'"
+        "&&r.style.content.includes('--a: 1'),'quoted custom prop: '+r.style.cssText);"
+        "}finally{delete Object.prototype.extraHelper;"
+        "delete Object.prototype.writable}"
+        "const host=document.createElement('div');"
+        "document.body.appendChild(host);"
+        "const sr=host.attachShadow({mode:'open'});"
+        "sr.innerHTML='<div id=shadowOnly><form name=shadowForm></form></div>';"
+        "const ids=__tilefinchNamedElementIds();"
+        "check(!ids.includes('shadowOnly')&&!ids.includes('\\x01shadowForm'),"
+        "'shadow id leaked: '+ids);"
+        "globalThis.pocSummary='OK'})()");
     return ok;
 }
 

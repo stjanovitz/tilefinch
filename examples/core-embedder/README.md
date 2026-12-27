@@ -48,8 +48,9 @@ validation.
 ## Canvas 2D limits
 
 By default authored Canvas 2D drawing buffers are scaled to fit 480×272
-and 512 KiB of RGBA pixels. At most 1 MiB of published canvas snapshots is
-retained in a document's image table. To use larger Canvas 2D buffers,
+and 512 KiB of RGBA pixels; scripts still see the size they asked for.
+Published canvas snapshots above 1 MiB are kept in a document's image table
+only while the page has memory to spare. To use larger Canvas 2D buffers,
 configure `BrowserConfig.canvas_2d` before creating the engine. This setting
 does not change framebuffer or CSS viewport dimensions:
 
@@ -67,8 +68,8 @@ This allows one full-size published snapshot. Each dimension may be at most
 published surfaces. These settings grant no memory up front: the existing
 script heap and page Budget can still refuse an allocation. WebGL retains
 its per-surface drawing limits and shares the configured publication allowance.
-The document may retain four snapshots, or sixteen when the publication
-allowance is at least 8 MiB. Both the count and the byte ceiling apply.
+Past the default allowance, further snapshots are admitted only while the
+page Budget keeps a reserve for the rest of the page.
 Desktop profiles with at least 128 MiB allow a 1024×1024 canvas and
 8 MiB of published surfaces, so rotated layers can extend beyond the
 800×480 viewport. Raising the per-surface allowance above 512 KiB also

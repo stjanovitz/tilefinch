@@ -1044,12 +1044,14 @@ bool media_psp_backend_create_sources(
     const MediaSampleSource *audio_source,
     MediaBackend *backend, char *error, size_t error_size);
 /* Optional 240p software H.264 backend. The caller owns the loaded component
-   and must keep its API table alive until backend destruction. */
+   and must keep its API table alive until backend destruction. The caller
+   initializes working to zero per attempt; video sizing supplies its budget
+   estimate even if the subsequent allocation fails. */
 bool media_psp_swdec_backend_create_split(
     Budget *budget, const MediaMp4Demux *video_demux,
     const MediaMp4Demux *audio_demux,
     const TilefinchSwdecComponentApi *component,
-    MediaBackend *backend, char *error, size_t error_size);
+    MediaBackend *backend, size_t *working, char *error, size_t error_size);
 /* Streaming-container form. It feeds decoder-ready packets through the same
    backend, playback clock, and presenter as MP4 rather than growing a second
    player. */
@@ -1057,11 +1059,7 @@ bool media_psp_swdec_backend_create_sources(
     Budget *budget, const MediaSampleSource *video_source,
     const MediaSampleSource *audio_source,
     const TilefinchSwdecComponentApi *component,
-    MediaBackend *backend, char *error, size_t error_size);
-/* The Budget bytes the last video create above asked for at open, 0 when
-   it failed before sizing them. A caller refused for room uses it as the
-   amount to make before trying again. */
-size_t media_psp_swdec_backend_last_working_set(void);
+    MediaBackend *backend, size_t *working, char *error, size_t error_size);
 /* AAC-only form used after software decode has taken ownership of the Media
    Engine. It deliberately allocates no H.264 state or RGB surfaces. */
 bool media_psp_swdec_backend_create_audio(

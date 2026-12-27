@@ -135,7 +135,12 @@ static bool test_inline_discovery_and_canonicalization(void)
     StylesheetWebFontStats stats = {0};
     CHECK(stylesheet_web_font_stats(&sheet, &stats));
     CHECK(stats.declarations_discovered == 2);
+#ifdef TILEFINCH_TEST_WOFF2
+    /* The regular face's third file waits for the first two to fail. */
+    CHECK(stats.sources_selected == 4);
+#else
     CHECK(stats.sources_selected == 3);
+#endif
     CHECK(stats.unsupported_sources == 0);
     CHECK(stats.duplicate_sources == 0);
     CHECK(stats.skipped_family_limit == 0);
@@ -337,32 +342,69 @@ static bool test_generated_icon_font_family(void)
     return true;
 }
 
-static bool test_total_font_source_bound(void)
+/* A page may declare any number of families, weights and sources: a face
+   gets one of the slots when text asks for it, and one that was not used
+   makes room. */
+static bool test_font_faces_on_demand(void)
 {
-    char html[16384];
+    enum { FAMILIES = TILEFINCH_WEB_FONT_FAMILY_LIMIT * 2u + 3u };
+    char html[24576];
     size_t used = (size_t)snprintf(html, sizeof(html), "<!doctype html><style>");
-    static const unsigned weights[] = {400,700,300,800,500,900};
-    for (unsigned family = 0; family < TILEFINCH_WEB_FONT_FAMILY_LIMIT; family++)
+    static const unsigned weights[] = {400,700,300,800,500,900,200};
+    for (unsigned family = 0; family < FAMILIES; family++)
         for (size_t w = 0; w < sizeof(weights)/sizeof(weights[0]); w++) {
             int added = snprintf(html + used, sizeof(html) - used,
-                "@font-face{font-family:F%u;font-weight:%u;"
-                "src:url(f%u-%u.woff),url(f%u-%u.ttf)}",
-                family, weights[w], family, weights[w], family, weights[w]);
+                "@font-face{font-family:F%u;font-weight:%u;src:url(a.woff),"
+                "url(b.ttf),url(f%u-%u.woff)}",
+                family, weights[w], family, weights[w]);
             CHECK(added > 0 && (size_t)added < sizeof(html) - used);
             used += (size_t)added;
         }
-    CHECK(sizeof(html) - used > 30);
-    used += (size_t)snprintf(html + used, sizeof(html) - used, "</style><p>bounded fonts</p>");
+    CHECK(sizeof(html) - used > 40);
+    used += (size_t)snprintf(html + used, sizeof(html) - used,
+        "p{font-family:F0}</style><p>on demand</p>");
     Budget budget; budget_init(&budget, 8u*MIB);
     CHECK(budget_install_lexbor(&budget));
     PocDocument document = {0}; Stylesheet sheet = {0};
     CHECK(document_parse(&document, &budget, html, used, 11)
           && stylesheet_build(&sheet, &budget, &document, 480));
-    CHECK(stylesheet_web_font_source_count(&sheet) == STYLE_WEB_FONT_TOTAL_SOURCE_LIMIT);
     StylesheetWebFontStats stats = {0};
-    CHECK(stylesheet_web_font_stats(&sheet, &stats)
-          && stats.sources_selected == STYLE_WEB_FONT_TOTAL_SOURCE_LIMIT
-          && stats.skipped_source_limit > 0);
+    CHECK(stylesheet_web_font_stats(&sheet, &stats));
+    CHECK(stats.sources_selected
+              == FAMILIES * 3u * sizeof(weights) / sizeof(weights[0])
+          && stylesheet_web_font_source_count(&sheet) != 0
+          && stylesheet_web_font_source_count(&sheet)
+              <= STYLE_WEB_FONT_TOTAL_SOURCE_LIMIT);
+    /* The last family declared, and its weight past the slots of one. */
+    char name[16];
+    snprintf(name, sizeof(name), "f%u", (unsigned)FAMILIES - 1u);
+    unsigned slot = UINT_MAX;
+    CHECK(stylesheet_web_font_family_slot(&sheet, name, &slot)
+          && slot < TILEFINCH_WEB_FONT_FAMILY_LIMIT);
+    CHECK(strcasecmp(stylesheet_web_font_family(&sheet, slot), name) == 0);
+    stylesheet_web_font_want_weight(&sheet, slot, 200, 0);
+    char wanted[32];
+    snprintf(wanted, sizeof(wanted), "f%u-200.woff", (unsigned)FAMILIES - 1u);
+    StylesheetWebFontSource source;
+    size_t at = 0;
+    while (stylesheet_web_font_source(&sheet, at, &source)
+           && (source.family_slot != slot || source.weight != 200u)) at++;
+    CHECK(strcmp(source.reference, "a.woff") == 0);
+    /* Its third source follows the two that failed. */
+    CHECK(!stylesheet_web_font_refill(&sheet));
+    stylesheet_web_font_set_tried(&sheet, at, true);
+    stylesheet_web_font_set_tried(&sheet, at + 1u, true);
+    CHECK(stylesheet_web_font_refill(&sheet)
+          && stylesheet_web_font_source(&sheet, at, &source)
+          && strcmp(source.reference, wanted) == 0 && !source.tried);
+    /* As many families as there are slots can be in use at once. */
+    unsigned held = 0;
+    for (unsigned family = 0; family < FAMILIES; family++) {
+        snprintf(name, sizeof(name), "F%u", family);
+        unsigned other = UINT_MAX;
+        held += stylesheet_web_font_family_slot(&sheet, name, &other);
+    }
+    CHECK(held == TILEFINCH_WEB_FONT_FAMILY_LIMIT);
     stylesheet_destroy(&sheet); document_destroy(&document);
     CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
     return true;
@@ -1365,6 +1407,20 @@ static bool test_external_font_publication(bool refuse, bool smart,
           && navigation.performance.background_fonts_loaded == 1u
           && navigation.performance.background_font_failures == (refuse ? 1u : 0u)
           && navigation.performance.background_font_relayouts == (refuse ? 0u : 1u));
+    if (refuse) {
+        /* The page keeps drawing the face its widths belong to until a
+           layout has measured the new one. */
+        const WebFontSet *fonts = stylesheet_web_font_set(&navigation.page.stylesheet);
+        CHECK(web_font_set_holds_faces(fonts) && fonts->families[0].faces[0].loaded
+              && font_family_face_slot_at_weight(&fonts->families[0], 400, true)
+                     == SIZE_MAX);
+        CHECK(navigation_relayout(&navigation));
+        fonts = stylesheet_web_font_set(&navigation.page.stylesheet);
+        metric_box = layout_box_for_node(&navigation.page.layout, metric);
+        CHECK(!web_font_set_holds_faces(fonts)
+              && font_family_face_slot_at_weight(&fonts->families[0], 400, true) == 0
+              && metric_box != NULL && metric_box->width != old_width);
+    }
     if (!refuse) {
         metric_box = layout_box_for_node(&navigation.page.layout, metric);
         CHECK(after.style_hits > before.style_hits && metric_box != NULL
@@ -2740,7 +2796,7 @@ int main(int argc, char **argv)
         || !test_discard_unconsumed_font_tables()
         || !test_opentype_pair_kerning()
         || !test_local_font_alias()
-        || !test_total_font_source_bound()
+        || !test_font_faces_on_demand()
         || !test_distinct_font_weights()
         || !test_bounded_font_loader()
         || !test_async_font_loader_is_fallback_first()

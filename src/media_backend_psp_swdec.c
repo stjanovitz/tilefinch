@@ -456,9 +456,6 @@ static void swdec_hold_output(SwdecHoldPic *picture,
 #endif
 
 static bool swdec_quarantined;
-/* What the last video open asked the Budget for (see
-   media_psp_swdec_backend_last_working_set). */
-static size_t swdec_last_working_set_bytes;
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
 /* validation_swdec_audio_scan, published at boot before any video opens. */
 static bool swdec_audio_scan_enabled;
@@ -3628,17 +3625,64 @@ static void swdec_destroy(void *opaque)
     budget_free(backend->budget, backend);
 }
 
+#include "swdec/swdec_audio_start.inc"
+
+static PspSwdecBackend *swdec_new_backend(
+    Budget *budget, const TilefinchSwdecComponentApi *component)
+{
+    PspSwdecBackend *backend = budget_calloc_category(
+        budget, BUDGET_CATEGORY_NAVIGATION, 1, sizeof(*backend));
+    if (backend == NULL) return NULL;
+    backend->budget = budget;
+    backend->api = component;
+    backend->worker_event = -1;
+    backend->ready_event = -1;
+    backend->worker_thread = -1;
+    backend->audio_thread = -1;
+    atomic_init(&backend->audio_channel, -1);
+    backend->last_claimed_slot = -1;
+    backend->speed = -1;
+    backend->epoch = 1;
+    memset(backend->au_slots, 0, sizeof(backend->au_slots));
+    for (unsigned i = 0; i < SWDEC_RING_SLOTS; i++) {
+        atomic_init(&backend->slots[i].state, SWDEC_SLOT_FREE);
+        atomic_init(&backend->slots[i].readers, 0u);
+        atomic_init(&backend->slots[i].retire_when_unborrowed, false);
+    }
+    swdec_job_ring_init(&backend->ring, 1u);
+    swdec_published_init(&backend->dispatch_clock_us, 0);
+    atomic_init(&backend->stop, false);
+    atomic_init(&backend->playing, false);
+    atomic_init(&backend->buffering, false);
+    atomic_init(&backend->audio_input_ended, false);
+    atomic_init(&backend->audio_failed, false);
+    atomic_init(&backend->audio_origin_ready, false);
+    atomic_init(&backend->ready_count, 0u);
+    atomic_init(&backend->displayed_count, 0u);
+    atomic_init(&backend->audio_submitted, 0u);
+    atomic_init(&backend->audio_output, 0u);
+    atomic_init(&backend->audio_epoch, 1u);
+    swdec_published_init(&backend->audio_cursor_us, 0);
+    swdec_audio_clock_init(&backend->audio_dac_clock);
+    swdec_published_init(&backend->audio_origin_us, 0);
+    swdec_published_init(&backend->shown_end_us, 0);
+    swdec_audio_fence_init(&backend->audio_fence);
+    swdec_reset_gate_init(&backend->reset_gate, SWDEC_RESET_DEADLINE_US);
+    atomic_init(&backend->worker_error, 0);
+    atomic_init(&backend->worker_wait_error, 0);
+    return backend;
+}
+
 bool media_psp_swdec_backend_create_sources(
     Budget *budget, const MediaSampleSource *video_source,
     const MediaSampleSource *audio_source,
     const TilefinchSwdecComponentApi *component,
-    MediaBackend *backend_out, char *error, size_t error_size)
+    MediaBackend *backend_out, size_t *working, char *error, size_t error_size)
 {
     if (error != NULL && error_size != 0) error[0] = '\0';
-    swdec_last_working_set_bytes = 0;
     if (budget == NULL || video_source == NULL || video_source->ops == NULL
         || component == NULL
-        || backend_out == NULL || swdec_quarantined) {
+        || backend_out == NULL || working == NULL || swdec_quarantined) {
         swdec_error(error, error_size, "software decoder unavailable");
         return false;
     }
@@ -3717,19 +3761,11 @@ bool media_psp_swdec_backend_create_sources(
         &declared_frames);
     int arena_refs = swdec_arena_refs(
         declared == MEDIA_H264_SPS_FRAMES_KNOWN, declared_frames);
-    PspSwdecBackend *backend = budget_calloc_category(
-        budget, BUDGET_CATEGORY_NAVIGATION, 1, sizeof(*backend));
+    PspSwdecBackend *backend = swdec_new_backend(budget, component);
     if (backend == NULL) {
         swdec_error(error, error_size, "swdec state exceeds budget");
         return false;
     }
-    backend->budget = budget;
-    backend->api = component;
-    backend->worker_event = -1;
-    backend->ready_event = -1;
-    backend->worker_thread = -1;
-    backend->audio_thread = -1;
-    atomic_init(&backend->audio_channel, -1);
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
     memset(&swdec_holds, 0, sizeof(swdec_holds));
     swdec_hold_last_take_us = swdec_hold_take_gap_us = 0;
@@ -3737,7 +3773,6 @@ bool media_psp_swdec_backend_create_sources(
     swdec_hold_repeat_us = 0;
     backend->trace_browser_thread = sceKernelGetThreadId();
 #endif
-    backend->last_claimed_slot = -1;
     backend->width = width;
     backend->height = height;
     backend->rgb_stride = (width + 15u) & ~15u;
@@ -3745,35 +3780,6 @@ bool media_psp_swdec_backend_create_sources(
     backend->arena_refs = arena_refs;
     backend->csc_prebind = media_h264_config_reorder_free(
         video.codec_config, video.codec_config_length, annex_b);
-    backend->speed = -1;
-    backend->epoch = 1;
-    memset(backend->au_slots, 0, sizeof(backend->au_slots));
-    for (unsigned i = 0; i < SWDEC_RING_SLOTS; i++) {
-        atomic_init(&backend->slots[i].state, SWDEC_SLOT_FREE);
-        atomic_init(&backend->slots[i].readers, 0u);
-        atomic_init(&backend->slots[i].retire_when_unborrowed, false);
-    }
-    swdec_job_ring_init(&backend->ring, 1u);
-    swdec_published_init(&backend->dispatch_clock_us, 0);
-    atomic_init(&backend->stop, false);
-    atomic_init(&backend->playing, false);
-    atomic_init(&backend->buffering, false);
-    atomic_init(&backend->audio_input_ended, false);
-    atomic_init(&backend->audio_failed, false);
-    atomic_init(&backend->audio_origin_ready, false);
-    atomic_init(&backend->ready_count, 0u);
-    atomic_init(&backend->displayed_count, 0u);
-    atomic_init(&backend->audio_submitted, 0u);
-    atomic_init(&backend->audio_output, 0u);
-    atomic_init(&backend->audio_epoch, 1u);
-    swdec_published_init(&backend->audio_cursor_us, 0);
-    swdec_audio_clock_init(&backend->audio_dac_clock);
-    swdec_published_init(&backend->audio_origin_us, 0);
-    swdec_published_init(&backend->shown_end_us, 0);
-    swdec_audio_fence_init(&backend->audio_fence);
-    swdec_reset_gate_init(&backend->reset_gate, SWDEC_RESET_DEADLINE_US);
-    atomic_init(&backend->worker_error, 0);
-    atomic_init(&backend->worker_wait_error, 0);
 
     backend->decoder_arena_bytes = component->arena_bytes(
         (int) width, (int) height, arena_refs);
@@ -3794,7 +3800,7 @@ bool media_psp_swdec_backend_create_sources(
                       audio.largest_sample, audio.channels) + 7u)
                 * SWDEC_AUDIO_PACKET_SLOTS
             : 0u;
-        swdec_last_working_set_bytes = sizeof(*backend) + parameter_capacity
+        *working = sizeof(*backend) + parameter_capacity
             + backend->decoder_arena_bytes + backend->rgb_ring_bytes
             + video.largest_sample + parameter_capacity + queue_bytes
             + audio_bytes + SWDEC_WORKER_STACK_BYTES + SWDEC_AUDIO_STACK_BYTES;
@@ -3807,7 +3813,7 @@ bool media_psp_swdec_backend_create_sources(
                    (int) declared, arena_refs,
                    (unsigned) backend->decoder_arena_bytes,
                    (unsigned) backend->rgb_ring_bytes,
-                   (unsigned) swdec_last_working_set_bytes,
+                   (unsigned) *working,
                    (unsigned) budget_remaining(budget));
 #endif
     /* Largest contiguous block first. The decoder arena (about 3 MB) goes
@@ -3875,8 +3881,7 @@ bool media_psp_swdec_backend_create_sources(
                video.largest_sample, annex_b ? 0u : backend->nal_length_size,
                parameter_capacity, &packet_capacity)) {
         swdec_error(error, error_size, "swdec packet bound overflow");
-        swdec_destroy(backend);
-        return false;
+        goto fail;
     }
     if (refused == NULL) {
         backend->jobs[0].packet = budget_malloc_category(
@@ -3960,8 +3965,7 @@ bool media_psp_swdec_backend_create_sources(
 #endif
     if (refused != NULL) {
         swdec_error(error, error_size, "swdec working set exceeds budget");
-        swdec_destroy(backend);
-        return false;
+        goto fail;
     }
     /* Optional: a second packet buffer lets the worker start the next unit
        the moment it finishes one. It is taken only from clear headroom, never
@@ -3995,16 +3999,14 @@ bool media_psp_swdec_backend_create_sources(
     }
     if (!parameter_sets_ok) {
         swdec_error(error, error_size, "invalid AVC decoder configuration");
-        swdec_destroy(backend);
-        return false;
+        goto fail;
     }
     backend->decoder = component->open(
         backend->decoder_arena, backend->decoder_arena_bytes,
         (int) width, (int) height, arena_refs);
     if (backend->decoder == NULL) {
         swdec_error(error, error_size, "software H.264 decoder open failed");
-        swdec_destroy(backend);
-        return false;
+        goto fail;
     }
     if (have_audio) {
         bool adts = audio.packet_format == MEDIA_PACKET_FORMAT_AAC_ADTS;
@@ -4024,8 +4026,7 @@ bool media_psp_swdec_backend_create_sources(
             || backend->audio_info.sample_rate == 0
             || audio.largest_sample > 16384u) {
             swdec_error(error, error_size, "swdec AAC stream unsupported");
-            swdec_destroy(backend);
-            return false;
+            goto fail;
         }
         if (backend->audio_info.samples_per_frame != 1024u) {
             /* The PCM ring, the output blocks and the cursor all count
@@ -4035,22 +4036,11 @@ bool media_psp_swdec_backend_create_sources(
                         "software decoder plays 1024-sample AAC frames only "
                         "(this stream uses %u)",
                         (unsigned) backend->audio_info.samples_per_frame);
-            swdec_destroy(backend);
-            return false;
+            goto fail;
         }
-        if (backend->audio_packets == NULL) {
-            backend->audio_packet_stride = swdec_cache_extent(
-                swdec_aac_sample_bound(audio.largest_sample, audio.channels)
-                + (adts ? 0u : 7u));
-            (void) swdec_take_audio_packets(backend, budget);
-        }
-        component->bind_aux_arena(
-            backend->aux_arena, backend->aux_arena_bytes);
-        backend->audio_arena_bound = true;
-        if (backend->audio_packets == NULL || component->audio_setup() != 0) {
+        if (!swdec_setup_audio(backend)) {
             swdec_error(error, error_size, "swdec AAC setup failed");
-            swdec_destroy(backend);
-            return false;
+            goto fail;
         }
         backend->have_audio = true;
         backend->stats.audio_sample_rate = backend->audio_info.sample_rate;
@@ -4068,27 +4058,12 @@ bool media_psp_swdec_backend_create_sources(
         || sceKernelStartThread(
                backend->worker_thread, sizeof(backend), &backend) < 0) {
         swdec_error(error, error_size, "swdec worker start failed");
-        swdec_destroy(backend);
-        return false;
+        goto fail;
     }
     backend->worker_started = true;
-    if (backend->have_audio) {
-        backend->audio_thread = sceKernelCreateThread(
-            "TilefinchSwdecAudio", swdec_audio_main,
-            TILEFINCH_PSP_THREAD_PRIORITY_AUDIO,
-            SWDEC_AUDIO_STACK_BYTES, PSP_THREAD_ATTR_USER, NULL);
-        /* Present before it can run: it outranks this thread. */
-        swdec_audio_fence_set_thread(
-            &backend->audio_fence, backend->audio_thread >= 0);
-        if (backend->audio_thread < 0
-            || sceKernelStartThread(
-                   backend->audio_thread, sizeof(backend), &backend) < 0) {
-            swdec_audio_fence_set_thread(&backend->audio_fence, false);
-            swdec_error(error, error_size, "swdec audio worker start failed");
-            swdec_destroy(backend);
-            return false;
-        }
-        backend->audio_started = true;
+    if (backend->have_audio && !swdec_start_audio_worker(backend)) {
+        swdec_error(error, error_size, "swdec audio worker start failed");
+        goto fail;
     }
     backend->stats.external_bytes =
         SWDEC_WORKER_STACK_BYTES + SWDEC_AUDIO_STACK_BYTES;
@@ -4118,18 +4093,17 @@ bool media_psp_swdec_backend_create_sources(
         .release_video_slot = swdec_release_slot
     };
     return true;
-}
 
-size_t media_psp_swdec_backend_last_working_set(void)
-{
-    return swdec_last_working_set_bytes;
+fail:
+    swdec_destroy(backend);
+    return false;
 }
 
 bool media_psp_swdec_backend_create_split(
     Budget *budget, const MediaMp4Demux *video_demux,
     const MediaMp4Demux *audio_demux,
     const TilefinchSwdecComponentApi *component,
-    MediaBackend *backend_out, char *error, size_t error_size)
+    MediaBackend *backend_out, size_t *working, char *error, size_t error_size)
 {
     MediaSampleSource video = {0}, audio = {0};
     if (!media_sample_source_from_mp4(
@@ -4142,7 +4116,7 @@ bool media_psp_swdec_backend_create_split(
     }
     return media_psp_swdec_backend_create_sources(
         budget, &video, audio_pointer, component,
-        backend_out, error, error_size);
+        backend_out, working, error, error_size);
 }
 
 bool media_psp_swdec_backend_create_audio(
@@ -4184,22 +4158,11 @@ bool media_psp_swdec_backend_create_audio(
                     (unsigned) audio_info.samples_per_frame);
         return false;
     }
-    PspSwdecBackend *backend = budget_calloc_category(
-        budget, BUDGET_CATEGORY_NAVIGATION, 1, sizeof(*backend));
+    PspSwdecBackend *backend = swdec_new_backend(budget, component);
     if (backend == NULL) {
         swdec_error(error, error_size, "swdec audio state exceeds budget");
         return false;
     }
-    backend->budget = budget;
-    backend->api = component;
-    backend->worker_event = -1;
-    backend->ready_event = -1;
-    backend->worker_thread = -1;
-    backend->audio_thread = -1;
-    atomic_init(&backend->audio_channel, -1);
-    backend->last_claimed_slot = -1;
-    backend->speed = -1;
-    backend->epoch = 1;
     backend->have_audio = true;
     backend->audio_info = audio_info;
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
@@ -4207,33 +4170,6 @@ bool media_psp_swdec_backend_create_audio(
 #endif
     backend->audio_packet_stride = swdec_cache_extent(
         swdec_aac_sample_bound(audio.largest_sample, audio.channels) + 7u);
-    memset(backend->au_slots, 0, sizeof(backend->au_slots));
-    for (unsigned i = 0; i < SWDEC_RING_SLOTS; i++) {
-        atomic_init(&backend->slots[i].state, SWDEC_SLOT_FREE);
-        atomic_init(&backend->slots[i].readers, 0u);
-        atomic_init(&backend->slots[i].retire_when_unborrowed, false);
-    }
-    swdec_job_ring_init(&backend->ring, 1u);
-    swdec_published_init(&backend->dispatch_clock_us, 0);
-    atomic_init(&backend->stop, false);
-    atomic_init(&backend->playing, false);
-    atomic_init(&backend->buffering, false);
-    atomic_init(&backend->audio_input_ended, false);
-    atomic_init(&backend->audio_failed, false);
-    atomic_init(&backend->audio_origin_ready, false);
-    atomic_init(&backend->ready_count, 0u);
-    atomic_init(&backend->displayed_count, 0u);
-    atomic_init(&backend->audio_submitted, 0u);
-    atomic_init(&backend->audio_output, 0u);
-    atomic_init(&backend->audio_epoch, 1u);
-    swdec_published_init(&backend->audio_cursor_us, 0);
-    swdec_audio_clock_init(&backend->audio_dac_clock);
-    swdec_published_init(&backend->audio_origin_us, 0);
-    swdec_published_init(&backend->shown_end_us, 0);
-    swdec_audio_fence_init(&backend->audio_fence);
-    swdec_reset_gate_init(&backend->reset_gate, SWDEC_RESET_DEADLINE_US);
-    atomic_init(&backend->worker_error, 0);
-    atomic_init(&backend->worker_wait_error, 0);
 
     (void) swdec_take_aux_arena(backend, budget);
     (void) swdec_take_audio_packets(backend, budget);
@@ -4243,33 +4179,16 @@ bool media_psp_swdec_backend_create_audio(
             BUDGET_CATEGORY_RESOURCE, SWDEC_AUDIO_STACK_BYTES)) {
         swdec_error(error, error_size,
                     "swdec audio working set exceeds budget");
-        swdec_destroy(backend);
-        return false;
+        goto fail;
     }
-    component->bind_aux_arena(
-        backend->aux_arena, backend->aux_arena_bytes);
-    backend->audio_arena_bound = true;
-    if (component->audio_setup() != 0) {
+    if (!swdec_setup_audio(backend)) {
         swdec_error(error, error_size, "swdec AAC setup failed");
-        swdec_destroy(backend);
-        return false;
+        goto fail;
     }
-    backend->audio_thread = sceKernelCreateThread(
-        "TilefinchSwdecAudio", swdec_audio_main,
-        TILEFINCH_PSP_THREAD_PRIORITY_AUDIO,
-        SWDEC_AUDIO_STACK_BYTES, PSP_THREAD_ATTR_USER, NULL);
-    /* Present before it can run: it outranks this thread. */
-    swdec_audio_fence_set_thread(
-        &backend->audio_fence, backend->audio_thread >= 0);
-    if (backend->audio_thread < 0
-        || sceKernelStartThread(
-               backend->audio_thread, sizeof(backend), &backend) < 0) {
-        swdec_audio_fence_set_thread(&backend->audio_fence, false);
+    if (!swdec_start_audio_worker(backend)) {
         swdec_error(error, error_size, "swdec audio worker start failed");
-        swdec_destroy(backend);
-        return false;
+        goto fail;
     }
-    backend->audio_started = true;
     backend->stats.audio_sample_rate = audio_info.sample_rate;
     backend->stats.external_bytes = SWDEC_AUDIO_STACK_BYTES;
     *backend_out = (MediaBackend) {
@@ -4287,4 +4206,8 @@ bool media_psp_swdec_backend_create_audio(
         .destroy = swdec_destroy
     };
     return true;
+
+fail:
+    swdec_destroy(backend);
+    return false;
 }

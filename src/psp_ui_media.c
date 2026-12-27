@@ -81,20 +81,6 @@ static int draw_media_row_text(
         maximum_x, right_to_left, true, color, 1, font, false);
 }
 
-/*
- * A hint reworded after its catalog shipped. The published catalogs are
- * immutable, so a language that translated the earlier wording keeps that
- * translation until a catalog carries the new key; English, and a language
- * that had neither, read the new wording.
- */
-static const char *ui_text_or_legacy(const char *english, const char *legacy)
-{
-    const char *text = tilefinch_ui_text(english);
-    if (text != english) return text;
-    const char *earlier = tilefinch_ui_text(legacy);
-    return earlier != legacy ? earlier : english;
-}
-
 static void media_format_time(uint64_t microseconds,
                               char *text, size_t capacity)
 {
@@ -2798,8 +2784,7 @@ static inline __attribute__((always_inline)) void draw_media_queue_body(
     psp_ui_draw_fitted_ui_text(pixels, width, height, stride, box.x + 16,
         box.y + box.height - 29,
         presentation->queue_loading ? tilefinch_ui_text("Loading...")
-            : ui_text_or_legacy("L/R TAB  X SELECT  O BACK",
-                                "L/R  X SELECT  O BACK"),
+            : tilefinch_ui_text("L/R TAB  X SELECT  O BACK"),
         box.x + box.width - 16, PSP_THEME_TEXT_MUTED, 1, false);
     draw_media_queue_toggle(presentation, pixels, width, height, stride, box);
 }
@@ -2969,8 +2954,7 @@ static void draw_media_track_menu_box(
                 ? presentation->queue_error
                 : presentation->track_menu_tab == PSP_UI_MEDIA_TAB_QUEUE && presentation->queue_loading
                     ? tilefinch_ui_text("Loading...")
-                    : ui_text_or_legacy("L/R TAB  X SELECT  O BACK",
-                                        "L/R  X SELECT  O BACK"),
+                    : tilefinch_ui_text("L/R TAB  X SELECT  O BACK"),
               box.x + box.width - (presentation->track_menu_tab == PSP_UI_MEDIA_TAB_CHAPTERS
                   || presentation->track_menu_tab == PSP_UI_MEDIA_TAB_QUEUE ? 62 : 16),
               PSP_THEME_TEXT_MUTED, 1, false);
@@ -3298,8 +3282,7 @@ void psp_ui_media_composite_layers(
             if (queue_recovery) {
                 draw_media_button_hint(pixels, width, height, stride,
                     message.x + hint_inset, message.y + 112,
-                    ui_text_or_legacy("R Skip   TRI Queue",
-                                      "R Skip   Triangle Queue"),
+                    tilefinch_ui_text("R Skip   TRI Queue"),
                     hint_right, muted, 1);
             } else if (quality_recovery) {
                 /* Named the way every other player hint names the buttons;

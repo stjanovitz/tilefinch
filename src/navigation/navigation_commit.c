@@ -285,6 +285,7 @@ bool navigation_preview_has_visible_content(
         if (command->type == DRAW_IMAGE && command->image != NULL) {
             return true;
         }
+        command = layout_drawn_command(preview, command);
         if (command->type != DRAW_TEXT || command->text == NULL
             || command->text_length == 0) {
             continue;
@@ -538,7 +539,8 @@ static bool navigation_markup_image_rendered(
         memo->nodes[level] = element;
         memo->depth = level + 1u;
         if (memo->styles[level].display == DISPLAY_NONE
-            || memo->styles[level].hidden) {
+            || memo->styles[level].hidden
+            || computed_style_skips_content(&memo->styles[level])) {
             memo->first_hidden = level;
             return false;
         }
@@ -1309,16 +1311,10 @@ bool navigation_finish_authoritative_layout(
    Commit-time state that lives outside NavigationPage belongs here, so a
    new field is captured and restored in one place. */
 typedef struct {
-    ViewportContext viewport;
-    const FontSet *fonts;
-    const ImageResources *images;
-    uint64_t resource_fingerprint;
-    bool style_rebuild_required;
-    bool relayout_damage_valid;
-    int relayout_damage_left;
-    int relayout_damage_top;
-    int relayout_damage_right;
-    int relayout_damage_bottom;
+    NavigationDisplayCheckpoint display;
+    size_t incremental_relayouts, fixed_paint_relayout_generation;
+    int owed_damage[4];
+    bool owed_layout_damage;
     bool canvas_paint_damage_pending;
     int painted_canvas_damage[4];
 } NavigationCommitSnapshot;
@@ -1326,19 +1322,12 @@ typedef struct {
 static void commit_snapshot_capture(const NavigationSession *session,
                                     NavigationCommitSnapshot *snapshot)
 {
-    *snapshot = (NavigationCommitSnapshot) {
-        .viewport = session->viewport,
-        .fonts = session->fonts,
-        .images = session->images,
-        .resource_fingerprint = session->resource_fingerprint,
-        .style_rebuild_required = session->style_rebuild_required,
-        .relayout_damage_valid = session->relayout_damage_valid,
-        .relayout_damage_left = session->relayout_damage_left,
-        .relayout_damage_top = session->relayout_damage_top,
-        .relayout_damage_right = session->relayout_damage_right,
-        .relayout_damage_bottom = session->relayout_damage_bottom,
-        .canvas_paint_damage_pending = session->canvas_paint_damage_pending
-    };
+    navigation_display_checkpoint(session, &snapshot->display);
+    snapshot->incremental_relayouts = session->incremental_relayouts;
+    snapshot->fixed_paint_relayout_generation = session->fixed_paint_relayout_generation;
+    snapshot->owed_layout_damage = session->owed_layout_damage;
+    memcpy(snapshot->owed_damage, session->owed_damage, sizeof(snapshot->owed_damage));
+    snapshot->canvas_paint_damage_pending = session->canvas_paint_damage_pending;
     memcpy(snapshot->painted_canvas_damage, session->painted_canvas_damage,
            sizeof(snapshot->painted_canvas_damage));
 }
@@ -1346,16 +1335,11 @@ static void commit_snapshot_capture(const NavigationSession *session,
 static void commit_snapshot_restore(NavigationSession *session,
                                     const NavigationCommitSnapshot *snapshot)
 {
-    session->viewport = snapshot->viewport;
-    session->fonts = snapshot->fonts;
-    session->images = snapshot->images;
-    session->resource_fingerprint = snapshot->resource_fingerprint;
-    session->style_rebuild_required = snapshot->style_rebuild_required;
-    session->relayout_damage_valid = snapshot->relayout_damage_valid;
-    session->relayout_damage_left = snapshot->relayout_damage_left;
-    session->relayout_damage_top = snapshot->relayout_damage_top;
-    session->relayout_damage_right = snapshot->relayout_damage_right;
-    session->relayout_damage_bottom = snapshot->relayout_damage_bottom;
+    navigation_display_restore(session, &snapshot->display);
+    session->incremental_relayouts = snapshot->incremental_relayouts;
+    session->fixed_paint_relayout_generation = snapshot->fixed_paint_relayout_generation;
+    session->owed_layout_damage = snapshot->owed_layout_damage;
+    memcpy(session->owed_damage, snapshot->owed_damage, sizeof(snapshot->owed_damage));
     session->canvas_paint_damage_pending =
         snapshot->canvas_paint_damage_pending;
     memcpy(session->painted_canvas_damage, snapshot->painted_canvas_damage,
@@ -1388,12 +1372,7 @@ typedef struct {
     NavigationCommitSnapshot snapshot;
     bool replace_history;
     ReaderDocumentAnalysis reader_analysis;
-    NavigationCandidatePrepareCallback candidate_prepare;
-    NavigationCandidatePrepareCallback candidate_graph_prepare;
-    NavigationCandidateFinalizeCallback candidate_abort;
-    NavigationCandidateFinalizeCallback candidate_commit;
-    void *candidate_opaque;
-    bool candidate_hook_attempted;
+    NavigationCandidateHooks hooks;
     char resource_base_url[NAVIGATION_URL_LIMIT];
     bool streamed_runtime;
     bool optional_work_shed;
@@ -1989,7 +1968,7 @@ static TILEFINCH_OUT_OF_LINE bool commit_scripts(NavigationSession *session,
                 &session->viewport, SCRIPT_DOCUMENT_SCOPE_TOP_LEVEL,
                 session->page.fetch_domain,
                 &session->page.stylesheet, &session->page.images,
-                txn->fonts,
+                txn->fonts, NULL,
                 &session->page.script_result);
             navigation_bind_node_retirement(session);
 #ifdef TILEFINCH_LIBRARY_BRIDGE
@@ -2041,6 +2020,12 @@ static TILEFINCH_OUT_OF_LINE bool commit_scripts(NavigationSession *session,
             script_runtime_set_image_sizing_layout_callback(
                 session->page.runtime, navigation_flush_candidate_geometry,
                 session);
+            /* Ready and load handlers read the rules they just added. The
+               sheet is this page's: a rebuild owed from here on is one an
+               abandoned append asks for. */
+            session->style_rebuild_required = false;
+            script_runtime_set_sheet_settle_callback(session->page.runtime,
+                navigation_settle_read_sheets, session);
             txn->script_document_may_have_changed = true;
             if (!navigation_page_capability_trace_setup(session)) {
                 snprintf(session->last_error, sizeof(session->last_error),
@@ -2212,8 +2197,12 @@ static TILEFINCH_OUT_OF_LINE bool commit_post_script_style(NavigationSession *se
             && script_runtime_consume_mutations(
                 session->page.runtime, &committed);
         bool rebuild_stylesheet = true;
+        /* After a read installed a change, the sources may be the adopted
+           ones again while the sheet holds others. */
         if (txn->stylesheet_fingerprint_valid && txn->stylesheet_external_current
-            && txn->streaming != NULL) {
+            && txn->streaming != NULL
+            && !session->page.read_sheet_settle.pending
+            && !session->style_rebuild_required) {
             uint64_t fingerprint_started = navigation_now_us();
             uint64_t post_script_fingerprint = 0;
             bool fingerprinted = navigation_stream_stylesheet_fingerprint(
@@ -2232,6 +2221,7 @@ static TILEFINCH_OUT_OF_LINE bool commit_post_script_style(NavigationSession *se
             }
         }
         if (rebuild_stylesheet && txn->stylesheet_external_current
+            && !session->style_rebuild_required
             && has_committed && committed.count != 0
             && script_mutations_trust(&committed) == SCRIPT_MUTATIONS_COMPLETE
             && navigation_commit_try_append_style_sources(
@@ -2239,7 +2229,11 @@ static TILEFINCH_OUT_OF_LINE bool commit_post_script_style(NavigationSession *se
             rebuild_stylesheet = false;
             session->performance.blocking_stylesheet_final_reuses++;
         }
+        /* The commit's own image walk covers what those reads owed. */
+        memset(&session->page.read_sheet_settle, 0,
+               sizeof(session->page.read_sheet_settle));
         if (rebuild_stylesheet) {
+            session->style_rebuild_required = false;
             session->page.compiled_stylesheet_cacheable = false;
             stylesheet_destroy(&session->page.stylesheet);
             if (!navigation_build_stylesheet(session)) {
@@ -2598,13 +2592,14 @@ static TILEFINCH_OUT_OF_LINE bool commit_images(NavigationSession *session,
     bool static_image_plan = false;
     bool adopted_static_image_plan = false;
     /* A committed LayoutDocument borrows ImageResource pointers. Reserve the
-       bounded child-frame tail before the first preview/final layout so an
-       asynchronously completed iframe can append its snapshot without
-       moving that table underneath the visible page. */
+       tail for the usual few child frames before the first preview/final
+       layout so an asynchronously completed iframe can append its snapshot
+       without moving that table underneath the visible page. More frames
+       move it (navigation_frame_snapshot_room). */
     size_t reserved_image_capacity = session->maximum_images;
     if (reserved_image_capacity
-            <= SIZE_MAX - NAVIGATION_FRAME_LIMIT) {
-        reserved_image_capacity += NAVIGATION_FRAME_LIMIT;
+            <= SIZE_MAX - NAVIGATION_FRAME_UNASKED) {
+        reserved_image_capacity += NAVIGATION_FRAME_UNASKED;
     } else {
         reserved_image_capacity = SIZE_MAX;
     }
@@ -2772,19 +2767,12 @@ static TILEFINCH_OUT_OF_LINE bool commit_images(NavigationSession *session,
             && (adopted_static_image_plan || navigation_document_images_are_defer_safe(
                    &session->page.document, &session->page.stylesheet, &session->page.images));
         if (image_pipeline_refused) {
-            budget_free(session->budget, session->page.deferred_image_targets);
-            session->page.deferred_image_targets = NULL;
-            session->page.deferred_image_count = 0;
-            session->page.image_continuation_pending = false;
+            navigation_clear_image_targets(session->budget, &session->page);
             session->page.visual_discovery_pending = false;
         } else if (txn->provisional_commit) {
             /* The viewport's priority visuals are loaded above; the rest
                are discovered by the first complete layout. */
-            budget_free(session->budget,
-                        session->page.deferred_image_targets);
-            session->page.deferred_image_targets = NULL;
-            session->page.deferred_image_count = 0;
-            session->page.image_continuation_pending = false;
+            navigation_clear_image_targets(session->budget, &session->page);
             session->page.visual_discovery_pending = true;
         } else if ((continue_images_after_paint
                     && !defer_mutable_document_images)
@@ -2792,10 +2780,7 @@ static TILEFINCH_OUT_OF_LINE bool commit_images(NavigationSession *session,
             session->page.image_continuation_pending = true;
         } else {
             if (!defer_mutable_document_images) {
-                budget_free(session->budget,
-                            session->page.deferred_image_targets);
-                session->page.deferred_image_targets = NULL;
-                session->page.deferred_image_count = 0;
+                navigation_clear_image_targets(session->budget, &session->page);
             }
             navigation_ensure_layout_reuse(session);
             session->page.image_continuation_pending = defer_mutable_document_images;
@@ -2828,10 +2813,7 @@ static TILEFINCH_OUT_OF_LINE bool commit_images(NavigationSession *session,
                     return false;
                 }
                 session->performance.image_pressure_fallbacks++;
-                session->page.image_continuation_pending = false;
-                budget_free(session->budget, session->page.deferred_image_targets);
-                session->page.deferred_image_targets = NULL;
-                session->page.deferred_image_count = 0;
+                navigation_clear_image_targets(session->budget, &session->page);
             }
         }
         txn->images = &session->page.images;
@@ -2982,26 +2964,16 @@ static TILEFINCH_OUT_OF_LINE NavigationCommitLayoutOutcome commit_layout(
     if (!txn->final_layout_ready) {
         phase_started = navigation_now_us();
         if (txn->defer_authoritative_layout && txn->previous_page == NULL
-            && !txn->record_history && txn->candidate_prepare == NULL
+            && !txn->record_history && txn->hooks.prepare == NULL
             && txn->deferred_layout_job != NULL
             && session->page.document.node_count >= 256) {
             navigation_ensure_layout_reuse(session);
-            size_t layout_failure_count = session->budget->failure_count;
-            size_t injected_failure_count = session->budget->injected_failure_count;
+            NavigationLayoutAttempt attempt = navigation_layout_attempt(session->budget);
             LayoutBuildJob *job = layout_build_job_begin(
                 session->budget, &session->page.document,
                 &session->page.stylesheet, txn->fonts, txn->images,
                 &session->viewport, session->page.layout_reuse);
-            if (job == NULL
-                && session->budget->failure_count > layout_failure_count
-                && session->budget->injected_failure_count == injected_failure_count
-                && navigation_install_minimal_stylesheet_fallback(session)) {
-                /* Author CSS is optional when it crowds a complete server
-                   document out of its first layout. Rebuild the cheap
-                   bounded stylesheet and retry once; invalid layout inputs
-                   still fail without taking this pressure-only path. */
-                layout_reuse_cache_destroy(session->page.layout_reuse);
-                session->page.layout_reuse = NULL;
+            if (!job && navigation_recover_initial_layout(session, attempt, &job)) {
                 navigation_ensure_layout_reuse(session);
                 job = layout_build_job_begin(
                     session->budget, &session->page.document,
@@ -3020,35 +2992,20 @@ static TILEFINCH_OUT_OF_LINE NavigationCommitLayoutOutcome commit_layout(
             }
             return NAVIGATION_COMMIT_LAYOUT_DEFERRED;
         }
-        size_t layout_failure_count = session->budget->failure_count;
-        size_t injected_failure_count = session->budget->injected_failure_count;
+        NavigationLayoutAttempt attempt = navigation_layout_attempt(session->budget);
         bool layout_built = navigation_build_layout(
             session, &session->page.layout, txn->fonts, txn->images);
         unsigned failed_phase = session->page.layout.performance.failed_phase;
-        if (!layout_built && !session->layout_build_cancelled
-            && session->budget->failure_count > layout_failure_count
-            && session->budget->injected_failure_count == injected_failure_count) {
-            /* Match deferred startup's pressure recovery. Author CSS must
-               not strand a valid new document merely because this caller
-               builds synchronously. Release failed layout/cache ownership
-               before replacing optional styles, then retry exactly once.
-               Cancellation and synthetic refusals never take this path.
-               layout_destroy clears the failed phase; a retry that cannot
-               start reports the first build's. */
-            layout_destroy(&session->page.layout);
-            layout_reuse_cache_destroy(session->page.layout_reuse);
-            session->page.layout_reuse = NULL;
-            if (navigation_install_minimal_stylesheet_fallback(session)) {
-                layout_built = navigation_build_layout(
-                    session, &session->page.layout, txn->fonts, txn->images);
-                failed_phase = session->page.layout.performance.failed_phase;
-            }
+        if (!layout_built && navigation_recover_initial_layout(session, attempt, NULL)) {
+            layout_built = navigation_build_layout(
+                session, &session->page.layout, txn->fonts, txn->images);
+            failed_phase = session->page.layout.performance.failed_phase;
         }
         if (!layout_built) {
             navigation_note_layout_failure(
                 session, failed_phase,
                 session->layout_build_cancelled,
-                session->budget->failure_count - layout_failure_count);
+                session->budget->failure_count - attempt.failures);
             return NAVIGATION_COMMIT_LAYOUT_FAILED;
         }
         uint64_t final_layout_elapsed = navigation_record_layout_slices(
@@ -3063,56 +3020,99 @@ static TILEFINCH_OUT_OF_LINE NavigationCommitLayoutOutcome commit_layout(
     return NAVIGATION_COMMIT_LAYOUT_BUILT;
 }
 
-/* Publish: run the candidate hooks and record history. Past this phase the
-   commit cannot fail. */
+static bool publication_current(const NavigationSession *owner,
+                                const NavigationSession *candidate,
+                                uint64_t generation)
+{
+    return navigation_attempt_current(owner, generation)
+        && navigation_attempt_current(candidate, generation)
+        && candidate->page.loaded;
+}
+
+/* Direct HTML builds in the owner; pumped loads stage a separate session.
+   In either case only the owner may advance history. A successful prepare
+   transfers the one remaining (infallible) commit callback to the caller. */
+const char *navigation_prepare_publication(
+    NavigationSession *owner, NavigationSession *candidate,
+    const NavigationCandidateHooks *hooks, uint64_t generation,
+    const char *url, bool record, bool replace)
+{
+    NavigationPage *page = &candidate->page;
+    if (!publication_current(owner, candidate, generation))
+        return "candidate no longer current";
+    const char *error = NULL;
+    if (hooks->prepare != NULL) {
+        if (hooks->restore && (!hooks->restore(hooks->opaque, candidate)
+                || !publication_current(owner, candidate, generation))) {
+            error = "candidate state restoration failed";
+            goto abort;
+        }
+        lxb_html_document_t *document = page->document.html;
+        ScriptRuntime *runtime = page->runtime;
+        DrawCommand *commands = page->layout.commands;
+        FetchScheduler *scheduler = page->resource_scheduler;
+        FetchSchedulerDomain *domain = page->fetch_domain;
+        if (!hooks->prepare(hooks->opaque, candidate)) {
+            error = "candidate commit preparation failed";
+            goto abort;
+        }
+        if (!publication_current(owner, candidate, generation)
+            || page->document.html != document || page->runtime != runtime
+            || page->layout.commands != commands
+            || page->resource_scheduler != scheduler || page->fetch_domain != domain) {
+            error = "candidate changed during commit preparation";
+            goto abort;
+        }
+    }
+    if ((record && !navigation_history_push(owner, url, page->document.title,
+                                            page->history_document_id))
+        || (replace && !navigation_history_replace_current(
+                owner, url, page->document.title, page->history_document_id))) {
+        error = "history entry allocation failed";
+        goto abort;
+    }
+    return NULL;
+
+abort:
+    if (hooks->prepare) hooks->abort(hooks->opaque);
+    return error;
+}
+
+void navigation_retire_replaced_page(NavigationSession *owner, NavigationPage *page)
+{
+    navigation_compiled_stylesheet_cache_store(owner, page);
+    navigation_page_destroy_value(owner, page);
+}
+
+void navigation_mark_committed(NavigationSession *session)
+{
+    session->replacement_failure_overlay_active = false;
+    session->replacement_failure_message[0] = '\0';
+    session->page.committed_us = navigation_now_us();
+    session->loads_committed++;
+}
+
 static TILEFINCH_OUT_OF_LINE bool commit_publish(NavigationSession *session,
                                                  NavigationCommitTxn *txn)
 {
-    if (txn->candidate_prepare != NULL) {
-        txn->candidate_hook_attempted = true;
-        if (txn->candidate_graph_prepare != NULL
-            && !txn->candidate_graph_prepare(txn->candidate_opaque, session)) {
-            snprintf(session->last_error, sizeof(session->last_error),
-                     "candidate state restoration failed");
-            return false;
-        }
-        lxb_html_document_t *candidate_document = session->page.document.html;
-        ScriptRuntime *candidate_runtime = session->page.runtime;
-        DrawCommand *candidate_commands = session->page.layout.commands;
-        FetchScheduler *candidate_scheduler =
-            session->page.resource_scheduler;
-        FetchSchedulerDomain *candidate_domain =
-            session->page.fetch_domain;
-        txn->candidate_hook_attempted = true;
-        if (!txn->candidate_prepare(txn->candidate_opaque, session)) {
-            snprintf(session->last_error, sizeof(session->last_error),
-                     "candidate commit preparation failed");
-            return false;
-        }
-        if (txn->generation != session->generation || session->cancelled
-            || !session->page.loaded
-            || session->page.document.html != candidate_document
-            || session->page.runtime != candidate_runtime
-            || session->page.layout.commands != candidate_commands
-            || session->page.resource_scheduler != candidate_scheduler
-            || session->page.fetch_domain != candidate_domain) {
-            snprintf(session->last_error, sizeof(session->last_error),
-                     "candidate changed during commit preparation");
-            return false;
-        }
-    }
-    if ((txn->record_history
-         && !navigation_history_push(session, txn->url, session->page.document.title,
-                          session->page.history_document_id))
-        || (txn->replace_history
-            && !navigation_history_replace_current(session, txn->url,
-                                        session->page.document.title,
-                                        session->page.history_document_id))) {
-        snprintf(session->last_error, sizeof(session->last_error),
-                 "history entry allocation failed");
+    const char *error = navigation_prepare_publication(
+        session, session, &txn->hooks, txn->generation, txn->url,
+        txn->record_history, txn->replace_history);
+    if (error) {
+        snprintf(session->last_error, sizeof(session->last_error), "%s", error);
         return false;
     }
-    if (txn->record_history || txn->replace_history) navigation_attach_history(session);
+    if (txn->record_history || txn->replace_history) {
+        navigation_attach_history(session);
+    } else {
+        /* A reloaded entry keeps its position: its new realm learns it. */
+        NavigationEntry *entry = session->history_count == 0 ? NULL
+            : &session->history[session->history_index];
+        if (entry != NULL && entry->scroll_manual) entry->scroll_y = 0;
+        if (entry != NULL) entry->scroll_manual = false;
+        if (entry != NULL && entry->scroll_y != 0)
+            session->committed_scroll_reflection_pending = true;
+    }
     return true;
 }
 
@@ -3152,11 +3152,8 @@ bool navigation_commit_document(
        armed history "replace"; a load took its arming when it started. */
     txn.replace_history = navigation_take_history_replace(
         session, generation, url, record_history);
-    txn.candidate_prepare = session->candidate_prepare;
-    txn.candidate_graph_prepare = session->candidate_graph_prepare;
-    txn.candidate_abort = session->candidate_abort;
-    txn.candidate_commit = session->candidate_commit;
-    txn.candidate_opaque = session->candidate_commit_opaque;
+    navigation_clear_intent(session);
+    txn.hooks = session->candidate_hooks;
     if (!navigation_document_resource_base(
             document, url, txn.resource_base_url)) {
         return false;
@@ -3193,6 +3190,7 @@ bool navigation_commit_document(
         }
         *txn.previous_page = session->page;
     }
+    bool rollback_progressive_frame;
     commit_snapshot_capture(session, &txn.snapshot);
     if (!commit_setup(session, &txn)) goto fail;
     if (!commit_style(session, &txn)) goto fail;
@@ -3214,23 +3212,14 @@ bool navigation_commit_document(
         break;
     }
     if (!commit_publish(session, &txn)) goto fail;
-    if (txn.candidate_hook_attempted) {
-        txn.candidate_commit(txn.candidate_opaque);
-    }
-    navigation_compiled_stylesheet_cache_store(session, txn.previous_page);
-    navigation_page_destroy_value(session, txn.previous_page);
+    if (txn.hooks.prepare) txn.hooks.commit(txn.hooks.opaque);
+    navigation_retire_replaced_page(session, txn.previous_page);
     budget_free(session->budget, txn.previous_page);
-    session->replacement_failure_overlay_active = false;
-    session->replacement_failure_message[0] = '\0';
-    session->page.committed_us = navigation_now_us();
-    session->loads_committed++;
+    navigation_mark_committed(session);
     return true;
 
 fail:
-    if (txn.candidate_hook_attempted) {
-        txn.candidate_abort(txn.candidate_opaque);
-    }
-    bool rollback_progressive_frame =
+    rollback_progressive_frame =
         session->performance.partial_paints != 0
         && session->progressive_paint != NULL;
     navigation_page_destroy(session);

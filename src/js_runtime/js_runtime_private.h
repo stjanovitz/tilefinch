@@ -67,6 +67,7 @@
 #include "tilefinch/text_encoding.h"
 
 #include "js_runtime_internal.h"
+#include "style_animations.h"
 #include "tilefinch_compiler.h"
 #if defined(TILEFINCH_JSMEM_CENSUS)
 #include <stdarg.h>
@@ -148,6 +149,8 @@ typedef enum {
     LAZY_BOOTSTRAP_NAVIGATION,
     LAZY_BOOTSTRAP_WEBSOCKET,
     LAZY_BOOTSTRAP_RANGE,
+    LAZY_BOOTSTRAP_FRAME_CONTENT,
+    LAZY_BOOTSTRAP_STYLE_VALUES,
     LAZY_BOOTSTRAP_COUNT
 } LazyBootstrapFeature;
 
@@ -312,8 +315,26 @@ static inline void bridge_document_owner_leave(
 /* src/js_runtime.c: realm creation and teardown, the bridge state */
 ElementScrollIntent *js_rt_bridge_scroll_intent_find(
     DomBridge *bridge, const lxb_dom_node_t *node);
+/* Only one that no layout has taken yet. */
+ElementScrollIntent *js_rt_bridge_scroll_intent_wanted(
+    DomBridge *bridge, const lxb_dom_node_t *node);
 ElementScrollIntent *js_rt_bridge_scroll_intent_set(
     DomBridge *bridge, lxb_dom_node_t *node, int scroll_x, int scroll_y);
+/* The layout that takes the positions script set: the page's own holds them
+   from then on, and what it could not take waits for a later one; a snapshot
+   for script says what a box can take; one that is out of date says
+   nothing. */
+typedef enum {
+    SCROLL_INTENT_PAGE,
+    SCROLL_INTENT_SNAPSHOT,
+    SCROLL_INTENT_STALE_LAYOUT
+} ScrollIntentLayout;
+void js_rt_bridge_scroll_intents_apply(DomBridge *bridge,
+                                       LayoutDocument *layout,
+                                       ScrollIntentLayout kind);
+/* A script scroll. `moving`: a step of a smooth one, which does not snap. */
+void js_rt_bridge_scroll_element(DomBridge *bridge, lxb_dom_node_t *node,
+                                 int x, int y, bool moving);
 uint64_t js_rt_replay_random_next(uint64_t *state);
 
 /* src/js_runtime/js_runtime_bootstrap.c: the bootstrap and lazy features */
@@ -360,9 +381,6 @@ void js_runtime_platform_window_close(ScriptRuntime *runtime,
 int js_runtime_host_get_code_for_eval(
     JSContext *context, JSValueConst input, JSValue *code_out, void *opaque);
 #endif
-JSValue js_rt_stylesheet_motion_source(
-    JSContext *context, JSValueConst this_value, int argc,
-    JSValueConst *argv);
 double js_rt_performance_clock_value(DomBridge *bridge, bool advance,
                                       ScriptDeterministicClockSource source);
 double js_rt_scheduler_sample(const DomBridge *bridge);
@@ -391,6 +409,8 @@ JSValue js_rt_encoding_name(JSContext *context, JSValueConst this_value,
 JSValue js_rt_decode_bytes(JSContext *context,
                                JSValueConst this_value,
                                int argc, JSValueConst *argv);
+JSValue js_rt_body_byte_limit(JSContext *context, JSValueConst this_value,
+                              int argc, JSValueConst *argv);
 JSValue js_rt_utf8_encode(JSContext *context,
                               JSValueConst this_value,
                               int argc, JSValueConst *argv);
@@ -495,7 +515,7 @@ bool js_runtime_call_captured(ScriptRuntime *runtime,
                                   int argc, JSValueConst *argv,
                                   JSValue *returned);
 RuntimeEventCompletion js_runtime_complete_event(
-    ScriptRuntime *runtime, bool called, uint64_t *jobs_us);
+    ScriptRuntime *runtime, bool called, bool resumable, uint64_t *jobs_us);
 bool js_runtime_pump_network(ScriptRuntime *runtime,
                                  size_t completion_budget,
                                  unsigned wait_ms,

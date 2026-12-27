@@ -222,7 +222,16 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
           inputEncoding: value("inputEncoding", () => "UTF-8"),
           readyState: value("readyState", () => "complete"),
           defaultView: value("defaultView", (state) => state.view ?? null),
-          location: value("location", (state) => state.location ?? null),
+          location: {
+            configurable: true,
+            enumerable: true,
+            get: value("location", (state) => state.location ?? null).get,
+            set: { location(url) {
+              nativeDocumentOf(this);
+              const at = nativeDocumentState.get(this).location;
+              if (at) at.href = url;
+            } }.location,
+          },
           activeElement: value("activeElement", (state, doc) =>
             doc.body || doc.documentElement),
           doctype: value("doctype", (state, doc) =>

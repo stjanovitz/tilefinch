@@ -79,6 +79,24 @@ typedef struct ScriptImagePreloads {
     size_t broken_capacity;
 } ScriptImagePreloads;
 
+/* Pictures loaded from blob: addresses, by the hash of their source. A page
+   revokes such an address as soon as the picture has loaded, while the image
+   table may drop a picture off screen and read it again later: the realm
+   holds the Blob's bytes for as long as something shows them. */
+typedef struct ScriptPictureBlobs {
+    struct {
+        uint64_t source_hash;
+        JSValue state;
+        size_t bytes;
+        /* Asked for since the last sweep: no table may list it yet. */
+        bool fresh;
+    } *items;
+    size_t count, capacity;
+    /* What the next sweep waits for: it runs once the entries and bytes
+       added outgrow those the last one kept. */
+    size_t added, added_bytes, kept, kept_bytes;
+} ScriptPictureBlobs;
+
 static bool image_preload_active(const ScriptImagePreloads *loads, size_t at)
 {
     if (!loads->job) return false;
@@ -157,6 +175,12 @@ void js_rt_image_preloads_destroy(ScriptRuntime *runtime)
 {
     budget_free(runtime->budget, runtime->image_decode_tickets);
     runtime->image_decode_tickets = NULL;
+    ScriptPictureBlobs *blobs = runtime->picture_blobs;
+    for (size_t i = 0; blobs != NULL && i < blobs->count; i++)
+        JS_FreeValue(runtime->context, blobs->items[i].state);
+    if (blobs != NULL) budget_free(runtime->budget, blobs->items);
+    budget_free(runtime->budget, blobs);
+    runtime->picture_blobs = NULL;
     ScriptImagePreloads *loads = runtime->image_preloads;
     if (loads == NULL) return;
     js_rt_image_preload_cancel_job(runtime);
@@ -349,6 +373,138 @@ static bool image_preload_queue_error(ScriptRuntime *runtime, long handle,
     return true;
 }
 
+static bool picture_blob_shown(const ScriptRuntime *runtime, uint64_t hash)
+{
+    const ImageResources *tables[2] = {
+        runtime->bridge.images,
+        runtime->image_preloads == NULL ? NULL : &runtime->image_preloads->images
+    };
+    for (size_t t = 0; t < 2u; t++)
+        for (size_t i = 0; tables[t] != NULL && i < tables[t]->count; i++)
+            if (tables[t]->items[i].source_hash == hash) return true;
+    for (size_t i = 0; i < runtime->image_load_state_count; i++)
+        if (runtime->image_load_states[i].source_hash == hash) return true;
+    return false;
+}
+
+void js_rt_picture_blobs_sweep(ScriptRuntime *runtime)
+{
+    ScriptPictureBlobs *blobs = runtime->picture_blobs;
+    if (blobs == NULL || runtime->bridge.images == NULL) return;
+    size_t kept = 0;
+    blobs->kept_bytes = 0;
+    for (size_t i = 0; i < blobs->count; i++) {
+        if (!blobs->items[i].fresh
+            && !picture_blob_shown(runtime, blobs->items[i].source_hash)) {
+            JS_FreeValue(runtime->context, blobs->items[i].state);
+            continue;
+        }
+        blobs->items[i].fresh = false;
+        blobs->kept_bytes += blobs->items[i].bytes;
+        blobs->items[kept++] = blobs->items[i];
+    }
+    blobs->count = blobs->kept = kept;
+    blobs->added = blobs->added_bytes = 0;
+}
+
+/* The bytes of a held state, alive as long as it is. */
+static const uint8_t *picture_blob_bytes(JSContext *context,
+                                         JSValueConst state, size_t *size)
+{
+    size_t offset = 0, element = 0, whole = 0;
+    *size = 0;
+    JSValue view = JS_GetPropertyStr(context, state, "bytes");
+    JSValue buffer = JS_GetTypedArrayBuffer(context, view, &offset, size,
+                                            &element);
+    const uint8_t *data = JS_IsException(buffer) ? NULL
+        : JS_GetArrayBuffer(context, &whole, buffer);
+    if (data == NULL) JS_FreeValue(context, JS_GetException(context));
+    JS_FreeValue(context, buffer);
+    JS_FreeValue(context, view);
+    return data == NULL ? NULL : data + offset;
+}
+
+/* The state of the picture at `source`, live or held; undefined when the
+   address was revoked before anything asked for it. Borrowed. */
+static JSValueConst picture_blob_claim(ScriptRuntime *runtime, uint64_t hash,
+                                       const char *source, size_t length)
+{
+    JSContext *context = runtime->context;
+    ScriptPictureBlobs *blobs = runtime->picture_blobs;
+    for (size_t i = 0; blobs != NULL && i < blobs->count; i++) {
+        if (blobs->items[i].source_hash != hash) continue;
+        blobs->items[i].fresh = true;
+        return blobs->items[i].state;
+    }
+    if (blobs == NULL) {
+        blobs = runtime->picture_blobs = budget_calloc_category(
+            runtime->budget, BUDGET_CATEGORY_JAVASCRIPT, 1u, sizeof(*blobs));
+        if (blobs == NULL) return JS_UNDEFINED;
+    }
+    if (blobs->added > blobs->kept + 8u
+        || (blobs->added != 0 && blobs->added_bytes > blobs->kept_bytes))
+        js_rt_picture_blobs_sweep(runtime);
+    if (blobs->count == blobs->capacity) {
+        size_t capacity = blobs->capacity == 0 ? 8u : blobs->capacity * 2u;
+        void *items = budget_realloc_category(
+            runtime->budget, BUDGET_CATEGORY_JAVASCRIPT, blobs->items,
+            capacity * sizeof(*blobs->items));
+        if (items == NULL) return JS_UNDEFINED;
+        blobs->items = items;
+        blobs->capacity = capacity;
+    }
+    const char *fragment = memchr(source, '#', length);
+    JSValue url = JS_NewStringLen(
+        context, source, fragment == NULL ? length : (size_t) (fragment - source));
+    JSValue state = JS_UNDEFINED;
+    bool found = js_runtime_call_host(runtime, SCRIPT_HOST_PICTURE_BLOB, 1,
+                                      &url, &state) && JS_IsObject(state);
+    JS_FreeValue(context, url);
+    if (!found) {
+        JS_FreeValue(context, state);
+        return JS_UNDEFINED;
+    }
+    size_t size = 0;
+    (void) picture_blob_bytes(context, state, &size);
+    blobs->items[blobs->count].source_hash = hash;
+    blobs->items[blobs->count].state = state;
+    blobs->items[blobs->count].bytes = size;
+    blobs->items[blobs->count++].fresh = true;
+    blobs->added++;
+    blobs->added_bytes += size;
+    return state;
+}
+
+int js_rt_picture_blob_read(void *opaque, Budget *budget, uint64_t source_hash,
+                            const char *source, size_t length, size_t maximum,
+                            unsigned char **body, size_t *body_length,
+                            char *type, size_t capacity)
+{
+    ScriptRuntime *runtime = opaque;
+    JSContext *context = runtime->context;
+    JSValueConst state = picture_blob_claim(runtime, source_hash, source, length);
+    if (!JS_IsObject(state)) return DATA_URL_INVALID;
+    int result = DATA_URL_INVALID;
+    size_t size = 0;
+    const uint8_t *data = picture_blob_bytes(context, state, &size);
+    if (size > maximum) {
+        result = DATA_URL_TOO_LARGE;
+    } else if ((*body = budget_malloc(budget, size + 1u)) == NULL) {
+        result = DATA_URL_NO_MEMORY;
+    } else {
+        if (data != NULL) memcpy(*body, data, size);
+        (*body)[size] = '\0';
+        *body_length = size;
+        result = DATA_URL_DECODED;
+        JSValue value = JS_GetPropertyStr(context, state, "type");
+        const char *text = JS_ToCString(context, value);
+        snprintf(type, capacity, "%s", text == NULL ? "" : text);
+        JS_FreeCString(context, text);
+        JS_FreeValue(context, value);
+    }
+    return result;
+}
+
 /* The lane, made on first use; NULL when the Budget refuses it. */
 static ScriptImagePreloads *image_preloads_open(ScriptRuntime *runtime)
 {
@@ -502,6 +658,12 @@ bool js_rt_image_preload_changed(DomBridge *bridge, lxb_dom_node_t *node)
         ? images_find_node(bridge->images, node) : NULL;
     if (old && old->source_hash)
         bridge->images->items[old - bridge->images->items].request_replaced = true;
+    /* A source set again is a new request, also for one that failed. The
+       record stays, for the slot of the image count it may hold. */
+    for (size_t i = 0; connected && bridge->images != NULL
+                       && i < bridge->images->failure_count; i++)
+        if (bridge->images->failures[i].node == node)
+            bridge->images->failures[i].source_hash = 0;
     if (h > 0 && runtime->image_load_state_count) {
         size_t hint = 0, i = js_runtime_image_load_find(runtime, h, &hint);
         if (i < runtime->image_load_state_count) {
@@ -820,6 +982,134 @@ static bool image_preload_fire(ScriptRuntime *runtime, long handle,
     JS_FreeValue(runtime->context, args[1]);
     JS_FreeValue(runtime->context, owner);
     return ok;
+}
+
+static bool link_token(const char *text, size_t length, const char *token)
+{
+    size_t size = strlen(token);
+    for (size_t at = 0; at < length;) {
+        while (at < length && isspace((unsigned char) text[at])) at++;
+        size_t start = at;
+        while (at < length && !isspace((unsigned char) text[at])) at++;
+        if (at - start == size && strncasecmp(text + start, token, size) == 0)
+            return true;
+    }
+    return false;
+}
+
+/* What a preload, modulepreload or prefetch link asks for; false when it
+   asks for nothing or is the stylesheet loader's. */
+static bool link_preload_destination(
+    const DomBridge *bridge, lxb_dom_node_t *node,
+    TilefinchRequestDestination *destination, const char **name)
+{
+    static const struct {
+        const char *as;
+        TilefinchRequestDestination destination;
+    } kinds[] = {
+        {"script", TILEFINCH_DESTINATION_SCRIPT},
+        {"image", TILEFINCH_DESTINATION_IMAGE},
+        {"font", TILEFINCH_DESTINATION_FONT},
+        {"fetch", TILEFINCH_DESTINATION_FETCH},
+        {"audio", TILEFINCH_DESTINATION_MEDIA},
+        {"video", TILEFINCH_DESTINATION_MEDIA},
+        {"track", TILEFINCH_DESTINATION_MEDIA}
+    };
+    size_t length = 0, as_length = 0, media_length = 0;
+    const char *rel = document_attribute(node, "rel", &length);
+    if (rel == NULL || link_token(rel, length, "stylesheet")) return false;
+    const char *media = document_attribute(node, "media", &media_length);
+    if (media != NULL && media_length != 0 && bridge->stylesheet != NULL
+        && !stylesheet_media_matches(bridge->stylesheet, media, media_length))
+        return false;
+    *destination = TILEFINCH_DESTINATION_SCRIPT;
+    *name = "script";
+    if (link_token(rel, length, "modulepreload")) return true;
+    if (link_token(rel, length, "preload")) {
+        const char *as = document_attribute(node, "as", &as_length);
+        for (size_t i = 0; as != NULL
+             && i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+            if (strlen(kinds[i].as) != as_length
+                || strncasecmp(as, kinds[i].as, as_length) != 0) continue;
+            *destination = kinds[i].destination;
+            *name = kinds[i].as;
+            return true;
+        }
+        return false;
+    }
+    *destination = TILEFINCH_DESTINATION_OTHER;
+    *name = "";
+    return link_token(rel, length, "prefetch");
+}
+
+void js_rt_queue_link_event(DomBridge *bridge, lxb_dom_node_t *node)
+{
+    TilefinchRequestDestination destination;
+    const char *name = NULL;
+    size_t length = 0;
+    if (!link_preload_destination(bridge, node, &destination, &name)
+        || document_attribute(node, "href", &length) == NULL
+        || length == 0) return;
+    int64_t handle = js_rt_bridge_register_node(bridge, node);
+    if (handle <= 0) return;
+    for (size_t i = 0; i < bridge->link_event_count; i++)
+        if (bridge->link_events[i] == (long) handle) return;
+    if (bridge->link_event_count == bridge->link_event_capacity) {
+        size_t grown = bridge->link_event_capacity == 0
+            ? 8u : bridge->link_event_capacity * 2u;
+        long *events = budget_realloc(bridge->budget, bridge->link_events,
+                                      grown * sizeof(*events));
+        if (events == NULL) return;
+        bridge->link_events = events;
+        bridge->link_event_capacity = grown;
+    }
+    bridge->link_events[bridge->link_event_count++] = (long) handle;
+}
+
+/* The resource is fetched when the page uses it, not ahead: the link
+   reports success, or an error for an address the page may not load. */
+static bool link_event_dispatch(ScriptRuntime *runtime, bool *dispatched)
+{
+    DomBridge *bridge = &runtime->bridge;
+    while (bridge->link_event_count != 0) {
+        long handle = bridge->link_events[0];
+        memmove(bridge->link_events, bridge->link_events + 1,
+                --bridge->link_event_count * sizeof(*bridge->link_events));
+        lxb_dom_node_t *node =
+            script_runtime_node_handle_resolve_connected(runtime, handle);
+        TilefinchRequestDestination destination;
+        const char *name = NULL;
+        size_t length = 0;
+        const char *href = node == NULL ? NULL
+            : document_attribute(node, "href", &length);
+        if (href == NULL || length == 0
+            || !link_preload_destination(bridge, node, &destination, &name))
+            continue;
+        const TilefinchContentSecurityPolicy *csp =
+            &bridge->document->content_security_policy;
+        const char *base = js_rt_bridge_calculated_base_url(bridge);
+        char *reference = budget_malloc(bridge->budget, length + 1u);
+        char resolved[2048];
+        bool allowed = false;
+        if (reference != NULL && base != NULL) {
+            memcpy(reference, href, length);
+            reference[length] = '\0';
+            allowed = fetch_resolve_url(base, reference, resolved,
+                                        sizeof(resolved))
+                && tilefinch_csp_allows_request_granted(
+                       csp, destination, resolved,
+                       tilefinch_csp_element_grant(csp, destination, node,
+                                                   false))
+                && !(bridge->session != NULL
+                     && content_blocker_would_block(
+                            bridge->session->content_blocker, resolved,
+                            bridge->document_url, name, "no-cors"));
+        }
+        budget_free(bridge->budget, reference);
+        *dispatched = true;
+        return image_preload_fire(runtime, handle, !allowed, JS_UNDEFINED);
+    }
+    return true;
 }
 
 static bool image_preload_dispatch(ScriptRuntime *runtime, bool *dispatched)

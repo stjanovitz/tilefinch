@@ -887,6 +887,43 @@ static int test_oversized_live_body_streams_without_allocation(void)
     return 0;
 }
 
+/* Earlier versions kept some characters of an address as they were written.
+   Such a record is passed over; the rest of the file still loads. */
+static int test_earlier_spelling_is_passed_over(void)
+{
+    static const char plain[] = "https://names.test/a?q=-x-";
+    static const char other[] = "https://names.test/b";
+    static const char earlier[] = "https://names.test/a?q='x'";
+    Budget budget;
+    budget_init(&budget, 4u * 1024u * 1024u);
+    BrowserSession source, target;
+    CHECK(browser_session_init(&source, &budget, 256u * 1024u)
+          && browser_session_init(&target, &budget, 256u * 1024u)
+          && browser_session_cache_put(&source, plain,
+                                       (const unsigned char *) "one", 3)
+          && browser_session_cache_put(&source, other,
+                                       (const unsigned char *) "two", 3));
+    BrowserCacheEntry *entry = find_cache(&source, plain);
+    CHECK(entry != NULL);
+    memcpy(entry->url, earlier, sizeof(earlier));
+    BrowserSessionPersistenceLimits limits;
+    browser_session_persistence_limits_default(&limits);
+    CHECK(browser_session_persistence_save(
+              &source, persistence_path, BROWSER_SESSION_PERSIST_CACHE,
+              &limits) == BROWSER_SESSION_PERSISTENCE_OK
+          && browser_session_persistence_load(
+              &target, persistence_path, BROWSER_SESSION_PERSIST_CACHE,
+              &limits) == BROWSER_SESSION_PERSISTENCE_OK
+          && find_cache(&target, earlier) == NULL
+          && find_cache(&target, other) != NULL);
+    browser_session_destroy(&source);
+    browser_session_destroy(&target);
+    CHECK(browser_session_persistence_remove(persistence_path)
+              == BROWSER_SESSION_PERSISTENCE_OK
+          && budget.current == 0 && budget.external_reserved == 0);
+    return 0;
+}
+
 static int test_storage_load_budget_refusal_preserves_target(void)
 {
     static const char origin[] = "https://storage.test/";
@@ -1401,6 +1438,7 @@ int main(int argc, char **argv)
     CHECK(test_transaction_limits_and_backup() == 0);
     CHECK(test_smaller_live_cache_and_truncated_input() == 0);
     CHECK(test_oversized_live_body_streams_without_allocation() == 0);
+    CHECK(test_earlier_spelling_is_passed_over() == 0);
     CHECK(test_storage_load_budget_refusal_preserves_target() == 0);
     CHECK(test_unread_restore_is_reported() == 0);
     CHECK(test_newer_format_is_left_alone() == 0);

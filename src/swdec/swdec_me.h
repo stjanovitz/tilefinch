@@ -14,7 +14,7 @@ int  swdec_me_restore(void);
 int  swdec_me_recover(void);   /* re-boot the ME + hooks after a failure (resident runner) */
 extern int swdec_me_failed;   /* 1 after any ME failure (ME already stopped, hooks removed) */
 /* audio on the ME (call setup after swdec_open + swdec_me_attach) */
-int swdec_me_audio_setup(void *arena_unused);
+int swdec_me_audio_setup(void);
 int swdec_me_audio_submit(const void *adts, unsigned len);
 int swdec_me_audio_poll(unsigned upto, unsigned *crc, unsigned *samples);
 unsigned swdec_me_audio_done(void);

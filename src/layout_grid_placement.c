@@ -303,6 +303,15 @@ bool grid_placement_reserve(GridPlacementState *state, LayoutContext *context,
                        || track >= GRID_PLACEMENT_ROW_LIMIT
                 ? 0 : track_cursor[track];
             int position = grid_locked_minor_position(state, &area, from);
+            if (position < 0 && !state->flow_column
+                && !state->inherited_columns) {
+                /* A full row gets implicit columns (CSS Grid 8.5 step 2). */
+                uint8_t columns = state->columns;
+                state->columns = GRID_TRACK_LIMIT;
+                position = grid_locked_minor_position(state, &area, from);
+                state->columns = position < 0 ? columns
+                    : (uint8_t) (position + area.column_span);
+            }
             if (position < 0) {
                 state->locked_positions[state->locked_count++] =
                     GRID_LOCKED_NO_FIT;
@@ -360,9 +369,11 @@ bool grid_place_item(GridPlacementState *state, const ComputedStyle *style,
     } else if (explicit_row && explicit_column) {
         /* Explicitly positioned grid items may overlap. Occupancy only
            constrains auto-placement; treating an occupied explicit area as
-           a placement failure incorrectly moves later authored items. */
-        found = grid_placement_in_window(state, row, row_span)
-                && column + column_span <= state->columns;
+           a placement failure incorrectly moves later authored items. They
+           need no place in the window, only a row the grid can have. */
+        found = column + column_span <= state->columns
+            && row + row_span <= (state->inherited_rows
+                                  ? state->rows : state->row_limit);
     } else if (explicit_row) {
         for (int candidate = 0;
              candidate + column_span <= state->columns; candidate++) {

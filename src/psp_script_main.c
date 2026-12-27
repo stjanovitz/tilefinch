@@ -1428,7 +1428,7 @@ static TILEFINCH_OUT_OF_LINE void psp_apply_reader_after_navigation(
 }
 
 static TILEFINCH_OUT_OF_LINE void psp_retry_deferred_blank_reader(
-    PspApp *app, bool *layout_changed, bool runtime_ok)
+    PspApp *app, bool *layout_changed)
 {
     if (app == NULL || app->interactive == NULL
         || !app->interactive->blank_reader_recovery_pending) return;
@@ -1442,7 +1442,6 @@ static TILEFINCH_OUT_OF_LINE void psp_retry_deferred_blank_reader(
        embed hop retires its realm on purpose, so its turns fail): the
        sheet would cover the page that commits and keep it from running.
        The commit's new generation then clears this flag. */
-    (void) runtime_ok;
     if (tilefinch_view_work(app->browser->view, TILEFINCH_WORK_LOADING)) return;
     /* The first settled runtime turn gets priority over any automatic
        blank-page fallback. Retry only within the same committed generation;
@@ -1814,7 +1813,7 @@ psp_advance_page_runtime_with_reader_recovery(
     }
     if (app != NULL && app->interactive != NULL
         && app->interactive->blank_reader_recovery_pending) {
-        psp_retry_deferred_blank_reader(app, layout_changed, runtime_ok);
+        psp_retry_deferred_blank_reader(app, layout_changed);
     }
 }
 
@@ -3530,7 +3529,11 @@ static TILEFINCH_HOT_BOUNDARY void psp_loop_frame(PspLoop *loop)
        put a fresh task or raster slice in front of an already sampled press. */
     frame.defer_runtime |= psp_navigation_cooperate_page_input_pending();
     loop->focus_runtime_deferred = frame.defer_runtime;
-    if (!frame.defer_runtime)
+    bool focus_burst = psp_input_focus_burst(&loop->focus_burst_until_us,
+        frame.ui_sample_us, intent.action, tilefinch_input_reference
+            || canvas_live || process->presentation.ui.page_gamepad_capture
+            || browser->media.ui.visible || intent.pointer_phase != PSP_UI_POINTER_NONE);
+    if (!frame.defer_runtime && !focus_burst)
         psp_advance_page_runtime_with_reader_recovery(
             app, &runtime_layout_changed);
     /* Paint-only canvas commits can have no layout delta while still

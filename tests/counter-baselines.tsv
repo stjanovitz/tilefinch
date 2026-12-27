@@ -4,7 +4,7 @@ demo	document.attributes	9
 demo	document.elements	34
 demo	document.nodes	99
 demo	document.text-nodes	63
-demo	layout.commands	273
+demo	layout.commands	272
 demo	layout.fixed	0
 demo	layout.height	1157
 demo	layout.links	0
@@ -28,7 +28,7 @@ demo	stylesheet.layers	0
 demo	stylesheet.rules	7
 demo	stylesheet.scoped-variables	0
 demo	stylesheet.variables	0
-demo	tiles.candidates	3031
+demo	tiles.candidates	2974
 demo	tiles.evictions	16
 demo	tiles.glyph-evictions	3
 demo	tiles.glyph-misses	108
@@ -40,7 +40,7 @@ float-article	document.attributes	8
 float-article	document.elements	23
 float-article	document.nodes	64
 float-article	document.text-nodes	39
-float-article	layout.commands	190
+float-article	layout.commands	189
 float-article	layout.fixed	0
 float-article	layout.height	735
 float-article	layout.links	0
@@ -64,7 +64,7 @@ float-article	stylesheet.layers	0
 float-article	stylesheet.rules	13
 float-article	stylesheet.scoped-variables	4
 float-article	stylesheet.variables	4
-float-article	tiles.candidates	2232
+float-article	tiles.candidates	2186
 float-article	tiles.evictions	20
 float-article	tiles.glyph-evictions	6
 float-article	tiles.glyph-misses	166
@@ -76,7 +76,7 @@ grid-tracks	document.attributes	7
 grid-tracks	document.elements	24
 grid-tracks	document.nodes	58
 grid-tracks	document.text-nodes	32
-grid-tracks	layout.commands	53
+grid-tracks	layout.commands	52
 grid-tracks	layout.fixed	0
 grid-tracks	layout.height	292
 grid-tracks	layout.links	0
@@ -100,7 +100,7 @@ grid-tracks	stylesheet.layers	0
 grid-tracks	stylesheet.rules	13
 grid-tracks	stylesheet.scoped-variables	0
 grid-tracks	stylesheet.variables	0
-grid-tracks	tiles.candidates	567
+grid-tracks	tiles.candidates	544
 grid-tracks	tiles.evictions	4
 grid-tracks	tiles.glyph-evictions	0
 grid-tracks	tiles.glyph-misses	69

@@ -140,6 +140,9 @@ void js_rt_record_network_response(ScriptResult *result,
 
 #define JS_FETCH_MAXIMUM_BYTES (1024u * 1024u)
 #define JS_FETCH_RESPONSE_CEILING (8u * 1024u * 1024u)
+/* The request body a page may send while its Budget has no room beyond the
+   response floor: native code copies a body twice on its way out. */
+#define JS_FETCH_REQUEST_FLOOR (256u * 1024u)
 
 /* Keep exactly one eager JavaScript representation of a native response.
    Fetch bodies are byte sequences regardless of MIME type.  Decoding here
@@ -187,7 +190,7 @@ bool js_rt_script_set_response_body(JSContext *context, JSValue response,
    timelines run to several megabytes.  The per-response cap scales with the
    configured script file budget so constrained profiles keep their
    small reservations while SPA-sized budgets admit real payloads. */
-static size_t js_fetch_response_limit(const DomBridge *bridge)
+size_t js_fetch_response_limit(const DomBridge *bridge)
 {
     size_t limit = JS_FETCH_MAXIMUM_BYTES;
     if (bridge != NULL && bridge->maximum_script_file_bytes > limit) {
@@ -209,6 +212,12 @@ static size_t js_fetch_response_limit(const DomBridge *bridge)
     }
     return limit;
 }
+size_t js_fetch_request_limit(const DomBridge *bridge)
+{
+    size_t limit = js_fetch_response_limit(bridge);
+    if (limit <= JS_FETCH_MAXIMUM_BYTES) limit = JS_FETCH_REQUEST_FLOOR;
+    return limit < FETCH_REQUEST_BODY_LIMIT ? limit : FETCH_REQUEST_BODY_LIMIT;
+}
 /* What one in-flight fetch() holds of the realm's fetch pool: its response
    bound, but never more than the share that keeps
    SCRIPT_RUNTIME_FETCH_POOL_MINIMUM_REQUESTS of them admissible together. */
@@ -217,7 +226,6 @@ static size_t js_fetch_pool_charge(size_t pool, size_t bound)
     size_t share = pool / SCRIPT_RUNTIME_FETCH_POOL_MINIMUM_REQUESTS;
     return share != 0 && bound > share ? share : bound;
 }
-#define JS_FETCH_MAXIMUM_HEADERS (8u * 1024u)
 #define JS_FETCH_OPAQUE_MAXIMUM_BYTES (64u * 1024u)
 #define JS_FETCH_MAXIMUM_ACCEPT_BYTES 511u
 
@@ -279,13 +287,6 @@ static const FetchRequest *script_request_policy_apply(
     return fetch_prepared_page_request(prepared);
 }
 
-static bool script_referrer_policy_name_valid(const char *policy)
-{
-    return policy != NULL
-        && tilefinch_referrer_policy_code(policy, strlen(policy), false)
-               != TILEFINCH_REFERRER_POLICY_UNKNOWN;
-}
-
 /* Read the author-controlled Request referrer knobs only after the ordinary
    request shape has passed its cheap validation.  The prepared-page builder
    remains authoritative for the actual Referer field and redirect updates;
@@ -325,7 +326,7 @@ static bool script_request_policy_read_referrer(
         if (value == NULL) return false;
         *policy_text_out = value;
         if (strlen(value) != length
-            || !script_referrer_policy_name_valid(value)) return false;
+            || !tilefinch_referrer_policy_valid(value)) return false;
         if (value[0] != '\0') policy->referrer_policy = value;
     }
     return true;
@@ -984,11 +985,8 @@ static void script_cors_preflight_clear(DomBridge *bridge,
 {
     if (entry->state == SCRIPT_CORS_PREFLIGHT_PENDING
         && entry->request_id != 0) {
-        (void) fetch_scheduler_cancel(bridge->fetch_scheduler,
-                                      entry->request_id,
-                                      "CORS preflight abandoned");
-        (void) fetch_scheduler_discard(bridge->fetch_scheduler,
-                                       entry->request_id);
+        fetch_scheduler_release_request(bridge->fetch_scheduler, &entry->request_id,
+            "CORS preflight abandoned");
     }
     budget_free(bridge->budget, entry->key);
     memset(entry, 0, sizeof(*entry));
@@ -1471,6 +1469,40 @@ static bool script_fetch_body_still_borrowed(
     return current == (const uint8_t *) body && length == body_length;
 }
 
+/* The absolute address a script's request names, which may be longer than a
+   document's: budget text, or NULL when no request can go there. */
+static char *script_request_url(JSContext *context, DomBridge *bridge,
+                                JSValueConst value)
+{
+    size_t length = 0;
+    const char *reference = JS_ToCStringLen(context, &length, value);
+    if (reference == NULL) return NULL;
+    char *url = NULL;
+    if (strlen(reference) == length) {
+        url = budget_malloc(bridge->budget, TILEFINCH_URL_SERIALIZED_LIMIT);
+        if (url != NULL
+            && !tilefinch_url_resolve(bridge->document_url, reference, url,
+                                      TILEFINCH_URL_SERIALIZED_LIMIT)) {
+            budget_free(bridge->budget, url);
+            /* Refused, or longer than that once it is written out. */
+            url = budget_malloc(bridge->budget, TILEFINCH_URL_LONG_LIMIT);
+            if (url != NULL
+                && !tilefinch_url_resolve_long(
+                       bridge->document_url, reference, url,
+                       TILEFINCH_URL_LONG_LIMIT)) {
+                budget_free(bridge->budget, url);
+                url = NULL;
+            }
+        }
+    }
+    JS_FreeCString(context, reference);
+    return url;
+}
+
+static JSValue js_fetch_sync_with(JSContext *context, DomBridge *bridge,
+                                  int argc, JSValueConst *argv,
+                                  const char *url);
+
 static JSValue js_fetch_sync(JSContext *context, JSValueConst this_value,
                              int argc, JSValueConst *argv)
 {
@@ -1479,6 +1511,17 @@ static JSValue js_fetch_sync(JSContext *context, JSValueConst this_value,
     if (bridge == NULL || bridge->document == NULL || argc < 2) {
         return JS_ThrowTypeError(context, "fetch requires method and URL");
     }
+    char *url = script_request_url(context, bridge, argv[1]);
+    if (url == NULL && JS_HasException(context)) return JS_EXCEPTION;
+    JSValue value = js_fetch_sync_with(context, bridge, argc, argv, url);
+    budget_free(bridge->budget, url);
+    return value;
+}
+
+static JSValue js_fetch_sync_with(JSContext *context, DomBridge *bridge,
+                                  int argc, JSValueConst *argv,
+                                  const char *url)
+{
     size_t method_length = 0, reference_length = 0;
     const char *method = JS_ToCStringLen(
         context, &method_length, argv[0]);
@@ -1557,14 +1600,11 @@ static JSValue js_fetch_sync(JSContext *context, JSValueConst this_value,
     } else {
         request_valid = fetch_request_validate(&request, &validation);
     }
-    char url[TILEFINCH_URL_SERIALIZED_LIMIT] = {0};
     bool valid = valid_policy && destination_valid
                  && special_destination >= 0 && special_destination <= 2
                  && request_valid && reference_exact
-                 && body_length <= FETCH_REQUEST_BODY_LIMIT
-                 && extra_headers_length <= JS_FETCH_MAXIMUM_HEADERS
-                 && tilefinch_url_resolve(bridge->document_url, reference, url,
-                                       sizeof(url));
+                 && body_length <= js_fetch_request_limit(bridge)
+                 && url != NULL;
     ScriptRequestPolicy policy;
     TilefinchRequestDestination destination = special_destination == 1
         ? TILEFINCH_DESTINATION_WORKER
@@ -1685,6 +1725,8 @@ static JSValue js_fetch_sync(JSContext *context, JSValueConst this_value,
     if (!JS_IsException(response)) {
         (void) js_rt_define_field(context, response, "status",
                                 JS_NewInt64(context, fetched->status_code));
+        (void) js_rt_define_field(context, response, "statusText",
+                                JS_NewString(context, fetched->status_text));
         (void) js_rt_define_field(context, response, "url",
                                 JS_NewString(context,
                                   fetched->effective_url[0] == '\0'
@@ -1705,8 +1747,9 @@ static JSValue js_fetch_sync(JSContext *context, JSValueConst this_value,
     return response;
 }
 
-static JSValue js_fetch_async_setup(JSContext *context, int argc,
-                                    JSValueConst *argv);
+static JSValue js_fetch_async_setup(JSContext *context, DomBridge *bridge,
+                                    int argc, JSValueConst *argv,
+                                    char **url_slot);
 
 /* __tilefinchFetchAsync: request setup is fetch time in the script split
    (script_split.h). */
@@ -1714,19 +1757,25 @@ static JSValue js_fetch_async(JSContext *context, JSValueConst this_value,
                               int argc, JSValueConst *argv)
 {
     (void) this_value;
-    unsigned split = script_split_enter(SCRIPT_SPLIT_FETCH);
-    JSValue value = js_fetch_async_setup(context, argc, argv);
-    script_split_leave(split);
-    return value;
-}
-
-static JSValue js_fetch_async_setup(JSContext *context, int argc,
-                                    JSValueConst *argv)
-{
     DomBridge *bridge = JS_GetContextOpaque(context);
     if (bridge == NULL || bridge->document == NULL || argc < 2) {
         return JS_ThrowTypeError(context, "fetch requires method and URL");
     }
+    unsigned split = script_split_enter(SCRIPT_SPLIT_FETCH);
+    char *url = script_request_url(context, bridge, argv[1]);
+    JSValue value = url == NULL && JS_HasException(context) ? JS_EXCEPTION
+        : js_fetch_async_setup(context, bridge, argc, argv, &url);
+    budget_free(bridge->budget, url);
+    script_split_leave(split);
+    return value;
+}
+
+/* Takes *url_slot when the request is admitted. */
+static JSValue js_fetch_async_setup(JSContext *context, DomBridge *bridge,
+                                    int argc, JSValueConst *argv,
+                                    char **url_slot)
+{
+    char *url = *url_slot;
     size_t method_length = 0, reference_length = 0;
     const char *method = JS_ToCStringLen(
         context, &method_length, argv[0]);
@@ -1858,6 +1907,10 @@ static JSValue js_fetch_async_setup(JSContext *context, int argc,
         || strlen(content_type) == content_type_length;
     bool extra_headers_exact = extra_headers == NULL
         || strlen(extra_headers) == extra_headers_length;
+    /* A digest is of the whole body, and an opaque response shows none. */
+    bool on_arrival = argc > 16 && JS_ToBool(context, argv[16]) > 0
+        && integrity_length == 0
+        && request_mode != TILEFINCH_REQUEST_MODE_NO_CORS;
     FetchRequest request = {
         .method = method, .body = body,
         .body_length = body_length,
@@ -1866,6 +1919,7 @@ static JSValue js_fetch_async_setup(JSContext *context, int argc,
         .allow_http_errors = true,
         .send_low_client_hints = true,
         .accept = accept,
+        .body_on_arrival = on_arrival,
         .page_redirect_mode = page_redirect_mode
     };
     FetchRequestValidationError validation = FETCH_REQUEST_VALIDATION_OK;
@@ -1879,12 +1933,9 @@ static JSValue js_fetch_async_setup(JSContext *context, int argc,
     } else {
         request_valid = fetch_request_validate(&request, &validation);
     }
-    char url[TILEFINCH_URL_SERIALIZED_LIMIT] = {0};
     bool valid = request_valid && reference_exact
-                 && body_length <= FETCH_REQUEST_BODY_LIMIT
-                 && extra_headers_length <= JS_FETCH_MAXIMUM_HEADERS
-                 && tilefinch_url_resolve(bridge->document_url, reference, url,
-                                       sizeof(url));
+                 && body_length <= js_fetch_request_limit(bridge)
+                 && url != NULL;
     /* Every native slot belongs to a request already on the wire, so a full
        table always drains.  It is backpressure for the JavaScript FIFO in
        front of this function, exactly like a full shared page scheduler
@@ -2081,7 +2132,7 @@ static JSValue js_fetch_async_setup(JSContext *context, int argc,
                         || preflight_decision_deferred
                         || bridge->fetch_scheduler == NULL ? ""
                     : fetch_scheduler_last_error(bridge->fetch_scheduler),
-                url[0] == '\0' ? "<invalid>" : url);
+                url == NULL ? "<invalid>" : url);
     }
 #endif
     script_fetch_strings_free(
@@ -2129,10 +2180,13 @@ static JSValue js_fetch_async_setup(JSContext *context, int argc,
         .prefer_text_response = prefer_text_response,
         .integrity = integrity_copy,
         .integrity_length = integrity_length,
+        .on_arrival = on_arrival,
         .response_bound = response_limit
     };
-    snprintf(async_fetch->target_origin, sizeof(async_fetch->target_origin),
-             "%s", target_origin);
+    url[strcspn(url, "#")] = '\0';
+    async_fetch->url = budget_realloc(bridge->budget, url, strlen(url) + 1u);
+    if (async_fetch->url == NULL) async_fetch->url = url;
+    *url_slot = NULL;
     if (bridge->result != NULL) {
         bridge->result->network_requests++;
         bridge->result->async_network_queued++;
@@ -2211,9 +2265,8 @@ static void script_event_source_clear(DomBridge *bridge,
 {
     if (bridge == NULL || source == NULL || !source->active) return;
     if (cancel && bridge->fetch_scheduler != NULL && source->id != 0) {
-        (void) fetch_scheduler_cancel(
-            bridge->fetch_scheduler, source->id, "EventSource closed");
-        (void) fetch_scheduler_discard(bridge->fetch_scheduler, source->id);
+        fetch_scheduler_release_request(bridge->fetch_scheduler, &source->id,
+            "EventSource closed");
     }
     budget_free(bridge->budget, source->pending);
     memset(source, 0, sizeof(*source));
@@ -3079,15 +3132,7 @@ static JSValue js_fetch_cancel(JSContext *context, JSValueConst this_value,
         && fetch_scheduler_discard(
             bridge->fetch_scheduler, (uint64_t) request_id);
     bool cancelled = marked_cancelled || discarded;
-    if (discarded) {
-        budget_free(bridge->budget,
-                    bridge->async_fetches[tracked_index].integrity);
-        memmove(bridge->async_fetches + tracked_index,
-                bridge->async_fetches + tracked_index + 1,
-                (bridge->async_fetch_count - tracked_index - 1)
-                    * sizeof(bridge->async_fetches[0]));
-        bridge->async_fetch_count--;
-    }
+    if (discarded) js_rt_async_fetch_retire(bridge, tracked_index, NULL);
     if (cancelled) {
         /* Cancellation marks a scheduler item complete, but the bounded
            native slot is not reusable until the result is taken.  Drain it
@@ -3102,6 +3147,22 @@ static JSValue js_fetch_cancel(JSContext *context, JSValueConst this_value,
     }
     if (reason != NULL) JS_FreeCString(context, reason);
     return JS_NewBool(context, cancelled);
+}
+
+/* __tilefinchFetchPull(id): the page reads a body still arriving; delivery
+   hands over what there is, or the next bytes that come. */
+static JSValue js_fetch_pull(JSContext *context, JSValueConst this_value,
+                             int argc, JSValueConst *argv)
+{
+    (void) this_value;
+    DomBridge *bridge = JS_GetContextOpaque(context);
+    int64_t id = 0;
+    if (bridge == NULL || argc < 1 || JS_ToInt64(context, &id, argv[0]) < 0)
+        return JS_EXCEPTION;
+    for (size_t i = 0; i < bridge->async_fetch_count; i++)
+        if (bridge->async_fetches[i].id == (uint64_t) id)
+            bridge->async_fetches[i].body_wanted = true;
+    return JS_UNDEFINED;
 }
 
 static bool dynamic_source_body_usable(const BrowserSharedBody *body,
@@ -3203,12 +3264,8 @@ static void dynamic_task_cancel_request(DomBridge *bridge,
 {
     if (bridge == NULL || task == NULL || task->request_id == 0
         || bridge->fetch_scheduler == NULL) return;
-    (void) fetch_scheduler_cancel(
-        bridge->fetch_scheduler, task->request_id,
+    fetch_scheduler_release_request(bridge->fetch_scheduler, &task->request_id,
         "dynamic script no longer active");
-    (void) fetch_scheduler_discard(
-        bridge->fetch_scheduler, task->request_id);
-    task->request_id = 0;
 }
 
 /* The page's network was taken (script_runtime_requeue_dynamic_scripts):
@@ -3462,12 +3519,41 @@ static void preloaded_script_clear(DomBridge *bridge,
     memset(entry, 0, sizeof(*entry));
 }
 
+/* Only a last owner returns the body to the budget. Use the same rule
+   when deciding whether an allocation can succeed as when reclaiming. */
+static size_t preload_owned_bytes(const ScriptPreloadedScript *entry)
+{
+    return entry->body != NULL && entry->body->references == 1u
+        ? entry->length : 0;
+}
+
+size_t js_rt_preloaded_reclaimable(const DomBridge *bridge)
+{
+    size_t total = 0;
+    if (bridge->preloaded_script_bytes == 0) return 0;
+    for (size_t i = 0; i < SCRIPT_PRELOADED_SCRIPT_LIMIT; i++)
+        total += preload_owned_bytes(&bridge->preloaded_scripts[i]);
+    return total;
+}
+
+/* A consumer takes both allocations. Clearing the key also retires the
+   charge, whether the consumer is the parser or a dynamic task. */
+static BrowserSharedBody *preloaded_script_take(DomBridge *bridge,
+    ScriptPreloadedScript *entry, char **response_url)
+{
+    BrowserSharedBody *body = entry->body;
+    *response_url = entry->response_url;
+    entry->body = NULL;
+    entry->response_url = NULL;
+    preloaded_script_clear(bridge, entry);
+    return body;
+}
+
 /* An unconsumed entry dropped (pressure, the unused window). */
 static size_t preloaded_script_release(DomBridge *bridge,
                                        ScriptPreloadedScript *entry)
 {
-    size_t freed = entry->body != NULL && entry->body->references == 1u
-        ? entry->length : 0;
+    size_t freed = preload_owned_bytes(entry);
     if (bridge->result != NULL) {
         js_rt_saturating_add_size(
             &bridge->result->preloaded_scripts_released, 1);
@@ -3485,9 +3571,8 @@ static void preloaded_script_cancel_request(DomBridge *bridge,
 {
     if (entry->state == SCRIPT_PRELOADED_SCRIPT_PENDING
         && entry->scheduler != NULL && entry->request_id != 0) {
-        (void) fetch_scheduler_cancel(entry->scheduler, entry->request_id,
-                                      reason);
-        (void) fetch_scheduler_discard(entry->scheduler, entry->request_id);
+        fetch_scheduler_release_request(entry->scheduler, &entry->request_id,
+            reason);
     }
     preloaded_script_clear(bridge, entry);
 }
@@ -4050,12 +4135,8 @@ bool script_runtime_consume_preloaded_script(
     if (entry->state != SCRIPT_PRELOADED_SCRIPT_READY) return false;
     /* Consumed: the map no longer holds it, whatever the script does. */
     out->network_error = entry->network_error;
-    out->body = entry->body;
     out->length = entry->length;
-    out->response_url = entry->response_url;
-    entry->body = NULL;
-    entry->response_url = NULL;
-    preloaded_script_clear(bridge, entry);
+    out->body = preloaded_script_take(bridge, entry, &out->response_url);
     if (bridge->result != NULL)
         js_rt_saturating_add_size(
             &bridge->result->parser_scripts_preload_hits, 1);
@@ -4097,13 +4178,10 @@ static bool dynamic_task_consume_preload(DomBridge *bridge,
 {
     /* Moved out first: the quota reservation can allocate, and an
        allocation can reach the reclaim hooks, which release READY
-       entries. */
+       entries. Keep the byte charge until consumption or abandonment:
+       deferring the task can then restore the entry without re-admission. */
     ScriptPreloadedScript taken = *entry;
-    bridge->preloaded_script_bytes =
-        bridge->preloaded_script_bytes > taken.length
-        ? bridge->preloaded_script_bytes - taken.length : 0;
     memset(entry, 0, sizeof(*entry));
-    taken.state = SCRIPT_PRELOADED_SCRIPT_EMPTY;
     if (taken.network_error) {
         /* The preload's response failed its own integrity: the script's
            fetch is that network error. */
@@ -4125,9 +4203,7 @@ static bool dynamic_task_consume_preload(DomBridge *bridge,
         ScriptPreloadedScript *slot = preloaded_script_slot(
             bridge, taken.url, taken.mode, taken.credentials, taken.module);
         if (slot != NULL) {
-            taken.state = SCRIPT_PRELOADED_SCRIPT_READY;
             *slot = taken;
-            bridge->preloaded_script_bytes += taken.length;
         } else {
             preloaded_script_clear(bridge, &taken);
         }
@@ -4149,31 +4225,27 @@ static bool dynamic_task_consume_preload(DomBridge *bridge,
     if (bridge->result != NULL)
         js_rt_saturating_add_size(&bridge->result->dynamic_scripts_started, 1);
     /* Consumed: the map no longer holds it, whatever the script does. */
-    BrowserSharedBody *body = taken.body;
     size_t length = taken.length;
-    taken.body = NULL;
-    budget_free(bridge->budget, task->response_url);
-    task->response_url = taken.response_url;
-    taken.response_url = NULL;
-    /* A module keeps its response URL (its base URL) and the response's
-       Referrer-Policy for its imports. */
-    if (task->module) {
-        if (task->response_url == NULL)
-            task->response_url = js_rt_dynamic_copy_text(
-                bridge->budget, task->request_url);
+    char content_type[sizeof(taken.content_type)];
+    memcpy(content_type, taken.content_type, sizeof(content_type));
+    if (task->module)
         task->effective_referrer_policy = taken.referrer_policy != 0
             ? taken.referrer_policy : task->incoming_referrer_policy;
+    budget_free(bridge->budget, task->response_url);
+    BrowserSharedBody *body = preloaded_script_take(
+        bridge, &taken, &task->response_url);
+    /* A module keeps its response URL (its base URL) and the response's
+       Referrer-Policy for its imports. */
+    if (task->module && task->response_url == NULL) {
+        task->response_url = js_rt_dynamic_copy_text(
+            bridge->budget, task->request_url);
         if (task->response_url == NULL) {
             js_rt_bridge_script_quota_abort(bridge, &task->quota_reservation);
             browser_shared_body_release(body);
-            preloaded_script_clear(bridge, &taken);
             task->success = false;
             return true;
         }
     }
-    char content_type[sizeof(taken.content_type)];
-    memcpy(content_type, taken.content_type, sizeof(content_type));
-    preloaded_script_clear(bridge, &taken);
     bool accepted = dynamic_task_take_source(bridge, task, body, length);
     task->success = accepted;
     if (!accepted) return true;
@@ -5425,7 +5497,9 @@ static const JsRtNative fetch_cors_natives[] = {
     { "__tilefinchFetchSync",
       js_fetch_sync, 11, JS_RT_NATIVE_TEST_OVERRIDABLE },
     { "__tilefinchFetchAsync",
-      js_fetch_async, 16, JS_RT_NATIVE_TEST_OVERRIDABLE },
+      js_fetch_async, 17, JS_RT_NATIVE_TEST_OVERRIDABLE },
+    { "__tilefinchFetchPull",
+      js_fetch_pull, 1, JS_RT_NATIVE_TEST_OVERRIDABLE },
     { "__tilefinchCancelNetwork",
       js_fetch_cancel, 2, JS_RT_NATIVE_TEST_OVERRIDABLE },
     { "__tilefinchCorsPreflightDecisions",

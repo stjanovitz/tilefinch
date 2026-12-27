@@ -81,9 +81,14 @@ typedef struct {
     int64_t modified_ms;
     uint64_t generation;
     uint32_t scope;
+    uint32_t hash;          /* site, class, scope and key */
+    uint16_t chain;         /* 1 + the next item of its bucket, or 0 */
     uint8_t site;
     uint8_t kind;
 } SiteItem;
+
+_Static_assert(BROWSER_SITE_STORAGE_ITEMS < UINT16_MAX,
+               "item chains are stored in 16 bits");
 
 #define OPFS_LEASE_LIMIT 16u
 struct BrowserOpfsLease {
@@ -120,6 +125,20 @@ struct BrowserSiteStore {
     SiteItem *items;
     size_t item_count;
     size_t item_capacity;
+    /* 1 + the first item of each hash bucket, or 0; a power of two of
+       them. The first `indexed` items are linked. */
+    uint16_t *buckets;
+    size_t bucket_count;
+    size_t indexed;
+    /* The last storage area listed, so a page that walks its keys by index
+       does not restart for each: valid while no item has been dropped. */
+    struct {
+        size_t ordinal, at;           /* item `at` is key `ordinal` */
+        size_t length, length_items;  /* counted over this many items */
+        uint32_t scope;
+        uint8_t site, kind;
+        bool valid;
+    } walk;
     size_t memory_bytes;    /* all RAM-tier sites */
     uint64_t file_clock;
     unsigned char *scratch;
@@ -258,8 +277,10 @@ static void store_trim(BrowserSession *session)
     scratch_trim(session, store);
     if (store->item_count == 0 && store->items != NULL) {
         budget_free(session->budget, store->items);
+        budget_free(session->budget, store->buckets);
         store->items = NULL;
-        store->item_capacity = 0;
+        store->buckets = NULL;
+        store->item_capacity = store->bucket_count = store->indexed = 0;
     }
     if (store->configured || store->item_count != 0) return;
     for (size_t i = 0; i < BROWSER_SITE_STORAGE_SITES; i++)
@@ -333,6 +354,11 @@ static unsigned char *scratch_reserve(BrowserSession *session,
 
 /* ---- items ------------------------------------------------------------ */
 
+/* From this many slots the items get a hash index. */
+#define SITE_ITEMS_INDEXED 256u
+/* Slots the table takes without asking whether the page can spare them. */
+#define SITE_ITEMS_UNCHECKED 1024u
+
 static bool items_reserve(BrowserSession *session,
                           struct BrowserSiteStore *store, size_t extra)
 {
@@ -343,18 +369,76 @@ static bool items_reserve(BrowserSession *session,
     while (capacity < store->item_count + extra) capacity *= 2u;
     if (capacity > BROWSER_SITE_STORAGE_ITEMS)
         capacity = BROWSER_SITE_STORAGE_ITEMS;
+    /* The table is not part of a site's allowance, so a site of many small
+       items keeps the same reserve free as one of large ones. */
+    if (capacity > SITE_ITEMS_UNCHECKED
+        && budget_pressure_required(
+               session->budget, capacity * sizeof(SiteItem),
+               BROWSER_SITE_STORAGE_GROWTH_RESERVE_BYTES)) return false;
     SiteItem *grown = budget_realloc(
         session->budget, store->items, capacity * sizeof(*grown));
     if (grown == NULL) return false;
     store->items = grown;
     store->item_capacity = capacity;
+    if (capacity >= SITE_ITEMS_INDEXED) {
+        size_t buckets = SITE_ITEMS_INDEXED;
+        while (buckets < capacity) buckets *= 2u;
+        uint16_t *table = budget_malloc(session->budget,
+                                        buckets * sizeof(*table));
+        budget_free(session->budget, store->buckets);
+        store->buckets = table;
+        store->bucket_count = table == NULL ? 0 : buckets;
+        store->indexed = 0;
+    }
     return true;
 }
 
-static int item_find_bytes(const struct BrowserSiteStore *store, size_t site,
+static uint32_t item_hash(size_t site, uint8_t kind, uint32_t scope,
+                          const char *key, size_t length)
+{
+    uint32_t seed = UINT32_C(2166136261) ^ (uint32_t) site
+        ^ ((uint32_t) (kind >= ITEM_OPFS_FILE ? ITEM_OPFS_FILE : kind) << 8)
+        ^ (scope << 11);
+    return fnv32(seed, key, length);
+}
+
+/* Links the items the index has not seen. Without an index (few items, or
+   no memory for one) a lookup reads them all. */
+static bool items_indexed(struct BrowserSiteStore *store)
+{
+    if (store->bucket_count == 0) return false;
+    if (store->indexed == 0)
+        memset(store->buckets, 0,
+               store->bucket_count * sizeof(*store->buckets));
+    for (; store->indexed < store->item_count; store->indexed++) {
+        SiteItem *item = &store->items[store->indexed];
+        item->hash = item_hash(item->site, item->kind, item->scope,
+                               item->key, item->key_length);
+        uint16_t *bucket =
+            &store->buckets[item->hash & (store->bucket_count - 1u)];
+        item->chain = *bucket;
+        *bucket = (uint16_t) (store->indexed + 1u);
+    }
+    return true;
+}
+
+static int item_find_bytes(struct BrowserSiteStore *store, size_t site,
                            uint8_t kind, uint32_t scope, const char *key,
                            size_t length)
 {
+    if (items_indexed(store)) {
+        uint32_t hash = item_hash(site, kind, scope, key, length);
+        for (size_t at = store->buckets[hash & (store->bucket_count - 1u)];
+             at != 0; at = store->items[at - 1u].chain) {
+            const SiteItem *item = &store->items[at - 1u];
+            if (item->hash == hash && item->site == site
+                && same_class(item->kind, kind) && item->scope == scope
+                && item->key_length == length
+                && memcmp(item->key, key, length) == 0)
+                return (int) (at - 1u);
+        }
+        return -1;
+    }
     for (size_t i = 0; i < store->item_count; i++) {
         const SiteItem *item = &store->items[i];
         if (item->site == site && same_class(item->kind, kind)
@@ -365,7 +449,7 @@ static int item_find_bytes(const struct BrowserSiteStore *store, size_t site,
     return -1;
 }
 
-static int item_find(const struct BrowserSiteStore *store, size_t site,
+static int item_find(struct BrowserSiteStore *store, size_t site,
                      uint8_t kind, const char *key)
 {
     return item_find_bytes(store, site, kind, 0, key, strlen(key));
@@ -377,12 +461,25 @@ static void item_drop(BrowserSession *session,
 {
     SiteItem *item = &store->items[at];
     size_t site = item->site;
+    uint32_t hash = item->hash;
+    uint16_t chain = item->chain;
     site_bytes_change(store, site, item_bytes(item), 0);
     store->sites[site].item_count--;
     budget_free(session->budget, item->key);
     memmove(item, item + 1,
             (store->item_count - at - 1u) * sizeof(*item));
     store->item_count--;
+    store->walk.valid = false;
+    /* The links after a gap name the wrong slots; the next lookup makes
+       them again. The last item of all is only the head of its bucket. */
+    if (store->indexed > at) {
+        if (at == store->item_count && store->bucket_count != 0) {
+            store->buckets[hash & (store->bucket_count - 1u)] = chain;
+            store->indexed = at;
+        } else {
+            store->indexed = 0;
+        }
+    }
 }
 
 static char *memory_block(BrowserSession *session, const char *key,
@@ -962,6 +1059,8 @@ static bool stick_load(BrowserSession *session,
     size_t offset = STICK_HEADER_FIXED + origin_length;
     bool failed = false;
     bool session_records = false;
+    _Static_assert(BROWSER_STORAGE_KEY_LIMIT <= BROWSER_OPFS_PATH_LIMIT,
+                   "a log's reader holds every key");
     char key[BROWSER_OPFS_PATH_LIMIT];
 #ifdef TILEFINCH_TEST_FAULTS
     unsigned read_fault = tilefinch_test_faults()->fail_site_storage_load_read_at;
@@ -1026,7 +1125,7 @@ static bool stick_load(BrowserSession *session,
             item->modified_ms = (int64_t) get_u64(record + 8);
             item->generation = next_generation(session);
         } else {
-            if (site->item_count >= BROWSER_SITE_STORAGE_SITE_ITEMS
+            if (site->item_count >= BROWSER_SITE_STORAGE_SITE_ITEMS_MAXIMUM
                 || site->bytes + key_length + value_length
                        > BROWSER_SITE_STORAGE_STICK_SITE_BYTES) break;
             char *block = NULL;
@@ -1277,7 +1376,7 @@ static bool site_admit(BrowserSession *session,
 {
     SiteRecord *site = &store->sites[index];
     if (new_item
-        && (site->item_count >= BROWSER_SITE_STORAGE_SITE_ITEMS
+        && (site->item_count >= BROWSER_SITE_STORAGE_SITE_ITEMS_MAXIMUM
             || store->item_count >= BROWSER_SITE_STORAGE_ITEMS)) return false;
     if (new_bytes <= old_bytes) return true;
     size_t added = new_bytes - old_bytes;
@@ -1467,19 +1566,43 @@ bool browser_session_storage_get(const BrowserSession *session,
         session, url, local, key, strlen(key), value, value_length);
 }
 
+/* Makes store->walk describe this storage area. Items are only appended or
+   dropped, and a drop ends the walk. */
+static void storage_walk_open(struct BrowserSiteStore *store, size_t site,
+                              bool local, uint32_t scope)
+{
+    if (local) scope = 0;
+    if (store->walk.valid && store->walk.site == site
+        && store->walk.kind == storage_kind(local)
+        && store->walk.scope == scope) return;
+    memset(&store->walk, 0, sizeof(store->walk));
+    store->walk.site = (uint8_t) site;
+    store->walk.kind = storage_kind(local);
+    store->walk.scope = scope;
+    store->walk.valid = true;
+}
+
+static bool storage_walk_holds(const struct BrowserSiteStore *store,
+                               size_t at)
+{
+    const SiteItem *item = &store->items[at];
+    return item->site == store->walk.site && item->kind == store->walk.kind
+        && item->scope == store->walk.scope;
+}
+
 size_t browser_session_storage_length_scoped(
     const BrowserSession *session, const char *url, bool local, uint32_t scope)
 {
     if (session == NULL || !session->site_data_allowed) return 0;
     int index = site_for((BrowserSession *) session, url, false);
     if (index < 0) return 0;
-    const struct BrowserSiteStore *store = session->site_store;
-    size_t count = 0;
-    for (size_t i = 0; i < store->item_count; i++)
-        if (store->items[i].site == (size_t) index
-            && store->items[i].kind == storage_kind(local)
-            && store->items[i].scope == (local ? 0 : scope)) count++;
-    return count;
+    struct BrowserSiteStore *store = session->site_store;
+    storage_walk_open(store, (size_t) index, local, scope);
+    for (; store->walk.length_items < store->item_count;
+         store->walk.length_items++)
+        if (storage_walk_holds(store, store->walk.length_items))
+            store->walk.length++;
+    return store->walk.length;
 }
 
 size_t browser_session_storage_length(
@@ -1495,14 +1618,17 @@ bool browser_session_storage_key_scoped(
     if (session == NULL || !session->site_data_allowed) return false;
     int site = site_for((BrowserSession *) session, url, false);
     if (site < 0) return false;
-    const struct BrowserSiteStore *store = session->site_store;
-    size_t seen = 0;
-    for (size_t i = 0; i < store->item_count; i++) {
-        const SiteItem *item = &store->items[i];
-        if (item->site != (size_t) site
-            || item->kind != storage_kind(local)
-            || item->scope != (local ? 0 : scope)) continue;
-        if (seen++ != index) continue;
+    struct BrowserSiteStore *store = session->site_store;
+    storage_walk_open(store, (size_t) site, local, scope);
+    if (index < store->walk.ordinal)
+        store->walk.ordinal = store->walk.at = 0;
+    for (; store->walk.at < store->item_count; store->walk.at++) {
+        const SiteItem *item = &store->items[store->walk.at];
+        if (!storage_walk_holds(store, store->walk.at)) continue;
+        if (store->walk.ordinal != index) {
+            store->walk.ordinal++;
+            continue;
+        }
         if (key != NULL) *key = item->key;
         if (key_length != NULL) *key_length = item->key_length;
         return true;
@@ -1523,7 +1649,8 @@ bool browser_session_storage_set_scoped(
     const char *key, size_t key_length, const char *value, size_t value_length)
 {
     if (session == NULL || !session->site_data_allowed
-        || key == NULL || value == NULL || key_length >= BROWSER_KEY_LIMIT)
+        || key == NULL || value == NULL
+        || key_length >= BROWSER_STORAGE_KEY_LIMIT)
         return false;
     int index = site_for(session, url, true);
     if (index < 0) {
@@ -2334,6 +2461,7 @@ void site_storage_destroy(BrowserSession *session)
     for (size_t i = 0; i < store->item_count; i++)
         budget_free(session->budget, store->items[i].key);
     budget_free(session->budget, store->items);
+    budget_free(session->budget, store->buckets);
     budget_free(session->budget, store->scratch);
     budget_free(session->budget, store);
     session->site_store = NULL;
@@ -2361,6 +2489,7 @@ size_t site_storage_budget_bytes(const BrowserSession *session)
     if (store == NULL) return 0;
     size_t bytes = budget_allocation_charge(store, NULL)
         + budget_allocation_charge(store->items, NULL)
+        + budget_allocation_charge(store->buckets, NULL)
         + budget_allocation_charge(store->scratch, NULL);
     for (size_t i = 0; i < store->item_count; i++)
         bytes += budget_allocation_charge(store->items[i].key, NULL);
@@ -2492,7 +2621,7 @@ bool site_storage_local_fits(BrowserSession *target,
             }
         }
         if (bytes > BROWSER_SITE_STORAGE_MEMORY_SITE_BYTES
-            || items > BROWSER_SITE_STORAGE_SITE_ITEMS) return false;
+            || items > BROWSER_SITE_STORAGE_SITE_ITEMS_MAXIMUM) return false;
     }
     struct BrowserSiteStore *reserved = store_create(target);
     return reserved != NULL

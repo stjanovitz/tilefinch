@@ -8,10 +8,11 @@
 /* What an address fits, terminator included: every URL buffer, the parser
    and every function below that writes an address keep this bound. */
 #define TILEFINCH_URL_SERIALIZED_LIMIT 2048
-/* What an intermediate hop of a navigation's redirect chain may be. Sign-in
-   hand-overs put one-time tokens of several kilobytes in a Location. Only
-   the fetch hop machine holds such an address, in a budget-owned string
-   built with the _long writers below; the rules a hop must pass read it
+/* What an intermediate hop of a navigation's redirect chain, or the address
+   of a script's own request, may be. Sign-in hand-overs put one-time tokens
+   of several kilobytes in a Location. Only the fetch hop machine and the
+   record of a script's request hold such an address, in a budget-owned
+   string built with the _long writers below; the rules a hop must pass read it
    with tilefinch_url_parse_long, and the checks that answer with an origin
    or a yes/no (origin, same-origin, site, downgrade, trustworthy) accept
    it. Everything else keeps TILEFINCH_URL_SERIALIZED_LIMIT: the document a
@@ -69,12 +70,15 @@ bool tilefinch_url_normalize(const char *value, char *output,
    fragment, since fragments are never part of an HTTP request target. */
 bool tilefinch_url_request_key(const char *value, char *output,
                             size_t output_size);
+/* A reference as markup writes it: surrounding space, characters that need
+   encoding and names outside ASCII are taken as the URL Standard takes
+   them. */
 bool tilefinch_url_resolve(const char *base, const char *reference,
                         char *output, size_t output_size);
 /* The same three writers for a redirect hop: an input or a result may be up
-   to TILEFINCH_URL_LONG_LIMIT - 1 bytes. The plain writers refuse any input
-   of TILEFINCH_URL_SERIALIZED_LIMIT bytes or more, whatever the output
-   buffer holds. */
+   to TILEFINCH_URL_LONG_LIMIT - 1 bytes. The plain normalizers refuse any
+   input of TILEFINCH_URL_SERIALIZED_LIMIT bytes or more, and the plain
+   resolver such a result, whatever the output buffer holds. */
 bool tilefinch_url_normalize_long(const char *value, char *output,
                                   size_t output_size);
 bool tilefinch_url_request_key_long(const char *value, char *output,
@@ -133,6 +137,8 @@ const char *tilefinch_referrer_policy_name(uint8_t code);
    case-insensitively; callers trim whitespace themselves. */
 uint8_t tilefinch_referrer_policy_code(const char *value, size_t length,
                                        bool fold_case);
+/* Canonical spelling, including the empty policy; NULL is not a token. */
+bool tilefinch_referrer_policy_valid(const char *policy);
 
 /* Value of one hexadecimal digit (either case), or -1. */
 int tilefinch_hex_digit(unsigned char c);

@@ -86,7 +86,13 @@ static bool margin_cache_get(LayoutContext *context, lxb_dom_node_t *node,
         if (entry->node == node && entry->style_signature == signature) {
             if ((entry->valid_mask & kind) == 0) break;
             entry->stamp = ++context->margin_cache_clock;
-            *value = kind == MARGIN_CACHE_TOP ? entry->top : entry->bottom;
+            const int *edge = kind == MARGIN_CACHE_TOP ? entry->top
+                                                       : entry->bottom;
+            context->margin_edge[0] = edge[0];
+            context->margin_edge[1] = edge[1];
+            *value = edge[0] + edge[1];
+            if (kind == MARGIN_CACHE_TOP)
+                context->margin_collapses_through = entry->through;
             context->margin_cache_hits++;
             return true;
         }
@@ -97,9 +103,11 @@ static bool margin_cache_get(LayoutContext *context, lxb_dom_node_t *node,
 
 static void margin_cache_put(LayoutContext *context, lxb_dom_node_t *node,
                              const ComputedStyle *style, size_t depth,
-                             uint8_t kind, int value)
+                             uint8_t kind, const CollapsedMargin *margins)
 {
     if (context == NULL || node == NULL || style == NULL) return;
+    context->margin_edge[0] = margins->largest_positive;
+    context->margin_edge[1] = margins->smallest_negative;
     uint32_t signature = margin_style_signature(style, depth);
     size_t home = layout_pointer_hash(node)
                   & (LAYOUT_MARGIN_CACHE_CAPACITY - 1u);
@@ -127,8 +135,12 @@ static void margin_cache_put(LayoutContext *context, lxb_dom_node_t *node,
             .style_signature = signature
         };
     }
-    if (kind == MARGIN_CACHE_TOP) entry->top = value;
-    else entry->bottom = value;
+    if (kind == MARGIN_CACHE_TOP) {
+        memcpy(entry->top, context->margin_edge, sizeof(entry->top));
+        entry->through = context->margin_collapses_through;
+    } else {
+        memcpy(entry->bottom, context->margin_edge, sizeof(entry->bottom));
+    }
     entry->valid_mask |= kind;
     entry->stamp = ++context->margin_cache_clock;
 }
@@ -138,6 +150,53 @@ static void margin_cache_put(LayoutContext *context, lxb_dom_node_t *node,
 static int collapsed_inline_first_block_top(
     LayoutContext *context, lxb_dom_node_t *node,
     const ComputedStyle *style, size_t depth, int *margin);
+
+/* Whether generated content of a box that is otherwise empty keeps its two
+   margins apart. `floated`: it holds floats, which such content clears. */
+__attribute__((noinline))
+static bool generated_content_parts_margins(
+    LayoutContext *context, lxb_dom_node_t *node, const ComputedStyle *style,
+    bool floated, ComputedStyle *pseudo)
+{
+    for (int i = 0; i < 2; i++) {
+        *pseudo = layout_style_for_pseudo(
+            context, node, i == 0 ? PSEUDO_BEFORE : PSEUDO_AFTER, style);
+        if (!pseudo->generated_content || pseudo->hidden
+            || pseudo->display == DISPLAY_NONE || pseudo->out_of_flow
+            || pseudo->fixed_position || pseudo->float_mode != FLOAT_NONE)
+            continue;
+        if ((pseudo->display != DISPLAY_BLOCK
+             && pseudo->display != DISPLAY_INLINE)
+            || pseudo->generated_text_length != 0 || pseudo->has_height
+            || pseudo->min_height != 0
+            || pseudo->padding.top != 0 || pseudo->padding.bottom != 0
+            || pseudo->border.top != 0 || pseudo->border.bottom != 0
+            || (floated && pseudo->clear_mode != CLEAR_NONE)) return true;
+    }
+    return false;
+}
+
+/* An inline element without content or edges makes no line. */
+static bool empty_inline_wrapper(LayoutContext *context, lxb_dom_node_t *node,
+                                 const ComputedStyle *style, size_t depth)
+{
+    LayoutBlockScratch *scratch = layout_block_scratch_for_depth(context,
+                                                                 depth);
+    int margin = 0;
+    return scratch != NULL && style->display == DISPLAY_INLINE
+        && lxb_dom_node_first_child(node) == document_flat_first_child(node)
+        && (node->first_child == NULL
+            || (node->first_child == node->last_child
+                && node->first_child->type == LXB_DOM_NODE_TYPE_TEXT))
+        && style->padding.left == 0 && style->padding.right == 0
+        && style->border.left == 0 && style->border.right == 0
+        && style->margin.left == 0 && style->margin.right == 0
+        && collapsed_inline_first_block_top(context, node, style, depth,
+                                            &margin) == 0
+        && !generated_content_parts_margins(
+               context, node, style, false,
+               &scratch->traversal.collapse.through_child);
+}
 
 static bool block_collapses_through(
     LayoutContext *context, lxb_dom_node_t *node,
@@ -170,6 +229,7 @@ static bool block_collapses_through(
         || minimum_height != 0) {
         return false;
     }
+    bool floated = false;
     for (lxb_dom_node_t *child = document_flat_first_child(node);
          child != NULL; child = document_flat_next_sibling(child)) {
         if (child->type == LXB_DOM_NODE_TYPE_TEXT) {
@@ -185,15 +245,22 @@ static bool block_collapses_through(
         if (child_style->display == DISPLAY_NONE || child_style->hidden
             || child_style->out_of_flow || child_style->fixed_position
             || child_style->float_mode != FLOAT_NONE) {
+            floated = floated || (child_style->float_mode != FLOAT_NONE
+                                  && !child_style->out_of_flow
+                                  && !child_style->fixed_position
+                                  && !child_style->hidden);
             continue;
         }
+        if (empty_inline_wrapper(context, child, child_style, depth + 1))
+            continue;
         if (!block_item_has_collapsible_margins(child_style)
             || !block_collapses_through(
                 context, child, child_style, depth + 1)) {
             return false;
         }
     }
-    return true;
+    return !generated_content_parts_margins(context, node, style, floated,
+                                            child_style);
 }
 
 static int collapse_margin(const LayoutContext *context,
@@ -224,11 +291,12 @@ int layout_block_collapsed_block_top_margin(LayoutContext *context,
     }
     CollapsedMargin collapsed;
     collapsed_margin_reset(&collapsed, collapse_margin(context, style, true));
+    if (context != NULL) context->margin_collapses_through = false;
     if (depth >= LAYOUT_TREE_CALL_DEPTH_LIMIT
         || !block_parent_collapses_top(style)) {
         int value = collapsed_margin_value(&collapsed);
         margin_cache_put(
-            context, node, style, depth, MARGIN_CACHE_TOP, value);
+            context, node, style, depth, MARGIN_CACHE_TOP, &collapsed);
         return value;
     }
     LayoutBlockScratch *scratch = layout_block_scratch_for_depth(
@@ -238,7 +306,7 @@ int layout_block_collapsed_block_top_margin(LayoutContext *context,
            margin rather than a collapsed one. */
         int value = collapsed_margin_value(&collapsed);
         margin_cache_put(
-            context, node, style, depth, MARGIN_CACHE_TOP, value);
+            context, node, style, depth, MARGIN_CACHE_TOP, &collapsed);
         return value;
     }
     ComputedStyle *before = &scratch->traversal.collapse.pseudo;
@@ -248,7 +316,7 @@ int layout_block_collapsed_block_top_margin(LayoutContext *context,
         (void) collapsed_margin_add(&collapsed, collapse_margin(context, before, true));
         int value = collapsed_margin_value(&collapsed);
         margin_cache_put(
-            context, node, style, depth, MARGIN_CACHE_TOP, value);
+            context, node, style, depth, MARGIN_CACHE_TOP, &collapsed);
         return value;
     }
     FlatItemIterator *iterator = &scratch->traversal.collapse.iterator;
@@ -269,23 +337,27 @@ int layout_block_collapsed_block_top_margin(LayoutContext *context,
         if (block_item_has_collapsible_margins(&item->style)) {
             int descendant = layout_block_collapsed_block_top_margin(
                 context, item->node, &item->style, depth + 1);
-            (void) collapsed_margin_add(&collapsed, descendant);
+            (void) collapsed_margin_add_edge(context, &collapsed, descendant);
+            /* The margins of a child that holds nothing meet the next's. */
+            if (context->margin_collapses_through) continue;
             break;
         }
         int descendant = 0;
         int result = collapsed_inline_first_block_top(
             context, item->node, &item->style, depth + 1, &descendant);
         if (result > 0) {
-            (void) collapsed_margin_add(&collapsed, descendant);
+            (void) collapsed_margin_add_edge(context, &collapsed, descendant);
             break;
         }
         if (result < 0) break;
     }
-    if (block_collapses_through(context, node, style, depth)) {
+    context->margin_collapses_through =
+        block_collapses_through(context, node, style, depth);
+    if (context->margin_collapses_through) {
         (void) collapsed_margin_add(&collapsed, collapse_margin(context, style, false));
     }
     int value = collapsed_margin_value(&collapsed);
-    margin_cache_put(context, node, style, depth, MARGIN_CACHE_TOP, value);
+    margin_cache_put(context, node, style, depth, MARGIN_CACHE_TOP, &collapsed);
     return value;
 }
 
@@ -392,6 +464,51 @@ static bool collapsed_inline_last_block_bottom(
                context, last, child_style, depth + 1, margin);
 }
 
+/* The last child is empty: its margins, and those of any empty children
+   before it, meet the bottom margin of the last child that is not. */
+__attribute__((noinline))
+static void collapsed_empty_tail_margins(
+    LayoutContext *context, lxb_dom_node_t *node, const ComputedStyle *style,
+    size_t depth, CollapsedMargin *collapsed)
+{
+    LayoutBlockScratch *scratch = layout_block_scratch_for_depth(context,
+                                                                 depth);
+    if (scratch == NULL) return;
+    FlatItemIterator *iterator = &scratch->traversal.collapse.iterator;
+    FlatItem *item = &scratch->traversal.collapse.item;
+    FlatItem *last = &scratch->traversal.collapse.last;
+    CollapsedMargin tail = {0};
+    bool have_last = false;
+    flat_iterator_init(iterator, context, node, style);
+    iterator->include_whitespace = false;
+    while (flat_iterator_next(iterator, item)) {
+        if (item->style.out_of_flow || item->style.fixed_position
+            || item->style.float_mode != FLOAT_NONE) continue;
+        const LayoutNodeBox *box = item->anonymous_text
+                || !block_item_has_collapsible_margins(&item->style)
+            ? NULL : layout_box_for_node(context->layout, item->node);
+        if (box != NULL && box->height == 0) {
+            int margin = layout_block_collapsed_block_top_margin(
+                context, item->node, &item->style, depth + 1);
+            if (context->margin_collapses_through) {
+                (void) collapsed_margin_add_edge(context, &tail, margin);
+                continue;
+            }
+        }
+        *last = *item;
+        have_last = box != NULL;
+        tail.valid = false;
+    }
+    if (have_last)
+        (void) collapsed_margin_add_edge(context, collapsed,
+            layout_block_collapsed_block_bottom_margin(
+                context, last->node, &last->style, depth + 1));
+    if (tail.valid) {
+        (void) collapsed_margin_add(collapsed, tail.largest_positive);
+        (void) collapsed_margin_add(collapsed, tail.smallest_negative);
+    }
+}
+
 int layout_block_collapsed_block_bottom_margin(LayoutContext *context,
                                                lxb_dom_node_t *node,
                                                const ComputedStyle *style,
@@ -411,7 +528,7 @@ int layout_block_collapsed_block_bottom_margin(LayoutContext *context,
         || !block_parent_collapses_bottom(style, style->has_height)) {
         int value = collapsed_margin_value(&collapsed);
         margin_cache_put(
-            context, node, style, depth, MARGIN_CACHE_BOTTOM, value);
+            context, node, style, depth, MARGIN_CACHE_BOTTOM, &collapsed);
         return value;
     }
     LayoutBlockScratch *scratch = layout_block_scratch_for_depth(
@@ -419,7 +536,7 @@ int layout_block_collapsed_block_bottom_margin(LayoutContext *context,
     if (scratch == NULL) {
         int value = collapsed_margin_value(&collapsed);
         margin_cache_put(
-            context, node, style, depth, MARGIN_CACHE_BOTTOM, value);
+            context, node, style, depth, MARGIN_CACHE_BOTTOM, &collapsed);
         return value;
     }
     ComputedStyle *after = &scratch->traversal.collapse.pseudo;
@@ -428,7 +545,7 @@ int layout_block_collapsed_block_bottom_margin(LayoutContext *context,
         (void) collapsed_margin_add(&collapsed, collapse_margin(context, after, false));
         int value = collapsed_margin_value(&collapsed);
         margin_cache_put(
-            context, node, style, depth, MARGIN_CACHE_BOTTOM, value);
+            context, node, style, depth, MARGIN_CACHE_BOTTOM, &collapsed);
         return value;
     }
     FlatItemIterator *iterator = &scratch->traversal.collapse.iterator;
@@ -446,21 +563,35 @@ int layout_block_collapsed_block_bottom_margin(LayoutContext *context,
         *last = *item;
         have_last = true;
     }
+    if (have_last && !last->anonymous_text && style->min_height != 0) {
+        /* A minimum height that made the box taller keeps what it holds
+           from its edge (CSS 2.1 10.7). */
+        const LayoutNodeBox *own = layout_box_for_node(context->layout, node);
+        const LayoutNodeBox *end = layout_box_for_node(context->layout,
+                                                       last->node);
+        if (own != NULL && end != NULL
+            && end->y + end->height < own->y + own->height) have_last = false;
+    }
     if (have_last && !last->anonymous_text
         && block_item_has_collapsible_margins(&last->style)) {
         int descendant = layout_block_collapsed_block_bottom_margin(
             context, last->node, &last->style, depth + 1);
-        (void) collapsed_margin_add(&collapsed, descendant);
+        (void) collapsed_margin_add_edge(context, &collapsed, descendant);
+        const LayoutNodeBox *box = layout_box_for_node(context->layout,
+                                                       last->node);
+        if (box != NULL && box->height == 0)
+            collapsed_empty_tail_margins(context, node, style, depth,
+                                         &collapsed);
     } else if (have_last && !last->anonymous_text
                && (last->style.display == DISPLAY_INLINE
                    || last->style.display == DISPLAY_CONTENTS)) {
         int descendant = 0;
         if (collapsed_inline_last_block_bottom(
                 context, last->node, &last->style, depth + 1, &descendant))
-            (void) collapsed_margin_add(&collapsed, descendant);
+            (void) collapsed_margin_add_edge(context, &collapsed, descendant);
     }
     int value = collapsed_margin_value(&collapsed);
     margin_cache_put(
-        context, node, style, depth, MARGIN_CACHE_BOTTOM, value);
+        context, node, style, depth, MARGIN_CACHE_BOTTOM, &collapsed);
     return value;
 }

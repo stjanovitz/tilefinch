@@ -239,7 +239,7 @@ static uint64_t lite_login_identity_key(const BrowserSession *session,
         UINT64_C(14695981039346656037), (uintptr_t) session);
     key = lite_login_identity_mix(key, session->site_data_allowed);
     key = lite_login_identity_mix(key, (uint64_t) now);
-    for (size_t i = 0; i < BROWSER_COOKIE_ENTRIES; i++) {
+    for (size_t i = 0; i < session->cookie_capacity; i++) {
         const BrowserCookieEntry *entry = &session->cookies[i];
         if (entry->value == NULL) continue;
         key = lite_login_identity_mix(key, i);

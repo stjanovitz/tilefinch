@@ -422,8 +422,8 @@ static bool test_navigation_critical_hint_redirect_scope(
     CHECK(navigation_commit_html(
         &navigation, generation, source_url, prior, sizeof(prior) - 1,
         480, NULL, NULL, true));
-    snprintf(navigation.pending_navigation_referer,
-             sizeof(navigation.pending_navigation_referer), "%s",
+    snprintf(navigation.intent.initiator_url,
+             sizeof(navigation.intent.initiator_url), "%s",
              source_url);
     snprintf(start_url, sizeof(start_url),
              "http://127.0.0.1:%u/critical-chain-start", source_port);

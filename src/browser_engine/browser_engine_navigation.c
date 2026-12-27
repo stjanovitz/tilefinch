@@ -53,13 +53,8 @@ static TilefinchDiagnosticCode browser_engine_failure_code(
 static void browser_engine_navigation_restore_history(
     BrowserEngine *engine, BrowserEngineNavigationWork *work)
 {
-    if (engine == NULL || work == NULL || !work->history_move
-        || engine->navigation.history_count == 0
-        || engine->navigation.history_index == work->previous_history_index) {
-        return;
-    }
-    if (work->previous_history_index < engine->navigation.history_count)
-        engine->navigation.history_index = work->previous_history_index;
+    if (engine && work && work->history_move)
+        navigation_restore_history_index(&engine->navigation, work->previous_history_index);
 }
 
 lxb_dom_node_t *browser_engine_semantic_focus(
@@ -347,6 +342,16 @@ static bool browser_engine_reload_owns_current_entry(BrowserEngine *engine, cons
     return navigation_entry_is_same_document(&engine->navigation, entry)
         && (navigation_urls_share_document(url, entry->url)
             || navigation_urls_share_document(url, engine->navigation.page.document_url));
+}
+
+/* What the page is told about how it was reached. A replacement of the same
+   address, by script or by a refresh, is an ordinary navigation. */
+static ScriptVisitKind browser_engine_visit_kind(
+    const BrowserEngine *engine, bool history_move, bool rebind_reload)
+{
+    return history_move ? SCRIPT_VISIT_TRAVERSE
+        : rebind_reload && !engine->navigation.intent.replace_history
+            ? SCRIPT_VISIT_RELOAD : SCRIPT_VISIT_NAVIGATE;
 }
 
 static void browser_engine_capture_focus(const BrowserEngine *engine, PageViewState *view)
@@ -692,10 +697,7 @@ static void browser_engine_rollback_same_document_cursor(
     /* Used only when restore preflight fails before popstate/hashchange is
        dispatched. Once page script observes a history move, issuing inverse
        callbacks cannot reconstruct its state (or pruned forward entries). */
-    const NavigationEntry *ignored = NULL;
-    for (int i = 0; i < (delta > 0 ? delta : -delta); i++)
-        if (!(delta > 0 ? navigation_back(&engine->navigation, &ignored)
-                         : navigation_forward(&engine->navigation, &ignored))) break;
+    (void) navigation_move_history(&engine->navigation, -delta);
 }
 
 lxb_dom_node_t *browser_engine_attribute_owner(
@@ -760,9 +762,28 @@ static void browser_engine_apply_or_defer_autofocus(BrowserEngine *engine)
 }
 
 static void browser_engine_apply_initial_navigation_view(
-    BrowserEngine *engine, bool allow_autofocus)
+    BrowserEngine *engine, bool allow_autofocus, bool reloaded)
 {
     const NavigationEntry *entry = navigation_current(&engine->navigation);
+    int kept = reloaded && entry != NULL ? entry->scroll_y : 0;
+    if (kept != 0) {
+        /* A reload keeps the reader's place. The page's first focus may be
+           somewhere else; showing it must not move them. Still mark any
+           #fragment target so :target styling and <details> state match. */
+        if (entry != NULL && strchr(entry->url, '#') != NULL
+            && navigation_mark_fragment_target(&engine->navigation,
+                                               entry->url)) {
+            NavigationPage *page = &engine->navigation.page;
+            (void) script_runtime_commit_same_document(
+                page->runtime, entry->url, "", &page->script_result);
+            if (!browser_engine_settle_same_document_events(engine)) return;
+        }
+        if (allow_autofocus) (void) browser_engine_apply_autofocus(engine);
+        engine->autofocus_pending = false;
+        const PageViewState view = {.scroll_y = kept};
+        (void) browser_engine_restore_position(engine, &view, false);
+        return;
+    }
     if (entry != NULL && strchr(entry->url, '#') != NULL) {
         /* A cross-document fragment owns the initial viewport just as a
            same-document fragment does. Do not let deferred autofocus on a
@@ -770,6 +791,13 @@ static void browser_engine_apply_initial_navigation_view(
            History restoration and explicit preview scrolling are handled
            by the caller and retain their existing precedence. */
         engine->autofocus_pending = false;
+        if (navigation_mark_fragment_target(&engine->navigation, entry->url)) {
+            NavigationPage *page = &engine->navigation.page;
+            (void) script_runtime_commit_same_document(
+                page->runtime, entry->url, "", &page->script_result);
+            if (!browser_engine_settle_same_document_events(engine)) return;
+            entry = navigation_current(&engine->navigation);
+        }
         (void) navigation_scroll_to_fragment(&engine->navigation, entry->url);
     } else if (allow_autofocus) {
         browser_engine_apply_or_defer_autofocus(engine);
@@ -1005,7 +1033,7 @@ static BrowserNavigationJobStatus browser_engine_finish_navigation_work(
     if (succeeded) {
         if (!work->history_move && !user_scrolled_preview)
             browser_engine_apply_initial_navigation_view(
-                engine, provisional_focus == NULL);
+                engine, provisional_focus == NULL, work->rebind_reload);
         if (user_scrolled_preview) {
             /* Zero is an explicit position too: the reader may have
                scrolled down and returned to the top before commit. */
@@ -1156,6 +1184,7 @@ static bool browser_engine_begin_navigation_request(
        successful commit. An unrelated unrecorded load never inherits it. */
     bool rebind_reload = !record_history && strcmp(method, "GET") == 0
         && browser_engine_reload_owns_current_entry(engine, url);
+    if (rebind_reload) navigation_note_reload(&engine->navigation);
     size_t reload_history_index = engine->navigation.history_index;
     if (departure != BROWSER_VIEW_CAPTURED
         && !browser_engine_capture_page_view(engine) && departure == BROWSER_PROTECT_DRAFT
@@ -1172,8 +1201,7 @@ static bool browser_engine_begin_navigation_request(
     site_identity_clear_google_fallback();
     /* A deferred activation belongs to the page that committed it; one the
        frontend never took must not act on the next page. */
-    engine->provisional_activation = BROWSER_DEFERRED_ACTIVATION_IDLE;
-    engine->deferred_activation_target = NULL;
+    browser_engine_discard_activation(engine);
     /* Native HOME can become interactive before any page font file is read.
        If the user outruns Wi-Fi association, finish the two-face baseline
        here before the candidate is allowed to measure text. */
@@ -1254,8 +1282,10 @@ static bool browser_engine_begin_navigation_request(
             TILEFINCH_DIAGNOSTIC_INTERNAL_FAILED, "candidate-shell-hook",
             "could not install the candidate render-shell transaction");
     }
-    engine->navigation.candidate_graph_prepare = browser_engine_restore_candidate_controls;
+    engine->navigation.candidate_hooks.restore = browser_engine_restore_candidate_controls;
     work->hooks_installed = true;
+    engine->navigation.next_visit = browser_engine_visit_kind(
+        engine, departure == BROWSER_VIEW_CAPTURED, rebind_reload);
     uint64_t generation = navigation_begin(&engine->navigation);
     work->generation = generation;
     uint64_t navigation_started_us =
@@ -1268,7 +1298,7 @@ static bool browser_engine_begin_navigation_request(
         SiteAdapterPreferences preferences = {
             .navigation_initiator = engine->navigation.page.loaded
                 ? engine->navigation.page.document_url : NULL,
-            .navigation_user_activated = engine->navigation.pending_navigation_user_activated
+            .navigation_user_activated = engine->navigation.intent.user_activated
         };
         provider_preferences(engine, &preferences);
         work->adapter = site_adapter_load_begin(
@@ -1339,7 +1369,7 @@ bool browser_engine_take_script_navigation(BrowserEngine *engine,
         || !navigation_take_script_navigation(
                &engine->navigation, url, capacity, record_history))
         return false;
-    engine->script_navigation_attributed = true;
+    engine->navigation.intent.deferred = true;
     return true;
 }
 
@@ -1351,7 +1381,7 @@ NavigationRefreshTake browser_engine_take_refresh_navigation(
         &engine->navigation, url, capacity);
     /* The document is the initiator, as for a script navigation. */
     if (taken == NAVIGATION_REFRESH_TAKE_NAVIGATE)
-        engine->script_navigation_attributed = true;
+        engine->navigation.intent.deferred = true;
     return taken;
 }
 
@@ -1364,16 +1394,10 @@ bool browser_engine_capture_script_navigation_attribution(
     const BrowserEngine *engine, BrowserScriptNavigationAttribution *out)
 {
     if (engine == NULL || out == NULL
-        || !engine->script_navigation_attributed
-        || engine->navigation.pending_navigation_referer[0] == '\0')
+        || !engine->navigation.intent.deferred
+        || engine->navigation.intent.initiator_url[0] == '\0')
         return false;
-    snprintf(out->initiator_url, sizeof(out->initiator_url), "%s",
-             engine->navigation.pending_navigation_referer);
-    out->user_activated =
-        engine->navigation.pending_navigation_user_activated;
-    /* The first attempt's navigation_begin takes the arming with it. */
-    out->replace_history = engine->navigation.history_replace_armed;
-    out->replace_url_hash = engine->navigation.history_replace_url_hash;
+    *out = engine->navigation.intent;
     return true;
 }
 
@@ -1382,17 +1406,8 @@ void browser_engine_restore_script_navigation_attribution(
 {
     if (engine == NULL || attribution == NULL
         || attribution->initiator_url[0] == '\0') return;
-    snprintf(engine->navigation.pending_navigation_referer,
-             sizeof(engine->navigation.pending_navigation_referer), "%s",
-             attribution->initiator_url);
-    engine->navigation.pending_navigation_user_activated =
-        attribution->user_activated;
-    if (attribution->replace_history) {
-        engine->navigation.history_replace_url_hash =
-            attribution->replace_url_hash;
-        engine->navigation.history_replace_armed = true;
-    }
-    engine->script_navigation_attributed = true;
+    navigation_clear_intent(&engine->navigation);
+    engine->navigation.intent = *attribution;
 }
 
 bool browser_engine_collect_script_form_submission(BrowserEngine *engine,
@@ -1492,8 +1507,7 @@ static bool browser_feed_start(BrowserEngine *engine, const char *source,
     route->listing = listing;
     memcpy(route->source, source, n);
     memcpy(route->feed, url, m);
-    engine->navigation.pending_navigation_referer[0] = 0;
-    engine->navigation.pending_navigation_user_activated = false;
+    navigation_clear_intent(&engine->navigation);
     if (!browser_engine_begin_navigation_request(engine, route->feed, "GET",
             NULL, 0, NULL, limit < FEED_VIEW_BYTES ? limit : FEED_VIEW_BYTES,
             timeout, true, false, BROWSER_PROTECT_DRAFT)) {
@@ -1664,24 +1678,37 @@ bool browser_engine_begin_navigation_url(
     long timeout_ms, bool record_history)
 {
     if (!navigation_start_ready(engine, maximum_bytes, timeout_ms)) return false;
+    NavigationSession *nav = &engine->navigation;
+    if (nav->intent.deferred && !navigation_intent_matches(nav, url))
+        navigation_clear_intent(nav);
+    int delta = nav->intent.history_delta;
+    nav->intent.history_delta = 0;
+    const char *entry_url = navigation_traversal_url(nav, delta);
+    if (engine->navigation.intent.deferred && entry_url != NULL
+        && url != NULL && strcmp(entry_url, url) == 0) {
+        /* history.go() to another document asks for the page as Back does:
+           the document it leaves is not that page's referrer. */
+        navigation_clear_intent(nav);
+        return browser_engine_begin_history_by(engine, delta, maximum_bytes,
+                                               timeout_ms);
+    }
     browser_engine_embed_hop_navigation(engine, NULL);
     /* An explicit replacement (Reload) requests fresh provider facts.
        History moves use their own entry point and retain bounded reuse. */
     if (!record_history && engine->navigation.page.loaded)
         browser_session_site_adapter_document_cache_clear(ENGINE_SESSION(engine));
-    if (!engine->script_navigation_attributed) {
-        engine->navigation.pending_navigation_referer[0] = '\0';
-        engine->navigation.pending_navigation_user_activated = false;
+    if (!engine->navigation.intent.deferred) {
+        navigation_clear_intent(nav);
         /* A browser-initiated address (typed, bookmarked, restored) is the
            user's: the refresh loop guard starts over. */
         navigation_note_user_input(&engine->navigation);
-    } else if (engine->navigation.pending_navigation_referer[0] == '\0') {
+    } else if (engine->navigation.intent.initiator_url[0] == '\0') {
         /* A script without a document initiator is never a typed address. */
-        engine->navigation.pending_navigation_user_activated = false;
+        engine->navigation.intent.user_activated = false;
     }
     bool prefer = engine->prefer_feed && record_history
-        && !engine->script_navigation_attributed && url;
-    engine->script_navigation_attributed = false;
+        && !engine->navigation.intent.deferred && url;
+    engine->navigation.intent.deferred = false;
     const char *original = prefer ? browser_engine_feed_original(engine) : NULL;
     if (original && !strcmp(original, url)) prefer = false;
     if (prefer && browser_feed_cached(engine, url, maximum_bytes, timeout_ms))
@@ -1693,6 +1720,14 @@ bool browser_engine_begin_navigation_url(
         maximum_bytes, timeout_ms, record_history, false, BROWSER_CAPTURE_VIEW);
     if (started) engine->navigation_work.offer_preferred_feed = prefer;
     return started;
+}
+
+static void note_action_intent(
+    BrowserEngine *engine, const ControllerAction *action)
+{
+    navigation_note_intent(&engine->navigation, action->url,
+        action->type == CONTROLLER_ACTION_FORM_SUBMIT ? NAV_INTENT_FORM : NAV_INTENT_LINK,
+        action->navigation_source == CONTROLLER_NAVIGATION_USER, false);
 }
 
 bool browser_engine_begin_navigation_action(
@@ -1716,15 +1751,7 @@ bool browser_engine_begin_navigation_action(
                 NULL, 0, NULL, maximum_bytes, timeout_ms, true, false, BROWSER_FEED_MORE);
     }
     browser_engine_embed_hop_navigation(engine, action);
-    const char *current_url =
-        navigation_active_document_url(&engine->navigation);
-    if (current_url != NULL) {
-        snprintf(engine->navigation.pending_navigation_referer,
-                 sizeof(engine->navigation.pending_navigation_referer),
-                 "%s", current_url);
-    }
-    engine->navigation.pending_navigation_user_activated =
-        action->navigation_source == CONTROLLER_NAVIGATION_USER;
+    note_action_intent(engine, action);
     if (action->navigation_source == CONTROLLER_NAVIGATION_USER)
         navigation_note_user_input(&engine->navigation);
     const char *method = action->type == CONTROLLER_ACTION_FORM_SUBMIT
@@ -1743,7 +1770,7 @@ bool browser_engine_begin_navigation_action(
         browser_engine_embed_hop_departure(engine, true);
         bool committed = browser_engine_commit_same_document_action(
             engine, action->url);
-        engine->navigation.pending_navigation_user_activated = false;
+        navigation_clear_intent(&engine->navigation);
         work->status = committed ? BROWSER_NAVIGATION_JOB_SUCCEEDED
                                  : BROWSER_NAVIGATION_JOB_FAILED;
         work->metrics.status = work->status;
@@ -1767,10 +1794,7 @@ bool browser_engine_begin_navigation_action(
             && action->navigation_source == CONTROLLER_NAVIGATION_USER
                 ? BROWSER_PROTECT_DRAFT : BROWSER_CAPTURE_VIEW);
     if (began) engine->navigation_work.offer_preferred_feed = prefer;
-    if (!began) {
-        engine->navigation.pending_navigation_user_activated = false;
-        engine->navigation.pending_navigation_referer[0] = '\0';
-    }
+    if (!began) navigation_clear_intent(&engine->navigation);
     return began;
 }
 
@@ -1782,32 +1806,16 @@ typedef struct {
     BrowserHistoryView view;
 } BrowserHistoryRestore;
 
-/* The bounded history window can shift on a step, so check document
-   identity on the actual target, not the adjacent array slot. The inverse
-   step recycles the same record and needs no allocation. */
-const char *browser_engine_history_destination(const NavigationSession *nav, int delta)
-{
-    if (!nav || !delta || delta < -63 || delta > 63) return NULL;
-    if (delta == 1 || delta == -1) return navigation_neighbor_url(nav, delta > 0);
-    int target = (int)nav->history_index + delta;
-    return target >= 0 && (size_t)target < nav->history_count ? nav->history[target].url : NULL;
-}
-
 bool browser_turn_history_local(const BrowserEngine *engine, int delta)
 {
-    const NavigationSession *nav = browser_engine_navigation_view(engine);
-    if (!browser_engine_history_destination(nav, delta)) return false;
-    int target = (int)nav->history_index + delta;
-    /* Outside the resident window only a one-step shift is possible.
-       Spilled script positions are owned by the live page itself. */
-    return target < 0 || (size_t)target >= nav->history_count
-        || navigation_entry_is_same_document(nav, &nav->history[target]);
+    bool local = false;
+    return navigation_history_destination(browser_engine_navigation_view(engine),
+                                          delta, &local) && local;
 }
 
 const char *browser_turn_history_url(const BrowserEngine *engine, int delta)
 {
-    return browser_turn_history_local(engine, delta) ? NULL :
-        browser_engine_history_destination(browser_engine_navigation_view(engine), delta);
+    return navigation_traversal_url(browser_engine_navigation_view(engine), delta);
 }
 
 bool browser_engine_draft_at_risk(BrowserEngine *engine,
@@ -1818,8 +1826,7 @@ bool browser_engine_draft_at_risk(BrowserEngine *engine,
     if (link && (link->type != CONTROLLER_ACTION_NAVIGATE || link->feed_more
         || link->navigation_source != CONTROLLER_NAVIGATION_USER
         || navigation_url_is_same_document(&engine->navigation, link->url))) return false;
-    if (delta && (!browser_engine_history_destination(&engine->navigation, delta)
-        || browser_turn_history_local(engine, delta))) return false;
+    if (delta && !navigation_traversal_url(&engine->navigation, delta)) return false;
 #ifdef TILEFINCH_WINDOW_ACTIONS
     if (script_runtime_confirm_leave(engine->navigation.page.runtime)) return true;
 #endif
@@ -1832,18 +1839,12 @@ static const NavigationEntry *take_history_target(
 {
     NavigationSession *nav = &engine->navigation;
     if (declined) *declined = false;
-    if (!browser_engine_history_destination(nav, delta)) return NULL;
+    if (!navigation_history_destination(nav, delta, NULL)) return NULL;
     bool complete = browser_engine_capture_page_view(engine);
     browser_engine_cancel_idle_work(engine);
-    const NavigationEntry *entry = NULL;
     /* Move the cursor only: no intermediate loads, events or draft captures. */
-    if (delta == 1 || delta == -1) {
-        if (!(delta > 0 ? navigation_forward(nav, &entry) : navigation_back(nav, &entry)))
-            return NULL;
-    } else {
-        nav->history_index = (size_t)((int)nav->history_index + delta);
-        entry = navigation_current(nav);
-    }
+    const NavigationEntry *entry = navigation_move_history(nav, delta);
+    if (!entry) return NULL;
     if (!complete && !navigation_entry_is_same_document(nav, entry)
         && !departure_confirmed(engine)) {
         if (declined) *declined = true;
@@ -2005,9 +2006,7 @@ static BrowserNavigationJobStatus browser_engine_google_fallback(
         || engine->navigation_work.history_traversal
         || !site_adapter_handles_navigation("GET", url)) return finished;
     bool record_history = engine->navigation_work.record_history;
-    engine->navigation.pending_navigation_referer[0] = '\0';
-    engine->navigation.pending_navigation_user_activated = false;
-    engine->script_navigation_attributed = false;
+    navigation_clear_intent(&engine->navigation);
     if (!browser_engine_begin_navigation_request(
             engine, url, "GET", NULL, 0, NULL,
             engine->config.maximum_document_bytes,
@@ -2536,8 +2535,7 @@ static bool browser_engine_run_load(BrowserEngine *engine,
     }
     /* Native and other synchronous replacements have the same input
        boundary as a responsive URL navigation. */
-    engine->provisional_activation = BROWSER_DEFERRED_ACTIVATION_IDLE;
-    engine->deferred_activation_target = NULL;
+    browser_engine_discard_activation(engine);
     engine->navigation.replacement_preserve_incumbent = browser_engine_live_text_draft(engine);
     /* The incumbent remains the visual/DOM rollback candidate, but its
        optional resource and script fetches must not occupy every shared PSP
@@ -2569,7 +2567,7 @@ static bool browser_engine_run_load(BrowserEngine *engine,
             TILEFINCH_DIAGNOSTIC_INTERNAL_FAILED, "candidate-shell-hook",
             "could not install the candidate render-shell transaction");
     }
-    engine->navigation.candidate_graph_prepare = browser_engine_restore_candidate_controls;
+    engine->navigation.candidate_hooks.restore = browser_engine_restore_candidate_controls;
     uint64_t generation = navigation_begin(&engine->navigation);
     bool loaded = operation(engine, generation, opaque);
     engine->navigation.replacement_preserve_incumbent = false;
@@ -2860,7 +2858,7 @@ static bool browser_engine_load_url_with_options(
         /* The explicit controller path supplies attribution. A subsequent
            typed/reloaded URL must not inherit that controller gesture. */
         .adapter_user_activated = !capture_view && engine != NULL
-            && engine->navigation.pending_navigation_user_activated
+            && engine->navigation.intent.user_activated
     };
     /* A synchronous URL load is the embedder's (typed, reloaded, a lab
        command): the refresh loop guard starts over. */
@@ -2874,12 +2872,15 @@ static bool browser_engine_load_url_with_options(
     bool rebind_reload = engine != NULL && !record_history
         && !engine->navigation_work.history_move
         && browser_engine_reload_owns_current_entry(engine, url);
+    if (rebind_reload) navigation_note_reload(&engine->navigation);
     size_t reload_history_index = engine->navigation.history_index;
     size_t saved_maximum = engine->config.maximum_document_bytes;
     long saved_timeout = engine->config.navigation_timeout_ms;
     engine->config.maximum_document_bytes = maximum_bytes;
     engine->config.navigation_timeout_ms = timeout_ms;
     site_identity_clear_google_fallback();
+    engine->navigation.next_visit = browser_engine_visit_kind(
+        engine, engine->navigation_work.history_move, rebind_reload);
     bool loaded = browser_engine_run_load(
         engine, browser_engine_do_load_url, &load, TILEFINCH_SUBSYSTEM_NETWORK,
         TILEFINCH_DIAGNOSTIC_NETWORK_FAILED);
@@ -2923,7 +2924,8 @@ static bool browser_engine_load_url_with_options(
        viewport; otherwise a fresh history entry honors autofocus. History
        traversal uses its separate saved-focus/scroll restoration path. */
     if (loaded)
-        browser_engine_apply_initial_navigation_view(engine, record_history);
+        browser_engine_apply_initial_navigation_view(
+            engine, record_history, rebind_reload);
     engine->config.maximum_document_bytes = saved_maximum;
     engine->config.navigation_timeout_ms = saved_timeout;
     return loaded;
@@ -3037,9 +3039,7 @@ bool browser_engine_history_step_rollback(BrowserEngine *engine, bool forward)
     if (engine == NULL || !engine->navigation_ready
         || browser_engine_navigation_pending(engine)) return false;
     browser_engine_cancel_idle_work(engine);
-    const NavigationEntry *ignored = NULL;
-    return forward ? navigation_back(&engine->navigation, &ignored)
-                   : navigation_forward(&engine->navigation, &ignored);
+    return navigation_move_history(&engine->navigation, forward ? -1 : 1) != NULL;
 }
 
 BrowserHistoryOutcome browser_engine_open_local_by(
@@ -3047,7 +3047,7 @@ BrowserHistoryOutcome browser_engine_open_local_by(
     bool restore_scroll, BrowserHistoryOpen open, void *context)
 {
     const char *target = engine && engine->navigation_ready
-        ? browser_engine_history_destination(&engine->navigation, delta) : NULL;
+        ? navigation_history_destination(&engine->navigation, delta, NULL) : NULL;
     if (!target || !expected_url || !open || strcmp(target, expected_url))
         return BROWSER_HISTORY_UNAVAILABLE;
     int scroll = 0;
@@ -3243,22 +3243,6 @@ bool browser_engine_restore_view_with_identity(
     return true;
 }
 
-/* What a site adapter's page opened by a page action is told about it:
-   the page it was opened from, and whether the user asked for it. */
-static void browser_engine_note_adapter_navigation(
-    BrowserEngine *engine, const ControllerAction *action)
-{
-    const char *current_url =
-        navigation_active_document_url(&engine->navigation);
-    if (current_url != NULL) {
-        snprintf(engine->navigation.pending_navigation_referer,
-                 sizeof(engine->navigation.pending_navigation_referer),
-                 "%s", current_url);
-    }
-    engine->navigation.pending_navigation_user_activated =
-        action->navigation_source == CONTROLLER_NAVIGATION_USER;
-}
-
 bool browser_engine_execute_action(BrowserEngine *engine,
                                    const ControllerAction *action,
                                    size_t maximum_bytes,
@@ -3306,7 +3290,7 @@ bool browser_engine_execute_action(BrowserEngine *engine,
     browser_engine_embed_hop_departure(engine, true);
     if (strcasecmp(method, "GET") == 0
         && site_adapter_handles_navigation(method, action->url)) {
-        browser_engine_note_adapter_navigation(engine, action);
+        note_action_intent(engine, action);
         return browser_engine_load_url_with_options(
             engine, action->url, maximum_bytes, timeout_ms, true, false);
     }
@@ -3336,7 +3320,7 @@ bool browser_engine_execute_action(BrowserEngine *engine,
         FetchChainFacts chain = engine->navigation.last_chain;
         long http_status = engine->navigation.last_http_status;
         browser_engine_handoff_chain(&chain);
-        browser_engine_note_adapter_navigation(engine, action);
+        note_action_intent(engine, action);
         bool opened = browser_engine_load_url_with_limits(
             engine, handoff, maximum_bytes, timeout_ms, true);
         provider_note_landing(

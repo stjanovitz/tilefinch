@@ -1,4 +1,4 @@
-include(FetchContent)
+include(cmake/TilefinchArchive.cmake)
 find_program(PATCH_EXECUTABLE patch REQUIRED)
 
 # A build tree can outlive dependency sources in another, pruned build tree.
@@ -328,13 +328,7 @@ if(PSP_BROWSER_ENABLE_WEB_FONTS)
     endif()
 endif()
 
-if(PSP_BROWSER_USE_COMPILER_CACHE AND NOT CMAKE_C_COMPILER_LAUNCHER)
-    find_program(PSP_BROWSER_COMPILER_CACHE NAMES ccache sccache NO_CACHE)
-    if(PSP_BROWSER_COMPILER_CACHE)
-        set(CMAKE_C_COMPILER_LAUNCHER "${PSP_BROWSER_COMPILER_CACHE}")
-        message(STATUS "Compiler cache: ${PSP_BROWSER_COMPILER_CACHE}")
-    endif()
-endif()
+include("${CMAKE_CURRENT_LIST_DIR}/TilefinchCompilerCache.cmake")
 
 set(LEXBOR_BUILD_SHARED OFF CACHE BOOL "" FORCE)
 set(LEXBOR_BUILD_STATIC ON CACHE BOOL "" FORCE)
@@ -352,13 +346,12 @@ if(PSP_BROWSER_VENDOR_DIR AND EXISTS "${PSP_BROWSER_VENDOR_DIR}/lexbor/CMakeList
     set(PSP_BROWSER_LEXBOR_SOURCE_DIR "${PSP_BROWSER_VENDOR_DIR}/lexbor")
     set(PSP_BROWSER_LEXBOR_NEEDS_ADD_SUBDIRECTORY ON)
 else()
-    FetchContent_Declare(
+    tilefinch_fetch_archive(
         lexbor
         URL https://github.com/lexbor/lexbor/archive/refs/tags/v3.0.0.tar.gz
         URL_HASH SHA256=eafaa79ef9871f0bbb1978eda8677d184f7ecdcaa203d7cd25b3f86e32c014c2
         DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     )
-    FetchContent_MakeAvailable(lexbor)
     set(PSP_BROWSER_LEXBOR_SOURCE_DIR "${lexbor_SOURCE_DIR}")
     set(PSP_BROWSER_LEXBOR_NEEDS_ADD_SUBDIRECTORY OFF)
 endif()
@@ -425,9 +418,9 @@ endif()
 # updates the two pins in the same commit.
 set(tilefinch_quickjs_vendor_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/quickjs")
 set(tilefinch_quickjs_vendor_c_sha256
-        "d78c758f76f11696d4280d81f27b4eae7825e7025b54c998e7d30f8de859abe4")
+        "55541e26143f53f519bcd0d7aa965f617081129e2000b838c0336038b399e630")
 set(tilefinch_quickjs_vendor_h_sha256
-        "b05dc13159b4931cb80487d8a488ce5da8071d898731c4c10c243ec61721203b")
+        "e98619e6b42afc21b895cfd5cf7aadc1174875cafa42963d6c3597e3e9549eb6")
 file(SHA256 "${tilefinch_quickjs_vendor_dir}/quickjs.c" tilefinch_quickjs_c_sha256)
 file(SHA256 "${tilefinch_quickjs_vendor_dir}/quickjs.h" tilefinch_quickjs_h_sha256)
 if(NOT tilefinch_quickjs_c_sha256 STREQUAL tilefinch_quickjs_vendor_c_sha256
@@ -794,7 +787,7 @@ if((NOT PSP AND PSP_BROWSER_ENABLE_HOST_WEBASSEMBLY) OR PSP)
         set(TILEFINCH_WAMR_SOURCE_DIR
             "${PSP_BROWSER_WAMR_SOURCE_DIR}")
     else()
-        FetchContent_Declare(
+        tilefinch_fetch_archive(
             tilefinch_wamr_source
             URL https://github.com/bytecodealliance/wasm-micro-runtime/archive/refs/tags/WAMR-2.4.5.tar.gz
             URL_HASH SHA256=1ab09d51099f276ca4a1d6629f6b589aab2bd0caa01445e05031a4bed22c199b
@@ -807,7 +800,6 @@ if((NOT PSP AND PSP_BROWSER_ENABLE_HOST_WEBASSEMBLY) OR PSP)
         # threading even during a PSP cross-build. Tilefinch consumes only
         # runtime_lib.cmake through the tightly configured subdirectory below,
         # so populate the pinned source without adding its project.
-        FetchContent_MakeAvailable(tilefinch_wamr_source)
         set(TILEFINCH_WAMR_SOURCE_DIR
             "${tilefinch_wamr_source_SOURCE_DIR}")
     endif()
@@ -871,13 +863,12 @@ endif()
 if(PSP_BROWSER_VENDOR_DIR AND EXISTS "${PSP_BROWSER_VENDOR_DIR}/stb/stb_truetype.h")
     set(stb_SOURCE_DIR "${PSP_BROWSER_VENDOR_DIR}/stb")
 else()
-    FetchContent_Declare(
+    tilefinch_fetch_archive(
         stb
         URL https://github.com/nothings/stb/archive/31c1ad37456438565541f4919958214b6e762fb4.tar.gz
         URL_HASH SHA256=e4e3bba9c572a4a4148373a914d88ea0f0d11de8cc2c66739926e7eca0223319
         DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     )
-    FetchContent_MakeAvailable(stb)
 endif()
 # src/image_decode.c decodes a JPEG that is shown smaller than its source by
 # storing each IDCT block box-averaged by 2, 4 or 8, so the full-resolution
@@ -912,13 +903,12 @@ endif()
 if(PSP_BROWSER_VENDOR_DIR AND EXISTS "${PSP_BROWSER_VENDOR_DIR}/dejavu-fonts/ttf/DejaVuSans.ttf")
     set(dejavu_fonts_SOURCE_DIR "${PSP_BROWSER_VENDOR_DIR}/dejavu-fonts")
 else()
-    FetchContent_Declare(
+    tilefinch_fetch_archive(
         dejavu_fonts
         URL https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-2.37.zip
         URL_HASH SHA256=7576310b219e04159d35ff61dd4a4ec4cdba4f35c00e002a136f00e96a908b0a
         DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     )
-    FetchContent_MakeAvailable(dejavu_fonts)
 endif()
 
 set(PSP_BROWSER_SANS_FONT "${dejavu_fonts_SOURCE_DIR}/ttf/DejaVuSans.ttf"
@@ -948,13 +938,12 @@ set(PSP_BROWSER_METRIC_SANS_BOLD_FONT
 if(PSP_BROWSER_VENDOR_DIR AND EXISTS "${PSP_BROWSER_VENDOR_DIR}/nanosvg/src/nanosvg.h")
     set(nanosvg_SOURCE_DIR "${PSP_BROWSER_VENDOR_DIR}/nanosvg")
 else()
-    FetchContent_Declare(
+    tilefinch_fetch_archive(
         nanosvg
         URL https://github.com/memononen/nanosvg/archive/239e102ec2c691f2902e20ace2ed36ee4a35cfe6.tar.gz
         URL_HASH SHA256=2bc68bdb518d7800252042e5cad50a0ab321596f0cbf49ef2a752926329063d2
         DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     )
-    FetchContent_MakeAvailable(nanosvg)
 endif()
 set(nanosvg_patches
     "${PSP_BROWSER_NANOSVG_PATCH}" "${PSP_BROWSER_NANOSVG_GEOMETRY_PATCH}"
@@ -965,7 +954,10 @@ set(nanosvg_patches
     "${CMAKE_CURRENT_SOURCE_DIR}/patches/nanosvg-239e102-current-color.patch"
     "${CMAKE_CURRENT_SOURCE_DIR}/patches/nanosvg-239e102-text-spaces.patch"
     "${CMAKE_CURRENT_SOURCE_DIR}/patches/nanosvg-239e102-edges-past-border.patch"
-    "${CMAKE_CURRENT_SOURCE_DIR}/patches/nanosvg-239e102-bare-empty-element.patch")
+    "${CMAKE_CURRENT_SOURCE_DIR}/patches/nanosvg-239e102-bare-empty-element.patch"
+    "${CMAKE_CURRENT_SOURCE_DIR}/patches/nanosvg-239e102-css-paints.patch"
+    "${CMAKE_CURRENT_SOURCE_DIR}/patches/nanosvg-239e102-gradient-inheritance.patch"
+    "${CMAKE_CURRENT_SOURCE_DIR}/patches/nanosvg-239e102-svg-properties.patch")
 # The NanoSVG patches form a chain (the row-bounds patch rewrites the
 # bounded-fixed-edges limit), so they go to cmake/apply_patch.cmake as one
 # ordered list: an earlier patch the tree has no record of is checked with
@@ -1002,13 +994,12 @@ set(WEBP_BUILD_LIBWEBPMUX OFF CACHE BOOL "" FORCE)
 set(WEBP_BUILD_EXTRAS OFF CACHE BOOL "" FORCE)
 set(WEBP_USE_THREAD OFF CACHE BOOL "" FORCE)
 set(WEBP_ENABLE_SIMD OFF CACHE BOOL "" FORCE)
-FetchContent_Declare(
+tilefinch_fetch_archive(
     libwebp
     URL https://github.com/webmproject/libwebp/archive/refs/tags/v1.6.0.tar.gz
     URL_HASH SHA256=93a852c2b3efafee3723efd4636de855b46f9fe1efddd607e1f42f60fc8f2136
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
-FetchContent_MakeAvailable(libwebp)
 execute_process(
     COMMAND "${CMAKE_COMMAND}"
         "-DPATCH_SOURCE_DIR=${libwebp_SOURCE_DIR}"

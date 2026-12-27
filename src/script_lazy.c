@@ -1,4 +1,5 @@
 #include "tilefinch/script_lazy.h"
+#include "tilefinch/platform.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -465,7 +466,15 @@ static bool lexer_next(JsLexer *lexer, JsToken *token)
     if (lexer == NULL || lexer->failed || lexer->work_remaining == NULL
         || *lexer->work_remaining == 0
         || !lexer_skip_space_and_comments(lexer)) return false;
-    (*lexer->work_remaining)--;
+    /* Speculative parses and nested templates already share one work
+       counter. Service input even inside a single large factory. Poison
+       the shared counter on cancellation so backtracking cannot retry. */
+    size_t remaining = --*lexer->work_remaining;
+    if ((remaining & 4095u) == 0 && lexer->offset >= 4096u
+        && !tilefinch_platform_cooperate("script-bundle", lexer->offset)) {
+        *lexer->work_remaining = 0;
+        return false;
+    }
     token->begin = lexer->offset;
     if (lexer->offset == lexer->length) {
         token->kind = JS_TOKEN_EOF;
@@ -804,30 +813,11 @@ static bool parse_parameters(JsLexer *lexer, bool parenthesized,
     return true;
 }
 
-static bool parse_factory(JsLexer *lexer, const JsToken *first,
-                          ScriptLazyFactory *factory, bool *uses_import_meta)
+static bool parse_factory_body(JsLexer *lexer, ScriptLazyFactory *factory,
+                               bool *uses_import_meta)
 {
-    memset(factory, 0, sizeof(*factory));
-    if (uses_import_meta != NULL) *uses_import_meta = false;
-    factory->source_offset = first->begin;
     JsToken token;
-    if (bytes_equal(lexer->source, first, "function")) {
-        factory->kind = SCRIPT_LAZY_FACTORY_FUNCTION;
-        if (!expect_token(lexer, "(", NULL)
-            || !parse_parameters(lexer, true, &factory->arity)
-            || !expect_token(lexer, "{", &token)) return false;
-    } else {
-        factory->kind = SCRIPT_LAZY_FACTORY_ARROW;
-        if (token_is(lexer->source, first, '(')) {
-            if (!parse_parameters(lexer, true, &factory->arity)) return false;
-        } else if (first->kind == JS_TOKEN_IDENTIFIER) {
-            factory->arity = 1;
-        } else {
-            return false;
-        }
-        if (!expect_token(lexer, "=>", NULL)
-            || !expect_token(lexer, "{", &token)) return false;
-    }
+    if (!expect_token(lexer, "{", &token)) return false;
     size_t braces = 1;
     uint8_t meta_state = 0; /* 1: saw import, 2: saw import. */
     while (braces != 0) {
@@ -856,6 +846,30 @@ static bool parse_factory(JsLexer *lexer, const JsToken *first,
     return factory->source_length != 0;
 }
 
+static bool parse_factory(JsLexer *lexer, const JsToken *first,
+                          ScriptLazyFactory *factory, bool *uses_import_meta)
+{
+    memset(factory, 0, sizeof(*factory));
+    if (uses_import_meta != NULL) *uses_import_meta = false;
+    factory->source_offset = first->begin;
+    if (bytes_equal(lexer->source, first, "function")) {
+        factory->kind = SCRIPT_LAZY_FACTORY_FUNCTION;
+        if (!expect_token(lexer, "(", NULL)
+            || !parse_parameters(lexer, true, &factory->arity)) return false;
+    } else {
+        factory->kind = SCRIPT_LAZY_FACTORY_ARROW;
+        if (token_is(lexer->source, first, '(')) {
+            if (!parse_parameters(lexer, true, &factory->arity)) return false;
+        } else if (first->kind == JS_TOKEN_IDENTIFIER) {
+            factory->arity = 1;
+        } else {
+            return false;
+        }
+        if (!expect_token(lexer, "=>", NULL)) return false;
+    }
+    return parse_factory_body(lexer, factory, uses_import_meta);
+}
+
 static bool parse_method_factory(JsLexer *lexer, const JsToken *open_paren,
                                  ScriptLazyFactory *factory,
                                  bool *uses_import_meta)
@@ -864,35 +878,8 @@ static bool parse_method_factory(JsLexer *lexer, const JsToken *open_paren,
     if (uses_import_meta != NULL) *uses_import_meta = false;
     factory->kind = SCRIPT_LAZY_FACTORY_METHOD;
     factory->source_offset = open_paren->begin;
-    JsToken token;
-    if (!parse_parameters(lexer, true, &factory->arity)
-        || !expect_token(lexer, "{", &token)) return false;
-    size_t braces = 1;
-    uint8_t meta_state = 0;
-    while (braces != 0) {
-        if (!lexer_next(lexer, &token) || token.kind == JS_TOKEN_EOF) {
-            return false;
-        }
-        if (uses_import_meta != NULL && !*uses_import_meta) {
-            if (meta_state == 2 && token.kind == JS_TOKEN_IDENTIFIER
-                && bytes_equal(lexer->source, &token, "meta")) {
-                *uses_import_meta = true;
-            } else if (meta_state == 1 && token.kind == JS_TOKEN_PUNCTUATOR
-                       && token_is(lexer->source, &token, '.')) {
-                meta_state = 2;
-            } else if (token.kind == JS_TOKEN_IDENTIFIER
-                       && bytes_equal(lexer->source, &token, "import")) {
-                meta_state = 1;
-            } else {
-                meta_state = 0;
-            }
-        }
-        if (token.kind != JS_TOKEN_PUNCTUATOR) continue;
-        if (token_is(lexer->source, &token, '{')) braces++;
-        else if (token_is(lexer->source, &token, '}')) braces--;
-    }
-    factory->source_length = token.end - factory->source_offset;
-    return factory->source_length != 0;
+    if (!parse_parameters(lexer, true, &factory->arity)) return false;
+    return parse_factory_body(lexer, factory, uses_import_meta);
 }
 
 static bool parse_chunk_ids(JsLexer *lexer)

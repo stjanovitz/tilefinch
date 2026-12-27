@@ -319,11 +319,57 @@ bool style_retained_pseudo_absent(const Stylesheet *sheet,
     return true;
 }
 
+/* The elements a rule sweep is about: those in the subtrees of `nodes`, or
+   of their parents. NULL stands for the whole document. */
+typedef struct {
+    const lxb_dom_node_t *const *nodes;
+    size_t node_count;
+    bool parent_scope;
+} StyleRetainedReach;
+
+static const lxb_dom_node_t *style_retained_reach_scope(
+    const StyleRetainedReach *reach, size_t index)
+{
+    const lxb_dom_node_t *scope = reach->nodes[index];
+    return scope != NULL && reach->parent_scope && scope->parent != NULL
+        ? scope->parent : scope;
+}
+
+static bool style_retained_reached(const StyleRetainedReach *reach,
+                                   const lxb_dom_node_t *node)
+{
+    if (reach == NULL) return true;
+    for (; node != NULL; node = node->parent)
+        for (size_t i = 0; i < reach->node_count; i++)
+            if (style_retained_reach_scope(reach, i) == node) return true;
+    return false;
+}
+
+static void style_retained_drop_reached(StyleRetainedMatches *table,
+                                        const StyleRetainedReach *reach)
+{
+    if (reach == NULL) {
+        table->token_dropped += table->occupied;
+        style_retained_matches_clear(table);
+        return;
+    }
+    for (size_t i = 0; i < reach->node_count; i++) {
+        const lxb_dom_node_t *scope = style_retained_reach_scope(reach, i);
+        if (scope != NULL)
+            style_retained_matches_invalidate_within(table, scope);
+    }
+}
+
+static void style_retained_sweep_rules(
+    StyleRetainedMatches *table, const Stylesheet *sheet,
+    const uint32_t *rules, size_t count, const StyleRetainedReach *reach);
+
 void style_retained_matches_invalidate_tokens(
     StyleRetainedMatches *table, const Stylesheet *sheet,
     const lxb_dom_node_t *const *nodes, size_t node_count,
     const uint32_t *hashes, size_t hash_count, bool parent_scope)
 {
+    const StyleRetainedReach reach = {nodes, node_count, parent_scope};
     if (table == NULL || table->entries == NULL || table->occupied == 0) return;
     uint32_t affected[STYLE_RETAINED_AFFECTED_RULE_LIMIT];
     size_t affected_count = sheet == NULL || sheet->count > UINT16_MAX
@@ -333,12 +379,7 @@ void style_retained_matches_invalidate_tokens(
               STYLE_RETAINED_AFFECTED_RULE_LIMIT);
     if (affected_count == SIZE_MAX) {
         table->token_fallbacks++;
-        for (size_t i = 0; i < node_count; i++) {
-            const lxb_dom_node_t *scope = nodes[i];
-            if (scope == NULL) continue;
-            if (parent_scope && scope->parent != NULL) scope = scope->parent;
-            style_retained_matches_invalidate_within(table, scope);
-        }
+        style_retained_drop_reached(table, &reach);
         return;
     }
     table->token_invalidations++;
@@ -355,8 +396,8 @@ void style_retained_matches_invalidate_tokens(
             table->token_dropped++;
         }
     }
-    style_retained_matches_invalidate_rules(
-        table, sheet, affected, affected_count);
+    style_retained_sweep_rules(table, sheet, affected, affected_count,
+                               &reach);
 }
 
 static uint32_t style_retained_key_hash(unsigned type, const char *key,
@@ -438,6 +479,13 @@ void style_retained_matches_invalidate_rules(
     StyleRetainedMatches *table, const Stylesheet *sheet,
     const uint32_t *rules, size_t count)
 {
+    style_retained_sweep_rules(table, sheet, rules, count, NULL);
+}
+
+static void style_retained_sweep_rules(
+    StyleRetainedMatches *table, const Stylesheet *sheet,
+    const uint32_t *rules, size_t count, const StyleRetainedReach *reach)
+{
     if (table == NULL || table->entries == NULL || table->occupied == 0
         || sheet == NULL || count == 0) return;
     /* Keyless rules (`*`, attribute- or pseudo-only rightmost compounds)
@@ -462,8 +510,7 @@ void style_retained_matches_invalidate_rules(
             continue;
         }
         if (++keyless > KEYLESS_EXACT_LIMIT) {
-            table->token_dropped += table->occupied;
-            style_retained_matches_clear(table);
+            style_retained_drop_reached(table, reach);
             return;
         }
     }
@@ -525,7 +572,7 @@ void style_retained_matches_invalidate_rules(
                                     (lxb_dom_node_t *) entry->node, &subject);
             }
         }
-        if (drop) {
+        if (drop && style_retained_reached(reach, entry->node)) {
             style_retained_remove(table, entry);
             table->token_dropped++;
         }

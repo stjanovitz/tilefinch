@@ -23,6 +23,11 @@ typedef struct {
     /* Size container features (width, height, inline-size, block-size,
        aspect-ratio, orientation) instead of media features. */
     bool container;
+    /* A container condition: the queried element, inside style() or not,
+       and whether a feature was unknown. */
+    lxb_dom_node_t *node;
+    bool style;
+    bool unknown;
     bool viewport_dependent;
     unsigned conditions;
 } MediaEvaluation;
@@ -48,45 +53,8 @@ static bool media_length(MediaEvaluation *evaluation, const char *text,
                          size_t length, double *value)
 {
     trim(&text, &length);
-    /* The CSS expression compiler supplies dimensional type checks and all
-       existing math quotas. No custom properties or authored font context
-       are visible here: media units use initial values. */
-    if (length == 0 || length >= STYLE_MATH_SOURCE_CAPACITY) return false;
-    bool function = isalpha((unsigned char) text[0]);
-    if (function) {
-        const char *open = memchr(text, '(', length);
-        if (open == NULL || text[length - 1] != ')') return false;
-        size_t name = (size_t) (open - text);
-        if (!span_case_equal(text, name, "calc") && !span_case_equal(text, name, "min")
-            && !span_case_equal(text, name, "max")
-            && !span_case_equal(text, name, "clamp")) return false;
-    }
-    /* CSS calc sum operators require whitespace on both sides. Keep it
-       rather than stripping it before invoking the shared compiler. */
-    unsigned nesting = 0;
-    for (size_t i = 0; i < length; i++) {
-        if (text[i] == '(') nesting++;
-        else if (text[i] == ')') {
-            if (!nesting) return false;
-            nesting--;
-            if (function && !nesting && i + 1 != length) return false;
-        }
-        else if (text[i] == '+' || text[i] == '-') {
-            size_t previous = i;
-            while (previous && isspace((unsigned char) text[previous - 1])) previous--;
-            char prior = previous ? text[previous - 1] : '(';
-            bool binary = previous && prior != '(' && prior != ','
-                && prior != '*' && prior != '/' && prior != '+' && prior != '-';
-            bool exponent = previous == i && (prior == 'e' || prior == 'E');
-            if (binary && !exponent
-                && (!nesting || i == 0 || !isspace((unsigned char) text[i - 1])
-                    || i + 1 == length || !isspace((unsigned char) text[i + 1])))
-                return false;
-        } else if (!function && (text[i] == '*' || text[i] == '/')) return false;
-    }
-    if (!function && !isdigit((unsigned char) text[0]) && text[0] != '.'
-        && text[0] != '+' && text[0] != '-') return false;
-    if (nesting) return false;
+    /* No custom properties or authored font context are visible here: media
+       units use initial values. */
     if (!evaluation->container) evaluation->viewport_dependent = true;
     int32_t pixels_q8;
     if (!style_math_resolve_media_length(text, length,
@@ -366,6 +334,45 @@ static MediaTruth media_feature(MediaEvaluation *evaluation, const char *text,
     return match ? MEDIA_TRUE : MEDIA_FALSE;
 }
 
+/* How much of `text` its first operand takes, or 0 when it begins with none:
+   a parenthesis, which a container condition may name a function; `open` is
+   where it opens. */
+static size_t media_operand(const MediaEvaluation *evaluation,
+                            const char *text, size_t length, size_t *open)
+{
+    size_t at = 0;
+    while (evaluation->container && !evaluation->style && at < length
+           && (isalpha((unsigned char) text[at]) || text[at] == '-')) at++;
+    if (at == length || text[at] != '(') return 0;
+    *open = at;
+    unsigned nesting = 0;
+    for (; at < length; at++) {
+        if (text[at] == '(') nesting++;
+        else if (text[at] == ')' && --nesting == 0) return at + 1u;
+    }
+    return 0;
+}
+
+static MediaTruth media_style_feature(MediaEvaluation *evaluation,
+                                      const char *text, size_t length)
+{
+    const char *colon = memchr(text, ':', length);
+    size_t name_length = colon == NULL ? length : (size_t) (colon - text);
+    const char *value = colon == NULL ? NULL : colon + 1;
+    size_t value_length = colon == NULL ? 0
+        : length - name_length - 1u;
+    trim(&text, &name_length);
+    if (colon != NULL) trim(&value, &value_length);
+    if (name_length < 3 || text[0] != '-' || text[1] != '-')
+        return MEDIA_UNKNOWN;
+    for (size_t i = 0; i < name_length; i++)
+        if (isspace((unsigned char) text[i]) || text[i] == '<'
+            || text[i] == '>' || text[i] == '=') return MEDIA_UNKNOWN;
+    return style_custom_property_test(evaluation->sheet, evaluation->node,
+                                      text, name_length, value, value_length)
+        ? MEDIA_TRUE : MEDIA_FALSE;
+}
+
 static MediaTruth media_condition(MediaEvaluation *evaluation, const char *text,
                                   size_t length, unsigned depth)
 {
@@ -377,28 +384,35 @@ static MediaTruth media_condition(MediaEvaluation *evaluation, const char *text,
     if (media_word(text, length, "not", &used)) {
         const char *operand = text + used; size_t operand_length = length - used;
         trim(&operand, &operand_length);
-        if (!operand_length || *operand != '(') return MEDIA_INVALID;
-        unsigned nesting = 1; size_t end = 1;
-        for (; end < operand_length && nesting; end++) {
-            if (operand[end] == '(') nesting++;
-            else if (operand[end] == ')') nesting--;
-        }
-        if (nesting || end != operand_length) return MEDIA_INVALID;
+        size_t open;
+        if (operand_length == 0
+            || media_operand(evaluation, operand, operand_length, &open)
+                   != operand_length) return MEDIA_INVALID;
         return media_not(media_condition(evaluation, operand, operand_length, depth + 1));
     }
-    if (*text != '(') return MEDIA_INVALID;
-    size_t end = 1; unsigned nesting = 1;
-    for (; end < length && nesting; end++) {
-        if (text[end] == '(') nesting++;
-        else if (text[end] == ')') nesting--;
-    }
-    if (nesting) return MEDIA_INVALID;
-    const char *inside = text + 1;
-    size_t inside_length = end - 2;
+    size_t open = 0;
+    size_t end = media_operand(evaluation, text, length, &open);
+    if (end == 0) return MEDIA_INVALID;
+    const char *inside = text + open + 1u;
+    size_t inside_length = end - open - 2u;
     trim(&inside, &inside_length);
-    MediaTruth result = inside_length && (*inside == '(' || media_word(inside, inside_length, "not", &used))
-        ? media_condition(evaluation, inside, inside_length, depth + 1)
-        : media_feature(evaluation, inside, inside_length);
+    MediaTruth result = MEDIA_UNKNOWN;
+    size_t inner;
+    if (open == 0 || span_case_equal(text, open, "style")) {
+        bool style = evaluation->style;
+        evaluation->style = style || open != 0;
+        result = inside_length != 0
+                && (media_word(inside, inside_length, "not", &used)
+                    || (media_operand(evaluation, inside, inside_length,
+                                      &inner) != 0
+                        && (inside[0] == '(' || !evaluation->style)))
+            ? media_condition(evaluation, inside, inside_length, depth + 1)
+            : evaluation->style
+            ? media_style_feature(evaluation, inside, inside_length)
+            : media_feature(evaluation, inside, inside_length);
+        evaluation->style = style;
+    }
+    evaluation->unknown |= result == MEDIA_UNKNOWN;
     const char *tail = text + end; size_t remaining = length - end;
     trim(&tail, &remaining);
     int operation = 0;
@@ -409,13 +423,9 @@ static MediaTruth media_condition(MediaEvaluation *evaluation, const char *text,
         if (!next || (operation && operation != next)) return MEDIA_INVALID;
         operation = next; tail += operator_length; remaining -= operator_length;
         trim(&tail, &remaining);
-        if (!remaining || *tail != '(') return MEDIA_INVALID;
-        size_t extent = 1; nesting = 1;
-        for (; extent < remaining && nesting; extent++) {
-            if (tail[extent] == '(') nesting++;
-            else if (tail[extent] == ')') nesting--;
-        }
-        if (nesting) return MEDIA_INVALID;
+        size_t extent = remaining == 0 ? 0
+            : media_operand(evaluation, tail, remaining, &open);
+        if (extent == 0) return MEDIA_INVALID;
         MediaTruth right = media_condition(evaluation, tail, extent, depth + 1);
         if (result == MEDIA_INVALID || right == MEDIA_INVALID) return MEDIA_INVALID;
         if (operation == 1) result = result == MEDIA_FALSE || right == MEDIA_FALSE ? MEDIA_FALSE
@@ -521,13 +531,19 @@ static bool media_evaluate(const Stylesheet *sheet, const char *text, size_t len
                                   device_width, device_height, NULL);
 }
 
-bool style_container_condition_matches(const char *text, size_t length,
+bool style_container_condition_matches(const Stylesheet *sheet,
+                                       lxb_dom_node_t *node,
+                                       const char *text, size_t length,
                                        int width, int height,
                                        int viewport_width, int viewport_height)
 {
-    MediaEvaluation evaluation = {.width = width, .height = height,
+    MediaEvaluation evaluation = {.sheet = sheet, .node = node,
+                                  .width = width, .height = height,
                                   .viewport_width = viewport_width,
                                   .viewport_height = viewport_height,
                                   .container = true};
-    return media_evaluate_list(&evaluation, text, length);
+    /* A query with a feature nothing knows selects no container at all, so
+       the rest of it cannot match either. */
+    return media_evaluate_list(&evaluation, text, length)
+        && !evaluation.unknown;
 }

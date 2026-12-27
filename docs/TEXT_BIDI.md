@@ -55,22 +55,27 @@ build.
 
 | Resource | Bound | Failure behavior |
 |---|---:|---|
-| paragraph UTF-8 | 8,192 bytes | use readable logical-order layout |
-| paragraph analysis units | 2,048 | use readable logical-order layout |
-| Unicode paragraph segments in one inline flow | 32 | use readable logical-order layout |
-| UAX #9 visual runs per line | 256 | keep that line in logical order |
-| inline source spans | 512 | keep the formatting context in logical order |
-| mapped text commands per inline flow | 1,024 | unmatched commands retain logical rendering |
-| atomic inline boxes | 256 | keep the formatting context in logical order |
-| retained shaped glyphs per layout | 65,536 | keep the affected line in logical order |
-| retained mapped commands per layout | 16,384 | keep the affected line in logical order |
-| SheenBidi scratch arena | 12 KiB | fail the analysis without partial state |
+| analysis units (codepoints) of one inline flow | 32,768 | place each piece of text on its own |
+| source spans, text commands and atomic boxes of one inline flow | 32,768 each | place each piece of text on its own |
+| analysis units of one line | 8,192 | place that line's pieces on their own |
+| UAX #9 visual runs per line | 4,096 | place that line's pieces on their own |
+| inline elements nested in one flow | 64 | place each piece of text on its own |
+| retained shaped glyphs per layout | 1,048,576 | place the affected line's pieces on their own |
+| retained mapped commands per layout | 262,144 | place the affected line's pieces on their own |
 
-Paragraph analysis uses one page-budget allocation and a reusable aligned
-scratch arena; it never allocates per codepoint. Temporary paragraph state is
-released when its block flow completes. Only sparse visual glyph mappings
-needed by the retained layout survive. Allocation refusal and hostile control
-nesting fall back to logical order, never to reversing codepoints.
+Every table grows from the page budget with the text, so memory normally
+decides and the bounds only stop runaway input. Paragraph analysis uses one
+allocation with a 12 KiB scratch arena; it never allocates per codepoint.
+Temporary paragraph state is released when its block flow completes. Only
+sparse visual glyph mappings needed by the retained layout survive.
+
+Where the bounds or the memory refuse the analysis, a piece of text whose
+strong characters all read from right to left is drawn in that direction, and
+every other piece keeps its logical order.
+
+White space enters the analysis as the page shows it: a source line break or
+tab that collapses is a space, while a kept line break, `<br>` and a block
+inside the flow end the bidi paragraph.
 
 Intrinsic sizing (max-content and min-content widths, which size
 shrink-to-fit boxes such as an inline-block button) measures a word whose

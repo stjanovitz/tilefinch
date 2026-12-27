@@ -24,6 +24,11 @@
  * validation-only state out of the shipping owner records.
  */
 static PspInputScript psp_input_script;
+
+bool psp_input_script_focus_hashes(void)
+{
+    return !psp_input_script.no_focus_hashes;
+}
 static bool psp_input_script_ever_ready;
 static bool psp_input_script_saw_exit;
 static uint32_t psp_input_script_previous_buttons;
@@ -324,6 +329,9 @@ bool psp_input_script_begin(
     if (!psp_input_script_load(
             &psp_input_script, path, psp_input_script_warning, NULL))
         return false;
+    if (psp_input_script.no_focus_hashes)
+        printf("tilefinch-input-timing: focus-hashes=0\n"
+               "tilefinch-input-policy: reference=%u\n", (unsigned) tilefinch_input_reference);
     printf("tilefinch-input-script: armed script=%s steps=%u "
            "stall-limit=%u\n",
            name, (unsigned) psp_input_script.step_count,
@@ -709,7 +717,7 @@ void psp_input_script_observe_page(
              && controller->focus_index < page->layout.control_count)
         focus = page->layout.controls[controller->focus_index].node;
     else if (controller != NULL && controller->focus_kind == CONTROLLER_FOCUS_POINTER)
-        focus = controller->pointer_node;
+        focus = controller_pointer_target(controller);
     if (focus != NULL) {
         int focus_width = 0, focus_height = 0;
         bool has_area = controller_focused_rect(
@@ -730,8 +738,8 @@ void psp_input_script_observe_page(
        target from its own log without a screenshot. */
     if (controller != NULL) {
         size_t tag_length = 0;
-        const char *tag = controller->pointer_node == NULL ? NULL
-            : document_element_name(controller->pointer_node, &tag_length);
+        lxb_dom_node_t *pointer = controller_pointer_target(controller);
+        const char *tag = pointer ? document_element_name(pointer, &tag_length) : NULL;
         printf("tilefinch-input-pointer: mark=%s x=%d y=%d focus-kind=%d "
                "node=%.*s\n", mark, controller->pointer_x,
                controller->pointer_y, (int) controller->focus_kind,
@@ -866,7 +874,7 @@ void psp_input_script_observe_page(
        realm, then each child frame's realm (they have their own). */
     script_runtime_profile_report(page->runtime, mark);
     for (size_t i = 0; i < page->frame_count; i++) {
-        const NavigationFrame *frame = &page->frames[i];
+        const NavigationFrame *frame = page->frames[i];
         if (!frame->loaded || frame->runtime == NULL) continue;
         char frame_label[96];
         snprintf(frame_label, sizeof(frame_label), "%.64s.frame%zu", mark, i);

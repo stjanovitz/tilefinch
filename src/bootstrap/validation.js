@@ -17,8 +17,9 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
     numberValueTypes,
     inputNumber,
     constraintNumber,
-    controlStateHas,
+    controlStateGet,
     userEditedValues,
+    controlWillValidate,
     isChecked,
     radioPeers,
     URL,
@@ -29,7 +30,12 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
       stripAsciiWhitespace = (text) =>
         text.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, ""),
       controlValidity = (control, only = "valid") => {
-        const value = String(control.value || ""),
+        const customError = !!control.__customValidity;
+        /* A control no constraint applies to fails none but its message. */
+        if (!controlWillValidate(control))
+          return { __proto__: null, customError, valid: !customError };
+        const edited = controlStateGet(userEditedValues, control),
+          value = String(control.value || ""),
           type = String(control.type || "text").toLowerCase(),
           all = only === "valid",
           required = (all || only === "valueMissing") && control.required;
@@ -44,7 +50,7 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
             }
             valueMissing = groupRequired && !groupChecked;
           }
-        } else if (required) {
+        } else if (required && type !== "submit" && type !== "image") {
           if (type === "checkbox") valueMissing = !control.checked;
           else valueMissing = value === "";
         }
@@ -60,7 +66,7 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
         }
         const checkLength = (all || only === "tooShort" || only === "tooLong") &&
             (control instanceof HTMLTextAreaElement || textValueTypes.has(type)) &&
-            controlStateHas(userEditedValues, control),
+            edited !== undefined,
           minimumLength = checkLength ? control.minLength : -1,
           maximumLength = checkLength ? control.maxLength : -1,
           tooShort =
@@ -75,7 +81,8 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
         }
         else if (value && type === "url") {
           try {
-            new URL(value);
+            /* The realm's URL reads relative input against the document. */
+            typeMismatch = !/^\s*[a-z][a-z0-9+.-]*:/i.test(value) || !new URL(value);
           } catch (_) {
             typeMismatch = true;
           }
@@ -114,8 +121,7 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
               (numeric - base) / step - Math.round((numeric - base) / step),
             ) > 1e-9;
         }
-        const customError = !!control.__customValidity,
-          badInput = false,
+        const badInput = edited === 2,
           valid = !(
             valueMissing ||
             patternMismatch ||
@@ -146,7 +152,7 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
       controlValidity,
       validationMessage: (control) => {
         const validity = controlValidity(control);
-        if (validity.valid) return "";
+        if (validity.valid || !controlWillValidate(control)) return "";
         if (validity.customError) return control.__customValidity;
         return validity.valueMissing
           ? "Please fill out this field."

@@ -34,98 +34,8 @@
 #define SPIN_TEXT(ms_) "for(var t=Date.now();Date.now()-t<" #ms_ ";);"
 #define SPIN(ms_) SPIN_TEXT(ms_)
 
-typedef struct {
-    const char *url;
-    const char *content_type;
-    const char *body;
-    /* One extra response header line ("name: value"), or NULL. */
-    const char *header;
-} PageRecord;
-
-static bool write_fixture(char directory[128], const PageRecord *records,
-                          size_t count)
-{
-    snprintf(directory, 128, "%s", "/tmp/tilefinch-document-write-XXXXXX");
-    if (mkdtemp(directory) == NULL) return false;
-    bool ok = true;
-    for (size_t i = 0; ok && i < count; i++) {
-        char path[192];
-        size_t length = strlen(records[i].body);
-        snprintf(path, sizeof(path), "%s/%04zu.body", directory, i);
-        FILE *body = fopen(path, "wb");
-        ok = body != NULL && fwrite(records[i].body, 1, length, body) == length;
-        if (body != NULL) ok = fclose(body) == 0 && ok;
-        snprintf(path, sizeof(path), "%s/%04zu.meta", directory, i);
-        FILE *meta = ok ? fopen(path, "wb") : NULL;
-        uint64_t hash = UINT64_C(14695981039346656037);
-        for (size_t at = 0; at < length; at++) {
-            hash ^= (unsigned char) records[i].body[at];
-            hash *= UINT64_C(1099511628211);
-        }
-        ok = meta != NULL && fprintf(
-            meta,
-            "psp-http-trace=10\ncookie-values=redacted\n"
-            "method=GET\nurl=%s\nlogical-request-url=%s\nsuccess=1\n"
-            "async-delay-pumps=0\nexternal-cancel=0\n"
-            "transport-timeout=0\nredirect-origin-tainted=0\nerror=\n"
-            "request-body-length=0\n"
-            "request-body-hash=cbf29ce484222325\nrequest-content-type=\n"
-            "request-cookie-bytes=0\nrequest-has-cf-clearance=0\n"
-            "request-extra-header-bytes=0\nrequest-extra-header-shape=\n"
-            "request-allow-http-errors=1\nrequest-enforce-cors=0\n"
-            "request-redirect-same-origin-only=0\n"
-            "request-cors-cached-response-validated=0\n"
-            "request-if-none-match=\nrequest-if-modified-since=\n"
-            "request-referer=\nrequest-origin=\nrequest-accept=\n"
-            "request-sec-fetch-dest=\nrequest-sec-fetch-mode=\n"
-            "request-sec-fetch-site=\nrequest-send-client-hints=0\n"
-            "request-client-hint-tokens=\nrequest-client-hint-origin=\n"
-            "request-send-low-client-hints=1\nrequest-sec-fetch-user=0\n"
-            "request-upgrade-insecure=0\nrequest-user-agent=\n"
-            "request-diagnostic-mobile-safari=0\nrequest-credentials=0\n"
-            "request-credential-origin=\nrequest-initiator-url=\n"
-            "request-referrer-source=\nrequest-referrer-policy=\n"
-            "status=200\nlength=%zu\nresponse-body-hash=%016llx\n"
-            "effective-url=%s\ncontent-type=%s\netag=\nlast-modified=\n"
-            "cf-mitigated=\naccept-ch=\ncritical-ch=\nserver=fixture\n"
-            "cf-ray=\nresponse-referrer-policy-metadata-valid=1\n"
-            "response-referrer-policy-present=0\n"
-            "response-referrer-policy=\n"
-            "response-security-headers-truncated=0\n"
-            "response-header-count=%d\nset-cookie-count=0\n"
-            "response-header-0=content-type: %s\n",
-            records[i].url, records[i].url, length,
-            (unsigned long long) hash, records[i].url,
-            records[i].content_type, records[i].header == NULL ? 1 : 2,
-            records[i].content_type) > 0;
-        if (ok && records[i].header != NULL) {
-            ok = fprintf(meta, "response-header-1=%s\n",
-                         records[i].header) > 0;
-        }
-        if (meta != NULL) ok = fclose(meta) == 0 && ok;
-    }
-    char path[192];
-    snprintf(path, sizeof(path), "%s/trace.meta", directory);
-    FILE *clock = ok ? fopen(path, "wb") : NULL;
-    ok = clock != NULL
-        && fprintf(clock, "psp-http-trace-clock=1\norigin-ms=1000\n") > 0;
-    if (clock != NULL) ok = fclose(clock) == 0 && ok;
-    return ok;
-}
-
-static void remove_fixture(const char *directory, size_t count)
-{
-    char path[192];
-    for (size_t i = 0; i < count; i++) {
-        snprintf(path, sizeof(path), "%s/%04zu.body", directory, i);
-        (void) unlink(path);
-        snprintf(path, sizeof(path), "%s/%04zu.meta", directory, i);
-        (void) unlink(path);
-    }
-    snprintf(path, sizeof(path), "%s/trace.meta", directory);
-    (void) unlink(path);
-    (void) rmdir(directory);
-}
+#include "page_replay_fixture.h"
+#define PAGE_DIRECTORY_TEMPLATE "/tmp/tilefinch-document-write-XXXXXX"
 
 typedef struct {
     const char *name;
@@ -287,8 +197,8 @@ static bool run_page_case(const PageCase *page)
             .url = stuck_urls[i], .content_type = "image/png", .body = "png"
         };
     long timeout_ms = page->timeout_ms == 0 ? SCRIPT_TIMEOUT_MS : page->timeout_ms;
-    char directory[128] = {0};
-    bool written = write_fixture(directory, records, count);
+    char directory[128] = PAGE_DIRECTORY_TEMPLATE;
+    bool written = write_page_fixture(directory, records, count);
     Budget budget;
     budget_init(&budget, 32u * MIB);
     bool lexbor = budget_install_lexbor(&budget);
@@ -499,7 +409,7 @@ static bool run_page_case(const PageCase *page)
     bool clean = budget.current == 0
         && budget_active_allocations(&budget, NULL) == 0;
     if (lexbor) clean = budget_uninstall_lexbor(&budget) && clean;
-    if (written) remove_fixture(directory, count);
+    if (written) remove_page_fixture(directory, count);
     if (!clean)
         fprintf(stderr, "document.write case \"%s\" leaked\n", page->name);
     return passed && clean;
@@ -956,6 +866,34 @@ static const PageCase style_case = {
     .expected = "m0:40px,cs:50px,ow:50x7,later:50px:50",
 };
 
+/* A box scrolled while the page is read, on the parser's own layout, is
+   where it was put once the page has its layout. The last entry is read
+   after the load. */
+static const PageCase early_scroll_case = {
+    .name = "a scroll position set while the page is read stays",
+    .html =
+        "<!doctype html><html><head><style>#s{height:100px;overflow:auto}"
+        "p{margin:0;height:300px}</style></head><body><div id=s><p></p>"
+        "</div><script>globalThis.order=[];var s="
+        "document.getElementById('s');s.scrollTop=60;order.push('now:'"
+        "+s.scrollTop,{toString(){return 'loaded:'+s.scrollTop}})</script>"
+        "</body></html>",
+    .expected = "now:60,loaded:60",
+};
+
+/* The position a script gives a box while the document is parsed is the
+   box's in the page's own layout too. */
+static const PageCase scroll_case = {
+    .name = "a scroll position set while parsing stays",
+    .html =
+        "<!doctype html><html><body><div id=s style='height:50px;"
+        "overflow:auto'><p style='height:200px'>a</div><script>"
+        "globalThis.order=[];s.scrollTop=40;order.push(s.scrollTop);"
+        "addEventListener('DOMContentLoaded',function(){"
+        "order.push('ready:'+s.scrollTop)})</script><p>b</body></html>",
+    .expected = "40,ready:40",
+};
+
 /* Basic refuses a written tag-manager script. A written external script
    is a pending parsing-blocking script: it is fetched (here refused) and
    its error event fires once the writer has returned, as in Chromium,
@@ -1122,7 +1060,7 @@ static const PageCase admission_case = {
    opens the document, as in Chromium, so the page is replaced, not added
    to. The opened document takes the next task's write too; after close(),
    a write opens it again. Written markup goes in at the next microtask or
-   close(), and scripts in it stay inert. */
+   close(), and scripts in it run. */
 static const PageCase late_write_case = {
     .name = "a write after the page is parsed replaces the page",
     .html =
@@ -1134,7 +1072,7 @@ static const PageCase late_write_case = {
         "document.write('<i id=three></i>');document.close();"
         "order.push(" BODY_CHILDREN ",'ran:'+window.ran)})}))"
         "</script></body>",
-    .expected = "B#one/SCRIPT/B#two,I#three,ran:undefined",
+    .expected = "B#one/SCRIPT/B#two,I#three,ran:1",
 };
 
 /* An external or module script's write with no insertion point is
@@ -1347,8 +1285,8 @@ static bool run_whole_document_case(const WholeCase *page)
         .url = PAGE_URL, .content_type = "text/html; charset=utf-8",
         .body = page->html
     };
-    char directory[128] = {0};
-    bool written = write_fixture(directory, records, count);
+    char directory[128] = PAGE_DIRECTORY_TEMPLATE;
+    bool written = write_page_fixture(directory, records, count);
     Budget budget;
     budget_init(&budget, 32u * MIB);
     bool lexbor = budget_install_lexbor(&budget);
@@ -1389,7 +1327,7 @@ static bool run_whole_document_case(const WholeCase *page)
         fprintf(stderr, "%s: %zu bytes left owned\n", page->name,
                 budget.current);
     if (lexbor) clean = budget_uninstall_lexbor(&budget) && clean;
-    if (written) remove_fixture(directory, count);
+    if (written) remove_page_fixture(directory, count);
     return matched && clean;
 }
 
@@ -1402,7 +1340,8 @@ int main(void)
         &failing_mixed_case, &throwing_scripts_case, &interleaved_case,
         &interrupted_case,
         &forgotten_case, &lists_case, &failed_write_case,
-        &style_case, &cap_case, &stage_time_case, &gtm_case,
+        &style_case, &early_scroll_case, &scroll_case, &cap_case,
+        &stage_time_case, &gtm_case,
         &replaced_layer_case, &lane_case, &watchdog_lane_case,
         &watchdog_stopped_case, &admission_case, &late_write_case,
         &ignored_write_case, &replaced_interfaces_ignored_write_case,

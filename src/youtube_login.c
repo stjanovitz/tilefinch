@@ -8,7 +8,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-#define LOGIN_CAP (64u * 1024u)
+#define LOGIN_CAP (256u * 1024u)
 #define LOGIN_HEADER 48u
 #define LOGIN_PATH 800u
 #define LOGIN_VALUE 4096u
@@ -90,7 +90,7 @@ bool youtube_login_save(const BrowserSession *session, const char *path, int64_t
     if (remove(temporary) != 0 && errno != ENOENT) return false;
     if (!login_sidecar_path(path, ".tmp", temporary)) return false;
     size_t size = LOGIN_HEADER, count = 0;
-    for (size_t i = 0; i < BROWSER_COOKIE_ENTRIES; i++) {
+    for (size_t i = 0; i < session->cookie_capacity; i++) {
         const BrowserCookieEntry *c = &session->cookies[i];
         if (!eligible(c, now)) continue;
         size_t bytes = 24u + strlen(c->domain) + strlen(browser_cookie_entry_path(c))
@@ -104,7 +104,7 @@ bool youtube_login_save(const BrowserSession *session, const char *path, int64_t
     memcpy(buffer, "TFYT\1\0\0\0", 8);
     put32(buffer + 8, (uint32_t) size); put32(buffer + 12, (uint32_t) count);
     size_t at = LOGIN_HEADER;
-    for (size_t i = 0; i < BROWSER_COOKIE_ENTRIES; i++) {
+    for (size_t i = 0; i < session->cookie_capacity; i++) {
         const BrowserCookieEntry *c = &session->cookies[i];
         if (!eligible(c, now)) continue;
         const char *parts[] = {c->domain, browser_cookie_entry_path(c), c->name, c->value};
@@ -137,7 +137,7 @@ bool youtube_login_load(BrowserSession *session, const char *path, int64_t now,
 {
     if (status != NULL) *status = YOUTUBE_LOGIN_NOT_LOADED;
     if (session == NULL || !session->site_data_allowed || now < 0 || path == NULL) return false;
-    for (size_t i = 0; i < BROWSER_COOKIE_ENTRIES; i++)
+    for (size_t i = 0; i < session->cookie_capacity; i++)
         if (session->cookies[i].value != NULL) return false;
     FILE *file = open_file(path, false);
     if (file == NULL) return false;
@@ -200,7 +200,7 @@ bool youtube_login_load(BrowserSession *session, const char *path, int64_t now,
         wipe(cookie, sizeof(cookie));
         if (okay && live) {
             BrowserCookieEntry *found = NULL;
-            for (size_t j = 0; j < BROWSER_COOKIE_ENTRIES; j++) {
+            for (size_t j = 0; j < staged->cookie_capacity; j++) {
                 BrowserCookieEntry *c = &staged->cookies[j];
                 if (c->value != NULL && strlen(c->name) == lengths[2]
                     && memcmp(c->name, name, lengths[2]) == 0 && strcmp(c->domain, domain) == 0
@@ -218,11 +218,15 @@ bool youtube_login_load(BrowserSession *session, const char *path, int64_t now,
     okay = okay && at == payload;
     if (okay && status != NULL) *status = YOUTUBE_LOGIN_LOADED;
     if (okay) {
-        memcpy(session->cookies, staged->cookies, sizeof(session->cookies));
+        BrowserCookieEntry *cookies = session->cookies;
+        size_t capacity = session->cookie_capacity;
+        session->cookies = staged->cookies;
+        session->cookie_capacity = staged->cookie_capacity;
+        staged->cookies = cookies;
+        staged->cookie_capacity = capacity;
         session->cookie_bytes = staged->cookie_bytes;
         session->cookie_long_path_bytes = staged->cookie_long_path_bytes;
         session->cookie_clock = staged->cookie_clock;
-        memset(staged->cookies, 0, sizeof(staged->cookies));
         staged->cookie_bytes = staged->cookie_long_path_bytes = 0;
     }
     if (initialized) browser_session_destroy(staged);

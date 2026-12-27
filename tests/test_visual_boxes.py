@@ -130,6 +130,14 @@ PIXELS = {
     "inset keeps its middle": (421, 11, BLUE),
     "inset cuts its edge": (415, 5, WHITE),
     "a fade to transparent keeps the colour": (350, 20, NAVY),
+    "an oval keeps its side": (221, 65, BLUE),
+    "an oval cuts a corner": (225, 55, WHITE),
+    "an oval keeps its shoulder": (232, 56, BLUE),
+    "an oval clip keeps its middle": (330, 51, BLUE),
+    "an oval clip cuts a corner": (305, 55, WHITE),
+    "an oval border bends inside": (386, 58, NAVY),
+    "an oval border keeps its middle": (390, 65, BLUE),
+    "an oval border cuts a corner": (385, 55, WHITE),
     # The logo has its own document: black, not the group's red.
     "embedded logo is painted": (10, 70, (0, 0, 0)),
     "centred generated block starts": (342, 143, BLUE),
@@ -147,6 +155,12 @@ PIXELS = {
     "full-width generated block starts": (2, 265, BLUE),
     "full-width generated block ends": (387, 265, BLUE),
     "full-width generated block is not late": (393, 265, WHITE),
+    "first gradient spelling, start": (235, 92, BLUE),
+    "first gradient spelling, end": (265, 92, YELLOW),
+    "border picture, corner": (302, 88, RED),
+    "border picture, side": (330, 88, BLUE),
+    "border picture, far corner": (357, 107, RED),
+    "border picture, middle": (330, 98, WHITE),
 }
 
 # visual-flow.html, whose own script checks its layout cases.

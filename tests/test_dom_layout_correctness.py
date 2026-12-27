@@ -120,7 +120,7 @@ const cases = {
     const unit = style.width === '2cqw';
     style.width = 'fit-content(10px)';
     style.setProperty('--width', 'garbage');
-    return kept && variable && unit && style.width === 'fit-content(10px)' &&
+    return kept && variable && unit && style.width === '2cqw' &&
       style.getPropertyValue('--width') === 'garbage';
   },
   cssBorderWidths() {

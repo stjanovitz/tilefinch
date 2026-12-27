@@ -33,13 +33,10 @@ JSValue js_rt_utf8_decode_valid(JSContext *context,
         JS_FreeValue(context, buffer);
         return JS_ThrowTypeError(context, "UTF-8 byte array required");
     }
-    /* Keep this aligned with the buffered text decoder bound in platform.js
-       and JS_FETCH_MAXIMUM_BYTES. Responses admitted by fetch/XHR must not
-       fall back to one interpreted concatenation per byte merely because
-       they are larger than the former 256 KiB helper ceiling. */
-    if (length > 1024u * 1024u) {
+    if (length > js_fetch_response_limit(JS_GetContextOpaque(context))) {
         JS_FreeValue(context, buffer);
-        return JS_NULL;
+        return JS_ThrowRangeError(context,
+                                  "decoded input exceeds bounded size");
     }
     bytes = bytes == NULL ? NULL : bytes + offset;
     if (!tilefinch_utf8_valid(bytes, length)) {
@@ -183,6 +180,19 @@ JSValue js_rt_decode_bytes(JSContext *context,
     return result;
 }
 
+/* __tilefinchBodyByteLimit(sending): the bytes one Body may hold now, or
+   one request may send. */
+JSValue js_rt_body_byte_limit(JSContext *context, JSValueConst this_value,
+                              int argc, JSValueConst *argv)
+{
+    (void) this_value;
+    const DomBridge *bridge = JS_GetContextOpaque(context);
+    return JS_NewInt64(context, (int64_t) (
+        argc > 0 && JS_ToBool(context, argv[0]) > 0
+            ? js_fetch_request_limit(bridge)
+            : js_fetch_response_limit(bridge)));
+}
+
 JSValue js_rt_utf8_encode(JSContext *context,
                               JSValueConst this_value,
                               int argc, JSValueConst *argv)
@@ -190,7 +200,8 @@ JSValue js_rt_utf8_encode(JSContext *context,
     (void) this_value;
     if (argc < 1 || !JS_IsString(argv[0]))
         return JS_ThrowTypeError(context, "well-formed string required");
-    const uint32_t maximum = 256u * 1024u;
+    const uint32_t maximum =
+        (uint32_t) js_fetch_response_limit(JS_GetContextOpaque(context));
     int over = js_rt_string_exceeds_bytes(context, argv[0], maximum);
     if (over < 0) return JS_EXCEPTION;
     if (over)
@@ -199,9 +210,8 @@ JSValue js_rt_utf8_encode(JSContext *context,
     size_t length = 0u;
     const char *bytes = JS_ToCStringLen(context, &length, argv[0]);
     if (bytes == NULL) return JS_EXCEPTION;
-    /* Keep TextEncoder bounded at its existing PSP-facing ceiling. The
-       bootstrap first applies the Web IDL USVString conversion, so QuickJS's
-       UTF-8 conversion never sees an unmatched surrogate here. */
+    /* The bootstrap first applies the Web IDL USVString conversion, so
+       QuickJS's UTF-8 conversion never sees an unmatched surrogate here. */
     if (length > maximum) {
         JS_FreeCString(context, bytes);
         return JS_ThrowRangeError(context,
@@ -459,6 +469,10 @@ static JSValue js_crypto_start(JSContext *context,
                                const TilefinchWebJobParams *params,
                                bool sliced);
 
+static bool js_compression_buffer_source(
+    JSContext *context, JSValueConst value, const uint8_t **bytes,
+    size_t *length, JSValue *owner);
+
 /* digest(source, algorithm, sliced): algorithm is a TilefinchWebDigest the
    bootstrap derived from the normalized WebCrypto name. */
 JSValue js_rt_crypto_digest(JSContext *context,
@@ -476,61 +490,14 @@ JSValue js_rt_crypto_digest(JSContext *context,
     size_t length = 0;
     const uint8_t *bytes = NULL;
     DomBridge *bridge = JS_GetContextOpaque(context);
-    ScriptRuntime *host = bridge == NULL ? NULL : bridge->host;
-    JSContext *candidates[1u + SCRIPT_FRAME_REALM_LIMIT
-                             + SCRIPT_WORKER_REALM_LIMIT];
-    size_t candidate_count = 0u;
-    candidates[candidate_count++] = context;
-    if (host != NULL) {
-        for (size_t i = 0; i < SCRIPT_FRAME_REALM_LIMIT; i++) {
-            JSContext *candidate = host->frame_realms[i].context;
-            if (candidate != NULL && candidate != context)
-                candidates[candidate_count++] = candidate;
-        }
-        for (size_t i = 0; i < SCRIPT_WORKER_REALM_LIMIT; i++) {
-            JSContext *candidate = host->worker_realms[i].context;
-            if (candidate != NULL && candidate != context)
-                candidates[candidate_count++] = candidate;
-        }
-    }
-    for (size_t i = 0; i < candidate_count && bytes == NULL; i++) {
-        JSContext *candidate = candidates[i];
-        size_t raw_length = 0;
-        bytes = JS_GetArrayBuffer(candidate, &raw_length, argv[0]);
-        if (bytes != NULL) {
-            length = raw_length;
-            break;
-        }
-        JSValue exception = JS_GetException(candidate);
-        JS_FreeValue(candidate, exception);
-        size_t offset = 0, view_length = 0, bytes_per_element = 0;
-        JSValue buffer = JS_GetTypedArrayBuffer(
-            candidate, argv[0], &offset, &view_length, &bytes_per_element);
-        (void) bytes_per_element;
-        if (JS_IsException(buffer)) {
-            exception = JS_GetException(candidate);
-            JS_FreeValue(candidate, exception);
-            continue;
-        }
-        size_t buffer_length = 0;
-        const uint8_t *buffer_bytes = JS_GetArrayBuffer(
-            candidate, &buffer_length, buffer);
-        bool valid = (buffer_bytes != NULL || buffer_length == 0)
-            && offset <= buffer_length
-            && view_length <= buffer_length - offset;
-        if (valid) {
-            bytes = buffer_bytes;
-            if (offset != 0u) bytes += offset;
-            length = view_length;
-        }
-        JS_FreeValue(candidate, buffer);
-        if (!valid) {
-            exception = JS_GetException(candidate);
-            JS_FreeValue(candidate, exception);
-        }
-    }
-    if (bytes == NULL && length == 0u)
+    JSValue owner = JS_UNDEFINED;
+    /* A worker's buffer reads as the page's own does: by its class. */
+    if (!js_compression_buffer_source(
+            context, argv[0], &bytes, &length, &owner)) {
+        JS_FreeValue(context, JS_GetException(context));
         return JS_ThrowTypeError(context, "BufferSource required");
+    }
+    JS_FreeValue(context, owner);
     if (length > SCRIPT_CRYPTO_DIGEST_INPUT_LIMIT) {
         return JS_ThrowRangeError(context,
                                   "digest input exceeds bounded size");
@@ -916,9 +883,9 @@ JSValue js_rt_crypto_run(JSContext *context, JSValueConst this_value,
     return js_crypto_start(context, &params, true);
 }
 
-#define SCRIPT_COMPRESSION_INPUT_LIMIT (1024u * 1024u)
-#define SCRIPT_COMPRESSION_OUTPUT_LIMIT \
-    (SCRIPT_COMPRESSION_INPUT_LIMIT + 64u * 1024u)
+/* The page's memory decides below this: a small input can inflate without
+   end. */
+#define SCRIPT_COMPRESSION_LIMIT (32u * 1024u * 1024u)
 
 static voidpf js_compression_allocate(voidpf opaque, uInt items, uInt size)
 {
@@ -1170,7 +1137,7 @@ JSValue js_rt_opfs_command(JSContext *context, JSValueConst this_value,
         if (status == BROWSER_OPFS_OK && !JS_IsException(result)) {
             uint32_t output = 1;
             for (size_t index = 0;
-                 index < BROWSER_SITE_STORAGE_SITE_ITEMS; index++) {
+                 index < BROWSER_SITE_STORAGE_SITE_ITEMS_MAXIMUM; index++) {
                 const char *name = NULL;
                 BrowserOpfsResult child = browser_session_opfs_child(
                     bridge->session, bridge->document_url, path,
@@ -1256,7 +1223,7 @@ static int js_compression_window_bits(const char *format, size_t length)
 }
 
 /* CompressionStream is installed lazily by streams.js.  This native seam is
-   deliberately one-shot: the JavaScript facade owns a bounded list of input
+   deliberately one-shot: the JavaScript facade owns the list of input
    chunks and calls here only from flush().  That keeps zlib state out of the
    page lifecycle while replacing multi-million-opcode JavaScript codec
    fallbacks with a charged, bounded native operation. */
@@ -1285,7 +1252,7 @@ JSValue js_rt_compression_run(JSContext *context,
         return JS_ThrowTypeError(context,
                                  "compression input must be a BufferSource");
     }
-    if (input_length > SCRIPT_COMPRESSION_INPUT_LIMIT) {
+    if (input_length > SCRIPT_COMPRESSION_LIMIT) {
         JS_FreeValue(context, input_owner);
         return JS_ThrowRangeError(context,
                                   "compression input exceeds bounded size");
@@ -1318,14 +1285,14 @@ JSValue js_rt_compression_run(JSContext *context,
     if (decompress) {
         capacity = input_length > 16u * 1024u
             ? input_length : 16u * 1024u;
-        if (capacity > SCRIPT_COMPRESSION_OUTPUT_LIMIT)
-            capacity = SCRIPT_COMPRESSION_OUTPUT_LIMIT;
+        if (capacity > SCRIPT_COMPRESSION_LIMIT)
+            capacity = SCRIPT_COMPRESSION_LIMIT;
     } else {
         uLong bound = deflateBound(&stream, (uLong) input_length);
         capacity = (size_t) bound;
         if (capacity < 64u) capacity = 64u;
     }
-    uint8_t *output = capacity <= SCRIPT_COMPRESSION_OUTPUT_LIMIT
+    uint8_t *output = capacity <= SCRIPT_COMPRESSION_LIMIT
         ? budget_malloc_category(bridge->budget,
                                  BUDGET_CATEGORY_JAVASCRIPT, capacity)
         : NULL;
@@ -1333,7 +1300,7 @@ JSValue js_rt_compression_run(JSContext *context,
         if (decompress) (void) inflateEnd(&stream);
         else (void) deflateEnd(&stream);
         JS_FreeValue(context, input_owner);
-        return capacity > SCRIPT_COMPRESSION_OUTPUT_LIMIT
+        return capacity > SCRIPT_COMPRESSION_LIMIT
             ? JS_ThrowRangeError(context,
                                  "compressed output exceeds bounded size")
             : JS_ThrowOutOfMemory(context);
@@ -1355,12 +1322,12 @@ JSValue js_rt_compression_run(JSContext *context,
             break;
         }
         if (status != Z_OK || !decompress || stream.avail_out != 0) break;
-        if (capacity == SCRIPT_COMPRESSION_OUTPUT_LIMIT) {
+        if (capacity == SCRIPT_COMPRESSION_LIMIT) {
             refused = true;
             break;
         }
-        size_t grown = capacity > SCRIPT_COMPRESSION_OUTPUT_LIMIT / 2u
-            ? SCRIPT_COMPRESSION_OUTPUT_LIMIT : capacity * 2u;
+        size_t grown = capacity > SCRIPT_COMPRESSION_LIMIT / 2u
+            ? SCRIPT_COMPRESSION_LIMIT : capacity * 2u;
         uint8_t *replacement = budget_realloc_category(
             bridge->budget, BUDGET_CATEGORY_JAVASCRIPT, output, grown);
         if (replacement == NULL) {

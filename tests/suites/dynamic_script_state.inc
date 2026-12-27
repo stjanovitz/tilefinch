@@ -314,6 +314,12 @@ static bool test_script_state_capacity_is_explicit(Budget *budget)
     static const char empty_page[] =
         "<!doctype html><head></head><body></body>";
     static const char exercise[] =
+        /* 256 scripts to a clone take few node handles. */
+        "let tree=document.createElement('div');const held=[];"
+        "tree.appendChild(document.createElement('script'));"
+        "for(let k=0;k<8;k++){const pair=document.createElement('div');"
+        "pair.append(tree,tree.cloneNode(true));tree=pair;}"
+        "while(held.length<30)held.push(tree.cloneNode(true));"
         "let allocated=0;for(let index=0;index<255;index++){const handle="
         "__tilefinchCreate('script','http://www.w3.org/1999/xhtml');"
         "if(!handle)break;allocated++;}"

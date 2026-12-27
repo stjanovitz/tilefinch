@@ -67,7 +67,7 @@ static BrowserBasicSwitchPosition browser_engine_basic_position_capture(
     saved.url = browser_engine_basic_key(
         entry->url, strnlen(entry->url, NAVIGATION_URL_LIMIT));
     saved.same_entry = saved.url != 0
-        && engine->basic_position.page_id == nav->page.instance_id
+        && navigation_page_current(nav, engine->basic_position.page_id)
         && engine->basic_position.position == entry->script_history_position
         && engine->basic_position.url == saved.url;
     bool basic = nav->page.basic_presentation;
@@ -187,6 +187,67 @@ static bool browser_engine_basic_history_band_exact(
     return height > 0 && y < bottom && (int64_t) y + height > view->scroll_y;
 }
 
+typedef enum {
+    PRESENT_CSS, PRESENT_ZOOM, PRESENT_RESIZE, PRESENT_NORMAL, PRESENT_BASIC_SHEET,
+    PRESENT_ACTIVATE_BASIC, PRESENT_ACTIVATE_READER
+} PresentationIntent;
+
+typedef struct {
+    PresentationIntent intent;
+    lxb_dom_node_t *focus;
+    lxb_dom_node_t *changed_tree;
+#ifdef TILEFINCH_HOST_VIEWS
+    uint16_t *frame;
+    size_t pixels;
+#endif
+} PresentationCommit;
+
+static bool activate_reader_projection(BrowserEngine *engine);
+
+/* The same document can have different actionable trees. Retire inspected
+   targets only on a successful switch, never on rollback or restyle. */
+static void reading_tree_changed(BrowserEngine *engine)
+{
+    ++engine->view_controller.turn;
+    browser_engine_find_clear(engine);
+    browser_engine_release_outline(engine);
+}
+
+static bool presents_basic(PresentationIntent intent)
+{
+    return intent == PRESENT_BASIC_SHEET || intent == PRESENT_ACTIVATE_BASIC;
+}
+
+/* Keep the old controller and layout until every fallible admission step
+   passes. Activation can retire scripts, so it must come last. */
+static bool finish_presentation(BrowserEngine *engine,
+    NavigationUserCssTransaction *transaction, const PresentationCommit *commit)
+{
+    NavigationSession *nav = &engine->navigation;
+    if (!browser_engine_prepare_candidate_shell(engine, nav)
+#ifdef TILEFINCH_HOST_VIEWS
+        || (commit->frame && !tile_cache_set_frame(&engine->candidate_render,
+                                                   commit->frame, commit->pixels))
+#endif
+        || (commit->intent == PRESENT_ACTIVATE_BASIC
+            && !browser_engine_activate_basic_view(engine))
+        || (commit->intent == PRESENT_ACTIVATE_READER
+            && !activate_reader_projection(engine))) {
+        browser_engine_abort_candidate_shell(engine);
+        browser_engine_basic_rollback_tree(&nav->page,
+            presents_basic(commit->intent), commit->changed_tree);
+        (void) navigation_apply_user_css_rollback(nav, transaction);
+        return false;
+    }
+    if (commit->focus)
+        (void) controller_restore_focus_node(&engine->candidate_controller,
+                                             commit->focus);
+    navigation_commit_presentation(nav, transaction,
+                                   browser_engine_commit_candidate_shell, engine);
+    engine->heading_return_owner = 0;
+    return true;
+}
+
 #ifdef TILEFINCH_HOST_VIEWS
 bool browser_engine_resize_view(BrowserEngine *engine, int width, int height)
 {
@@ -213,16 +274,12 @@ bool browser_engine_resize_view(BrowserEngine *engine, int width, int height)
         /* Candidate rendering is not published until all admission checks pass. */
         size_t old_capacity = engine->config.tile_capacity;
         engine->config.tile_capacity = resized.tile_capacity;
-        if (!browser_engine_prepare_candidate_shell(engine, nav) ||
-            !tile_cache_set_frame(&engine->candidate_render, frame, count)) {
+        if (!finish_presentation(engine, transaction, &(PresentationCommit) {
+                .intent = PRESENT_RESIZE, .focus = focused, .frame = frame,
+                .pixels = count})) {
             engine->config.tile_capacity = old_capacity;
-            browser_engine_abort_candidate_shell(engine);
-            (void)navigation_apply_user_css_rollback(nav, transaction);
             goto refused;
         }
-        if (focused) (void)controller_restore_focus_node(&engine->candidate_controller, focused);
-        browser_engine_commit_candidate_shell(engine);
-        navigation_apply_user_css_commit(nav, transaction);
     }
     device->framebuffer_width = device->navigation_viewport_width = width;
     nav->device_viewport_height = device->framebuffer_height = height;
@@ -242,9 +299,10 @@ refused:
 #endif
 
 static bool browser_engine_apply_presentation_transaction(
-    BrowserEngine *engine, const char *css, size_t length, bool zoom,
-    unsigned zoom_percent, bool basic, bool activate)
+    BrowserEngine *engine, const char *css, size_t length,
+    unsigned zoom_percent, PresentationIntent intent)
 {
+    bool basic = presents_basic(intent);
     bool restoring_basic = engine != NULL && basic
         && engine->navigation_work.history_move
         && engine->navigation_work.restore.state.basic_view
@@ -259,6 +317,7 @@ static bool browser_engine_apply_presentation_transaction(
     }
     NavigationSession *navigation = &engine->navigation;
     bool changing_basic = basic != navigation->page.basic_presentation;
+    bool was_reader = browser_engine_reader_view_active(engine);
     lxb_dom_node_t *focused_node = engine->controller_ready
         ? controller_focused_node(&engine->controller) : NULL;
     BrowserBasicSwitchPosition position = {0};
@@ -296,7 +355,7 @@ static bool browser_engine_apply_presentation_transaction(
     NavigationUserCssTransaction *transaction = basic
         ? navigation_apply_basic_presentation_begin(navigation, css, length,
                                                      allow_preview, history_band)
-        : zoom
+        : intent != PRESENT_CSS
         ? navigation_apply_presentation_begin(
               navigation, css, length, zoom_percent)
         : navigation_apply_user_css_begin(navigation, css, length);
@@ -316,29 +375,10 @@ static bool browser_engine_apply_presentation_transaction(
     TF_PROBE(browser_engine_basic_history_band(
         engine, restoring_basic, history_band, history));
 
-    /* Build the replacement controller/tile cache while the incumbent shell
-       and the transaction's old layout remain owned. A real Budget refusal
-       therefore destroys only candidate ownership; rollback itself performs
-       no allocation and the already-painted incumbent remains usable. */
-    /* Activate only once all fallible layout and controller work is done,
-       but while a rejected extraction can still roll back allocation-free. */
-    if (!browser_engine_prepare_candidate_shell(engine, navigation)
-        || (activate && !(basic ? browser_engine_activate_basic_view(engine)
-                                 : browser_engine_activate_reader_view(engine)))) {
-        browser_engine_abort_candidate_shell(engine);
-        browser_engine_basic_rollback_tree(&navigation->page, basic, changed_tree);
-        (void) navigation_apply_user_css_rollback(
-            navigation, transaction);
-        return false;
-    }
-    if (!changing_basic && focused_node != NULL) {
-        (void) controller_restore_focus_node(
-            &engine->candidate_controller, focused_node);
-    }
-    browser_engine_commit_candidate_shell(engine);
-    navigation_apply_user_css_commit(navigation, transaction);
-    engine->heading_return_owner = 0;
-    if (basic || !length) engine->reader_view_owner = 0;
+    if (!finish_presentation(engine, transaction, &(PresentationCommit) {
+            .intent = intent, .focus = changing_basic ? NULL : focused_node,
+            .changed_tree = changed_tree})) return false;
+    if (basic || !length || intent == PRESENT_NORMAL) engine->reader_view_owner = 0;
     if (changed_tree != NULL) {
         PocDocument *document = &navigation->page.document;
         if (!document_refresh(document)) document_note_connected_mutation(document);
@@ -347,6 +387,8 @@ static bool browser_engine_apply_presentation_transaction(
     }
     if (changing_basic && !restoring_basic)
         browser_engine_basic_position_restore(engine, basic, &position);
+    if (changing_basic || was_reader != browser_engine_reader_view_active(engine))
+        reading_tree_changed(engine);
     browser_engine_clear_error(engine);
     return true;
 }
@@ -355,7 +397,7 @@ bool browser_engine_apply_user_css(
     BrowserEngine *engine, const char *css, size_t length)
 {
     return browser_engine_apply_presentation_transaction(
-        engine, css, length, false, 0u, false, false);
+        engine, css, length, 0u, PRESENT_CSS);
 }
 
 bool browser_engine_set_page_zoom(BrowserEngine *engine, unsigned percent)
@@ -403,7 +445,7 @@ bool browser_engine_apply_presentation(
                                              length, zoom_percent))
         return navigation_set_page_zoom(&engine->navigation, zoom_percent);
     return browser_engine_apply_presentation_transaction(
-        engine, css, length, true, zoom_percent, false, false);
+        engine, css, length, zoom_percent, PRESENT_ZOOM);
 }
 
 /* Reader and Basic views, blank-page and Basic-view recovery, and the
@@ -673,6 +715,21 @@ bool browser_engine_prepare_reader(
         if (analysis != NULL) *analysis = refused;
         return false;
     }
+    /* The extraction fixes its node bound once. Between builds, prefer
+       article content to speculative tiles and the old view's style cache.
+       Keep the live realm, display list and visible screen intact. */
+    NavigationPage *page = &engine->navigation.page;
+    if (prepared_now && engine->render_ready && !engine->render.frame_work.pending
+        && engine->navigation_work.load == NULL) {
+        size_t bound = reader_extract_node_bound(page->document.budget);
+        if (bound < READER_EXTRACT_NODE_CEILING_PUBLIC
+            && page->document.node_count > bound) {
+            (void) script_runtime_trim_pool(page->runtime);
+            (void) tile_cache_reclaim_optional(&engine->render);
+            if (page->document.node_count > reader_extract_node_bound(page->document.budget))
+                (void) navigation_yield_layout_reuse(&engine->navigation, SIZE_MAX);
+        }
+    }
     if (prepared_now
         && !reader_document_prepare_with_layout(
                &engine->navigation.page.document,
@@ -736,8 +793,8 @@ static bool browser_engine_basic_view_can_reclaim(const BrowserEngine *engine)
                >= READER_EXTRACT_NODE_CEILING_PUBLIC) return false;
     size_t held = script_runtime_heap_used(page->runtime);
     for (size_t frame = 0; frame < page->frame_count; frame++)
-        if (page->frames[frame].runtime != NULL)
-            held += script_runtime_heap_used(page->frames[frame].runtime);
+        if (page->frames[frame]->runtime != NULL)
+            held += script_runtime_heap_used(page->frames[frame]->runtime);
     return held >= BROWSER_BASIC_RECLAIM_MIN_HEAP;
 }
 
@@ -864,12 +921,12 @@ static bool browser_engine_activate_extracted_view(
     bool realms_retired = page->runtime == NULL;
     for (size_t frame = 0; frame < page->frame_count; frame++)
         realms_retired = realms_retired
-            && page->frames[frame].runtime == NULL;
+            && page->frames[frame]->runtime == NULL;
     return realms_retired && page->reader_root == root
         && page->reader_root_handle == 0 && page->reader_root_kind == kind;
 }
 
-bool browser_engine_activate_reader_view(BrowserEngine *engine)
+static bool activate_reader_projection(BrowserEngine *engine)
 {
     if (engine == NULL) return false;
     ReaderPageKind kind = engine->navigation.page.reader_analysis.kind;
@@ -877,6 +934,14 @@ bool browser_engine_activate_reader_view(BrowserEngine *engine)
         && kind != READER_PAGE_WATCH) return false;
     if (!browser_engine_activate_extracted_view(engine, kind)) return false;
     engine->reader_view_owner = engine->navigation.page.instance_id;
+    return true;
+}
+
+bool browser_engine_activate_reader_view(BrowserEngine *engine)
+{
+    bool active = browser_engine_reader_view_active(engine);
+    if (!activate_reader_projection(engine)) return false;
+    if (!active) reading_tree_changed(engine);
     return true;
 }
 
@@ -895,7 +960,7 @@ bool browser_engine_apply_basic_presentation(
             || browser_engine_detached_basic_root(
                 &engine->navigation.page) != NULL)
         && browser_engine_apply_presentation_transaction(
-               engine, css, length, true, VIEWPORT_PAGE_ZOOM_DEFAULT, true, false);
+               engine, css, length, VIEWPORT_PAGE_ZOOM_DEFAULT, PRESENT_BASIC_SHEET);
 }
 
 /* Do not keep the combined sheet on the stack during extraction. */
@@ -961,9 +1026,14 @@ static TILEFINCH_OUT_OF_LINE bool browser_engine_reading_sheet(
         return browser_engine_set_user_css(engine, css, length)
             && browser_engine_set_page_zoom(engine, zoom);
     bool basic = style->mode == BROWSER_READING_BASIC;
-    if (activate && style->mode != BROWSER_READING_NORMAL)
-        return length && browser_engine_apply_presentation_transaction(
-            engine, css, length, true, zoom, basic, true);
+    if (activate) {
+        PresentationIntent intent = basic ? PRESENT_ACTIVATE_BASIC
+            : style->mode == BROWSER_READING_READER ? PRESENT_ACTIVATE_READER
+            : PRESENT_NORMAL;
+        return (intent == PRESENT_NORMAL || length != 0)
+            && browser_engine_apply_presentation_transaction(engine, css, length,
+                                                              zoom, intent);
+    }
     return basic ? browser_engine_apply_basic_presentation(engine, css, length)
                  : browser_engine_apply_presentation(engine, css, length, zoom);
 }
@@ -995,12 +1065,6 @@ bool browser_engine_change_reading_mode(BrowserEngine *engine,
     if (style->mode == BROWSER_READING_READER && !browser_engine_prepare_reader(engine, analysis))
         return false;
     if (!browser_engine_reading_sheet(engine, style, true, true)) return false;
-    if (style->mode == BROWSER_READING_NORMAL) engine->reader_view_owner = 0;
-    /* The page ID and navigation generation do not change, but native
-       prompts and inspected targets belonged to the previous controller. */
-    ++engine->view_controller.turn;
-    browser_engine_find_clear(engine);
-    browser_engine_release_outline(engine);
     (void)browser_engine_rebind_focus(engine);
     if (anchored) (void)browser_engine_restore_text_anchor(engine, anchor, y);
     return true;
@@ -1113,7 +1177,7 @@ bool browser_engine_restore_basic_focus(BrowserEngine *engine, bool basic,
 {
     if (!browser_engine_input_ready(engine)
         || (saved.identity == 0 && saved.action == 0)
-        || saved.generation != engine->navigation.page.instance_id) return false;
+        || !navigation_page_current(&engine->navigation, saved.generation)) return false;
     const LayoutDocument *layout = &engine->navigation.page.layout;
     size_t count = saved.kind == CONTROLLER_FOCUS_LINK ? layout->link_count
         : saved.kind == CONTROLLER_FOCUS_CONTROL ? layout->control_count : 0u;
@@ -1437,7 +1501,7 @@ static bool browser_engine_commit_media_card(
     }
     if (engine->render_ready) {
         engine->render_shell_serial++;
-        engine->render_relayout_generation = engine->navigation.incremental_relayouts;
+        browser_engine_note_layout_rendered(engine);
         engine->render_focus_paint_generation = engine->navigation.focus_paint_generation;
     }
     if (engine->controller_ready)
@@ -1844,6 +1908,10 @@ BrowserBasicViewRecovery browser_engine_prepare_basic_view_recovery(
         || !engine->navigation_ready
         || browser_engine_navigation_pending(engine)
         || !browser_engine_has_script_degradation(&engine->navigation)
+        /* Only after the realm has stopped. An early compile failure in a
+           live app can leave a painted but uninitialized shell. */
+        || (memory_limited && engine->navigation.page.runtime == NULL
+            && reader_layout_has_static_content(&engine->navigation.page.layout))
         || (!memory_limited && !browser_engine_page_is_visually_blank(engine)
             && browser_engine_has_visible_action_target(engine))) {
         if (engine != NULL) engine->basic_view_recovery_page = 0u;

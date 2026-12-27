@@ -154,6 +154,9 @@ bool media_discover_declared_video(
    (media_declared_video_cache_destroy). */
 const MediaDeclaredVideo *media_declared_video_cached(
     const PocDocument *document);
+/* Whether a <video> only decorates the page: muted, looping and without
+   controls. It is not the video the page declares. */
+bool media_video_is_decoration(lxb_dom_node_t *video);
 /* The same cached scan, also returning a page that declares only a player
    page (media_url empty, embed_url set): the declared-video card offers
    it, and Play opens that page to play from (the embed hop). */

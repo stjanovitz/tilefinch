@@ -116,7 +116,7 @@ class GeneratorRefusals(unittest.TestCase):
             ("compat.js", "profileDrawPhases"),
             ("compat.js", "xhrDiagnosticAdd"),
             ("dom.js", "wrapperTrace"),
-            ("motion.js", "motionScanCount"),
+            ("motion.js", "transitionDiscoveryVisits"),
         )
         with ThreadPoolExecutor(max_workers=2) as pool:
             futures = [

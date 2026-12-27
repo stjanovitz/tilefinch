@@ -16,6 +16,7 @@ mkdir -p "$output"
 summary="$output/summary.tsv"
 printf 'site\tresult\tbytes\tpeak_buffer\tcommands\tpage_height\tpeak_bytes\n' >"$summary"
 failures=0
+cases=0
 tab=$(printf '\t')
 while IFS="$tab" read -r name url limit max_download minimum_body purpose; do
     case "$name" in ''|'#'*|name) continue ;; esac
@@ -52,9 +53,14 @@ while IFS="$tab" read -r name url limit max_download minimum_body purpose; do
         result=fail
     fi
     [ "$result" != fail ] || failures=$((failures + 1))
+    cases=$((cases + 1))
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
         "$name" "$result" "$bytes" "$peak_buffer" "$commands" \
         "$page_height" "$peak_bytes" >>"$summary"
 done <"$manifest"
+if [ "$cases" -eq 0 ]; then
+    printf 'Streaming corpus contains no cases: %s\n' "$manifest" >&2
+    exit 2
+fi
 cat "$summary"
 [ "$failures" -eq 0 ]

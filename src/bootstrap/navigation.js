@@ -6,17 +6,27 @@
     abortController, controllerSignal, URL, defineProperty, Promise, promiseThen,
     apply} = __tilefinchRealmGlobal.__tilefinchEventInterfaces;
   claimHooks()("__tilefinchNavigationFactory", ({
-    current, snapshots, copyState, writeHistory, goHistory, requestNavigation,
-    notifyHash, browserDispatch, trustedEvent, newEvent, getBaseURL,
-    eventHandlerAttribute, indexOf, slice, webString, opaque, scroll, navAttribute, asciiLower,
+    current, snapshots, historyTarget, copyState, writeHistory, goHistory, requestNavigation,
+    settleFragment, browserDispatch, trustedEvent, newEvent, getBaseURL,
+    eventHandlerAttribute, indexOf, slice, webString, opaque, navAttribute, asciiLower,
   }) => {
     const token = {}, invalid = () =>
       new DOMException("History entry unavailable", "InvalidStateError"),
       aborted = () => new DOMException("Navigation aborted", "AbortError"),
       brand = key => { if (key !== token) throw new TypeError("Illegal constructor"); },
       itemAt = position => {
-        const item = snapshots[position & 63];
-        return item?.position === (position >>> 0) ? item : null;
+        position >>>= 0;
+        const slot = position & 63, item = snapshots[slot];
+        if (item?.position === position) return item;
+        // A restored realm starts with only its current snapshot. Ask
+        // native history for same-document neighbours on demand, not
+        // their (potentially large) serialized history.state.
+        const delta = (position - current().position) | 0;
+        if (!delta || delta < -63 || delta > 63) return null;
+        const target = historyTarget(delta, false);
+        if (!target || target === true || target[1] !== position) return null;
+        return snapshots[slot] = {__proto__:null, position, url:target[0],
+          data:null, pendingState:true};
       },
       first = () => {
         let pos = current().position;
@@ -87,8 +97,8 @@
       get hashChange() { return !!this.#data.hashChange; }
       get signal() { return this.#data.signal; }
       get info() { return this.#data.info; }
-      get formData() { return null; }
-      get downloadRequest() { return null; }
+      get formData() { return this.#data.formData ?? null; }
+      get downloadRequest() { return this.#data.downloadRequest ?? null; }
       get sourceElement() { return this.#data.sourceElement ?? null; }
       get hasUAVisualTransition() { return false; }
       intercept(options = {}) {
@@ -149,7 +159,10 @@
         const at = indexOf(url, "#");
         return at < 0 ? url : slice(url, 0, at);
       };
-    function begin(type, url, state, t, item, kind, sourceElement = null, previous = current().url) {
+    /* `asked` is a form's submission or a download: {formData, user} or
+       {download, user}. */
+    function begin(type, url, state, t, item, kind, sourceElement = null,
+                   previous = current().url, asked = null) {
       if (kind === "history" && (opaque() ||
           new URL(url)._origin !== new URL(previous)._origin))
         throw new DOMException("Cannot update history", "SecurityError");
@@ -161,7 +174,7 @@
       const native = kind === "native",
         sameURL = hashless(url) === hashless(previous),
         same = (kind !== "request" && kind !== "link") ||
-          (type !== "reload" && sameURL && indexOf(url,"#") >= 0),
+          (!asked && type !== "reload" && sameURL && indexOf(url,"#") >= 0),
         canIntercept = !native && !opaque() &&
           (same || new URL(url)._origin === new URL(previous)._origin),
         controller = new AbortController();
@@ -175,9 +188,10 @@
       });
       const event = new NavigateEvent("navigate", {
         __proto__:null, navigationType:type, destination, signal:controllerSignal(controller),
-        cancelable:!native, canIntercept, userInitiated:native || kind === "link", info:t?.info,
-        sourceElement,
-        hashChange:kind !== "history" && sameURL && previous !== url,
+        cancelable:!native, canIntercept, userInitiated:native || (asked ? asked.user : kind === "link"),
+        info:t?.info, sourceElement,
+        formData:asked?.formData, downloadRequest:asked?.download,
+        hashChange:kind !== "history" && !asked && sameURL && previous !== url,
       });
       const op = active = {__proto__:null, type, url, state, controller, event,
         same, tracker:t, dispatching:true};
@@ -225,18 +239,19 @@
         promiseThen(promiseThen(action), done, error => fail(op, error));
       }
     }
-    function request(type, url, state, t, sourceElement = null, user = false) {
+    function request(type, url, state, t, sourceElement = null, user = false, asked = null) {
       const previous = current(), op = begin(type, url, state, t, null,
-        user ? "link" : "request", sourceElement);
+        user ? "link" : "request", sourceElement, previous.url, asked);
       if (!op) return;
       try {
         if (user && !op.handlers) {
           op.link = true;
+          if (asked?.download !== undefined) active = null; // The page stays.
           return true; // Let native activation handle the default exactly once.
         }
         if (!op.same && !op.handlers) {
           // A cross-document navigation cannot commit in this realm.
-          requestNavigation(url, type !== "push");
+          requestNavigation(url, type !== "push", type === "reload");
           return;
         }
         if (type === "reload") {
@@ -246,8 +261,7 @@
         }
         writeHistory(null, url, type === "push", false, op);
         if (op.same && current().entry === op.committed) {
-          if (!op.manual) scroll(slice(url, indexOf(url,"#") + 1));
-          notifyHash(previous.url, url);
+          settleFragment(url, previous.url, op.manual);
         }
       } catch (error) {
         fail(op, error);
@@ -255,19 +269,25 @@
       }
     }
     function link(target, user) {
-      // No alternate target, download, or non-HTTP scheme is routed here.
+      // No alternate target or non-HTTP scheme is routed here.
       for (let i = 0; target && i < 64; i++, target = target.parentElement) {
         if (target.localName !== "a" && target.localName !== "area") continue;
-        const href = navAttribute(target, "href"), where = navAttribute(target, "target");
-        if (href === null || navAttribute(target, "download") !== null ||
-            (where && asciiLower(where) !== "_self") || !target.isConnected) return true;
+        const href = navAttribute(target, "href"), where = navAttribute(target, "target"),
+          download = navAttribute(target, "download");
+        if (href === null || (download === null &&
+            where && asciiLower(where) !== "_self") || !target.isConnected) return true;
         let url;
         try { url = new URL(href, getBaseURL())._href; } catch (_) { return true; }
         if (indexOf(url,"http://") !== 0 && indexOf(url,"https://") !== 0) return true;
+        if (download !== null)
+          return request("push", url, undefined, null, target, true, {download, user}) === true;
         return request("push", url, undefined, null, target, user) === true;
       }
       return true;
     }
+    /* False when the page keeps the submission to itself. */
+    const submission = (url, source, formData, user) =>
+      request("push", url, undefined, null, source, true, {formData, user}) === true;
     const alreadyCurrent = t => {
       const now = entry(current());
       t.commit(now);
@@ -357,7 +377,7 @@
       beforeTraversal:(url,item,t) => begin("traverse", url, item?.state, t, item, "traverse"),
       location:(href,replace,reload) => request(reload ? "reload" : replace ? "replace" : "push",
         href, undefined, null),
-      commit, fail, link, alreadyCurrent, unavailable:t => reject(t, invalid()),
+      commit, fail, link, submission, alreadyCurrent, unavailable:t => reject(t, invalid()),
     };
   });
 })();

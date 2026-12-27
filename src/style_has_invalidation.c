@@ -13,11 +13,118 @@
 #include "tilefinch/style.h"
 #include "style_match_internal.h"
 #include "style_cache_internal.h"
+#include "style_mutation.h"
 
 #include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+
+/* The outermost element at or above `node` whose `dir=auto` presentation
+   hint resolves from the text below it (presentational_auto_direction in
+   style_resolve.c), or NULL. A text or child change anywhere under it can
+   flip its direction, which its whole subtree inherits. Integer attribute
+   ids only: this runs for text writes. */
+lxb_dom_node_t *style_direction_root(lxb_dom_node_t *node)
+{
+    lxb_dom_node_t *found = NULL;
+    for (lxb_dom_node_t *at = node; at != NULL; at = at->parent) {
+        if (at->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
+        for (lxb_dom_attr_t *attribute =
+                 lxb_dom_interface_element(at)->first_attr;
+             attribute != NULL; attribute = attribute->next) {
+            if (attribute->node.local_name != LXB_DOM_ATTR_DIR) continue;
+            size_t length = 0;
+            const lxb_char_t *value = lxb_dom_attr_value(attribute, &length);
+            if (value != NULL && length == 4u
+                && strncasecmp((const char *) value, "auto", 4u) == 0)
+                found = at;
+            break;
+        }
+    }
+    return found;
+}
+
+/* Form state can select outside a changed subtree. In particular, radio
+   groups need no form at all. Look only a short distance into a new
+   subtree before conceding that it could contain a control. */
+static bool style_tree_changes_controls(const lxb_dom_node_t *node)
+{
+    const lxb_dom_node_t *at = node;
+    for (unsigned steps = 0; at != NULL && steps < 64; steps++) {
+        if (at->type == LXB_DOM_NODE_TYPE_ELEMENT
+            && (at->local_name == LXB_TAG_INPUT || at->local_name == LXB_TAG_SELECT
+                || at->local_name == LXB_TAG_BUTTON || at->local_name == LXB_TAG_TEXTAREA
+                || at->local_name == LXB_TAG_OPTION || at->local_name == LXB_TAG_LEGEND))
+            return true;
+        if (at->first_child != NULL) {
+            at = at->first_child;
+            continue;
+        }
+        while (at != node && at->next == NULL) at = at->parent;
+        if (at == node) return false;
+        at = at->next;
+    }
+    return true;
+}
+
+StyleMutationReach style_mutation_reach(
+    const Stylesheet *sheet, bool reads_controls, uint16_t effects,
+    const lxb_dom_node_t *node, const char *attribute, size_t length)
+{
+    if (effects & SCRIPT_MUTATION_EFFECT_AUTHOR_DATA)
+        return stylesheet_selectors_reference_attribute_prefix(sheet, attribute, length)
+            ? STYLE_REACH_LOCAL : STYLE_REACH_MEASUREMENTS;
+    if (!reads_controls) return STYLE_REACH_LOCAL;
+    if (effects & SCRIPT_MUTATION_EFFECT_MARKUP)
+        return STYLE_REACH_CONTROLS; /* removed children are no longer enumerable */
+    if (effects & SCRIPT_MUTATION_EFFECT_CHILD_LIST)
+        return style_tree_changes_controls(node)
+            ? STYLE_REACH_CONTROLS : STYLE_REACH_LOCAL;
+    if (effects & SCRIPT_MUTATION_EFFECT_TEXT) {
+        /* Setting element.textContent replaces the entire child list. */
+        if (!node || node->type == LXB_DOM_NODE_TYPE_ELEMENT) return STYLE_REACH_CONTROLS;
+        for (; node != NULL; node = node->parent)
+            if (node->type == LXB_DOM_NODE_TYPE_ELEMENT
+                && node->local_name == LXB_TAG_TEXTAREA) return STYLE_REACH_CONTROLS;
+    }
+    if (!(effects & SCRIPT_MUTATION_EFFECT_ATTRIBUTE) || node == NULL
+        || node->type != LXB_DOM_NODE_TYPE_ELEMENT) return STYLE_REACH_LOCAL;
+    switch (node->local_name) {
+    case LXB_TAG_OPTION:
+        if (attribute && length == sizeof("data-tilefinch-option-selected") - 1
+            && !strncasecmp(attribute, "data-tilefinch-option-selected", length))
+            return STYLE_REACH_CONTROLS;
+        break;
+    case LXB_TAG_FIELDSET:
+    case LXB_TAG_OPTGROUP: break;
+    case LXB_TAG_INPUT: {
+        size_t n = 0;
+        const char *type = document_attribute((lxb_dom_node_t *) node, "type", &n);
+        /* Only radios have group-wide validity outside a form. A type
+           change may also be leaving a group. */
+        if ((type && n == 5 && !strncasecmp(type, "radio", 5))
+            || (length == 4 && attribute && !strncasecmp(attribute, "type", 4)))
+            break;
+    } /* fall through */
+    case LXB_TAG_BUTTON: case LXB_TAG_SELECT: case LXB_TAG_TEXTAREA: {
+        const lxb_dom_node_t *at = node->parent;
+        while (at && at->local_name != LXB_TAG_FORM
+               && at->local_name != LXB_TAG_FIELDSET) at = at->parent;
+        if (!at) return STYLE_REACH_LOCAL;
+        break;
+    }
+    default: return STYLE_REACH_LOCAL;
+    }
+    static const char names[][10] = {
+        "value", "checked", "required", "disabled", "readonly", "type",
+        "name", "min", "max", "selected"
+    };
+    for (size_t i = 0; attribute != NULL && i < sizeof(names) / sizeof(names[0]); i++)
+        if (length == strlen(names[i]) && strncasecmp(attribute, names[i], length) == 0)
+            return STYLE_REACH_CONTROLS;
+    return STYLE_REACH_LOCAL;
+}
 
 typedef struct {
     uint32_t rule;
@@ -129,41 +236,6 @@ static bool has_ident_byte(unsigned char value)
     return value >= 0x80 || isalnum(value) || value == '_' || value == '-';
 }
 
-static size_t has_skip_string(const char *text, size_t at, size_t end)
-{
-    char quote = text[at++];
-    while (at < end) {
-        if (text[at] == '\\') at += 2;
-        else if (text[at++] == quote) return at;
-    }
-    return end;
-}
-
-/* `at` is on '(' or '['; returns the index after the matching close. */
-static size_t has_skip_block(const char *text, size_t at, size_t end)
-{
-    unsigned depth = 0;
-    while (at < end) {
-        char value = text[at];
-        if (value == '"' || value == '\'') {
-            at = has_skip_string(text, at, end);
-            continue;
-        }
-        if (value == '\\') {
-            at += 2;
-            continue;
-        }
-        if (value == '(' || value == '[') {
-            depth++;
-        } else if ((value == ')' || value == ']') && depth != 0
-                   && --depth == 0) {
-            return at + 1;
-        }
-        at++;
-    }
-    return end;
-}
-
 static uint32_t has_key_hash(unsigned char type, const unsigned char *text,
                              size_t length)
 {
@@ -262,26 +334,6 @@ static bool has_text_contains(const char *text, size_t begin, size_t end,
     return false;
 }
 
-/* End of the selector-list item starting at `at`. */
-static size_t has_item_end(const char *text, size_t at, size_t end)
-{
-    while (at < end) {
-        char value = text[at];
-        if (value == '"' || value == '\'') {
-            at = has_skip_string(text, at, end);
-        } else if (value == '\\') {
-            at += 2;
-        } else if (value == '(' || value == '[') {
-            at = has_skip_block(text, at, end);
-        } else if (value == ',') {
-            return at;
-        } else {
-            at++;
-        }
-    }
-    return end;
-}
-
 typedef struct {
     size_t begin, end;
     /* The combinator before this compound: 0 for none, ' ', '>', '+', '~'. */
@@ -309,12 +361,10 @@ static size_t has_compounds(const char *text, size_t at, size_t end,
         size_t start = at;
         while (at < end) {
             value = text[at];
-            if (value == '"' || value == '\'') {
-                at = has_skip_string(text, at, end);
+            if (value == '(' || value == '[' || value == '"' || value == '\'') {
+                at = style_selector_skip_block(text, end, at);
             } else if (value == '\\') {
-                at = at + 2 < end ? at + 2 : end;
-            } else if (value == '(' || value == '[') {
-                at = has_skip_block(text, at, end);
+                at += end - at > 1 ? 2 : 1;
             } else if (isspace((unsigned char) value) || value == '>'
                        || value == '+' || value == '~' || value == ',') {
                 break;
@@ -354,7 +404,7 @@ static bool has_next_pseudo(const char *text, size_t *cursor, size_t end,
     while (at < end) {
         char value = text[at];
         if (value == '"' || value == '\'') {
-            at = has_skip_string(text, at, end);
+            at = style_selector_skip_block(text, end, at);
             continue;
         }
         if (value == '\\') {
@@ -362,7 +412,7 @@ static bool has_next_pseudo(const char *text, size_t *cursor, size_t end,
             continue;
         }
         if (value == '[' || value == '(') {
-            at = has_skip_block(text, at, end);
+            at = style_selector_skip_block(text, end, at);
             continue;
         }
         if (value != ':') {
@@ -376,7 +426,7 @@ static bool has_next_pseudo(const char *text, size_t *cursor, size_t end,
         pseudo->name_end = at;
         pseudo->functional = at < end && text[at] == '(';
         if (pseudo->functional) {
-            size_t close = has_skip_block(text, at, end);
+            size_t close = style_selector_skip_block(text, end, at);
             pseudo->argument_begin = at + 1;
             pseudo->argument_end = close > at + 1 && text[close - 1] == ')'
                 ? close - 1 : close;
@@ -444,11 +494,9 @@ static uint32_t has_compound_key(const char *text, size_t at, size_t end,
                 && (after >= end || text[after] != '|'))
                 attribute = has_key_hash(HAS_KEY_ATTRIBUTE, identifier,
                                          length);
-            at = has_skip_block(text, at, end);
-        } else if (value == '(') {
-            at = has_skip_block(text, at, end);
-        } else if (value == '"' || value == '\'') {
-            at = has_skip_string(text, at, end);
+            at = style_selector_skip_block(text, end, at);
+        } else if (value == '(' || value == '"' || value == '\'') {
+            at = style_selector_skip_block(text, end, at);
         } else if (value == ':') {
             at++;
             while (at < end && (text[at] == ':'
@@ -472,7 +520,7 @@ static uint8_t has_argument_region(const char *text, size_t at, size_t end)
 {
     uint8_t region = 0;
     while (at < end) {
-        size_t item_end = has_item_end(text, at, end);
+        size_t item_end = style_selector_list_option_end(text, end, at);
         size_t first = at;
         while (first < item_end && isspace((unsigned char) text[first]))
             first++;
@@ -491,7 +539,7 @@ static bool has_list_combines(const char *text, size_t at, size_t end)
 {
     HasCompound compounds[HAS_COMPOUND_LIMIT];
     while (at < end) {
-        size_t item_end = has_item_end(text, at, end);
+        size_t item_end = style_selector_list_option_end(text, end, at);
         bool overflow = false;
         size_t count = has_compounds(text, at, item_end, compounds,
                                      HAS_COMPOUND_LIMIT, &overflow);
@@ -507,7 +555,7 @@ static size_t has_nth_of(const char *text, size_t at, size_t end)
 {
     for (; at + 3 < end; at++) {
         if (text[at] == '(' || text[at] == '[') {
-            at = has_skip_block(text, at, end) - 1;
+            at = style_selector_skip_block(text, end, at) - 1;
             continue;
         }
         if (isspace((unsigned char) text[at])
@@ -576,6 +624,8 @@ typedef struct {
     /* The subject compound's key set when it has no key of its own. */
     HasKeySet subject;
     bool other;
+    /* Inside a slotted rule's slot selector (STYLE_PSEUDO_SLOT). */
+    bool slotted;
 } HasAnalysis;
 
 static bool has_plan_reserve(Budget *budget, void **items, size_t *capacity,
@@ -601,7 +651,7 @@ static void has_collect_tokens(HasAnalysis *analysis,
     while (at < end) {
         char value = text[at];
         if (value == '"' || value == '\'') {
-            at = has_skip_string(text, at, end);
+            at = style_selector_skip_block(text, end, at);
             continue;
         }
         if (value == '[') {
@@ -614,7 +664,7 @@ static void has_collect_tokens(HasAnalysis *analysis,
                 || (length == 2 && strncasecmp((const char *) identifier,
                                                "id", 2) == 0))
                 entry->any_identity = true;
-            at = has_skip_block(text, at, end);
+            at = style_selector_skip_block(text, end, at);
             continue;
         }
         if (value == '\\') {
@@ -671,7 +721,8 @@ static bool has_compound_features(StyleHasPlan *plan, const char *text,
         bool keyed = true;
         for (size_t item = pseudo.argument_begin;
              keyed && item < pseudo.argument_end;) {
-            size_t item_end = has_item_end(text, item, pseudo.argument_end);
+            size_t item_end = style_selector_list_option_end(
+                text, pseudo.argument_end, item);
             HasCompound compounds[HAS_COMPOUND_LIMIT];
             bool overflow = false;
             size_t n = has_compounds(text, item, item_end, compounds,
@@ -709,7 +760,8 @@ static void has_compound_key_set(StyleHasPlan *plan, const char *text,
                                  pseudo.argument_end);
         bool keyed = item < pseudo.argument_end;
         while (keyed && item < pseudo.argument_end) {
-            size_t item_end = has_item_end(text, item, pseudo.argument_end);
+            size_t item_end = style_selector_list_option_end(
+                text, pseudo.argument_end, item);
             HasCompound compounds[HAS_COMPOUND_LIMIT];
             bool overflow = false;
             size_t n = has_compounds(text, item, item_end, compounds,
@@ -784,7 +836,7 @@ static void has_collect_argument_items(HasAnalysis *analysis, size_t index,
     const char *text = analysis->text;
     while (at < end && !plan->bounded) {
         StyleHasPlanEntry *entry = &plan->entries[index];
-        size_t item_end = has_item_end(text, at, end);
+        size_t item_end = style_selector_list_option_end(text, end, at);
         HasCompound compounds[HAS_COMPOUND_LIMIT];
         bool overflow = false;
         size_t count = has_compounds(text, at, item_end, compounds,
@@ -846,7 +898,7 @@ static void has_collect_features(HasAnalysis *analysis, size_t index,
     has_collect_argument_items(analysis, index, at, end);
     for (size_t nested = at; nested + 5 <= end; nested++) {
         if (strncasecmp(text + nested, ":has(", 5) != 0) continue;
-        size_t close = has_skip_block(text, nested + 4, end);
+        size_t close = style_selector_skip_block(text, end, nested + 4);
         size_t argument_end = close > nested + 5 && text[close - 1] == ')'
             ? close - 1 : close;
         has_collect_argument_items(analysis, index, nested + 5, argument_end);
@@ -997,6 +1049,14 @@ static void has_analyze_complex(HasAnalysis *analysis, size_t at, size_t end,
             if (anchors.count != 0) key = anchors.keys[0];
         }
         const HasKeySet *set = anchors.count > 1 ? &anchors : NULL;
+        if (analysis->slotted) {
+            /* The rule styles a light child from its slot: nothing in the
+               slot's selector is above or beside the subject. */
+            relation = STYLE_HAS_RELATION_OTHER;
+            key = 0;
+            set = NULL;
+            below_anchor = false;
+        }
         HasPseudo pseudo;
         size_t cursor = compounds[i].begin;
         while (has_next_pseudo(text, &cursor, compounds[i].end, &pseudo)) {
@@ -1019,6 +1079,13 @@ static void has_analyze_complex(HasAnalysis *analysis, size_t at, size_t end,
                        (a set's keys are not passed down). */
                     has_analyze_list(analysis, ab, ae, relation,
                                      set != NULL ? 0 : key, depth + 1);
+                } else if (has_name_is(text, pseudo.name_begin,
+                                       pseudo.name_end, "-tf-slot")) {
+                    bool outer = analysis->slotted;
+                    analysis->slotted = true;
+                    has_analyze_list(analysis, ab, ae,
+                                     STYLE_HAS_RELATION_OTHER, 0, depth + 1);
+                    analysis->slotted = outer;
                 } else {
                     analysis->other = true;
                 }
@@ -1036,7 +1103,7 @@ static void has_analyze_list(HasAnalysis *analysis, size_t at, size_t end,
         return;
     }
     while (at < end) {
-        size_t item_end = has_item_end(analysis->text, at, end);
+        size_t item_end = style_selector_list_option_end(analysis->text, end, at);
         has_analyze_complex(analysis, at, item_end, outer_relation,
                             outer_key, depth);
         at = item_end + 1;
@@ -1047,7 +1114,7 @@ static void has_analyze_rule(StyleHasPlan *plan, uint32_t rule,
                              const char *text, size_t length)
 {
     HasAnalysis analysis = {.plan = plan, .text = text, .rule = rule};
-    if (has_item_end(text, 0, length) == length) {
+    if (style_selector_list_option_end(text, length, 0) == length) {
         HasCompound compounds[HAS_COMPOUND_LIMIT];
         bool overflow = false;
         size_t count = has_compounds(text, 0, length, compounds,
@@ -1206,6 +1273,7 @@ static const StyleHasPlan *has_plan_prepare(const Stylesheet *const_sheet)
         plan->budget = sheet->budget;
         plan->serial = ++serials == 0 ? ++serials : serials;
         for (size_t k = 0; k < sheet->has_rule_count && !plan->bounded; k++) {
+            rule_index_checkpoint(k);
             uint32_t index = sheet->has_rule_indices[k];
             const StyleRule *rule = &sheet->rules[index];
             if (rule->selector != NULL)
@@ -1214,6 +1282,7 @@ static const StyleHasPlan *has_plan_prepare(const Stylesheet *const_sheet)
         }
         for (size_t k = 0; k < sheet->has_custom_rule_count && !plan->bounded;
              k++) {
+            rule_index_checkpoint(k);
             uint32_t index = sheet->has_custom_rule_indices[k];
             const char *selector = sheet->custom_rules[index].selector;
             plan->analyzing_custom_names =
@@ -2188,7 +2257,7 @@ uint32_t style_selector_compound_key_at(const char *text, size_t length,
         while (end < length) {
             char value = text[end];
             if (value == '(' || value == '[') {
-                end = has_skip_block(text, end, length);
+                end = style_selector_skip_block(text, length, end);
                 continue;
             }
             if (isspace((unsigned char) value) || value == '>'
@@ -2367,7 +2436,7 @@ static void has_list_structure(const char *text, size_t at, size_t end,
         return;
     }
     while (at < end) {
-        size_t item_end = has_item_end(text, at, end);
+        size_t item_end = style_selector_list_option_end(text, end, at);
         has_complex_structure(text, at, item_end, depth, subject, out);
         at = item_end + 1;
     }
@@ -2424,12 +2493,16 @@ static void has_complex_structure(const char *text, size_t at, size_t end,
             } else if (e - b > 4 && strncasecmp(text + b, "nth-", 4) == 0) {
                 size_t of = has_nth_of(text, pseudo.argument_begin,
                                        pseudo.argument_end);
+                if (of < pseudo.argument_end && out->attributes)
+                    has_structure_add(out, has_compound_key(
+                        text, compounds[i].begin, compounds[i].end, &unused),
+                        subject, false);
                 if (of < pseudo.argument_end)
                     has_list_structure(text, of, pseudo.argument_end,
                                        depth + 1, subject, out);
             }
         }
-        if (positional && descends_after) {
+        if (positional && descends_after && !out->attributes) {
             out->reaches = true;
             has_structure_add(out, has_compound_key(
                 text, compounds[i].begin, compounds[i].end, &unused),
@@ -2437,7 +2510,7 @@ static void has_complex_structure(const char *text, size_t at, size_t end,
         }
         if (i + 1 < count && (compounds[i + 1].combinator == '+'
                               || compounds[i + 1].combinator == '~')) {
-            bool later = false;
+            bool later = out->attributes;
             for (size_t j = i + 2; j < count && !later; j++)
                 later = compounds[j].combinator == ' '
                         || compounds[j].combinator == '>';
@@ -2454,6 +2527,109 @@ static void has_complex_structure(const char *text, size_t at, size_t end,
             }
         }
     }
+}
+
+/* Classify once per scan without allocating. Plain selectors can
+   contain words like "valid" but cannot depend on control state.
+   Test the second byte before comparing common in-word substrings. */
+unsigned style_selector_dependency_flags(const char *selector)
+{
+    if (selector == NULL) return 0;
+    unsigned flags = 0;
+    bool marked = false;
+    for (const char *at = selector; *at != '\0'; at++) {
+        switch (*at) {
+        case '\\': flags |= STYLE_DEP_ESCAPE; break;
+        case ' ':
+            if (at[1] == 'o' && strncmp(at, " of ", 4) == 0)
+                flags |= STYLE_DEP_OF_LIST;
+            break;
+        case '[': marked = true; break;
+        case '+': flags |= STYLE_DEP_PLUS; break;
+        case '~': flags |= STYLE_DEP_TILDE; break;
+        case '-':
+            if (at[1] == 'c' && strncmp(at, "-child", 6) == 0)
+                flags |= STYLE_DEP_DASH_CHILD;
+            if (at[1] == 'o' && strncmp(at, "-of-type", 8) == 0)
+                flags |= STYLE_DEP_OF_TYPE;
+            if (at[1] == 'r' && strncmp(at, "-range", 6) == 0)
+                flags |= STYLE_DEP_VALID;
+            break;
+        case 'c':
+            if (at[1] == 'h' && strncmp(at, "checked", 7) == 0)
+                flags |= STYLE_DEP_CHECKED;
+            break;
+        case 'v':
+            if (at[1] == 'a' && strncmp(at, "valid", 5) == 0)
+                flags |= STYLE_DEP_VALID;
+            break;
+        case ':':
+            marked = true;
+            switch (at[1]) {
+            case 'h':
+                if (strncmp(at, ":has(", 5) == 0)
+                    flags |= STYLE_DEP_HAS;
+                break;
+            case 'f':
+                if (strncmp(at, ":focus", 6) == 0) {
+                    flags |= STYLE_DEP_FOCUS;
+                    if (strncmp(at + 6, "-within", 7) == 0)
+                        flags |= STYLE_DEP_FOCUS_WITHIN;
+                }
+                if (strncmp(at, ":first-", 7) == 0)
+                    flags |= STYLE_DEP_FIRST;
+                break;
+            case 'e':
+                if (strncmp(at, ":empty", 6) == 0)
+                    flags |= STYLE_DEP_EMPTY;
+                break;
+            case 'b':
+                if (strncmp(at, ":blank", 6) == 0)
+                    flags |= STYLE_DEP_BLANK;
+                break;
+            case 'd':
+                if (strncmp(at, ":default", 8) == 0)
+                    flags |= STYLE_DEP_DEFAULT;
+                break;
+            case 'u':
+                if (!strncmp(at, ":user-valid", 11) || !strncmp(at, ":user-invalid", 13))
+                    flags |= STYLE_DEP_VALID_PSEUDO;
+                break;
+            case 'v':
+                if (strncmp(at, ":valid", 6) == 0)
+                    flags |= STYLE_DEP_VALID_PSEUDO;
+                break;
+            case 'i':
+                if (strncmp(at, ":invalid", 8) == 0)
+                    flags |= STYLE_DEP_VALID_PSEUDO;
+                if (strncmp(at, ":indeterminate", 14) == 0)
+                    flags |= STYLE_DEP_INDETERMINATE;
+                break;
+            case 'p':
+                if (strncmp(at, ":placeholder-shown", 18) == 0)
+                    flags |= STYLE_DEP_PLACEHOLDER;
+                break;
+            case 'n':
+                if (strncmp(at, ":nth-", 5) == 0)
+                    flags |= STYLE_DEP_NTH;
+                break;
+            case 'l':
+                if (strncmp(at, ":last-", 6) == 0)
+                    flags |= STYLE_DEP_LAST;
+                break;
+            case 'o':
+                if (strncmp(at, ":only-", 6) == 0)
+                    flags |= STYLE_DEP_ONLY;
+                break;
+            default:
+                break;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    return marked || (flags & STYLE_DEP_ADJACENT_OR_LATER) ? flags : 0;
 }
 
 void style_selector_structure_keys(const char *selector, size_t length,
@@ -2561,8 +2737,8 @@ static int has_compound_trailing(const char *text, size_t at, size_t end,
         if (!has_pseudo_is_logical(text, &pseudo)) return -1;
         for (size_t item = pseudo.argument_begin;
              item < pseudo.argument_end;) {
-            size_t item_end = has_item_end(text, item,
-                                           pseudo.argument_end);
+            size_t item_end = style_selector_list_option_end(
+                text, pseudo.argument_end, item);
             HasCompound compounds[HAS_COMPOUND_LIMIT];
             bool overflow = false;
             size_t count = has_compounds(text, item, item_end, compounds,
@@ -2607,7 +2783,7 @@ void style_selector_trailing_keys(const char *selector, size_t length,
     if (selector == NULL || keys == NULL || keys->any
         || !has_text_trailing(selector, 0, length)) return;
     for (size_t at = 0; at < length;) {
-        size_t item_end = has_item_end(selector, at, length);
+        size_t item_end = style_selector_list_option_end(selector, length, at);
         HasCompound compounds[HAS_COMPOUND_LIMIT];
         bool overflow = false;
         size_t count = has_compounds(selector, at, item_end, compounds,
@@ -2724,7 +2900,7 @@ static uint8_t has_argument_keys_of(const char *text, size_t at, size_t end,
     uint32_t plain[HAS_COMPOUND_LIMIT];
     uint8_t regions = 0;
     while (at < end && !keys->any) {
-        size_t item_end = has_item_end(text, at, end);
+        size_t item_end = style_selector_list_option_end(text, end, at);
         HasCompound compounds[HAS_COMPOUND_LIMIT];
         bool overflow = false;
         size_t count = has_compounds(text, at, item_end, compounds,
@@ -2799,7 +2975,8 @@ static void has_argument_anchors_add(const char *text, size_t length,
         bool keyed = true;
         for (size_t item = pseudo.argument_begin;
              keyed && item < pseudo.argument_end;) {
-            size_t item_end = has_item_end(text, item, pseudo.argument_end);
+            size_t item_end = style_selector_list_option_end(
+                text, pseudo.argument_end, item);
             HasCompound compounds[2];
             bool overflow = false, unused = false;
             size_t parts = has_compounds(text, item, item_end, compounds,
@@ -2828,7 +3005,7 @@ void style_selector_has_argument_keys(const char *selector, size_t length,
     if (selector == NULL || keys == NULL || keys->any) return;
     for (size_t at = 0; at + 5 <= length && !keys->any; at++) {
         if (selector[at] == '"' || selector[at] == '\'') {
-            at = has_skip_string(selector, at, length) - 1;
+            at = style_selector_skip_block(selector, length, at) - 1;
             continue;
         }
         if (selector[at] == '\\') {
@@ -2837,7 +3014,7 @@ void style_selector_has_argument_keys(const char *selector, size_t length,
         }
         if (selector[at] != ':'
             || strncasecmp(selector + at + 1, "has(", 4) != 0) continue;
-        size_t close = has_skip_block(selector, at + 4, length);
+        size_t close = style_selector_skip_block(selector, length, at + 4);
         size_t argument_end = close > at + 5 && selector[close - 1] == ')'
             ? close - 1 : close;
         uint8_t regions = has_argument_keys_of(selector, at + 5,
@@ -3375,6 +3552,7 @@ static bool has_prepare_class_hashes(Stylesheet *sheet)
     size_t count = 0;
     bool overflow = false;
     for (size_t k = 0; k < sheet->has_rule_count && !overflow; k++) {
+        rule_index_checkpoint(k);
         const StyleRule *rule = &sheet->rules[sheet->has_rule_indices[k]];
         if (rule->selector != NULL)
             (void) has_collect_class_hashes(rule->selector,
@@ -3383,6 +3561,7 @@ static bool has_prepare_class_hashes(Stylesheet *sheet)
                                             &overflow);
     }
     for (size_t k = 0; k < sheet->has_custom_rule_count && !overflow; k++) {
+        rule_index_checkpoint(k);
         const char *selector =
             sheet->custom_rules[sheet->has_custom_rule_indices[k]].selector;
         (void) has_collect_class_hashes(selector, strlen(selector), hashes,

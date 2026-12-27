@@ -18,27 +18,6 @@
 #define STYLE_CONTAINER_LOG_INITIAL 256u
 #define STYLE_CONTAINER_LOG_LIMIT 16384u
 
-static uint32_t query_name_bit(Stylesheet *sheet, const char *name,
-                               size_t length)
-{
-    /* The registering caller creates this table before parsing a name. */
-    if (sheet == NULL || sheet->conditional_queries == NULL
-        || name == NULL || length == 0
-        || length >= STYLE_CONTAINER_NAME_CAPACITY) return 0;
-    StyleConditionalQueries *queries = sheet->conditional_queries;
-    for (size_t i = 0; i < queries->name_count; i++) {
-        if (strlen(queries->names[i]) == length
-            && memcmp(queries->names[i], name, length) == 0) {
-            return UINT32_C(1) << i;
-        }
-    }
-    if (queries->name_count >= STYLE_CONTAINER_NAME_LIMIT) return 0;
-    size_t slot = queries->name_count++;
-    memcpy(queries->names[slot], name, length);
-    queries->names[slot][length] = '\0';
-    return UINT32_C(1) << slot;
-}
-
 static bool query_identifier_character(char value)
 {
     unsigned char c = (unsigned char) value;
@@ -49,12 +28,10 @@ static bool query_identifier_character(char value)
    Containment 3 size features): width and inline-size need the inline axis,
    height and block-size the block axis, and aspect-ratio and orientation,
    which relate the two, need both. min-/max- prefixes and range forms query
-   the same features. False when the condition names a style() or
-   scroll-state() query: this engine evaluates neither, so such a rule is
-   dropped on purpose rather than retained to evaluate as unknown. */
+   the same features. style() needs none. False when the condition holds a
+   scroll-state() query, which no container answers. */
 static bool container_condition_axes(const char *condition, size_t length,
-                                     uint8_t *needs_inline_size,
-                                     uint8_t *needs_block_size)
+                                     StyleContainerQuery *query)
 {
     for (size_t at = 0; at < length;) {
         if (!query_identifier_character(condition[at])
@@ -72,14 +49,19 @@ static bool container_condition_axes(const char *condition, size_t length,
         size_t word_length = end - at;
         at = end;
         if (end < length && condition[end] == '(') {
-            if (span_case_equal(word, word_length, "style")
-                || span_case_equal(word, word_length, "scroll-state")) {
+            if (span_case_equal(word, word_length, "scroll-state"))
                 return false;
+            if (span_case_equal(word, word_length, "style")) {
+                query->reads_style = true;
+                for (unsigned nesting = 0; at < length; at++) {
+                    if (condition[at] == '(') nesting++;
+                    else if (condition[at] == ')' && --nesting == 0) break;
+                }
             }
             continue;
         }
         if (span_case_equal(word, word_length, "orientation")) {
-            *needs_inline_size = *needs_block_size = 1;
+            query->needs_inline_size = query->needs_block_size = true;
             continue;
         }
         if (word_length > 4 && (span_case_equal(word, 4, "min-")
@@ -89,12 +71,12 @@ static bool container_condition_axes(const char *condition, size_t length,
         }
         if (span_case_equal(word, word_length, "width")
             || span_case_equal(word, word_length, "inline-size")) {
-            *needs_inline_size = 1;
+            query->needs_inline_size = true;
         } else if (span_case_equal(word, word_length, "height")
                    || span_case_equal(word, word_length, "block-size")) {
-            *needs_block_size = 1;
+            query->needs_block_size = true;
         } else if (span_case_equal(word, word_length, "aspect-ratio")) {
-            *needs_inline_size = *needs_block_size = 1;
+            query->needs_inline_size = query->needs_block_size = true;
         }
     }
     return true;
@@ -111,9 +93,7 @@ bool style_register_container_query(Stylesheet *sheet,
         return true;
     }
     trim(&prelude, &length);
-    if (length == 0 || length >= STYLE_CONTAINER_QUERY_TEXT_CAPACITY) {
-        return true;
-    }
+    if (length == 0 || length > UINT16_MAX) return true;
     if (sheet->conditional_queries == NULL) {
         sheet->conditional_queries = budget_calloc(
             sheet->budget, 1, sizeof(*sheet->conditional_queries));
@@ -124,8 +104,7 @@ bool style_register_container_query(Stylesheet *sheet,
     /* The prelude is [ <container-name> ]? <container-query>. A name is a
        <custom-ident> other than none, and, not and or (CSS Containment 3),
        so a leading `not` opens the condition instead of naming a
-       container. An identifier directly followed by '(' is a function
-       (style(), scroll-state()), which this engine does not query. */
+       container, as does style(. No container answers another function. */
     const char *name = prelude;
     size_t name_length = 0;
     while (name_length < length
@@ -133,7 +112,9 @@ bool style_register_container_query(Stylesheet *sheet,
         name_length++;
     }
     if (name_length < length && prelude[name_length] == '(') {
-        if (name_length != 0) return true;
+        if (name_length != 0 && !span_case_equal(name, name_length, "style"))
+            return true;
+        name_length = 0;
     } else if (name_length != 0 && name_length < length
                && !isspace((unsigned char) prelude[name_length])) {
         return true;
@@ -153,48 +134,43 @@ bool style_register_container_query(Stylesheet *sheet,
         if (name_length == 0) return true;
     } else if (prelude[condition_at] != '('
                && !(name_length == 0 && condition_at == 0)) {
-        /* After a name, the condition starts with '(' or `not`. */
+        /* After a name, the condition starts with '(', style( or `not`. */
         size_t keyword = 0;
         while (condition_at + keyword < length
                && query_identifier_character(prelude[condition_at + keyword])) {
             keyword++;
         }
-        if (!span_case_equal(prelude + condition_at, keyword, "not")) {
+        if (!span_case_equal(prelude + condition_at, keyword, "not")
+            && !(span_case_equal(prelude + condition_at, keyword, "style")
+                 && condition_at + keyword < length
+                 && prelude[condition_at + keyword] == '(')) {
             return true;
         }
     }
 
-    StyleContainerQuery query = {0};
-    query.parent = parent_query;
-    if (name_length != 0) {
-        query.name_bit = query_name_bit(sheet, name, name_length);
-        if (query.name_bit == 0) return true;
-    }
-    if (condition_at < length) {
-        const char *condition = prelude + condition_at;
-        size_t condition_length = length - condition_at;
-        trim(&condition, &condition_length);
-        if (condition_length == 0
-            || condition_length >= sizeof(query.condition)) return true;
-        memcpy(query.condition, condition, condition_length);
-        query.condition[condition_length] = '\0';
-        query.condition_length = (uint8_t) condition_length;
-        /* A condition without any size feature (a media-only feature, say)
-           can never match a container, so it is not retained. */
-        if (!container_condition_axes(condition, condition_length,
-                                      &query.needs_inline_size,
-                                      &query.needs_block_size)
-            || (!query.needs_inline_size && !query.needs_block_size)) {
-            return true;
-        }
-    }
+    StyleContainerQuery query = {
+        .name = name, .name_length = (uint16_t) name_length,
+        .condition = prelude + condition_at,
+        .condition_length = (uint16_t) (length - condition_at),
+        .parent = parent_query
+    };
+    /* A condition without any size feature or style() (a media-only
+       feature, say) can never match a container, so it is not retained. */
+    if (query.condition_length != 0
+        && (!container_condition_axes(query.condition, query.condition_length,
+                                      &query)
+            || (!query.needs_inline_size && !query.needs_block_size
+                && !query.reads_style))) return true;
+    if (parent_query != 0 && queries->queries[parent_query - 1u].reads_style)
+        query.reads_style = true;
     /* Utility CSS repeats one prelude per class: identical queries share an
-       id, so the 63 ids are spent on distinct conditions. */
+       id, so the ids are spent on distinct conditions. */
     for (size_t i = 0; i < queries->query_count; i++) {
         const StyleContainerQuery *known = &queries->queries[i];
-        if (known->name_bit == query.name_bit
-            && known->parent == query.parent
+        if (known->parent == query.parent
+            && known->name_length == query.name_length
             && known->condition_length == query.condition_length
+            && memcmp(known->name, query.name, query.name_length) == 0
             && memcmp(known->condition, query.condition,
                       query.condition_length) == 0) {
             *query_id = (uint8_t) (i + 1u);
@@ -202,6 +178,15 @@ bool style_register_container_query(Stylesheet *sheet,
         }
     }
     if (queries->query_count >= STYLE_CONTAINER_QUERY_LIMIT) return true;
+    query.name = stylesheet_store_text(sheet, query.name, query.name_length);
+    query.condition = stylesheet_store_text(sheet, query.condition,
+                                            query.condition_length);
+    if (query.name == NULL || query.condition == NULL
+        || !style_table_reserve(sheet, (void **) &queries->queries,
+                                &queries->query_capacity,
+                                queries->query_count + 1u,
+                                STYLE_CONTAINER_QUERY_LIMIT, sizeof(query)))
+        return false;
     queries->queries[queries->query_count++] = query;
     *query_id = queries->query_count;
     return true;
@@ -255,29 +240,44 @@ static bool parse_container_type_value(const char *value, size_t length,
     return false;
 }
 
-static uint32_t container_name_bits(Stylesheet *sheet, const char *value,
+static bool container_list_names(const char *list, const char *name,
+                                 size_t length)
+{
+    while (*list != '\0') {
+        while (isspace((unsigned char) *list)) list++;
+        size_t word = strcspn(list, " \t\n\r\f");
+        if (word == length && memcmp(list, name, length) == 0) return true;
+        list += word;
+    }
+    return false;
+}
+
+/* The id of a container's list of names, or 0 when no query uses one. */
+static uint32_t container_name_list(Stylesheet *sheet, const char *value,
                                     size_t length)
 {
-    if (sheet == NULL || sheet->conditional_queries == NULL) return 0;
-    uint32_t bits = 0;
-    for (size_t at = 0; at < length;) {
-        while (at < length && isspace((unsigned char) value[at])) at++;
-        size_t end = at;
-        while (end < length && !isspace((unsigned char) value[end])) end++;
-        if (end == at) break;
-        if (!span_case_equal(value + at, end - at, "none")) {
-            for (size_t i = 0;
-                 i < sheet->conditional_queries->name_count; i++) {
-                const char *known = sheet->conditional_queries->names[i];
-                if (strlen(known) == end - at
-                    && memcmp(known, value + at, end - at) == 0) {
-                    bits |= UINT32_C(1) << i;
-                }
-            }
-        }
-        at = end;
-    }
-    return bits;
+    StyleConditionalQueries *queries = sheet->conditional_queries;
+    if (queries == NULL || span_case_equal(value, length, "none")) return 0;
+    for (size_t i = 0; i < queries->name_list_count; i++)
+        if (strlen(queries->name_lists[i]) == length
+            && memcmp(queries->name_lists[i], value, length) == 0)
+            return (uint32_t) i + 1u;
+    size_t used = 0;
+    while (used < queries->query_count
+           && (queries->queries[used].name_length == 0
+               || !container_list_names(value, queries->queries[used].name,
+                                        queries->queries[used].name_length)))
+        used++;
+    if (used == queries->query_count
+        || !style_table_reserve(sheet, (void **) &queries->name_lists,
+                                &queries->name_list_capacity,
+                                queries->name_list_count + 1u,
+                                STYLE_CONTAINER_NAME_LIST_LIMIT,
+                                sizeof(*queries->name_lists))) return 0;
+    const char *stored = stylesheet_store_text(sheet, value, length);
+    if (stored == NULL) return 0;
+    queries->name_lists[queries->name_list_count++] = stored;
+    return queries->name_list_count;
 }
 
 bool stylesheet_has_container_queries(const Stylesheet *sheet)
@@ -328,14 +328,14 @@ static void container_state_store(Stylesheet *sheet, lxb_dom_node_t *node,
         StyleContainerState *state =
             &scratch->container_states[(home + probe) & mask];
         if (!state->occupied || state->node == node) {
-            if (state->occupied && state->name_bits == names
+            if (state->occupied && state->name_list == names
                 && state->type == type
                 && state->content_width == content_width
                 && state->content_height == content_height) return;
             if (!state->occupied) scratch->container_state_count++;
             *state = (StyleContainerState) {
                 .node = node,
-                .name_bits = names,
+                .name_list = names,
                 .content_width = content_width,
                 .content_height = content_height,
                 .type = type,
@@ -351,7 +351,7 @@ static void container_state_store(Stylesheet *sheet, lxb_dom_node_t *node,
                         * sizeof(*scratch->container_match_cache));
             if (STYLE_TRACE(sheet, LAYOUT)) {
                 fprintf(stderr,
-                        "style-container-state node=%p type=%u names=%08x "
+                        "style-container-state node=%p type=%u names=%u "
                         "content=%dx%d\n",
                         (void *) node, (unsigned) type, (unsigned) names,
                         state->content_width, state->content_height);
@@ -372,9 +372,9 @@ static void container_establishment(Stylesheet *sheet, lxb_dom_node_t *node,
     StyleResolveScratch *scratch = sheet->resolve_scratch;
     *type = STYLE_CONTAINER_TYPE_NONE;
     *names = 0;
-    char type_value[96] = {0};
-    char name_value[96] = {0};
-    char shorthand[96] = {0};
+    char small[STYLE_CUSTOM_RESOLVED_CAPACITY];
+    struct StyleLongValue *mark = sheet->long_values;
+    char *text;
 
     /* Container establishment itself is resolved without the table being
        assembled. This avoids order-dependent partial state while node boxes
@@ -383,49 +383,59 @@ static void container_establishment(Stylesheet *sheet, lxb_dom_node_t *node,
     size_t saved_capacity = scratch->container_state_capacity;
     scratch->container_states = NULL;
     scratch->container_state_capacity = 0;
-    bool has_type = style_retained_presentation_value(
-        sheet, node, "container-type", 14,
-        type_value, sizeof(type_value));
-    bool has_name = style_retained_presentation_value(
-        sheet, node, "container-name", 14,
-        name_value, sizeof(name_value));
-    bool has_shorthand = style_retained_presentation_value(
-        sheet, node, "container", 9, shorthand, sizeof(shorthand));
-    scratch->container_states = saved_states;
-    scratch->container_state_capacity = saved_capacity;
-
-    if (has_shorthand) {
-        const char *slash = strchr(shorthand, '/');
-        if (slash != NULL) {
-            const char *name = shorthand;
-            size_t name_length = (size_t) (slash - shorthand);
-            const char *type_text = slash + 1;
-            size_t type_length = strlen(type_text);
-            trim(&name, &name_length);
-            trim(&type_text, &type_length);
-            (void) parse_container_type_value(type_text, type_length, type);
-            *names = container_name_bits(sheet, name, name_length);
-        } else {
-            const char *value = shorthand;
-            size_t value_length = strlen(shorthand);
-            trim(&value, &value_length);
-            if (!span_case_equal(value, value_length, "none")
-                && !parse_container_type_value(
-                    value, value_length, type)) {
-                /* A recognized type may stand alone. Any other non-none
-                   token is the name-only shorthand and leaves the type at
-                   normal. */
-                *names = container_name_bits(sheet, value, value_length);
-            }
+    if ((text = style_retained_property_text(sheet, node, "container", 9,
+                                             small)) != NULL) {
+        /* A recognized type may stand alone. Any other token is the
+           name-only shorthand and leaves the type at normal. */
+        char *slash = strchr(text, '/');
+        const char *name = text;
+        size_t name_length = slash == NULL ? strlen(text)
+                                           : (size_t) (slash - text);
+        trim(&name, &name_length);
+        if (slash != NULL)
+            (void) parse_container_type_value(slash + 1, strlen(slash + 1),
+                                              type);
+        if (slash != NULL
+            || !parse_container_type_value(name, name_length, type)) {
+            text[(size_t) (name - text) + name_length] = '\0';
+            *names = container_name_list(sheet, name, name_length);
         }
     }
-    if (has_type) {
-        (void) parse_container_type_value(
-            type_value, strlen(type_value), type);
+    if ((text = style_retained_property_text(sheet, node, "container-type",
+                                             14, small)) != NULL)
+        (void) parse_container_type_value(text, strlen(text), type);
+    if ((text = style_retained_property_text(sheet, node, "container-name",
+                                             14, small)) != NULL)
+        *names = container_name_list(sheet, text, strlen(text));
+    style_long_values_end(sheet, mark);
+    scratch->container_states = saved_states;
+    scratch->container_state_capacity = saved_capacity;
+}
+
+int style_contain_intrinsic_length(const Stylesheet *sheet,
+                                   lxb_dom_node_t *node, bool block_axis)
+{
+    char value[96];
+    const char *longhand = block_axis ? "contain-intrinsic-height"
+                                      : "contain-intrinsic-width";
+    bool pair = !style_retained_property_value(
+        sheet, node, longhand, strlen(longhand), value, sizeof(value));
+    if (pair && !style_retained_property_value(
+            sheet, node, "contain-intrinsic-size", 22, value, sizeof(value)))
+        return 0;
+    size_t cursor = 0, start = 0, end = 0, length = strlen(value);
+    unsigned count = 0;
+    int size = 0;
+    while (style_next_top_level_token(value, length, &cursor, &start, &end)) {
+        if (end - start == 4
+            && strncasecmp(value + start, "auto", 4) == 0) continue;
+        bool percent = false;
+        size = style_parse_length(sheet, value + start, end - start, 0,
+                                  &percent);
+        if (percent || size < 0) size = 0;
+        if (!pair || !block_axis || count++ != 0) break;
     }
-    if (has_name) {
-        *names = container_name_bits(sheet, name_value, strlen(name_value));
-    }
+    return size;
 }
 
 bool style_container_layout_state_add(Stylesheet *sheet,
@@ -639,7 +649,7 @@ uint64_t style_container_layout_state_signature(const Stylesheet *sheet)
         if (!state->occupied) continue;
         uint64_t values[] = {
             (uint64_t) (uintptr_t) state->node,
-            state->name_bits,
+            state->name_list,
             (uint32_t) state->content_width,
             (uint32_t) state->content_height,
             state->type
@@ -653,22 +663,28 @@ uint64_t style_container_layout_state_signature(const Stylesheet *sheet)
     return scratch->container_state_count == 0 ? 0 : hash;
 }
 
-static bool query_applies_to_container(const StyleContainerQuery *query,
+static bool query_applies_to_container(const Stylesheet *sheet,
+                                       const StyleContainerQuery *query,
                                        const StyleContainerState *state)
 {
-    return (query->name_bit == 0 || (state->name_bits & query->name_bit) != 0)
-        && (query->condition_length == 0
-            || ((!query->needs_block_size || state->type == STYLE_CONTAINER_TYPE_SIZE)
-                && (!query->needs_inline_size
-                    || state->type == STYLE_CONTAINER_TYPE_INLINE_SIZE
-                    || state->type == STYLE_CONTAINER_TYPE_SIZE)));
+    return (query->name_length == 0
+            || (state->name_list != 0
+                && container_list_names(
+                       sheet->conditional_queries
+                           ->name_lists[state->name_list - 1u],
+                       query->name, query->name_length)))
+        && (!query->needs_block_size
+            || state->type == STYLE_CONTAINER_TYPE_SIZE)
+        && (!query->needs_inline_size
+            || state->type != STYLE_CONTAINER_TYPE_NONE);
 }
 
 static bool container_condition_matches(const Stylesheet *sheet,
-    const StyleContainerQuery *query, int width, int height)
+    const StyleContainerQuery *query, lxb_dom_node_t *node, int width,
+    int height)
 {
     return style_container_condition_matches(
-        query->condition, query->condition_length, width, height,
+        sheet, node, query->condition, query->condition_length, width, height,
         sheet->viewport_width, sheet->viewport_height);
 }
 
@@ -684,7 +700,7 @@ size_t style_container_geometry_snapshot(
         const StyleContainerState *state = &scratch->container_states[i];
         if (!state->occupied) continue;
         saved[count++] = (StyleContainerGeometry) {
-            state->node, state->name_bits, state->content_width,
+            state->node, state->name_list, state->content_width,
             state->content_height, state->type
         };
     }
@@ -705,7 +721,7 @@ bool style_container_geometry_equivalent(
     for (size_t i = 0; i < count; i++) {
         const StyleContainerGeometry *old = &saved[i];
         const StyleContainerState *now = container_state_find(sheet, old->node);
-        if (now == NULL || now->name_bits != old->names || now->type != old->type)
+        if (now == NULL || now->name_list != old->name_list || now->type != old->type)
             return false;
         if (now->content_width == old->width && now->content_height == old->height)
             continue;
@@ -715,37 +731,50 @@ bool style_container_geometry_equivalent(
            caches rather than looked up during this pass. */
         for (size_t q = 0; q < queries->query_count; q++) {
             const StyleContainerQuery *query = &queries->queries[q];
-            if (query->condition_length == 0 || !query_applies_to_container(query, now))
+            if (query->condition_length == 0
+                || !query_applies_to_container(sheet, query, now))
                 continue;
             if (remaining-- == 0
-                || container_condition_matches(sheet, query, old->width, old->height)
+                || container_condition_matches(sheet, query, old->node,
+                                               old->width, old->height)
                    != container_condition_matches(
-                       sheet, query, now->content_width, now->content_height))
+                       sheet, query, old->node, now->content_width,
+                       now->content_height))
                 return false;
         }
     }
     return true;
 }
 
+/* `from`: the element the search for a container starts at. */
 static bool query_matches_one(const Stylesheet *sheet, uint8_t query_id,
                               const StyleContainerQuery *query,
-                              lxb_dom_node_t *node)
+                              lxb_dom_node_t *from)
 {
     unsigned walked = 0;
-    for (lxb_dom_node_t *ancestor = node->parent;
+    /* Every element answers style(). */
+    bool any = query->name_length == 0 && !query->needs_inline_size
+        && !query->needs_block_size;
+    for (lxb_dom_node_t *ancestor = from;
          ancestor != NULL && walked++ < STYLE_CONTAINER_WALK_LIMIT;
          ancestor = ancestor->parent) {
         if (ancestor->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
+        if (any)
+            return container_condition_matches(sheet, query, ancestor, 0, 0);
         StyleContainerState *state = container_state_find(sheet, ancestor);
-        if (state == NULL || !query_applies_to_container(query, state)) continue;
+        if (state == NULL
+            || !query_applies_to_container(sheet, query, state)) continue;
         if (query->condition_length == 0) return true;
         /* Container selection stops at the first eligible ancestor even
-           when its query evaluates false. */
-        uint64_t bit = UINT64_C(1) << (query_id - 1u);
+           when its query evaluates false. A property's value may change
+           without a new state, so a style() answer is not kept. */
+        uint64_t bit = query_id > 64u || query->reads_style ? 0
+            : UINT64_C(1) << (query_id - 1u);
         if ((state->conditions_evaluated & bit) != 0)
             return (state->conditions_matched & bit) != 0;
         bool matched = container_condition_matches(
-            sheet, query, state->content_width, state->content_height);
+            sheet, query, ancestor, state->content_width,
+            state->content_height);
         state->conditions_evaluated |= bit;
         if (matched) state->conditions_matched |= bit;
         return matched;
@@ -778,61 +807,66 @@ bool style_container_log_verified(const Stylesheet *sheet)
     return true;
 }
 
-bool style_container_query_matches(const Stylesheet *sheet, uint8_t query_id,
-                                   lxb_dom_node_t *node)
+static bool container_query_matches(const Stylesheet *sheet,
+                                    uint8_t query_id, lxb_dom_node_t *from)
 {
-    if (query_id == 0) return true;
-    if (sheet != NULL) ((Stylesheet *) sheet)->container_consults++;
-    if (sheet == NULL || sheet->conditional_queries == NULL
-        || node == NULL || query_id > sheet->conditional_queries->query_count
-        || sheet->resolve_scratch == NULL
-        || sheet->resolve_scratch->container_states == NULL) return false;
+    if (query_id > sheet->conditional_queries->query_count) return false;
     StyleResolveScratch *scratch = sheet->resolve_scratch;
-    size_t cache_slot = 0;
-    if (scratch->container_match_cache != NULL
-        && scratch->container_match_cache_capacity != 0) {
-        cache_slot = (container_pointer_hash(node)
-                      ^ ((size_t) query_id * 33u))
-                     & (scratch->container_match_cache_capacity - 1u);
-        StyleContainerMatchCacheEntry *cached =
-            &scratch->container_match_cache[cache_slot];
-        if (cached->occupied && cached->node == node
-            && cached->query == query_id) return cached->matched;
-    }
     const StyleContainerQuery *query =
         &sheet->conditional_queries->queries[query_id - 1u];
-    bool matched = query->parent == 0
-        || style_container_query_matches(sheet, query->parent, node);
-    if (matched) matched = query_matches_one(sheet, query_id, query, node);
+    /* Without measured containers only style() has an answer; one that reads
+       a property is asked again, so that its reader records the read. */
+    if (scratch->container_states == NULL && !query->reads_style) return false;
+    StyleContainerMatchCacheEntry *cached = NULL;
+    if (!query->reads_style && scratch->container_match_cache != NULL
+        && scratch->container_match_cache_capacity != 0) {
+        cached = &scratch->container_match_cache[
+            (container_pointer_hash(from) ^ ((size_t) query_id * 33u))
+            & (scratch->container_match_cache_capacity - 1u)];
+        if (cached->occupied && cached->node == from
+            && cached->query == query_id) return cached->matched;
+    }
+    bool matched = (query->parent == 0
+                    || container_query_matches(sheet, query->parent, from))
+        && query_matches_one(sheet, query_id, query, from);
     if (scratch->container_log != NULL && scratch->container_log->active)
         container_log_note((Stylesheet *) sheet, scratch->container_log,
-                           node, query_id, matched);
-    if (scratch->container_match_cache != NULL
-        && scratch->container_match_cache_capacity != 0) {
-        scratch->container_match_cache[cache_slot] =
-            (StyleContainerMatchCacheEntry) {
-                .node = node,
-                .query = query_id,
-                .matched = matched,
-                .occupied = true
-            };
-    }
+                           from, query_id, matched);
+    if (cached != NULL)
+        *cached = (StyleContainerMatchCacheEntry) {
+            .node = from, .query = query_id, .matched = matched,
+            .occupied = true
+        };
     return matched;
 }
 
-void style_container_units_for_node(Stylesheet *sheet,
-                                    lxb_dom_node_t *node)
+bool style_container_query_matches(const Stylesheet *sheet, uint8_t query_id,
+                                   lxb_dom_node_t *node, unsigned pseudo)
+{
+    if (query_id == 0) return true;
+    if (sheet != NULL) ((Stylesheet *) sheet)->container_consults++;
+    if (sheet == NULL || sheet->conditional_queries == NULL || node == NULL
+        || sheet->resolve_scratch == NULL) return false;
+    return container_query_matches(
+        sheet, query_id, pseudo != PSEUDO_NONE ? node : node->parent);
+}
+
+void style_container_units_for_node(Stylesheet *sheet, lxb_dom_node_t *node,
+                                    PseudoElement pseudo)
 {
     if (sheet == NULL || sheet->resolve_scratch == NULL) return;
     StyleResolveScratch *scratch = sheet->resolve_scratch;
     scratch->container_basis_active = false;
+    scratch->container_basis_resolved = true;
     scratch->container_inline_basis = sheet->viewport_width;
     scratch->container_block_basis = sheet->viewport_height;
     /* No container has been recorded: every lookup below would miss. */
     if (scratch->container_states == NULL
-        || scratch->container_state_capacity == 0) return;
+        || scratch->container_state_capacity == 0
+        || scratch->container_state_count == 0) return;
     unsigned walked = 0;
-    for (lxb_dom_node_t *ancestor = node == NULL ? NULL : node->parent;
+    for (lxb_dom_node_t *ancestor = node == NULL || pseudo != PSEUDO_NONE
+             ? node : node->parent;
          ancestor != NULL && walked++ < STYLE_CONTAINER_WALK_LIMIT;
          ancestor = ancestor->parent) {
         if (ancestor->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;

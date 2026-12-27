@@ -58,7 +58,7 @@ function(tilefinch_configure_psp_voice)
             "${CMAKE_CURRENT_BINARY_DIR}/_deps/pocketsphinx-build"
             EXCLUDE_FROM_ALL)
     else()
-        FetchContent_Declare(
+        tilefinch_fetch_archive(
             pocketsphinx
             URL
                 "https://files.pythonhosted.org/packages/source/p/pocketsphinx/pocketsphinx-5.1.1.tar.gz"
@@ -70,7 +70,6 @@ function(tilefinch_configure_psp_voice)
                 "-DPATCH_EXECUTABLE=${PATCH_EXECUTABLE}"
                 "-DTILEFINCH_SOURCE_DIR=${CMAKE_SOURCE_DIR}"
                 -P "${_patch_driver}")
-        FetchContent_MakeAvailable(pocketsphinx)
         # PATCH_COMMAND runs only when the archive is first populated, never
         # again in an existing or FETCHCONTENT_FULLY_DISCONNECTED tree, so
         # the driver also runs on every configure; with nothing changed it

@@ -102,7 +102,10 @@ static bool test_scheduled_press_includes_polling_delay(void)
 {
     PspInputScript script;
     CHECK(psp_input_script_parse(&script,
-        "tap-after-live 50 select\nend\n", "inline", record_warning, NULL));
+        "no-focus-hashes\ntap-after-live 50 select\nend\n", "inline", record_warning, NULL));
+    CHECK(script.step_count == 2 && script.no_focus_hashes);
+    CHECK(parse_rejects("wait 1\nno-focus-hashes\nend\n")
+        && parse_rejects("no-focus-hashes\nno-focus-hashes\nend\n"));
     PspUiInput input = {0};
     script.now_us = UINT64_C(1000000);
     CHECK(psp_input_script_advance(&script, &input, 0, false)
@@ -124,6 +127,7 @@ static bool test_scheduled_press_includes_polling_delay(void)
     CHECK(psp_input_script_parse(&script,
         "wait-live 1\ntap-after-live 1 select\nend\n",
         "inline", record_warning, NULL));
+    CHECK(!script.no_focus_hashes);
     script.now_us = UINT64_C(2000000);
     CHECK(psp_input_script_advance(&script, &input, 0, false));
     /* The owner may now spend 80 ms in request setup. The press was due

@@ -98,6 +98,7 @@
       bubbles:true, composed:true, cancelable:!cancel,
       touches, targetTouches:touches.filter(t => t.target === target), changedTouches:[c.touch],
     });
-    return dispatch(target,event) && accepted && !(move && c.pan) && (!end || hit === target);
+    return dispatch(target,event) && accepted && !(move && c.pan) && (!end ||
+      hit === target || shared.clickOwner(hit) === shared.clickOwner(target));
   };
 })();

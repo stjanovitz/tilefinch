@@ -3344,17 +3344,28 @@ bool js_rt_evaluate_scripts(JSContext *context, lxb_dom_node_t *node,
 {
     DomBridge *bridge = JS_GetContextOpaque(context);
     if (bridge == NULL) return false;
-    ScriptElementSnapshot *scripts = budget_calloc(
-        bridge->budget, SCRIPT_DYNAMIC_NODE_LIMIT, sizeof(*scripts));
-    if (scripts == NULL) return false;
-    size_t script_count = 0;
+    ScriptElementSnapshot *scripts = NULL;
+    size_t script_count = 0, script_capacity = 0;
     DomDocumentOrderTraversal traversal = {
         .next = node, .boundary = node
     };
     for (lxb_dom_node_t *at = dom_document_order_next(&traversal);
          at != NULL; at = dom_document_order_next(&traversal)) {
         if (!node_name_is(at, "script")) continue;
-        if (script_count >= SCRIPT_DYNAMIC_NODE_LIMIT) break;
+        if (script_count == script_capacity) {
+            size_t capacity = script_capacity == 0 ? 32u
+                : script_capacity * 2u;
+            ScriptElementSnapshot *grown = capacity > SCRIPT_DYNAMIC_NODE_LIMIT
+                ? NULL : budget_realloc(bridge->budget, scripts,
+                                        capacity * sizeof(*grown));
+            if (grown == NULL) {
+                if (capacity > SCRIPT_DYNAMIC_NODE_LIMIT) break;
+                budget_free(bridge->budget, scripts);
+                return false;
+            }
+            scripts = grown;
+            script_capacity = capacity;
+        }
         ScriptElementState *state = js_rt_script_element_state_register(
             bridge, at, true);
         if (state == NULL) continue;

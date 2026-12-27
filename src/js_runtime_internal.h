@@ -167,15 +167,19 @@ JSValue js_dom_parse_color(JSContext *context,
 
 /* Category-tagged allocation wrappers and bounded-capacity limits
    shared by the js_runtime translation units. */
-/* Some mobile collapsible wrappers run whole article sections through a
-   fragment builder; 64KB rejected the larger sections and
-   left pages expanded.  Budget accounting still bounds the memory. */
+/* Markup one innerHTML or DOMParser call may parse. Pages that swap a whole
+   server-rendered document in take the larger bound, but only while the page
+   Budget has room for it: this many bytes for each byte of markup, and for
+   each node its place in the tree, style, layout and picture. Refused, the
+   old children stay. */
 #define DOM_INNER_HTML_LIMIT (256u * 1024u)
+#define DOM_INNER_HTML_LARGE_LIMIT (1024u * 1024u)
+#define DOM_INNER_HTML_LARGE_ROOM 24u
+#define DOM_INNER_HTML_NODE_ROOM 180u
 /* What innerHTML and outerHTML may read back. Application frameworks read a
    whole server-rendered page once; the page Budget and the JS heap still
    refuse what does not fit. */
 #define DOM_INNER_HTML_READ_LIMIT (2u * 1024u * 1024u)
-#define DOM_MUTATION_BATCH_LIMIT 128u
 #define DOM_SCROLL_INTENT_LIMIT 16u
 #define SCRIPT_DEFAULT_SLOW_DEPENDENCY_US UINT64_C(16000)
 #define SCRIPT_CRYPTO_DIGEST_INPUT_LIMIT (1024u * 1024u)
@@ -192,11 +196,13 @@ JSValue js_dom_parse_color(JSContext *context,
 #define SCRIPT_WORKER_REALM_INITIALIZER_MAX_BYTES (32u * 1024u)
 #define SCRIPT_LAZY_RESIDENT_BUNDLE_LIMIT 256u
 #define SCRIPT_DEFAULT_MAXIMUM_SCRIPTS 64u
-#define SCRIPT_DYNAMIC_TASK_LIMIT 128u
+#define SCRIPT_DYNAMIC_TASK_LIMIT 1024u
 #define SCRIPT_DYNAMIC_TASK_BLOCK 8u
 _Static_assert(SCRIPT_DYNAMIC_TASK_LIMIT % SCRIPT_DYNAMIC_TASK_BLOCK == 0,
                "dynamic script blocks must cover the queue exactly");
-#define SCRIPT_DYNAMIC_NODE_LIMIT 256u
+/* Stops a runaway page; the table grows as scripts are made, and the page
+   Budget refuses it before that. */
+#define SCRIPT_DYNAMIC_NODE_LIMIT 8192u
 /* The script-clone census (clones of started scripts and their
    suppressed insertions) is a host-lab diagnostic; the shipping PSP build
    compiles it out. */
@@ -234,7 +240,7 @@ _Static_assert(SCRIPT_DYNAMIC_TASK_LIMIT % SCRIPT_DYNAMIC_TASK_BLOCK == 0,
 #define SCRIPT_REALM_MAXIMUM_SCRIPTS 512u
 #define SCRIPT_REALM_MAXIMUM_FILE_BYTES (8u * 1024u * 1024u)
 #define SCRIPT_REALM_MAXIMUM_TOTAL_BYTES (128u * 1024u * 1024u)
-#define SCRIPT_LAZY_BOOTSTRAP_FEATURE_COUNT 32u
+#define SCRIPT_LAZY_BOOTSTRAP_FEATURE_COUNT 34u
 /* A fully hydrated long article exceeds 4096 nodes several times
    over; a truncated walk silently drops querySelectorAll matches (the
    mobile section transform only saw the first few sections).
@@ -379,8 +385,8 @@ _Static_assert(SCRIPT_DOM_HANDLE_SLOT_INITIAL_TOP_LEVEL % 32u == 0
                           <= DOM_BRIDGE_NODE_LIMIT,
                "initial handle tables are whole bit words within the ceiling");
 /* The bound of the native ancestor walks that stand in for script's own
-   256-step walks (getRootNode, the transition watcher's display check). */
-#define DOM_ROOT_NODE_ANCESTOR_LIMIT 256u
+   (dom.js ancestorLimit): a loop guard, not a depth pages may not reach. */
+#define DOM_ROOT_NODE_ANCESTOR_LIMIT DOCUMENT_ANCESTOR_LIMIT
 
 typedef struct {
     uint64_t id;
@@ -390,7 +396,16 @@ typedef struct {
     bool prefer_text_response;
     char *integrity;
     size_t integrity_length;
-    char target_origin[TILEFINCH_ORIGIN_SERIALIZED_LIMIT];
+    /* What was asked for, without a fragment: budget text, longer than the
+       result's effective_url holds when that is empty. */
+    char *url;
+    /* First header observation, then most recent delivery to the reader.
+       The final buffer excludes the decoded bytes already handed over. */
+    bool on_arrival;
+    bool headers_delivered;
+    bool body_wanted;
+    uint32_t delivered_bytes;
+    uint64_t delivery_us;
     /* Its response bound in the realm scheduler's pool. */
     size_t response_bound;
 } ScriptAsyncFetch;
@@ -465,9 +480,13 @@ typedef struct {
     bool html;
     bool force_async;
     bool already_started;
+    /* document.write() made it: a policy still sees a parser's script. */
+    bool written;
     /* Created by innerHTML-style fragment parsing, not the document's own
        parser: never registers an import map. */
     bool fragment_parsed;
+    /* Set and read within one bridge_retire_subtree. */
+    bool retiring;
 #if TILEFINCH_SCRIPT_CLONE_CENSUS
     /* A clone of a started script not yet seen connected (lab census). */
     bool census_started_clone;
@@ -573,12 +592,20 @@ typedef struct {
    preload as unused. Chromium's memory cache can still serve it later;
    this engine has no such cache for CORS scripts, so the entry goes. */
 #define SCRIPT_PRELOADED_SCRIPT_UNUSED_MS 3000u
+/* Many pages lift a loading screen in their load handler, so what is slow
+   to arrive holds the event only this long. */
+#define SCRIPT_LOAD_EVENT_WAIT_MS 2500u
 
 typedef struct {
     lxb_dom_node_t *node;
     uint32_t sequence;
     int scroll_x;
     int scroll_y;
+    /* Wanted until a layout holds it. Then it follows the box, so that one
+       that leaves the layout for a while gets its position back. */
+    enum {
+        SCROLL_INTENT_WANTED, SCROLL_INTENT_HELD, SCROLL_INTENT_AWAY
+    } state;
 } ElementScrollIntent;
 
 /* What a retained computed style depends on besides connected DOM
@@ -672,7 +699,8 @@ typedef struct {
 enum {
     BRIDGE_MUTATION_KEEPS_IMAGES = 1u,
     BRIDGE_MUTATION_FOCUS_EDGE = 2u,
-    BRIDGE_MUTATION_TEXT_STYLE_INVARIANT = 4u
+    BRIDGE_MUTATION_TEXT_STYLE_INVARIANT = 4u,
+    BRIDGE_MUTATION_TEXT_STATS_HANDLED = 8u
 };
 
 typedef struct DomBridge {
@@ -718,6 +746,9 @@ typedef struct DomBridge {
        generation lets the Location facade detect and repair a callback/OOM
        split without allocating a URL string on ordinary property reads. */
     uint32_t document_url_revision;
+    /* The last element whose id and name are window properties: a later
+       look, before the next parser script, goes on from there. */
+    int64_t named_elements_last;
     ScriptHistoryCallback history_callback;
     ScriptHistoryLookup history_lookup;
     void *history_opaque;
@@ -756,10 +787,6 @@ typedef struct DomBridge {
        when its wrapper dies only while its bit is clear
        (bridge_connected_slot_releasable). */
     uint32_t *node_handle_kept_bits;
-    /* The bootstrap holds raw handles of connected nodes across owner turns
-       (a suspended motion scan, or a test realm's cleared wrapper cache):
-       connected slots are not released meanwhile. */
-    bool connected_release_held;
     size_t node_wrappers_held;
     /* A wrapper's own keys that a new wrapper would have again
        (bridge_note_plain_wrapper_keys). */
@@ -829,6 +856,12 @@ typedef struct DomBridge {
         uint64_t content_generation;
         bool rendered;
     } transition_ancestors_memo;
+    /* The page state js_rt_bridge_shown_generation last counted. */
+    struct {
+        ComputedStyleInputs inputs;
+        uint64_t content_generation;
+        uint32_t generation;
+    } shown_memo;
 #define COMPUTED_STYLE_CUSTOM_KEY_LIMIT 32u
     /* Resolved ancestor styles under the memo's validity key: a read starts
        from its nearest cached ancestor instead of re-running the cascade for
@@ -930,25 +963,13 @@ typedef struct DomBridge {
         uint64_t keys_generation;
         size_t flag_scans;
         size_t key_scans;
-        bool flags_has;
-        bool flags_structure;
-        bool flags_focus;
-        /* Sibling combinators or `of S` counts, which make one element's
-           attributes part of its siblings' matches (positional
-           pseudo-classes read only positions); :empty or :blank beside a
-           sibling test, through which a child list can restyle the
-           parent's siblings. */
-        bool flags_sibling;
-        bool flags_empty_sibling;
-        /* A custom-property rule with :has(): a subject's drop takes its
-           subtree. */
-        bool flags_custom_has;
-        bool flags_has_escaped;
+        uint8_t dependencies;
         /* Structural tests that reach descendants (style.h), as keys of
            the children they concern: all of them for child-list changes,
            the sibling ones for attribute changes. */
         StyleStructureKeys structure;
         StyleStructureKeys sibling_structure;
+        StyleStructureKeys sibling_attributes;
         /* Keys of the elements a custom-property rule's structural test
            (all; sibling only) can switch custom properties on. A custom
            property is not in ComputedStyle, so such a sibling's subtree
@@ -1056,6 +1077,7 @@ typedef struct DomBridge {
     ScriptPostMessageCallback post_message;
     void *post_message_opaque;
     ScriptFrameSourceCallback frame_source_changed;
+    ScriptFrameNavigation *frame_navigations;
     uint64_t performance_origin_ns;
     unsigned fetch_timeout_ms;
     bool deterministic_entropy;
@@ -1078,6 +1100,12 @@ typedef struct DomBridge {
     size_t console_messages;
     bool navigation_requested;
     bool navigation_replace;
+    /* A reload keeps its history entry and the reader's place in it. */
+    bool navigation_reload;
+    int navigation_delta;
+    /* Whether a script wrote history, and the length until it is bound. */
+    bool history_edited;
+    unsigned history_length;
     bool navigation_user_activated;
     char navigation_url[2048];
     bool media_requested;
@@ -1121,6 +1149,7 @@ typedef struct DomBridge {
     bool activation_link_default;
     bool navigation_follows_link;
     bool scroll_requested;
+    bool scroll_restoration_manual;
     int scroll_y;
     LayoutDocument *layout;
     /* A truncated `layout` (a bounded focus relayout's) is the complete
@@ -1144,9 +1173,22 @@ typedef struct DomBridge {
     uint64_t loading_count_version;
     bool loading_count_valid;
     bool synchronous_layout_loading;
+    /* `layout` is the parser's, which the page's own replaces: positions
+       that script sets wait for that one. */
+    bool layout_from_parser;
     bool synchronous_layout_geometry_only;
     uint8_t parser_style_changes;
     bool expect_navigation_layout;
+    bool frames_owned;
+    bool load_owned;
+    /* Preload and prefetch links that owe their load or error event: node
+       handles, oldest first. */
+    long *link_events;
+    size_t link_event_count, link_event_capacity;
+    bool load_waiting;
+    /* When the load event goes out whatever is still loading; 0 until the
+       owner's first turn. */
+    uint64_t load_limit_ms;
     /* script_runtime_set_sheet_settle_callback; a refusal stands until
        dom_version moves past `sheet_settle_refused_version`. */
     ScriptSynchronousLayoutCallback sheet_settle;
@@ -1192,13 +1234,15 @@ typedef struct DomBridge {
                                       SCRIPT_DYNAMIC_TASK_BLOCK];
     size_t dynamic_capacity;
     ScriptPreloadedScript preloaded_scripts[SCRIPT_PRELOADED_SCRIPT_LIMIT];
-    /* Sum of the READY entries' lengths, at most
+    /* READY bytes, including a response held during quota reservation; at most
        SCRIPT_PRELOADED_SCRIPT_BYTE_LIMIT. */
     size_t preloaded_script_bytes;
     /* js_rt_bridge_elapsed_ms at the load event plus
        SCRIPT_PRELOADED_SCRIPT_UNUSED_MS; 0 before the load event. */
     uint64_t preloaded_scripts_unused_at_ms;
-    ScriptElementState script_elements[SCRIPT_DYNAMIC_NODE_LIMIT];
+    /* Moves when it grows: keep no pointer into it across a registration. */
+    ScriptElementState *script_elements;
+    size_t script_element_capacity;
     size_t script_element_count;
     uint32_t next_script_element_identity;
     /* A fragment-parsed (innerHTML) script found the state table full, so
@@ -1280,9 +1324,10 @@ typedef struct DomBridge {
        DOM_BRIDGE_CANVAS_BITMAP_LIMIT bitmaps. */
     DomBridgeCanvasStore *canvas_taints;
     size_t canvas_taint_count;
-    size_t canvas_author_font_count;
-    bool (*canvas_author_fonts_allowed)(const void *);
-    const void *canvas_author_fonts_opaque;
+    /* The FontFace objects that hold a font, the newest first. */
+    struct CanvasAuthorFont *canvas_author_fonts;
+    ScriptAuthorFontsCallback author_fonts;
+    void *author_fonts_opaque;
     size_t canvas_taint_capacity;
     int32_t canvas_bitmap_next_id;
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
@@ -1290,6 +1335,12 @@ typedef struct DomBridge {
     size_t webgl_native_frames;
 #endif
 } DomBridge;
+
+/* The largest body fetch() admits for this page now, which is also the
+   largest text TextEncoder and TextDecoder convert in one call. */
+size_t js_fetch_response_limit(const DomBridge *bridge);
+/* The largest body fetch() sends for this page now. */
+size_t js_fetch_request_limit(const DomBridge *bridge);
 
 static inline ScriptDynamicTask *js_rt_dynamic_slot(const DomBridge *bridge,
                                                    size_t index)
@@ -1342,6 +1393,7 @@ typedef enum {
     SCRIPT_HOST_SET_FRAME_WINDOW_STATE,
     SCRIPT_HOST_INTERSECTION_RECHECK,
     SCRIPT_HOST_MEDIA_RECHECK,
+    SCRIPT_HOST_MAYBE_START_MOTION,
     SCRIPT_HOST_RECORD_RESOURCE_TIMING,
     SCRIPT_HOST_RECORD_NAVIGATION_TIMING,
     SCRIPT_HOST_DELIVER_NETWORK,
@@ -1350,6 +1402,8 @@ typedef enum {
     SCRIPT_HOST_COMMIT_SAME_DOCUMENT,
     SCRIPT_HOST_RESTORE_SAME_DOCUMENT,
     SCRIPT_HOST_UPDATE_GAMEPAD,
+    SCRIPT_HOST_ENTRY_STATE,
+    SCRIPT_HOST_PICTURE_BLOB,
     /* Called by native code through js_runtime_call_captured(), or by the
        bridge, rather than through js_runtime_call_host(). Captured with the
        rest, before author code, and some are deleted from the global right
@@ -1362,6 +1416,7 @@ typedef enum {
     SCRIPT_HOST_DISPATCH_INPUT_HANDLE,
     SCRIPT_HOST_DISPATCH_SUBMIT_HANDLE,
     SCRIPT_HOST_DISPATCH_DOM_CONTENT_LOADED,
+    SCRIPT_HOST_DISPATCH_LOAD,
     /* Native <video> activation needs the bootstrap's private WeakMap
        record even when play() was not the entry point. */
     SCRIPT_HOST_MEDIA_STATE_FOR,
@@ -1419,6 +1474,11 @@ typedef enum {
     /* Timer callbacks that threw (the scheduler reports and swallows the
        exception; see runtime_pump_timers). */
     SCRIPT_HOST_STATE_TIMER_EXCEPTIONS,
+    /* The document's focus as script last left it (compat.js markFocus):
+       the focused element's handle, 0 for none, and what is new since the
+       frontend took it, SCRIPT_FOCUS_* bits. */
+    SCRIPT_HOST_STATE_FOCUS_HANDLE,
+    SCRIPT_HOST_STATE_FOCUS_NEWS,
     SCRIPT_HOST_STATE_COUNT
 } ScriptHostStateSlot;
 
@@ -1438,7 +1498,8 @@ typedef enum {
     SCRIPT_HOST_TIMER_OTHER
 } ScriptHostTimerKind;
 
-#define SCRIPT_WORKER_REALM_LIMIT 4
+/* Workers a page may run: memory decides below this (worker.js). */
+#define SCRIPT_WORKER_REALM_LIMIT 16
 bool js_rt_geometry_opacity_write_begin(DomBridge *bridge, lxb_dom_node_t *node);
 void js_rt_geometry_opacity_write_end(DomBridge *bridge);
 /* An attribute write no style or box reads keeps script's current geometry
@@ -1533,10 +1594,11 @@ struct ScriptRuntime {
        this runtime: a real global object, genuine top-level `this`, and
        importScripts that evaluates into that global. Slots are freed when
        the worker terminates or closes, and at runtime teardown. */
-    struct {
+    struct ScriptWorkerRealm {
         JSContext *context;
         JSValue global;
-    } worker_realms[SCRIPT_WORKER_REALM_LIMIT];
+    } *worker_realms;
+    uint8_t worker_realm_capacity;
     struct {
         JSContext *context;
         JSValue global;
@@ -1556,6 +1618,7 @@ struct ScriptRuntime {
     size_t base_memory_limit;
     size_t boot_window_bytes;
     bool boot_window_active;
+    bool scroll_waits_for_jobs;
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
     bool heap_failure_census_reported;
     bool checkpoint_trace_suppressed;
@@ -1777,6 +1840,7 @@ struct ScriptRuntime {
     size_t image_load_state_capacity;
     size_t image_load_pending;
     struct ScriptImagePreloads *image_preloads;
+    struct ScriptPictureBlobs *picture_blobs;
     size_t maximum_detached_image_bytes;
 #ifdef TILEFINCH_MULTITOUCH
     bool multitouch;
@@ -2017,6 +2081,9 @@ void js_rt_saturating_add_u64(uint64_t *value, uint64_t amount);
 bool js_rt_bridge_node_slot_for_handle(const DomBridge *bridge,
                                        int64_t handle, size_t *slot);
 int64_t js_rt_bridge_register_node(DomBridge *bridge, lxb_dom_node_t *node);
+/* Queues the load or error event of a preload, modulepreload or prefetch
+   link. Style preloads belong to the stylesheet loader. */
+void js_rt_queue_link_event(DomBridge *bridge, lxb_dom_node_t *node);
 /* The node's current handle, or 0 when it has none; never registers. */
 /* Marks the handle's slot as named by native state or a handle-keyed
    bootstrap table: its connected node keeps the slot when its wrapper dies
@@ -2024,6 +2091,9 @@ int64_t js_rt_bridge_register_node(DomBridge *bridge, lxb_dom_node_t *node);
 void js_rt_bridge_keep_node_handle(DomBridge *bridge, int64_t handle);
 int64_t js_rt_bridge_find_node_handle(const DomBridge *bridge,
                                       const lxb_dom_node_t *node);
+/* The byte UNITS UTF-16 units into TEXT; `end` rounds a split pair up. */
+size_t js_rt_text_boundary(const char *text, size_t length, uint32_t units,
+                           bool end);
 void js_rt_record_exception(JSContext *context, ScriptResult *result);
 /* HTML "report an exception" for `error`, which an author script named
    `name` threw while it compiled or ran: the Window's onerror and error
@@ -2058,6 +2128,7 @@ bool js_rt_current_script_scope_end(JSContext *context,
                                     ScriptResult *result);
 void js_rt_runtime_arm_watchdog(ScriptRuntime *runtime);
 bool js_rt_runtime_run_jobs(ScriptRuntime *runtime);
+bool js_rt_runtime_checkpoint(ScriptRuntime *runtime, bool resumable);
 #if defined(__PSP__) && defined(TILEFINCH_PSP_VALIDATION_LOG)
 void js_rt_validation_cpu_enter(ScriptRuntime *runtime, unsigned phase);
 void js_rt_validation_cpu_leave(ScriptRuntime *runtime, unsigned phase);
@@ -2162,13 +2233,13 @@ static inline void js_rt_native_leave(JSContext *context, DomBridge *bridge)
     }                                                                        \
     static JSValue name##_unguarded
 
-/* Whether `scope` is `node` or one of its first 256 ancestors. Shared by
+/* Whether `scope` is `node` or an ancestor of it. Shared by
    the mutation journal's overflow roots and the computed-style ring's
    scoped invalidation. */
 static inline bool js_rt_node_within(const lxb_dom_node_t *node,
                                      const lxb_dom_node_t *scope)
 {
-    for (unsigned depth = 0; node != NULL && depth < 256u;
+    for (unsigned depth = 0; node != NULL && depth < DOM_ROOT_NODE_ANCESTOR_LIMIT;
          node = node->parent, depth++)
         if (node == scope) return true;
     return false;
@@ -2301,6 +2372,13 @@ ImageResources *js_rt_image_preload_resources(DomBridge *bridge);
 /* Before pinning js_rt_image_preload_resources(bridge)->items[index]. */
 bool js_rt_image_preload_prepare_pin(DomBridge *bridge, size_t index, size_t full_bytes);
 int js_rt_image_preload_status(DomBridge *bridge, const lxb_dom_node_t *node);
+/* PocDocument.picture_blob of a realm's document. */
+int js_rt_picture_blob_read(void *opaque, Budget *budget, uint64_t source_hash,
+                            const char *source, size_t length, size_t maximum,
+                            unsigned char **body, size_t *body_length,
+                            char *type, size_t capacity);
+/* Lets go of the blob: pictures nothing shows any more. */
+void js_rt_picture_blobs_sweep(ScriptRuntime *runtime);
 /* Whether the page was told `node`'s current source loaded, or is about to be,
    and the natural size it reported: an image's load outlives its table entry,
    which viewport admission can remove and bring back. */
@@ -2425,6 +2503,7 @@ void js_rt_event_sources_destroy(DomBridge *bridge);
    before the realm scheduler is destroyed. */
 void js_rt_cors_preflights_destroy(DomBridge *bridge);
 void js_rt_preloaded_scripts_destroy(DomBridge *bridge);
+size_t js_rt_preloaded_reclaimable(const DomBridge *bridge);
 /* Once per advance, before dynamic scripts start: completes pending
    entries whose requests finished, and releases the unconsumed ones
    SCRIPT_PRELOADED_SCRIPT_UNUSED_MS after the load event. */
@@ -2501,6 +2580,13 @@ bool js_rt_script_set_response_body(JSContext *context, JSValue response,
    (media_json_response_remember): top-level documents only. */
 void js_rt_remember_media_json(DomBridge *bridge, const FetchResult *fetched,
                                TilefinchRequestDestination destination);
+bool js_rt_arriving_fetch_ready(DomBridge *bridge, ScriptAsyncFetch *request);
+JSValue js_rt_async_fetch_chunk(JSContext *context, ScriptAsyncFetch *request,
+                                const FetchResult *arriving);
+/* Retire a live slot before reentering script. A receiver takes sole
+   ownership of the response metadata; NULL discards it immediately. */
+void js_rt_async_fetch_retire(DomBridge *bridge, size_t slot,
+                              ScriptAsyncFetch *receiver);
 void js_rt_script_store_response_cookies(
     DomBridge *bridge, const FetchResult *fetched, const char *fallback_url,
     TilefinchRequestMode mode, TilefinchCredentialsMode credentials,
@@ -2614,9 +2700,7 @@ ScriptElementState *js_rt_script_element_state_find(
 ScriptElementState *js_rt_script_element_state_register(
     DomBridge *bridge, lxb_dom_node_t *node, bool html);
 bool js_rt_script_element_parser_started(lxb_dom_node_t *node);
-void js_rt_script_element_states_purge_marked(
-    DomBridge *bridge,
-    const unsigned char marked[SCRIPT_DYNAMIC_NODE_LIMIT]);
+void js_rt_script_element_states_purge_retiring(DomBridge *bridge);
 
 /* DOM bridge symbols referenced by the orchestrator (install chain and
    shared node/mutation machinery). */
@@ -2680,12 +2764,13 @@ JSValue js_canvas_raster_bitmap(JSContext *context, JSValueConst this_value,
                                 int argc, JSValueConst *argv);
 JSValue js_canvas_origin_clean(JSContext *context, JSValueConst this_value,
                                int argc, JSValueConst *argv);
-JSValue js_canvas_raster_pattern(JSContext *context, JSValueConst this_value,
-                                 int argc, JSValueConst *argv);
 JSValue js_canvas_png_checksum(JSContext *context, JSValueConst this_value,
                                int argc, JSValueConst *argv);
 bool js_rt_bridge_canvas_tainted(const DomBridge *bridge,
                                  const lxb_dom_node_t *node);
+/* Forgets the positions of scrollers inside a tree that is freed. */
+void js_rt_bridge_scroll_intents_retire(DomBridge *bridge,
+                                        const lxb_dom_node_t *root);
 void js_rt_bridge_canvas_taints_retire_subtree(DomBridge *bridge,
                                                const lxb_dom_node_t *root);
 void js_rt_bridge_canvas_taints_free(DomBridge *bridge);
@@ -2960,14 +3045,6 @@ JSValue js_dom_get_inner_html(JSContext *context,
                               int argc, JSValueConst *argv);
 JSValue js_dom_get_text(JSContext *context, JSValueConst this_value,
                         int argc, JSValueConst *argv);
-JSValue js_dom_get_text_prefix(JSContext *context,
-                               JSValueConst this_value,
-                               int argc, JSValueConst *argv);
-JSValue js_dom_get_style_attribute_prefix(
-    JSContext *context, JSValueConst this_value,
-    int argc, JSValueConst *argv);
-JSValue js_dom_inline_motion_hint(JSContext *context, JSValueConst this_value,
-                                  int argc, JSValueConst *argv);
 JSValue js_dom_insert_before(JSContext *context,
                              JSValueConst this_value,
                              int argc, JSValueConst *argv);
@@ -2988,8 +3065,8 @@ void js_rt_bridge_computed_style_release_records(DomBridge *bridge);
    script mutation can change (js_computed_style.c); the mutation journal
    calls it for every recorded mutation. */
 void js_rt_bridge_computed_style_note_mutation(
-    DomBridge *bridge, ScriptMutationKind kind, lxb_dom_node_t *node,
-    const char *attribute, size_t attribute_length, bool relational,
+    DomBridge *bridge, ScriptMutationKind kind, uint16_t effects,
+    lxb_dom_node_t *node, const char *attribute, size_t attribute_length, bool relational,
     const uint32_t *changed_tokens, size_t changed_token_count);
 /* The cascade changed only within the subtrees of `roots` (and what they
    pass on by inheritance), or anywhere when `roots` is NULL: the retained
@@ -3038,6 +3115,15 @@ int js_rt_bridge_computed_style_consulted(const DomBridge *bridge,
 /* Whether `node` or an ancestor in the flat tree is display:none, so that no
    layout gives it a box. */
 bool js_rt_bridge_node_undisplayed(DomBridge *bridge, lxb_dom_node_t *node);
+/* Whether the page shows `node`: no element up to the first the last layout
+   has a box for is display:none. */
+bool js_rt_bridge_node_shown(DomBridge *bridge, lxb_dom_node_t *node);
+/* Never 0; the same number while no node_shown answer can have changed.
+   A change the page has yet to be laid out for counts from that layout. */
+uint32_t js_rt_bridge_shown_generation(DomBridge *bridge);
+/* What changed since that number was read cannot show or hide anything. */
+void js_rt_bridge_keep_shown_generation(DomBridge *bridge);
+/* Whether the applied sheet has keyframes that CSS motion can read. */
 /* Whether a retained computed style (ring or memo) names `node`. */
 bool js_rt_bridge_computed_style_cache_holds(const DomBridge *bridge,
                                              const lxb_dom_node_t *node);
@@ -3108,6 +3194,9 @@ JSValue js_dom_query(JSContext *context, JSValueConst this_value,
 JSValue js_dom_query_all(JSContext *context,
                          JSValueConst this_value,
                          int argc, JSValueConst *argv);
+JSValue js_dom_declared_shadow_roots(JSContext *context,
+                                     JSValueConst this_value,
+                                     int argc, JSValueConst *argv);
 JSValue js_dom_register_shadow_root(JSContext *context,
                                     JSValueConst this_value,
                                     int argc, JSValueConst *argv);
@@ -3120,14 +3209,16 @@ JSValue js_dom_constructed_sheet_text(JSContext *context,
                                       int argc, JSValueConst *argv);
 JSValue js_dom_sheet_revision(JSContext *context, JSValueConst this_value,
                                int argc, JSValueConst *argv);
+JSValue js_rt_motion_advance(JSContext *context, JSValueConst this_value,
+                             int argc, JSValueConst *argv);
 JSValue js_css_statement_ends(JSContext *context, JSValueConst this_value,
                               int argc, JSValueConst *argv);
 JSValue js_css_rule_open(JSContext *context, JSValueConst this_value,
                          int argc, JSValueConst *argv);
-JSValue js_css_motion_extract(JSContext *context, JSValueConst this_value,
-                              int argc, JSValueConst *argv);
 JSValue js_font_shorthand_valid(JSContext *context, JSValueConst this_value,
                                 int argc, JSValueConst *argv);
+JSValue js_css_font_faces(JSContext *context, JSValueConst this_value,
+                          int argc, JSValueConst *argv);
 JSValue js_css_register_property(JSContext *context, JSValueConst this_value,
                                  int argc, JSValueConst *argv);
 JSValue js_dom_set_adopted_sheets(JSContext *context,
@@ -3151,6 +3242,8 @@ JSValue js_dom_relation(JSContext *context,
                         int argc, JSValueConst *argv);
 JSValue js_dom_compare_position(JSContext *context,
                                 JSValueConst this_value,
+                                int argc, JSValueConst *argv);
+JSValue js_dom_ancestor_handles(JSContext *context, JSValueConst this_value,
                                 int argc, JSValueConst *argv);
 JSValue js_dom_is_ancestor(JSContext *context, JSValueConst this_value,
                            int argc, JSValueConst *argv);
@@ -3183,8 +3276,6 @@ JSValue js_dom_wrap_fast(JSContext *context, JSValueConst this_value,
                          int argc, JSValueConst *argv);
 JSValue js_dom_keep_node_handle(JSContext *context, JSValueConst this_value,
                                 int argc, JSValueConst *argv);
-JSValue js_dom_hold_handle_release(JSContext *context, JSValueConst this_value,
-                                   int argc, JSValueConst *argv);
 JSValue js_dom_retain_node_wrapper(JSContext *context,
                                    JSValueConst this_value,
                                    int argc, JSValueConst *argv);

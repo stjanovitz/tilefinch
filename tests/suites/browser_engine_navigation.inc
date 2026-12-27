@@ -250,7 +250,8 @@ static int test_embedder_canvas_2d_limits(bool expanded)
           && image->width == (expanded ? 800 : 453)
           && image->height == (expanded ? 480 : 272));
     ScriptResult result = {0};
-    /* Long polygons and inverse-sampled text on expanded profiles. */
+    /* Long polygons on every profile; inverse-sampled text on expanded
+       ones. */
     CHECK(script_runtime_evaluate_diagnostic(navigation->page.runtime,
         "(()=>{const c=document.createElement('canvas');c.width=c.height=80;"
         "const p=c.getContext('2d');p.beginPath();p.moveTo(0,0);"
@@ -269,10 +270,10 @@ static int test_embedder_canvas_2d_limits(bool expanded)
         "data[i-320]>128&&data[i+320]>128)holes++}"
         "pocSummary=[alpha,bottom,ink>100,holes].join(':')})()",
         "<canvas-long-polygon>", &result));
-    if (expanded && strcmp(result.summary, "255:255:true:0"))
+    if (strncmp(result.summary, "255:255:", 8))
         fprintf(stderr, "polygon:bottom:ink:holes %s\n", result.summary);
-    CHECK(expanded ? !strcmp(result.summary, "255:255:true:0")
-                   : result.summary[0] == '0');
+    CHECK(!strncmp(result.summary, "255:255:", 8)
+          && (!expanded || !strcmp(result.summary, "255:255:true:0")));
     if (expanded) {
         CHECK(script_runtime_evaluate_diagnostic(navigation->page.runtime,
             "(()=>{const src=document.createElement('canvas'),dst=document.createElement('canvas');"
@@ -305,8 +306,7 @@ static int test_embedder_canvas_2d_limits(bool expanded)
         "<canvas-cap-readback>", &result));
     /* Without dynamically shrinking the batch the full-size translucent
        rectangles either clip or replay already-painted ones, changing alpha. */
-    const char *expected = expanded ? "255/0/0/255:1536000:235:undefined"
-        : "QuotaExceededError:235:undefined";
+    static const char expected[] = "255/0/0/255:1536000:235:undefined";
     if (strcmp(result.summary, expected) != 0)
         fprintf(stderr, "canvas readback: got %s, expected %s\n",
                 result.summary, expected);
@@ -2195,6 +2195,21 @@ static bool preview_focus_finish(BrowserEngine *engine,
     return status == BROWSER_NAVIGATION_JOB_SUCCEEDED;
 }
 
+typedef struct {
+    NavigationProgressivePaintCallback paint;
+    void *owner;
+    const LayoutDocument *live;
+} PreviewRefresh;
+
+static bool remember_live_preview(void *opaque, NavigationSession *candidate,
+                                  const LayoutDocument *layout)
+{
+    PreviewRefresh *preview = opaque;
+    bool ok = preview->paint(preview->owner, candidate, layout);
+    if (ok && layout && candidate->progressive_paint_retains) preview->live = layout;
+    return ok;
+}
+
 /* The loading page is usable: D-pad focus moves over its visible links
    and controls with a focus ring, X on a web link hands back a navigation
    (the caller cancels this load), and a control waits for the commit,
@@ -2330,6 +2345,55 @@ static int test_preview_focus_and_activation(void)
     CHECK(status == BROWSER_NAVIGATION_JOB_SUCCEEDED
           && !browser_engine_take_deferred_activation(engine));
     fetch_trace_end();
+
+    /* A field in the same row but off the left edge isn't an input target
+       on the preview. The first Down must visibly focus the jump link. */
+    static const char offscreen[] =
+        "#q{position:absolute!important;left:-10000px!important;top:0!important}";
+    PreviewRefresh refresh = {.paint = navigation->progressive_paint,
+                              .owner = navigation->progressive_paint_opaque};
+    CHECK(refresh.paint && navigation_set_progressive_paint_hook(navigation,
+        remember_live_preview, &refresh));
+    CHECK(browser_engine_set_user_css(engine, offscreen, sizeof(offscreen) - 1));
+    CHECK(fetch_trace_replay_begin(
+              TILEFINCH_TEST_SOURCE_DIR "/fixtures/http-preview-links",
+              error, sizeof(error))
+          && browser_engine_begin_navigation_url(
+                 engine, "https://preview-links.test/document",
+                 256u * 1024u, 1000, true));
+    for (size_t pumps = 0; pumps < 4096 &&
+         !browser_engine_provisional_viewport(engine, &viewport); pumps++)
+        CHECK(browser_engine_pump_navigation(engine, &quota)
+              == BROWSER_NAVIGATION_JOB_PENDING);
+    CHECK(browser_engine_provisional_viewport(engine, &viewport));
+    unfocused = frame_checksum(viewport.pixels, viewport.pixel_count);
+    CHECK(browser_engine_provisional_focus_direction(engine, CONTROLLER_FOCUS_DOWN)
+          && browser_engine_provisional_viewport(engine, &viewport)
+          && frame_checksum(viewport.pixels, viewport.pixel_count) != unfocused);
+    /* A shorter refresh clamps back to the focused link. The very first
+       frame, before another input, must already include its ring. */
+    uint64_t focused = frame_checksum(viewport.pixels, viewport.pixel_count);
+    CHECK(refresh.live && browser_engine_scroll_provisional_by(engine, 400)
+          && browser_engine_provisional_viewport(engine, &viewport)
+          && viewport.scroll_y > 48);
+    LayoutDocument shorter = *refresh.live;
+    shorter.height = viewport.viewport_height;
+    navigation->progressive_paint_retains = true;
+    CHECK(refresh.paint(refresh.owner, navigation, &shorter)
+          && browser_engine_provisional_viewport(engine, &viewport)
+          && viewport.scroll_y == 0
+          && frame_checksum(viewport.pixels, viewport.pixel_count) == focused);
+    /* Navigation owns the original retained layout, not the short copy. */
+    CHECK(refresh.paint(refresh.owner, navigation, refresh.live));
+    navigation->progressive_paint_retains = false;
+    CHECK(navigation_set_progressive_paint_hook(navigation, refresh.paint, refresh.owner));
+    CHECK(browser_engine_provisional_focus_direction(engine, CONTROLLER_FOCUS_DOWN)
+          && browser_engine_provisional_activate(engine, false, 0, 0, &action)
+              == BROWSER_PREVIEW_ACTIVATION_NAVIGATE
+          && !strcmp(action.url, "https://preview-links.test/p/0"));
+    browser_engine_cancel_navigation(engine, "preview test");
+    fetch_trace_end();
+    CHECK(browser_engine_set_user_css(engine, "", 0u));
 
     /* A synchronous local commit can also replace a streamed page. Its
        focused submit button must not inherit the previous field's X. */

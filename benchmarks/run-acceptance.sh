@@ -13,6 +13,7 @@ replay_root=${ACCEPTANCE_HTTP_REPLAY_ROOT:-}
 site_filter=${ACCEPTANCE_SITE_FILTER:-}
 psp_profile=${ACCEPTANCE_PSP_PROFILE:-}
 failures=0
+cases=0
 
 case "$psp_profile" in
   ''|strict|realistic) ;;
@@ -180,7 +181,13 @@ while IFS="$tab" read -r name url limit profile minimum_height purpose \
   esac
   run_site "$name" "$url" "$limit" "$profile" "$minimum_height" \
     "$minimum_body_text" "$required_title" "$required_text"
+  cases=$((cases + 1))
 done < "$manifest"
+
+if [ "$cases" -eq 0 ]; then
+  printf 'Acceptance manifest selected no cases (filter: %s)\n' "$site_filter" >&2
+  exit 2
+fi
 
 if [ "${ACCEPTANCE_CHATGPT_LIVE:-0}" = 1 ]; then
   chatgpt_log="$output_dir/chatgpt.log"

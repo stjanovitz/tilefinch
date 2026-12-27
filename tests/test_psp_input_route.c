@@ -22,6 +22,15 @@ static PspInputRoute route(PspInputOwner owner, PspInputLoopState loop,
 
 int main(void)
 {
+    uint64_t until = 0;
+    CHECK(!psp_input_focus_burst(&until, 0, PSP_UI_ACTION_NONE, false));
+    CHECK(psp_input_focus_burst(&until, 1000, PSP_UI_ACTION_FOCUS_DOWN, false));
+    CHECK(psp_input_focus_burst(&until, 50000, PSP_UI_ACTION_FOCUS_RIGHT, false));
+    CHECK(psp_input_focus_burst(&until, 150000, PSP_UI_ACTION_NONE, false));
+    CHECK(!psp_input_focus_burst(&until, 161000, PSP_UI_ACTION_FOCUS_DOWN, false));
+    CHECK(psp_input_focus_burst(&until, 200000, PSP_UI_ACTION_FOCUS_UP, false));
+    CHECK(!psp_input_focus_burst(&until, 210000, PSP_UI_ACTION_ACTIVATE, false));
+    CHECK(!psp_input_focus_burst(&until, 220000, PSP_UI_ACTION_FOCUS_DOWN, true));
     const PspInputOwner loading = PSP_INPUT_OWNER_LOADING_PAGE;
     const PspInputOwner service = PSP_INPUT_OWNER_PAGE_SERVICE;
     const PspInputOwner media = PSP_INPUT_OWNER_MEDIA;
@@ -212,6 +221,14 @@ int main(void)
         .pressed = PSP_UI_BUTTON_PAGE_DOWN
     };
     CHECK(psp_input_route(&relayout) == PSP_INPUT_ROUTE_SCROLL);
+    /* A page turn received during layout must not jump a direction
+       received during the preceding focus handler. */
+    relayout.loop = PSP_INPUT_LOOP_BEHIND;
+    CHECK(psp_input_route(&relayout) == PSP_INPUT_ROUTE_QUEUE_PAGE);
+    relayout.optional_preemptible = true;
+    CHECK(psp_input_route(&relayout) == PSP_INPUT_ROUTE_YIELD);
+    relayout.optional_preemptible = false;
+    relayout.loop = PSP_INPUT_LOOP_ON_PAGE;
     relayout.pressed = PSP_UI_BUTTON_CONFIRM;
     CHECK(psp_input_route(&relayout) == PSP_INPUT_ROUTE_QUEUE_PAGE);
     relayout.pressed = PSP_UI_BUTTON_UP;

@@ -68,7 +68,7 @@ static NavigationFrame *navigation_loaded_frame_for_element(
     if (session == NULL || frame_element == NULL
         || !session->page.loaded) return NULL;
     for (size_t i = 0; i < session->page.frame_count; i++) {
-        NavigationFrame *candidate = &session->page.frames[i];
+        NavigationFrame *candidate = session->page.frames[i];
         if (!candidate->retired && candidate->loaded
             && candidate->runtime != NULL
             && candidate->presentation != NULL
@@ -95,7 +95,7 @@ static void navigation_notify_frame_user_activation(
         if (current->parent_frame_slot_plus_one == 0) break;
         size_t parent_slot = current->parent_frame_slot_plus_one - 1u;
         if (parent_slot >= session->page.frame_count) break;
-        current = &session->page.frames[parent_slot];
+        current = session->page.frames[parent_slot];
         if (current->retired || !current->loaded) break;
     }
 }
@@ -208,7 +208,7 @@ bool navigation_activate_frame(NavigationSession *session,
             fprintf(stderr,
                     "frame-activation-controls frame=%zu depth=%zu "
                     "controls=%zu links=%zu boxes=%zu\n",
-                    (size_t) (frame - session->page.frames), depth,
+                    frame->slot, depth,
                     layout->control_count, layout->link_count,
                     layout->node_box_count);
         }
@@ -378,13 +378,14 @@ bool navigation_dispatch_node_input_event(NavigationSession *session,
                                           const char *event_type,
                                           const char *data,
                                           const char *input_type,
-                                          const char *current_value)
+                                          const char *current_value,
+                                          double selection)
 {
     if (session == NULL || session->page.runtime == NULL
         || !session->page.loaded || node == NULL) return false;
     bool dispatched = script_runtime_dispatch_input_node(
         session->page.runtime, node, event_type, data, input_type,
-        current_value, &session->page.script_result);
+        current_value, selection, &session->page.script_result);
     return navigation_complete_dispatch(session, dispatched);
 }
 

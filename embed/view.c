@@ -465,7 +465,6 @@ typedef struct {
     BrowserPageTarget inspected;
     TilefinchHit hit;
     PageSelection *selection;
-    size_t anchor, caret;
     uint64_t edit_doc, touch_doc;
 #ifndef TILEFINCH_DEVICE_VIEW
     uint64_t pointer_doc;
@@ -480,7 +479,7 @@ typedef struct {
 #endif
     int hit_x, hit_y, touch_y;
     unsigned edit_focus;
-    bool editing, composing, touch_down, dragging;
+    bool composing, touch_down, dragging;
 } ViewInput;
 
 typedef struct {
@@ -1749,7 +1748,6 @@ bool tilefinch_view_dispatch_input(TilefinchView *view, const TilefinchPageInput
             input.phase = TILEFINCH_POINTER_CANCEL;
         }
     }
-    if (pointer && input.phase == TILEFINCH_POINTER_DOWN) view->input.editing = false;
     if (!pointer || input.phase == TILEFINCH_POINTER_DOWN) tilefinch_view_note_user_input(view);
     if (pointer && input.phase != TILEFINCH_POINTER_MOVE) clear_operation_error(view);
 #ifndef TILEFINCH_DEVICE_VIEW
@@ -1805,10 +1803,10 @@ bool tilefinch_view_insert_text(TilefinchView *view, const char *text, size_t le
 {
     if (!active(view) || draft_waiting(view) || view->input.composing || !text || length > MAX_INPUT_BYTES)
         return false;
-#ifndef TILEFINCH_DEVICE_VIEW
-    if (editing(view)) return splice_field(view, text, length, false);
-#endif
     bool changed = browser_engine_insert_text(view->engine, text, length);
+#ifndef TILEFINCH_DEVICE_VIEW
+    if (!changed) return field_inserted(view, text, length, false);
+#endif
     if (changed) (void) browser_engine_schedule_page_paint(view->engine, true, true);
     return changed;
 }
@@ -1816,9 +1814,6 @@ bool tilefinch_view_insert_text(TilefinchView *view, const char *text, size_t le
 bool tilefinch_view_backspace(TilefinchView *view)
 {
     if (!active(view) || draft_waiting(view) || view->input.composing) return false;
-#ifndef TILEFINCH_DEVICE_VIEW
-    if (editing(view)) return erase_field(view, true);
-#endif
     bool changed = browser_engine_backspace(view->engine);
     if (changed) (void) browser_engine_schedule_page_paint(view->engine, true, true);
     return changed;
@@ -1965,15 +1960,6 @@ TilefinchStep tilefinch_view_step(TilefinchView *view, unsigned elapsed_ms)
     report_changes(view, &result);
     result.next_wakeup_ms = draft_waiting(view) ? TILEFINCH_MAX_STEP_MS
                                                : next_wakeup(view, &result, turn.idle_work);
-#ifdef TILEFINCH_LIBRARY_DISPLAY
-    if (!draft_waiting(view) && result.paint == TILEFINCH_PAINT_PENDING
-        && browser_engine_frame_held(engine)) {
-        /* The release wakes the host, not a paint that cannot run yet. */
-        TilefinchStep idle = result;
-        idle.paint = TILEFINCH_PAINT_IDLE;
-        result.next_wakeup_ms = next_wakeup(view, &idle, turn.idle_work);
-    }
-#endif
 #ifdef TILEFINCH_LIBRARY_BRIDGE
     if (!draft_waiting(view))
         tf_bridge_schedule(tf_bridge_get(browser_engine_navigation(engine)->page.runtime), &result);

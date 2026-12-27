@@ -306,7 +306,9 @@ exception:
     return JS_EXCEPTION;
 }
 
-/* CSSOM native text is independent of the owner's DOM children. */
+/* CSSOM native text is independent of the owner's DOM children.
+   (handle) reads it, (handle, text, constructed) sets it, and with the
+   sheet's revision and an offset from its end `text` is added there. */
 JS_RT_GUARDED_NATIVE(, js_dom_constructed_sheet_text)(JSContext *context,
                                       JSValueConst this_value,
                                       int argc, JSValueConst *argv)
@@ -333,8 +335,19 @@ JS_RT_GUARDED_NATIVE(, js_dom_constructed_sheet_text)(JSContext *context,
     const char *text = JS_ToCStringLen(context, &length, argv[1]);
     if (text == NULL) return JS_EXCEPTION;
     bool active = false;
-    bool ok = document_cssom_sheet_set_text(
-        bridge->document, node, text, length, constructed, &active);
+    uint32_t revision = 0, tail = 0;
+    bool insert = argc > 4;
+    if (insert && (JS_ToUint32(context, &revision, argv[3]) < 0
+                   || JS_ToUint32(context, &tail, argv[4]) < 0)) {
+        JS_FreeCString(context, text);
+        return JS_EXCEPTION;
+    }
+    bool ok = insert
+        ? document_cssom_sheet_insert_text(
+              bridge->document, node, revision, tail, text, length,
+              constructed, &active)
+        : document_cssom_sheet_set_text(
+              bridge->document, node, text, length, constructed, &active);
     JS_FreeCString(context, text);
     if (ok && active)
         bridge_note_adopted_styles_changed(bridge, constructed ? NULL : node);
@@ -498,261 +511,12 @@ JSValue js_css_rule_open(JSContext *context, JSValueConst this_value,
     return JS_NewInt32(context, found);
 }
 
-static bool css_ascii_is_space(unsigned char byte)
-{
-    return byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r'
-        || byte == '\f' || byte == '\v';
-}
-
-static bool css_ascii_prefix_ci(const char *text, size_t length,
-                                const char *prefix, size_t prefix_length)
-{
-    if (length < prefix_length) return false;
-    for (size_t i = 0; i < prefix_length; i++) {
-        unsigned char a = (unsigned char) text[i];
-        unsigned char b = (unsigned char) prefix[i];
-        if (a >= 'A' && a <= 'Z') a = (unsigned char) (a + ('a' - 'A'));
-        if (a != b) return false;
-    }
-    return true;
-}
-
-static bool css_ascii_contains_ci(const char *text, size_t length,
-                                  const char *needle, size_t needle_length)
-{
-    if (needle_length == 0 || length < needle_length) return false;
-    unsigned char first = (unsigned char) needle[0];
-    unsigned char first_upper = (unsigned char) (first - ('a' - 'A'));
-    size_t limit = length - needle_length;
-    for (size_t i = 0; i <= limit; i++) {
-        unsigned char c = (unsigned char) text[i];
-        if (c != first && c != first_upper) continue;
-        if (css_ascii_prefix_ci(text + i, length - i, needle, needle_length))
-            return true;
-    }
-    return false;
-}
-
-static size_t css_motion_find_block_end(const char *text, size_t open,
-                                        size_t limit)
-{
-    size_t depth = 1u;
-    char quote = 0;
-    for (size_t at = open + 1u; at < limit; at++) {
-        char ch = text[at];
-        if (quote != 0) {
-            if (ch == '\\') at++;
-            else if (ch == quote) quote = 0;
-        } else if (ch == '"' || ch == '\'') {
-            quote = ch;
-        } else if (ch == '/' && at + 1u < limit && text[at + 1u] == '*') {
-            size_t j = at + 2u;
-            bool closed = false;
-            for (; j + 1u < limit; j++) {
-                if (text[j] == '*' && text[j + 1u] == '/') {
-                    at = j + 1u;
-                    closed = true;
-                    break;
-                }
-            }
-            if (!closed) return limit;
-        } else if (ch == '{') {
-            depth++;
-        } else if (ch == '}' && --depth == 0) {
-            return at;
-        }
-    }
-    return limit;
-}
-
-typedef struct {
-    Budget *budget;
-    char *data;
-    size_t length;
-    size_t capacity;
-    bool failed;
-} MotionExtractBuf;
-
-static bool motion_extract_append(MotionExtractBuf *out, const char *bytes,
-                                  size_t count)
-{
-    if (out->failed || count == 0) return !out->failed;
-    if (count > SIZE_MAX - out->length - 1u) {
-        out->failed = true;
-        return false;
-    }
-    size_t needed = out->length + count + 1u;
-    if (needed > out->capacity) {
-        size_t cap = out->capacity == 0 ? 512u : out->capacity;
-        while (cap < needed) {
-            if (cap > SIZE_MAX / 2u) { cap = needed; break; }
-            cap *= 2u;
-        }
-        char *grown = budget_realloc_category(
-            out->budget, BUDGET_CATEGORY_JAVASCRIPT, out->data, cap);
-        if (grown == NULL) {
-            out->failed = true;
-            return false;
-        }
-        out->data = grown;
-        out->capacity = cap;
-    }
-    memcpy(out->data + out->length, bytes, count);
-    out->length += count;
-    return true;
-}
-
-static void css_motion_extract_range(const char *text, size_t begin,
-                                     size_t end, unsigned depth,
-                                     MotionExtractBuf *out)
-{
-    if (depth > 8u || out->failed) return;
-    for (size_t at = begin; at < end && !out->failed;) {
-        while (at < end) {
-            if (css_ascii_is_space((unsigned char) text[at])) {
-                at++;
-                continue;
-            }
-            if (text[at] == '/' && at + 1u < end && text[at + 1u] == '*') {
-                size_t j = at + 2u;
-                bool closed = false;
-                for (; j + 1u < end; j++) {
-                    if (text[j] == '*' && text[j + 1u] == '/') {
-                        at = j + 2u;
-                        closed = true;
-                        break;
-                    }
-                }
-                if (!closed) return;
-                continue;
-            }
-            break;
-        }
-        if (at >= end) break;
-        size_t delimiter = at;
-        char quote = 0;
-        size_t round = 0;
-        for (; delimiter < end; delimiter++) {
-            char ch = text[delimiter];
-            if (quote != 0) {
-                if (ch == '\\') delimiter++;
-                else if (ch == quote) quote = 0;
-            } else if (ch == '"' || ch == '\'') {
-                quote = ch;
-            } else if (ch == '/' && delimiter + 1u < end
-                       && text[delimiter + 1u] == '*') {
-                size_t j = delimiter + 2u;
-                bool closed = false;
-                for (; j + 1u < end; j++) {
-                    if (text[j] == '*' && text[j + 1u] == '/') {
-                        delimiter = j + 1u;
-                        closed = true;
-                        break;
-                    }
-                }
-                if (!closed) { delimiter = end; break; }
-            } else if (ch == '(') {
-                round++;
-            } else if (ch == ')' && round != 0) {
-                round--;
-            } else if (round == 0 && (ch == '{' || ch == ';')) {
-                break;
-            }
-        }
-        if (delimiter >= end) break;
-        if (text[delimiter] == ';') {
-            at = delimiter + 1u;
-            continue;
-        }
-        size_t close = css_motion_find_block_end(text, delimiter, end);
-        if (close >= end) break;
-        const char *hdr = text + at;
-        size_t hdr_len = delimiter - at;
-        while (hdr_len > 0 && css_ascii_is_space((unsigned char) hdr[0])) {
-            hdr++;
-            hdr_len--;
-        }
-        while (hdr_len > 0
-               && css_ascii_is_space((unsigned char) hdr[hdr_len - 1u])) {
-            hdr_len--;
-        }
-        bool is_keyframes =
-            (hdr_len > 10u
-             && css_ascii_prefix_ci(hdr, hdr_len, "@keyframes", 10u)
-             && css_ascii_is_space((unsigned char) hdr[10]))
-            || (hdr_len > 18u
-                && css_ascii_prefix_ci(hdr, hdr_len, "@-webkit-keyframes", 18u)
-                && css_ascii_is_space((unsigned char) hdr[18]));
-        if (is_keyframes) {
-            if (!motion_extract_append(out, text + at, close - at + 1u)
-                || !motion_extract_append(out, "\n", 1u)) return;
-        } else if ((hdr_len >= 7u
-                    && css_ascii_prefix_ci(hdr, hdr_len, "@media ", 7u))
-                   || (hdr_len >= 6u
-                       && css_ascii_prefix_ci(hdr, hdr_len, "@layer", 6u))
-                   || (hdr_len >= 10u
-                       && css_ascii_prefix_ci(hdr, hdr_len, "@supports ", 10u))) {
-            size_t mark = out->length;
-            if (!motion_extract_append(out, hdr, hdr_len)
-                || !motion_extract_append(out, "{", 1u)) return;
-            size_t inner_start = out->length;
-            css_motion_extract_range(text, delimiter + 1u, close, depth + 1u,
-                                     out);
-            if (out->failed) return;
-            if (out->length > inner_start) {
-                if (!motion_extract_append(out, "}\n", 2u)) return;
-            } else {
-                out->length = mark;
-            }
-        } else if (hdr_len > 0 && hdr[0] != '@') {
-            if (css_ascii_contains_ci(text + delimiter + 1u,
-                                      close - (delimiter + 1u),
-                                      "animation", 9u)) {
-                if (!motion_extract_append(out, text + at, close - at + 1u)
-                    || !motion_extract_append(out, "\n", 1u)) return;
-            }
-        }
-        at = close + 1u;
-    }
-}
-
-/* __tilefinchCssMotionExtract(text): filters CSS text in C to only @keyframes,
-   rules whose body mentions "animation", and @media/@layer/@supports wrappers
-   that contain them. Returns undefined on allocation failure so motion.js
-   falls back to its JS scanner. */
-JSValue js_css_motion_extract(JSContext *context, JSValueConst this_value,
-                              int argc, JSValueConst *argv)
-{
-    (void) this_value;
-    DomBridge *bridge = JS_GetContextOpaque(context);
-    if (bridge == NULL || bridge->budget == NULL || argc < 1)
-        return JS_UNDEFINED;
-    size_t length = 0;
-    const char *text = JS_ToCStringLen(context, &length, argv[0]);
-    if (text == NULL) return JS_EXCEPTION;
-    if (!css_ascii_contains_ci(text, length, "animation", 9u)
-        && !css_ascii_contains_ci(text, length, "keyframes", 9u)) {
-        JS_FreeCString(context, text);
-        return JS_NewStringLen(context, "", 0);
-    }
-    MotionExtractBuf out = { .budget = bridge->budget };
-    css_motion_extract_range(text, 0, length, 0, &out);
-    JS_FreeCString(context, text);
-    JSValue result;
-    if (out.failed) {
-        result = JS_UNDEFINED;
-    } else {
-        result = JS_NewStringLen(context, out.data != NULL ? out.data : "",
-                                 out.length);
-    }
-    budget_free(bridge->budget, out.data);
-    return result;
-}
-
 /* __tilefinchFontShorthandValid(text): whether `text` parses as a CSS font
    shorthand value by the cascade's own parser (document.fonts.check and
    load use it), with the realm's stylesheet for viewport units when there
-   is one. */
+   is one. __tilefinchCanvasFont(text, true) answers a valid one with
+   [italic, weight, size, family], size in pixels, or negative in ems and
+   below -4096 in root ems. */
 JSValue js_font_shorthand_valid(JSContext *context, JSValueConst this_value,
                                 int argc, JSValueConst *argv)
 {
@@ -764,11 +528,126 @@ JSValue js_font_shorthand_valid(JSContext *context, JSValueConst this_value,
         : NULL;
     if (text == NULL) return JS_EXCEPTION;
     ComputedStyle font = {0};
-    bool valid = style_parse_font_shorthand(
-        bridge == NULL ? NULL : (const Stylesheet *) bridge->stylesheet,
-        text, length, &font);
+    const Stylesheet *sheet = bridge == NULL ? NULL : bridge->stylesheet;
+    struct StyleLongValue *mark = sheet == NULL ? NULL : sheet->long_values;
+    bool valid = style_parse_font_shorthand(sheet, text, length, &font);
+    style_long_values_end(sheet, mark);
     JS_FreeCString(context, text);
-    return JS_NewBool(context, valid);
+    if (!valid || argc < 2) return JS_NewBool(context, valid);
+    double size = computed_style_font_size_fixed(&font) / 64.0;
+    if (font.font_size_unit != FONT_SIZE_UNIT_ABSOLUTE)
+        size = -font.font_size / 1000.0
+            - (font.font_size_unit == FONT_SIZE_UNIT_REM ? 4096.0 : 0.0);
+    double values[] = {font.font_italic, font.font_weight, size,
+                       font.font_family > FONT_METRIC_SERIF ? FONT_SANS
+                                                            : font.font_family};
+    JSValue result = JS_NewArray(context);
+    for (uint32_t i = 0; i < 4u && !JS_IsException(result); i++) {
+        if (js_rt_define_index(context, result, i,
+                               JS_NewFloat64(context, values[i])) < 0) {
+            JS_FreeValue(context, result);
+            return JS_EXCEPTION;
+        }
+    }
+    return result;
+}
+
+typedef struct {
+    JSContext *context;
+    JSValue list;
+    ScriptAuthorFonts fonts;
+    const WebFontSet *loaded;
+    uint32_t count;
+} CssFontFaceList;
+
+/* Takes the value. */
+static bool js_css_font_face_append(CssFontFaceList *list, JSValue value)
+{
+    return js_rt_define_index(list->context, list->list, list->count++,
+                              value) >= 0;
+}
+
+static bool js_css_font_face_rule(void *opaque,
+                                  const StylesheetWebFontRule *rule)
+{
+    CssFontFaceList *list = opaque;
+    unsigned state = 2u;
+    if (list->fonts.known && rule->family_slot == UINT_MAX) {
+        state = 0u;
+    } else if (list->fonts.known) {
+        const WebFontFamilyFaces *faces =
+            &list->loaded->families[rule->family_slot];
+        unsigned bit = rule->family_slot * TILEFINCH_WEB_FONT_WEIGHT_LIMIT
+            + rule->face_slot;
+        if (faces->faces[rule->face_slot].loaded)
+            state = list->fonts.pending ? 1u : 2u;
+        else if ((list->fonts.used >> bit & 1u) == 0) state = 0u;
+        else state = list->fonts.pending ? 1u : 3u;
+    }
+    char weight[24];
+    snprintf(weight, sizeof(weight), rule->weight_max == 0 ? "%u" : "%u %u",
+             rule->weight, rule->weight_max);
+    JSContext *context = list->context;
+    return js_css_font_face_append(list, JS_NewString(context, rule->family))
+        && js_css_font_face_append(list, JS_NewString(context, weight))
+        && js_css_font_face_append(
+               list, JS_NewString(context, rule->italic ? "italic" : "normal"))
+        && js_css_font_face_append(list, JS_NewUint32(context, state));
+}
+
+/* __tilefinchCssFontFaces([family, weight]) gives the page's @font-face
+   rules: whether a layout with other faces may still come, then the family,
+   the weight (or two), the style and the state of each face: 0 no text uses
+   it, 1 on its way, 2 laid out with, 3 failed. It asks for the face it is
+   given. A realm whose fonts the session does not load reports them there. */
+JSValue js_css_font_faces(JSContext *context, JSValueConst this_value,
+                          int argc, JSValueConst *argv)
+{
+    (void) this_value;
+    DomBridge *bridge = JS_GetContextOpaque(context);
+    Stylesheet *sheet = bridge == NULL ? NULL
+        : (Stylesheet *) bridge->stylesheet;
+    CssFontFaceList list = {
+        .context = context,
+        .fonts.main_document = bridge != NULL && bridge->host != NULL
+            && bridge->host->document_scope
+                != SCRIPT_DOCUMENT_SCOPE_CHILD_FRAME
+    };
+    bool answered = bridge != NULL && bridge->author_fonts != NULL
+        && bridge->author_fonts(bridge->author_fonts_opaque, &list.fonts);
+    if (argc > 1 && answered && list.fonts.known) {
+        uint32_t weight = 400;
+        const char *family = JS_ToCString(context, argv[0]);
+        if (family == NULL || JS_ToUint32(context, &weight, argv[1]) < 0) {
+            JS_FreeCString(context, family);
+            return JS_EXCEPTION;
+        }
+        /* Re-read sheet after argument coercion in case toString/valueOf
+           rebuilt the stylesheet. */
+        sheet = (Stylesheet *) bridge->stylesheet;
+        unsigned slot = 0;
+        if (stylesheet_web_font_family_slot(sheet, family, &slot)) {
+            stylesheet_web_font_want_weight(
+                sheet, slot, weight,
+                (uint8_t) (list.fonts.used
+                               >> (slot * TILEFINCH_WEB_FONT_WEIGHT_LIMIT)
+                           & ((1u << TILEFINCH_WEB_FONT_WEIGHT_LIMIT) - 1u)));
+            stylesheet_use_web_font(sheet, slot, weight);
+            list.fonts.asked = true;
+            (void) bridge->author_fonts(bridge->author_fonts_opaque,
+                                        &list.fonts);
+        }
+        JS_FreeCString(context, family);
+    }
+    sheet = bridge == NULL ? NULL : (Stylesheet *) bridge->stylesheet;
+    list.loaded = stylesheet_web_font_set(sheet);
+    list.list = JS_NewArray(context);
+    if (JS_IsException(list.list)) return list.list;
+    if (js_css_font_face_append(&list, JS_NewBool(context, list.fonts.pending))
+        && stylesheet_visit_web_font_rules(sheet, js_css_font_face_rule,
+                                           &list)) return list.list;
+    JS_FreeValue(context, list.list);
+    return JS_EXCEPTION;
 }
 
 /* __tilefinchSetAdoptedSheets(rootHandle, [sheetHandles]): rootHandle 0
@@ -871,30 +750,72 @@ static bool selector_list_matches(lxb_dom_node_t *node,
     return false;
 }
 
-/* A query's selector list, prepared once for the whole walk. */
-typedef struct {
+/* The longest selector text a DOM query takes; past it nothing matches.
+   Bounds the work each visited element costs. */
+#define DOM_QUERY_SELECTOR_TEXT_LIMIT (64u * 1024u)
+
+/* A query's selector list, prepared once for the whole walk: a page's
+   long list in further parts, each of which holds as many as one list. */
+#define BRIDGE_QUERY_PART_LIMIT 32u
+typedef struct BridgeQueryPart BridgeQueryPart;
+struct BridgeQueryPart {
+    BridgeQueryPart *next;
     StyleQuerySelectorList list;
-    bool prepared;
+};
+typedef struct {
+    BridgeQueryPart first;
+    Budget *budget;
+    /* What no part holds, matched from its text; NULL for nothing. */
     const char *text;
     size_t length;
 } BridgeQuerySelector;
 
-static void bridge_query_selector_prepare(BridgeQuerySelector *query,
+static void bridge_query_selector_prepare(DomBridge *bridge,
+                                          BridgeQuerySelector *query,
                                           const char *text, size_t length)
 {
-    query->text = text;
-    query->length = length;
-    query->prepared =
-        style_query_selector_list_prepare(&query->list, text, length);
+    query->budget = bridge->budget;
+    query->first.next = NULL;
+    query->text = NULL;
+    query->length = 0;
+    BridgeQueryPart *part = &query->first;
+    for (unsigned parts = 1u;
+         !style_query_selector_list_prepare(&part->list, text, length);
+         parts++) {
+        text += part->list.rest;
+        length -= part->list.rest;
+        BridgeQueryPart *next = parts >= BRIDGE_QUERY_PART_LIMIT ? NULL
+            : budget_malloc(query->budget, sizeof(*next));
+        if (next == NULL) {
+            query->text = text;
+            query->length = length;
+            return;
+        }
+        next->next = NULL;
+        part->next = next;
+        part = next;
+    }
+}
+
+static void bridge_query_selector_release(BridgeQuerySelector *query)
+{
+    for (BridgeQueryPart *part = query->first.next; part != NULL;) {
+        BridgeQueryPart *next = part->next;
+        budget_free(query->budget, part);
+        part = next;
+    }
 }
 
 static bool bridge_query_selector_matches(const BridgeQuerySelector *query,
                                           lxb_dom_node_t *node,
                                           const lxb_dom_node_t *scope)
 {
-    return query->prepared
-        ? style_query_selector_list_matches(&query->list, node, scope)
-        : selector_list_matches(node, query->text, query->length, scope);
+    for (const BridgeQueryPart *part = &query->first; part != NULL;
+         part = part->next)
+        if (style_query_selector_list_matches(&part->list, node, scope))
+            return true;
+    return query->text != NULL
+        && selector_list_matches(node, query->text, query->length, scope);
 }
 
 static void dom_document_order_climb(
@@ -959,15 +880,16 @@ static lxb_dom_node_t *selector_query(
     };
     size_t shadow_depth = SIZE_MAX;
     BridgeQuerySelector query;
-    bridge_query_selector_prepare(&query, selector, length);
-    for (lxb_dom_node_t *at = dom_document_order_next(&traversal);
-         at != NULL; at = dom_document_order_next(&traversal)) {
+    bridge_query_selector_prepare(bridge, &query, selector, length);
+    lxb_dom_node_t *at;
+    while ((at = dom_document_order_next(&traversal)) != NULL) {
         if (bridge_query_node_hidden_by_shadow(
                 bridge, at, boundary, &traversal, &shadow_depth)) continue;
         if (at->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
-        if (bridge_query_selector_matches(&query, at, boundary)) return at;
+        if (bridge_query_selector_matches(&query, at, boundary)) break;
     }
-    return NULL;
+    bridge_query_selector_release(&query);
+    return at;
 }
 
 JSValue js_dom_body(JSContext *context, JSValueConst this_value,
@@ -1090,7 +1012,7 @@ JSValue js_dom_query(JSContext *context, JSValueConst this_value,
         ? lxb_dom_interface_node(bridge->document->html)
         : scope->first_child;
     const lxb_dom_node_t *boundary = scope == NULL ? root : scope;
-    lxb_dom_node_t *found = length <= 512
+    lxb_dom_node_t *found = length <= DOM_QUERY_SELECTOR_TEXT_LIMIT
                             ? selector_query(bridge, root, boundary,
                                              selector, length)
                             : NULL;
@@ -1146,7 +1068,9 @@ static bool query_all_nodes(DomBridge *bridge, lxb_dom_node_t *node,
     };
     size_t shadow_depth = SIZE_MAX;
     BridgeQuerySelector query;
-    if (!by_name) bridge_query_selector_prepare(&query, selector, length);
+    bool complete = true;
+    if (!by_name)
+        bridge_query_selector_prepare(bridge, &query, selector, length);
     for (lxb_dom_node_t *at = dom_document_order_next(&traversal);
          at != NULL && *count < result_limit;
          at = dom_document_order_next(&traversal)) {
@@ -1156,12 +1080,16 @@ static bool query_all_nodes(DomBridge *bridge, lxb_dom_node_t *node,
         if (by_name ? bridge_element_has_qualified_name(at, selector, length)
             : bridge_query_selector_matches(&query, at, boundary)) {
             int64_t handle = js_rt_bridge_register_node(bridge, at);
-            if (handle == 0) return false;
+            if (handle == 0) {
+                complete = false;
+                break;
+            }
             (void) js_rt_define_index(
                 context, array, (*count)++, JS_NewInt64(context, handle));
         }
     }
-    return true;
+    if (!by_name) bridge_query_selector_release(&query);
+    return complete;
 }
 
 static JSValue dom_query_all(JSContext *context, int argc,
@@ -1189,7 +1117,7 @@ static JSValue dom_query_all(JSContext *context, int argc,
         : (requested > DOM_QUERY_RESULT_LIMIT
                ? DOM_QUERY_RESULT_LIMIT : (uint32_t) requested);
     uint32_t count = 0;
-    bool complete = length > 512 || result_limit == 0 || root == NULL
+    bool complete = length > DOM_QUERY_SELECTOR_TEXT_LIMIT || result_limit == 0 || root == NULL
         || query_all_nodes(bridge, root, boundary, selector, length,
                            by_name, context, array, &count, result_limit);
     JS_FreeCString(context, selector);
@@ -1227,7 +1155,7 @@ JS_RT_GUARDED_NATIVE(, js_dom_matches)(JSContext *context, JSValueConst this_val
     size_t length = 0;
     const char *selector = JS_ToCStringLen(context, &length, argv[1]);
     if (selector == NULL) return JS_EXCEPTION;
-    bool matches = length <= 512
+    bool matches = length <= DOM_QUERY_SELECTOR_TEXT_LIMIT
         && selector_list_matches(node, selector, length, node);
     JS_FreeCString(context, selector);
     return JS_NewBool(context, matches);
@@ -1240,7 +1168,6 @@ JS_RT_GUARDED_NATIVE(, js_dom_matches)(JSContext *context, JSValueConst this_val
    Returns the first match's handle; 0 for none; or minus the handle of a
    parentless subtree root, where script continues through a JavaScript-side
    detached parent if that root has one. */
-#define DOM_CLOSEST_ANCESTOR_LIMIT 256u
 JS_RT_GUARDED_NATIVE(, js_dom_closest)(JSContext *context, JSValueConst this_value,
                        int argc, JSValueConst *argv)
 {
@@ -1255,11 +1182,11 @@ JS_RT_GUARDED_NATIVE(, js_dom_closest)(JSContext *context, JSValueConst this_val
     if (selector == NULL) return JS_EXCEPTION;
     int64_t found = 0;
     bool registered = false;
-    if (length <= 512) {
+    if (length <= DOM_QUERY_SELECTOR_TEXT_LIMIT) {
         BridgeQuerySelector query;
-        bridge_query_selector_prepare(&query, selector, length);
+        bridge_query_selector_prepare(bridge, &query, selector, length);
         lxb_dom_node_t *at = node;
-        for (unsigned steps = 0; steps < DOM_CLOSEST_ANCESTOR_LIMIT;
+        for (unsigned steps = 0; steps < DOM_ROOT_NODE_ANCESTOR_LIMIT;
              steps++) {
             if (bridge_query_selector_matches(&query, at, at)) {
                 found = js_rt_bridge_register_node(bridge, at);
@@ -1276,6 +1203,7 @@ JS_RT_GUARDED_NATIVE(, js_dom_closest)(JSContext *context, JSValueConst this_val
                 || bridge_node_is_shadow_root(bridge, parent)) break;
             at = parent;
         }
+        bridge_query_selector_release(&query);
     }
     JS_FreeCString(context, selector);
     if (registered && found == 0)
@@ -1527,7 +1455,7 @@ int argc, JSValueConst *argv)
     lxb_dom_node_t *root = lxb_dom_interface_node(bridge->document->html);
     /* getElementById("") is null even when an element has id="". */
     lxb_dom_node_t *found = NULL;
-    if (length != 0 && length <= 128
+    if (length != 0
         && !dom_id_memo_find(bridge, identifier, length, &found)) {
         found = find_element_id_exact(bridge, root, identifier, length);
         if (bridge->result != NULL)
@@ -1594,13 +1522,14 @@ JSValue js_dom_query_selector_method(JSContext *context,
     JS_FreeValue(context, handle);
     if (JS_IsException(found)) return found;
     int64_t found_handle = 0;
-    if (scope == 0 && JS_ToInt64(context, &found_handle, found) == 0) {
+    if (scope == 0 && JS_ToInt64(context, &found_handle, found) == 0
+        && found_handle == 0) {
         JSValue identifier = simple_id_selector_value(context, selector);
         if (JS_IsException(identifier)) {
             JS_FreeValue(context, found);
             return identifier;
         }
-        if (found_handle == 0 && !JS_IsUndefined(identifier)) {
+        if (!JS_IsUndefined(identifier)) {
             JS_FreeValue(context, found);
             JSValue by_id = js_dom_get_element_by_id_method(
                 context, this_value, 1, &identifier);
@@ -1775,21 +1704,42 @@ JS_RT_GUARDED_NATIVE(, js_dom_relation)(JSContext *context,
         || JS_ToInt32(context, &relation, argv[1]) < 0) {
         return JS_NewInt64(context, 0);
     }
-    bool elements_only = relation >= 0 && relation <= 3;
+    /* Relation 11: the same flat-tree boundaries as control layout and
+       directional input. No wrappers for slots or closed shadow ancestors. */
+    if (relation == 11) {
+        if (document_node_is_inert(node)) return JS_FALSE;
+        if (argc <= 2 || JS_IsUndefined(argv[2])) return JS_TRUE;
+        lxb_dom_node_t *modal = js_rt_bridge_node_arg(context, bridge, argv[2]);
+        return JS_NewBool(context, modal && document_flat_node_within(node, modal));
+    }
+    /* Relation 10: childElementCount without allocating a child-handle array. */
+    if (relation == 10) {
+        uint32_t count = 0;
+        for (lxb_dom_node_t *child = node->first_child;
+             child != NULL && count < DOM_QUERY_RESULT_LIMIT;
+             child = child->next) {
+            if (child->type == LXB_DOM_NODE_TYPE_ELEMENT) count++;
+        }
+        return JS_NewUint32(context, count);
+    }
+    bool elements_only = (relation >= 0 && relation <= 3) || relation == 9;
     /* Relation 8 is the raw parent: unlike relation 0 it may be a
-       document fragment or the document itself (parentNode semantics). */
+       document fragment or the document itself (parentNode semantics).
+       Relation 9 is lastElementChild. */
     lxb_dom_node_t *related = relation == 0 || relation == 8
                               ? node->parent
                               : (relation == 1 || relation == 4
                                  ? node->first_child
                               : (relation == 3 || relation == 6
                                  ? node->prev
-                              : (relation == 7 ? node->last_child
-                                               : node->next)));
+                              : (relation == 7 || relation == 9
+                                 ? node->last_child
+                                 : node->next)));
     while (elements_only && related != NULL
            && related->type != LXB_DOM_NODE_TYPE_ELEMENT) {
         related = relation == 1 || relation == 2 ? related->next
-                  : (relation == 3 ? related->prev : related->parent);
+                  : (relation == 3 || relation == 9 ? related->prev
+                                                    : related->parent);
     }
     return bridge_node_handle_value(context, bridge, related);
 }
@@ -1842,7 +1792,7 @@ JSValue js_dom_compare_position(JSContext *context,
 }
 
 /* __tilefinchIsAncestor(ancestor, node): whether ancestor lies on node's
-   parentNode chain within the script walks' 256-step bound, without a
+   parentNode chain within the script walks' bound, without a
    wrapper per step (mutation observer subtree checks). undefined when a
    handle is stale. */
 JSValue js_dom_is_ancestor(JSContext *context, JSValueConst this_value,
@@ -1863,7 +1813,7 @@ JSValue js_dom_is_ancestor(JSContext *context, JSValueConst this_value,
     const lxb_dom_node_t *node = bridge->nodes[slots[1]];
     if (bridge_node_is_shadow_root(bridge, node)) return JS_FALSE;
     const lxb_dom_node_t *at = node->parent;
-    for (unsigned steps = 0; at != NULL && steps < 256u; steps++) {
+    for (unsigned steps = 0; at != NULL && steps < DOM_ROOT_NODE_ANCESTOR_LIMIT; steps++) {
         if (at == ancestor) return JS_TRUE;
         /* The internal host link is not a DOM parentNode edge. */
         if (bridge_node_is_shadow_root(bridge, at)) break;
@@ -1938,7 +1888,8 @@ JS_RT_GUARDED_NATIVE(, js_dom_next_ancestor_entry)(JSContext *context,
         if (!native) break;
         const lxb_dom_node_t *root = bridge->nodes[candidate_slot];
         const lxb_dom_node_t *at = node;
-        for (unsigned steps = 0; at != NULL && at != root && steps < 256u;
+        for (unsigned steps = 0; at != NULL && at != root
+                 && steps < DOM_ROOT_NODE_ANCESTOR_LIMIT;
              steps++) {
             if (bridge_node_is_shadow_root(bridge, at)) {
                 at = NULL;
@@ -1950,6 +1901,41 @@ JS_RT_GUARDED_NATIVE(, js_dom_next_ancestor_entry)(JSContext *context,
     }
     JS_FreeAtom(context, handle_atom);
     return JS_NewUint32(context, index);
+}
+
+/* __tilefinchAncestorHandles(node, out): writes the handles of node and of
+   the nodes on its chain as above that have one to out[0...], and returns
+   how many. undefined as for __tilefinchIsAncestor. */
+JS_RT_GUARDED_NATIVE(, js_dom_ancestor_handles)(JSContext *context,
+                                                JSValueConst this_value,
+                                                int argc, JSValueConst *argv)
+{
+    (void) this_value;
+    DomBridge *bridge = JS_GetContextOpaque(context);
+    int64_t handle = 0;
+    size_t slot = 0;
+    if (argc < 2 || bridge == NULL || !JS_IsArray(context, argv[1]))
+        return JS_UNDEFINED;
+    if (JS_ToInt64(context, &handle, argv[0]) < 0) return JS_EXCEPTION;
+    if (!js_rt_bridge_node_slot_for_handle(bridge, handle, &slot))
+        return JS_UNDEFINED;
+    uint32_t count = 0;
+    const lxb_dom_node_t *at = bridge->nodes[slot];
+    for (unsigned steps = 0;
+         at != NULL && steps <= DOM_ROOT_NODE_ANCESTOR_LIMIT; steps++) {
+        handle = js_rt_bridge_find_node_handle(bridge, at);
+        if (handle > 0
+            && js_rt_define_index(context, argv[1], count++,
+                                  JS_NewInt64(context, handle)) < 0)
+            return JS_EXCEPTION;
+        if (bridge_node_is_shadow_root(bridge, at)) {
+            at = NULL;
+            break;
+        }
+        at = at->parent;
+    }
+    if (at != NULL) return JS_UNDEFINED;
+    return JS_NewUint32(context, count);
 }
 
 JSValue js_dom_is_connected(JSContext *context,
@@ -1981,7 +1967,7 @@ static lxb_dom_node_t *bridge_host_including_parent(const lxb_dom_node_t *node)
    through a JavaScript-side detached parent, as closest() does). A true
    argv[2] walks host-including ancestors instead, so shadow roots and template
    contents do not stop it. 0 leaves the walk to script: ancestries past the
-   script walks' 256-step bound (DOM_ROOT_NODE_ANCESTOR_LIMIT). */
+   script walks' bound (DOM_ROOT_NODE_ANCESTOR_LIMIT). */
 JSValue js_dom_root_node(JSContext *context, JSValueConst this_value,
                          int argc, JSValueConst *argv)
 {
@@ -2754,6 +2740,9 @@ static JSValue js_dom_fast_method(JSContext *context, JSValueConst receiver,
         if (ready < 0) return JS_EXCEPTION;
         if (ready > 0 && node->type == LXB_DOM_NODE_TYPE_ELEMENT
             && node->ns == LXB_NS_HTML) {
+            lxb_dom_element_t *element = lxb_dom_interface_element(node);
+            if (element->first_attr == NULL)
+                return kind == FAST_METHOD_HAS_ATTRIBUTE ? JS_FALSE : JS_NULL;
             size_t length = 0;
             const char *name = JS_ToCStringLen(context, &length, argv[0]);
             if (name == NULL) return JS_EXCEPTION;
@@ -2768,23 +2757,16 @@ static JSValue js_dom_fast_method(JSContext *context, JSValueConst receiver,
             }
             JS_FreeCString(context, name);
             if (ascii) {
-                if (kind == FAST_METHOD_HAS_ATTRIBUTE) {
-                    return JS_NewBool(context, lxb_dom_element_has_attribute(
-                        lxb_dom_interface_element(node),
-                        (const lxb_char_t *) lowered, length));
-                }
+                lxb_dom_attr_t *attr = lxb_dom_element_attr_by_name(
+                    element, (const lxb_char_t *) lowered, length);
+                if (kind == FAST_METHOD_HAS_ATTRIBUTE)
+                    return JS_NewBool(context, attr != NULL);
+                if (attr == NULL) return JS_NULL;
                 size_t value_length = 0;
-                const lxb_char_t *value = lxb_dom_element_get_attribute(
-                    lxb_dom_interface_element(node),
-                    (const lxb_char_t *) lowered, length, &value_length);
-                bool present = value != NULL
-                    || lxb_dom_element_has_attribute(
-                        lxb_dom_interface_element(node),
-                        (const lxb_char_t *) lowered, length);
-                return !present ? JS_NULL
-                    : JS_NewStringLen(context,
-                                      value == NULL ? "" : (const char *) value,
-                                      value == NULL ? 0 : value_length);
+                const lxb_char_t *value = lxb_dom_attr_value(attr, &value_length);
+                return JS_NewStringLen(context,
+                                       value == NULL ? "" : (const char *) value,
+                                       value == NULL ? 0 : value_length);
             }
         }
     }
@@ -3178,36 +3160,183 @@ JSValue js_dom_observe_parser_insertions(JSContext *context,
     return JS_TRUE;
 }
 
+/* [host, carrier, flags, ...] for the shadow roots the parser has made since the
+   last call; undefined without any. */
+JSValue js_dom_declared_shadow_roots(JSContext *context,
+                                     JSValueConst this_value,
+                                     int argc, JSValueConst *argv)
+{
+    (void) this_value; (void) argc; (void) argv;
+    DomBridge *bridge = JS_GetContextOpaque(context);
+    PocDocument *document = bridge == NULL ? NULL : bridge->document;
+    if (document == NULL || document->declared_shadow_root_count == 0)
+        return JS_UNDEFINED;
+    JSValue list = JS_NewArray(context);
+    if (JS_IsException(list)) return list;
+    for (size_t i = 0; i < document->declared_shadow_root_count; i++) {
+        const DocumentDeclaredShadowRoot *entry =
+            &document->declared_shadow_roots[i];
+        if (js_rt_define_index(context, list, (uint32_t) i * 3u,
+                bridge_node_handle_value(context, bridge,
+                                         entry->carrier->parent)) < 0
+            || js_rt_define_index(context, list, (uint32_t) i * 3u + 1u,
+                   bridge_node_handle_value(context, bridge,
+                                            entry->carrier)) < 0
+            || js_rt_define_index(context, list, (uint32_t) i * 3u + 2u,
+                   JS_NewInt32(context, (int32_t) entry->flags)) < 0) {
+            JS_FreeValue(context, list);
+            return JS_EXCEPTION;
+        }
+    }
+    document->declared_shadow_root_count = 0;
+    return list;
+}
+
+/* One of the elements a document knows by their name. */
+static bool document_named_element(const lxb_dom_node_t *node)
+{
+    switch (node->local_name) {
+    case LXB_TAG_FORM: case LXB_TAG_IMG: case LXB_TAG_IFRAME:
+    case LXB_TAG_EMBED: case LXB_TAG_OBJECT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool named_element_append(JSContext *context, JSValueConst array,
+                                 uint32_t *count, const char *name,
+                                 size_t length, char mark)
+{
+    enum { NAME_LIMIT = 128 };
+    if (name == NULL || length == 0 || length > NAME_LIMIT) return true;
+    char marked[NAME_LIMIT + 1];
+    marked[0] = mark;
+    memcpy(marked + 1, name, length);
+    JSValue value = JS_NewStringLen(context, mark != 0 ? marked : marked + 1,
+                                    length + (mark != 0 ? 1u : 0u));
+    return !JS_IsException(value)
+        && js_rt_define_index(context, array, (*count)++, value) >= 0;
+}
+
+/* The names elements of the document give the window, or of those under the
+   node of the handle given; one that is also a name of the document starts
+   with U+0001, and an iframe's, which is the document's alone (the window
+   knows the frame by the name of its own window), with U+0002. Null when that node is not in the document's own tree. */
 JSValue js_dom_named_element_ids(JSContext *context,
                                  JSValueConst this_value,
                                  int argc, JSValueConst *argv)
 {
-    (void) this_value; (void) argc; (void) argv;
+    enum { NAMED_ELEMENT_LIMIT = 4096 };
+    (void) this_value;
     DomBridge *bridge = JS_GetContextOpaque(context);
-    JSValue array = JS_NewArray(context);
-    if (JS_IsException(array) || bridge == NULL
-        || bridge->document == NULL) return array;
+    bool lazy_array = argc > 1;
+    bool check_detached = argc > 1 && JS_ToBool(context, argv[1]) > 0;
+    if (bridge == NULL || bridge->document == NULL)
+        return lazy_array ? JS_UNDEFINED : JS_NewArray(context);
 
-    lxb_dom_node_t *root = lxb_dom_interface_node(bridge->document->html);
+    lxb_dom_node_t *root = argc > 0
+        ? js_rt_bridge_node_arg(context, bridge, argv[0])
+        : lxb_dom_interface_node(bridge->document->html);
+    if (root == NULL) return lazy_array ? JS_UNDEFINED : JS_NewArray(context);
+    if (argc > 0 && (!bridge_node_is_connected(root)
+                     || document_shadow_carrier_containing(root) != NULL)) {
+        if (!check_detached
+            || document_shadow_carrier_containing(root) != NULL)
+            return JS_NULL;
+        /* Disconnected parsed subtree: only ask the caller to watch future
+           insertions if at least one element actually carries an id or name. */
+        DomDocumentOrderTraversal check = { .next = root, .boundary = root };
+        for (lxb_dom_node_t *at = dom_document_order_next(&check);
+             at != NULL; at = dom_document_order_next(&check)) {
+            if (at->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
+            lxb_dom_element_t *el = lxb_dom_interface_element(at);
+            if (el->first_attr == NULL) continue;
+            lxb_dom_attr_t *id_attr = lxb_dom_element_id_attribute(el);
+            if (id_attr != NULL && id_attr->value != NULL
+                && id_attr->value->length != 0)
+                return JS_NULL;
+            if (document_named_element(at)) {
+                size_t name_length = 0;
+                const char *name = document_attribute(at, "name", &name_length);
+                if (name != NULL && name_length != 0) return JS_NULL;
+            }
+        }
+        return JS_UNDEFINED;
+    }
+    JSValue array = lazy_array ? JS_UNDEFINED : JS_NewArray(context);
+    if (JS_IsException(array)) return array;
     DomDocumentOrderTraversal traversal = {
         .next = root, .boundary = root
     };
+    if (argc == 0 && bridge->named_elements_last > 0) {
+        size_t slot = 0;
+        if (js_rt_bridge_node_slot_for_handle(
+                bridge, bridge->named_elements_last, &slot)
+            && bridge_node_is_connected(bridge->nodes[slot]))
+            traversal.next = bridge->nodes[slot];
+    }
     uint32_t count = 0;
+    lxb_dom_node_t *last = NULL;
+    bool shadow_present = document_shadow_trees_present();
     for (lxb_dom_node_t *at = dom_document_order_next(&traversal);
-         at != NULL && count < 128;
+         at != NULL && count < NAMED_ELEMENT_LIMIT;
          at = dom_document_order_next(&traversal)) {
+        /* The bridge does not know the roots the parser declared yet when
+           this first runs, so the carrier itself is asked. */
+        if (shadow_present && document_node_is_shadow_carrier(at)) {
+            dom_document_order_skip_children(&traversal, at);
+            continue;
+        }
         if (at->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
-        size_t id_length = 0;
-        const char *id = document_attribute(at, "id", &id_length);
-        if (id == NULL || id_length == 0 || id_length > 128) continue;
-        JSValue value = JS_NewStringLen(context, id, id_length);
-        if (JS_IsException(value)
-            || js_rt_define_index(context, array, count++, value) < 0) {
+        last = at;
+        lxb_dom_element_t *el = lxb_dom_interface_element(at);
+        if (el->first_attr == NULL) continue;
+        size_t id_length = 0, name_length = 0;
+        const char *id = NULL;
+        lxb_dom_attr_t *id_attr = lxb_dom_element_id_attribute(el);
+        if (id_attr != NULL) {
+            const lxb_char_t *val = lxb_dom_attr_value(id_attr, &id_length);
+            id = (const char *) val;
+        }
+        const char *name = document_named_element(at)
+            ? document_attribute(at, "name", &name_length) : NULL;
+        if (id_length == 0 && name_length == 0) continue;
+        if (JS_IsUndefined(array)) {
+            array = JS_NewArray(context);
+            if (JS_IsException(array)) return array;
+        }
+        bool by_id = at->local_name == LXB_TAG_OBJECT
+            || (at->local_name == LXB_TAG_IMG && name_length != 0);
+        if (!named_element_append(context, array, &count, id, id_length, by_id ? 1 : 0)
+            || !named_element_append(context, array, &count, name,
+                                     name_length,
+                                     at->local_name == LXB_TAG_IFRAME ? 2 : 1)) {
             JS_FreeValue(context, array);
             return JS_EXCEPTION;
         }
     }
+    if (argc == 0 && last != NULL)
+        bridge->named_elements_last = js_rt_bridge_register_node(bridge, last);
     return array;
+}
+
+/* The node after `at` in the subtree of `root`, in tree order. */
+static lxb_dom_node_t *bridge_tree_next(lxb_dom_node_t *at,
+                                        const lxb_dom_node_t *root)
+{
+    if (at->first_child != NULL) return at->first_child;
+    while (at != root && at->next == NULL) at = at->parent;
+    return at == root ? NULL : at->next;
+}
+
+static bool bridge_node_in_shadow(const DomBridge *bridge,
+                                  const lxb_dom_node_t *node,
+                                  const lxb_dom_node_t *root)
+{
+    for (; node != NULL && node != root; node = node->parent)
+        if (bridge_node_is_shadow_root(bridge, node)) return true;
+    return false;
 }
 
 /* Handles of the <iframe> and <frame> elements in the document's tree (or
@@ -3233,19 +3362,15 @@ JSValue js_dom_frame_handles(JSContext *context, JSValueConst this_value,
         ? js_rt_bridge_node_arg(context, bridge, argv[0])
         : lxb_dom_interface_node(bridge->document->html);
     if (root == NULL) return array;
-    DomDocumentOrderTraversal traversal = {
-        .next = root, .boundary = root
-    };
+    /* The whole tree is read for a few elements at most: only one found is
+       looked at closely. */
     uint32_t count = 0;
-    size_t shadow_depth = SIZE_MAX;
-    for (lxb_dom_node_t *at = dom_document_order_next(&traversal);
-         at != NULL && count < DOM_QUERY_RESULT_LIMIT;
-         at = dom_document_order_next(&traversal)) {
-        if ((!subtree && bridge_query_node_hidden_by_shadow(
-                 bridge, at, root, &traversal, &shadow_depth))
+    for (lxb_dom_node_t *at = root; at != NULL && count < DOM_QUERY_RESULT_LIMIT;
+         at = bridge_tree_next(at, root)) {
+        if ((at->local_name != LXB_TAG_IFRAME
+             && at->local_name != LXB_TAG_FRAME)
             || at->type != LXB_DOM_NODE_TYPE_ELEMENT || at->ns != LXB_NS_HTML
-            || (at->local_name != LXB_TAG_IFRAME
-                && at->local_name != LXB_TAG_FRAME))
+            || (!subtree && bridge_node_in_shadow(bridge, at, root)))
             continue;
         int64_t handle = js_rt_bridge_register_node(bridge, at);
         if (handle == 0) {
@@ -3400,237 +3525,6 @@ JSValue js_dom_get_text(JSContext *context, JSValueConst this_value,
     return value;
 }
 
-#define DOM_TEXT_PREFIX_BYTE_LIMIT (256u * 1024u)
-#define DOM_TEXT_PREFIX_NODE_LIMIT 4096u
-
-static size_t bridge_utf8_prefix_length(
-    const unsigned char *text, size_t length, size_t maximum_bytes)
-{
-    if (text == NULL || length == 0 || maximum_bytes == 0) return 0;
-    size_t take = length < maximum_bytes ? length : maximum_bytes;
-    if (take < length) {
-        while (take > 0 && (text[take] & 0xc0u) == 0x80u) take--;
-    }
-    return take;
-}
-
-/* Fast negative proof for the bootstrap's bounded motion hint. A candidate
-   word or split text goes through the existing exact check, including its
-   word boundaries, whitespace, and concatenation rules. No wrapper, copy
-   or JS string is needed to rule out an ordinary piece of CSS. */
-static bool bridge_motion_candidate(const unsigned char *text, size_t length)
-{
-    for (; length >= 9u; text++, length--) {
-        unsigned char initial = *text | 0x20u;
-        const char *tail = initial == 'a' ? "nimation"
-            : initial == 'k' ? "eyframes" : NULL;
-        if (tail == NULL) continue;
-        size_t at = 0;
-        while (at < 8u && (text[at + 1u] | 0x20u) == (unsigned char) tail[at])
-            at++;
-        if (at == 8u) return true;
-    }
-    return false;
-}
-
-JSValue js_dom_inline_motion_hint(JSContext *context, JSValueConst this_value,
-                                  int argc, JSValueConst *argv)
-{
-    (void) this_value;
-    DomBridge *bridge = JS_GetContextOpaque(context);
-    if (bridge == NULL || argc < 2
-        || !JS_IsNumber(argv[0]) || !JS_IsNumber(argv[1])) return JS_UNDEFINED;
-    size_t bytes = DOM_TEXT_PREFIX_BYTE_LIMIT;
-    unsigned nodes = DOM_TEXT_PREFIX_NODE_LIMIT;
-    unsigned siblings = DOM_TEXT_PREFIX_NODE_LIMIT;
-    for (unsigned r = 0; r < 2u && bytes != 0 && nodes != 0; r++) {
-        const lxb_dom_node_t *root =
-            js_rt_bridge_node_arg(context, bridge, argv[r]);
-        unsigned elements = 0;
-        for (lxb_dom_node_t *child = root == NULL ? NULL : root->first_child;
-             child != NULL && elements < 64u && bytes != 0 && nodes != 0;
-             child = child->next) {
-            if (siblings-- == 0) return JS_UNDEFINED;
-            if (child->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
-            elements++;
-            /* Preserve the bootstrap's case folding for foreign elements
-               whose local name is not the ordinary HTML tag ID. */
-            if (child->ns != LXB_NS_HTML && child->local_name != LXB_TAG_STYLE) {
-                size_t length = 0;
-                const char *name = document_element_name(child, &length);
-                if (name != NULL && length == 5u
-                    && strncasecmp(name, "style", 5u) == 0)
-                    return JS_UNDEFINED;
-            }
-            if (child->local_name != LXB_TAG_STYLE) {
-                size_t length = 0;
-                const unsigned char *text = (const unsigned char *)
-                    document_attribute(child, "style", &length);
-                size_t take = bridge_utf8_prefix_length(text, length, bytes);
-                if (bridge_motion_candidate(text, take)) return JS_UNDEFINED;
-                bytes -= take;
-                nodes--;
-                continue;
-            }
-            bool found_text = false;
-            DomDocumentOrderTraversal walk = {.next = child, .boundary = child};
-            for (lxb_dom_node_t *node = dom_document_order_next(&walk);
-                 node != NULL && bytes != 0 && nodes != 0;
-                 node = dom_document_order_next(&walk)) {
-                nodes--;
-                size_t length = 0;
-                const unsigned char *text = (const unsigned char *)
-                    document_text_data(node, &length);
-                if (text == NULL || length == 0) continue;
-                size_t take = bridge_utf8_prefix_length(text, length, bytes);
-                if (take == 0) break;
-                if (found_text || bridge_motion_candidate(text, take))
-                    return JS_UNDEFINED;
-                found_text = true;
-                bytes -= take;
-                if (take < length) break;
-            }
-        }
-    }
-    return JS_FALSE;
-}
-
-static JSValue bridge_text_prefix_result(
-    JSContext *context, JSValue text, uint32_t visited_nodes,
-    uint32_t copied_bytes)
-{
-    if (JS_IsException(text)) return text;
-    JSValue result = JS_NewObject(context);
-    if (JS_IsException(result)
-        || js_rt_define_field(context, result, "text", text) < 0
-        || js_rt_define_field(context, result, "nodes",
-                             JS_NewUint32(context, visited_nodes)) < 0
-        || js_rt_define_field(context, result, "bytes",
-                             JS_NewUint32(context, copied_bytes)) < 0) {
-        if (JS_IsException(result)) JS_FreeValue(context, text);
-        else JS_FreeValue(context, result);
-        return JS_EXCEPTION;
-    }
-    return result;
-}
-
-/* Bootstrap consumers sometimes need only a bounded prefix of a large style
-   node.  Keep Node.textContent standards-observable and complete; this private
-   primitive walks the native tree and never materializes the omitted suffix in
-   either the Budget or QuickJS heap. Report the bytes copied as well as nodes
-   visited so consumers can enforce their aggregate native-input quota without
-   another JavaScript pass over every UTF-16 code unit. */
-JSValue js_dom_get_text_prefix(JSContext *context,
-                               JSValueConst this_value,
-                               int argc, JSValueConst *argv)
-{
-    (void) this_value;
-    DomBridge *bridge = JS_GetContextOpaque(context);
-    uint32_t maximum_bytes = 0;
-    uint32_t maximum_nodes = 0;
-    if (bridge == NULL || argc < 3) return JS_NULL;
-    /* Coercion may run author code. Resolve the native node only after every
-       coercion so a hostile valueOf() cannot detach a previously resolved
-       pointer underneath this bootstrap helper. */
-    if (JS_ToUint32(context, &maximum_bytes, argv[1]) < 0
-        || JS_ToUint32(context, &maximum_nodes, argv[2]) < 0) {
-        return JS_EXCEPTION;
-    }
-    lxb_dom_node_t *node = js_rt_bridge_node_arg(
-        context, bridge, argv[0]);
-    if (node == NULL) return JS_NULL;
-    if (maximum_bytes > DOM_TEXT_PREFIX_BYTE_LIMIT) {
-        maximum_bytes = DOM_TEXT_PREFIX_BYTE_LIMIT;
-    }
-    if (maximum_nodes > DOM_TEXT_PREFIX_NODE_LIMIT) {
-        maximum_nodes = DOM_TEXT_PREFIX_NODE_LIMIT;
-    }
-    if (maximum_bytes == 0 || maximum_nodes == 0) {
-        return bridge_text_prefix_result(
-            context, JS_NewString(context, ""), 0, 0);
-    }
-
-    size_t required = 0;
-    uint32_t visited = 0;
-    DomDocumentOrderTraversal traversal = {
-        .next = node, .boundary = node
-    };
-    for (lxb_dom_node_t *at = dom_document_order_next(&traversal);
-         at != NULL && visited < maximum_nodes && required < maximum_bytes;
-         at = dom_document_order_next(&traversal)) {
-        visited++;
-        size_t text_length = 0;
-        const unsigned char *text = (const unsigned char *)
-            document_text_data(at, &text_length);
-        if (text == NULL || text_length == 0) continue;
-        size_t take = bridge_utf8_prefix_length(
-            text, text_length, maximum_bytes - required);
-        if (take == 0) break;
-        required += take;
-        if (take < text_length) break;
-    }
-    if (required == 0) {
-        return bridge_text_prefix_result(
-            context, JS_NewString(context, ""), visited, 0);
-    }
-    const uint32_t consumed_nodes = visited;
-
-    unsigned char *prefix = budget_malloc(bridge->budget, required);
-    if (prefix == NULL) return JS_NULL;
-    size_t used = 0;
-    visited = 0;
-    traversal = (DomDocumentOrderTraversal) {
-        .next = node, .boundary = node
-    };
-    for (lxb_dom_node_t *at = dom_document_order_next(&traversal);
-         at != NULL && visited < maximum_nodes && used < required;
-         at = dom_document_order_next(&traversal)) {
-        visited++;
-        size_t text_length = 0;
-        const unsigned char *text = (const unsigned char *)
-            document_text_data(at, &text_length);
-        if (text == NULL || text_length == 0) continue;
-        size_t take = text_length;
-        if (take > required - used) take = required - used;
-        memcpy(prefix + used, text, take);
-        used += take;
-    }
-    JSValue value = JS_NewStringLen(
-        context, (const char *) prefix, used);
-    budget_free(bridge->budget, prefix);
-    return bridge_text_prefix_result(context, value, consumed_nodes,
-                                     (uint32_t) used);
-}
-
-JSValue js_dom_get_style_attribute_prefix(
-    JSContext *context, JSValueConst this_value,
-    int argc, JSValueConst *argv)
-{
-    (void) this_value;
-    DomBridge *bridge = JS_GetContextOpaque(context);
-    uint32_t maximum_bytes = 0;
-    if (bridge == NULL || argc < 2) return JS_NULL;
-    /* This coercion can execute author code, so resolve the handle last. */
-    if (JS_ToUint32(context, &maximum_bytes, argv[1]) < 0) {
-        return JS_EXCEPTION;
-    }
-    lxb_dom_node_t *node = js_rt_bridge_node_arg(
-        context, bridge, argv[0]);
-    if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT) {
-        return JS_NULL;
-    }
-    if (maximum_bytes > DOM_TEXT_PREFIX_BYTE_LIMIT) {
-        maximum_bytes = DOM_TEXT_PREFIX_BYTE_LIMIT;
-    }
-    size_t value_length = 0;
-    const unsigned char *value = (const unsigned char *)
-        document_attribute(node, "style", &value_length);
-    if (value == NULL) return JS_NULL;
-    size_t take = bridge_utf8_prefix_length(
-        value, value_length, maximum_bytes);
-    return JS_NewStringLen(context, (const char *) value, take);
-}
-
 JS_RT_GUARDED_NATIVE(, js_dom_get_attribute)(JSContext *context,
                              JSValueConst this_value,
                              int argc, JSValueConst *argv)
@@ -3642,18 +3536,21 @@ JS_RT_GUARDED_NATIVE(, js_dom_get_attribute)(JSContext *context,
     if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT || argc < 2) {
         return JS_NULL;
     }
+    lxb_dom_element_t *element = lxb_dom_interface_element(node);
+    if (element->first_attr == NULL) return JS_NULL;
     size_t name_length = 0;
     const char *name = JS_ToCStringLen(context, &name_length, argv[1]);
     if (name == NULL) return JS_EXCEPTION;
     size_t value_length = 0;
-    lxb_dom_element_t *element = lxb_dom_interface_element(node);
     const lxb_char_t *value = NULL;
     bool present = false;
     if (node->ns == LXB_NS_HTML) {
-        value = lxb_dom_element_get_attribute(
-            element, (const lxb_char_t *) name, name_length, &value_length);
-        present = value != NULL || lxb_dom_element_has_attribute(
+        lxb_dom_attr_t *attr = lxb_dom_element_attr_by_name(
             element, (const lxb_char_t *) name, name_length);
+        if (attr != NULL) {
+            present = true;
+            value = lxb_dom_attr_value(attr, &value_length);
+        }
     } else {
         /* Lexbor's local-name lookup folds case even for foreign elements.
            Preserve their qualified spelling without allocating Attr wrappers. */

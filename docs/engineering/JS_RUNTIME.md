@@ -84,10 +84,35 @@ URL. Redirects change the URL used by the child, not the source the parent
 already requested. A failed request also counts as an attempt: changing
 an error label must not trigger the same request on the next DOM scan.
 Assigning `src` again, even to the same value, permits a new load. Removing
-the element or switching to local content clears the old attempt. A frame
-blocked only by the four-slot limit can retry when a slot becomes free.
-Discovery reconsiders one such frame per turn, even if the parent has
-not changed since the slot opened.
+the element clears the old attempt. Any HTTP answer with a document, error
+pages included, loads the frame and sends `load`.
+
+Page memory decides how many frames run. The first four start unasked. A
+further one must find `NAVIGATION_FRAME_ADMISSION_BYTES` free for itself and
+for each frame still on its way, and `NAVIGATION_FRAME_LIMIT` stops a runaway
+page. Frames near the visible part of the page go first. One that finds no
+room waits without an event, and discovery reconsiders one per turn, even if
+the parent has not changed.
+
+A document the page makes itself loads through the same owner, without a
+request: `srcdoc` and `data:` text from the attributes, and what script
+gives: a `blob:`, a document written with `document.open()`, `write()` and
+`close()`, or changes to the parent's copy of the frame's document. Script
+queues these (`__tilefinchNavigateFrame`, a `ScriptFrameNavigation` per
+frame, the last one winning), and frame discovery takes them. One commits per
+turn. The same queue carries links and forms, POST included, whose target
+names a frame, and a child's own navigation: its realm keeps that under
+`SCRIPT_FRAME_SELF`, and the owner hands it to the element that holds the
+frame. Frame navigations add no history entry. The parent's view of a frame's
+`location` (assign, replace, reload, its parts) uses the queue too; of a frame
+of another origin it can only set the address, not read it. A document from memory gets a
+realm only if something in it can run. The blank
+document stays the parent's copy alone until something is put into it. The
+parent keeps its own copy of a document it made, for `contentDocument`; the
+two are not joined afterwards, so what the frame's scripts change is not seen
+through `contentDocument`, and the copy of a document with scripts is not
+sent again when the parent changes it. A realm without an owning page
+(`frames_owned` false) keeps the copy only.
 
 Frame retirement distinguishes the document from its script runtime:
 
@@ -171,7 +196,7 @@ performance-observer delivery, worker and `MessagePort` messages) share the
 bounded queue and quota but never enter the timer algorithm, so a page's
 timer chain can neither delay browser bookkeeping nor be reset by it.
 IndexedDB keeps its steps in a FIFO of its own, each still its own task,
-and holds one timer from a slot reserved above the page's 128, so neither
+and holds one reserved timer, which a full table never refuses, so neither
 the number of requests in flight nor a page that fills the table refuses a
 request. When neither that timer nor a checkpoint continuation can be
 armed, the queued steps run at once, in order, and a new request is
@@ -179,7 +204,7 @@ refused with `QuotaExceededError`, so no accepted request waits for a turn
 that never comes.
 
 The dynamic script queue is separate from timers. It allocates records in
-blocks of eight as needed, up to 64 per realm. A script can enqueue another
+blocks of eight as needed, up to 1,024 per realm. A script can enqueue another
 script while it runs, so growing the queue must not move a live record.
 
 Each runtime advance moves the timer and animation-frame clock by the real
@@ -204,7 +229,7 @@ Viewport and element scrolling coalesce `scrollend` after a quiet interval.
 Pages without listeners need no extra viewport timer. The document's event
 bubbles; the corresponding visual viewport has its own event. If ordinary
 timers fill the wheel, navigation keeps up to 64 refused traversal requests
-in order and scrolling retains the latest deadline per target (up to 128
+in order and scrolling retains the latest deadline per target (up to 256
 targets). Freeing capacity schedules work; it never runs page callbacks
 inside a timer cancellation. Neither uses the reserved browser timers.
 
@@ -255,6 +280,13 @@ boundaries and measures partial runs with the layout face. It returns at
 most 256 rectangles from a walk of at most 512 nodes. This does not invent
 rectangles for transformed or generated text without a source mapping.
 
+Markup, rule text and selectors a script hands over are bounded by page
+memory. One `innerHTML` write or `DOMParser` call, and one constructed or
+edited style sheet, always takes 256 KiB, and up to 1 MiB while the page has
+room for what it makes. A selector list for `querySelector()`, `matches()`
+or `closest()` takes 64 KiB. Past a bound the old content stays, the rules
+that do not fit are left out, and a query finds nothing.
+
 `OffscreenCanvas` provides main-realm 2D drawing using a detached canvas,
 the existing canvas and bitmap quotas, origin checks, and PNG encoder.
 It supports drawing to another canvas, bitmap snapshots, and PNG export,
@@ -304,10 +336,13 @@ all trusted. `src/bootstrap/scheduler.js` builds these sequences;
   `compositionend`, `input`, `keyup`. Done with the text unchanged fires
   nothing.
 - **Desktop lab text** is a plain commit (keydown 229, `textInput`, cancelable
-  `beforeinput` `insertText`, `input`, keyup), and Backspace is its own key
-  (keyCode 8, `deleteContentBackward`; its keydown can cancel the deletion).
+  `beforeinput` `insertText`, `input`, keyup). Backspace is its own key
+  (keyCode 8, `deleteContentBackward`), and an SDK host also sends Delete
+  (`deleteContentForward`); the keydown of either can cancel the deletion.
 
-Each edit leaves the caret after the text and fires a trusted
+Typed text and deletions act on the field's selection, the one scripts read
+and set, or at its caret; the keyboard session's Done replaces the whole value.
+Each edit leaves the caret after the new text and fires a trusted
 `selectionchange`, bubbling from an `input` or `textarea` and at the document
 for contenteditable.
 
@@ -341,7 +376,11 @@ their own. A Blob (or `slice()`) larger than the heap the realm can obtain
 catch rather than an allocation refusal for the
 [memory stop rule](SCRIPT_MEMORY.md#exhaustion) to judge. A blob: URL holds
 its Blob, not a copy, until it is revoked or its realm is retired, so URLs a
-page never revokes go with its document. Reading one (`fetch`, XHR,
+page never revokes go with its document. A picture at a
+blob: address (`img`, a CSS image) reads the live Blob when its load starts and
+follows `img-src blob:`; the realm then holds the bytes for as long as an image
+still shows that address, because a page revokes it once the picture has
+loaded and the image table may have to decode it again. Reading one (`fetch`, XHR,
 `FileReader`) copies into the same heap, and storage keeps its own quotas.
 `text()` decodes in streamed 512 KiB pieces, so it reads any Blob the heap
 holds. A blob: iframe document or Worker source is decoded in one
@@ -392,8 +431,8 @@ a task, so a long operation leaves input and the page's other tasks their
 turns, and stops when the page's realm goes. Eight milliseconds is half of
 the 16 ms a turn's tasks may take before input and presentation get theirs.
 An operation belongs to the scope whose `SubtleCrypto` started it: the
-page, a frame or a worker. One task runs one slice, from a timer slot
-reserved above the page's 128 (`scheduler.js`, through the private share
+page, a frame or a worker. One task runs one slice, from a reserved timer that
+a full table never refuses (`scheduler.js`, through the private share
 below Interface snapshot, so a page cannot take one), so a page that fills the
 task table neither stalls an operation nor makes it finish in one task.
 The scopes with pending work take those tasks in turn, and each scope's
@@ -854,7 +893,7 @@ Bootstrap state that refers back to its owner still lives in a private field
 on the owner where the owner is a bootstrap class: Event and its subclasses
 (the target and path, an ErrorEvent's error, a MessageEvent's data, a
 PopStateEvent's state), Attr and NamedNodeMap caches, generic EventTarget
-listener tables, IDBRequest, a KeyframeEffect's clock and an `Intl` polyfill
+listener tables, IDBRequest, an Animation and its effect and an `Intl` polyfill
 formatter's bound `format`. A field costs one property slot and is freed by
 ordinary cycle collection as soon as the group is unreachable, where an
 entry costs a map record and a weak reference and its key's structure is
@@ -903,7 +942,8 @@ clean `RangeError` a full table reports.
 
 ## Computed-style retention
 
-Values are serialized from `ComputedStyle` fields, never from authored text,
+The native reader serializes values from `ComputedStyle` fields, never from
+authored text,
 so `inherit`, `var()`, relative units, and `!important` are settled first;
 geometry properties are used values against the real containing block, and
 where the cascade keeps less than CSS allows, the serialization is exact for

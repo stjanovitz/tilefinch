@@ -136,7 +136,7 @@ static int test_youtube_repeated_journey_ownership(void)
         CHECK(budget->current == 0 && budget->external_reserved == 0);
         browser_engine_destroy(engine);
     }
-    remove_youtube_records_replay(directory, 4);
+    remove_records_replay(directory, 4);
     free(search); free(watch); free(next);
     return 0;
 }

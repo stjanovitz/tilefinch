@@ -1,6 +1,7 @@
 #include "tilefinch/url.h"
 
 #include "tilefinch/public_suffix.h"
+#include "web_url.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -416,117 +417,17 @@ bool tilefinch_url_origin(const char *value, char *output, size_t output_size)
     return url_origin_from_parsed(value, &url, output, output_size);
 }
 
-typedef struct {
-    const char *value;
-    size_t length;
-} PathSegment;
-
-static bool percent_dot(const char *value, size_t length)
-{
-    return length == 3 && value[0] == '%' && value[1] == '2'
-        && (value[2] == 'e' || value[2] == 'E');
-}
-
-static bool single_dot_segment(const char *value, size_t length)
-{
-    return (length == 1 && value[0] == '.') || percent_dot(value, length);
-}
-
-static bool double_dot_segment(const char *value, size_t length)
-{
-    return (length == 2 && value[0] == '.' && value[1] == '.')
-        || (length == 4
-            && ((value[0] == '.' && percent_dot(value + 1, 3))
-                || (percent_dot(value, 3) && value[3] == '.')))
-        || (length == 6 && percent_dot(value, 3)
-            && percent_dot(value + 3, 3));
-}
-
-static bool append_normalized_path(char *output, size_t output_size,
-                                   size_t *used, const char *path,
-                                   size_t length)
-{
-    /* HTTP(S) URLs always have an absolute path. Keep empty path segments:
-       servers can distinguish /a//b from /a/b, so collapsing them would merge
-       cache and request identities. Only special-URL dot segments fold. */
-    PathSegment segments[256];
-    size_t segment_count = 0;
-    if (length == 0) {
-        return append_bytes(output, output_size, used, "/", 1, false);
-    }
-    if (path[0] != '/' && path[0] != '\\') return false;
-    size_t cursor = 1;
-    while (cursor <= length) {
-        size_t start = cursor;
-        while (cursor < length && path[cursor] != '/' && path[cursor] != '\\')
-            cursor++;
-        size_t part_length = cursor - start;
-        bool last = cursor == length;
-        if (single_dot_segment(path + start, part_length)) {
-            if (last) {
-                if (segment_count >= sizeof(segments) / sizeof(segments[0]))
-                    return false;
-                segments[segment_count++] = (PathSegment) {path + cursor, 0};
-            }
-        } else if (double_dot_segment(path + start, part_length)) {
-            if (segment_count != 0) segment_count--;
-            if (last) {
-                if (segment_count >= sizeof(segments) / sizeof(segments[0]))
-                    return false;
-                segments[segment_count++] = (PathSegment) {path + cursor, 0};
-            }
-        } else {
-            if (segment_count >= sizeof(segments) / sizeof(segments[0]))
-                return false;
-            segments[segment_count++] = (PathSegment) {
-                path + start, part_length
-            };
-        }
-        if (last) break;
-        cursor++;
-    }
-    if (!append_bytes(output, output_size, used, "/", 1, false)) return false;
-    for (size_t i = 0; i < segment_count; i++) {
-        if (i != 0
-            && !append_bytes(output, output_size, used, "/", 1, false)) {
-            return false;
-        }
-        if (!append_bytes(output, output_size, used, segments[i].value,
-                          segments[i].length, false)) return false;
-    }
-    return true;
-}
-
 /* `limit`: the input's bound, terminator included. */
 static bool url_normalize_limited(const char *value, char *output,
                                   size_t output_size, size_t limit)
 {
     TilefinchUrl url;
-    char origin[TILEFINCH_ORIGIN_SERIALIZED_LIMIT];
-    /* One parse serves both the origin and the path/query/fragment. */
-    if (output == NULL || output_size == 0 || !tilefinch_url_parse_long(value, &url)
-        || url.length >= limit
-        || !url_origin_from_parsed(value, &url, origin, sizeof(origin)))
-        return false;
-    size_t used = 0;
+    WebUrlText text = {.data = output, .capacity = output_size};
+    WebUrlParts parts;
+    if (output == NULL || output_size == 0
+        || !url_parse_limited(value, &url, limit)) return false;
     output[0] = '\0';
-    if (!append_bytes(output, output_size, &used, origin, strlen(origin), false)
-        || !append_normalized_path(output, output_size, &used,
-                                   value + url.path_offset,
-                                   url.path_length)) return false;
-    if (url.has_query) {
-        if (!append_bytes(output, output_size, &used, "?", 1, false)
-            || !append_bytes(output, output_size, &used,
-                             value + url.query_offset, url.query_length,
-                             false)) return false;
-    }
-    if (url.has_fragment) {
-        if (!append_bytes(output, output_size, &used, "#", 1, false)
-            || !append_bytes(output, output_size, &used,
-                             value + url.fragment_offset,
-                             url.fragment_length, false)) return false;
-    }
-    return true;
+    return web_url_parse(&text, value, url.length, NULL, NULL, &parts);
 }
 
 bool tilefinch_url_normalize(const char *value, char *output,
@@ -562,113 +463,52 @@ bool tilefinch_url_request_key_long(const char *value, char *output,
     return true;
 }
 
-static bool looks_absolute(const char *reference)
+/* Whether the reference names a scheme these URLs cannot have. A data:
+   address may be megabytes, so it is told apart by its first bytes. */
+static bool other_scheme(const char *reference)
 {
-    if (reference == NULL || !isalpha((unsigned char) reference[0]))
-        return false;
-    for (size_t i = 1; reference[i] != '\0'; i++) {
-        unsigned char byte = (unsigned char) reference[i];
-        if (byte == ':') return true;
-        if (!scheme_character(byte, false)) return false;
-    }
-    return false;
+    while (*reference != '\0' && (unsigned char) *reference <= 0x20u)
+        reference++;
+    if (!scheme_character((unsigned char) *reference, true)) return false;
+    size_t length = 1;
+    while (scheme_character((unsigned char) reference[length], false))
+        length++;
+    return reference[length] == ':'
+        && !(length == 4 && ascii_equal_ci(reference, "http", 4))
+        && !(length == 5 && ascii_equal_ci(reference, "https", 5));
 }
 
-/* `assembled` bounds the base, the reference and the result alike (its size
-   is the caller's address limit). */
+/* `scratch` holds the base; its size is the caller's address limit, for the
+   base and the result alike. The result must pass the strict parser: what
+   the URL Standard allows and Tilefinch does not (another scheme,
+   credentials, port 0) is refused here. */
 static bool url_resolve_with(const char *base, const char *reference,
                              char *output, size_t output_size,
-                             char *assembled, size_t assembled_size)
+                             char *scratch, size_t scratch_size)
 {
-    if (reference == NULL || output == NULL || output_size == 0) return false;
-    /* An absolute reference ignores the base entirely (URL Standard), so an
-       opaque base such as blob: or about:blank, which cannot be a base, must
-       not reject it. Only relative references need a parsable base. */
-    if (looks_absolute(reference))
-        return url_normalize_limited(reference, output, output_size,
-                                     assembled_size);
-    TilefinchUrl base_url;
-    if (base == NULL || !tilefinch_url_parse_long(base, &base_url)
-        || base_url.length >= assembled_size) return false;
-    if (reference[0] == '\0') {
-        /* A relative URL with an empty input inherits path and query, but not
-           the base fragment. Keeping the fragment here would make href=""
-           resolve differently from the URL Standard and could preserve a
-           stale in-page target across a real navigation. */
-        size_t base_without_fragment = base_url.has_fragment
-            ? base_url.fragment_offset - 1 : base_url.length;
-        if (base_without_fragment >= assembled_size) return false;
-        memcpy(assembled, base, base_without_fragment);
-        assembled[base_without_fragment] = '\0';
-        return url_normalize_limited(assembled, output, output_size,
-                                     assembled_size);
-    }
-    size_t used = 0;
-    assembled[0] = '\0';
-    if (reference[0] == '/' && reference[1] == '/') {
-        const char *scheme = base_url.scheme == TILEFINCH_URL_SCHEME_HTTPS
-                             ? "https:" : "http:";
-        if (!append_bytes(assembled, assembled_size, &used,
-                          scheme, strlen(scheme), false)
-            || !append_bytes(assembled, assembled_size, &used,
-                             reference, strlen(reference), false)) return false;
-        return url_normalize_limited(assembled, output, output_size,
-                                     assembled_size);
-    }
-    size_t base_without_fragment = base_url.has_fragment
-        ? base_url.fragment_offset - 1 : base_url.length;
-    if (reference[0] == '#') {
-        if (!append_bytes(assembled, assembled_size, &used, base,
-                          base_without_fragment, false)
-            || !append_bytes(assembled, assembled_size, &used, reference,
-                             strlen(reference), false)) return false;
-        return url_normalize_limited(assembled, output, output_size,
-                                     assembled_size);
-    }
-    size_t base_without_query = base_url.has_query
-        ? base_url.query_offset - 1 : base_without_fragment;
-    if (reference[0] == '?') {
-        if (!append_bytes(assembled, assembled_size, &used, base,
-                          base_without_query, false)
-            || !append_bytes(assembled, assembled_size, &used, reference,
-                             strlen(reference), false)) return false;
-        return url_normalize_limited(assembled, output, output_size,
-                                     assembled_size);
-    }
-    char origin[TILEFINCH_ORIGIN_SERIALIZED_LIMIT];
-    if (!tilefinch_url_origin(base, origin, sizeof(origin))
-        || !append_bytes(assembled, assembled_size, &used, origin,
-                         strlen(origin), false)) return false;
-    if (reference[0] == '/' || reference[0] == '\\') {
-        if (!append_bytes(assembled, assembled_size, &used, reference,
-                          strlen(reference), false)) return false;
-    } else {
-        size_t directory_length = base_url.path_length;
-        while (directory_length != 0
-               && base[base_url.path_offset + directory_length - 1] != '/'
-               && base[base_url.path_offset + directory_length - 1] != '\\') {
-            directory_length--;
-        }
-        if (directory_length == 0
-            && !append_bytes(assembled, assembled_size, &used,
-                             "/", 1, false)) return false;
-        if (directory_length != 0
-            && !append_bytes(assembled, assembled_size, &used,
-                             base + base_url.path_offset,
-                             directory_length, false)) return false;
-        if (!append_bytes(assembled, assembled_size, &used, reference,
-                          strlen(reference), false)) return false;
-    }
-    return url_normalize_limited(assembled, output, output_size,
-                                 assembled_size);
+    if (reference == NULL || output == NULL || output_size == 0
+        || other_scheme(reference)) return false;
+    WebUrlText against = {.data = scratch, .capacity = scratch_size},
+        text = {.data = output, .capacity = output_size};
+    WebUrlParts base_parts, parts;
+    TilefinchUrl url;
+    output[0] = '\0';
+    /* An absolute reference needs no base, so a base that cannot be parsed
+       does not refuse it. */
+    bool based = base != NULL
+        && web_url_parse(&against, base, strlen(base), NULL, NULL,
+                         &base_parts);
+    return web_url_parse(&text, reference, strlen(reference),
+                         based ? scratch : NULL, &base_parts, &parts)
+        && url_parse_limited(output, &url, scratch_size);
 }
 
 bool tilefinch_url_resolve(const char *base, const char *reference,
                         char *output, size_t output_size)
 {
-    char assembled[TILEFINCH_URL_SERIALIZED_LIMIT];
-    return url_resolve_with(base, reference, output, output_size, assembled,
-                            sizeof(assembled));
+    char scratch[TILEFINCH_URL_SERIALIZED_LIMIT];
+    return url_resolve_with(base, reference, output, output_size, scratch,
+                            sizeof(scratch));
 }
 
 #if defined(__GNUC__)
@@ -677,9 +517,9 @@ __attribute__((noinline))
 bool tilefinch_url_resolve_long(const char *base, const char *reference,
                                 char *output, size_t output_size)
 {
-    char assembled[TILEFINCH_URL_LONG_LIMIT];
-    return url_resolve_with(base, reference, output, output_size, assembled,
-                            sizeof(assembled));
+    char scratch[TILEFINCH_URL_LONG_LIMIT];
+    return url_resolve_with(base, reference, output, output_size, scratch,
+                            sizeof(scratch));
 }
 
 bool tilefinch_url_site_key(const char *value, char *output, size_t output_size)
@@ -730,6 +570,13 @@ uint8_t tilefinch_referrer_policy_code(const char *value, size_t length,
                       : memcmp(value, name, length) == 0) return code;
     }
     return TILEFINCH_REFERRER_POLICY_UNKNOWN;
+}
+
+bool tilefinch_referrer_policy_valid(const char *policy)
+{
+    return policy != NULL
+        && tilefinch_referrer_policy_code(policy, strlen(policy), false)
+               != TILEFINCH_REFERRER_POLICY_UNKNOWN;
 }
 
 bool tilefinch_host_within(const char *host, size_t host_length,

@@ -609,15 +609,17 @@ static bool add_rule(Stylesheet *sheet, StyleRule rule)
     }
     sheet->rules[sheet->count++] = rule;
     sheet->focus_rule_index_ready = false;
+    sheet->pointer_rule_index_ready = false;
     return true;
 }
 
-#define STYLE_REVERT_RULE_MASK_LIMIT 64u
+/* Against runaway pages; memory refuses first. */
+#define STYLE_REVERT_RULE_MASK_LIMIT 16384u
 
 static bool add_revert_rule_mask(Stylesheet *sheet, unsigned order,
-                                 uint64_t mask, uint64_t mask_high)
+                                 const StyleRevertRuleMask *mask)
 {
-    if (mask == 0 && mask_high == 0) return true;
+    if (mask->mask == 0 && mask->mask_high == 0) return true;
     if (sheet == NULL || sheet->budget == NULL
         || sheet->revert_rule_mask_count >= STYLE_REVERT_RULE_MASK_LIMIT) {
         return false;
@@ -635,24 +637,22 @@ static bool add_revert_rule_mask(Stylesheet *sheet, unsigned order,
         sheet->revert_rule_masks = masks;
         sheet->revert_rule_mask_capacity = capacity;
     }
-    sheet->revert_rule_masks[sheet->revert_rule_mask_count++] =
-        (StyleRevertRuleMask) {
-            .mask = mask,
-            .mask_high = mask_high,
-            .order = order
-        };
+    if (mask->layer_lanes != 0 && sheet->layer_base == NULL
+        && (sheet->layer_base = budget_calloc(
+                sheet->budget, 1, sizeof(*sheet->layer_base))) == NULL)
+        return false;
+    StyleRevertRuleMask *added =
+        &sheet->revert_rule_masks[sheet->revert_rule_mask_count++];
+    *added = *mask;
+    added->order = order;
     return true;
 }
 
-void stylesheet_rule_revert_mask(const Stylesheet *sheet,
-                                 const StyleRule *rule,
-                                 uint64_t *mask, uint64_t *mask_high)
+const StyleRevertRuleMask *stylesheet_rule_revert_entry(
+    const Stylesheet *sheet, const StyleRule *rule)
 {
-    if (mask != NULL) *mask = 0;
-    if (mask_high != NULL) *mask_high = 0;
-    if (sheet == NULL || rule == NULL || sheet->revert_rule_masks == NULL) {
-        return;
-    }
+    if (sheet == NULL || rule == NULL || sheet->revert_rule_masks == NULL)
+        return NULL;
     size_t low = 0;
     size_t high = sheet->revert_rule_mask_count;
     while (low < high) {
@@ -662,14 +662,19 @@ void stylesheet_rule_revert_mask(const Stylesheet *sheet,
         if (candidate->order < rule->order) low = middle + 1u;
         else high = middle;
     }
-    if (low >= sheet->revert_rule_mask_count
-        || sheet->revert_rule_masks[low].order != rule->order) {
-        return;
-    }
-    if (mask != NULL) *mask = sheet->revert_rule_masks[low].mask;
-    if (mask_high != NULL) {
-        *mask_high = sheet->revert_rule_masks[low].mask_high;
-    }
+    return low >= sheet->revert_rule_mask_count
+            || sheet->revert_rule_masks[low].order != rule->order
+        ? NULL : &sheet->revert_rule_masks[low];
+}
+
+void stylesheet_rule_revert_mask(const Stylesheet *sheet,
+                                 const StyleRule *rule,
+                                 uint64_t *mask, uint64_t *mask_high)
+{
+    const StyleRevertRuleMask *entry =
+        stylesheet_rule_revert_entry(sheet, rule);
+    *mask = entry == NULL ? 0 : entry->mask;
+    *mask_high = entry == NULL ? 0 : entry->mask_high;
 }
 
 bool style_selector_reads_focus(const char *selector)
@@ -708,26 +713,47 @@ bool stylesheet_prepare_focus_rule_index(Stylesheet *sheet)
         sheet->focus_rule_indices = NULL;
         sheet->focus_rule_count = 0;
         sheet->focus_shadow_rule_count = 0;
-        sheet->focus_rule_index_ready = true;
-        return true;
-    }
-    uint32_t *indices = budget_realloc(
-        sheet->budget, sheet->focus_rule_indices, count * sizeof(*indices));
-    if (indices == NULL) return false;
-    sheet->focus_rule_indices = indices;
-    size_t shadow_at = 0;
-    size_t tail_at = count;
-    for (size_t i = 0; i < sheet->count; i++) {
-        const StyleRule *rule = &sheet->rules[i];
-        if (!style_selector_reads_focus(rule->selector)) continue;
-        if (focus_rule_may_box_shadow(sheet, rule)) {
-            sheet->focus_rule_indices[shadow_at++] = (uint32_t) i;
-        } else {
-            sheet->focus_rule_indices[--tail_at] = (uint32_t) i;
+    } else {
+        uint32_t *indices = budget_realloc(
+            sheet->budget, sheet->focus_rule_indices, count * sizeof(*indices));
+        if (indices == NULL) return false;
+        sheet->focus_rule_indices = indices;
+        size_t shadow_at = 0;
+        size_t tail_at = count;
+        for (size_t i = 0; i < sheet->count; i++) {
+            const StyleRule *rule = &sheet->rules[i];
+            if (!style_selector_reads_focus(rule->selector)) continue;
+            if (focus_rule_may_box_shadow(sheet, rule)) {
+                sheet->focus_rule_indices[shadow_at++] = (uint32_t) i;
+            } else {
+                sheet->focus_rule_indices[--tail_at] = (uint32_t) i;
+            }
         }
+        sheet->focus_rule_count = count;
+        sheet->focus_shadow_rule_count = shadow_at;
     }
-    sheet->focus_rule_count = count;
-    sheet->focus_shadow_rule_count = shadow_at;
+    size_t custom_count = 0;
+    for (size_t i = 0; i < sheet->custom_rule_count; i++) {
+        if (style_selector_reads_focus(sheet->custom_rules[i].selector))
+            custom_count++;
+    }
+    if (custom_count == 0) {
+        budget_free(sheet->budget, sheet->focus_custom_rule_indices);
+        sheet->focus_custom_rule_indices = NULL;
+        sheet->focus_custom_rule_count = 0;
+    } else {
+        uint32_t *custom_indices = budget_realloc(
+            sheet->budget, sheet->focus_custom_rule_indices,
+            custom_count * sizeof(*custom_indices));
+        if (custom_indices == NULL) return false;
+        sheet->focus_custom_rule_indices = custom_indices;
+        size_t write = 0;
+        for (size_t i = 0; i < sheet->custom_rule_count; i++) {
+            if (style_selector_reads_focus(sheet->custom_rules[i].selector))
+                sheet->focus_custom_rule_indices[write++] = (uint32_t) i;
+        }
+        sheet->focus_custom_rule_count = custom_count;
+    }
     sheet->focus_rule_index_ready = true;
     return true;
 }
@@ -803,6 +829,28 @@ bool stylesheet_prepare_has_rule_index(Stylesheet *sheet)
     return true;
 }
 
+/* A rule that names :hover or :active and shows or hides something. */
+static bool pointer_rule_selector(Stylesheet *sheet, size_t index)
+{
+    const StyleRule *rule = &sheet->rules[index];
+    const StyleDeclaration *declaration =
+        stylesheet_rule_declaration(sheet, rule);
+    return rule->selector != NULL && declaration != NULL
+        && (declaration->values_flags & STYLE_DECLARATION_VALUES_SHOWS) != 0
+        && (style_selector_state_pseudos(rule->selector, rule->selector_length)
+            & STYLE_SELECTOR_POINTER) != 0;
+}
+
+bool stylesheet_prepare_pointer_rule_index(Stylesheet *sheet)
+{
+    if (!sheet->pointer_rule_index_ready)
+        sheet->pointer_rule_index_ready = sheet->count <= UINT32_MAX
+            && has_rule_index_fill(sheet->budget, &sheet->pointer_rule_indices,
+                                   &sheet->pointer_rule_count, sheet->count,
+                                   pointer_rule_selector, sheet);
+    return sheet->pointer_rule_index_ready;
+}
+
 /* Stores one retained declaration as it is given (add_custom_rule is the
    way in for a declaration as it was written). */
 static bool add_retained_rule(Stylesheet *sheet, const char *selector,
@@ -812,19 +860,18 @@ static bool add_retained_rule(Stylesheet *sheet, const char *selector,
                               unsigned order, bool important,
                               PseudoElement pseudo)
 {
-    /* Retained standard properties keep their own short value limit. */
-    bool custom_property = name_length > 2 && name[0] == '-'
-        && name[1] == '-';
-    if (selector_length >= STYLE_CUSTOM_SELECTOR_CAPACITY
+    if (selector_length >= STYLE_SELECTOR_CHUNK_MAX_BYTES
         || name_length >= STYLE_CUSTOM_NAME_CAPACITY
-        || (custom_property
-            ? !stylesheet_admit_custom_value(sheet, value_length)
-            : value_length >= style_retained_value_capacity(name, name_length)
-              || (value_length >= STYLE_RETAINED_VALUE_CAPACITY
-                  && !stylesheet_admit_custom_value(sheet, value_length)))) {
+        || !stylesheet_admit_custom_value(sheet, value_length)) {
         STYLE_DIAGNOSTIC_COUNT(sheet, diagnostic_custom_property_drops);
         return true;
     }
+    if (!sheet->has_container_relative_units
+        && (memchr(value, 'q', value_length) != NULL
+            || memchr(value, 'Q', value_length) != NULL)
+        && (style_value_relative_units(value, value_length)
+            & STYLE_UNITS_CONTAINER) != 0)
+        sheet->has_container_relative_units = true;
     if (sheet->custom_rule_count == sheet->custom_rule_capacity) {
         size_t capacity = sheet->custom_rule_capacity == 0
                           ? 16 : sheet->custom_rule_capacity * 2;
@@ -837,52 +884,32 @@ static bool add_retained_rule(Stylesheet *sheet, const char *selector,
     /* Deduplicate identical selector text across consecutive declarations in
        the same rule block so theme blocks share arena storage and pointer
        identity. */
-    const char *shared_selector = NULL;
+    const char *stored_selector = NULL;
     if (sheet->custom_rule_count != 0) {
         const StyleCustomRule *previous =
             &sheet->custom_rules[sheet->custom_rule_count - 1u];
         if (previous->selector != NULL
             && previous->selector_length == selector_length
             && memcmp(previous->selector, selector, selector_length) == 0) {
-            shared_selector = previous->selector;
+            stored_selector = previous->selector;
         }
     }
-    char *stored = NULL;
-    const char *stored_selector = NULL;
-    const char *stored_name = NULL;
-    const char *stored_value = NULL;
-    if (shared_selector != NULL) {
-        stored = stylesheet_reserve_text(
-            sheet, name_length + 1u + value_length);
-        if (stored == NULL) return false;
-        memcpy(stored, name, name_length);
-        stored[name_length] = '\0';
-        memcpy(stored + name_length + 1u, value, value_length);
-        stored[name_length + 1u + value_length] = '\0';
-        stored_selector = shared_selector;
-        stored_name = stored;
-        stored_value = stored + name_length + 1u;
-    } else {
-        /* One arena string holds "selector\0name\0value\0". */
-        stored = stylesheet_reserve_text(
-            sheet, selector_length + 1u + name_length + 1u + value_length);
-        if (stored == NULL) return false;
-        memcpy(stored, selector, selector_length);
-        stored[selector_length] = '\0';
-        memcpy(stored + selector_length + 1u, name, name_length);
-        stored[selector_length + 1u + name_length] = '\0';
-        memcpy(stored + selector_length + 1u + name_length + 1u, value,
-               value_length);
-        stored[selector_length + 1u + name_length + 1u + value_length] = '\0';
-        stored_selector = stored;
-        stored_name = stored + selector_length + 1u;
-        stored_value = stored_name + name_length + 1u;
-    }
+    if (stored_selector == NULL)
+        stored_selector = stylesheet_store_text(sheet, selector,
+                                                selector_length);
+    /* One arena string holds "name\0value\0". */
+    char *stored = stylesheet_reserve_text(
+        sheet, name_length + 1u + value_length);
+    if (stored_selector == NULL || stored == NULL) return false;
+    memcpy(stored, name, name_length);
+    stored[name_length] = '\0';
+    memcpy(stored + name_length + 1u, value, value_length);
+    stored[name_length + 1u + value_length] = '\0';
     StyleCustomRule *rule = &sheet->custom_rules[sheet->custom_rule_count++];
     memset(rule, 0, sizeof(*rule));
     rule->selector = stored_selector;
-    rule->name = stored_name;
-    rule->value = stored_value;
+    rule->name = stored;
+    rule->value = stored + name_length + 1u;
     rule->name_length = (uint8_t) name_length;
     rule->selector_length = (uint16_t) selector_length;
     rule->important = important;
@@ -894,6 +921,7 @@ static bool add_retained_rule(Stylesheet *sheet, const char *selector,
     rule->layer = sheet->current_layer;
     rule->specificity = specificity;
     rule->order = order;
+    sheet->focus_rule_index_ready = false;
     return true;
 }
 
@@ -933,57 +961,20 @@ static bool add_custom_rule(Stylesheet *sheet, const char *selector,
         STYLE_DIAGNOSTIC_COUNT(sheet, diagnostic_custom_property_drops);
         return true;
     }
-    char shortened[STYLE_CUSTOM_VALUE_CAPACITY];
-    if (value_length >= STYLE_IMAGE_SHORTEN_LENGTH && name_length > 2
-        && name[0] == '-' && name[1] == '-')
-        (void) style_shorten_image_urls(sheet, &value, &value_length,
-                                        shortened, sizeof(shortened));
-    return add_retained_rule(sheet, selector, selector_length, name,
-                             name_length, value, value_length, specificity,
-                             order, important, pseudo);
-}
-
-static bool selector_has_direct_never_match_pseudo(
-    const char *selector, size_t length)
-{
-    unsigned round = 0;
-    unsigned square = 0;
-    char quote = '\0';
-    for (size_t at = 0; at < length; at++) {
-        char value = selector[at];
-        if (quote != '\0') {
-            if (value == '\\' && at + 1u < length) at++;
-            else if (value == quote) quote = '\0';
-            continue;
-        }
-        if (square != 0 && (value == '\'' || value == '"')) {
-            quote = value;
-        } else if (value == '[') {
-            square++;
-        } else if (value == ']' && square != 0) {
-            square--;
-        } else if (square == 0 && value == '(') {
-            round++;
-        } else if (square == 0 && value == ')' && round != 0) {
-            round--;
-        } else if (square == 0 && round == 0 && value == ':'
-                   && at + 1u < length && selector[at + 1u] != ':') {
-            size_t name = at + 1u;
-            size_t end = skip_selector_identifier(selector, length, name);
-            size_t name_length = end - name;
-            if (span_case_equal(selector + name, name_length, "hover")
-                || span_case_equal(
-                    selector + name, name_length, "active")
-                || span_case_equal(
-                    selector + name, name_length, "visited")
-                || span_case_equal(
-                    selector + name, name_length, "lang")) {
-                return true;
-            }
-            if (end > at) at = end - 1u;
-        }
+    struct StyleLongValue *mark = sheet->long_values;
+    if (value_length >= STYLE_IMAGE_SHORTEN_LENGTH
+        && value_length < STYLE_CUSTOM_VALUE_CAPACITY && name_length > 2
+        && name[0] == '-' && name[1] == '-') {
+        char *shortened = style_long_value(sheet, value_length);
+        if (shortened != NULL)
+            (void) style_shorten_image_urls(sheet, &value, &value_length,
+                                            shortened, value_length);
     }
-    return false;
+    bool added = add_retained_rule(sheet, selector, selector_length, name,
+                                   name_length, value, value_length,
+                                   specificity, order, important, pseudo);
+    style_long_values_end(sheet, mark);
+    return added;
 }
 
 /* Retention and deferred analysis share ordinary CSS string/comment bounds. */
@@ -1010,20 +1001,53 @@ enum {
         sizeof(style_sparse_properties) / sizeof(style_sparse_properties[0])
 };
 
-/* First-letter mask derived directly from STYLE_SPARSE_PROPERTIES so
-   common non-sparse properties reject in one branch without scanning 54 rows. */
-#define STYLE_SPARSE_FIRST_CHAR_BIT(name, alias, modern, typography, \
-                                    presence, validator) \
-    | (UINT32_C(1) << (unsigned) (((unsigned char) (name)[0]) - (unsigned char) 'a'))
-static const uint32_t style_sparse_first_char_mask =
-    0u STYLE_SPARSE_PROPERTIES(STYLE_SPARSE_FIRST_CHAR_BIT);
-#undef STYLE_SPARSE_FIRST_CHAR_BIT
+/* Rule admission examines every declaration. Reject impossible lengths
+   before searching the table. Initials sharing the low three bits share
+   one mask, including upper and lower case. A hit still needs a full
+   comparison. Turn NULL aliases into empty strings for the initializer. */
+#define STYLE_NAME_LENGTH(bucket, name) \
+    (((name)[0] & 7u) == (bucket) ? UINT32_C(1) << (sizeof(name) - 1u) : 0u)
+#define STYLE_ALIAS_NAME(alias) _Generic((alias), char *: (alias), default: "")
+#define STYLE_SPARSE_LENGTHS(bucket, name, alias, ...) \
+    | STYLE_NAME_LENGTH(bucket, name) \
+    | STYLE_NAME_LENGTH(bucket, STYLE_ALIAS_NAME(alias))
+#define STYLE_LENGTHS_0(...) STYLE_SPARSE_LENGTHS(0u, __VA_ARGS__)
+#define STYLE_LENGTHS_1(...) STYLE_SPARSE_LENGTHS(1u, __VA_ARGS__)
+#define STYLE_LENGTHS_2(...) STYLE_SPARSE_LENGTHS(2u, __VA_ARGS__)
+#define STYLE_LENGTHS_3(...) STYLE_SPARSE_LENGTHS(3u, __VA_ARGS__)
+#define STYLE_LENGTHS_4(...) STYLE_SPARSE_LENGTHS(4u, __VA_ARGS__)
+#define STYLE_LENGTHS_5(...) STYLE_SPARSE_LENGTHS(5u, __VA_ARGS__)
+#define STYLE_LENGTHS_6(...) STYLE_SPARSE_LENGTHS(6u, __VA_ARGS__)
+#define STYLE_LENGTHS_7(...) STYLE_SPARSE_LENGTHS(7u, __VA_ARGS__)
+static const uint32_t style_sparse_lengths[8] = {
+    0u STYLE_SPARSE_PROPERTIES(STYLE_LENGTHS_0),
+    0u STYLE_SPARSE_PROPERTIES(STYLE_LENGTHS_1),
+    0u STYLE_SPARSE_PROPERTIES(STYLE_LENGTHS_2),
+    0u STYLE_SPARSE_PROPERTIES(STYLE_LENGTHS_3),
+    0u STYLE_SPARSE_PROPERTIES(STYLE_LENGTHS_4),
+    0u STYLE_SPARSE_PROPERTIES(STYLE_LENGTHS_5),
+    0u STYLE_SPARSE_PROPERTIES(STYLE_LENGTHS_6),
+    0u STYLE_SPARSE_PROPERTIES(STYLE_LENGTHS_7),
+};
+#undef STYLE_LENGTHS_0
+#undef STYLE_LENGTHS_1
+#undef STYLE_LENGTHS_2
+#undef STYLE_LENGTHS_3
+#undef STYLE_LENGTHS_4
+#undef STYLE_LENGTHS_5
+#undef STYLE_LENGTHS_6
+#undef STYLE_LENGTHS_7
+#undef STYLE_SPARSE_LENGTHS
+#undef STYLE_ALIAS_NAME
+#undef STYLE_NAME_LENGTH
 
 /* The STYLE_SPARSE_PROPERTIES row of a standard name or vendor alias, or
    -1. A name that starts with '-' is only ever an alias. */
 int style_sparse_property_index(const char *name, size_t name_length)
 {
-    if (name_length < 5u || name_length > 26u) return -1;
+    if (name_length < 4u || name_length > 29u) return -1;
+    if ((style_sparse_lengths[(unsigned char) name[0] & 7u]
+         & (UINT32_C(1) << name_length)) == 0) return -1;
     if (name[0] == '-') {
         if (name_length <= 8u) return -1;
         for (size_t i = 0; i < STYLE_SPARSE_PROPERTY_COUNT; i++) {
@@ -1033,13 +1057,7 @@ int style_sparse_property_index(const char *name, size_t name_length)
         }
         return -1;
     }
-    unsigned first = (unsigned) ((unsigned char) name[0] | 0x20u)
-        - (unsigned) 'a';
-    if (first >= 26u
-        || (style_sparse_first_char_mask & (UINT32_C(1) << first)) == 0) {
-        return -1;
-    }
-    unsigned char first_lower = (unsigned char) (first + (unsigned) 'a');
+    unsigned char first_lower = (unsigned char) name[0] | 0x20u;
     for (size_t i = 0; i < STYLE_SPARSE_PROPERTY_COUNT; i++) {
         const StyleSparseProperty *property = &style_sparse_properties[i];
         if (property->name_length == name_length
@@ -1106,6 +1124,9 @@ static void style_sparse_property_mark(Stylesheet *sheet, int index)
     case STYLE_SPARSE_PRESENCE_CURSOR:
         sheet->has_cursor_rules = true;
         break;
+    case STYLE_SPARSE_PRESENCE_ACCENT:
+        sheet->has_accent_rules = true;
+        break;
     case STYLE_SPARSE_PRESENCE_SCROLL:
         sheet->has_scroll_interaction_rules = true;
         break;
@@ -1120,30 +1141,11 @@ static void style_sparse_property_mark(Stylesheet *sheet, int index)
     }
 }
 
-/* Every bit the table can set: once a sheet has them all, a style
-   attribute cannot add anything. */
-#define STYLE_SPARSE_MODERN_BIT(name, alias, modern, typography, presence, \
-                                validator) | (modern)
-#define STYLE_SPARSE_TYPOGRAPHY_BIT(name, alias, modern, typography, \
-                                    presence, validator) | (typography)
-static const uint32_t style_sparse_modern_all =
-    0u STYLE_SPARSE_PROPERTIES(STYLE_SPARSE_MODERN_BIT);
-static const uint8_t style_sparse_typography_all = (uint8_t) (
-    0u STYLE_SPARSE_PROPERTIES(STYLE_SPARSE_TYPOGRAPHY_BIT));
-#undef STYLE_SPARSE_TYPOGRAPHY_BIT
-#undef STYLE_SPARSE_MODERN_BIT
-
-void style_sparse_note_inline(const Stylesheet *sheet, const char *text,
+bool style_sparse_note_inline(const Stylesheet *sheet, const char *text,
                               size_t length)
 {
-    if (sheet == NULL || text == NULL
-        || (sheet->has_multicolumn_rules && sheet->has_cursor_rules
-            && sheet->has_scroll_interaction_rules
-            && sheet->has_anchor_rules
-            && sheet->has_intrinsic_size_rules
-            && sheet->modern_property_mask == style_sparse_modern_all
-            && sheet->modern_typography_mask
-                   == style_sparse_typography_all)) return;
+    if (sheet == NULL || text == NULL) return false;
+    bool found_modern = false;
     for (size_t at = 0; at < length;) {
         size_t end;
         if (!declaration_span(text, length, &at, &end)) break;
@@ -1154,17 +1156,22 @@ void style_sparse_note_inline(const Stylesheet *sheet, const char *text,
             size_t name_length = colon - at;
             trim(&name, &name_length);
             int index = style_sparse_property_index(name, name_length);
-            if (index >= 0)
+            if (index >= 0) {
                 style_sparse_property_mark((Stylesheet *) sheet, index);
+                if (style_sparse_properties[index].modern != 0
+                    || style_sparse_properties[index].typography != 0)
+                    found_modern = true;
+            }
         }
         at = end + (end < length);
     }
+    return found_modern;
 }
 
 /* Properties layout itself reads off the sheet, so an equal ComputedStyle
    does not say they are unchanged: the multicolumn properties, the anchor
-   positioning ones and contain-intrinsic-size (clip-path moves no box, and
-   scrolling reads its own when it scrolls). */
+   positioning ones and contain-intrinsic-size (clip-path and accent-color
+   move no box, and scrolling reads its own when it scrolls). */
 bool style_layout_reads_property(const char *name, size_t length)
 {
     int index = style_sparse_property_index(name, length);
@@ -1192,12 +1199,6 @@ bool stylesheet_sets_layout_read_property(const Stylesheet *sheet,
 }
 
 static int transition_declaration_kind(const char *name, size_t length);
-static bool add_transition_rule(Stylesheet *sheet, const char *selector,
-                                size_t selector_length,
-                                StyleTransitionKind kind, const char *value,
-                                size_t value_length, unsigned specificity,
-                                unsigned order, bool important,
-                                PseudoElement pseudo);
 
 static bool collect_custom_rules(Stylesheet *sheet, const char *selector,
                                  size_t selector_length,
@@ -1205,11 +1206,6 @@ static bool collect_custom_rules(Stylesheet *sheet, const char *selector,
                                  unsigned specificity, unsigned order,
                                  PseudoElement pseudo)
 {
-    /* These interaction states and :lang() are currently unsatisfied by the
-       static matcher. Do not retain a second sparse copy of a rule that can
-       never win; functional uses such as :not(:hover) remain eligible. */
-    if (selector_has_direct_never_match_pseudo(
-            selector, selector_length)) return true;
     unsigned declaration_order = 0;
     for (size_t at = 0; at < length; declaration_order++) {
         size_t end;
@@ -1236,7 +1232,7 @@ static bool collect_custom_rules(Stylesheet *sheet, const char *selector,
             int transition_kind =
                 transition_declaration_kind(name, name_length);
             if (transition_kind >= 0
-                && !add_transition_rule(
+                && !stylesheet_add_motion_rule(
                        sheet, selector, selector_length,
                        (StyleTransitionKind) transition_kind, value,
                        value_length, specificity, packed_order, important,
@@ -1263,7 +1259,7 @@ static bool collect_custom_rules(Stylesheet *sheet, const char *selector,
             if (!retained) {
                 int sparse = style_sparse_property_index(name, name_length);
                 if (sparse >= 0 && style_sparse_declaration_valid(
-                                       sparse, value, value_length)) {
+                                       sheet, sparse, value, value_length)) {
                     retained = true;
                     stored_name = style_sparse_properties[sparse].name;
                     stored_name_length = strlen(stored_name);
@@ -1282,34 +1278,6 @@ static bool collect_custom_rules(Stylesheet *sheet, const char *selector,
         at = end + (end < length);
     }
     return true;
-}
-
-static bool value_has_font_math_function(const char *text, size_t length)
-{
-    static const char *const names[] = {"calc", "min", "max", "clamp"};
-    for (size_t at = 0; at < length; at++) {
-        if (at != 0) {
-            unsigned char previous = (unsigned char) text[at - 1];
-            if (isalnum(previous) || previous == '-' || previous == '_') {
-                continue;
-            }
-        }
-        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-            size_t name_length = strlen(names[i]);
-            if (at + name_length >= length
-                || text[at + name_length] != '(') continue;
-            bool equal = true;
-            for (size_t j = 0; j < name_length; j++) {
-                if (tolower((unsigned char) text[at + j])
-                    != (unsigned char) names[i][j]) {
-                    equal = false;
-                    break;
-                }
-            }
-            if (equal) return true;
-        }
-    }
-    return false;
 }
 
 typedef struct {
@@ -1409,7 +1377,7 @@ static void declarations_analyze_deferred_resolution(
                 }
                 if ((span_case_equal(name, name_length, "font-size")
                      || span_case_equal(name, name_length, "font"))
-                    && value_has_font_math_function(value, value_length)) {
+                    && memchr(value, '(', value_length) != NULL) {
                     prop_deferred = true;
                     analysis->deferred[slot] = true;
                     analysis->font_relative[slot] = true;
@@ -1423,14 +1391,16 @@ static void declarations_analyze_deferred_resolution(
                     analysis->non_font_relative[slot] = true;
                     analysis->dynamic[slot] = true;
                 }
-                for (size_t i = colon + 1; i + 4 <= end; i++) {
-                    if (text[i] == 'v'
-                        && memcmp(text + i, "var(", 4) == 0) {
-                        prop_deferred = true;
-                        analysis->deferred[slot] = true;
-                        analysis->dynamic[slot] = true;
-                        break;
-                    }
+                if (style_find_var(value, value_length)
+                    != value + value_length) {
+                    prop_deferred = true;
+                    analysis->deferred[slot] = true;
+                    analysis->dynamic[slot] = true;
+                }
+                if (style_value_uses_element_color(value, value_length)) {
+                    prop_deferred = true;
+                    analysis->deferred[slot] = true;
+                    analysis->dynamic[slot] = true;
                 }
                 /* Font-relative used lengths cannot be folded while a rule
                    is compiled: the element's inherited/computed font is not
@@ -1438,87 +1408,28 @@ static void declarations_analyze_deferred_resolution(
                    blocks that actually contain an em/rem token; the compact
                    deferred program reparses those properties against the
                    per-node font basis. */
-                for (size_t i = colon + 1; i + 2 <= end; i++) {
-                    size_t unit_length = 0;
-                    /* ASCII case folding: the unit letters have no other
-                       spelling, and most bytes are none of r, e, c, l. */
-                    unsigned char first = (unsigned char) text[i] | 0x20u;
-                    if (first != 'r' && first != 'e' && first != 'c'
-                        && first != 'l')
-                        continue;
-                    unsigned char second =
-                        (unsigned char) text[i + 1] | 0x20u;
-                    if (first == 'r' && i + 3 <= end && second == 'e'
-                        && ((unsigned char) text[i + 2] | 0x20u) == 'm') {
-                        unit_length = 3;
-                    } else if (first == 'e' && second == 'm') {
-                        unit_length = 2;
-                    } else if (first == 'c' && second == 'h') {
-                        unit_length = 2;
-                        analysis->ch_relative[slot] = true;
-                    } else if (first == 'l' && second == 'h') {
-                        unit_length = 2;
-                    }
-                    if (unit_length == 0 || i == colon + 1) continue;
-                    unsigned char before = (unsigned char) text[i - 1];
-                    unsigned char after = i + unit_length < end
-                        ? (unsigned char) text[i + unit_length] : 0;
-                    bool value_before = isdigit(before) || before == '.'
-                                        || before == ')';
-                    bool identifier_after = isalnum(after) || after == '-'
-                                            || after == '_'
-                                            || after >= 0x80u;
-                    if (value_before && !identifier_after) {
-                        prop_deferred = true;
-                        analysis->deferred[slot] = true;
-                        analysis->font_relative[slot] = true;
-                        analysis->dynamic[slot] = true;
-                        if (!span_case_equal(name, name_length, "font-size")
-                            && !span_case_equal(name, name_length, "font")) {
-                            analysis->non_font_relative[slot] = true;
-                        }
-                        break;
-                    }
+                unsigned units = style_value_relative_units(value,
+                                                            value_length);
+                if (units != 0) {
+                    prop_deferred = true;
+                    analysis->deferred[slot] = true;
+                    analysis->dynamic[slot] = true;
+                }
+                if ((units & STYLE_UNITS_CH) != 0)
+                    analysis->ch_relative[slot] = true;
+                if ((units & (STYLE_UNITS_FONT | STYLE_UNITS_CH)) != 0) {
+                    analysis->font_relative[slot] = true;
+                    if (!span_case_equal(name, name_length, "font-size")
+                        && !span_case_equal(name, name_length, "font"))
+                        analysis->non_font_relative[slot] = true;
                 }
                 /* Container-relative units depend on the nearest measured
                    query container, so stylesheet-build-time viewport
                    folding would freeze one value for every matching node.
                    Reuse the compact per-node deferred program. */
-                static const char *const container_units[] = {
-                    "cqw", "cqh", "cqi", "cqb", "cqmin", "cqmax"
-                };
-                for (size_t i = colon + 1; i < end; i++) {
-                    /* Every container unit starts "cq". */
-                    if (((unsigned char) text[i] | 0x20u) != 'c'
-                        || i + 1 >= end
-                        || ((unsigned char) text[i + 1] | 0x20u) != 'q')
-                        continue;
-                    for (size_t unit = 0;
-                         unit < sizeof(container_units)
-                                / sizeof(container_units[0]); unit++) {
-                        size_t unit_length = strlen(container_units[unit]);
-                        if (i + unit_length > end
-                            || strncasecmp(
-                                text + i, container_units[unit],
-                                unit_length) != 0
-                            || i == colon + 1) continue;
-                        unsigned char before =
-                            (unsigned char) text[i - 1];
-                        unsigned char after = i + unit_length < end
-                            ? (unsigned char) text[i + unit_length] : 0;
-                        if ((isdigit(before) || before == '.'
-                             || before == ')')
-                            && !(isalnum(after) || after == '-'
-                                 || after == '_' || after >= 0x80u)) {
-                            prop_deferred = true;
-                            analysis->deferred[slot] = true;
-                            analysis->non_font_relative[slot] = true;
-                            analysis->dynamic[slot] = true;
-                            analysis->container_relative[slot] = true;
-                            i = end;
-                            break;
-                        }
-                    }
+                if ((units & STYLE_UNITS_CONTAINER) != 0) {
+                    analysis->non_font_relative[slot] = true;
+                    analysis->container_relative[slot] = true;
                 }
                 if (prop_deferred) {
                     if (span_case_equal(name, name_length, "content")
@@ -1734,9 +1645,6 @@ static size_t selector_matching_delimiter(const char *text, size_t length,
     return length;
 }
 
-static unsigned selector_specificity_depth(const char *text, size_t length,
-                                           unsigned depth);
-
 #define SELECTOR_SPECIFICITY_COMPONENT_MASK 1023u
 #define SELECTOR_SPECIFICITY_ID_UNIT (1u << 20)
 #define SELECTOR_SPECIFICITY_CLASS_UNIT (1u << 10)
@@ -1784,7 +1692,7 @@ static unsigned selector_list_max_specificity(const char *text, size_t length,
         else if (character == '[') brackets++;
         else if (character == ']' && brackets != 0) brackets--;
         else if (character == ',' && parentheses == 0 && brackets == 0) {
-            unsigned value = selector_specificity_depth(text + begin,
+            unsigned value = style_selector_specificity(text + begin,
                                                         i - begin,
                                                         depth + 1);
             if (value > maximum) maximum = value;
@@ -1829,10 +1737,10 @@ static size_t selector_nth_of_list(const char *text, size_t length)
     return length;
 }
 
-static unsigned selector_specificity_depth(const char *text, size_t length,
-                                           unsigned depth)
+unsigned style_selector_specificity(const char *text, size_t length,
+                                    unsigned depth)
 {
-    if (depth >= 8) return 0;
+    if (depth >= STYLE_SELECTOR_FUNCTION_DEPTH) return 0;
     unsigned specificity = 0;
     for (size_t i = 0; i < length;) {
         unsigned char character = (unsigned char) text[i];
@@ -1865,11 +1773,18 @@ static unsigned selector_specificity_depth(const char *text, size_t length,
             } else if (name_end < length && text[name_end] == '('
                        && close < length) {
                 size_t name_length = name_end - name;
-                if (span_equal(text + name, name_length, "where")) {
+                if (span_equal(text + name, name_length, "-tf-part")) {
+                    /* What ::part() weighs; [part] is only its index key. */
+                    specificity = selector_specificity_add(
+                        specificity, SELECTOR_SPECIFICITY_TYPE_UNIT);
+                    close += sizeof("[part]") - 1u;
+                } else if (span_equal(text + name, name_length, "where")) {
                     /* :where() and its argument always have zero weight. */
                 } else if (span_equal(text + name, name_length, "is")
                            || span_equal(text + name, name_length, "not")
-                           || span_equal(text + name, name_length, "has")) {
+                           || span_equal(text + name, name_length, "has")
+                           || span_equal(text + name, name_length,
+                                         "-tf-slot")) {
                     specificity = selector_specificity_add(
                         specificity, selector_list_max_specificity(
                             text + name_end + 1,
@@ -1950,32 +1865,6 @@ static bool style_css_record_font_fixup(
     return true;
 }
 
-static bool style_prescan_value_has_container_unit(const char *value,
-                                                   size_t length)
-{
-    static const char *const units[] = {
-        "cqw", "cqh", "cqi", "cqb", "cqmin", "cqmax"
-    };
-    for (size_t i = 1; i + 2u < length; i++) {
-        if (((unsigned char) value[i] | 0x20u) != 'c'
-            || ((unsigned char) value[i + 1] | 0x20u) != 'q') continue;
-        unsigned char before = (unsigned char) value[i - 1];
-        if (!(isdigit(before) || before == '.' || before == ')')) continue;
-        for (size_t u = 0; u < sizeof(units) / sizeof(units[0]); u++) {
-            size_t ulen = strlen(units[u]);
-            if (i + ulen > length
-                || strncasecmp(value + i, units[u], ulen) != 0) continue;
-            unsigned char after = i + ulen < length
-                ? (unsigned char) value[i + ulen] : 0;
-            if (!(isalnum(after) || after == '-'
-                  || after == '_' || after >= 0x80u)) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
 /* Single linear pass over a `{ ... }` declaration block, shared across every
    selector in a comma-separated list. Extracts retained custom/sparse/SVG/
    transition entries, sheet-level presence flags, and lazy-admission summary
@@ -2014,9 +1903,25 @@ static void style_prescan_declaration_block(
                 trim(&value, &value_length);
             }
             size_t slot = important ? 1u : 0u;
-            int transition_kind =
-                (name_length >= 10u && ((unsigned char) name[0] | 0x20u) == 't')
-                    ? transition_declaration_kind(name, name_length) : -1;
+            int transition_kind = -1;
+            if (name_length >= 9u) {
+                unsigned char first = (unsigned char) name[0] | 0x20u;
+                if (first == 't' || first == 'a'
+                    || (first == '-' && name[1] != '-'))
+                    transition_kind =
+                        transition_declaration_kind(name, name_length);
+            }
+            if (transition_kind >= STYLE_ANIMATION_SHORTHAND) {
+                parsed->has_known[slot] = true;
+                /* Only a name can start one: the pass that lays animations
+                   over the cascade is not for `* { animation-duration: 0s
+                   !important }`. */
+                if ((transition_kind == STYLE_ANIMATION_SHORTHAND
+                     || transition_kind == STYLE_ANIMATION_NAME)
+                    && !span_case_equal(value, value_length, "none"))
+                    parsed->prescan_values_flags[slot] |=
+                        STYLE_DECLARATION_VALUES_ANIMATION;
+            }
             bool is_custom = false;
             bool decoded_custom = false;
             const char *stored_name = name;
@@ -2047,7 +1952,8 @@ static void style_prescan_declaration_block(
                 if (!is_custom) {
                     sparse = style_sparse_property_index(name, name_length);
                     if (sparse >= 0 && !style_sparse_declaration_valid(
-                                           sparse, value, value_length))
+                                           sheet, sparse, value,
+                                           value_length))
                         sparse = -1;
                     if (sparse >= 0) {
                         is_custom = true;
@@ -2085,12 +1991,19 @@ static void style_prescan_declaration_block(
                                    | STYLE_PRESCAN_PROP_BIDI)) != 0) {
                         parsed->force_eager = true;
                     }
-                    if (value_length == 11u
+                    if ((value_length == 11u || value_length == 12u)
                         && ((unsigned char) value[0] | 0x20u) == 'r'
-                        && span_case_equal(value, value_length, "revert-rule")) {
+                        && (span_case_equal(value, value_length, "revert-rule")
+                            || span_case_equal(value, value_length,
+                                               "revert-layer"))) {
                         parsed->force_eager = true;
                     }
                     parsed->has_known[slot] = true;
+                    if ((pflags & STYLE_PRESCAN_PROP_SHOWS) != 0) {
+                        parsed->shows = true;
+                        parsed->prescan_values_flags[slot] |=
+                            STYLE_DECLARATION_VALUES_SHOWS;
+                    }
                     if ((pflags & STYLE_PRESCAN_PROP_DISCOVER) != 0) {
                         parsed->prescan_values_flags[slot] |=
                             STYLE_DECLARATION_VALUES_MAY_DISCOVER;
@@ -2134,7 +2047,8 @@ static void style_prescan_declaration_block(
                             parsed->prescan_values_flags[slot] |=
                                 STYLE_DECLARATION_VALUES_MAY_ATTR;
                         }
-                        if (span_contains_text(value, value_length, "var(")) {
+                        if (style_find_var(value, value_length)
+                                != value + value_length) {
                             parsed->prescan_values_flags[slot] |=
                                 STYLE_DECLARATION_VALUES_MAY_SVG_INHERIT;
                             if ((pflags & STYLE_PRESCAN_PROP_IMAGE) != 0) {
@@ -2151,8 +2065,10 @@ static void style_prescan_declaration_block(
                             }
                         }
                         if ((pflags & STYLE_PRESCAN_PROP_IMAGE) != 0
-                            && span_contains_text(value, value_length, "url(")) {
-                            /* Eagerly resolve external url() against its owning
+                            && (span_contains_text(value, value_length, "url(")
+                                || span_contains_text(value, value_length,
+                                                      "image-set("))) {
+                            /* Eagerly resolve an external address against its owning
                                stylesheet base URL to prevent cross-sheet aliasing. */
                             parsed->force_eager = true;
                             if (has_pseudo_image_prop
@@ -2172,8 +2088,8 @@ static void style_prescan_declaration_block(
                     if (!parsed->has_container_units && value_length >= 4u
                         && (memchr(value, 'q', value_length) != NULL
                             || memchr(value, 'Q', value_length) != NULL)
-                        && style_prescan_value_has_container_unit(
-                               value, value_length)) {
+                        && (style_value_relative_units(value, value_length)
+                            & STYLE_UNITS_CONTAINER) != 0) {
                         parsed->has_container_units = true;
                     }
                 }
@@ -2189,8 +2105,6 @@ static bool style_emit_prescanned_custom_rules(
     unsigned specificity, unsigned order, PseudoElement pseudo,
     const StyleParsedRuleDeclarations *parsed)
 {
-    if (selector_has_direct_never_match_pseudo(selector, selector_length))
-        return true;
     if (parsed->custom_overflow) {
         return collect_custom_rules(
             sheet, selector, selector_length, declarations, declaration_length,
@@ -2203,7 +2117,7 @@ static bool style_emit_prescanned_custom_rules(
         const StylePrescannedRetainedDecl *entry = &parsed->cached_customs[i];
         unsigned packed_order = order_high | (unsigned) entry->declaration_order;
         if (entry->transition_kind >= 0
-            && !add_transition_rule(
+            && !stylesheet_add_motion_rule(
                    sheet, selector, selector_length,
                    (StyleTransitionKind) entry->transition_kind,
                    entry->value, entry->value_length, specificity,
@@ -2298,14 +2212,13 @@ static bool prepare_rule_declarations(
     uint64_t masks[2] = {0};
     uint64_t masks_high[2] = {0};
     uint64_t inherit_masks[2] = {0};
-    uint64_t revert_rule_masks[2] = {0};
-    uint64_t revert_rule_masks_high[2] = {0};
+    uint64_t revert[2][2] = {{0}};
+    uint64_t revert_high[2][2] = {{0}};
     if (!style_parse_declarations_split(
             sheet, declarations, declaration_length,
             &values[0], &masks[0], &masks_high[0], &inherit_masks[0],
             &values[1], &masks[1], &masks_high[1], &inherit_masks[1],
-            &revert_rule_masks[0], &revert_rule_masks_high[0],
-            &revert_rule_masks[1], &revert_rule_masks_high[1])) {
+            revert[0], revert_high[0], revert[1], revert_high[1])) {
         return false;
     }
     StyleDeferredDeclarationAnalysis deferred = {0};
@@ -2331,9 +2244,14 @@ static bool prepare_rule_declarations(
             deferred.deferred[slot] = true;
             deferred.dynamic[slot] = true;
         }
+        uint16_t animation = parsed->prescan_values_flags[slot]
+            & STYLE_DECLARATION_VALUES_ANIMATION;
+        uint16_t shows = parsed->prescan_values_flags[slot]
+            & STYLE_DECLARATION_VALUES_SHOWS;
         if (masks[slot] == 0 && masks_high[slot] == 0
-            && !deferred.deferred[slot]
-            && deferred.all_value[slot] == 0) continue;
+            && !deferred.deferred[slot] && animation == 0
+            && deferred.all_value[slot] == 0
+            && (revert[slot][1] | revert_high[slot][1]) == 0) continue;
         uint8_t image_source_slot =
             sheet->resolve_scratch->current_image_source_slot;
         if (deferred.deferred[slot]
@@ -2353,6 +2271,7 @@ static bool prepare_rule_declarations(
                    context, declarations, declaration_length, slot,
                    declaration_index)) return false;
         StyleDeclaration *stored = &sheet->declarations[declaration_index];
+        stored->values_flags |= animation | shows;
         if (deferred.font_relative[slot]) {
             stored->deferred_program_reserved |=
                 STYLE_DEFERRED_FONT_RELATIVE;
@@ -2385,11 +2304,16 @@ static bool prepare_rule_declarations(
         parsed->image_source_slots[important] = image_source_slot;
         parsed->has_rules[important] = true;
     }
-    parsed->revert_rule_mask = revert_rule_masks[1]
-        | (revert_rule_masks[0] & ~important_concrete_mask);
-    parsed->revert_rule_mask_high = revert_rule_masks_high[1]
-        | (revert_rule_masks_high[0]
-           & ~important_concrete_mask_high);
+    StyleRevertRuleMask *kept = &parsed->revert;
+    kept->mask = revert[1][0] | (revert[0][0] & ~important_concrete_mask);
+    kept->mask_high = revert_high[1][0]
+        | (revert_high[0][0] & ~important_concrete_mask_high);
+    kept->layer_mask = kept->mask & (revert[0][1] | revert[1][1]);
+    kept->layer_mask_high = kept->mask_high
+        & (revert_high[0][1] | revert_high[1][1]);
+    kept->layer_lanes = (uint8_t) (
+        ((revert[0][1] | revert_high[0][1]) != 0)
+        | ((revert[1][1] | revert_high[1][1]) != 0) << 1);
     parsed->prepared = true;
     return true;
 }
@@ -2693,11 +2617,10 @@ static bool style_selector_admission_matches_document_tokens(
 /* Splits a trailing pseudo-element off `*selector`. What is left names the
    originating element; a selector that names none, whole or after its last
    combinator (`::before`, `nav ::after`, `a > ::before`), means any element
-   there, so it is completed with `*` in `subject`. */
+   there, so it is completed with `*` in stored text. */
 __attribute__((noinline))
 static PseudoElement style_selector_split_pseudo(
-    const char **selector, size_t *length,
-    char subject[STYLE_SELECTOR_TEXT_CAPACITY])
+    Stylesheet *sheet, const char **selector, size_t *length)
 {
     /* CSS 2 permits the legacy single-colon spelling for ::before and
        ::after; current pages and the upstream CSS2 suite still rely on it.
@@ -2708,6 +2631,7 @@ static PseudoElement style_selector_split_pseudo(
         uint8_t pseudo;
     } endings[] = {
         {"::placeholder", 13, PSEUDO_PLACEHOLDER},
+        {"::-webkit-input-placeholder", 27, PSEUDO_PLACEHOLDER},
         {"::backdrop", 10, PSEUDO_BACKDROP}, {"::marker", 8, PSEUDO_MARKER},
         {"::after", 7, PSEUDO_AFTER}, {"::before", 8, PSEUDO_BEFORE},
         {":after", 6, PSEUDO_AFTER}, {":before", 7, PSEUDO_BEFORE}
@@ -2722,11 +2646,14 @@ static PseudoElement style_selector_split_pseudo(
         char last = kept == 0 ? ' ' : text[kept - 1];
         bool escaped = kept > 1 && text[kept - 2] == '\\';
         if (!escaped && (isspace((unsigned char) last) || last == '>'
-                         || last == '+' || last == '~')
-            && kept + 1 < STYLE_SELECTOR_TEXT_CAPACITY) {
-            memcpy(subject, text, kept);
-            subject[kept++] = '*';
-            *selector = subject;
+                         || last == '+' || last == '~')) {
+            char *subject = stylesheet_reserve_text(sheet, kept + 1u);
+            if (subject != NULL) {
+                memcpy(subject, text, kept);
+                subject[kept++] = '*';
+                subject[kept] = '\0';
+                *selector = subject;
+            }
         }
         *length = kept;
         trim(selector, length);
@@ -2793,50 +2720,64 @@ bool style_selector_to_rule(
             }
         }
     }
-    char subject[STYLE_SELECTOR_TEXT_CAPACITY];
-    PseudoElement pseudo = style_selector_split_pseudo(
-        &selector, &length, subject);
-    /* Only ::before and ::after generate boxes here. A selector that still
-       names another pseudo-element (::-moz-focus-inner, ::selection, ...) can
-       never match, yet each candidate element would still evaluate its
-       attribute and class tests before the matcher reached the "::". */
-    char pseudo_quote = 0;
-    unsigned pseudo_brackets = 0, pseudo_parentheses = 0;
-    for (size_t at = 0; at < length; at++) {
-        char value = selector[at];
-        if (value == '\\' && at + 1u < length) { at++; continue; }
-        if (pseudo_quote != 0) {
-            if (value == pseudo_quote) pseudo_quote = 0;
-            continue;
+    PseudoElement pseudo = PSEUDO_NONE;
+    if (memchr(selector, ':', length) != NULL) {
+        pseudo = style_selector_split_pseudo(
+            sheet, &selector, &length);
+        /* Only ::before and ::after generate boxes here. A selector that still
+           names another pseudo-element (::-moz-focus-inner, ::selection, ...) can
+           never match, yet each candidate element would still evaluate its
+           attribute and class tests before the matcher reached the "::". */
+        char pseudo_quote = 0;
+        unsigned pseudo_brackets = 0, pseudo_parentheses = 0;
+        for (size_t at = 0; at < length; at++) {
+            char value = selector[at];
+            if (value == '\\' && at + 1u < length) { at++; continue; }
+            if (pseudo_quote != 0) {
+                if (value == pseudo_quote) pseudo_quote = 0;
+                continue;
+            }
+            if (value == '\'' || value == '"') { pseudo_quote = value; continue; }
+            if (value == '[') { pseudo_brackets++; continue; }
+            if (value == ']') {
+                if (pseudo_brackets != 0) pseudo_brackets--;
+                continue;
+            }
+            if (pseudo_brackets != 0) continue;
+            if (value == '(') { pseudo_parentheses++; continue; }
+            if (value == ')') {
+                if (pseudo_parentheses != 0) pseudo_parentheses--;
+                continue;
+            }
+            /* Functional selectors retain their own forgiving-list behavior;
+               quoted attribute values and escaped colons are not syntax. */
+            if (pseudo_parentheses == 0 && value == ':' && at + 1u < length
+                && selector[at + 1u] == ':') {
+                STYLE_DIAGNOSTIC_COUNT(sheet, diagnostic_selector_drops);
+                return true;
+            }
         }
-        if (value == '\'' || value == '"') { pseudo_quote = value; continue; }
-        if (value == '[') { pseudo_brackets++; continue; }
-        if (value == ']') {
-            if (pseudo_brackets != 0) pseudo_brackets--;
-            continue;
-        }
-        if (pseudo_brackets != 0) continue;
-        if (value == '(') { pseudo_parentheses++; continue; }
-        if (value == ')') {
-            if (pseudo_parentheses != 0) pseudo_parentheses--;
-            continue;
-        }
-        /* Functional selectors retain their own forgiving-list behavior;
-           quoted attribute values and escaped colons are not syntax. */
-        if (pseudo_parentheses == 0 && value == ':' && at + 1u < length
-            && selector[at + 1u] == ':') {
-            STYLE_DIAGNOSTIC_COUNT(sheet, diagnostic_selector_drops);
-            return true;
+        /* A rule the page can never satisfy is not worth its memory, and nor is
+           a :hover or :active that shows and moves nothing: most only tint
+           links, which would cost a layout of the page for each press. */
+        unsigned states = style_selector_state_pseudos(selector, length);
+        if (states != 0) {
+            style_prescan_declaration_block(
+                sheet, declarations, declaration_length, parsed);
+            if ((states & STYLE_SELECTOR_NEVER_MATCHES) != 0
+                || ((states & STYLE_SELECTOR_POINTER_DIRECT) != 0
+                    && !parsed->shows)) return true;
+            if (parsed->shows) sheet->has_pointer_rules = true;
         }
     }
     /* A scoped rule wins over an unscoped one of the same weight (scoping
        proximity). Scoped rules among themselves go by order alone. */
-    unsigned specificity = selector_specificity_depth(selector, length, 0) * 2u
+    unsigned specificity = style_selector_specificity(selector, length, 0) * 2u
         + (context->scope_start != NULL ? 1u : 0u);
     StyleRule base;
     memset(&base, 0, sizeof(base));
     base.pseudo = (uint8_t) pseudo;
-    if (length >= STYLE_SELECTOR_TEXT_CAPACITY) {
+    if (length >= STYLE_SELECTOR_CHUNK_MAX_BYTES) {
         STYLE_DIAGNOSTIC_COUNT(sheet, diagnostic_selector_drops);
         return true;
     }
@@ -2867,8 +2808,7 @@ bool style_selector_to_rule(
             style_selector_assign_fast_key(&base, base.selector, length);
         }
         StyleRule rule = base;
-        style_rule_set_container_query(
-            &rule, sheet->current_container_query);
+        rule.container_query = sheet->current_container_query;
         rule.important = important != 0;
         rule.image_source_slot = parsed->image_source_slots[important];
         rule.declaration_index = parsed->declaration_indices[important];
@@ -2877,8 +2817,7 @@ bool style_selector_to_rule(
     }
     if (base.selector != NULL
         && !add_revert_rule_mask(
-            sheet, base.order, parsed->revert_rule_mask,
-            parsed->revert_rule_mask_high)) {
+            sheet, base.order, &parsed->revert)) {
         return false;
     }
     return true;

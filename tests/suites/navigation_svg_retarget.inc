@@ -437,11 +437,12 @@ static bool test_svg_image_failure_keeps_cooperation_allocations(void)
    of the whole image failing. */
 static bool test_svg_clip_limits_degrade_unclipped(void)
 {
-    enum { CAPACITY = 256u * 1024u };
+    /* SVG_CLIP_LIMIT and SVG_CLIP_SHAPE_LIMIT. */
+    enum { CAPACITY = 2u * 1024u * 1024u, CLIPS = 1024, SHAPES = 16384 };
     char *markup = malloc(CAPACITY);
     if (markup == NULL) return false;
     Budget budget;
-    budget_init(&budget, 16u * MIB);
+    budget_init(&budget, 32u * MIB);
     bool okay = true;
     for (unsigned scenario = 0; okay && scenario < 5; scenario++) {
         size_t used = svg_test_append(markup, 0, CAPACITY,
@@ -449,8 +450,8 @@ static bool test_svg_clip_limits_degrade_unclipped(void)
             "<defs><clipPath id='left'><rect width='10' height='40'/>"
             "</clipPath></defs>");
         if (scenario == 0) {
-            /* More clip-path uses than SVG_CLIP_LIMIT (128). */
-            for (unsigned i = 0; i < 128; i++)
+            /* More clip-path uses than the limit. */
+            for (unsigned i = 0; i < CLIPS; i++)
                 used = svg_test_append(markup, used, CAPACITY,
                     "<rect width='40' height='20' fill='#ff0000' "
                     "clip-path='url(#left)'/>");
@@ -460,7 +461,7 @@ static bool test_svg_clip_limits_degrade_unclipped(void)
         } else if (scenario == 1) {
             /* More definitions than the limit: the excess definition's
                content is not artwork, and references to it are ignored. */
-            for (unsigned i = 0; i < 127; i++)
+            for (unsigned i = 0; i < CLIPS - 1; i++)
                 used = svg_test_append(markup, used, CAPACITY,
                     "<clipPath><rect width='1' height='1'/></clipPath>");
             used = svg_test_append(markup, used, CAPACITY,
@@ -474,7 +475,7 @@ static bool test_svg_clip_limits_degrade_unclipped(void)
             /* A mask past the definition limit is ignored like a clip,
                since the limit is ours; a mask that never existed still
                hides its artwork. */
-            for (unsigned i = 0; i < 127; i++)
+            for (unsigned i = 0; i < CLIPS - 1; i++)
                 used = svg_test_append(markup, used, CAPACITY,
                     "<mask><rect width='1' height='1' fill='#fff'/></mask>");
             used = svg_test_append(markup, used, CAPACITY,
@@ -488,11 +489,11 @@ static bool test_svg_clip_limits_degrade_unclipped(void)
                 : "<rect y='20' width='40' height='20' fill='#0000ff' "
                   "mask='url(#absent)'/>");
         } else {
-            /* More bound shapes than SVG_CLIP_SHAPE_LIMIT (4096). */
+            /* More bound shapes than the limit. */
             used = svg_test_append(markup, used, CAPACITY,
                 "<g clip-path='url(#left)'>"
                 "<rect width='40' height='20' fill='#ff0000'/>");
-            for (unsigned i = 0; i < 4095; i++)
+            for (unsigned i = 0; i < SHAPES - 1; i++)
                 used = svg_test_append(markup, used, CAPACITY,
                     "<rect width='1' height='1' fill='#ff0000'/>");
             used = svg_test_append(markup, used, CAPACITY,
@@ -968,6 +969,47 @@ static bool test_svg_current_color(void)
         && !memcmp(p + (4 * 24 + 20) * 4, (unsigned char[]){255,0,0,255}, 4);
     budget_free(&budget, p);
     return ok && !budget.current;
+}
+
+/* Paints in the color syntaxes CSS has and NanoSVG lacks, with their alpha;
+   a <symbol> is drawn where a <use> puts it and nowhere else; and a
+   percentage is no size, so the viewBox gives the picture its own. */
+static bool test_svg_css_paints_and_use(void)
+{
+    static const char svg[] =
+        "<svg xmlns='http://www.w3.org/2000/svg' width='100%' height='100%' "
+        "viewBox='0 0 48 8'>"
+        "<symbol id='s' viewBox='0 0 4 4'><path d='M0 0h4v4H0z'/></symbol>"
+        "<rect width='8' height='8' fill='rgb(0 128 255 / 50%)'/>"
+        "<rect x='8' width='8' height='8' fill='hsl(120,100%,50%)'/>"
+        "<rect x='16' width='8' height='8' fill='rgba(255,0,0,.5)' "
+        "fill-opacity='.5'/>"
+        "<path d='M24 4h8' stroke-width='8' stroke='rgba(0,0,255,1)'/>"
+        "<use href='#s' x='40' width='8' height='8' fill='#123456'/></svg>";
+    static const struct { int x; unsigned char pixel[4]; } expected[] = {
+        {4, {0, 128, 255, 128}}, {12, {0, 255, 0, 255}},
+        {20, {255, 0, 0, 64}}, {28, {0, 0, 255, 255}}, {36, {0, 0, 0, 0}},
+        {44, {18, 52, 86, 255}}
+    };
+    Budget budget;
+    budget_init(&budget, MIB);
+    int width = 0, height = 0;
+    unsigned char *pixels = image_svg_decode(svg, sizeof(svg) - 1u, &budget,
+                                             MIB, &width, &height);
+    bool pass = pixels != NULL && width == 48 && height == 8;
+    for (size_t i = 0; pass && i < sizeof(expected) / sizeof(*expected); i++) {
+        const unsigned char *pixel = pixels + (4 * 48 + expected[i].x) * 4;
+        int off = abs(pixel[3] - expected[i].pixel[3]);
+        for (int channel = 0; pixel[3] != 0 && channel < 3; channel++)
+            off += abs(pixel[channel] - expected[i].pixel[channel]);
+        if (off <= 4) continue;
+        fprintf(stderr, "svg paint at %d: %d,%d,%d,%d\n", expected[i].x,
+                pixel[0], pixel[1], pixel[2], pixel[3]);
+        pass = false;
+    }
+    if (!pass) fprintf(stderr, "svg paints and use: %dx%d\n", width, height);
+    budget_free(&budget, pixels);
+    return pass && budget.current == 0;
 }
 
 static bool test_svg_display_p3_colors(void)

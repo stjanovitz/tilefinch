@@ -64,7 +64,7 @@
         throw new TypeError("EventSource requires a URL");
       const base = options !== null && typeof options === "object" &&
         typeof options.__tilefinchBaseURL === "string"
-        ? options.__tilefinchBaseURL : location.href;
+        ? options.__tilefinchBaseURL : document.baseURI;
       const parsed = new URL(String(url), base);
       this.url = parsed.href;
       if (!/^https?:/.test(this.url))
@@ -86,6 +86,7 @@
         retry: 3000,
         decoder: null,
         text: "",
+        offset: 0,
         data: [],
         dataBytes: 0,
         eventType: "",
@@ -112,6 +113,7 @@
     _resetParser(state) {
       state.decoder = null;
       state.text = "";
+      state.offset = 0;
       state.data = [];
       state.dataBytes = 0;
       state.eventType = "";
@@ -206,13 +208,17 @@
       state.text += text;
       for (;;) {
         let newline = -1;
-        for (let index = 0; index < state.text.length; index++) {
+        /* Only a previous scan to the end proves a prefix has no
+           delimiter. The buffer may also contain unprocessed lines
+           when a message handler reenters delivery. */
+        for (let index = state.offset; index < state.text.length; index++) {
           if (state.text[index] === "\n" || state.text[index] === "\r") {
             newline = index;
             break;
           }
         }
         if (newline < 0) {
+          state.offset = state.text.length;
           if (state.text.length > 64 * 1024) {
             this.close();
             this._emit(createEvent("error"));
@@ -228,6 +234,7 @@
               ? newline + 2
               : newline + 1;
         state.text = state.text.slice(consumed);
+        state.offset = 0;
         this._line(state, line);
         if (state.closed) return;
       }

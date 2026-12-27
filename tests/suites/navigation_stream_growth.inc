@@ -33,11 +33,18 @@ typedef bool (*StreamGrowthCheck)(const LayoutDocument *layout,
 
 typedef struct {
     StreamGrowthCheck check;
+    size_t delivery;
+    size_t stall_every;
+    size_t first_prefix;
+    const char *first_word;
     size_t previews;
     size_t checked;
     size_t stale;
     char why[160];
 } StreamGrowthProbe;
+
+static bool stream_growth_draws_text(const LayoutDocument *layout,
+                                     const char *text);
 
 static bool stream_growth_paint(void *opaque, NavigationSession *candidate,
                                 const LayoutDocument *layout)
@@ -45,9 +52,20 @@ static bool stream_growth_paint(void *opaque, NavigationSession *candidate,
     StreamGrowthProbe *probe = opaque;
     if (probe == NULL || candidate == NULL) return false;
     if (layout == NULL) return true;
+    if (probe->previews == 0) {
+        probe->first_prefix =
+            candidate->performance.streaming_preview_source_bytes;
+        if (probe->first_word != NULL
+            && !stream_growth_draws_text(layout, probe->first_word)) {
+            probe->stale++;
+            snprintf(probe->why, sizeof(probe->why), "missing first word %s",
+                     probe->first_word);
+        }
+    }
     probe->previews++;
     char why[160] = {0};
-    if (!probe->check(layout, &probe->checked, why, sizeof(why))) {
+    if (probe->check != NULL
+        && !probe->check(layout, &probe->checked, why, sizeof(why))) {
         if (probe->stale++ == 0)
             snprintf(probe->why, sizeof(probe->why), "preview %zu: %s",
                      probe->previews, why);
@@ -134,8 +152,8 @@ static bool stream_growth_draws_text(const LayoutDocument *layout,
     return false;
 }
 
-/* Streams `html` (one document record) in 512-byte deliveries; true when
-   the load committed, with every preview checked by `probe->check`. */
+/* Streams `html` (one document record) in 512-byte parser feeds; true when
+   the load committed, with every preview checked by `probe->check` if set. */
 static bool stream_growth_load(const char *label, const char *html,
                                size_t length, StreamGrowthProbe *probe,
                                size_t *style_hits)
@@ -174,11 +192,13 @@ static bool stream_growth_load(const char *label, const char *html,
         && navigation_set_progressive_paint_hook(
                &navigation, stream_growth_paint, probe)
         && fetch_trace_replay_begin(directory, error, sizeof(error));
+    size_t delivery = probe->delivery ? probe->delivery : 512;
     if (ready) {
         navigation_enable_external_resources(
             &navigation, 2, 32 * 1024, 16 * 1024,
             2, 32 * 1024, 16 * 1024, 64 * 1024, 1000);
-        navigation_set_stream_delivery(&navigation, 512, 0, 0, 0, 0, 0);
+        navigation_set_stream_delivery(
+            &navigation, delivery, 0, 0, probe->stall_every, 0, 0);
     }
     uint64_t generation = ready ? navigation_begin(&navigation) : 0;
     NavigationLoad *load = ready ? navigation_load_begin_url(
@@ -187,7 +207,7 @@ static bool stream_growth_load(const char *label, const char *html,
     NavigationLoadQuota quota = {
         .fetch = {
             .maximum_body_callbacks = 1,
-            .maximum_body_bytes = 512,
+            .maximum_body_bytes = delivery,
             .maximum_time_us = 10000
         },
         .maximum_parser_body_bytes = 512,
@@ -205,7 +225,7 @@ static bool stream_growth_load(const char *label, const char *html,
         (void) navigation_load_finish(load, &quota);
         loaded = navigation_load_status(load) == NAVIGATION_LOAD_SUCCEEDED;
     }
-    if (loaded) {
+    if (loaded && probe->check != NULL) {
         char why[160] = {0};
         if (!probe->check(&navigation.page.layout, &probe->checked, why,
                           sizeof(why)) && probe->stale++ == 0)
@@ -456,10 +476,7 @@ static bool stream_growth_check_has(const LayoutDocument *layout,
 }
 
 /* A :has() answer the arriving content moves: a cached descendant's style
-   and an ancestor's ::after the cache remembered as generating nothing.
-   #late sits within the :has() walk's visit bound
-   (STYLE_RELATIVE_SELECTOR_VISIT_LIMIT); past it the walk answers no
-   match, fresh or cached alike. */
+   and an ancestor's ::after the cache remembered as generating nothing. */
 static bool test_streaming_preview_restyles_has_answers(void)
 {
     size_t length = 0;
@@ -1016,4 +1033,45 @@ static bool test_streaming_preview_restyles_rows_after_fostered(void)
                              stream_growth_check_fostered_rows);
     free(html);
     return ok;
+}
+
+/* The menu links are available first. If more bytes are already arriving,
+   the first preview should include the article. With a stalled delivery
+   or no staged bytes the menu itself must still paint immediately. */
+static bool test_streaming_preview_drawer(void)
+{
+    static const struct {
+        size_t delivery, stall, first;
+        const char *word;
+        bool checked;
+    } cases[] = {
+        {10240, 0, 14848, "Article", false}, /* Twelve extra feeds at most. */
+        {10240, 1, 10240, "Menu", false},    /* First stalled delivery. */
+        {512, 0, 8704, "Menu", false},       /* No buffered bytes. */
+        {10240, 0, 8704, "Menu", true}       /* Open menu. */
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        StreamGrowthProbe probe = {
+            .first_word = cases[i].word,
+            .delivery = cases[i].delivery, .stall_every = cases[i].stall
+        };
+        char prefix[256];
+        snprintf(prefix, sizeof(prefix),
+            "<!doctype html><title>Menu</title><style>body{margin:0}</style>"
+            "</head><body><header><nav><input type=checkbox%s><span>Menu</span>",
+            cases[i].checked ? " checked" : "");
+        size_t length, hits = 0;
+        char *html = stream_growth_repeat(
+            prefix, " ", 24000, "</nav></header><main><h1>Article</h1>",
+            12000, "</main></body>", &length);
+        if (html == NULL) return false;
+        bool loaded = stream_growth_load("drawer", html, length, &probe, &hits);
+        free(html);
+        if (!loaded || probe.stale || probe.first_prefix != cases[i].first) {
+            fprintf(stderr, "drawer case %zu first=%zu want=%zu %s\n",
+                    i, probe.first_prefix, cases[i].first, probe.why);
+            return false;
+        }
+    }
+    return true;
 }

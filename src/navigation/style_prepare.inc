@@ -35,10 +35,8 @@ static void navigation_stream_style_prepare_abandon(
    responses. CSS parsing itself is deferred until a script actually reads
    computed style/layout or streaming preview/commit needs the sheet. */
 static bool navigation_stream_style_prepare_wanted(
-    NavigationDocumentStream *stream, lxb_dom_node_t *script,
-    uint64_t *fingerprint)
+    NavigationDocumentStream *stream, lxb_dom_node_t *script)
 {
-    (void) fingerprint;
     NavigationSession *session = stream->session;
     PocDocument *document = &stream->parser->document;
     if (!session->scripts_enabled || !session->document_scripts_enabled
@@ -586,22 +584,20 @@ void navigation_stream_style_prepare_gate(
             || stream->optional_work_shed
             || stream->parser_script_circuit_open
             || stream->script_disabled_after_failure) return;
-        size_t from = 0;
-        if (navigation_find_script_end_tag(data, *length, 0) == 0) {
+        size_t end = navigation_find_script_end_tag(data, *length, 0);
+        if (end == 0) {
             lxb_dom_node_t *script =
                 document_parser_open_script(stream->parser);
-            uint64_t fingerprint = 0;
             if (script != NULL && script != prepare->declined
                 && navigation_stream_style_prepare_wanted(
-                       stream, script, &fingerprint)) {
+                       stream, script)) {
                 prepare->phase = NAVIGATION_STYLE_PREPARE_RUNTIME;
                 prepare->script = script;
             } else {
-                from = 1;
+                end = navigation_find_script_end_tag(data, *length, 1);
             }
         }
         if (prepare->phase == NAVIGATION_STYLE_PREPARE_IDLE) {
-            size_t end = navigation_find_script_end_tag(data, *length, from);
             if (end < *length) {
                 *length = end;
             } else if (*length < staged_length) {

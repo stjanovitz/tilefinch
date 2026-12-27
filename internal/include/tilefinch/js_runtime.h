@@ -239,6 +239,10 @@ typedef struct {
        diagnostic ceiling. */
     bool event_dispatch_entered;
     bool last_event_cancelled;
+    /* The field's selection after the last input dispatch that asked for
+       it: where it began plus SCRIPT_INPUT_SELECTION_SCALE times where the
+       caret is, in UTF-16 units. Negative when the page has not set one. */
+    double input_selection;
     size_t timer_callbacks_run;
     size_t runtime_ticks;
     size_t pending_tasks;
@@ -870,6 +874,7 @@ typedef struct {
    table. 640 records are 46,080 bytes per active realm on the PSP (72 each),
    and as much of the owner's stack while one is consumed. */
 #define SCRIPT_MUTATION_JOURNAL_LIMIT 640u
+#define SCRIPT_MUTATION_BUCKETS 128u
 #define SCRIPT_MUTATION_ATTRIBUTE_LIMIT 32u
 /* Changed class/id tokens are kept in one pool per journal. StyleX pages
    (chatgpt.com) swap 10-56 atomic classes per class write, so a small
@@ -953,8 +958,18 @@ enum {
 #define SCRIPT_MUTATION_EFFECTS_ALL 0xffffu
 
 typedef struct {
-    ScriptMutationKind kind;
     lxb_dom_node_t *node;
+    /* For a removal or move: the connected parent the child left, captured
+       while live, so layout can scope the structural change after the child
+       has been detached (its own parent pointer is gone) or destroyed (the
+       record's node is then NULL). Cleared when that parent is destroyed. */
+    lxb_dom_node_t *scope;
+    /* For tree and text changes the bridge probed while the change was
+       visible (stylesheet_tree_change_has_entries): which :has() entries
+       of the journal's plan build (`has_serial`) the writes coalesced here
+       can move, so layout notes only those; UINT64_MAX when unknown. */
+    uint64_t has_entries;
+    ScriptMutationKind kind;
     /* A full-length buffer is a conservative prefix, including when
        distinct long names coalesce. Consumers must not prove a dependency
        absent by comparing it as a complete attribute name. */
@@ -967,63 +982,56 @@ typedef struct {
     /* The run [changed_token_offset, +changed_token_count) of the
        journal's token pool; see script_mutation_record_tokens. */
     uint16_t changed_token_offset;
-    uint8_t changed_token_count;
-    bool changed_tokens_exact;
-    /* First child-list record was an insertion from a detached tree. Only
-       valid within this journal; never inferred from the final DOM alone. */
-    bool inserted_from_detached;
-    /* A read installed this record's stylesheet change ahead of the
-       relayout (script_runtime_set_sheet_settle_callback): the sheet holds
-       it. Cleared when a later write coalesces here. */
-    bool sheet_settled;
-    /* Some write this record coalesces may change a :has() answer
-       (stylesheet_attribute_change_may_affect_has with the exact before and
-       after values; always for tree, text and unclassified changes). The
-       journal's relational_selector_sensitive is the OR of these, except
-       that the focus marker has its own invalidator. */
-    bool relational;
-    /* For a removal or move: the connected parent the child left, captured
-       while live, so layout can scope the structural change after the child
-       has been detached (its own parent pointer is gone) or destroyed (the
-       record's node is then NULL). Cleared when that parent is destroyed. */
-    lxb_dom_node_t *scope;
-    /* The removal that set `scope` took the child from after every element
-       sibling: the siblings left kept their positions from the start. */
-    bool removed_last;
-    /* An inline style write of only box geometry: which images and SVG rasters
-       below this element exist and what they draw is as it was. */
-    bool keeps_images;
-    /* SCRIPT_MUTATION_EFFECT_* of the writes coalesced here. In padding the
-       record already had, on the PSP and on a 64-bit host. */
+    /* SCRIPT_MUTATION_EFFECT_* of the writes coalesced here. */
     uint16_t effects;
-    /* For tree and text changes the bridge probed while the change was
-       visible (stylesheet_tree_change_has_entries): which :has() entries
-       of the journal's plan build (`has_serial`) the writes coalesced here
-       can move, so layout notes only those; UINT64_MAX when unknown. */
-    uint64_t has_entries;
-    /* Set by the layout reuse cache's owner: a geometry build applied this
-       record while its node was in the document, so the cache holds styles
-       resolved with that content present. Content that turns out to be
-       transient (inserted and removed within the turn) still owes the
-       removal's invalidation, once. */
-    bool reuse_seen;
-    /* Set by the same owner when it applied this record to the journal's
-       `reuse_cache`; cleared here when a later write coalesces into the
-       record or rewrites its scope, so only that record is applied again. */
-    bool reuse_applied;
     /* 1 + the index of a record that inserted detached content which held
        this record's node at every write coalesced here (0 when none, or
        when the writes were not all inside the same insertion). Once that
        insertion is transient, these writes changed content no connected
        element can still see (navigation_reuse_detached_only). */
     uint16_t inside_insert;
+    /* One-based chain through earlier mutations in the same bucket. */
+    uint16_t previous_in_bucket;
+    uint8_t changed_token_count;
+    bool changed_tokens_exact : 1;
+    /* First child-list record was an insertion from a detached tree. Only
+       valid within this journal; never inferred from the final DOM alone. */
+    bool inserted_from_detached : 1;
+    /* A read installed this record's stylesheet change ahead of the
+       relayout (script_runtime_set_sheet_settle_callback): the sheet holds
+       it. Cleared when a later write coalesces here. */
+    bool sheet_settled : 1;
+    /* Some write this record coalesces may change a :has() answer
+       (stylesheet_attribute_change_may_affect_has with the exact before and
+       after values; always for tree, text and unclassified changes). The
+       journal's relational_selector_sensitive is the OR of these, except
+       that the focus marker has its own invalidator. */
+    bool relational : 1;
+    /* The removal that set `scope` took the child from after every element
+       sibling: the siblings left kept their positions from the start. */
+    bool removed_last : 1;
+    /* An inline style write of only box geometry: which images and SVG rasters
+       below this element exist and what they draw is as it was. */
+    bool keeps_images : 1;
+    /* Set by the layout reuse cache's owner: a geometry build applied this
+       record while its node was in the document, so the cache holds styles
+       resolved with that content present. Content that turns out to be
+       transient (inserted and removed within the turn) still owes the
+       removal's invalidation, once. */
+    bool reuse_seen : 1;
+    /* Set by the same owner when it applied this record to the journal's
+       `reuse_cache`; cleared here when a later write coalesces into the
+       record or rewrites its scope, so only that record is applied again. */
+    bool reuse_applied : 1;
     /* This record is exactly one empty focus-marker insertion or removal,
        not a value change or a series of coalesced writes. */
-    bool focus_edge;
+    bool focus_edge : 1;
 } ScriptMutationRecord;
 
 typedef struct {
     ScriptMutationRecord records[SCRIPT_MUTATION_JOURNAL_LIMIT];
+    /* One-based indices survive a journal copy. Only the records own nodes. */
+    uint16_t node_heads[SCRIPT_MUTATION_BUCKETS];
     size_t count;
     uint32_t tokens[SCRIPT_MUTATION_TOKEN_POOL];
     size_t token_count;
@@ -1069,6 +1077,11 @@ typedef struct {
     const LayoutReuseCache *reuse_cache;
     uint64_t reuse_epoch;
 } ScriptMutationJournal;
+
+/* Earliest insertion through end (exclusive) enclosing node. With
+   detached_only, connected content is never a temporary probe. */
+uint16_t script_mutation_containing_insert(const ScriptMutationJournal *journal,
+    const lxb_dom_node_t *node, size_t end, bool detached_only);
 
 /* Whether `length` bytes of `name` are `lower` (lower-case ASCII), letters
    compared without case as attribute names are. Inline and locale-free:
@@ -1319,6 +1332,12 @@ static inline const uint32_t *script_mutation_record_tokens(
 }
 
 typedef struct ScriptRuntime ScriptRuntime;
+/* Called with a detached subtree root immediately before the runtime frees
+   it, while every node in it is still valid. A layout reuse cache that keys
+   entries by node pointer evicts the subtree here, which lets removals and
+   innerHTML replacements invalidate their scope instead of resetting. */
+typedef void (*ScriptNodeRetirementCallback)(void *opaque,
+                                             const lxb_dom_node_t *root);
 /* Validation-only owner-thread CPU brackets around entire batches. Host and
    ordinary builds refuse measurement and expose zero metrics. */
 bool script_runtime_validation_cpu_measure(ScriptRuntime *runtime, bool enabled);
@@ -1386,7 +1405,18 @@ bool script_runtime_runnable_state(ScriptRuntime *runtime,
    slice, a due timer task (not a frame callback, which waits for a
    rendering opportunity), or a complete fetch response to deliver. A frame
    loop uses it to start the next turn without waiting for vblank. */
-bool script_runtime_task_runnable(ScriptRuntime *runtime);
+/* Pass NULL for the latency-sensitive ready-only query. Otherwise fold
+   each realm's deadline into the caller's maximum sleep in one scan. */
+typedef struct {
+    unsigned delay_ms;
+    bool poll;
+    bool cleanup;
+} ScriptTaskSchedule;
+bool script_runtime_poll_tasks(ScriptRuntime *runtime, ScriptTaskSchedule *schedule);
+static inline bool script_runtime_task_runnable(ScriptRuntime *runtime)
+{
+    return script_runtime_poll_tasks(runtime, NULL);
+}
 /* Head frame callback's remaining virtual timer-clock milliseconds. This
    native mirror read never invokes author code. Refuses wall-clock wheels,
    ordinary task heads, and unavailable deadlines. */
@@ -1606,16 +1636,37 @@ bool script_window_name_store(ScriptWindowName *name, const char *value,
                               size_t length);
 void script_window_name_release(ScriptWindowName *name);
 
+/* Whether a realm may load fonts of its own: false while web fonts are off
+   or refused. For the main document it also says how far the faces of its
+   rules are. */
+typedef struct {
+    bool main_document;
+    /* A face was newly asked for (stylesheet_use_web_font). */
+    bool asked;
+    /* The rest is set. */
+    bool known;
+    /* A layout with other faces than the last may still come. */
+    bool pending;
+    /* The faces text uses, a bit for each slot. */
+    uint64_t used;
+} ScriptAuthorFonts;
+typedef bool (*ScriptAuthorFontsCallback)(void *opaque,
+                                          ScriptAuthorFonts *fonts);
+
 typedef struct {
     BrowserSession *session;
     /* Borrowed immutable application faces used by Canvas 2D. A NULL set is
        valid for standalone/test runtimes and retains the bounded metric
        fallback in the JavaScript facade. */
     const FontSet *fonts;
-    /* Borrowed policy for author-supplied Canvas fonts. NULL keeps the
-       standalone realm's default. Rechecked before fetch, decode and use. */
-    bool (*canvas_author_fonts_allowed)(const void *opaque);
-    const void *canvas_author_fonts_opaque;
+    /* Borrowed policy for author-supplied fonts. NULL keeps the standalone
+       realm's default. Rechecked before fetch, decode and use. */
+    ScriptAuthorFontsCallback author_fonts;
+    void *author_fonts_opaque;
+    /* As script_runtime_set_node_retirement_callback(), in place before the
+       document's own scripts run: creation may already evaluate them. */
+    ScriptNodeRetirementCallback node_retirement;
+    void *node_retirement_opaque;
     /* Immutable top-level document URL for network partitioning. Child
        runtimes receive their embedder's top-level URL, not their own URL. */
     const char *top_level_url;
@@ -1647,6 +1698,13 @@ typedef struct {
     /* A navigation will publish layout after its early script callbacks.
        Standalone realms have no layout owner and must not wait for it. */
     bool expect_navigation_layout;
+    /* The page's owner loads its frames; without it the bootstrap keeps a
+       frame's document to itself. */
+    bool frames_owned;
+    /* The owner says when the resources of the page are in
+       (script_runtime_settle_load); without it the load event follows
+       DOMContentLoaded at once. */
+    bool load_owned;
     /* Host-test seam for deterministic transport fakes. Production and lab
        callers must leave this false: native realm primitives are otherwise
        installed non-writable, non-configurable, and non-enumerable. */
@@ -1685,9 +1743,17 @@ typedef struct {
        read and written by window.name. NULL keeps the name in the realm
        (a frame's, set with script_runtime_set_window_name). */
     ScriptWindowName *window_name;
+    /* The address Location shows when it is not the document URL that gives
+       the realm its origin and base: about:srcdoc, about:blank, a blob: or
+       data: address. NULL otherwise. */
+    const char *location_href;
 } ScriptRuntimeOptions;
-void script_runtime_set_canvas_author_font_policy(
-    ScriptRuntime *runtime, bool (*allowed)(const void *), const void *opaque);
+void script_runtime_set_author_fonts(ScriptRuntime *runtime,
+                                     ScriptAuthorFontsCallback fonts,
+                                     void *opaque);
+/* The face of the FontFace object with this number, NULL when it is gone. */
+const FontFace *script_runtime_author_font(const ScriptRuntime *runtime,
+                                           uint32_t number);
 
 /* Lab-only repeatability hook. It affects JavaScript entropy sources for
    subsequently-created runtimes; production/live callers leave it disabled.
@@ -2310,8 +2376,31 @@ typedef bool (*ScriptHistoryCallback)(void *opaque, ScriptHistoryAction action,
 typedef struct {
     uint32_t position;
     const char *url;
+    /* history.state as an earlier realm of this document left it, in the
+       realm's own encoding, or NULL. */
+    const char *state;
 } ScriptHistoryTarget;
+/* The lookup's answer for a step that leaves this document. The page learns
+   that the entry exists, never its address. */
+#define SCRIPT_HISTORY_OTHER_DOCUMENT 2u
+typedef enum {
+    SCRIPT_VISIT_NAVIGATE, SCRIPT_VISIT_RELOAD, SCRIPT_VISIT_TRAVERSE
+} ScriptVisitKind;
+/* Before the document's first script: how the visit began, how many entries
+   history will have once it commits, and the state of a revisited entry. */
+void script_runtime_seed_history(ScriptRuntime *runtime, ScriptVisitKind visit,
+                                 unsigned length, uint32_t position,
+                                 const char *state);
+/* The encoded state of the entry at `position`, owned by the runtime's
+   Budget; *state is NULL for none. False when the realm has nothing newer
+   than what it was given. */
+bool script_runtime_history_state(ScriptRuntime *runtime, uint32_t position,
+                                  char **state);
+/* The step of a pending navigation that history.go() asked for; 0 for one
+   with an address. */
+int script_runtime_navigation_delta(const ScriptRuntime *runtime);
 typedef unsigned (*ScriptHistoryLookup)(void *opaque, int delta, ScriptHistoryTarget *target);
+void script_runtime_relocate_history_opaque(ScriptRuntime *runtime, void *opaque);
 void script_runtime_bind_history(ScriptRuntime *runtime,
                                  ScriptHistoryCallback callback,
                                  ScriptHistoryLookup lookup, void *opaque);
@@ -2359,8 +2448,18 @@ ScriptInlineDataEvaluation script_runtime_evaluate_inline_data(
    retaining wrappers for unrelated descendants. Parser-driven loaders call
    this immediately before each author script so earlier markup is visible. */
 bool script_runtime_refresh_named_properties(ScriptRuntime *runtime);
+/* The parser has ended and deferred or module scripts are about to run: the
+   document becomes interactive. Without them finish_loading does it. */
+bool script_runtime_finish_parsing(ScriptRuntime *runtime);
 bool script_runtime_finish_loading(ScriptRuntime *runtime,
                                    ScriptResult *result);
+/* The window's load event waits for images, frames, scripts and sheets the
+   document asked for before it, but no longer than a short limit. The owner
+   calls settle on each turn while waits says so; `pending` is what the owner
+   itself still loads. False when the dispatch failed. */
+bool script_runtime_waits_for_load(const ScriptRuntime *runtime);
+bool script_runtime_settle_load(ScriptRuntime *runtime, bool pending,
+                                ScriptResult *result);
 /* True while author work that can still change the committed document is
    queued. This includes bounded timers/network/script tasks, a partially
    drained QuickJS job checkpoint, and a continued classic-script slice. */
@@ -2375,15 +2474,15 @@ bool script_runtime_message_dispatch_ready(ScriptRuntime *runtime);
 /* Parser and native DOM owners call this after mutations which bypass the JS
    bridge so the next baseURI/resource preparation observes the live tree. */
 void script_runtime_invalidate_document_base(ScriptRuntime *runtime);
-/* Copies the current same-document URL after history.push/replaceState.
-   Loader owners use this instead of the navigation's original URL when a
-   later parser/deferred script resolves a relative resource. */
 /* The Content-Security-Policy of the realm's current document. Loaders that
    outlive a document commit must read it here, not keep a pointer into the
    document they were created for: a transactional commit moves the
    candidate document and frees its storage. */
 const TilefinchContentSecurityPolicy *script_runtime_content_security_policy(
     const ScriptRuntime *runtime);
+/* Copies the current same-document URL after history.push/replaceState.
+   Loader owners use this instead of the navigation's original URL when a
+   later parser/deferred script resolves a relative resource. */
 bool script_runtime_copy_document_url(
     const ScriptRuntime *runtime, char *output, size_t output_size);
 bool script_runtime_copy_top_level_url(
@@ -2421,6 +2520,66 @@ bool script_runtime_configure_messaging(
 typedef void (*ScriptFrameSourceCallback)(void *, ScriptRuntime *, long);
 void script_runtime_watch_frame_sources(ScriptRuntime *runtime,
                                         ScriptFrameSourceCallback callback);
+/* What a script put into one of its document's frames other than through
+   the src and srcdoc attributes, which the owner reads itself. */
+typedef enum {
+    /* The blank document the realm made for the frame and reported. */
+    SCRIPT_FRAME_BLANK,
+    /* The attributes again, for a frame that came back into the document. */
+    SCRIPT_FRAME_ATTRIBUTES,
+    /* `body` is the document: written, or a blob's text. */
+    SCRIPT_FRAME_DOCUMENT,
+    /* A request for `url`; a form's, and a form's POST with `body`. */
+    SCRIPT_FRAME_GET,
+    SCRIPT_FRAME_FORM,
+    SCRIPT_FRAME_POST
+} ScriptFrameNavigationKind;
+/* One Budget allocation that holds its strings too: budget_free frees it. */
+typedef struct ScriptFrameNavigation {
+    struct ScriptFrameNavigation *next;
+    long handle;
+    ScriptFrameNavigationKind kind;
+    /* The document may not be told of the frame's load: it wrote into the
+       frame while handling that event. */
+    bool mute;
+    /* Fetches the document again, whatever its address. */
+    bool reload;
+    bool offered;
+    /* `body` comes from a data: URL, so its origin is opaque. */
+    bool opaque;
+    /* The frame's own document asked for it, and its policies are checked. */
+    bool own;
+    bool own_opaque;
+    /* That document's referrer policy (tilefinch_referrer_policy_code). */
+    uint8_t own_referrer_policy;
+    /* The address of that document. */
+    const char *initiator;
+    const char *url;
+    const char *content_type;
+    const char *body;
+    size_t body_length;
+} ScriptFrameNavigation;
+/* The handle of a navigation of the realm's own frame. */
+#define SCRIPT_FRAME_SELF (-1L)
+/* The largest document or payload a script can hand to a frame. */
+#define SCRIPT_FRAME_DOCUMENT_LIMIT (8u * 1024u * 1024u)
+ScriptFrameNavigation *script_frame_navigation_create(
+    Budget *budget, ScriptFrameNavigationKind kind, const char *url,
+    const char *initiator, const char *content_type, const char *body, size_t body_length);
+/* The frames' navigations wait in the realm, the latest of each, until its
+   owner takes them. A realm no page owns (a unit test's) keeps none. */
+bool script_runtime_frame_navigations_wait(const ScriptRuntime *runtime);
+ScriptFrameNavigation *script_runtime_take_frame_navigation(
+    ScriptRuntime *runtime, long handle);
+/* Hands a navigation to the frame of `handle`, in place of one waiting. */
+void script_runtime_queue_frame_navigation(ScriptRuntime *runtime,
+                                           long handle,
+                                           ScriptFrameNavigation *navigation);
+/* Marks those waiting now; `offered` then drops the ones still untaken,
+   which name no frame of the document. */
+void script_runtime_offer_frame_navigations(ScriptRuntime *runtime);
+void script_runtime_drop_frame_navigations(ScriptRuntime *runtime,
+                                           bool offered);
 /* Native loaders use this immutable realm property when deriving credentials
    and CORS origins for parser-inserted and module scripts. */
 bool script_runtime_origin_is_opaque(const ScriptRuntime *runtime);
@@ -2568,6 +2727,11 @@ long script_runtime_node_handle(ScriptRuntime *runtime,
 long script_runtime_node_weak_handle(ScriptRuntime *runtime,
                                      lxb_dom_node_t *node);
 void script_runtime_node_handle_release(ScriptRuntime *runtime, long handle);
+/* The native side wrote or removed the pointer-state MARKER on NODE: journals
+   it like any attribute change, one that may show images. */
+void script_runtime_note_pointer_marker(ScriptRuntime *runtime,
+                                        lxb_dom_node_t *node,
+                                        const char *marker);
 /* O(handle-table capacity), allocation-free admission check used before a
    native DOM transaction that will require one new provenance handle: a free
    or reusable slot, or a growth step the table may take now. No author code
@@ -2584,6 +2748,15 @@ lxb_dom_node_t *script_runtime_node_handle_resolve(
    than retaining a raw DOM pointer across author-script turns. */
 lxb_dom_node_t *script_runtime_node_handle_resolve_connected(
     const ScriptRuntime *runtime, long handle);
+/* The document's focus moved since the last call, by script or by input:
+   the SCRIPT_FOCUS_* bits, 0 when it did not. *HANDLE is the focused
+   element's, 0 when focus was withdrawn. */
+enum {
+    SCRIPT_FOCUS_MOVED = 1u,
+    /* focus({preventScroll: true}): do not bring it into view. */
+    SCRIPT_FOCUS_KEEPS_SCROLL = 2u
+};
+unsigned script_runtime_take_focus_news(ScriptRuntime *runtime, long *handle);
 /* True after a post-parse script element has been admitted to the native
    dynamic loader. Document rescans use this to avoid executing the
    same node through the parser-oriented loader a second time. */
@@ -2718,12 +2891,18 @@ bool script_runtime_media_capture_allowed(ScriptRuntime *runtime);
 bool script_runtime_page_dialog_policy(ScriptRuntime *runtime,
                                        PageDialogPolicy *policy);
 #endif
+/* EVENT_TYPE is "beforeinput" or "input" around one edit, "inputabort" for
+   an edit that did not happen, or, without events, "selection" to ask for
+   the selection and "select" to set it. SELECTION is packed as in
+   ScriptResult, or negative. */
+#define SCRIPT_INPUT_SELECTION_SCALE 2097152.0
 bool script_runtime_dispatch_input_node(ScriptRuntime *runtime,
                                         lxb_dom_node_t *node,
                                         const char *event_type,
                                         const char *data,
                                         const char *input_type,
                                         const char *current_value,
+                                        double selection,
                                         ScriptResult *result);
 bool script_runtime_dispatch_submit_node(ScriptRuntime *runtime,
                                          lxb_dom_node_t *form,
@@ -2886,7 +3065,7 @@ bool script_runtime_consume_mutations(ScriptRuntime *runtime,
                                       ScriptMutationJournal *result);
 bool script_runtime_consume_navigation(ScriptRuntime *runtime, char *url,
                                        size_t url_size, bool *replace,
-                                       bool *user_activated);
+                                       bool *reload, bool *user_activated);
 bool script_runtime_has_pending_navigation(const ScriptRuntime *runtime);
 /* The browser follows the hyperlink the current activation pressed, as the
    uncancelled click's default action. The popunder guard then refuses a
@@ -2923,8 +3102,17 @@ bool script_runtime_take_form_submission(
     ScriptRuntime *runtime, lxb_dom_node_t **form,
     lxb_dom_node_t **submitter);
 bool script_runtime_consume_scroll(ScriptRuntime *runtime, int *scroll_y);
+/* Whether the page set a scroll position that is still to be consumed. */
+bool script_runtime_scroll_requested(const ScriptRuntime *runtime);
+/* Whether the page set history.scrollRestoration to "manual". */
+bool script_runtime_scroll_manual(const ScriptRuntime *runtime);
 void script_runtime_set_layout(ScriptRuntime *runtime, LayoutDocument *layout,
                                int viewport_height);
+/* The same for the parser's own layout, which the page's replaces: scroll
+   positions script sets on it are kept for that one. */
+void script_runtime_set_parser_layout(ScriptRuntime *runtime,
+                                      LayoutDocument *layout,
+                                      int viewport_height);
 /* The proven region of the truncated layout just set (a bounded focus
    relayout's, NavigationPage bounded_focus_region_end): script may read
    the boxes laid out before its cut and wholly above `region_end`, which
@@ -3042,12 +3230,6 @@ void script_runtime_keep_published_layout(ScriptRuntime *runtime);
 bool script_runtime_take_geometry_layout(ScriptRuntime *runtime,
                                          const ViewportContext *viewport,
                                          LayoutDocument *layout);
-/* Called with a detached subtree root immediately before the runtime frees
-   it, while every node in it is still valid. A layout reuse cache that keys
-   entries by node pointer evicts the subtree here, which lets removals and
-   innerHTML replacements invalidate their scope instead of resetting. */
-typedef void (*ScriptNodeRetirementCallback)(void *opaque,
-                                             const lxb_dom_node_t *root);
 void script_runtime_set_node_retirement_callback(
     ScriptRuntime *runtime, ScriptNodeRetirementCallback callback,
     void *opaque);

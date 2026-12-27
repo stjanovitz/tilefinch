@@ -64,15 +64,79 @@ static bool parse_empty_clip_rect(const Stylesheet *sheet,
     return true;
 }
 
-/* The quick test for style_separate_signed_numbers, which decides. */
-bool style_value_has_joined_sign(const char *text, size_t length)
+/* Whether a value of the property may hold a name the author chose, whose
+   case counts, or a function usually written with a capital, which its
+   parser reads in any case. */
+bool style_property_keeps_case(const char *name, size_t length)
 {
-    for (size_t at = 1; at + 1 < length; at++) {
-        if (text[at] != '-' && text[at] != '+') continue;
-        unsigned char before = (unsigned char) text[at - 1];
-        unsigned char after = (unsigned char) text[at + 1];
-        if ((isdigit(before) || before == '%' || before == ')')
-            && (isdigit(after) || after == '.')) return true;
+    const char *start, *other = NULL;
+    switch (length == 0 ? 0 : name[0] | 0x20) {
+    case '-': return true;
+    case 'c': start = "content"; other = "counter"; break;
+    case 'f': start = "font"; break;
+    case 'g': start = "grid"; break;
+    case 'l': start = "list"; break;
+    case 'q': start = "quotes"; break;
+    case 't': return span_case_equal(name, length, "transform");
+    default: return false;
+    }
+    for (; start != NULL; start = other, other = NULL) {
+        size_t size = strlen(start);
+        if (length >= size && strncasecmp(name, start, size) == 0)
+            return true;
+    }
+    return false;
+}
+
+bool style_value_uses_element_color(const char *text, size_t length)
+{
+    const char *open = memchr(text, '(', length);
+    for (size_t at = open == NULL ? length : 0; at + 11u <= length; at++) {
+        /* light-dark( and currentcolor, by their rarest letter first. */
+        if ((text[at] | 0x20) == 'l' && text[at + 5u] == '-'
+            && strncasecmp(text + at, "light-dark(", 11) == 0) return true;
+        if ((text[at] | 0x20) == 'c' && at + 12u <= length
+            && strncasecmp(text + at, "currentcolor", 12) == 0) return true;
+    }
+    return false;
+}
+
+/* The quick test for style_normalize_value, which decides. Single pass over
+   `text`; skips math functions whose arguments contain `%` or `var(` since
+   style_math_literal cannot fold them. */
+bool style_value_is_odd(const char *text, size_t length, bool keep_case)
+{
+    for (size_t at = 0; at < length; at++) {
+        unsigned char c = (unsigned char) text[at];
+        if (!keep_case && c >= 'A' && c <= 'Z') return true;
+        if ((c == '-' || c == '+') && at != 0 && at + 1u < length) {
+            unsigned char before = (unsigned char) text[at - 1u];
+            unsigned char after = (unsigned char) text[at + 1u];
+            if ((isdigit(before) || before == '%' || before == ')')
+                && (isdigit(after) || after == '.')) return true;
+        } else if (c == '(') {
+            size_t name = at;
+            while (name != 0 && name_character(text[name - 1u])) name--;
+            if (style_math_function(text + name, length - name)) {
+                size_t scan = at + 1u;
+                unsigned depth = 1u;
+                bool foldable = true;
+                for (; scan < length && depth != 0; scan++) {
+                    char ch = text[scan];
+                    if (ch == '(') depth++;
+                    else if (ch == ')') depth--;
+                    else if (ch == '%'
+                             || ((ch | 0x20) == 'v' && scan + 4u <= length
+                                 && (text[scan + 1u] | 0x20) == 'a'
+                                 && (text[scan + 2u] | 0x20) == 'r'
+                                 && text[scan + 3u] == '(')) {
+                        foldable = false;
+                        break;
+                    }
+                }
+                if (foldable) return true;
+            }
+        }
     }
     return false;
 }
@@ -80,10 +144,11 @@ bool style_value_has_joined_sign(const char *text, size_t length)
 /* A sign that starts a number right after a plain number, a percentage or a
    closing parenthesis, as minified values write it: `0-3px` is `0 -3px`.
    After a unit it is not one (`1px-3px` is a single, unknown dimension).
-   Copies `text` with a space before each such sign; returns the length, or
-   0 when there is none or the copy does not fit. */
-size_t style_separate_signed_numbers(const char *text, size_t length,
-                                     char *output, size_t capacity)
+   Copies `text` with a space before each such sign and, without
+   `keep_case`, names, functions and units in lower case; returns the
+   length, or 0 when nothing changes or the copy does not fit. */
+size_t style_normalize_value(const char *text, size_t length, bool keep_case,
+                             char *output, size_t capacity)
 {
     size_t written = 0, separated = 0;
     bool plain = false;
@@ -137,11 +202,43 @@ size_t style_separate_signed_numbers(const char *text, size_t length,
             if (at == name + 3 && at < length && text[at] == '('
                 && span_case_equal(text + name, 3, "url"))
                 while (at < length && text[at] != ')') at++;
+            if (start == name && at < length && text[at] == '('
+                && style_math_function(text + start, length - start)) {
+                /* What is known already reads as a plain value. */
+                size_t stop = at, depth = 0;
+                do {
+                    if (text[stop] == '(') depth++;
+                    if (text[stop++] == ')') depth--;
+                } while (depth != 0 && stop < length);
+                /* A property rounds and clamps a number that is its whole
+                   value itself. */
+                size_t literal = style_math_literal(
+                    text + start, stop - start,
+                    keep_case || start != 0 || stop != length,
+                    output + written, capacity - written);
+                if (literal != 0) {
+                    written += literal;
+                    separated++;
+                    at = stop;
+                    plain = true;
+                    continue;
+                }
+            }
             if (at == start) plain = text[at++] == ')';
         }
         if (at > length) at = length;
         if (written + (at - start) >= capacity) return 0;
         memcpy(output + written, text + start, at - start);
+        bool custom = at - start > 2 && text[start] == '-'
+            && text[start + 1] == '-';
+        bool address = at < length && text[at] == ')' && at - start > 3
+            && span_case_equal(text + start, 4, "url(");
+        for (size_t i = 0; !keep_case && !custom && c != '\'' && c != '"'
+             && i < (address ? 3u : at - start); i++) {
+            char lower = (char) tolower((unsigned char) text[start + i]);
+            separated += lower != output[written + i];
+            output[written + i] = lower;
+        }
         written += at - start;
     }
     if (separated == 0) return 0;
@@ -207,31 +304,89 @@ size_t skip_css_space_and_comments(const char *text, size_t length,
     return at;
 }
 
+const char *style_find_var(const char *text, size_t length)
+{
+    const char *end = text + length, *at = text;
+    while ((at = memchr(at, '(', (size_t) (end - at))) != NULL) {
+        at++;
+        if (at - text < 4 || strncasecmp(at - 4, "var", 3) != 0) continue;
+        size_t name = skip_css_space_and_comments(text, length,
+                                                  (size_t) (at - text));
+        if (length - name > 2
+            && (text[name] == '\\'
+                || (text[name] == '-' && text[name + 1] != '\0'
+                    && strchr(" \t\n\r\f,)", text[name + 2]) == NULL)))
+            return at - 4;
+    }
+    return end;
+}
+
+const uint8_t style_css_special[256] = {
+    ['\''] = 1, ['"'] = 1, ['/'] = 2, ['('] = 3, [')'] = 4,
+    ['{'] = 5, ['}'] = 5, [';'] = 5, ['\\'] = 6
+};
+
+size_t style_css_string_end(const char *text, size_t length, size_t at)
+{
+    char quote = text[at++];
+    while (at < length) {
+        char c = text[at];
+        if (c == '\\' && at + 1 < length) {
+            at += text[at + 1] == '\r' && at + 2 < length
+                && text[at + 2] == '\n' ? 3 : 2;
+            continue;
+        }
+        if (c == '\n' || c == '\r' || c == '\f') return at;
+        at++;
+        if (c == quote) return at;
+    }
+    return length;
+}
+
+size_t style_css_url_end(const char *text, size_t length, size_t open)
+{
+    if (open < 3 || (text[open - 1] | 0x20) != 'l'
+        || (text[open - 2] | 0x20) != 'r' || (text[open - 3] | 0x20) != 'u'
+        || (open > 3 && (isalnum((unsigned char) text[open - 4])
+                         || (text[open - 4] != '\0'
+                             && strchr("-_\\", text[open - 4]) != NULL))))
+        return open;
+    size_t at = open + 1;
+    while (at < length && isspace((unsigned char) text[at])) at++;
+    if (at < length && (text[at] == '"' || text[at] == '\'')) return open;
+    for (; at < length; at++) {
+        if (text[at] == ')') return at;
+        if (text[at] == '\\') at++;
+    }
+    return length;
+}
+
 size_t find_declaration_end(const char *text, size_t length,
                                    size_t at)
 {
-    static const uint8_t special[256] = {
-        ['\''] = 1, ['"'] = 1, ['/'] = 2, ['('] = 3,
-        [')'] = 4, ['{'] = 5, ['}'] = 5, [';'] = 5
-    };
     int parentheses = 0;
     size_t end = at;
+    /* Braces are part of a custom property's value. */
+    bool custom = length - at > 2 && text[at] == '-' && text[at + 1] == '-';
     while (end < length) {
         uint8_t cls = 0;
         while (end < length
-               && (cls = special[(unsigned char) text[end]]) == 0) {
+               && (cls = style_css_special[(unsigned char) text[end]]) == 0) {
             end++;
         }
         if (end >= length) return length;
         char c = text[end];
+        if (custom && c == '{') cls = 3;
+        else if (custom && c == '}' && parentheses > 0) cls = 4;
         if (cls == 5u) {
             if (parentheses == 0) return end;
             end++;
             continue;
         }
         if (cls == 3u) {
-            parentheses++;
-            end++;
+            size_t url = c == '(' ? style_css_url_end(text, length, end) : end;
+            if (url == end) parentheses++;
+            end = url < length ? url + 1u : length;
             continue;
         }
         if (cls == 4u) {
@@ -240,17 +395,11 @@ size_t find_declaration_end(const char *text, size_t length,
             continue;
         }
         if (cls == 1u) {
-            char quote = c;
-            end++;
-            while (end < length) {
-                char q = text[end];
-                if (q == '\\' && end + 1 < length) {
-                    end += 2;
-                    continue;
-                }
-                end++;
-                if (q == quote) break;
-            }
+            end = style_css_string_end(text, length, end);
+            continue;
+        }
+        if (cls == 6u) {
+            end += end + 1 < length ? 2 : 1;
             continue;
         }
         /* cls == 2u: '/' */
@@ -294,6 +443,58 @@ typedef struct {
     uint8_t name_length;
     StylePropertyHandler handler;
 } StylePropertyEntry;
+
+/* The keywords that give a property that is not inherited its initial value. */
+bool style_reset_keyword(const char *value, size_t length)
+{
+    return span_case_equal(value, length, "initial")
+        || span_case_equal(value, length, "unset")
+        || span_case_equal(value, length, "revert")
+        || span_case_equal(value, length, "revert-layer");
+}
+
+/* The place of a declared keyword in `words`, a list parted by bars, or -1:
+   a value that is not in the list is invalid and must leave an earlier
+   declaration standing. The first word is the initial value, which the
+   CSS-wide keywords give too; an inherited property answers `inherit` and
+   `unset` before it asks. */
+static TILEFINCH_OUT_OF_LINE int style_declared_keyword(
+    const StylePropertyParse *parse, const char *words)
+{
+    char resolved[STYLE_KEYWORD_RESOLVED_CAPACITY];
+    if (!style_resolve_value(parse->sheet, parse->value, parse->value_length,
+                             resolved, sizeof(resolved), 0)) return -1;
+    const char *value = resolved;
+    size_t length = strlen(resolved);
+    trim(&value, &length);
+    if (style_reset_keyword(value, length)
+        || span_case_equal(value, length, "inherit")) return 0;
+    for (int index = 0;; index++) {
+        size_t word = strcspn(words, "|");
+        if (word == length && strncasecmp(words, value, length) == 0)
+            return index;
+        if (words[word] == '\0') return -1;
+        words += word + 1u;
+    }
+}
+
+static bool style_inherits_keyword(const StylePropertyParse *parse)
+{
+    return span_case_equal(parse->value, parse->value_length, "inherit")
+        || span_case_equal(parse->value, parse->value_length, "unset");
+}
+
+/* `inherit` and `unset` on an inherited property that the element's defaults
+   already took from its parent: the block says nothing about it. */
+static bool style_inherited_in_place(const StylePropertyParse *parse,
+                                     uint64_t high_bit)
+{
+    if (!style_inherits_keyword(parse)) return false;
+    *parse->mask_high &= ~high_bit;
+    return true;
+}
+
+static bool style_integer_value(const char *text, int *integer);
 
 /* Property families remain in one translation unit so the parser's helpers
    and dispatch table stay private while each CSS responsibility is local. */

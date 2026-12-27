@@ -1,6 +1,7 @@
-/* Transition declarations. Layout never animates, so ComputedStyle holds no
-   transition state; these are retained only so getComputedStyle and the
-   script transition lifecycle (motion.js) see the cascade. Each authored
+/* Transition and animation declarations. ComputedStyle holds no motion
+   state; the transition ones are retained so getComputedStyle and the
+   script transition lifecycle (motion.js) see the cascade, the animation
+   ones for the animation layer too (animations.c). Each authored
    declaration keeps its text in the selector arena and is parsed when an
    element is asked about. */
 
@@ -9,6 +10,19 @@ static int transition_declaration_kind(const char *name, size_t length)
     if (length > 8 && strncasecmp(name, "-webkit-", 8) == 0) {
         name += 8;
         length -= 8;
+    }
+    if (length >= 9 && strncasecmp(name, "animation", 9) == 0) {
+        /* In the order of the enumeration. */
+        static const char *const longhands[STYLE_ANIMATION_LONGHANDS] = {
+            "-name", "-duration", "-delay", "-timing-function",
+            "-iteration-count", "-direction", "-fill-mode", "-play-state",
+            "-timeline"
+        };
+        if (length == 9) return STYLE_ANIMATION_SHORTHAND;
+        for (unsigned i = 0; i < STYLE_ANIMATION_LONGHANDS; i++)
+            if (span_case_equal(name + 9, length - 9, longhands[i]))
+                return (int) (STYLE_ANIMATION_NAME + i);
+        return -1;
     }
     if (length < 10 || strncasecmp(name, "transition", 10) != 0) return -1;
     if (length == 10) return STYLE_TRANSITION_SHORTHAND;
@@ -23,39 +37,26 @@ static int transition_declaration_kind(const char *name, size_t length)
     return -1;
 }
 
-static bool transition_time_ms(const char *text, size_t length, double *ms)
+bool transition_time_ms(const char *text, size_t length, double *ms)
 {
-    char buffer[32];
-    if (length == 0 || length >= sizeof(buffer)) return false;
-    memcpy(buffer, text, length);
-    buffer[length] = '\0';
-    char *unit = NULL;
-    double value = strtod(buffer, &unit);
-    if (unit == buffer || !isfinite(value)) return false;
-    if (strcasecmp(unit, "s") == 0) value *= 1000.0;
-    else if (strcasecmp(unit, "ms") != 0) return false;
-    *ms = value;
-    return true;
+    return style_math_scalar(NULL, text, length, STYLE_MATH_TYPE_TIME, ms);
 }
 
 /* A CSS <number> (or, when `integer`, an <integer>: no fraction or
    exponent), the whole span; a math function resolving to a number is
    accepted too. *number receives its value. */
-static bool timing_number(const char *text, size_t length, bool integer,
+bool timing_number(const char *text, size_t length, bool integer,
                           double *number)
 {
     if (length == 0) return false;
     if (text[length - 1] == ')') {
         /* Not capped at +/-10: steps(calc(12)) and cubic-bezier(0.3,
            calc(-12), 0.7, 1) are as valid as their literal forms. */
-        int64_t thousandths = 0;
-        if (!style_math_resolve_number_thousandths_wide(
-                NULL, text, length, &thousandths))
-            return false;
+        if (!style_math_scalar(NULL, text, length, STYLE_MATH_TYPE_NUMBER,
+                               number)) return false;
         /* An <integer> position rounds a math result to the nearest
            integer, as CSS Values requires. */
-        *number = integer ? round((double) thousandths / 1000.0)
-                          : (double) thousandths / 1000.0;
+        if (integer) *number = round(*number);
         return true;
     }
     size_t at = text[0] == '+' || text[0] == '-' ? 1u : 0u;
@@ -152,7 +153,10 @@ bool style_timing_function(const char *text, size_t length,
     trim(&text, &length);
     for (size_t i = 0; i < sizeof(keywords) / sizeof(keywords[0]); i++) {
         if (span_case_equal(text, length, keywords[i])) {
-            snprintf(output, output_size, "%s", keywords[i]);
+            /* The step keywords serialize as the steps() they stand for. */
+            snprintf(output, output_size, "%s",
+                     i == 5u ? "steps(1, start)"
+                         : i == 6u ? "steps(1)" : keywords[i]);
             return true;
         }
     }
@@ -191,24 +195,28 @@ bool style_timing_function(const char *text, size_t length,
                                 &at, &end)) {
         const char *argument = arguments + at;
         size_t argument_length = end - at;
+        bool position_argument = kind == STEPS && count == 1u;
         if (argument_length == 0
-            || (count != 0
+            || (count != 0 && !position_argument
                 && !timing_append(output, output_size, &used, ", ", 2)))
             return false;
         if (kind == LINEAR) {
             if (!timing_linear_stop(argument, argument_length, output,
                                     output_size, &used)) return false;
-        } else if (kind == STEPS && count == 1u) {
+        } else if (position_argument) {
             size_t position = 0;
             while (position < sizeof(step_positions) / sizeof(step_positions[0])
                    && !span_case_equal(argument, argument_length,
                                        step_positions[position])) position++;
             if (position == sizeof(step_positions) / sizeof(step_positions[0])
                 /* jump-none needs two or more steps. */
-                || (position == 2u && steps < 2.0)
-                || !timing_append(output, output_size, &used,
-                                  step_positions[position],
-                                  strlen(step_positions[position])))
+                || (position == 2u && steps < 2.0)) return false;
+            /* The end is where a step falls unless told otherwise. */
+            if (position != 1u && position != 5u
+                && (!timing_append(output, output_size, &used, ", ", 2)
+                    || !timing_append(output, output_size, &used,
+                                      step_positions[position],
+                                      strlen(step_positions[position]))))
                 return false;
         } else {
             double number = 0.0;
@@ -428,7 +436,7 @@ static bool transition_parse(StyleTransitionKind kind, const char *text,
     return transition_parse_lists(kind, text, length, true, output);
 }
 
-static bool transition_value_is_css_wide(const char *text, size_t length)
+bool transition_value_is_css_wide(const char *text, size_t length)
 {
     return span_case_equal(text, length, "initial")
         || span_case_equal(text, length, "inherit")
@@ -445,24 +453,90 @@ static bool transition_value_has_var(const char *text, size_t length)
     return false;
 }
 
+static bool transition_value_has_comment(const char *text, size_t length)
+{
+    char quote = 0;
+    for (size_t i = 0; i + 1u < length; i++) {
+        if (quote != 0) {
+            if (text[i] == '\\' && i + 1u < length) i++;
+            else if (text[i] == quote) quote = 0;
+            continue;
+        }
+        if (text[i] == '\'' || text[i] == '"') quote = text[i];
+        else if (text[i] == '/' && text[i + 1u] == '*') return true;
+    }
+    return false;
+}
+
+static bool motion_value_valid_plain(StyleTransitionKind kind,
+                                     const char *value, size_t length)
+{
+    if (transition_value_is_css_wide(value, length)
+        || transition_value_has_var(value, length)) return true;
+    if (kind >= STYLE_ANIMATION_SHORTHAND)
+        return style_animation_value_valid(kind, value, length);
+    StyleTransitionComputed parsed;
+    transition_initial(&parsed);
+    return transition_parse(kind, value, length, &parsed);
+}
+
+static TILEFINCH_OUT_OF_LINE bool motion_value_valid_uncommented(
+    StyleTransitionKind kind, const char *value, size_t length)
+{
+    char text[STYLE_CUSTOM_RESOLVED_CAPACITY];
+    return style_resolve_value(NULL, value, length, text, sizeof(text), 0)
+        && motion_value_valid_plain(kind, text, strlen(text));
+}
+
+/* Whether the value can be kept: one with var() is checked once that is
+   resolved. */
+static bool motion_value_valid(StyleTransitionKind kind, const char *value,
+                               size_t length)
+{
+    if (transition_value_is_css_wide(value, length)
+        || transition_value_has_var(value, length)) return true;
+    if (transition_value_has_comment(value, length))
+        return motion_value_valid_uncommented(kind, value, length);
+    return motion_value_valid_plain(kind, value, length);
+}
+
+/* Whether a transition or animation declaration is valid, or -1 for any
+   other property. */
+int style_motion_value_supported(const char *name, size_t name_length,
+                                 const char *value, size_t value_length)
+{
+    if (name_length > 8 && strncasecmp(name, "-webkit-", 8) == 0) {
+        name += 8;
+        name_length -= 8;
+    }
+    int kind = transition_declaration_kind(name, name_length);
+    if (kind < 0 && !span_case_equal(name, name_length,
+                                     "animation-composition"))
+        return name_length >= 9 && strncasecmp(name, "animation", 9) == 0
+            ? 0 : -1;
+    if (kind < 0 || span_case_equal(value, value_length, "revert-rule"))
+        return value_length != 0;
+    return value_length != 0
+        && motion_value_valid((StyleTransitionKind) kind, value, value_length);
+}
+
 /* Retains one authored transition declaration. A value that cannot parse
    is dropped as CSS drops an invalid declaration; one using var() is kept
    and checked when it is resolved. */
-static bool add_transition_rule(Stylesheet *sheet, const char *selector,
+bool stylesheet_add_motion_rule(Stylesheet *sheet, const char *selector,
                                 size_t selector_length,
                                 StyleTransitionKind kind, const char *value,
                                 size_t value_length, unsigned specificity,
                                 unsigned order, bool important,
                                 PseudoElement pseudo)
 {
-    if (selector_length >= STYLE_SELECTOR_TEXT_CAPACITY
-        || value_length >= STYLE_TRANSITION_VALUE_CAPACITY) return true;
-    if (!transition_value_is_css_wide(value, value_length)
-        && !transition_value_has_var(value, value_length)) {
-        StyleTransitionComputed parsed;
-        transition_initial(&parsed);
-        if (!transition_parse(kind, value, value_length, &parsed)) return true;
-    }
+    /* Frames are text the parser composed: they have no cap of their own. */
+    bool frames = kind == STYLE_KEYFRAMES;
+    if (selector_length >= STYLE_SELECTOR_CHUNK_MAX_BYTES
+        || value_length >= (frames ? UINT16_MAX
+                                   : STYLE_TRANSITION_VALUE_CAPACITY))
+        return true;
+    if (!frames && !motion_value_valid(kind, value, value_length)) return true;
     if (sheet->transition_rule_count == sheet->transition_rule_capacity) {
         size_t capacity = sheet->transition_rule_capacity == 0
             ? 16 : sheet->transition_rule_capacity * 2;
@@ -475,7 +549,8 @@ static bool add_transition_rule(Stylesheet *sheet, const char *selector,
     }
     /* A long value (a linear() easing of many stops) draws on the sheet's
        long-value allowance; past it the declaration is dropped. */
-    bool long_value = value_length >= STYLE_TRANSITION_SHORT_VALUE_CAPACITY;
+    bool long_value = !frames
+        && value_length >= STYLE_TRANSITION_SHORT_VALUE_CAPACITY;
     if (long_value && value_length + 1u > STYLE_CUSTOM_LONG_VALUE_BYTES
                                           - sheet->custom_value_long_bytes)
         return true;
@@ -488,6 +563,7 @@ static bool add_transition_rule(Stylesheet *sheet, const char *selector,
     uint8_t fast_key_length = 0;
     uint8_t fast_key_suffix = selector_fast_key_suffix(
         stored_selector, selector_length, &fast_key_length);
+    sheet->animation_rules_linked = false;
     sheet->transition_rules[sheet->transition_rule_count++] =
         (StyleTransitionRule) {
             .selector = stored_selector,
@@ -496,7 +572,7 @@ static bool add_transition_rule(Stylesheet *sheet, const char *selector,
             .value_length = (uint16_t) value_length,
             .kind = (uint8_t) kind,
             .pseudo = (uint8_t) pseudo,
-            .container_query = sheet->current_container_query,
+            .container_query = frames ? 0 : sheet->current_container_query,
             .important = important,
             .fast_key_suffix_bytes = fast_key_suffix,
             .fast_key_length = fast_key_length,
@@ -508,7 +584,7 @@ static bool add_transition_rule(Stylesheet *sheet, const char *selector,
     return true;
 }
 
-static bool transition_rule_later(const StyleTransitionRule *candidate,
+bool transition_rule_later(const StyleTransitionRule *candidate,
                                   const StyleTransitionRule *current)
 {
     if (current == NULL) return true;
@@ -516,6 +592,9 @@ static bool transition_rule_later(const StyleTransitionRule *candidate,
         return candidate->important;
     if (candidate->origin != current->origin)
         return candidate->origin > current->origin;
+    bool candidate_inline = candidate->selector == NULL;
+    bool current_inline = current->selector == NULL;
+    if (candidate_inline != current_inline) return candidate_inline;
     if (candidate->layer != current->layer) {
         if (!candidate->important) {
             if (candidate->layer == UINT_MAX) return true;
@@ -531,61 +610,116 @@ static bool transition_rule_later(const StyleTransitionRule *candidate,
     return candidate->order >= current->order;
 }
 
+/* `base` is a group's shorthand; its longhands follow it. */
 static void transition_consider(const StyleTransitionRule *rule,
-                                const StyleTransitionRule *winners[4])
+                                unsigned base, unsigned longhands,
+                                const StyleTransitionRule **winners)
 {
-    for (unsigned longhand = 0; longhand < 4u; longhand++) {
-        if ((rule->kind == STYLE_TRANSITION_SHORTHAND
-             || rule->kind == longhand + 1u)
+    for (unsigned longhand = 0; longhand < longhands; longhand++) {
+        if ((rule->kind == base || rule->kind == base + longhand + 1u)
             && transition_rule_later(rule, winners[longhand]))
             winners[longhand] = rule;
     }
 }
 
-static bool transition_computed(
-    const Stylesheet *sheet, lxb_dom_node_t *node, PseudoElement pseudo,
-    bool timings, StyleTransitionComputed *output)
+/* Whether `rule` could still displace any current winner in `winners`. */
+static bool transition_can_win(const StyleTransitionRule *rule,
+                               unsigned base, unsigned longhands,
+                               const StyleTransitionRule *const *winners)
 {
-    if (output == NULL) return false;
-    transition_initial(output);
-    if (sheet == NULL || node == NULL) return true;
-    const StyleTransitionRule *winners[4] = {NULL, NULL, NULL, NULL};
-    if (sheet->transition_rule_count != 0) {
-        Stylesheet *mutable_sheet = (Stylesheet *) sheet;
+    if (rule->kind == base) {
+        for (unsigned longhand = 0; longhand < longhands; longhand++)
+            if (transition_rule_later(rule, winners[longhand])) return true;
+        return false;
+    }
+    unsigned longhand = (unsigned) rule->kind - base - 1u;
+    return longhand < longhands
+        && transition_rule_later(rule, winners[longhand]);
+}
+
+/* Each motion rule belongs to one of three disjoint groups (transition,
+   animation, keyframes), so one `next_motion` step field links all three
+   independently with zero extra per-rule bytes. */
+void style_motion_rules_link(Stylesheet *sheet)
+{
+    if (sheet->transition_rule_count > UINT16_MAX) {
+        sheet->first_animation_rule = 0;
+        sheet->first_transition_rule = 0;
+        sheet->first_keyframes_rule = 0;
+        sheet->animation_rules_linked = true;
+        return;
+    }
+    size_t next_anim = SIZE_MAX;
+    size_t next_trans = SIZE_MAX;
+    size_t next_kf = SIZE_MAX;
+    for (size_t i = sheet->transition_rule_count; i-- != 0;) {
+        StyleTransitionRule *rule = &sheet->transition_rules[i];
+        size_t *head;
+        if (rule->kind == STYLE_KEYFRAMES) head = &next_kf;
+        else if (rule->kind >= STYLE_ANIMATION_SHORTHAND) head = &next_anim;
+        else head = &next_trans;
+        size_t step = *head == SIZE_MAX ? 0 : *head - i;
+        rule->next_motion = (uint16_t) step;
+        *head = i;
+    }
+    sheet->first_animation_rule = next_anim;
+    sheet->first_transition_rule = next_trans;
+    sheet->first_keyframes_rule = next_kf;
+    sheet->animation_rules_linked = true;
+}
+
+void style_motion_winners(const Stylesheet *sheet, lxb_dom_node_t *node,
+                          PseudoElement pseudo, unsigned base,
+                          unsigned longhands,
+                          const StyleTransitionRule **winners,
+                          StyleTransitionRule *inline_rules)
+{
+    Stylesheet *mutable_sheet = (Stylesheet *) sheet;
+    bool animations = base == STYLE_ANIMATION_SHORTHAND;
+    if (!sheet->animation_rules_linked)
+        style_motion_rules_link(mutable_sheet);
+    bool linked = sheet->transition_rule_count <= UINT16_MAX;
+    size_t first = !linked ? 0
+        : (animations ? sheet->first_animation_rule
+                      : sheet->first_transition_rule);
+    if (first < sheet->transition_rule_count) {
         stylesheet_prepare_rule_index(mutable_sheet);
         style_relative_selector_cache_begin(mutable_sheet);
         StyleMatchSubject subject = {0};
         style_match_subject_prepare(node, &subject);
-        for (size_t i = 0; i < sheet->transition_rule_count; i++) {
+        for (size_t i = first, step = 1u;
+             step != 0 && i < sheet->transition_rule_count; i += step) {
             const StyleTransitionRule *rule = &sheet->transition_rules[i];
-            if (rule->pseudo != (uint8_t) pseudo
+            if (linked) step = rule->next_motion;
+            if (rule->kind < base || rule->kind > base + longhands
+                || rule->pseudo != (uint8_t) pseudo
+                || !transition_can_win(rule, base, longhands, winners)
                 || !style_selector_fast_key_matches(
                        sheet, rule->selector, rule->selector_length,
                        rule->fast_key_suffix_bytes, rule->fast_key_length,
                        &subject)
                 || !style_container_query_matches(
-                       sheet, rule->container_query, node)
+                       sheet, rule->container_query, node, pseudo)
                 || !style_adopted_rule_in_scope(
                        sheet, rule->origin, rule->order >> 8, rule->selector,
-                       rule->selector_length, node, NULL)
+                       rule->selector_length, node, &subject)
                 || !style_selector_matches_profiled(
                        sheet, node, rule->selector, rule->selector_length))
                 continue;
-            transition_consider(rule, winners);
+            transition_consider(rule, base, longhands, winners);
         }
         style_relative_selector_cache_end(mutable_sheet);
     }
     /* The style attribute beats every rule of equal importance; among its
-       own declarations the later one wins. */
-    StyleTransitionRule inline_rules[8];
-    size_t inline_count = 0;
+       own declarations the later one wins, so one slot for each kind holds
+       every declaration that can. */
     size_t attribute_length = 0;
     const char *attribute = pseudo != PSEUDO_NONE
             || (sheet->block_inline_style_attributes
                 && !document_style_attribute_cssom_authorized(node))
         ? NULL : document_attribute(node, "style", &attribute_length);
-    for (size_t at = 0; attribute != NULL && at < attribute_length
-             && inline_count < sizeof(inline_rules) / sizeof(inline_rules[0]);) {
+    unsigned order = 0;
+    for (size_t at = 0; attribute != NULL && at < attribute_length;) {
         at = skip_css_space_and_comments(attribute, attribute_length, at);
         if (at >= attribute_length) break;
         size_t end = find_declaration_end(attribute, attribute_length, at);
@@ -604,9 +738,11 @@ static bool transition_computed(
                 trim(&value, &value_length);
             }
             int kind = transition_declaration_kind(name, name_length);
-            if (kind >= 0 && value_length < UINT16_MAX) {
-                StyleTransitionRule *rule = &inline_rules[inline_count];
-                *rule = (StyleTransitionRule) {
+            if (kind >= (int) base && kind <= (int) (base + longhands)
+                && value_length < UINT16_MAX
+                && style_motion_value_supported(name, name_length, value,
+                                                value_length) > 0) {
+                StyleTransitionRule rule = {
                     .value = value,
                     .value_length = (uint16_t) value_length,
                     .kind = (uint8_t) kind,
@@ -614,14 +750,59 @@ static bool transition_computed(
                     .origin = 0,
                     .layer = UINT_MAX,
                     .specificity = UINT_MAX,
-                    .order = (unsigned) inline_count
+                    .order = order++
                 };
-                transition_consider(rule, winners);
-                inline_count++;
+                StyleTransitionRule *slot = &inline_rules[kind - (int) base];
+                if (slot->value == NULL
+                    || transition_rule_later(&rule, slot)) {
+                    *slot = rule;
+                    transition_consider(slot, base, longhands, winners);
+                }
             }
         }
         at = end + (end < attribute_length);
     }
+}
+
+const char *style_motion_rule_value(const Stylesheet *sheet,
+                                    lxb_dom_node_t *node,
+                                    PseudoElement pseudo,
+                                    const StyleTransitionRule *rule,
+                                    char resolved[STYLE_CUSTOM_RESOLVED_CAPACITY],
+                                    size_t *length)
+{
+    if (rule == NULL
+        || transition_value_is_css_wide(rule->value, rule->value_length))
+        return NULL;
+    *length = rule->value_length;
+    if (!transition_value_has_var(rule->value, rule->value_length)
+        && !transition_value_has_comment(rule->value, rule->value_length))
+        return rule->value;
+    StyleResolveScratch *scratch = sheet->resolve_scratch;
+    if (scratch == NULL) return NULL;
+    StyleResolveScratch saved = *scratch;
+    scratch->resolution_node = node;
+    scratch->resolution_pseudo = pseudo;
+    bool valid = style_resolve_value(
+        sheet, rule->value, rule->value_length, resolved,
+        STYLE_CUSTOM_RESOLVED_CAPACITY, 0);
+    *scratch = saved;
+    if (!valid) return NULL;
+    *length = strlen(resolved);
+    return resolved;
+}
+
+static bool transition_computed(
+    const Stylesheet *sheet, lxb_dom_node_t *node, PseudoElement pseudo,
+    bool timings, StyleTransitionComputed *output)
+{
+    if (output == NULL) return false;
+    transition_initial(output);
+    if (sheet == NULL || node == NULL) return true;
+    const StyleTransitionRule *winners[4] = {NULL, NULL, NULL, NULL};
+    StyleTransitionRule inline_rules[5] = {{0}};
+    style_motion_winners(sheet, node, pseudo, STYLE_TRANSITION_SHORTHAND, 4u,
+                         winners, inline_rules);
     /* One shorthand commonly wins all four longhands: parse each distinct
        winner once and take every longhand it won from that parse. */
     unsigned longhands = timings ? 4u : 3u;
@@ -630,30 +811,15 @@ static bool transition_computed(
         bool parsed_already = false;
         for (unsigned earlier = 0; earlier < longhand; earlier++)
             parsed_already |= winners[earlier] == rule;
-        if (rule == NULL || parsed_already
-            || transition_value_is_css_wide(rule->value, rule->value_length))
-            continue;
-        const char *value = rule->value;
-        size_t value_length = rule->value_length;
+        if (rule == NULL || parsed_already) continue;
+        size_t value_length = 0;
         char resolved[STYLE_CUSTOM_RESOLVED_CAPACITY];
-        bool has_var = transition_value_has_var(value, value_length);
-        /* Sheet rules without var() were validated when they were added
-           (add_transition_rule); style-attribute and var() values were
-           not, so they still validate their easings. */
-        bool validated = rule->selector != NULL && !has_var;
-        if (has_var) {
-            StyleResolveScratch *scratch = sheet->resolve_scratch;
-            if (scratch == NULL) continue;
-            StyleResolveScratch saved = *scratch;
-            scratch->resolution_node = node;
-            scratch->resolution_pseudo = pseudo;
-            bool valid = style_resolve_value(
-                sheet, value, value_length, resolved, sizeof(resolved), 0);
-            *scratch = saved;
-            if (!valid) continue;
-            value = resolved;
-            value_length = strlen(resolved);
-        }
+        const char *value = style_motion_rule_value(
+            sheet, node, pseudo, rule, resolved, &value_length);
+        if (value == NULL) continue;
+        /* A value that needed no resolving was validated when it was added or
+           read from the attribute; the others still validate their easings. */
+        bool validated = value != resolved;
         StyleTransitionComputed parsed;
         transition_initial(&parsed);
         if (!transition_parse_lists((StyleTransitionKind) rule->kind, value,

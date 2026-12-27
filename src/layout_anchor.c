@@ -16,7 +16,7 @@
 #include <string.h>
 #include <strings.h>
 
-#define LAYOUT_ANCHOR_ENTRY_LIMIT 128u
+#define LAYOUT_ANCHOR_ENTRY_LIMIT 4096u
 /* Queued boxes grow on demand up to this bound; past it a box is placed at
    once with the anchors laid out so far. */
 #define LAYOUT_ANCHOR_JOB_LIMIT 1024u
@@ -50,8 +50,9 @@ typedef struct {
 } LayoutAnchorJob;
 
 struct LayoutAnchorTable {
-    LayoutAnchorEntry entries[LAYOUT_ANCHOR_ENTRY_LIMIT];
+    LayoutAnchorEntry *entries;
     size_t entry_count;
+    size_t entry_capacity;
     LayoutAnchorJob *jobs;
     size_t job_count;
     size_t job_capacity;
@@ -95,6 +96,9 @@ typedef struct {
     bool found[LAYOUT_ANCHOR_FIND_CACHE];
     AnchorRect rect[LAYOUT_ANCHOR_FIND_CACHE];
     size_t count;
+    /* The job is a generated box of the target node: its anchor may be in
+       that node, which may also scope it. */
+    bool generated;
 } AnchorFindCache;
 
 typedef struct {
@@ -175,6 +179,7 @@ static LayoutAnchorTable *anchor_table_ensure(LayoutContext *context)
 void layout_anchor_destroy(Budget *budget, LayoutAnchorTable *anchors)
 {
     if (budget != NULL && anchors != NULL) {
+        budget_free(budget, anchors->entries);
         budget_free(budget, anchors->jobs);
         budget_free(budget, anchors);
     }
@@ -239,6 +244,10 @@ void layout_anchor_register_node(LayoutContext *context, lxb_dom_node_t *node,
                 }
             }
             if (!duplicate) {
+                if (!layout_list_reserve(context, &table->entries,
+                                         &table->entry_capacity,
+                                         table->entry_count,
+                                         sizeof(*table->entries))) return;
                 table->entries[table->entry_count++] = (LayoutAnchorEntry) {
                     .node = node,
                     .name_hash = hash,
@@ -339,8 +348,8 @@ bool layout_anchor_defer(LayoutContext *context, lxb_dom_node_t *node,
     /* An absolutely positioned box is its own formatting context: the
        floats of the flow it was found in are not its own, and that flow's
        line state is gone by the time the job runs. */
-    job.positioned_box.float_exclusions = NULL;
     job.positioned_box.float_count = 0;
+    job.positioned_box.inline_host = NULL;
     LayoutAnchorTable *table = anchor_table_ensure(context);
     if (table != NULL && anchor_jobs_reserve(context->layout->budget, table)) {
         table->jobs[table->job_count++] = job;
@@ -568,9 +577,10 @@ static lxb_dom_node_t *find_popover_invoker(const LayoutContext *context,
 static bool anchor_lookup(const LayoutContext *context,
                           lxb_dom_node_t *target_node,
                           const lxb_dom_node_t *cb_node,
-                          uint32_t name_hash, AnchorRect *out)
+                          uint32_t name_hash, bool generated, AnchorRect *out)
 {
     if (name_hash == 0) {
+        if (generated) return false;
         lxb_dom_node_t *invoker = find_popover_invoker(context, target_node);
         if (invoker == NULL) return false;
         return anchor_rect_from_node(context, invoker, cb_node, false, out);
@@ -579,14 +589,16 @@ static bool anchor_lookup(const LayoutContext *context,
     const LayoutAnchorTable *table = context->anchors;
     bool rules = table->scope_rules;
     lxb_dom_node_t *target_scope = nearest_anchor_scope(
-        context->sheet, target_node->parent, name_hash, rules);
+        context->sheet, generated ? target_node : target_node->parent,
+        name_hash, rules);
     const LayoutAnchorEntry *best = NULL;
     for (size_t i = table->entry_count; i != 0; i--) {
         const LayoutAnchorEntry *entry = &table->entries[i - 1u];
         if (entry->name_hash != name_hash) continue;
         if (best != NULL && !document_node_within(entry->node, best->node))
             continue;
-        if (document_node_within(entry->node, target_node)) continue;
+        if (!generated && document_node_within(entry->node, target_node))
+            continue;
         if (cb_node != NULL && !document_node_within(entry->node, cb_node))
             continue;
         lxb_dom_node_t *entry_scope = nearest_anchor_scope(
@@ -617,7 +629,8 @@ static bool layout_anchor_find(const LayoutContext *context,
         if (cache->found[i]) *out = cache->rect[i];
         return cache->found[i];
     }
-    bool found = anchor_lookup(context, target_node, cb_node, name_hash, out);
+    bool found = anchor_lookup(context, target_node, cb_node, name_hash,
+                               cache != NULL && cache->generated, out);
     if (cache != NULL && cache->count < LAYOUT_ANCHOR_FIND_CACHE) {
         cache->hash[cache->count] = name_hash;
         cache->found[cache->count] = found;
@@ -1545,6 +1558,41 @@ static TILEFINCH_OUT_OF_LINE void anchor_job_parent_style(
    for position-try-order, which measures the room each option leaves,
    and for the attempt, which places the box in it. Returns the rule the
    option names when it has declarations to apply. */
+/* Whether a positioned generated box takes a length from an anchor. */
+bool layout_anchor_pseudo_uses(const LayoutContext *context,
+                               const ComputedStyle *style)
+{
+    return context->sheet != NULL && context->sheet->has_anchor_rules
+        && style_has_anchor_math(context->sheet, style);
+}
+
+/* Gives it the lengths, against the anchors laid out so far. */
+TILEFINCH_OUT_OF_LINE void layout_anchor_resolve_pseudo(
+    LayoutContext *context, lxb_dom_node_t *node, PseudoElement pseudo,
+    const PositionedBox *containing, ComputedStyle *style)
+{
+    char name[STYLE_RETAINED_VALUE_CAPACITY];
+    AnchorFindCache cache = {.generated = true};
+    AnchorEvalContext eval = {
+        .context = context, .target_node = node, .cb_node = containing->node,
+        .cache = &cache, .rtl = containing->direction_rtl,
+        .imcb_x = containing->x, .imcb_y = containing->y,
+        .imcb_w = containing->width,
+        .imcb_h = positioned_box_height_known(containing)
+            ? containing->height : 0
+    };
+    if (style_retained_pseudo_property_value(
+            context->sheet, node, pseudo, "position-anchor", 15, name,
+            sizeof(name))
+        && anchor_is_dashed_ident(name, strlen(name))) {
+        eval.default_anchor_hash = style_anchor_ident_hash(name, strlen(name));
+        eval.has_default_anchor = layout_anchor_find(
+            context, &cache, node, containing->node, eval.default_anchor_hash,
+            &eval.default_anchor);
+    }
+    anchor_resolve_style_lengths(context->sheet, style, &eval);
+}
+
 typedef struct {
     PositionAreaSpec area;
     uint32_t hash;
@@ -1938,6 +1986,12 @@ static TILEFINCH_OUT_OF_LINE bool anchor_run_job(
     return true;
 }
 
+/* The box queued last paints before the command `at`. */
+void layout_anchor_place_last_job(LayoutContext *context, size_t at)
+{
+    context->anchors->jobs[context->anchors->job_count - 1u].paint_anchor = at;
+}
+
 size_t layout_anchor_job_count(const LayoutContext *context)
 {
     return context->anchors == NULL ? 0 : context->anchors->job_count;
@@ -2020,7 +2074,6 @@ bool layout_anchor_finish_host(LayoutContext *context,
         cb.height_provisional = false;
     }
     if (cb.fixed_node == host) cb.fixed_height = padding_height;
-    cb.float_exclusions = NULL;
     cb.float_count = 0;
     return anchor_run_jobs(context, host, first, &cb, NULL, NULL);
 }

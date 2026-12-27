@@ -311,18 +311,28 @@ static void svg_shadow_blur_axis(unsigned char *plane, unsigned char *line,
     }
 }
 
+static uint32_t svg_shadow_recip[256];
+static bool svg_shadow_recip_ready;
+
+static inline unsigned svg_shadow_div255(unsigned v)
+{
+    return ((v + 128u) * 257u) >> 16;
+}
+
 static void svg_shadow_pixel(unsigned char *pixel, uint32_t rgb,
                               unsigned alpha, bool inset)
 {
     unsigned retained = pixel[3];
-    unsigned keep = inset ? (retained * (255u - alpha) + 127u) / 255u : retained;
-    unsigned add = inset ? alpha : (alpha * (255u - retained) + 127u) / 255u;
+    unsigned keep = inset ? svg_shadow_div255(retained * (255u - alpha)) : retained;
+    unsigned add = inset ? alpha : svg_shadow_div255(alpha * (255u - retained));
     if (!add) return;
     unsigned combined = keep + add;
+    uint32_t recip = svg_shadow_recip[combined];
+    unsigned half = combined >> 1;
     for (unsigned c = 0; c < 3; c++) {
         unsigned channel = rgb >> (16u - c * 8u) & 255u;
-        pixel[c] = (unsigned char)((keep * pixel[c] + add * channel + combined / 2u)
-                                   / combined);
+        pixel[c] = (unsigned char)(((uint64_t)(keep * pixel[c] + add * channel + half)
+                                    * recip) >> 24);
     }
     pixel[3] = (unsigned char)combined;
 }
@@ -370,6 +380,11 @@ static void svg_shadow_paint(SvgViewportParser *context, const NSVGimage *svg,
     float hard = f->shorthand ? 1.0f : f->hard_alpha;
     for (size_t i = 0; i < count; i++)
         mask[i] = (unsigned char)fminf(255.0f, pixels[4*i+3] * hard + 0.5f);
+    if (!svg_shadow_recip_ready) {
+        for (uint32_t d = 1u; d <= 255u; d++)
+            svg_shadow_recip[d] = ((UINT32_C(1) << 24) + d - 1u) / d;
+        svg_shadow_recip_ready = true;
+    }
     unsigned drops = 0;
     while (drops < f->count && !f->layers[drops].inset) drops++;
     for (unsigned i = 0; i < f->count; i++) {
@@ -388,15 +403,21 @@ static void svg_shadow_paint(SvgViewportParser *context, const NSVGimage *svg,
         for (int y = y0; y < y1; y++) {
             svg_cooperate();
             int from_y = y - dy;
+            if (!layer->inset && (from_y < y0 || from_y >= y1)) continue;
+            const unsigned char *src_row =
+                (from_y < y0 || from_y >= y1) ? NULL
+                : source + (size_t)from_y * width;
             for (int x = x0; x < x1; x++) {
                 size_t at = (size_t)y*width + x;
                 int from_x = x - dx;
-                unsigned coverage = from_x < x0 || from_x >= x1 || from_y < y0 || from_y >= y1
-                    ? 0u : source[(size_t)from_y*width + from_x];
+                unsigned coverage = src_row == NULL || from_x < x0 || from_x >= x1
+                    ? 0u : src_row[from_x];
                 if (layer->inset) coverage = mask[at] > coverage ? mask[at] - coverage : 0u;
-                else if (!f->shorthand) coverage = (coverage * (255u - mask[at]) + 127u) / 255u;
-                svg_shadow_pixel(pixels + 4*at, layer->rgb,
-                    (coverage * layer->opacity + 127u) / 255u, layer->inset);
+                else if (!f->shorthand) coverage = svg_shadow_div255(coverage * (255u - mask[at]));
+                if (coverage == 0u) continue;
+                unsigned alpha = svg_shadow_div255(coverage * layer->opacity);
+                if (alpha == 0u) continue;
+                svg_shadow_pixel(pixels + 4*at, layer->rgb, alpha, layer->inset);
             }
         }
     }

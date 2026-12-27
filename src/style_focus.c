@@ -65,6 +65,10 @@ static bool focus_token_at(const char *text, size_t length, size_t at,
     static const char focus[] = ":focus";
     if (text == NULL || at + sizeof(focus) - 1 > length
         || memcmp(text + at, focus, sizeof(focus) - 1) != 0) return false;
+    /* A literal colon in a utility class is not another focus read. */
+    size_t start = at;
+    while (start && text[start - 1] == '\\') start--;
+    if ((at - start) & 1u) return false;
     size_t used = sizeof(focus) - 1;
     bool focus_within = false;
     if (at + used + 8 <= length
@@ -92,8 +96,10 @@ static bool focus_token_inside_has(const char *text, size_t token_at)
     unsigned brackets = 0;
     for (size_t at = 0; at < token_at; at++) {
         char c = text[at];
+        /* Escaped punctuation cannot open or close a functional selector. */
+        if (c == '\\') { at++; continue; }
         if (quote != '\0') {
-            if (c == quote && (at == 0 || text[at - 1] != '\\')) quote = '\0';
+            if (c == quote) quote = '\0';
             continue;
         }
         if (c == '\'' || c == '"') {
@@ -124,34 +130,6 @@ static bool focus_token_inside_has(const char *text, size_t token_at)
         ? depth : sizeof(has_stack) / sizeof(has_stack[0]);
     for (size_t i = 0; i < bounded; i++) {
         if (has_stack[i]) return true;
-    }
-    return false;
-}
-
-/* The matcher caps descendant searches. Being under the same anchor is
-   not enough if one end would fall beyond its traversal limit. Only prove
-   the common shallow prefix, without a second full selector evaluation. */
-static bool focus_pair_within_anchor(lxb_dom_node_t *anchor,
-    const lxb_dom_node_t *node, const lxb_dom_node_t *peer, bool inclusive)
-{
-    if (!inclusive && (anchor == node || anchor == peer)) return false;
-    if (!document_node_within(peer, anchor)) return false;
-    unsigned remaining = 2, depth = 0;
-    lxb_dom_node_t *at = anchor;
-    for (unsigned visited = 0; visited <= STYLE_RELATIVE_SELECTOR_VISIT_LIMIT;
-         visited++) {
-        if ((at == node || at == peer) && --remaining == 0) return true;
-        if (at->first_child != NULL) {
-            if (++depth > STYLE_RELATIVE_SELECTOR_DEPTH_LIMIT) return false;
-            at = at->first_child;
-            continue;
-        }
-        while (at != anchor && at->next == NULL) {
-            depth--;
-            at = at->parent;
-        }
-        if (at == anchor) break;
-        at = at->next;
     }
     return false;
 }
@@ -226,7 +204,8 @@ static TILEFINCH_OUT_OF_LINE bool focus_has_anchor_unchanged(lxb_dom_node_t *nod
     if (peer != NULL) {
         size_t used = 0;
         bool within = false;
-        if ((!inclusive && (token_at != has_at + 5u
+        if (style_focus_by_press(node) != style_focus_by_press(peer)
+            || (!inclusive && (token_at != has_at + 5u
                 || !focus_token_at(text, length, token_at, &used, &within)
                 || within || token_at + used != end))
             || strstr(text + end + 1u, ":focus") != NULL
@@ -240,7 +219,8 @@ static TILEFINCH_OUT_OF_LINE bool focus_has_anchor_unchanged(lxb_dom_node_t *nod
         if (at->type == LXB_DOM_NODE_TYPE_ELEMENT
             && style_selector_matches(at, text, has_at)
             && (peer == NULL
-                || !focus_pair_within_anchor(at, node, peer, inclusive)))
+                || (!inclusive && (at == node || at == peer))
+                || !document_node_within(peer, at)))
             return false;
     }
     return true;
@@ -269,8 +249,9 @@ static bool focus_selector_probe_range(
             }
             found = true;
         }
+        if (c == '\\') { at++; continue; }
         if (quote != '\0') {
-            if (c == quote && (at == 0 || text[at - 1] != '\\')) quote = '\0';
+            if (c == quote) quote = '\0';
             continue;
         }
         if (c == '\'' || c == '"') {
@@ -412,7 +393,13 @@ static bool focus_within_may_affect_ancestor(
     bool boolean[16] = {0}, contains_focus[16] = {0};
     for (size_t at = 0u; at < length; at++) {
         char c = text[at];
-        if (c == '\\') return true;
+        /* Simple escaped punctuation is identifier data. Leave hex
+           escapes (including their optional whitespace) conservative. */
+        if (c == '\\') {
+            if (at + 1u == length || !strchr("/:&()[]", text[at + 1u])) return true;
+            at++;
+            continue;
+        }
         if (at == token_at) {
             if (quote != 0 || brackets != 0u
                 || depth > 16u) return true;
@@ -541,7 +528,10 @@ static bool focus_rule_vacuous_forward(const Stylesheet *sheet,
     const StyleRule *rule = &sheet->rules[index];
     if (node->parent == NULL
         || !style_focus_selector_reaches_forward(rule->selector)) return false;
-    for (lxb_dom_node_t *top = node; top != NULL; top = top->next) {
+    /* Without a sibling combinator the rule can only affect descendants.
+       Do not exhaust the proof budget on unrelated following subtrees. */
+    bool siblings = strpbrk(rule->selector, "+~") != NULL;
+    for (lxb_dom_node_t *top = node; top != NULL; top = siblings ? top->next : NULL) {
         for (lxb_dom_node_t *at = top; at != NULL;) {
             if (at->type == LXB_DOM_NODE_TYPE_ELEMENT && at != node) {
                 if (*budget == 0) return false;
@@ -598,7 +588,7 @@ static bool focus_selector_side_effects_are_local(
         if (peer != NULL && strstr(selector, STYLE_FOCUS_MARKER) != NULL)
             return false;
         size_t length = rule->selector_length;
-        size_t rightmost = style_rule_rightmost_compound(rule);
+        size_t rightmost = rule->rightmost_compound_offset;
         for (size_t at = 0; at < length; at++) {
             size_t token_length = 0;
             bool within = false;
@@ -623,8 +613,9 @@ static bool focus_selector_side_effects_are_local(
             at += token_length - 1;
         }
     }
-    for (size_t i = 0; i < sheet->custom_rule_count; i++) {
-        const StyleCustomRule *rule = &sheet->custom_rules[i];
+    for (size_t fi = 0; fi < sheet->focus_custom_rule_count; fi++) {
+        const StyleCustomRule *rule =
+            &sheet->custom_rules[sheet->focus_custom_rule_indices[fi]];
         const char *selector = rule->selector;
         if (peer != NULL && strstr(selector, STYLE_FOCUS_MARKER) != NULL)
             return false;
@@ -732,30 +723,23 @@ static StylePaintStack focus_effective_paint(
     const Stylesheet *sheet, const ComputedStyle *style)
 {
     StylePaintStack paint = style_paint_stack_copy(sheet, style);
-    for (size_t i = 0; i < paint.background_count; i++) {
-        StylePaintLayer *layer = &paint.backgrounds[i];
-        if (layer->kind != STYLE_PAINT_IMAGE_NONE) continue;
-        /* Position, sizing and repetition of `none` produce no image pixels.
-           Keep origin/clip, which can still affect a solid background. */
-        layer->width = layer->height = 0;
-        layer->position_x = layer->position_y = 0;
-        layer->fit = layer->flags = layer->position_edges = 0;
-        layer->origin = STYLE_PAINT_BOX_PADDING;
-    }
-    bool no_images = true;
-    for (size_t i = 0; i < paint.background_count; i++)
-        if (paint.backgrounds[i].kind != STYLE_PAINT_IMAGE_NONE) no_images = false;
-    if (no_images && (!style->has_background || style->background_alpha == 0)) {
-        memset(paint.backgrounds, 0, sizeof(paint.backgrounds));
-        paint.background_count = 0;
-        paint.components &= (uint8_t) ~(STYLE_PAINT_COMPONENT_BACKGROUND_IMAGE
-                                       | STYLE_PAINT_COMPONENT_BACKGROUND_BOX);
+    /* Position, sizing and repetition of `none` produce no image pixels.
+       Keep origin/clip, which can still affect a solid background. */
+    if ((paint.components & STYLE_PAINT_COMPONENT_BACKGROUND_IMAGE) == 0) {
+        uint8_t origin = paint.backgrounds.one.origin;
+        uint8_t clip = paint.backgrounds.one.clip;
+        memset(&paint.backgrounds, 0, sizeof(paint.backgrounds));
+        if (!style->has_background || style->background_alpha == 0) {
+            paint.components &= (uint8_t) ~STYLE_PAINT_COMPONENT_BACKGROUND_BOX;
+        } else {
+            paint.backgrounds.one.origin = origin;
+            paint.backgrounds.one.clip = clip;
+        }
     }
     /* Explicit `none` has no pixels, despite retaining the component bit. */
     if (paint.box_shadow_count == 0) {
         paint.components &= (uint8_t) ~STYLE_PAINT_COMPONENT_BOX_SHADOW;
-        paint.box_shadow_count = 0;
-        memset(paint.box_shadows, 0, sizeof(paint.box_shadows));
+        paint.box_shadows = NULL;
     }
     return paint;
 }
@@ -817,14 +801,10 @@ static bool focus_paint_equal_except_simple_shadow(
     while (prefix < a.box_shadow_count && prefix < b.box_shadow_count
         && memcmp(&a.box_shadows[prefix], &b.box_shadows[prefix],
                   sizeof(a.box_shadows[0])) == 0) prefix++;
-    if (prefix != 0) {
-        a.box_shadow_count -= prefix;
-        b.box_shadow_count -= prefix;
-        memmove(a.box_shadows, a.box_shadows + prefix,
-                a.box_shadow_count * sizeof(a.box_shadows[0]));
-        memmove(b.box_shadows, b.box_shadows + prefix,
-                b.box_shadow_count * sizeof(b.box_shadows[0]));
-    }
+    a.box_shadow_count -= prefix;
+    b.box_shadow_count -= prefix;
+    a.box_shadows += a.box_shadow_count != 0 ? prefix : 0;
+    b.box_shadows += b.box_shadow_count != 0 ? prefix : 0;
     if (!focus_simple_shadow(&a) || !focus_simple_shadow(&b))
         return false;
     /* Layered inset updates do not yet have a distinct retained slot. */
@@ -842,8 +822,7 @@ static bool focus_paint_equal_except_simple_shadow(
     a.components &= (uint8_t) ~STYLE_PAINT_COMPONENT_BOX_SHADOW;
     b.components &= (uint8_t) ~STYLE_PAINT_COMPONENT_BOX_SHADOW;
     a.box_shadow_count = b.box_shadow_count = 0;
-    memset(a.box_shadows, 0, sizeof(a.box_shadows));
-    memset(b.box_shadows, 0, sizeof(b.box_shadows));
+    a.box_shadows = b.box_shadows = NULL;
     return memcmp(&a, &b, sizeof(a)) == 0;
 }
 
@@ -1020,7 +999,7 @@ static bool focus_color_reaches_text_only(const Stylesheet *sheet,
         && !style->list_item
         && paint.box_shadow_count == 0 && paint.text_shadow_count == 0
         && paint.text_stroke_width <= 1u
-        && paint.mask_count == 0 && paint.background_count == 0;
+        && paint.masks.count == 0 && paint.backgrounds.count == 0;
 }
 
 static bool focus_style_bordered(const ComputedStyle *style)
@@ -1143,6 +1122,8 @@ static StyleFocusChange focus_change_classify(
             /* A pseudo without content has no paint in either state. */
             if (!pseudo.generated_content && !before->generated_content)
                 continue;
+            if (normal->text_decoration_state != focused->text_decoration_state)
+                pseudo_ok = false;
             bool normal_hidden = pseudo.visibility_hidden;
             bool focused_hidden = before->visibility_hidden;
             if (normal_hidden != focused_hidden
@@ -1209,6 +1190,22 @@ static StyleFocusChange focus_change_classify(
     a.border_color_set = b.border_color_set = 0;
     computed_style_set_paint_stack_id(&a, 0);
     computed_style_set_paint_stack_id(&b, 0);
+    /* A default underline can share the retained ring path. Require a
+       direct label (possibly beside an icon); the formatter checks the
+       exact painted runs before either change is applied. */
+    bool underline = a.text_decoration_state != b.text_decoration_state;
+    if (underline && node->local_name == LXB_TAG_A && !moves_pseudo
+        && (a.text_decoration_state ^ b.text_decoration_state)
+            == STYLE_TEXT_DECORATION_OWN
+        && !computed_style_has_ancestor_text_underline(normal)
+        && !computed_style_text_struck(normal)
+        && !computed_style_text_underline_offset(normal, NULL)
+        && !style_paint_decorates_text(stylesheet_paint_stack(
+                sheet, computed_style_paint_stack_id(normal)))
+        && normal->border_color == focused->border_color
+        && normal->border_alpha == focused->border_alpha
+        && normal->border_color_set == focused->border_color_set)
+        a.text_decoration_state = b.text_decoration_state;
     if (memcmp(&a, &b, sizeof(a)) != 0) {
         return !shadow_changed && !moves_pseudo
                 && focus_color_paint_only(sheet, normal, focused)
@@ -1219,6 +1216,15 @@ static StyleFocusChange focus_change_classify(
         && normal->border_alpha == focused->border_alpha
         && normal->border_color_set == focused->border_color_set)
     {
+        if (underline && !shadow_changed) {
+            /* The direct-text patch cannot reach generated descendants.
+               The translation pass already checked both pseudo styles. */
+            if (!translation &&
+                (style_for_pseudo(sheet, node, PSEUDO_BEFORE, normal).generated_content
+                 || style_for_pseudo(sheet, node, PSEUDO_AFTER, normal).generated_content))
+                return STYLE_FOCUS_CHANGE_UNSAFE;
+            return STYLE_FOCUS_CHANGE_UNDERLINE_ONLY;
+        }
         return !shadow_changed ? STYLE_FOCUS_CHANGE_OUTLINE_ONLY
             : style_box_shadow_is_inset(changed_shadow) ? STYLE_FOCUS_CHANGE_INSET_PAINT_ONLY
             : STYLE_FOCUS_CHANGE_OUTSET_PAINT_ONLY;
@@ -1238,7 +1244,7 @@ static StyleFocusChange focus_change_classify(
         StylePaintStack paint = style_paint_stack_copy(sheet, normal);
         if (normal->background_alpha != 0 || normal->background_image != NULL
             || normal->background_image_kind != STYLE_BACKGROUND_IMAGE_NONE
-            || paint.background_count != 0) return STYLE_FOCUS_CHANGE_UNSAFE;
+            || paint.backgrounds.count != 0) return STYLE_FOCUS_CHANGE_UNSAFE;
     }
     if (shadow_changed) {
         return style_box_shadow_is_inset(changed_shadow) ? STYLE_FOCUS_CHANGE_INSET_PAINT_ONLY
@@ -1312,7 +1318,9 @@ static bool focus_color_subtree(const Stylesheet *sheet,
         bool child_follows = memcmp(&child_normal, &child_focused,
                                     sizeof(child_normal)) != 0;
         if (child_follows
-            && (child_normal.color != normal->color
+            /* A run at no opacity cannot be told from transparent text. */
+            && (child_normal.opacity != 255 || child_normal.visibility_hidden
+                || child_normal.color != normal->color
                 || child_normal.color_alpha != normal->color_alpha
                 || child_focused.color != focused->color
                 || child_focused.color_alpha != focused->color_alpha
@@ -1429,7 +1437,7 @@ static bool focus_rule_may_reach_others(const Stylesheet *sheet,
         bool within = false;
         if (!focus_token_at(selector, length, at, &token_length, &within)) continue;
         if (focus_token_reach(sheet, node, selector, length, at, within,
-                style_rule_rightmost_compound(rule), NULL,
+                rule->rightmost_compound_offset, NULL,
                 rule->pseudo == PSEUDO_NONE, rule, NULL) == FOCUS_TOKEN_NONLOCAL)
             return !focus_selector_reads_focus_once(selector, length)
                 || !focus_rule_vacuous_forward(sheet, node, index, visits);
@@ -1441,7 +1449,10 @@ static bool focus_rule_may_reach_others(const Stylesheet *sheet,
 size_t style_focus_nonlocal_rules(const Stylesheet *sheet,
     lxb_dom_node_t *node, uint32_t *rules, size_t capacity)
 {
-    enum { RULE_LIMIT = 128 };
+    /* The number inspected is not the number whose subjects can change.
+       Keep both states in the same 128 bytes; the caller still bounds
+       the output separately and falls back if it cannot hold every hit. */
+    enum { RULE_LIMIT = 1024 };
     if (sheet == NULL || node == NULL || rules == NULL
         || node->type != LXB_DOM_NODE_TYPE_ELEMENT
         || sheet->scopes.adopted_shadow_only_mask != 0 || sheet->scopes.shadow_scope_count != 0
@@ -1450,7 +1461,7 @@ size_t style_focus_nonlocal_rules(const Stylesheet *sheet,
         || sheet->focus_rule_count > RULE_LIMIT) return SIZE_MAX;
     FocusOverrideProbe probe;
     focus_override_probe_begin(&probe, node, NULL);
-    bool affected[RULE_LIMIT] = {false};
+    uint32_t affected[RULE_LIMIT / 32] = {0};
     bool ok = true;
     size_t visits = FOCUS_VACUITY_VISIT_LIMIT;
     for (unsigned state = 0; ok && state < 2; state++) {
@@ -1461,8 +1472,10 @@ size_t style_focus_nonlocal_rules(const Stylesheet *sheet,
                 ok = false;
                 break;
             }
-            affected[i] = affected[i] || focus_rule_may_reach_others(
-                sheet, node, sheet->focus_rule_indices[i], &visits);
+            uint32_t bit = UINT32_C(1) << (i % 32u);
+            if (!(affected[i / 32u] & bit) && focus_rule_may_reach_others(
+                    sheet, node, sheet->focus_rule_indices[i], &visits))
+                affected[i / 32u] |= bit;
         }
         if (state == 0 && ok) ok = focus_override_probe_set(&probe, !probe.focused);
     }
@@ -1470,7 +1483,7 @@ size_t style_focus_nonlocal_rules(const Stylesheet *sheet,
     if (!ok) return SIZE_MAX;
     size_t count = 0;
     for (size_t i = 0; i < sheet->focus_rule_count; i++) {
-        if (!affected[i]) continue;
+        if (!(affected[i / 32u] & (UINT32_C(1) << (i % 32u)))) continue;
         if (count == capacity) return SIZE_MAX;
         rules[count++] = sheet->focus_rule_indices[i];
     }
@@ -1518,19 +1531,19 @@ bool style_focus_restyle_confined(const Stylesheet *sheet,
     FocusOverrideProbe probe;
     focus_override_probe_begin(&probe, node, NULL);
     for (unsigned state = 0; state < 2; state++) {
-        for (size_t i = 0; i < sheet->custom_rule_count; i++) {
+        for (size_t fi = 0; fi < sheet->focus_custom_rule_count; fi++) {
+            uint32_t i = sheet->focus_custom_rule_indices[fi];
             const StyleCustomRule *rule = &sheet->custom_rules[i];
-            if (!style_selector_reads_focus(rule->selector)) continue;
             bool listed = false;
             for (size_t j = 0; !listed && j < custom_count; j++)
-                listed = custom[j] == (uint32_t) i;
+                listed = custom[j] == i;
             if (listed || !focus_custom_rule_may_reach_others(
                     sheet, node, rule)) continue;
             if (custom_count == FOCUS_CONFINED_CUSTOM_LIMIT) {
                 focus_override_probe_end(&probe);
                 return false;
             }
-            custom[custom_count++] = (uint32_t) i;
+            custom[custom_count++] = i;
         }
         if (state == 0 && !focus_override_probe_set(&probe, !probe.focused))
             break;
@@ -1656,10 +1669,10 @@ bool style_focus_rules_restyle_by_lists(const Stylesheet *sheet)
 static bool focus_custom_properties_inert(const Stylesheet *sheet,
                                           lxb_dom_node_t *node)
 {
-    for (size_t i = 0; i < sheet->custom_rule_count; i++) {
-        const StyleCustomRule *rule = &sheet->custom_rules[i];
-        if (strncmp(rule->name, "--", 2) != 0
-            || !style_selector_reads_focus(rule->selector)) continue;
+    for (size_t fi = 0; fi < sheet->focus_custom_rule_count; fi++) {
+        const StyleCustomRule *rule =
+            &sheet->custom_rules[sheet->focus_custom_rule_indices[fi]];
+        if (strncmp(rule->name, "--", 2) != 0) continue;
         if (rule->pseudo != PSEUDO_NONE
             || strstr(rule->selector, ":scope") != NULL
             || strstr(rule->selector, ":host") != NULL
@@ -1689,7 +1702,8 @@ bool style_focus_custom_properties_unchanged(const Stylesheet *sheet,
     if (sheet == NULL || node == NULL
         || node->type != LXB_DOM_NODE_TYPE_ELEMENT
         || sheet->scopes.adopted_shadow_only_mask != 0 || sheet->scopes.shadow_scope_count != 0
-        || style_adopted_scopes_document_only(sheet)) return false;
+        || style_adopted_scopes_document_only(sheet)
+        || !stylesheet_prepare_focus_rule_index((Stylesheet *) sheet)) return false;
     FocusOverrideProbe probe;
     focus_override_probe_begin(&probe, node, NULL);
     bool ok = focus_custom_properties_inert(sheet, node)

@@ -69,21 +69,6 @@ static bool json_scan_escape_codepoint(JsonCursor *json, unsigned *codepoint)
     return true;
 }
 
-/* text[0, length) without an incomplete trailing UTF-8 sequence. */
-static size_t json_scan_utf8_prefix(const char *text, size_t length)
-{
-    if (length == 0) return 0;
-    size_t start = length - 1u;
-    while (start > 0
-           && ((unsigned char) text[start] & 0xc0u) == 0x80u) start--;
-    unsigned char lead = (unsigned char) text[start];
-    size_t expected = lead < 0x80u ? 1u
-        : ((lead & 0xe0u) == 0xc0u ? 2u
-        : ((lead & 0xf0u) == 0xe0u ? 3u
-        : ((lead & 0xf8u) == 0xf0u ? 4u : 1u)));
-    return length - start < expected ? start : length;
-}
-
 static bool json_scan_string_decode(JsonCursor *json, char *output,
                                     size_t output_size, unsigned flags,
                                     bool *truncated)
@@ -98,7 +83,7 @@ static bool json_scan_string_decode(JsonCursor *json, char *output,
     while (json->at < json->end) {
         unsigned char byte = (unsigned char) *json->at++;
         if (byte == '"') {
-            if (full) used = json_scan_utf8_prefix(output, used);
+            if (full) used = tilefinch_utf8_complete_prefix(output, used);
             output[used] = '\0';
             if (truncated != NULL) *truncated = full;
             return true;

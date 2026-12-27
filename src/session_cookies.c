@@ -152,18 +152,18 @@ bool browser_cookie_parse_date(const char *value, size_t length,
 const char *browser_cookie_entry_path(const BrowserCookieEntry *entry)
 {
     if (entry == NULL) return "";
-    return entry->long_path == NULL ? entry->path : entry->long_path;
+    return entry->path;
 }
 
-/* A request-private copy of the jar for one redirect chain. It holds only
-   the live cookies (and allowed sites) it copied, growing toward the
-   session's BROWSER_COOKIE_ENTRIES slots only when a staged Set-Cookie
-   needs a free slot, so the common request does not carry a full table. */
+/* A request-private copy of the jar for one redirect chain: the live
+   cookies (their strings in one block) and the allowed sites. The table
+   grows only when a staged Set-Cookie needs a free slot. */
 struct BrowserCookieOverlay {
     Budget *budget;
     bool site_data_allowed;
     BrowserCookieEntry *cookies;
     size_t cookie_capacity;
+    char *pool;
     size_t cookie_bytes;
     size_t cookie_long_path_bytes;
     size_t maximum_cookie_bytes;
@@ -183,11 +183,12 @@ struct BrowserCookieOverlay {
 
 typedef struct {
     Budget *budget;
+    BudgetCategory category;
+    /* The owner's table and its slot count, which grow through these. */
+    BrowserCookieEntry **table;
+    size_t *table_capacity;
     BrowserCookieEntry *cookies;
-    /* Slots in `cookies`; an overlay may hold fewer than
-       BROWSER_COOKIE_ENTRIES and grow (never past it) through `overlay`. */
     size_t cookie_capacity;
-    BrowserCookieOverlay *overlay;
     size_t *cookie_bytes;
     size_t *cookie_long_path_bytes;
     size_t maximum_cookie_bytes;
@@ -211,8 +212,11 @@ static BrowserCookieStore browser_session_cookie_store(
 {
     return (BrowserCookieStore) {
         .budget = session == NULL ? NULL : session->budget,
+        .category = BUDGET_CATEGORY_SESSION,
+        .table = session == NULL ? NULL : &session->cookies,
+        .table_capacity = session == NULL ? NULL : &session->cookie_capacity,
         .cookies = session == NULL ? NULL : session->cookies,
-        .cookie_capacity = session == NULL ? 0 : BROWSER_COOKIE_ENTRIES,
+        .cookie_capacity = session == NULL ? 0 : session->cookie_capacity,
         .cookie_bytes = session == NULL ? NULL : &session->cookie_bytes,
         .cookie_long_path_bytes = session == NULL
             ? NULL : &session->cookie_long_path_bytes,
@@ -241,9 +245,11 @@ static BrowserCookieStore browser_overlay_cookie_store(
 {
     return (BrowserCookieStore) {
         .budget = overlay == NULL ? NULL : overlay->budget,
+        .category = BUDGET_CATEGORY_RESOURCE,
+        .table = overlay == NULL ? NULL : &overlay->cookies,
+        .table_capacity = overlay == NULL ? NULL : &overlay->cookie_capacity,
         .cookies = overlay == NULL ? NULL : overlay->cookies,
         .cookie_capacity = overlay == NULL ? 0 : overlay->cookie_capacity,
-        .overlay = overlay,
         .cookie_bytes = overlay == NULL ? NULL : &overlay->cookie_bytes,
         .cookie_long_path_bytes = overlay == NULL
             ? NULL : &overlay->cookie_long_path_bytes,
@@ -307,17 +313,63 @@ static BrowserCookieEntry *find_cookie(BrowserCookieStore *store,
     return NULL;
 }
 
+/* A path this long counts against its own allowance, so a site cannot
+   fill memory with paths the value quota does not see. */
+static size_t cookie_long_path_length(size_t path_length)
+{
+    return path_length >= BROWSER_ORIGIN_LIMIT ? path_length : 0;
+}
+
 static void clear_cookie_entry(BrowserCookieStore *store,
                                BrowserCookieEntry *entry)
 {
     if (store == NULL || entry == NULL || entry->value == NULL) return;
     *store->cookie_bytes -= entry->value_length;
-    if (entry->long_path != NULL) {
-        *store->cookie_long_path_bytes -= entry->path_length;
-        budget_free(store->budget, entry->long_path);
-    }
-    budget_free(store->budget, entry->value);
+    *store->cookie_long_path_bytes -= cookie_long_path_length(
+        entry->path_length);
+    if (!entry->pooled) budget_free(store->budget, entry->value);
     memset(entry, 0, sizeof(*entry));
+}
+
+static size_t cookie_strings_size(const BrowserCookieEntry *entry)
+{
+    return entry->value_length + entry->path_length + strlen(entry->domain)
+        + strlen(entry->name) + strlen(entry->partition_key) + 5u;
+}
+
+static char *cookie_string_add(char **at, const char *text, size_t length)
+{
+    char *start = *at;
+    memcpy(start, text, length);
+    start[length] = '\0';
+    *at = start + length + 1u;
+    return start;
+}
+
+/* Copies the entry's strings to `at` (cookie_strings_size bytes) and points
+   it at the copies; returns the end. */
+static char *cookie_strings_move(BrowserCookieEntry *entry, char *at)
+{
+    entry->value = cookie_string_add(&at, entry->value, entry->value_length);
+    entry->domain = cookie_string_add(
+        &at, entry->domain, strlen(entry->domain));
+    entry->path = cookie_string_add(&at, entry->path, entry->path_length);
+    entry->name = cookie_string_add(&at, entry->name, strlen(entry->name));
+    entry->partition_key = cookie_string_add(
+        &at, entry->partition_key, strlen(entry->partition_key));
+    return at;
+}
+
+/* Gives the entry its own block. `entry` may name borrowed strings. */
+static bool cookie_entry_own(Budget *budget, BudgetCategory category,
+                             BrowserCookieEntry *entry)
+{
+    char *block = budget_malloc_category(
+        budget, category, cookie_strings_size(entry));
+    if (block == NULL) return false;
+    (void) cookie_strings_move(entry, block);
+    entry->pooled = false;
+    return true;
 }
 
 static void reclaim_expired_cookies(BrowserCookieStore *store, int64_t now)
@@ -411,17 +463,55 @@ static bool insecure_cookie_overlays_secure(
     return false;
 }
 
-/* The cookies a request may send, in RFC 6265 Cookie-header order. */
+/* The jar indexes of the cookies one request may send. Most requests need a
+   few; the rest take a block from the store's budget. */
+typedef struct {
+    uint16_t *items;
+    size_t count;
+    size_t capacity;
+    uint16_t inline_items[48];
+} CookieCandidates;
+
+_Static_assert(BROWSER_COOKIE_ENTRIES <= UINT16_MAX,
+               "cookie indexes are stored in 16 bits");
+
+static void cookie_candidates_release(const BrowserCookieStore *store,
+                                      CookieCandidates *list)
+{
+    if (list->items != list->inline_items)
+        budget_free(store->budget, list->items);
+    list->items = list->inline_items;
+    list->count = 0;
+}
+
+static bool cookie_candidates_room(const BrowserCookieStore *store,
+                                   CookieCandidates *list)
+{
+    if (list->count < list->capacity) return true;
+    /* Every remaining match fits: there are no more slots than this. */
+    uint16_t *items = budget_malloc_category(
+        store->budget, store->category,
+        store->cookie_capacity * sizeof(*items));
+    if (items == NULL) return false;
+    memcpy(items, list->items, list->count * sizeof(*items));
+    list->items = items;
+    list->capacity = store->cookie_capacity;
+    return true;
+}
+
+/* The cookies a request may send, in RFC 6265 Cookie-header order. The
+   caller releases the list whatever this returns. */
 static bool cookie_candidates(const BrowserCookieStore *store, const char *url,
                               const TilefinchRequestContext *request,
                               const TilefinchRequestFacts *facts,
                               bool include_http_only, CookieURL *parsed,
-                              size_t candidates[BROWSER_COOKIE_ENTRIES],
-                              size_t *candidate_count)
+                              CookieCandidates *list)
 {
-    *candidate_count = 0;
-    if (store == NULL
-        || (store->cookies == NULL && store->overlay == NULL)) return false;
+    list->items = list->inline_items;
+    list->count = 0;
+    list->capacity = sizeof(list->inline_items)
+        / sizeof(list->inline_items[0]);
+    if (store == NULL || store->table == NULL) return false;
     if (!parse_cookie_url(url, parsed)) return false;
     int64_t now = session_cookie_now();
     char partition_key[BROWSER_ORIGIN_LIMIT] = {0};
@@ -443,7 +533,6 @@ static bool cookie_candidates(const BrowserCookieStore *store, const char *url,
     bool third_party_allowed = same_site
         || cookie_store_third_party_allowed(store, request);
     bool lax_allowed = request == NULL || facts->allows_lax_cookie;
-    size_t count = 0;
     for (size_t i = 0; i < store->cookie_capacity; i++) {
         const BrowserCookieEntry *entry = &store->cookies[i];
         if (entry->value == NULL
@@ -479,8 +568,10 @@ static bool cookie_candidates(const BrowserCookieStore *store, const char *url,
         if (!entry->partitioned && !third_party_allowed) continue;
         /* RFC 6265 serialization prefers more specific paths, then older
            creation times. This is observable for same-named cookies. */
+        if (!cookie_candidates_room(store, list)) return false;
+        uint16_t *candidates = list->items;
         size_t entry_path_length = entry->path_length;
-        size_t position = count;
+        size_t position = list->count;
         while (position != 0) {
             const BrowserCookieEntry *previous =
                 &store->cookies[candidates[position - 1]];
@@ -494,10 +585,9 @@ static bool cookie_candidates(const BrowserCookieStore *store, const char *url,
             candidates[position] = candidates[position - 1];
             position--;
         }
-        candidates[position] = i;
-        count++;
+        candidates[position] = (uint16_t) i;
+        list->count++;
     }
-    *candidate_count = count;
     return true;
 }
 
@@ -526,119 +616,157 @@ static size_t cookie_pair_length(const BrowserCookieEntry *entry)
     return strlen(entry->name) + 1 + entry->value_length;
 }
 
+/* Where a header goes: a caller's buffer, a new string of its own size, or
+   neither for a fingerprint alone. */
+typedef struct {
+    char *buffer;
+    size_t capacity;
+    Budget *owner;
+    char **copy;
+    size_t copy_limit;
+    uint64_t *fingerprint;
+} CookieOutput;
+
+/* Marks the candidates that go out when they would exceed `limit`, and
+   gives their total length. `drop` has one byte for each candidate. */
+static size_t cookie_header_choose(const BrowserCookieStore *store,
+                                   const CookieURL *parsed,
+                                   const CookieCandidates *list,
+                                   size_t limit, unsigned char *drop)
+{
+    /* Same-named cookies form one group, led by its first (most specific)
+       member, which is the value a server reads. The group takes its
+       leader's rank, and once a member is left out every later member is
+       too, so a shadowed value is never sent in place of the one it
+       shadows. */
+    enum { COOKIE_KEEP = 0, COOKIE_DROP = 1 };
+    memset(drop, COOKIE_DROP, list->count);
+    size_t used = 0;
+    for (unsigned rank = 0; rank < 3; rank++) {
+        for (size_t at = 0; at < list->count; at++) {
+            const BrowserCookieEntry *entry = &store->cookies[list->items[at]];
+            const BrowserCookieEntry *leader = entry;
+            bool shadowed_out = false;
+            for (size_t before = 0; before < at; before++) {
+                const BrowserCookieEntry *other =
+                    &store->cookies[list->items[before]];
+                if (strcmp(other->name, entry->name) != 0) continue;
+                if (leader == entry) leader = other;
+                if (drop[before] != COOKIE_KEEP) shadowed_out = true;
+            }
+            if (cookie_header_rank(store, parsed, leader) != rank
+                || shadowed_out) continue;
+            size_t needed = (used == 0 ? 0 : 2) + cookie_pair_length(entry);
+            if (needed > limit - used) continue;
+            used += needed;
+            drop[at] = COOKIE_KEEP;
+        }
+    }
+    return used;
+}
+
 static bool cookie_string(const BrowserCookieStore *store, const char *url,
                           const TilefinchRequestContext *request,
                           const TilefinchRequestFacts *facts,
-                          bool include_http_only, char *output,
-                          size_t output_capacity, uint64_t *fingerprint)
+                          bool include_http_only, const CookieOutput *output)
 {
-    bool writing = output != NULL && output_capacity != 0;
-    if (writing) output[0] = '\0';
-    if (!writing && fingerprint == NULL) return false;
-    CookieURL parsed;
-    size_t candidates[BROWSER_COOKIE_ENTRIES];
-    size_t candidate_count = 0;
-    if (!cookie_candidates(store, url, request, facts, include_http_only,
-                           &parsed, candidates, &candidate_count))
+    bool writing = output->buffer != NULL && output->capacity != 0;
+    if (writing) output->buffer[0] = '\0';
+    if (output->copy != NULL) *output->copy = NULL;
+    if (!writing && output->copy == NULL && output->fingerprint == NULL)
         return false;
-    /* A fingerprint describes what a bounded builder sends. */
+    CookieURL parsed;
+    CookieCandidates list;
+    if (!cookie_candidates(store, url, request, facts, include_http_only,
+                           &parsed, &list)) {
+        cookie_candidates_release(store, &list);
+        return false;
+    }
+    /* A fingerprint describes the header a page request sends. */
     bool bounded = !writing
-        || output_capacity >= BROWSER_COOKIE_HEADER_CAPACITY;
-    size_t limit = bounded ? BROWSER_COOKIE_HEADER_CAPACITY - 1
-                           : output_capacity - 1;
+        || output->capacity >= BROWSER_COOKIE_HEADER_CAPACITY;
+    size_t limit = output->copy != NULL ? output->copy_limit
+        : !writing || output->capacity > BROWSER_COOKIE_HEADER_LIMIT
+        ? BROWSER_COOKIE_HEADER_LIMIT - 1 : output->capacity - 1;
     size_t total = 0;
     bool fits = true;
-    for (size_t candidate = 0; candidate < candidate_count && fits;
-         candidate++) {
-        size_t needed = (candidate == 0 ? 0 : 2) + cookie_pair_length(
-            &store->cookies[candidates[candidate]]);
+    for (size_t at = 0; at < list.count && fits; at++) {
+        size_t needed = (at == 0 ? 0 : 2)
+            + cookie_pair_length(&store->cookies[list.items[at]]);
         if (needed > limit - total) fits = false;
         else total += needed;
     }
-    bool keep[BROWSER_COOKIE_ENTRIES];
-    for (size_t candidate = 0; candidate < candidate_count; candidate++)
-        keep[candidate] = fits;
-    if (!fits) {
-        /* Callers may deliberately treat cookie construction failure as an
-           empty Cookie header. Never leave a sendable partial prefix. */
-        if (!bounded) return false;
-        /* Same-named cookies form one group, led by its first (most
-           specific) member, which is the value a server reads. The group
-           takes its leader's rank, and once a member is left out every
-           later member is too, so a shadowed value is never sent in place
-           of the one it shadows. */
-        _Static_assert(BROWSER_COOKIE_ENTRIES <= 256u,
-                       "cookie group leaders are stored in bytes");
-        uint8_t leader[BROWSER_COOKIE_ENTRIES];
-        unsigned char rank_of[BROWSER_COOKIE_ENTRIES];
-        bool omitted[BROWSER_COOKIE_ENTRIES];
-        for (size_t candidate = 0; candidate < candidate_count;
-             candidate++) {
-            const BrowserCookieEntry *entry =
-                &store->cookies[candidates[candidate]];
-            size_t first = 0;
-            while (first < candidate
-                   && strcmp(store->cookies[candidates[first]].name,
-                             entry->name) != 0) first++;
-            leader[candidate] = (uint8_t) first;
-            rank_of[candidate] = first == candidate
-                ? (unsigned char) cookie_header_rank(store, &parsed, entry)
-                : rank_of[first];
-            omitted[candidate] = false;
-        }
-        size_t used = 0, kept = 0;
-        for (unsigned rank = 0; rank < 3; rank++) {
-            for (size_t candidate = 0; candidate < candidate_count;
-                 candidate++) {
-                if (rank_of[candidate] != rank) continue;
-                const BrowserCookieEntry *entry =
-                    &store->cookies[candidates[candidate]];
-                size_t needed = (kept == 0 ? 0 : 2)
-                    + cookie_pair_length(entry);
-                if (omitted[leader[candidate]] || needed > limit - used) {
-                    omitted[leader[candidate]] = true;
-                    continue;
-                }
-                used += needed;
-                kept++;
-                keep[candidate] = true;
-            }
-        }
-#if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
-        BrowserCookieDiagnostics *d = store->header_diagnostics;
-        if (writing && d != NULL && d->enabled
-            && d->header_omissions <= SIZE_MAX - (candidate_count - kept))
-            d->header_omissions += candidate_count - kept;
-#endif
+    unsigned char *drop = NULL;
+    /* Callers may deliberately treat cookie construction failure as an
+       empty Cookie header. Never leave a sendable partial prefix. */
+    if (!fits && bounded) {
+        drop = budget_malloc_category(store->budget, store->category,
+                                      list.count);
+        if (drop != NULL)
+            total = cookie_header_choose(store, &parsed, &list, limit, drop);
+    }
+    char *at_output = writing ? output->buffer : NULL;
+    bool okay = fits || drop != NULL;
+    if (okay && output->copy != NULL && total != 0) {
+        at_output = budget_malloc_category(
+            output->owner, store->category, total + 1);
+        *output->copy = at_output;
+        okay = at_output != NULL;
     }
     uint64_t hash = UINT64_C(1469598103934665603);
-    size_t used = 0;
-    for (size_t candidate = 0; candidate < candidate_count; candidate++) {
-        if (!keep[candidate]) continue;
-        const BrowserCookieEntry *entry =
-            &store->cookies[candidates[candidate]];
+    size_t used = 0, dropped = 0;
+    for (size_t at = 0; okay && at < list.count; at++) {
+        if (drop != NULL && drop[at] != 0) {
+            dropped++;
+            continue;
+        }
+        const BrowserCookieEntry *entry = &store->cookies[list.items[at]];
         size_t name_length = strlen(entry->name);
-        if (fingerprint != NULL) {
-            static const char separator[] = "; ";
-            if (used != 0)
-                hash = session_hash_bytes(hash, separator, 2);
+        if (output->fingerprint != NULL) {
+            if (used != 0) hash = session_hash_bytes(hash, "; ", 2);
             hash = session_hash_bytes(hash, entry->name, name_length);
             hash = session_hash_bytes(hash, "=", 1);
             hash = session_hash_bytes(hash, entry->value, entry->value_length);
         }
-        if (writing) {
-            if (used != 0) { output[used++] = ';'; output[used++] = ' '; }
-            memcpy(output + used, entry->name, name_length); used += name_length;
-            output[used++] = '=';
-            memcpy(output + used, entry->value, entry->value_length);
+        if (at_output != NULL) {
+            if (used != 0) {
+                memcpy(at_output + used, "; ", 2);
+                used += 2;
+            }
+            memcpy(at_output + used, entry->name, name_length);
+            used += name_length;
+            at_output[used++] = '=';
+            memcpy(at_output + used, entry->value, entry->value_length);
             used += entry->value_length;
-            output[used] = '\0';
+            at_output[used] = '\0';
         } else {
             used = 1;
         }
     }
-    if (fingerprint != NULL) *fingerprint = hash;
-    return true;
+#if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
+    BrowserCookieDiagnostics *d = store->header_diagnostics;
+    if ((writing || output->copy != NULL) && d != NULL && d->enabled
+        && d->header_omissions <= SIZE_MAX - dropped)
+        d->header_omissions += dropped;
+#else
+    (void) dropped;
+#endif
+    if (okay && output->fingerprint != NULL) *output->fingerprint = hash;
+    budget_free(store->budget, drop);
+    cookie_candidates_release(store, &list);
+    return okay;
+}
+
+static bool cookie_string_buffer(const BrowserCookieStore *store,
+                                 const char *url,
+                                 const TilefinchRequestContext *request,
+                                 const TilefinchRequestFacts *facts,
+                                 bool include_http_only,
+                                 char *output, size_t output_capacity)
+{
+    return cookie_string(
+        store, url, request, facts, include_http_only,
+        &(CookieOutput) { .buffer = output, .capacity = output_capacity });
 }
 
 bool browser_session_cookie_get(const BrowserSession *session,
@@ -652,8 +780,8 @@ bool browser_session_cookie_get(const BrowserSession *session,
     }
     BrowserCookieStore store = browser_session_cookie_store(
         (BrowserSession *) session);
-    return cookie_string(
-        &store, url, NULL, NULL, false, output, output_capacity, NULL);
+    return cookie_string_buffer(
+        &store, url, NULL, NULL, false, output, output_capacity);
 }
 
 bool browser_session_cookie_get_context(const BrowserSession *session,
@@ -671,8 +799,25 @@ bool browser_session_cookie_get_context(const BrowserSession *session,
     }
     BrowserCookieStore store = browser_session_cookie_store(
         (BrowserSession *) session);
-    return cookie_string(&store, context->target_url, context, NULL, false,
-                         output, output_capacity, NULL);
+    return cookie_string_buffer(&store, context->target_url, context, NULL,
+                                false, output, output_capacity);
+}
+
+bool browser_session_cookie_get_copy(const BrowserSession *session,
+                                     const TilefinchRequestContext *context,
+                                     char **cookies)
+{
+    if (cookies == NULL) return false;
+    *cookies = NULL;
+    if (session == NULL || context == NULL || context->target_url == NULL)
+        return false;
+    if (!session->site_data_allowed) return true;
+    BrowserCookieStore store = browser_session_cookie_store(
+        (BrowserSession *) session);
+    return cookie_string(
+        &store, context->target_url, context, NULL, false,
+        &(CookieOutput) { .owner = store.budget, .copy = cookies,
+                          .copy_limit = SIZE_MAX / 2u });
 }
 
 bool browser_session_cookie_header(const BrowserSession *session,
@@ -692,8 +837,8 @@ bool browser_session_cookie_header(const BrowserSession *session,
     };
     BrowserCookieStore store = browser_session_cookie_store(
         (BrowserSession *) session);
-    return cookie_string(&store, url, &context, NULL, true, output,
-                         output_capacity, NULL);
+    return cookie_string_buffer(&store, url, &context, NULL, true, output,
+                                output_capacity);
 }
 
 bool browser_session_cookie_header_context(
@@ -730,9 +875,9 @@ bool browser_session_cookie_header_request_facts(
     }
     BrowserCookieStore store = browser_session_cookie_store(
         (BrowserSession *) session);
-    return cookie_string(
+    return cookie_string_buffer(
         &store, context->target_url, context, facts, true,
-        output, output_capacity, NULL);
+        output, output_capacity);
 }
 
 bool browser_session_cookie_header_fingerprint_context(
@@ -751,7 +896,7 @@ bool browser_session_cookie_header_fingerprint_context(
         (BrowserSession *) session);
     return cookie_string(
         &store, context->target_url, context, &facts, true,
-        NULL, 0, fingerprint);
+        &(CookieOutput) { .fingerprint = fingerprint });
 }
 
 bool browser_session_cookie_value_context(
@@ -768,20 +913,22 @@ bool browser_session_cookie_value_context(
     BrowserCookieStore store = browser_session_cookie_store(
         (BrowserSession *) session);
     CookieURL parsed;
-    size_t candidates[BROWSER_COOKIE_ENTRIES];
-    size_t candidate_count = 0;
-    if (!cookie_candidates(&store, context->target_url, context, &facts, true,
-                           &parsed, candidates, &candidate_count))
-        return false;
-    for (size_t candidate = 0; candidate < candidate_count; candidate++) {
+    CookieCandidates list;
+    bool found = false;
+    /* An incomplete list is still in header order: what it holds is right. */
+    (void) cookie_candidates(&store, context->target_url, context, &facts,
+                             true, &parsed, &list);
+    for (size_t candidate = 0; candidate < list.count && !found;
+         candidate++) {
         const BrowserCookieEntry *entry =
-            &session->cookies[candidates[candidate]];
+            &session->cookies[list.items[candidate]];
         if (strcmp(entry->name, name) != 0) continue;
         *value = entry->value;
         *length = entry->value_length;
-        return true;
+        found = true;
     }
-    return false;
+    cookie_candidates_release(&store, &list);
+    return found;
 }
 
 void browser_session_set_credential_cookies(
@@ -797,33 +944,27 @@ void browser_session_set_credential_cookies(
 
 /* Creation order is observable when paths have equal specificity. If a long
    session (or a replay seed near SIZE_MAX) exhausts the monotonic counter,
-   compact the live order without allocating or changing serialization. */
+   renumber the live cookies in place, in the same order: each round gives
+   the lowest number not yet given back. */
 static void cookie_clock_make_room(BrowserCookieStore *store)
 {
-    /* Both store views keep cookie_capacity <= BROWSER_COOKIE_ENTRIES. */
     if (store == NULL || store->cookies == NULL || store->cookie_clock == NULL
         || *store->cookie_clock < SIZE_MAX - 1) return;
-    size_t ordered[BROWSER_COOKIE_ENTRIES];
-    size_t count = 0;
-    for (size_t i = 0; i < store->cookie_capacity; i++) {
-        if (store->cookies[i].value == NULL) continue;
-        size_t position = count;
-        while (position != 0) {
-            size_t prior = ordered[position - 1];
-            size_t prior_sequence = store->cookies[prior].creation_sequence;
-            size_t current_sequence = store->cookies[i].creation_sequence;
-            if (prior_sequence < current_sequence
-                || (prior_sequence == current_sequence && prior < i)) break;
-            ordered[position] = prior;
-            position--;
+    size_t given = 0, floor = 0;
+    for (;;) {
+        BrowserCookieEntry *next = NULL;
+        for (size_t i = 0; i < store->cookie_capacity; i++) {
+            BrowserCookieEntry *entry = &store->cookies[i];
+            if (entry->value == NULL || entry->creation_sequence <= floor
+                || (next != NULL && entry->creation_sequence
+                                        >= next->creation_sequence)) continue;
+            next = entry;
         }
-        ordered[position] = i;
-        count++;
+        if (next == NULL) break;
+        floor = next->creation_sequence;
+        next->creation_sequence = ++given;
     }
-    for (size_t i = 0; i < count; i++) {
-        store->cookies[ordered[i]].creation_sequence = i + 1;
-    }
-    *store->cookie_clock = count;
+    *store->cookie_clock = given;
 }
 
 typedef enum {
@@ -850,33 +991,110 @@ static void cookie_diagnostic_add(BrowserCookieStore *store,
     if (*counter != SIZE_MAX) (*counter)++;
 }
 
-/* Adds free slots to an overlay's table (never past BROWSER_COOKIE_ENTRIES)
+/* Adds free slots to the owner's table (never past BROWSER_COOKIE_ENTRIES)
    and points `store` at the new table. */
-static bool cookie_overlay_grow(BrowserCookieStore *store)
+static bool cookie_table_grow(BrowserCookieStore *store)
 {
-    BrowserCookieOverlay *overlay = store == NULL ? NULL : store->overlay;
-    if (overlay == NULL || overlay->cookies != store->cookies
-        || overlay->cookie_capacity != store->cookie_capacity
-        || overlay->cookie_capacity >= BROWSER_COOKIE_ENTRIES) return false;
-    size_t capacity = overlay->cookie_capacity;
-    size_t grown = BROWSER_COOKIE_ENTRIES - capacity < 8u
-        ? BROWSER_COOKIE_ENTRIES : capacity + 8u;
+    size_t capacity = store->cookie_capacity;
+    if (capacity >= BROWSER_COOKIE_ENTRIES) return false;
+    size_t step = capacity / 2u < 8u ? 8u : capacity / 2u;
+    if (step > BROWSER_COOKIE_ENTRIES - capacity)
+        step = BROWSER_COOKIE_ENTRIES - capacity;
     BrowserCookieEntry *cookies = budget_calloc_category(
-        overlay->budget, BUDGET_CATEGORY_RESOURCE, grown, sizeof(*cookies));
-    /* Under budget pressure, one more slot still stores the cookie the
-       jar would have stored. */
-    if (cookies == NULL && grown != capacity + 1u) {
-        grown = capacity + 1u;
+        store->budget, store->category, capacity + step, sizeof(*cookies));
+    /* Under budget pressure, one more slot still stores the cookie. */
+    if (cookies == NULL) {
+        step = 1u;
         cookies = budget_calloc_category(
-            overlay->budget, BUDGET_CATEGORY_RESOURCE, grown, sizeof(*cookies));
+            store->budget, store->category, capacity + step,
+            sizeof(*cookies));
     }
     if (cookies == NULL) return false;
-    if (capacity != 0) memcpy(cookies, overlay->cookies,
-                              capacity * sizeof(*cookies));
-    budget_free(overlay->budget, overlay->cookies);
-    overlay->cookies = store->cookies = cookies;
-    overlay->cookie_capacity = store->cookie_capacity = grown;
+    if (capacity != 0)
+        memcpy(cookies, store->cookies, capacity * sizeof(*cookies));
+    budget_free(store->budget, store->cookies);
+    *store->table = store->cookies = cookies;
+    *store->table_capacity = store->cookie_capacity = capacity + step;
     return true;
+}
+
+/* Eviction must not become a back door around the protections cookie_set_raw
+   enforces on an exact-key overwrite.  Script (!from_http) may never retire
+   an HttpOnly cookie, and an insecure origin may never retire a Secure one
+   -- otherwise enough scripted writes evict the session cookie and the next
+   write forges it. */
+static bool cookie_evictable(const BrowserCookieEntry *entry, bool from_http,
+                             bool secure)
+{
+    return entry->value != NULL && (from_http || !entry->http_only)
+        && (secure || !entry->secure);
+}
+
+typedef struct {
+    BrowserCookieEntry *entry;
+    size_t weight;
+} CookieVictim;
+
+static int cookie_age_order(const CookieVictim *a, const CookieVictim *b)
+{
+    return (a->entry->creation_sequence > b->entry->creation_sequence)
+         - (a->entry->creation_sequence < b->entry->creation_sequence);
+}
+
+static int cookie_domain_order(const void *left, const void *right)
+{
+    const CookieVictim *a = left, *b = right;
+    int domain = strcmp(a->entry->domain, b->entry->domain);
+    return domain ? domain : cookie_age_order(a, b);
+}
+
+static int cookie_weight_order(const void *left, const void *right)
+{
+    const CookieVictim *a = left, *b = right;
+    if (a->weight != b->weight) return a->weight > b->weight ? -1 : 1;
+    return cookie_age_order(a, b);
+}
+
+/* A domain's oldest eligible cookie goes first. The weight at which its
+   next one becomes eligible is known up front: subtract the first one's
+   weight, not the protected cookies'. Sorting by those decreasing weights
+   gives the whole eviction sequence without rescanning the jar per victim. */
+static CookieVictim *cookie_eviction_order(BrowserCookieStore *store,
+    bool from_http, bool secure, bool bytes, BrowserCookieEntry *exclude,
+    size_t *count)
+{
+    CookieVictim *order = budget_malloc_category(store->budget, store->category,
+        store->cookie_capacity * sizeof(*order));
+    if (!order) {
+        cookie_diagnostic_add(store, COOKIE_DIAGNOSTIC_ALLOCATION);
+        return NULL;
+    }
+    size_t n = 0;
+    for (size_t i = 0; i < store->cookie_capacity; i++) {
+        BrowserCookieEntry *entry = &store->cookies[i];
+        if (entry != exclude && entry->value)
+            order[n++].entry = entry;
+    }
+    qsort(order, n, sizeof(*order), cookie_domain_order);
+    size_t used = 0;
+    for (size_t i = 0; i < n;) {
+        size_t end = i, weight = 0;
+        const char *domain = order[i].entry->domain;
+        while (end < n && !strcmp(domain, order[end].entry->domain)) {
+            weight += bytes ? order[end].entry->value_length + 1u : 1u;
+            end++;
+        }
+        for (; i < end; i++) {
+            BrowserCookieEntry *entry = order[i].entry;
+            if (!cookie_evictable(entry, from_http, secure)
+                || (bytes && !entry->value_length)) continue;
+            order[used++] = (CookieVictim){entry, weight};
+            weight -= bytes ? entry->value_length + 1u : 1u;
+        }
+    }
+    qsort(order, used, sizeof(*order), cookie_weight_order);
+    *count = used;
+    return order;
 }
 
 static bool cookie_set_raw(BrowserCookieStore *store,
@@ -884,8 +1102,7 @@ static bool cookie_set_raw(BrowserCookieStore *store,
                        const char *cookie, bool from_http)
 {
     if (store == NULL || store->budget == NULL
-        || (store->cookies == NULL && store->overlay == NULL)
-        || store->cookie_bytes == NULL
+        || store->table == NULL || store->cookie_bytes == NULL
         || store->cookie_long_path_bytes == NULL
         || store->cookie_clock == NULL
         || cookie == NULL || request == NULL
@@ -1083,7 +1300,7 @@ static bool cookie_set_raw(BrowserCookieStore *store,
                                     sizeof(partition_key))) return false;
     }
     /* Expired cookies are absent from the logical jar, so they must not keep
-       occupying its fixed slots or byte quota. Reclaim only after the new
+       occupying its slots or byte quota. Reclaim only after the new
        cookie has passed syntax and security validation, but before matching
        or selecting an insertion slot. */
     reclaim_expired_cookies(store, now);
@@ -1104,70 +1321,54 @@ static bool cookie_set_raw(BrowserCookieStore *store,
         clear_cookie_entry(store, entry);
         return true;
     }
-    bool evicting = false, grow = false;
+    bool can_retire_secure = secure || parsed.secure;
+    bool grow = false;
+    BrowserCookieEntry *evicted = NULL;
     if (entry == NULL) {
         BrowserCookieEntry *oldest_domain = NULL;
-        BrowserCookieEntry *oldest_global = NULL;
         size_t domain_count = 0;
         for (size_t i = 0; i < store->cookie_capacity; i++) {
             BrowserCookieEntry *candidate = &store->cookies[i];
-            if (candidate->value == NULL) continue;
-            /* Eviction must not become a back door around the protections
-               enforced above on an exact-key overwrite.  Script (!from_http)
-               may never retire an HttpOnly cookie, and an insecure origin may
-               never retire a Secure one -- otherwise enough scripted writes
-               evict the session cookie and the next write forges it. */
-            bool evictable = (from_http || !candidate->http_only)
-                && (secure || parsed.secure || !candidate->secure);
-            if (strcmp(candidate->domain, domain) == 0) domain_count++;
-            if (!evictable) continue;
-            if (oldest_global == NULL
-                || candidate->creation_sequence
-                       < oldest_global->creation_sequence) {
-                oldest_global = candidate;
+            if (candidate->value == NULL) {
+                if (entry == NULL) entry = candidate;
+                continue;
             }
-            if (strcmp(candidate->domain, domain) == 0) {
-                if (oldest_domain == NULL
+            if (strcmp(candidate->domain, domain) != 0) continue;
+            domain_count++;
+            if (cookie_evictable(candidate, from_http, can_retire_secure)
+                && (oldest_domain == NULL
                     || candidate->creation_sequence
-                           < oldest_domain->creation_sequence) {
-                    oldest_domain = candidate;
-                }
-            }
+                           < oldest_domain->creation_sequence))
+                oldest_domain = candidate;
         }
         if (domain_count >= BROWSER_COOKIE_PER_DOMAIN_LIMIT) {
-            entry = oldest_domain;
-            evicting = entry != NULL;
-        } else {
-            for (size_t i = 0; i < store->cookie_capacity; i++) {
-                if (store->cookies[i].value == NULL) {
-                    entry = &store->cookies[i];
-                    break;
-                }
-            }
-            /* A smaller overlay has a free slot wherever the jar would. It
-               grows only once the cookie has passed its checks and its
-               copies are allocated, so a refused cookie leaves the table
-               as it was. */
-            if (entry == NULL
-                && store->cookie_capacity < BROWSER_COOKIE_ENTRIES)
-                grow = true;
-            if (entry == NULL && !grow) {
-                entry = oldest_global;
-                evicting = entry != NULL;
-            }
+            evicted = entry = oldest_domain;
+        } else if (entry == NULL
+                   && store->cookie_capacity < BROWSER_COOKIE_ENTRIES) {
+            /* The table grows only once the cookie has passed its checks
+               and its strings are allocated, so a refused cookie leaves
+               the table as it was. */
+            grow = true;
+        } else if (entry == NULL) {
+            size_t count;
+            CookieVictim *order = cookie_eviction_order(store, from_http,
+                can_retire_secure, false, NULL, &count);
+            if (!order) return false;
+            if (count) evicted = entry = order[0].entry;
+            budget_free(store->budget, order);
         }
     }
     if (entry == NULL && !grow) {
         cookie_diagnostic_add(store, COOKIE_DIAGNOSTIC_SLOT);
         return false;
     }
-    bool newly_created = grow || entry->value == NULL;
-    size_t old_length = newly_created ? 0 : entry->value_length;
+    bool replacing = !grow && evicted == NULL && entry->value != NULL;
+    size_t old_length = grow ? 0 : entry->value_length;
     size_t old_long_path_length =
-        grow || entry->long_path == NULL ? 0 : entry->path_length;
-    /* Over the byte quota the oldest applicable cookies make room, under the
-       same rule as a slot: the newest cookie is the one the site needs next.
-       Refused only when eviction could not free enough. */
+        grow ? 0 : cookie_long_path_length(entry->path_length);
+    /* Over the byte quota older cookies make room, under the same rule as a
+       slot: the newest cookie is the one the site needs next. Refused only
+       when eviction could not free enough. */
     size_t retained_bytes = *store->cookie_bytes - old_length;
     if (value_length > store->maximum_cookie_bytes) {
         cookie_diagnostic_add(store, COOKIE_DIAGNOSTIC_BYTES);
@@ -1178,9 +1379,8 @@ static bool cookie_set_raw(BrowserCookieStore *store,
         size_t evictable_bytes = 0;
         for (size_t i = 0; i < store->cookie_capacity; i++) {
             const BrowserCookieEntry *candidate = &store->cookies[i];
-            if (candidate->value != NULL && candidate != entry
-                && (from_http || !candidate->http_only)
-                && (secure || parsed.secure || !candidate->secure))
+            if (candidate != entry
+                && cookie_evictable(candidate, from_http, can_retire_secure))
                 evictable_bytes += candidate->value_length;
         }
         if (retained_bytes - evictable_bytes > room) {
@@ -1188,98 +1388,62 @@ static bool cookie_set_raw(BrowserCookieStore *store,
             return false;
         }
     }
-    size_t new_long_path_length =
-        path_length >= sizeof(entry->path) ? path_length : 0;
     if (*store->cookie_long_path_bytes - old_long_path_length
-            + new_long_path_length
+            + cookie_long_path_length(path_length)
         > store->maximum_cookie_long_path_bytes) {
         cookie_diagnostic_add(store, COOKIE_DIAGNOSTIC_BYTES);
         return false;
     }
-    char *copy = budget_malloc(store->budget, value_length + 1);
-    if (copy == NULL) {
+    BrowserCookieEntry created = {
+        /* Copied, never written through. */
+        .value = (char *) value, .value_length = value_length,
+        .domain = domain, .path = path, .path_length = path_length,
+        .name = name, .partition_key = partition_key,
+        .expires_at = expires_at, .same_site = same_site,
+        .host_only = host_only, .secure = secure, .http_only = http_only,
+        .partitioned = partitioned
+    };
+    if (!cookie_entry_own(store->budget, store->category, &created)) {
         cookie_diagnostic_add(store, COOKIE_DIAGNOSTIC_ALLOCATION);
         return false;
     }
-    memcpy(copy, value, value_length); copy[value_length] = '\0';
-    char *long_path = NULL;
-    if (new_long_path_length != 0) {
-        long_path = budget_malloc(store->budget, path_length + 1);
-        if (long_path == NULL) {
-            cookie_diagnostic_add(store, COOKIE_DIAGNOSTIC_ALLOCATION);
-            budget_free(store->budget, copy);
+    CookieVictim *order = NULL;
+    size_t count = 0;
+    if (retained_bytes > room) {
+        order = cookie_eviction_order(store, from_http, can_retire_secure,
+                                      true, entry, &count);
+        if (!order) {
+            budget_free(store->budget, created.value);
             return false;
         }
-        memcpy(long_path, path, path_length);
-        long_path[path_length] = '\0';
-    }
-    if (grow) {
+        /* A byte eviction also supplies a slot. Growing would invalidate
+           the plan's pointers, and allocate a table we don't need. */
+        if (grow) entry = order[0].entry;
+    } else if (grow) {
         size_t first_new = store->cookie_capacity;
-        if (!cookie_overlay_grow(store)) {
+        if (!cookie_table_grow(store)) {
             cookie_diagnostic_add(store, COOKIE_DIAGNOSTIC_ALLOCATION);
-            budget_free(store->budget, long_path);
-            budget_free(store->budget, copy);
+            budget_free(store->budget, created.value);
             return false;
         }
         entry = &store->cookies[first_new];
     }
-    if (evicting) {
+    if (evicted != NULL)
         cookie_diagnostic_add(store, COOKIE_DIAGNOSTIC_EVICTION);
-        clear_cookie_entry(store, entry);
-        newly_created = true;
-        old_length = 0;
-        old_long_path_length = 0;
-    }
-    while (*store->cookie_bytes - old_length > room) {
-        BrowserCookieEntry *oldest = NULL;
-        for (size_t i = 0; i < store->cookie_capacity; i++) {
-            BrowserCookieEntry *candidate = &store->cookies[i];
-            if (candidate->value != NULL && candidate != entry
-                && (from_http || !candidate->http_only)
-                && (secure || parsed.secure || !candidate->secure)
-                && (oldest == NULL
-                    || candidate->creation_sequence
-                           < oldest->creation_sequence)) {
-                oldest = candidate;
-            }
-        }
-        if (oldest == NULL) break; /* Admitted above: unreachable. */
+    if (replacing) created.creation_sequence = entry->creation_sequence;
+    if (!grow) clear_cookie_entry(store, entry);
+    for (size_t i = 0; i < count && *store->cookie_bytes > room; i++) {
         cookie_diagnostic_add(store, COOKIE_DIAGNOSTIC_EVICTION);
-        clear_cookie_entry(store, oldest);
+        clear_cookie_entry(store, order[i].entry);
     }
-    size_t creation_sequence = entry->creation_sequence;
-    if (newly_created) {
+    budget_free(store->budget, order);
+    if (!replacing) {
         cookie_clock_make_room(store);
-        creation_sequence = ++*store->cookie_clock;
+        created.creation_sequence = ++*store->cookie_clock;
     }
-    if (!newly_created && entry->long_path != NULL) {
-        budget_free(store->budget, entry->long_path);
-        entry->long_path = NULL;
-    }
-    budget_free(store->budget, entry->value);
-    snprintf(entry->domain, sizeof(entry->domain), "%s", domain);
-    memset(entry->path, 0, sizeof(entry->path));
-    if (long_path == NULL) {
-        memcpy(entry->path, path, path_length);
-        entry->path[path_length] = '\0';
-    }
-    entry->long_path = long_path;
-    entry->path_length = path_length;
-    snprintf(entry->name, sizeof(entry->name), "%s", name);
-    entry->value = copy; entry->value_length = value_length;
-    entry->expires_at = expires_at;
-    entry->host_only = host_only;
-    entry->secure = secure;
-    entry->http_only = http_only;
-    entry->same_site = same_site;
-    entry->partitioned = partitioned;
-    snprintf(entry->partition_key, sizeof(entry->partition_key), "%s",
-             partition_key);
-    entry->creation_sequence = creation_sequence;
-    *store->cookie_bytes = *store->cookie_bytes - old_length + value_length;
-    *store->cookie_long_path_bytes =
-        *store->cookie_long_path_bytes - old_long_path_length
-        + new_long_path_length;
+    *entry = created;
+    *store->cookie_bytes += value_length;
+    *store->cookie_long_path_bytes += cookie_long_path_length(path_length);
     return true;
 }
 
@@ -1423,7 +1587,7 @@ bool browser_session_cookie_import_redacted_seed(
         || session->cookie_clock != 0) {
         return false;
     }
-    for (size_t i = 0; i < BROWSER_COOKIE_ENTRIES; i++) {
+    for (size_t i = 0; i < session->cookie_capacity; i++) {
         if (session->cookies[i].value != NULL) return false;
     }
     size_t total = 0;
@@ -1448,55 +1612,63 @@ bool browser_session_cookie_import_redacted_seed(
                               other->partition_key) == 0)) return false;
         }
     }
-    for (size_t i = 0; i < count; i++) {
+    BrowserCookieStore store = browser_session_cookie_store(session);
+    bool okay = true;
+    while (okay && store.cookie_capacity < count)
+        okay = cookie_table_grow(&store);
+    for (size_t i = 0; okay && i < count; i++) {
         const BrowserCookieSeedEntry *seed = &entries[i];
-        BrowserCookieEntry *entry = &session->cookies[i];
+        BrowserCookieEntry *entry = &store.cookies[i];
         char *placeholder = budget_malloc(
             session->budget, seed->value_length + 1);
-        if (placeholder == NULL) {
-            for (size_t rollback = 0; rollback < i; rollback++) {
-                budget_free(session->budget,
-                            session->cookies[rollback].value);
-                memset(&session->cookies[rollback], 0,
-                       sizeof(session->cookies[rollback]));
-            }
-            session->cookie_bytes = 0;
-            session->cookie_clock = 0;
-            return false;
+        if (placeholder != NULL) {
+            memset(placeholder, 'x', seed->value_length);
+            /* A trace seed describes the logical jar at its capture
+               boundary. It is session-lifetime (no expiry), so wall-clock
+               drift cannot expire it before deterministic replay consumes
+               the captured responses. */
+            *entry = (BrowserCookieEntry) {
+                .value = placeholder, .value_length = seed->value_length,
+                .domain = seed->domain, .path = seed->path,
+                .path_length = strlen(seed->path), .name = seed->name,
+                .partition_key = seed->partition_key,
+                .creation_sequence = seed->creation_sequence,
+                .same_site = seed->same_site, .host_only = seed->host_only,
+                .secure = seed->secure, .http_only = seed->http_only,
+                .partitioned = seed->partitioned
+            };
         }
-        memset(placeholder, 'x', seed->value_length);
-        placeholder[seed->value_length] = '\0';
-        snprintf(entry->domain, sizeof(entry->domain), "%s", seed->domain);
-        snprintf(entry->path, sizeof(entry->path), "%s", seed->path);
-        entry->path_length = strlen(entry->path);
-        snprintf(entry->name, sizeof(entry->name), "%s", seed->name);
-        entry->value = placeholder;
-        entry->value_length = seed->value_length;
-        /* A trace seed describes the logical jar at its capture boundary.
-           Treat it as session-lifetime so wall-clock drift cannot expire it
-           before deterministic replay consumes the captured responses. */
-        entry->expires_at = 0;
-        entry->host_only = seed->host_only;
-        entry->secure = seed->secure;
-        entry->http_only = seed->http_only;
-        entry->same_site = seed->same_site;
-        entry->partitioned = seed->partitioned;
-        snprintf(entry->partition_key, sizeof(entry->partition_key), "%s",
-                 seed->partition_key);
-        entry->creation_sequence = seed->creation_sequence;
+        okay = placeholder != NULL
+            && cookie_entry_own(session->budget, store.category, entry);
+        budget_free(session->budget, placeholder);
+        if (!okay) memset(entry, 0, sizeof(*entry));
+    }
+    if (!okay) {
+        /* No cookie is counted yet, so releasing them must not uncount. */
+        session->cookie_bytes = total;
+        session_cookies_release(session);
+        session->cookie_bytes = 0;
+        return false;
     }
     session->cookie_bytes = total;
     session->cookie_clock = maximum_sequence;
     return true;
 }
 
+void session_cookies_release(BrowserSession *session)
+{
+    BrowserCookieStore store = browser_session_cookie_store(session);
+    for (size_t i = 0; i < session->cookie_capacity; i++)
+        clear_cookie_entry(&store, &session->cookies[i]);
+    budget_free(session->budget, session->cookies);
+    session->cookies = NULL;
+    session->cookie_capacity = 0;
+}
+
 void browser_session_cookie_clear(BrowserSession *session)
 {
     if (session == NULL || session->budget == NULL) return;
-    BrowserCookieStore store = browser_session_cookie_store(session);
-    for (size_t i = 0; i < BROWSER_COOKIE_ENTRIES; i++) {
-        clear_cookie_entry(&store, &session->cookies[i]);
-    }
+    session_cookies_release(session);
     session->cookie_clock = 0;
     memset(&session->site_adapter_state, 0,
            sizeof(session->site_adapter_state));
@@ -1519,7 +1691,7 @@ bool browser_session_cookie_clear_domain(BrowserSession *session,
     if (session == NULL || session->budget == NULL || url == NULL
         || !parse_cookie_url(url, &parsed)) return false;
     BrowserCookieStore store = browser_session_cookie_store(session);
-    for (size_t i = 0; i < BROWSER_COOKIE_ENTRIES; i++) {
+    for (size_t i = 0; i < session->cookie_capacity; i++) {
         BrowserCookieEntry *entry = &session->cookies[i];
         if (entry->value != NULL && domain_matches(entry->domain, parsed.host))
             clear_cookie_entry(&store, entry);
@@ -1538,7 +1710,7 @@ size_t browser_session_cookie_clear_named(
         || accept == NULL || !parse_cookie_url(url, &parsed)) return 0;
     BrowserCookieStore store = browser_session_cookie_store(session);
     size_t cleared = 0;
-    for (size_t i = 0; i < BROWSER_COOKIE_ENTRIES; i++) {
+    for (size_t i = 0; i < session->cookie_capacity; i++) {
         BrowserCookieEntry *entry = &session->cookies[i];
         if (entry->value != NULL && domain_matches(entry->domain, parsed.host)
             && accept(entry->name)) {
@@ -1589,48 +1761,31 @@ BrowserCookieOverlay *browser_session_cookie_overlay_create(
        intentionally empty. This closes the transport path that otherwise
        bypasses the public cookie-header gate. */
     if (!source->site_data_allowed) return overlay;
-    size_t live = 0;
-    for (size_t i = 0; i < BROWSER_COOKIE_ENTRIES; i++)
-        if (source->cookies[i].value != NULL) live++;
-    if (live != 0) {
-        overlay->cookies = budget_calloc_category(
-            budget, BUDGET_CATEGORY_RESOURCE, live, sizeof(*overlay->cookies));
-        if (overlay->cookies == NULL) {
-            browser_cookie_overlay_destroy(overlay);
-            return NULL;
-        }
-        overlay->cookie_capacity = live;
+    size_t live = 0, strings = 0;
+    for (size_t i = 0; i < source->cookie_capacity; i++) {
+        if (source->cookies[i].value == NULL) continue;
+        live++;
+        strings += cookie_strings_size(&source->cookies[i]);
     }
-    size_t at = 0;
-    for (size_t i = 0; i < BROWSER_COOKIE_ENTRIES && at < live; i++) {
-        const BrowserCookieEntry *entry = &source->cookies[i];
-        if (entry->value == NULL) continue;
-        char *value = budget_malloc_category(
-            budget, BUDGET_CATEGORY_RESOURCE, entry->value_length + 1);
-        if (value == NULL) {
-            browser_cookie_overlay_destroy(overlay);
-            return NULL;
-        }
-        memcpy(value, entry->value, entry->value_length);
-        value[entry->value_length] = '\0';
-        BrowserCookieEntry *copy = &overlay->cookies[at++];
-        *copy = *entry;
-        copy->value = value;
-        copy->long_path = NULL;
-        if (entry->long_path != NULL) {
-            char *path = budget_malloc_category(
-                budget, BUDGET_CATEGORY_RESOURCE,
-                entry->path_length + 1);
-            if (path == NULL) {
-                browser_cookie_overlay_destroy(overlay);
-                return NULL;
-            }
-            memcpy(path, entry->long_path, entry->path_length + 1);
-            copy->long_path = path;
-            overlay->cookie_long_path_bytes += entry->path_length;
-        }
-        overlay->cookie_bytes += entry->value_length;
+    if (live == 0) return overlay;
+    overlay->cookies = budget_calloc_category(
+        budget, BUDGET_CATEGORY_RESOURCE, live, sizeof(*overlay->cookies));
+    overlay->pool = budget_malloc_category(
+        budget, BUDGET_CATEGORY_RESOURCE, strings);
+    if (overlay->cookies == NULL || overlay->pool == NULL) {
+        browser_cookie_overlay_destroy(overlay);
+        return NULL;
     }
+    char *pool = overlay->pool;
+    for (size_t i = 0; i < source->cookie_capacity; i++) {
+        if (source->cookies[i].value == NULL) continue;
+        BrowserCookieEntry *copy = &overlay->cookies[overlay->cookie_capacity++];
+        *copy = source->cookies[i];
+        pool = cookie_strings_move(copy, pool);
+        copy->pooled = true;
+    }
+    overlay->cookie_bytes = source->cookie_bytes;
+    overlay->cookie_long_path_bytes = source->cookie_long_path_bytes;
     return overlay;
 }
 
@@ -1655,8 +1810,26 @@ bool browser_cookie_overlay_header_context(
     }
     BrowserCookieStore store = browser_overlay_cookie_store(
         (BrowserCookieOverlay *) overlay);
-    return cookie_string(&store, context->target_url, context, NULL, true,
-                         output, output_capacity, NULL);
+    return cookie_string_buffer(&store, context->target_url, context, NULL,
+                                true, output, output_capacity);
+}
+
+bool browser_cookie_overlay_header_copy(
+    const BrowserCookieOverlay *overlay,
+    const TilefinchRequestContext *context, Budget *budget, char **header)
+{
+    if (header == NULL) return false;
+    *header = NULL;
+    if (overlay == NULL || context == NULL || budget == NULL
+        || !tilefinch_request_context_valid(context)) return false;
+    if (!overlay->site_data_allowed
+        || !tilefinch_request_sends_credentials(context)) return true;
+    BrowserCookieStore store = browser_overlay_cookie_store(
+        (BrowserCookieOverlay *) overlay);
+    return cookie_string(
+        &store, context->target_url, context, NULL, true,
+        &(CookieOutput) { .owner = budget, .copy = header,
+                          .copy_limit = BROWSER_COOKIE_HEADER_LIMIT - 1u });
 }
 
 bool browser_cookie_overlay_set_http_context(
@@ -1675,10 +1848,11 @@ void browser_cookie_overlay_destroy(BrowserCookieOverlay *overlay)
     Budget *budget = overlay->budget;
     if (budget != NULL) {
         for (size_t i = 0; i < overlay->cookie_capacity; i++) {
-            budget_free(budget, overlay->cookies[i].value);
-            budget_free(budget, overlay->cookies[i].long_path);
+            if (!overlay->cookies[i].pooled)
+                budget_free(budget, overlay->cookies[i].value);
         }
         budget_free(budget, overlay->cookies);
+        budget_free(budget, overlay->pool);
         budget_free(budget, overlay->third_party_cookie_allowed_sites);
         budget_free(budget, overlay);
     }
@@ -1690,7 +1864,7 @@ bool session_cookie_site_usage(const BrowserSession *session, const char *url,
     CookieURL parsed;
     if (!parse_cookie_url(url, &parsed)) return false;
     int64_t now = session_cookie_now();
-    for (size_t at = 0; at < BROWSER_COOKIE_ENTRIES; at++) {
+    for (size_t at = 0; at < session->cookie_capacity; at++) {
         const BrowserCookieEntry *entry = &session->cookies[at];
         if (!site_cookie_matches(entry, &parsed)
             || (entry->expires_at != 0 && entry->expires_at <= now))
@@ -1707,7 +1881,7 @@ bool session_cookie_clear_site(BrowserSession *session, const char *url)
     CookieURL parsed;
     if (!parse_cookie_url(url, &parsed)) return false;
     BrowserCookieStore store = browser_session_cookie_store(session);
-    for (size_t at = 0; at < BROWSER_COOKIE_ENTRIES; at++)
+    for (size_t at = 0; at < session->cookie_capacity; at++)
         if (site_cookie_matches(&session->cookies[at], &parsed))
             clear_cookie_entry(&store, &session->cookies[at]);
     return true;

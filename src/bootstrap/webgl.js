@@ -3065,9 +3065,9 @@
         ? new Uint32Array(MAX_DRAWS * STENCIL_WORDS) : null;
       if (this._stencilWire) this._resetStencilState();
       this._viewport = new Int32Array(
-        [0, 0, this.drawingBufferWidth, this.drawingBufferHeight]);
+        [0, 0, this._drawingWidth, this._drawingHeight]);
       this._scissor = new Int32Array(
-        [0, 0, this.drawingBufferWidth, this.drawingBufferHeight]);
+        [0, 0, this._drawingWidth, this._drawingHeight]);
       /* The rectangles the native renderer gets: canvas units scaled to a
          clamped drawing buffer (see _deviceRect). */
       this._viewportRequest = new Int32Array(this._viewport);
@@ -3147,8 +3147,13 @@
       this._drawingWidth = drawingSize?.width || 0;
       this._drawingHeight = drawingSize?.height || 0;
     }
-    get drawingBufferWidth() { return this._drawingWidth; }
-    get drawingBufferHeight() { return this._drawingHeight; }
+    /* A page that asks for these places its rectangles by them. */
+    get drawingBufferWidth() {
+      this._bufferSizeRead = true; return this._drawingWidth;
+    }
+    get drawingBufferHeight() {
+      this._bufferSizeRead = true; return this._drawingHeight;
+    }
     _setError(error) {
       if (this._lost) return;
       const index = [constants.INVALID_ENUM, constants.INVALID_VALUE,
@@ -4328,7 +4333,7 @@
     _flushCurrent(frameEnd) {
       if (this._lost) return FLUSH_FAILED;
       if (!this._commands.length) return FLUSH_OK;
-      const width = this.drawingBufferWidth, height = this.drawingBufferHeight;
+      const width = this._drawingWidth, height = this._drawingHeight;
       if (!width || !height) {
         this._resetCommandQueue();
         this._surfaceReady = false;
@@ -4443,13 +4448,18 @@
        canvas). Scale such rectangles to the drawing buffer so the frame
        keeps its layout; the native renderer refuses a viewport wider or
        taller than the surface, so the viewport is also clamped to it. */
-    _deviceRect(rect, out, viewport) {
+    _bufferScale() {
       const canvas = this.canvas,
         canvasWidth = canvas ? requestedCanvasSize(canvas, "width", 300) : 0,
         canvasHeight = canvas ? requestedCanvasSize(canvas, "height", 150) : 0,
-        bufferWidth = this.drawingBufferWidth, bufferHeight = this.drawingBufferHeight,
-        sx = canvasWidth > bufferWidth ? bufferWidth / canvasWidth : 1,
-        sy = canvasHeight > bufferHeight ? bufferHeight / canvasHeight : 1;
+        width = this._drawingWidth, height = this._drawingHeight;
+      return [canvasWidth > width ? width / canvasWidth : 1,
+        canvasHeight > height ? height / canvasHeight : 1];
+    }
+    _deviceRect(rect, out, viewport) {
+      const bufferWidth = this._drawingWidth, bufferHeight = this._drawingHeight,
+        [sx, sy] = rect[0] === 0 && rect[1] === 0 && rect[2] === bufferWidth
+          && rect[3] === bufferHeight ? [1, 1] : this._bufferScale();
       if (sx === 1 && sy === 1) out.set(rect);
       else {
         const x0 = Math.round(rect[0] * sx), y0 = Math.round(rect[1] * sy);
@@ -4472,8 +4482,8 @@
       this._drawingWidth = drawingSize.width;
       this._drawingHeight = drawingSize.height;
       this._viewport[0] = 0; this._viewport[1] = 0;
-      this._viewport[2] = this.drawingBufferWidth;
-      this._viewport[3] = this.drawingBufferHeight;
+      this._viewport[2] = this._drawingWidth;
+      this._viewport[3] = this._drawingHeight;
       this._scissor.set(this._viewport);
       this._viewportRequest.set(this._viewport);
       this._deviceViewport.set(this._viewport);
@@ -6785,9 +6795,18 @@
           || x < -2147483648 || x > 2147483647
           || y < -2147483648 || y > 2147483647
           || width < 0 || height < 0 || width > 2147483647
-          || height > 2147483647 || width > DRAWING_PIXEL_LIMIT
-          || height > DRAWING_PIXEL_LIMIT
-          || width * height > DRAWING_PIXEL_LIMIT) {
+          || height > 2147483647) {
+        this._setError(constants.INVALID_VALUE); return;
+      }
+      /* The canvas is larger than what is drawn: read what stands there. */
+      const [sx, sy] = this._bufferSizeRead ? [1, 1] : this._bufferScale(),
+        scaled = (sx !== 1 || sy !== 1) && width > 0 && height > 0,
+        left = scaled ? Math.floor(x * sx) : x,
+        bottom = scaled ? Math.floor(y * sy) : y,
+        across = scaled ? Math.ceil((x + width) * sx) - left : width,
+        up = scaled ? Math.ceil((y + height) * sy) - bottom : height;
+      if (across > DRAWING_PIXEL_LIMIT || up > DRAWING_PIXEL_LIMIT
+          || across * up > DRAWING_PIXEL_LIMIT) {
         this._setError(constants.INVALID_VALUE); return;
       }
       const rowBytes = width * 4,
@@ -6798,10 +6817,25 @@
         this._setError(constants.INVALID_OPERATION); return;
       }
       if (this._flush() !== FLUSH_OK) return;
-      const canvas = this.canvas;
-      if (!canvas || !__tilefinchWebGLReadPixels(canvas.__handle, x, y,
-          width, height, pixels, this._packAlignment))
-        this._setError(constants.INVALID_OPERATION);
+      const canvas = this.canvas,
+        drawn = scaled ? new Uint8Array(across * up * 4) : pixels;
+      if (!canvas || !__tilefinchWebGLReadPixels(canvas.__handle, left, bottom,
+          across, up, drawn, scaled ? 1 : this._packAlignment)) {
+        this._setError(constants.INVALID_OPERATION); return;
+      }
+      if (!scaled) return;
+      const output = new Uint8Array(pixels.buffer, pixels.byteOffset,
+        pixels.byteLength);
+      for (let row = 0; row < height; row++) {
+        const from = Math.floor((y + row + 0.5) * sy) - bottom;
+        for (let column = 0; column < width; column++) {
+          const source =
+              (from * across + Math.floor((x + column + 0.5) * sx) - left) * 4,
+            target = row * rowStride + column * 4;
+          for (let part = 0; part < 4; part++)
+            output[target + part] = drawn[source + part];
+        }
+      }
     }
     getParameter(parameter) {
       if (parameter === constants.STENCIL_BITS) return this._stencilWire ? 8 : 0;

@@ -59,6 +59,11 @@ uint64_t style_adopted_cascade_order_in(const Stylesheet *sheet,
 /* The adopted source (its bit, as in Stylesheet.scopes.adopted_shadow_only_mask)
    holding the rule of cascade order `order`; 0 for a document source. */
 uint64_t style_adopted_source_bit(const Stylesheet *sheet, unsigned order);
+/* Whether the source holding `order` belongs to the shadow tree of
+   `carrier`, or to the document's own tree when it is NULL: where a name a
+   rule defines (@keyframes) is looked up. */
+bool style_rule_in_tree(const Stylesheet *sheet, unsigned order,
+                        const lxb_dom_node_t *carrier);
 /* Whether adopted rules are admitted by document scope (and ordered by the
    document's adoption) alone, failing confined sources closed: after a
    refused scope update, and while the sheet's sources are bounded out. A
@@ -123,11 +128,14 @@ bool stylesheet_reserve_shadow_scope(Stylesheet *sheet);
 void stylesheet_note_shadow_scope(Stylesheet *sheet,
                                   const lxb_dom_node_t *element,
                                   unsigned begin, unsigned end);
-/* Rewrites a selector of a scoped source for the matcher: `:host(X)` to
-   `:host:is(X)` and `P::slotted(X)` to `:host > :is(X)`. False when the
-   selector uses either and must be dropped (an unscoped source, or no
-   room); `output` is unused when *rewritten stays false. */
-bool style_shadow_selector_rewrite(const Stylesheet *sheet,
+/* Rewrites a selector for the matcher: `:host(X)` to `:host:is(X)`,
+   `:host-context(X)` to `:host:is(X,X *)`, `P::slotted(X)` to
+   `:host > :is(X):-tf-slot(P)`, which the matcher tries on the slot the
+   child is assigned to, and `P::part(a)Q` to `P :-tf-part(a)[part]Q`: the
+   ancestor form lets a change at the host reach the part. False when the
+   selector uses :host or ::slotted() and must be dropped (an unscoped
+   source, or no room); `output` is unused when *rewritten stays false. */
+bool style_shadow_selector_rewrite(Stylesheet *sheet,
                                    const char *selector, size_t length,
                                    char *output, size_t capacity,
                                    bool *rewritten);
@@ -141,6 +149,10 @@ const lxb_dom_node_t *style_shadow_scope_carrier(const Stylesheet *sheet,
    rules by it (StyleCustomRuleIndexEntry.key, Stylesheet.rule_index_groups). */
 uint32_t style_shadow_carrier_group(const Stylesheet *sheet,
                                     const lxb_dom_node_t *carrier);
+/* Whether a ::part() rule may look at `node`. */
+bool style_node_is_part(const Stylesheet *sheet, const lxb_dom_node_t *node);
+/* Whether a rewritten selector stands for P::part(). */
+bool style_selector_is_part(const char *selector, size_t length);
 /* The tree groups whose <style> rules style_shadow_scope_admits can let
    apply to `node`: those of the trees it is inside, hosts, or is a light
    child of; 0 for none, and each named once. Found on first need
@@ -164,15 +176,16 @@ bool style_shadow_scope_admits(const Stylesheet *sheet, unsigned order,
                                const StyleMatchSubject *subject);
 
 /* The cascade context (CSS Cascade 5, 6.1) of a rule that matched an
-   element: 0 for the element's own tree, 1 for a ::slotted() rule of its
-   parent's shadow tree, 2 for a :host rule of its own shadow tree. A
+   element: 0 for a ::part() rule of a tree outside, 1 for the element's
+   own tree, 2 for a ::slotted() rule of its parent's shadow tree, 3 for a
+   :host rule of its own shadow tree. A
    normal declaration from an outer context beats an inner one whatever
    their specificity; an important one from an inner context wins. */
 unsigned style_rule_shadow_context(const Stylesheet *sheet,
                                    const char *selector, size_t length);
 
 /* Whether an author rule may apply to `node` as far as shadow trees go: a
-   rule of the document applies outside them only. A rule confined to a tree
+   rule of the document applies outside them only, but for ::part(). A rule confined to a tree
    passes; style_shadow_scope_admits judges those. */
 bool style_document_rule_admits(const Stylesheet *sheet, unsigned order,
                                 const char *selector, size_t selector_length,

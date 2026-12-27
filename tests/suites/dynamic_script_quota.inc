@@ -352,9 +352,26 @@ cleanup:
     return ok;
 }
 
+typedef struct { unsigned cost, bundle; bool cancel; } ScanCheckpoints;
+
+static bool script_scan_checkpoint(void *opaque, const char *phase, size_t work)
+{
+    ScanCheckpoints *seen = opaque;
+    if (work && !strcmp(phase, "script-profile")) seen->cost++;
+    if (work && !strcmp(phase, "script-bundle")) {
+        seen->bundle++;
+        if (seen->cancel) return false;
+    }
+    return true;
+}
+
 static bool test_static_script_cost_profile(Budget *budget)
 {
-    (void) budget;
+    ScanCheckpoints seen = {0};
+    TilefinchPlatformServices service = {
+        .context = &seen, .cooperate = script_scan_checkpoint
+    };
+    ScriptLazyWebpackPlan plan = {0};
     const char *test_name = "static script cost profile";
     bool ok = true;
     char *heavy = NULL;
@@ -362,8 +379,9 @@ static bool test_static_script_cost_profile(Budget *budget)
         "const label='for while eval document.write';"
         "for(let i=0;i<2;i++){work(i)}";
     ScriptStaticCostProfile profile = {0};
+    tilefinch_platform_set_services(&service);
     script_static_cost_profile(small, sizeof(small) - 1u, &profile);
-    REQUIRE(profile.loops == 1u && profile.flags == 0u);
+    REQUIRE(profile.loops == 1u && profile.flags == 0u && !seen.cost);
 
     heavy = make_padded_script_source(
         "while(ready){document.write(value);}", 400u * 1024u);
@@ -371,8 +389,27 @@ static bool test_static_script_cost_profile(Budget *budget)
     script_static_cost_profile(heavy, 400u * 1024u, &profile);
     REQUIRE(profile.loops == 1u);
     REQUIRE((profile.flags & SCRIPT_COST_SIGNAL_DOCUMENT_WRITE) != 0u);
+    REQUIRE(seen.cost > 1);
+    /* A single factory can account for essentially the whole script. */
+    size_t used = (size_t)sprintf(heavy,
+        "(self.webpackChunk_s=self.webpackChunk_s||[]).push([[7],{1:function(){");
+    for (size_t i = 0; i < 20000; i++) {
+        memcpy(heavy + used, "a++;", 4);
+        used += 4;
+    }
+    used += (size_t)sprintf(heavy + used, "}}]);");
+    size_t before = budget->current;
+    seen.cancel = true;
+    REQUIRE(!script_lazy_webpack_plan_create(budget, heavy, used, &plan)
+            && seen.bundle == 1 && !plan.factory_count && budget->current == before);
+    seen.cancel = false;
+    seen.bundle = 0;
+    REQUIRE(script_lazy_webpack_plan_create(budget, heavy, used, &plan)
+            && plan.factory_count == 1 && seen.bundle > 1);
 
 cleanup:
+    tilefinch_platform_set_services(NULL);
+    script_lazy_webpack_plan_destroy(&plan);
     free(heavy);
     if (!ok) fprintf(stderr, "%s failed\n", test_name);
     return ok;

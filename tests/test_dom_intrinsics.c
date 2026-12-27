@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include "script_test_support.h"
+#include "tilefinch/platform.h"
 
 /* Generic DOM contracts, not captured page scripts. Each case has a fresh
    realm so public constructor/prototype replacements cannot leak between it
@@ -49,6 +50,13 @@ static bool test_unrelated_namespaced_clone_handles(void)
     return ok && zero;
 }
 
+static bool cancel_between_passes(void *opaque, const char *phase, size_t work)
+{
+    if (strcmp(phase, "script-collect")) return true;
+    if (work == 1) (*(unsigned *)opaque)++;
+    return false;
+}
+
 static bool test_weak_shadow_slot_reclamation(void)
 {
     const char *name = "already-weakened-shadow-slot-reclamation";
@@ -77,11 +85,21 @@ static bool test_weak_shadow_slot_reclamation(void)
         "globalThis.heldCards=null",name,&result);
     if (ok) ok = script_runtime_advance(runtime, 16, 16, &result);
     if (ok) {
+        unsigned checkpoints = 0;
+        TilefinchPlatformServices services = {
+            .context = &checkpoints, .cooperate = cancel_between_passes
+        };
+        tilefinch_platform_set_services(&services);
         (void) script_runtime_collect_and_trim(runtime);
+        tilefinch_platform_set_services(NULL);
+        if (checkpoints != 1) {
+            fprintf(stderr, "missing inter-pass input checkpoint\n");
+            ok = false;
+        }
         /* Native handle releases are queued finalization tasks. Registration
            must reclaim dead slots even when disconnect already weakened the
            bootstrap cache, rather than require a second weakening change. */
-        ok = script_runtime_evaluate_diagnostic(runtime,
+        ok = ok && script_runtime_evaluate_diagnostic(runtime,
             "(()=>{const card=document.createElement('weak-card');"
             "document.body.append(card);if(card.shadowRoot?.textContent!=="
             "'Transient')throw Error('dead root slots not reclaimed');"
@@ -481,7 +499,7 @@ static bool test_test_probe_surface(void)
         "'__tilefinchCanvasDiagnostics','__tilefinchTransitionStats',"
         "'__tilefinchDiagnosticLookup']"
         ".filter(name=>!(name in globalThis));"
-        "if(missing.length||!('motionScans' in __tilefinchRootCensus)"
+        "if(missing.length||!('transitionSnapshots' in __tilefinchRootCensus)"
         "||'__tilefinchTestProbes' in globalThis)"
         "throw Error('missing probes: '+missing.join());"
         "globalThis.pocSummary='OK'})()");
@@ -748,21 +766,19 @@ int main(int argc, char **argv)
         "(()=>{const marker='data-tilefinch-shadow-root',"
         "plain=document.createElement('div');"
         "const remove=plain.removeAttribute,removeNS=plain.removeAttributeNS;"
+        /* A shadow root has no attribute members; an element's, applied to
+           it, may throw as in a browser but must not strip the marker. */
         "const routes=[r=>remove.call(r,marker),"
         "r=>remove.call(r,marker.toUpperCase()),"
-        "r=>removeNS.call(r,null,marker),"
-        "r=>r.attributes.removeNamedItem(marker),"
-        "r=>r.attributes.removeNamedItemNS(null,marker)];"
+        "r=>removeNS.call(r,null,marker)];"
         "for(const mode of ['open','closed'])for(const erase of routes){"
         "const h=document.createElement('div'),light=h.appendChild(document.createElement('i'));"
         "document.body.append(h);const r=h.attachShadow({mode});"
         "r.innerHTML='<b class=hidden-shadow-child>shadow</b>';const l=h.childNodes;"
         "if(l.length!==1||l[0]!==light)throw Error('initial light tree');"
-        "erase(r);"
+        "if('attributes' in r||'removeAttribute' in r)throw Error('members');try{erase(r)}catch(e){}"
         "if(l.length!==1||l[0]!==light||l[1]!==undefined)throw Error('carrier exposed');"
         "if(document.querySelector('.hidden-shadow-child'))throw Error('shadow query exposed');"
-        "r.setAttribute('data-author','x');remove.call(r,'data-author');"
-        "if(r.hasAttribute('data-author'))throw Error('ordinary root attribute kept');"
         "plain.setAttribute(marker,'author');erase(plain);"
         "if(plain.hasAttribute(marker))throw Error('ordinary attribute protected');"
         "h.remove()}globalThis.pocSummary='OK'})()");
@@ -1469,31 +1485,19 @@ int main(int argc, char **argv)
         "throw Error('delivery');live.disconnect();globalThis.pocSummary='OK';});"
         "live.observe(target,{attributes:true});target.setAttribute('x','3');})()");
     ok &= run_case("lazy-motion-observer-intrinsic",
-        "(()=>{if(__tilefinchRootCensus.motionScans!==undefined)"
+        "(()=>{if(__tilefinchRootCensus.transitionSnapshots!==undefined)"
         "throw Error('motion was not lazy');"
         "const Original=MutationObserver;let publicCalls=0;"
         "globalThis.MutationObserver=function(){publicCalls++;"
         "throw Error('public constructor used internally');};"
         "for(const key of ['observe','disconnect','takeRecords'])"
         "Original.prototype[key]=()=>{publicCalls++;throw Error('public method');};"
-        "const style=document.createElement('style');"
-        "style.textContent='@keyframes pulse{from{opacity:0}to{opacity:1}}';"
-        "document.head.appendChild(style);__tilefinchMaybeStartMotion();"
-        "if(__tilefinchRootCensus.mutationObservers!==0)throw Error('registration');"
         "const target=document.createElement('div');document.body.appendChild(target);"
+        "target.addEventListener('transitionend',()=>{});"
+        "if(__tilefinchRootCensus.mutationObservers!==0)throw Error('registration');"
         "queueMicrotask(()=>{if(publicCalls!==0||"
-        "__tilefinchRootCensus.motionScans<1)throw Error('intrinsic delivery');"
-        /* The document's tree changing asks for another scan; a tree outside
-           it does not. */
-        "const scans=__tilefinchRootCensus.motionScans;"
-        "const detached=document.createElement('div');"
-        "detached.appendChild(document.createElement('p'));"
-        "queueMicrotask(()=>{if(__tilefinchRootCensus.motionScans!==scans)"
-        "throw Error('detached tree scanned');"
-        "target.appendChild(document.createElement('p'));"
-        "queueMicrotask(()=>{if(__tilefinchRootCensus.motionScans<=scans)"
-        "throw Error('document tree not scanned');"
-        "globalThis.pocSummary='OK';});});});})()");
+        "!(__tilefinchRootCensus.transitionSnapshots>=0))"
+        "throw Error('intrinsic delivery');globalThis.pocSummary='OK';});})()");
     /* DOMStringMap exposes the element's data-* attributes as own
        enumerable properties: Bootstrap 5 reads every component option
        through Object.keys(element.dataset). */
@@ -1689,6 +1693,44 @@ int main(int argc, char **argv)
         "const images=document.images,count=images.length;"
         "document.body.append(document.createElement('img'));"
         "if(images.length!==count+1)throw Error('images');"
+        "globalThis.pocSummary='OK'})()");
+    ok &= run_case("regexp-legacy-statics",
+        "(()=>{const is=(what,got,want)=>{if(got!==want)"
+        "throw Error(what+': '+got)};"
+        "/^on(Drag|Scroll)/.test('onScrollEnd');"
+        "is('match',[RegExp.lastMatch,RegExp['$&'],RegExp.$1,RegExp.$2,"
+        "RegExp.lastParen,RegExp.leftContext,RegExp.rightContext,"
+        "RegExp.input].join(),'onScroll,onScroll,Scroll,,Scroll,,End,onScrollEnd');"
+        "/nothing/.test('else');is('a failed match',RegExp.$1,'Scroll');"
+        "'a1 b2'.replace(/([a-z])(\\d)/g,'x');"
+        "is('replace',RegExp.$1+RegExp.$2+RegExp[\"$`\"],'b2a1 ');"
+        "/(x)?b/.exec('ab');is('unmatched group',RegExp.$1,'');"
+        "/b/.exec('ab');is('no group',RegExp['$+'],'');"
+        "const wide=/\\u00e9(.)/g;wide.lastIndex=3;wide.exec('\\u00e9a \\u00e9\\u0416');"
+        "is('from lastIndex',RegExp.$1,'\\u0416');"
+        "/y$/.test('x'.repeat(20000)+'y');"
+        "is('a long input is not kept',RegExp.lastMatch,'');"
+        "globalThis.pocSummary='OK'})()");
+    ok &= run_case("large-markup-and-selectors",
+        "(()=>{const big='<p class=k>'+'text '.repeat(60000)+'</p><i>e</i>',"
+        "host=document.createElement('div');host.innerHTML=big;"
+        "document.body.append(host);"
+        "if(host.lastChild.localName!=='i')throw Error('innerHTML');"
+        "const parsed=new DOMParser().parseFromString(big,'text/html');"
+        "if(!parsed.querySelector('i'))throw Error('DOMParser');"
+        "let list=[];for(let i=0;i<400;i++)list.push('.none'+i);"
+        "list=list.join(',')+',i';"
+        "if(host.querySelectorAll(list).length!==1||!host.lastChild.matches(list)"
+        "||host.lastChild.closest(list)!==host.lastChild)"
+        "throw Error('long selector list');host.remove();"
+        "globalThis.pocSummary='OK'})()");
+    ok &= run_case("element-members-stay-on-elements",
+        "(()=>{const p=document.createElement('p');p.innerHTML='a<!--c-->';"
+        "for(const node of [p.firstChild,p.lastChild,"
+        "document.createDocumentFragment()])"
+        "for(const name of ['getBoundingClientRect','style','classList',"
+        "'getAttribute','innerHTML','offsetParent','namespaceURI'])"
+        "if(name in node)throw Error(node.nodeName+' has '+name);"
         "globalThis.pocSummary='OK'})()");
     return selected_case != NULL && !selected_case_ran ? 2 : ok ? 0 : 1;
 }

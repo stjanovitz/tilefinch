@@ -4,140 +4,9 @@
    checks. Part of the style_sheet owner
    (src/style_sheet/style_sheet_private.h). */
 
+#include "clip_shape.h"
 #include "style_sheet_private.h"
-
-/* Whether `text` holds "animation" in any ASCII case. Every declaration
-   name the motion scan keeps contains it, so a rule without it is skipped
-   in one byte pass instead of a declaration-by-declaration parse. */
-bool stylesheet_text_mentions_animation(const char *text, size_t length)
-{
-    static const char rest[] = "nimation";
-    for (size_t at = 0; length >= 9u && at <= length - 9u; at++) {
-        if ((text[at] | 0x20) != 'a') continue;
-        size_t i = 0;
-        while (i < 8u && (text[at + 1u + i] | 0x20) == rest[i]) i++;
-        if (i == 8u) return true;
-    }
-    return false;
-}
-
-/* Bounds of the motion scheduler's CSS source: all of it, one rule's
-   header or (animation-only) body, and how many keyframes blocks and
-   animated style rules it keeps. Past any of them it is bounded out. */
-#define STYLE_MOTION_CSS_MAXIMUM_BYTES (64u * 1024u)
-#define STYLE_MOTION_CSS_MAXIMUM_RULE_BYTES 4096u
-
-/* Optional scheduler metadata. Refusal leaves ordinary styling intact and
-   the bootstrap can still discover inline motion from the DOM. Anything
-   not kept sets motion_css_bounded_out: the source is then incomplete. */
-static void stylesheet_note_motion_source(
-    Stylesheet *sheet, const char *header, size_t header_length,
-    const char *body, size_t body_length, bool keyframes)
-{
-    enum {
-        maximum_bytes = STYLE_MOTION_CSS_MAXIMUM_BYTES,
-        maximum_rule_bytes = STYLE_MOTION_CSS_MAXIMUM_RULE_BYTES
-    };
-    if (sheet == NULL || sheet->budget == NULL
-        || sheet->motion_css_bounded_out
-        || sheet->source.motion_source_blocked
-        || sheet->parsing_scoped_source
-        || sheet->current_container_query != 0) {
-        if (keyframes && !sheet->parsing_adopted_sheet)
-            sheet->motion_keyframes_untracked = true;
-        return;
-    }
-    if (!keyframes && !stylesheet_text_mentions_animation(body, body_length))
-        return;
-    char declarations[maximum_rule_bytes];
-    size_t kept = 0;
-    if (!keyframes) {
-        for (size_t at = 0; at < body_length;) {
-            at = skip_css_space_and_comments(body, body_length, at);
-            if (at == body_length) break;
-            size_t end = find_declaration_end(body, body_length, at);
-            const char *item = body + at;
-            size_t length = end - at;
-            trim(&item, &length);
-            const char *colon = memchr(item, ':', length);
-            if (colon != NULL) {
-                const char *name = item;
-                size_t name_length = (size_t) (colon - item);
-                trim(&name, &name_length);
-                bool animation = (name_length == 9
-                    && span_case_equal(name, name_length, "animation"))
-                    || (name_length > 10
-                        && span_case_equal(name, 10, "animation-"))
-                    || ((name_length == 17
-                         || (name_length > 17 && name[17] == '-'))
-                        && span_case_equal(name, 17, "-webkit-animation"));
-                if (animation) {
-                    if (length >= sizeof(declarations) - kept) {
-                        sheet->motion_css_bounded_out = true;
-                        return;
-                    }
-                    memcpy(declarations + kept, item, length);
-                    kept += length;
-                    declarations[kept++] = ';';
-                }
-            }
-            at = end + (end < body_length);
-        }
-        if (kept == 0) return;
-        body = declarations;
-        body_length = kept;
-    }
-    if (header_length > maximum_rule_bytes
-        || body_length > maximum_rule_bytes
-        || (keyframes
-            ? sheet->motion_css_keyframes >= STYLE_MOTION_CSS_MAXIMUM_KEYFRAMES
-            : sheet->motion_css_rules >= STYLE_MOTION_CSS_MAXIMUM_RULES)) {
-        sheet->motion_css_bounded_out = true;
-        return;
-    }
-    size_t added = header_length + body_length + 3u;
-    if (added > maximum_bytes - sheet->motion_css_length) {
-        sheet->motion_css_bounded_out = true;
-        return;
-    }
-    size_t needed = sheet->motion_css_length + added + 1u;
-    if (needed > sheet->motion_css_capacity) {
-        size_t capacity = sheet->motion_css_capacity != 0
-            ? sheet->motion_css_capacity : 512u;
-        while (capacity < needed && capacity < maximum_bytes + 1u) {
-            capacity = capacity > (maximum_bytes + 1u) / 2u
-                ? maximum_bytes + 1u : capacity * 2u;
-        }
-        char *source = budget_realloc(sheet->budget, sheet->motion_css, capacity);
-        if (source == NULL) {
-            sheet->motion_css_bounded_out = true;
-            return;
-        }
-        sheet->motion_css = source;
-        sheet->motion_css_capacity = capacity;
-    }
-    char *out = sheet->motion_css + sheet->motion_css_length;
-    memcpy(out, header, header_length);
-    out[header_length] = '{';
-    memcpy(out + header_length + 1u, body, body_length);
-    out[header_length + body_length + 1u] = '}';
-    out[header_length + body_length + 2u] = '\n';
-    /* A plain <style>'s first piece numbers it; with the numbers used up,
-       only a rebuild takes it out. */
-    uint8_t *plain = sheet->motion_source_known
-        ? &sheet->style_source_plain[sheet->style_source_count - 1u] : NULL;
-    if (plain != NULL && *plain == 1u)
-        *plain = sheet->motion_source_last == UINT8_MAX - 1u
-            ? 0 : ++sheet->motion_source_last + 1u;
-    size_t chunk = (size_t) sheet->motion_css_rules
-        + sheet->motion_css_keyframes;
-    sheet->motion_css_lengths[chunk] = (uint16_t) added;
-    sheet->motion_css_sources[chunk] = plain == NULL ? 0 : *plain;
-    sheet->motion_css_length += added;
-    sheet->motion_css[sheet->motion_css_length] = '\0';
-    if (keyframes) sheet->motion_css_keyframes++;
-    else sheet->motion_css_rules++;
-}
+#include "tilefinch/selector_syntax.h"
 
 static void style_parsed_ir_builder_discard(StyleParsedIrBuilder *builder)
 {
@@ -256,39 +125,29 @@ static bool style_parsed_ir_builder_append(
     return true;
 }
 static bool supports_variable_syntax(const char *text, size_t length);
-
-static bool retained_presentation_number(const char *value,
-                                         size_t value_length,
-                                         double minimum, double maximum,
-                                         bool allow_percent)
-{
-    char copy[64];
-    if (value_length == 0 || value_length >= sizeof(copy)) return false;
-    memcpy(copy, value, value_length);
-    copy[value_length] = '\0';
-    char *end = NULL;
-    double parsed = strtod(copy, &end);
-    if (end == copy) return false;
-    if (allow_percent && *end == '%' && end[1] == '\0') {
-        parsed /= 100.0;
-        end++;
-    }
-    return *end == '\0' && parsed >= minimum && parsed <= maximum;
-}
+static bool web_font_format_supported(const char *text, size_t length);
 
 static bool retained_presentation_length(Stylesheet *sheet,
                                          const char *value,
                                          size_t value_length,
-                                         bool negative_allowed)
+                                         bool negative_allowed,
+                                         bool percent_allowed)
 {
+    if (sheet == NULL) return false;
     StyleLength parsed = 0;
     bool percent = false;
     size_t programs = sheet->math_program_count;
     size_t instructions = sheet->math_instruction_count;
+    /* A stroke is measured in user units: a number needs no unit there. */
+    double number = 0.0;
+    if (percent_allowed && style_math_scalar(NULL, value, value_length,
+                                             STYLE_MATH_TYPE_NUMBER, &number))
+        return negative_allowed || number >= 0.0;
     bool valid = parse_style_length(
         sheet, value, value_length, &parsed, &percent);
     style_math_restore(sheet, programs, instructions);
-    return valid && (negative_allowed || parsed >= 0);
+    return valid && (negative_allowed || parsed >= 0)
+        && (percent_allowed || !percent);
 }
 
 static bool retained_presentation_value_supported(
@@ -302,9 +161,10 @@ static bool retained_presentation_value_supported(
     for (size_t i = 0; i < sizeof(css_wide) / sizeof(css_wide[0]); i++) {
         if (span_case_equal(value, value_length, css_wide[i])) return true;
     }
-    if (span_equal(name, name_length, "fill")
-        || span_equal(name, name_length, "stroke")) {
-        if (span_case_equal(value, value_length, "none")
+    bool paint = span_equal(name, name_length, "fill")
+        || span_equal(name, name_length, "stroke");
+    if (paint || span_equal(name, name_length, "stop-color")) {
+        if ((paint && span_case_equal(value, value_length, "none"))
             || span_case_equal(value, value_length, "currentcolor")) {
             return true;
         }
@@ -315,16 +175,18 @@ static bool retained_presentation_value_supported(
         /* NanoSVG resolves local paint servers after Tilefinch has applied
            the element cascade.  Keep the accepted grammar deliberately
            local: external paint-server URLs are not implemented. */
-        return value_length > 6
+        return paint && value_length > 6
             && strncasecmp(value, "url(#", 5) == 0
             && value[value_length - 1] == ')'
             && memchr(value + 5, ')', value_length - 6) == NULL;
     }
     if (span_equal(name, name_length, "fill-opacity")
         || span_equal(name, name_length, "stroke-opacity")
+        || span_equal(name, name_length, "stop-opacity")
         || span_equal(name, name_length, "opacity")) {
-        return retained_presentation_number(
-            value, value_length, 0.0, 1.0, true);
+        /* Clamped when it is used. */
+        double number = 0.0;
+        return style_parse_number_or_percent(value, value_length, &number);
     }
     if (span_equal(name, name_length, "fill-rule")
         || span_equal(name, name_length, "clip-rule")) {
@@ -342,16 +204,18 @@ static bool retained_presentation_value_supported(
             || span_case_equal(value, value_length, "bevel");
     }
     if (span_equal(name, name_length, "stroke-miterlimit")) {
-        return retained_presentation_number(
-            value, value_length, 1.0, 1000000.0, false);
+        double number = 0.0;
+        return style_math_scalar(NULL, value, value_length,
+                                 STYLE_MATH_TYPE_NUMBER, &number)
+            && number >= 1.0;
     }
     if (span_equal(name, name_length, "stroke-width")) {
         return retained_presentation_length(
-            sheet, value, value_length, false);
+            sheet, value, value_length, false, true);
     }
     if (span_equal(name, name_length, "stroke-dashoffset")) {
         return retained_presentation_length(
-            sheet, value, value_length, true);
+            sheet, value, value_length, true, true);
     }
     if (span_equal(name, name_length, "stroke-dasharray")) {
         if (span_case_equal(value, value_length, "none")) return true;
@@ -367,13 +231,34 @@ static bool retained_presentation_value_supported(
             if (start == at
                 || ++count > 32
                 || !retained_presentation_length(
-                    sheet, value + start, at - start, false)) {
+                    sheet, value + start, at - start, false, true)) {
                 return false;
             }
         }
         return count != 0;
     }
-    return false;
+    static const struct { const char *name, *values; } keywords[] = {
+        {"text-anchor", "start|middle|end"},
+        {"dominant-baseline", "auto|alphabetic|middle|central|hanging|"
+         "mathematical|ideographic|text-before-edge|text-after-edge|"
+         "text-top|text-bottom"},
+        {"vector-effect", "none|non-scaling-stroke"},
+        {"transform-box", "view-box|fill-box|stroke-box|content-box|"
+         "border-box"}
+    };
+    for (size_t i = 0; i < sizeof(keywords) / sizeof(keywords[0]); i++)
+        if (span_equal(name, name_length, keywords[i].name)) {
+            unsigned words = style_word_set(value, value_length,
+                                            keywords[i].values);
+            return words != 0 && (words & (words - 1u)) == 0;
+        }
+    if (name_length > 7 && strncasecmp(name, "marker-", 7) == 0)
+        return span_case_equal(value, value_length, "none")
+            || (value_length > 4 && strncasecmp(value, "url(", 4) == 0);
+    return span_equal(name, name_length, "paint-order")
+        && (span_case_equal(value, value_length, "normal")
+            || style_word_set(value, value_length, "fill|stroke|markers")
+                != 0);
 }
 
 /* The stored (standard) name of a retained layout property, or NULL. */
@@ -384,20 +269,87 @@ static const char *retained_layout_property(const char *name,
     return index < 0 ? NULL : style_sparse_properties[index].name;
 }
 
-/* Whether a declaration of sparse row `sparse` enters the cascade. An
-   anchor-positioning value must pass its @supports check, so an invalid
-   one is dropped and cannot hide an earlier valid one. CSS-wide keywords
-   pass, and so does a var() value, which is checked once substituted
-   (style_retained_property_value). Other sparse properties keep any
-   value. */
-bool style_sparse_declaration_valid(int sparse, const char *value,
-                                           size_t value_length)
+/* A value @supports denies, since nothing draws it, that is one all the
+   same: an earlier declaration does not come back for it. */
+__attribute__((noinline))
+static bool sparse_valid_undrawn(Stylesheet *sheet, const char *name,
+                                 const char *value, size_t length)
 {
-    if (sparse < 0 || style_sparse_properties[sparse].presence
-                          != STYLE_SPARSE_PRESENCE_ANCHOR) return true;
-    return supports_variable_syntax(value, value_length)
-        || style_supports_retained_layout_value(NULL, (size_t) sparse, value,
-                                          value_length);
+    if (strcmp(name, "mix-blend-mode") == 0)
+        return style_word_set(value, length, "hue|saturation|color|luminosity"
+                                             "|plus-lighter|plus-darker") != 0;
+    if (strcmp(name, "container-type") == 0) {
+        unsigned kinds = style_word_set(value, length,
+                                        "scroll-state|size|inline-size");
+        return (kinds & 1u) != 0 && kinds != 7u;
+    }
+    if (strcmp(name, "tab-size") == 0)
+        return retained_presentation_length(sheet, value, length, false,
+                                            false);
+    bool clip = strcmp(name, "clip-path") == 0;
+    bool rotate = strcmp(name, "rotate") == 0;
+    if (!clip && !rotate && strcmp(name, "scale") != 0) return false;
+    unsigned tokens = 0, numbers = 0, angles = 0, axes = 0, shapes = 0;
+    size_t cursor = 0, start = 0, end = 0;
+    while (style_next_top_level_token(value, length, &cursor, &start, &end)) {
+        const char *word = value + start;
+        size_t size = end - start, open = 0;
+        double number = 0.0;
+        tokens++;
+        while (open < size && word[open] != '(') open++;
+        if (clip) {
+            shapes += open == size
+                ? style_word_set(word, size,
+                                 "border-box|padding-box|content-box"
+                                 "|margin-box|fill-box|stroke-box|view-box")
+                      != 0
+                : style_word_set(word, open,
+                                 "path|url|xywh|rect|shape|circle|ellipse"
+                                 "|inset|polygon") != 0;
+        } else if (style_parse_number_or_percent(word, size, &number)) {
+            numbers++;
+        } else if (rotate) {
+            axes += style_word_set(word, size, "x|y|z") != 0;
+            angles += style_parse_angle_degrees(word, size, false, &number);
+        }
+    }
+    if (clip) return tokens == shapes && tokens <= 2u
+        && (tokens == 2u
+            || style_word_set(value, strcspn(value, "("),
+                              "circle|ellipse|inset|polygon") == 0);
+    if (!rotate) return numbers == tokens && tokens <= 3u;
+    return angles == 1u && ((numbers == 3u && tokens == 4u)
+                            || (axes == 1u && tokens == 2u));
+}
+
+/* Whether a declaration of sparse row `sparse` enters the cascade: an
+   invalid one is dropped and cannot hide an earlier valid one. CSS-wide
+   keywords pass, and so does a var() value, which is checked once
+   substituted (style_retained_property_value). */
+bool style_sparse_declaration_valid(const Stylesheet *owner, int sparse,
+                                    const char *value, size_t value_length)
+{
+    if (sparse < 0 || supports_variable_syntax(value, value_length))
+        return true;
+    Stylesheet *sheet = (Stylesheet *) owner;
+    char *normal = NULL;
+    if (style_value_is_odd(value, value_length, true)) {
+        size_t room = value_length * 2u + 16u;
+        normal = budget_malloc(sheet->budget, room);
+        if (normal == NULL) return true;
+        size_t length = style_normalize_value(value, value_length, true,
+                                              normal, room);
+        if (length != 0) {
+            value = normal;
+            value_length = length;
+        }
+    }
+    bool valid = style_supports_retained_layout_value(
+            sheet, (size_t) sparse, value, value_length)
+        || sparse_valid_undrawn(sheet, style_sparse_properties[sparse].name,
+                                value, value_length);
+    budget_free(sheet->budget, normal);
+    return valid;
 }
 static bool stylesheet_prefers_dark;
 
@@ -459,29 +411,30 @@ bool stylesheet_media_matches_viewport(int width, int height, double resolution,
                           device_width, device_height);
 }
 
-static size_t find_matching_brace(const char *css, size_t open, size_t length)
+size_t find_matching_brace(const char *css, size_t open, size_t length)
 {
     int depth = 1;
-    char quote = 0;
-    for (size_t i = open + 1; i < length; i++) {
-        if (quote != 0) {
-            if (css[i] == '\\' && i + 1 < length) i++;
-            else if (css[i] == quote) quote = 0;
-            continue;
-        }
-        /* Escaped punctuation in generated selectors and declaration values
-           is syntax-neutral.  Without this, content:\"\" opens a phantom
-           quote and the matching-brace scan consumes the stylesheet suffix. */
-        if (css[i] == '\\' && i + 1 < length) { i++; continue; }
-        if (css[i] == '\'' || css[i] == '"') { quote = css[i]; continue; }
-        if (css[i] == '/' && i + 1 < length && css[i + 1] == '*') {
+    for (size_t i = open + 1; i < length;) {
+        uint8_t cls = style_css_special[(unsigned char) css[i]];
+        if (cls == 0) {
+            i++;
+        } else if (cls == 1u) {
+            i = style_css_string_end(css, length, i);
+        } else if (cls == 6u) {
+            /* Escaped punctuation in generated selectors and declaration
+               values is syntax-neutral. Without this, content:\"\" opens a
+               phantom quote and the scan consumes the stylesheet suffix. */
+            i += 2;
+        } else if (cls == 2u && i + 1 < length && css[i + 1] == '*') {
             i += 2;
             while (i + 1 < length && !(css[i] == '*' && css[i + 1] == '/')) i++;
+            i += 2;
+        } else {
+            if (cls == 3u) i = style_css_url_end(css, length, i);
+            else if (css[i] == '{') depth++;
+            else if (css[i] == '}' && --depth == 0) return i;
             i++;
-            continue;
         }
-        if (css[i] == '{') depth++;
-        else if (css[i] == '}' && --depth == 0) return i;
     }
     return length;
 }
@@ -554,38 +507,13 @@ static bool supports_variable_syntax(const char *text, size_t length)
     return found && quote == 0 && parentheses == 0;
 }
 
-static bool supports_implemented_property(Stylesheet *sheet,
-                                          const char *name,
+static bool supports_implemented_property(const char *name,
                                           size_t name_length)
 {
-    if (name_length > 2 && name[0] == '-' && name[1] == '-') return true;
-    if (style_retained_presentation_property(name, name_length) != NULL) {
-        return true;
-    }
-    if (retained_layout_property(name, name_length) != NULL) return true;
-    static const char *const probes[] = {
-        "0", "1", "0px", "none", "auto", "normal", "block",
-        "visible", "static", "row", "nowrap", "start", "stretch",
-        "contain", "serif", "solid", "#000"
-    };
-    for (size_t i = 0; i < sizeof(probes) / sizeof(probes[0]); i++) {
-        char declaration[160];
-        int written = snprintf(declaration, sizeof(declaration), "%.*s:%s",
-                               (int) name_length, name, probes[i]);
-        if (written < 0 || (size_t) written >= sizeof(declaration)) {
-            return false;
-        }
-        size_t program_count = sheet->math_program_count;
-        size_t instruction_count = sheet->math_instruction_count;
-        ComputedStyle ignored = {0};
-        uint64_t mask = 0, mask_high = 0;
-        bool parsed = style_parse_declarations(
-            sheet, declaration, (size_t) written, &ignored, &mask,
-            &mask_high, NULL, false, -1, NULL, NULL);
-        style_math_restore(sheet, program_count, instruction_count);
-        if (parsed && (mask != 0 || mask_high != 0)) return true;
-    }
-    return false;
+    return (name_length > 2 && name[0] == '-' && name[1] == '-')
+        || style_retained_presentation_property(name, name_length) != NULL
+        || retained_layout_property(name, name_length) != NULL
+        || style_property_known(name, name_length);
 }
 
 static bool supports_ascii_identifier_list(const char *value, size_t length)
@@ -644,55 +572,110 @@ static TILEFINCH_OUT_OF_LINE bool sparse_matches_keywords(
 static bool sparse_supports_clip_path(
     Stylesheet *sheet, const char *value, size_t length)
 {
-    (void) sheet;
+    char text[STYLE_CUSTOM_RESOLVED_CAPACITY];
+    ClipShape shape;
+    if (span_case_equal(value, length, "none")) return true;
+    if (length >= sizeof(text)) return false;
+    memcpy(text, value, length);
+    text[length] = '\0';
+    return clip_shape_parse(sheet, text, &shape);
+}
+
+static bool sparse_supports_clip(
+    Stylesheet *sheet, const char *value, size_t length)
+{
+    char text[STYLE_RETAINED_VALUE_CAPACITY];
+    ClipShape shape;
+    if (span_case_equal(value, length, "auto")) return true;
+    if (length >= sizeof(text)) return false;
+    memcpy(text, value, length);
+    text[length] = '\0';
+    return clip_shape_parse_rect(sheet, text, &shape);
+}
+
+static bool sparse_supports_perspective(
+    Stylesheet *sheet, const char *value, size_t length)
+{
     return span_case_equal(value, length, "none")
-        || (length > 7 && value[length - 1] == ')'
-            && (strncasecmp(value, "inset(", 6) == 0
-                || strncasecmp(value, "circle(", 7) == 0));
+        || retained_presentation_length(sheet, value, length, false, false);
 }
 
 SPARSE_KEYWORDS(user_select, "auto", "text", "none", "all")
 
-SPARSE_KEYWORDS(touch_action, "auto", "none", "manipulation", "pan-x",
-                "pan-y", "pan-x pan-y", "pan-y pan-x")
+static bool sparse_supports_touch_action(
+    Stylesheet *sheet, const char *value, size_t value_length)
+{
+    (void) sheet;
+    unsigned kinds = style_word_set(
+        value, value_length, "auto|none|manipulation|pan-x|pan-left|pan-right"
+                             "|pan-y|pan-up|pan-down|pinch-zoom");
+    unsigned x = kinds & 0x38u, y = kinds & 0x1c0u;
+    return kinds != 0 && (x & (x - 1u)) == 0 && (y & (y - 1u)) == 0
+        && ((kinds & 7u) == 0 || (kinds & (kinds - 1u)) == 0);
+}
 
 static bool sparse_supports_text_size_adjust(
     Stylesheet *sheet, const char *value, size_t value_length)
 {
     (void) sheet;
-    if (span_case_equal(value, value_length, "auto")
-        || span_case_equal(value, value_length, "none")) return true;
-    char text[32];
-    if (value_length < 2 || value_length >= sizeof(text)) return false;
-    memcpy(text, value, value_length);
-    text[value_length] = '\0';
-    char *end = NULL;
-    double number = strtod(text, &end);
-    return end != text && *end == '%' && end[1] == '\0'
-        && isfinite(number) && number >= 0.0 && number <= 250.0;
+    double number = 0.0;
+    return style_word_set(value, value_length, "auto|none") != 0
+        || (value_length > 1u && value[value_length - 1u] == '%'
+            && style_parse_number_or_percent(value, value_length, &number)
+            && number >= 0.0);
 }
 
 SPARSE_KEYWORDS(resize, "none", "both", "horizontal", "vertical", "block",
                 "inline")
 
-SPARSE_KEYWORDS(text_wrap, "wrap", "auto", "balance", "pretty")
+SPARSE_KEYWORDS(field_sizing, "fixed", "content")
+
+SPARSE_KEYWORDS(box_break, "slice", "clone")
+
+static bool sparse_supports_text_wrap(
+    Stylesheet *sheet, const char *value, size_t value_length)
+{
+    (void) sheet;
+    unsigned kinds = style_word_set(value, value_length,
+                                    "wrap|nowrap|auto|balance|pretty|stable");
+    unsigned style = kinds & ~3u;
+    return kinds != 0 && (kinds & 3u) != 3u && (style & (style - 1u)) == 0;
+}
+
+/* `[auto? [none | <length>]]`, up to `limit` times. */
+static bool sparse_intrinsic_sizes(Stylesheet *sheet, const char *value,
+                                   size_t value_length, size_t limit)
+{
+    size_t cursor = 0, start = 0, end = 0, lengths = 0;
+    bool automatic = false;
+    while (style_next_top_level_token(
+               value, value_length, &cursor, &start, &end)) {
+        if (!automatic && span_case_equal(value + start, end - start,
+                                          "auto")) {
+            automatic = true;
+            continue;
+        }
+        automatic = false;
+        if (++lengths > limit
+            || (!span_case_equal(value + start, end - start, "none")
+                && !retained_presentation_length(
+                    sheet, value + start, end - start, false, false))) {
+            return false;
+        }
+    }
+    return lengths != 0 && !automatic;
+}
 
 static bool sparse_supports_contain_intrinsic_size(
     Stylesheet *sheet, const char *value, size_t value_length)
 {
-    size_t cursor = 0, start = 0, end = 0, lengths = 0;
-    while (style_next_top_level_token(
-               value, value_length, &cursor, &start, &end)) {
-        if (span_case_equal(value + start, end - start, "auto")) {
-            continue;
-        }
-        if (++lengths > 2
-            || !retained_presentation_length(
-                sheet, value + start, end - start, false)) {
-            return false;
-        }
-    }
-    return lengths == 1 || lengths == 2;
+    return sparse_intrinsic_sizes(sheet, value, value_length, 2);
+}
+
+static bool sparse_supports_contain_intrinsic_side(
+    Stylesheet *sheet, const char *value, size_t value_length)
+{
+    return sparse_intrinsic_sizes(sheet, value, value_length, 1);
 }
 
 SPARSE_KEYWORDS(isolation, "auto", "isolate")
@@ -700,7 +683,8 @@ SPARSE_KEYWORDS(isolation, "auto", "isolate")
 static bool sparse_supports_logical_radius(
     Stylesheet *sheet, const char *value, size_t value_length)
 {
-    return retained_presentation_length(sheet, value, value_length, false);
+    int code = 0;
+    return style_radius_tokens(sheet, value, value_length, 0, &code);
 }
 
 static bool sparse_supports_translate(
@@ -710,11 +694,12 @@ static bool sparse_supports_translate(
     size_t cursor = 0, start = 0, end = 0, count = 0;
     while (style_next_top_level_token(
                value, value_length, &cursor, &start, &end)) {
-        if (++count > 2
+        if (++count > 3
             || !retained_presentation_length(
-                   sheet, value + start, end - start, true)) return false;
+                   sheet, value + start, end - start, true, count < 3))
+            return false;
     }
-    return count == 1 || count == 2;
+    return count != 0;
 }
 
 /* Exactly what the retained display list applies. */
@@ -726,9 +711,8 @@ static bool sparse_supports_scale(
     if (value_length == 0 || value_length >= sizeof(text)) return false;
     memcpy(text, value, value_length);
     text[value_length] = '\0';
-    uint16_t scale = 0;
-    bool mirror[2];
-    return style_scale_value_q14(text, &scale, mirror);
+    double scale[2];
+    return style_scale_value(text, scale);
 }
 
 static bool sparse_supports_rotate(
@@ -740,9 +724,9 @@ static bool sparse_supports_rotate(
     memcpy(text, value, value_length);
     text[value_length] = '\0';
     uint8_t quadrants = 0;
-    int16_t rotation = 0;
+    double angle = 0.0;
     return style_rotate_value_quadrants(text, &quadrants)
-        || style_rotate_value_q6(text, &rotation);
+        || style_rotate_value_degrees(text, &angle);
 }
 
 static bool sparse_supports_cursor(
@@ -757,8 +741,29 @@ static bool sparse_supports_cursor(
         "ne-resize", "nw-resize", "s-resize", "se-resize",
         "sw-resize", "w-resize", "ew-resize", "ns-resize",
         "nesw-resize", "nwse-resize", "col-resize", "row-resize",
-        "all-scroll", "zoom-in", "zoom-out"
+        "all-scroll", "zoom-in", "zoom-out", "-webkit-grab",
+        "-webkit-grabbing", "-webkit-zoom-in", "-webkit-zoom-out"
     };
+    /* Images, each with an optional hot spot, before the keyword. */
+    size_t item = 0, start = 0, end = 0;
+    while (style_next_top_level(value, value_length, ',', &item, &start,
+                                &end) && item <= value_length) {
+        size_t cursor = 0, at = 0, stop = 0, words = 0;
+        while (style_next_top_level_token(value + start, end - start, &cursor,
+                                          &at, &stop)) {
+            double number = 0.0;
+            if (words++ == 0
+                    ? !style_names_image_function(value + start + at,
+                                                  stop - at)
+                    : !style_parse_number_or_percent(value + start + at,
+                                                     stop - at, &number))
+                return false;
+        }
+        if (words != 1u && words != 3u) return false;
+    }
+    value += start;
+    value_length = end - start;
+    trim(&value, &value_length);
     for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
         if (span_case_equal(value, value_length, values[i])) return true;
     }
@@ -767,25 +772,26 @@ static bool sparse_supports_cursor(
 
 SPARSE_KEYWORDS(scroll_behavior, "auto", "smooth")
 
+SPARSE_KEYWORDS(overflow_anchor, "auto", "none")
+
 SPARSE_KEYWORDS(scrollbar_width, "auto", "thin", "none")
 
 static bool sparse_supports_scrollbar_color(
     Stylesheet *sheet, const char *value, size_t value_length)
 {
     if (span_case_equal(value, value_length, "auto")) return true;
-    size_t split = 0;
-    while (split < value_length
-           && !isspace((unsigned char) value[split])) split++;
-    while (split < value_length
-           && isspace((unsigned char) value[split])) split++;
-    if (split == 0 || split >= value_length) return false;
-    uint32_t ignored_color = 0;
-    uint8_t ignored_alpha = 0;
-    return style_parse_color_with_alpha(
-               sheet, value, split, &ignored_color, &ignored_alpha)
-        && style_parse_color_with_alpha(
-               sheet, value + split, value_length - split,
-               &ignored_color, &ignored_alpha);
+    size_t cursor = 0, start = 0, end = 0, colors = 0;
+    while (style_next_top_level_token(value, value_length, &cursor, &start,
+                                      &end)) {
+        uint32_t color = 0;
+        uint8_t alpha = 0;
+        if (++colors > 2
+            || (!span_case_equal(value + start, end - start, "currentcolor")
+                && !style_parse_color_with_alpha(
+                    sheet, value + start, end - start, &color, &alpha)))
+            return false;
+    }
+    return colors == 2;
 }
 
 static bool sparse_overscroll_keyword(const char *value, size_t length)
@@ -879,7 +885,7 @@ static bool sparse_scroll_box_lengths(
             || (!(padding
                   && span_case_equal(value + start, end - start, "auto"))
                 && !retained_presentation_length(
-                    sheet, value + start, end - start, !padding))) {
+                    sheet, value + start, end - start, !padding, padding))) {
             return false;
         }
     }
@@ -903,13 +909,14 @@ static bool sparse_supports_scroll_padding_side(
 {
     return span_case_equal(value, value_length, "auto")
         || retained_presentation_length(
-            sheet, value, value_length, false);
+            sheet, value, value_length, false, true);
 }
 
 static bool sparse_supports_scroll_margin_side(
     Stylesheet *sheet, const char *value, size_t value_length)
 {
-    return retained_presentation_length(sheet, value, value_length, true);
+    return retained_presentation_length(sheet, value, value_length, true,
+                                        false);
 }
 
 static bool sparse_container_type_keyword(const char *value, size_t length)
@@ -971,7 +978,7 @@ static bool sparse_supports_column_width(
 {
     return span_case_equal(value, value_length, "auto")
         || retained_presentation_length(
-            sheet, value, value_length, false);
+            sheet, value, value_length, false, true);
 }
 
 static bool sparse_supports_column_gap(
@@ -979,7 +986,20 @@ static bool sparse_supports_column_gap(
 {
     return span_case_equal(value, value_length, "normal")
         || retained_presentation_length(
-            sheet, value, value_length, false);
+            sheet, value, value_length, false, true);
+}
+
+SPARSE_KEYWORDS(column_span, "none", "all")
+
+SPARSE_KEYWORDS(column_fill, "auto", "balance", "balance-all")
+
+static bool sparse_supports_accent_color(
+    Stylesheet *sheet, const char *value, size_t value_length)
+{
+    uint32_t color = 0;
+    return span_case_equal(value, value_length, "auto")
+        || span_case_equal(value, value_length, "currentcolor")
+        || style_parse_color(sheet, value, value_length, &color);
 }
 
 /* The longhands take one part of what the shorthand takes. */
@@ -1009,7 +1029,7 @@ static bool sparse_supports_columns(
         return span_case_equal(first, first_length, "auto")
             || supports_positive_integer(first, first_length)
             || retained_presentation_length(
-                sheet, first, first_length, false);
+                sheet, first, first_length, false, true);
     }
     const char *second = value + separator;
     size_t second_length = value_length - separator;
@@ -1032,23 +1052,42 @@ SPARSE_KEYWORDS(text_rendering, "auto", "optimizeSpeed", "optimizeLegibility",
 static bool sparse_supports_tab_size(
     Stylesheet *sheet, const char *value, size_t value_length)
 {
-    (void) sheet;
-    if (value_length == 0 || value_length > 6) return false;
-    for (size_t i = 0; i < value_length; i++)
-        if (!isdigit((unsigned char) value[i])) return false;
-    return true;
+    double number = 0.0;
+    if (value_length == 0 || value[value_length - 1u] == '%') return false;
+    if (style_parse_number_or_percent(value, value_length, &number))
+        return number >= 0.0;
+    return retained_presentation_length(sheet, value, value_length, false,
+                                        false);
 }
 
-SPARSE_KEYWORDS(mix_blend_mode, "normal", "multiply", "screen", "darken")
+static bool sparse_supports_mix_blend_mode(
+    Stylesheet *sheet, const char *value, size_t value_length)
+{
+    unsigned mode;
+    (void) sheet;
+    return style_mix_blend_mode(value, value_length, &mode);
+}
 
 static bool sparse_supports_backdrop_filter(
     Stylesheet *sheet, const char *value, size_t value_length)
 {
+    char list[128];
+    uint16_t ops[STYLE_FILTER_OP_LIMIT];
     if (span_case_equal(value, value_length, "none")) return true;
-    if (value_length < 7 || strncasecmp(value, "blur(", 5) != 0
-        || value[value_length - 1] != ')') return false;
-    return retained_presentation_length(
-        sheet, value + 5, value_length - 6, false);
+    if (value_length == 0 || value_length >= sizeof(list)) return false;
+    memcpy(list, value, value_length);
+    list[value_length] = '\0';
+    const char *blur = style_find_ignoring_case(list, "blur(");
+    if (blur != NULL) {
+        size_t length = 0;
+        for (unsigned depth = 1; blur[5 + length] != '\0'; length++) {
+            if (blur[5 + length] == '(') depth++;
+            else if (blur[5 + length] == ')' && --depth == 0) break;
+        }
+        if (length != 0 && !retained_presentation_length(
+                sheet, blur + 5, length, false, false)) return false;
+    }
+    return style_parse_filter_ops(list, ops);
 }
 
 SPARSE_KEYWORDS(backface_visibility, "visible", "hidden")
@@ -1059,45 +1098,49 @@ static bool sparse_supports_color_scheme(
     Stylesheet *sheet, const char *value, size_t value_length)
 {
     (void) sheet;
-    size_t cursor = 0, start = 0, end = 0, count = 0;
+    size_t cursor = 0, start = 0, end = 0, count = 0, only = 0;
+    if (span_case_equal(value, value_length, "normal")) return true;
     while (style_next_top_level_token(
                value, value_length, &cursor, &start, &end)) {
         const char *word = value + start;
         size_t word_length = end - start;
-        if (!span_case_equal(word, word_length, "normal")
-            && !span_case_equal(word, word_length, "light")
-            && !span_case_equal(word, word_length, "dark")
-            && !span_case_equal(word, word_length, "only")) return false;
+        if (!style_is_identifier(word, word_length)
+            || span_case_equal(word, word_length, "normal")) return false;
         count++;
+        /* `only` goes first or last. */
+        if (span_case_equal(word, word_length, "only")
+            && (++only > 1u || (start != 0 && end != value_length)))
+            return false;
     }
-    return count != 0;
+    return count > only;
 }
 
-static bool sparse_supports_border_image_source(
+static bool sparse_supports_border_image(
     Stylesheet *sheet, const char *value, size_t value_length)
 {
-    if (span_case_equal(value, value_length, "none")) return true;
-    StyleGradient gradient = {0};
-    size_t gradient_length = value_length;
-    unsigned nesting = 0;
-    for (size_t at = 0; at < value_length; at++) {
-        if (value[at] == '(') nesting++;
-        else if (value[at] == ')' && nesting != 0 && --nesting == 0) {
-            gradient_length = at + 1u;
-            break;
-        }
+    static const char *const words[] = {
+        "none", "auto", "fill", "stretch", "repeat", "round", "space", "/"
+    };
+    size_t cursor = 0, start = 0, end = 0;
+    unsigned images = 0, numbers = 0;
+    while (style_next_top_level_token(value, value_length, &cursor,
+                                      &start, &end)) {
+        const char *word = value + start;
+        size_t length = end - start;
+        StyleGradient gradient = {0};
+        images += memchr(word, '(', length) != NULL;
+        const char *slash = memchr(word, '(', length) != NULL ? NULL
+            : memchr(word, '/', length);
+        if (slash != NULL) numbers = slash + 1 < word + length;
+        else numbers += isdigit((unsigned char) *word) || *word == '.';
+        if (images > 1u || numbers > 4u) return false;
+        if (!isdigit((unsigned char) *word) && *word != '.' && *word != '/'
+            && strncasecmp(word, "url(", 4) != 0
+            && !sparse_matches_keywords(word, length, words,
+                                        sizeof(words) / sizeof(words[0]))
+            && !style_border_image_gradient(sheet, word, length, &gradient))
+            return false;
     }
-    return style_parse_gradient(sheet, value, gradient_length, &gradient)
-        && gradient.stop_count != 0;
-}
-
-/* Retained for getComputedStyle; the flat border approximation takes its
-   geometry from the ordinary border properties. */
-static bool sparse_supports_border_image_geometry(
-    Stylesheet *sheet, const char *value, size_t value_length)
-{
-    (void) sheet;
-    (void) value;
     return value_length != 0;
 }
 
@@ -1423,213 +1466,115 @@ bool style_supports_retained_layout_value(
         && style_sparse_supports[property](sheet, value, value_length);
 }
 
-static bool supports_word_at(const char *text, size_t length, size_t at,
-                             const char *word)
-{
-    size_t word_length = strlen(word);
-    if (at + word_length > length) return false;
-    for (size_t i = 0; i < word_length; i++) {
-        if (tolower((unsigned char) text[at + i])
-            != tolower((unsigned char) word[i])) return false;
-    }
-    return true;
-}
-
-static bool supports_selector_pseudo(const char *name, size_t length)
-{
-    static const char *const supported[] = {
-        "active", "any-link", "checked", "defined", "disabled", "empty",
-        "enabled", "first-child", "first-of-type", "focus",
-        "focus-visible", "focus-within", "fullscreen", "has", "hover", "is", "lang",
-        "last-child", "last-of-type", "link", "modal", "not", "nth-child",
-        "nth-last-child", "nth-last-of-type", "nth-of-type", "only-child",
-        "only-of-type", "open", "optional", "popover-open", "required",
-        "root", "scope", "visited", "where", "-moz-any", "-webkit-any", "host",
-        "before", "after", "placeholder", "marker"
-    };
-    for (size_t i = 0; i < sizeof(supported) / sizeof(supported[0]); i++) {
-        if (strlen(supported[i]) == length
-            && strncasecmp(name, supported[i], length) == 0) return true;
-    }
-    return false;
-}
-
-static bool supports_selector_syntax(const char *text, size_t length)
+static bool supports_selector_syntax(Stylesheet *sheet, const char *text,
+                                     size_t length)
 {
     trim(&text, &length);
-    if (length == 0 || length >= STYLE_SELECTOR_TEXT_CAPACITY) return false;
-    unsigned round = 0, square = 0;
+    char *normal = NULL;
+    if (!selector_text_is_normal(text, length, false)
+        && length < STYLE_SELECTOR_CHUNK_MAX_BYTES) {
+        normal = budget_malloc(sheet->budget, length * 6u + 1u);
+        if (normal == NULL) return false;
+        length = selector_text_normalize(text, length, normal, false);
+        text = normal;
+    }
+    bool valid = selector_syntax_valid_mode(text, length,
+                                            SELECTOR_SYNTAX_SUPPORTS);
+    budget_free(sheet->budget, normal);
+    return valid;
+}
+
+/* The index of the parenthesis that closes the one at `open`, or `length`:
+   the end closes what is open. */
+static size_t supports_closing_parenthesis(const char *text, size_t length,
+                                           size_t open)
+{
+    size_t nesting = 0;
     char quote = 0;
-    bool token = false;
-    for (size_t i = 0; i < length; i++) {
-        unsigned char character = (unsigned char) text[i];
-        if (quote != 0) {
-            if (character == '\\' && i + 1 < length) i++;
-            else if (character == (unsigned char) quote) quote = 0;
-            continue;
-        }
-        if (character == '\'' || character == '"') {
-            quote = (char) character;
-        } else if (character == '[') {
-            if (++square > 8) return false;
-            token = true;
-        } else if (character == ']') {
-            if (square == 0) return false;
-            square--;
+    for (size_t at = open; at < length; at++) {
+        char character = text[at];
+        if (character == '\\') {
+            at++;
+        } else if (quote != 0) {
+            if (character == quote) quote = 0;
+        } else if (character == '\'' || character == '"') {
+            quote = character;
         } else if (character == '(') {
-            if (++round > 8) return false;
-        } else if (character == ')') {
-            if (round == 0) return false;
-            round--;
-        } else if (character == '{' || character == '}' || character == ';'
-                   || character == '@') {
-            return false;
-        } else if (character == ':') {
-            size_t name = i + 1;
-            if (name < length && text[name] == ':') name++;
-            size_t end = name;
-            while (end < length
-                   && (isalnum((unsigned char) text[end])
-                       || text[end] == '-' || text[end] == '_')) end++;
-            if (end == name
-                || !supports_selector_pseudo(
-                       text + name, end - name)) return false;
-            i = end - 1;
-            token = true;
-        } else if (!isspace(character) && character != ','
-                   && character != '>' && character != '+'
-                   && character != '~' && character != '&') {
-            token = true;
+            nesting++;
+        } else if (character == ')' && --nesting == 0) {
+            return at;
         }
     }
-    return token && quote == 0 && round == 0 && square == 0;
+    return length;
 }
 
-static bool supports_matches_depth(Stylesheet *sheet, const char *text,
-                                   size_t length, unsigned depth)
+/* Whether a lone number is one the property refuses: a length without its
+   unit, or one below zero where a size is asked for. The cascade is more
+   lenient, for documents in quirks mode. */
+static bool supports_refused_number(const char *name, size_t name_length,
+                                    const char *value, size_t value_length)
 {
-    trim(&text, &length);
-    if (depth >= 8 || length == 0) return false;
-    if (length > 3 && supports_word_at(text, length, 0, "not")
-        && isspace((unsigned char) text[3])) {
-        return !supports_matches_depth(sheet, text + 4, length - 4,
-                                       depth + 1);
+    bool margin = name_length >= 6u && memcmp(name, "margin", 6u) == 0;
+    unsigned size = style_word_set(
+        name, name_length,
+        "width|height|min-width|min-height|max-width|max-height|font-size"
+        "|flex-basis|column-gap|row-gap|gap|outline-width|outline-offset"
+        "|background-size|background-position");
+    bool border = name_length >= 12u && memcmp(name, "border-", 7u) == 0
+        && memcmp(name + name_length - 6u, "-width", 6u) == 0
+        && (name_length != 18u || value[0] == '-'
+            || memcmp(name, "border-image", 12u) != 0);
+    if (!margin && !border && size == 0) return false;
+    if ((size & 0x30u) != 0 && span_case_equal(value, value_length, "auto"))
+        return true;
+    size_t at = value[0] == '-' || value[0] == '+' ? 1u : 0u;
+    size_t digits = at;
+    bool zero = true;
+    while (digits < value_length
+           && (isdigit((unsigned char) value[digits])
+               || value[digits] == '.')) {
+        zero = zero && (value[digits] == '0' || value[digits] == '.');
+        digits++;
     }
-    if (text[0] == '(' && text[length - 1] == ')') {
-        int nesting = 0;
-        bool encloses_all = true;
-        char quote = 0;
-        for (size_t i = 0; i < length; i++) {
-            if (quote != 0) {
-                if (text[i] == '\\' && i + 1 < length) i++;
-                else if (text[i] == quote) quote = 0;
-                continue;
-            }
-            if (text[i] == '\'' || text[i] == '"') {
-                quote = text[i];
-            } else if (text[i] == '(') {
-                nesting++;
-            } else if (text[i] == ')' && --nesting == 0
-                       && i + 1 < length) {
-                encloses_all = false;
-                break;
-            }
-        }
-        if (encloses_all && quote == 0 && nesting == 0) {
-            return supports_matches_depth(sheet, text + 1, length - 2,
-                                           depth + 1);
-        }
-    }
-    int nesting = 0, square = 0;
-    char quote = 0;
-    size_t operator_at = SIZE_MAX;
-    size_t operator_length = 0;
-    unsigned operator_kind = 0;
-    for (size_t i = 0; i < length; i++) {
-        if (quote != 0) {
-            if (text[i] == '\\' && i + 1 < length) i++;
-            else if (text[i] == quote) quote = 0;
-            continue;
-        }
-        if (text[i] == '\'' || text[i] == '"') {
-            quote = text[i];
-        } else if (text[i] == '(') {
-            nesting++;
-        } else if (text[i] == ')') {
-            if (nesting == 0) return false;
-            nesting--;
-        } else if (text[i] == '[') {
-            square++;
-        } else if (text[i] == ']') {
-            if (square == 0) return false;
-            square--;
-        }
-        if (nesting != 0 || square != 0 || !isspace((unsigned char) text[i])) {
-            continue;
-        }
-        size_t word = i;
-        while (word < length && isspace((unsigned char) text[word])) word++;
-        unsigned kind = supports_word_at(text, length, word, "or")
-                        && word + 2 < length
-                        && isspace((unsigned char) text[word + 2])
-            ? 1u
-            : (supports_word_at(text, length, word, "and")
-               && word + 3 < length
-               && isspace((unsigned char) text[word + 3])
-                   ? 2u : 0u);
-        if (kind == 0) continue;
-        if (operator_kind != 0 && operator_kind != kind) return false;
-        operator_kind = kind;
-        if (operator_at == SIZE_MAX) {
-            operator_at = i;
-            operator_length = (word - i) + (kind == 1 ? 2u : 3u);
-        }
-    }
-    if (quote != 0 || nesting != 0 || square != 0) return false;
-    if (operator_at != SIZE_MAX) {
-        size_t right = operator_at + operator_length;
-        while (right < length
-               && isspace((unsigned char) text[right])) right++;
-        bool left_result = supports_matches_depth(
-            sheet, text, operator_at, depth + 1);
-        bool right_result = supports_matches_depth(
-            sheet, text + right, length - right, depth + 1);
-        return operator_kind == 1
-            ? left_result || right_result
-            : left_result && right_result;
-    }
-    if (length > 10 && supports_word_at(text, length, 0, "selector")
-        && text[8] == '(' && text[length - 1] == ')') {
-        return supports_selector_syntax(text + 9, length - 10);
-    }
-    const char *colon = memchr(text, ':', length);
-    if (colon == NULL) return false;
+    if (digits == at || zero) return false;
+    return digits == value_length
+        || (value[0] == '-' && !margin && (size & 0x5000u) == 0
+            && memchr(value, ' ', value_length) == NULL);
+}
+
+/* `text` is "name:value", the name in lower case. */
+static bool supports_property_value(Stylesheet *sheet, const char *text,
+                                    size_t name_length, size_t length)
+{
     const char *name = text;
-    size_t name_length = (size_t) (colon - text);
-    const char *value = colon + 1;
-    size_t value_length = length - name_length - 1;
-    trim(&name, &name_length);
+    const char *value = text + name_length + 1u;
+    size_t value_length = length - name_length - 1u;
     trim(&value, &value_length);
-    char normalized_name[96];
-    if (name_length == 0 || name_length >= sizeof(normalized_name)) {
-        return false;
-    }
-    for (size_t i = 0; i < name_length; i++) {
-        normalized_name[i] =
-            (char) tolower((unsigned char) name[i]);
-    }
-    normalized_name[name_length] = '\0';
-    name = normalized_name;
+    if (name_length > 2 && name[0] == '-' && name[1] == '-') return true;
+    if (value_length == 0) return false;
     if (span_case_equal(name, name_length, "font-variation-settings")) {
         return span_case_equal(value, value_length, "normal");
     }
-    if (span_case_equal(value, value_length, "revert-rule")) {
-        return supports_implemented_property(sheet, name, name_length);
+    int motion = style_motion_value_supported(name, name_length,
+                                              value, value_length);
+    if (motion >= 0) return motion != 0;
+    if (style_reset_keyword(value, value_length)
+        || span_case_equal(value, value_length, "inherit")
+        || span_case_equal(value, value_length, "revert-rule")) {
+        return span_equal(name, name_length, "all")
+            || supports_implemented_property(name, name_length);
     }
-    if (style_retained_presentation_property(name, name_length) != NULL) {
+    /* A valid image, though nothing can come of it. */
+    if (span_case_equal(value, value_length, "url()")
+        && (span_equal(name, name_length, "mask")
+            || span_equal(name, name_length, "-webkit-mask"))) return true;
+    if (!span_equal(name, name_length, "transform-origin")
+        && style_retained_presentation_property(name, name_length) != NULL) {
         return retained_presentation_value_supported(
             sheet, name, name_length, value, value_length);
     }
+    if (supports_refused_number(name, name_length, value, value_length))
+        return false;
     int sparse = style_sparse_property_index(name, name_length);
     if (sparse >= 0) {
         /* A var() value is valid at parse time for any property. */
@@ -1638,7 +1583,7 @@ static bool supports_matches_depth(Stylesheet *sheet, const char *text,
                 sheet, (size_t) sparse, value, value_length);
     }
     if (supports_variable_syntax(value, value_length)) {
-        return supports_implemented_property(sheet, name, name_length);
+        return supports_implemented_property(name, name_length);
     }
     if (span_equal(name, name_length, "display")) {
         char resolved[STYLE_KEYWORD_RESOLVED_CAPACITY];
@@ -1647,49 +1592,206 @@ static bool supports_matches_depth(Stylesheet *sheet, const char *text,
         static const char *supported[] = {
             "none", "inline", "inline-block", "block", "contents",
             "flow-root", "list-item", "flex", "inline-flex", "grid",
-            "inline-grid", "table", "table-row", "table-cell",
+            "inline-grid", "table", "inline-table", "table-row", "table-cell",
             "table-row-group", "table-header-group", "table-footer-group",
-            "table-column", "table-column-group", "table-caption"
+            "table-column", "table-column-group", "table-caption",
+            "-webkit-box", "-webkit-inline-box", "-webkit-flex",
+            "-webkit-inline-flex"
         };
         for (size_t i = 0; i < sizeof(supported) / sizeof(supported[0]); i++) {
-            if (strcmp(resolved, supported[i]) == 0) return true;
+            if (strcasecmp(resolved, supported[i]) == 0) return true;
         }
         return false;
     }
-    char declaration[320];
-    int written = snprintf(declaration, sizeof(declaration), "%.*s:%.*s",
-                           (int) name_length, name, (int) value_length, value);
-    if (written < 0 || (size_t) written >= sizeof(declaration)) return false;
     ComputedStyle ignored = {0};
     uint64_t mask = 0;
     uint64_t mask_high = 0;
     size_t program_count = sheet->math_program_count;
     size_t instruction_count = sheet->math_instruction_count;
+    size_t track_count = sheet->grid_tracks == NULL
+        ? 0 : sheet->grid_tracks->count;
     uint16_t anchor_name_count = sheet->anchor_name_count;
     bool had_anchor_rules = sheet->has_anchor_rules;
     bool parsed = style_parse_declarations(
-        sheet, declaration, (size_t) written, &ignored, &mask, &mask_high,
+        sheet, text, length, &ignored, &mask, &mask_high,
         NULL, false, -1, NULL, NULL);
     /* Capability and diagnostic probes are observational.  Retaining their
        packed programs can starve the fixed pool before a matching rule is
        ever resolved. */
     style_math_restore(sheet, program_count, instruction_count);
+    if (sheet->grid_tracks != NULL) sheet->grid_tracks->count = track_count;
     sheet->anchor_name_count = anchor_name_count;
     sheet->has_anchor_rules = had_anchor_rules;
     return parsed && (mask != 0 || mask_high != 0);
 }
 
+
+bool stylesheet_supports_declaration(Stylesheet *sheet, const char *name,
+                                     size_t name_length, const char *value,
+                                     size_t value_length)
+{
+    if (sheet == NULL || name_length == 0 || name_length > UINT16_MAX
+        || value_length > UINT16_MAX
+        || declaration_value_length(value, value_length) != value_length)
+        return false;
+    size_t room = value_length * 2u + 16u;
+    char *text = budget_malloc(sheet->budget, name_length + 1u + room);
+    if (text == NULL) return false;
+    bool named = true;
+    for (size_t i = 0; i < name_length; i++) {
+        unsigned char character = (unsigned char) name[i];
+        text[i] = (char) tolower(character);
+        named = named && (isalnum(character) || character == '-'
+                          || character == '_' || character == '\\'
+                          || character >= 0x80u);
+    }
+    text[name_length] = ':';
+    /* Math and joined signs of a value kept as text read as they do in the
+       cascade; any other property sees to its own. */
+    size_t normal = style_value_is_odd(value, value_length, true)
+            && (style_sparse_property_index(text, name_length) >= 0
+                || style_retained_presentation_property(text, name_length)
+                    != NULL)
+        ? style_normalize_value(value, value_length, true,
+                                text + name_length + 1u, room) : 0;
+    if (normal != 0) value_length = normal;
+    else memcpy(text + name_length + 1u, value, value_length);
+    text[name_length + 1u + value_length] = '\0';
+    struct StyleLongValue *long_mark = sheet->long_values;
+    bool supported = named && supports_property_value(
+        sheet, text, name_length, name_length + 1u + value_length);
+    style_long_values_end(sheet, long_mark);
+    budget_free(sheet->budget, text);
+    return supported;
+}
+
+/* -1 when `text` does not start with a name and a colon. */
+static int supports_declaration_text(Stylesheet *sheet, const char *text,
+                                     size_t length)
+{
+    size_t name_length = 0;
+    while (name_length < length
+           && (isalnum((unsigned char) text[name_length])
+               || strchr("-_\\", text[name_length]) != NULL
+               || (unsigned char) text[name_length] >= 0x80u)) name_length++;
+    size_t colon = name_length;
+    while (colon < length && isspace((unsigned char) text[colon])) colon++;
+    if (name_length == 0 || colon == length || text[colon] != ':') return -1;
+    const char *value = text + colon + 1u;
+    size_t value_length = declaration_value_length(value, length - colon - 1u);
+    return stylesheet_supports_declaration(sheet, text, name_length,
+                                           value, value_length);
+}
+
+/* The test functions of css-conditional-5. A false one is as good as an
+   unknown one. */
+static bool supports_function(Stylesheet *sheet, const char *name,
+                              size_t name_length, const char *argument,
+                              size_t length)
+{
+    trim(&argument, &length);
+    if (span_case_equal(name, name_length, "selector"))
+        return supports_selector_syntax(sheet, argument, length);
+    if (span_case_equal(name, name_length, "font-format"))
+        return length != 0 && argument[0] != '"' && argument[0] != '\''
+            && web_font_format_supported(argument, length);
+    if (!span_case_equal(name, name_length, "at-rule")) return false;
+    static const char *const rules[] = {
+        "@media", "@supports", "@import", "@layer", "@container",
+        "@keyframes", "@-webkit-keyframes", "@font-face", "@property",
+        "@scope", "@position-try", "@counter-style"
+    };
+    return sparse_matches_keywords(argument, length, rules,
+                                   sizeof(rules) / sizeof(rules[0]));
+}
+
+/* A <supports-condition>: 1 or 0, or -1 when it does not parse, which
+   makes the whole condition false. Each level reads one parenthesized
+   part, so `depth` is the author's nesting. */
+static int supports_condition(Stylesheet *sheet, const char *text,
+                              size_t length, unsigned depth)
+{
+    if (depth > STYLE_BLOCK_DEPTH) return -1;
+    size_t at = skip_css_space_and_comments(text, length, 0);
+    int result = -1;
+    char joined = 0;
+    bool negated = false;
+    bool need_operator = false;
+    while (at < length) {
+        size_t word = at;
+        while (at < length && (isalnum((unsigned char) text[at])
+                               || text[at] == '-' || text[at] == '_')) at++;
+        size_t word_length = at - word;
+        if (at == length || text[at] != '(') {
+            /* An operator: `not` first, then one of the other two. */
+            at = skip_css_space_and_comments(text, length, at);
+            char kind = span_case_equal(text + word, word_length, "not") ? 'n'
+                : span_case_equal(text + word, word_length, "and") ? 'a'
+                : span_case_equal(text + word, word_length, "or") ? 'o' : 0;
+            if (kind == 0 || at == length || negated
+                || (kind == 'n') != (result < 0)
+                || (kind != 'n' && !need_operator)
+                || (joined != 0 && joined != kind)
+                || !isspace((unsigned char) text[word + word_length]))
+                return -1;
+            if (kind == 'n') negated = true;
+            else {
+                joined = kind;
+                need_operator = false;
+            }
+            if (kind != 'n') {
+                size_t next = at;
+                while (next < length && isalpha((unsigned char) text[next]))
+                    next++;
+                if (next < length && text[next] != '('
+                    && text[next] != '-') return -1;
+            }
+        } else if (need_operator) {
+            return -1;
+        } else {
+            size_t close = supports_closing_parenthesis(text, length, at);
+            const char *inside = text + at + 1u;
+            size_t inside_length = close - at - 1u;
+            int part = 0;
+            if (word_length != 0) {
+                part = supports_function(sheet, text + word, word_length,
+                                         inside, inside_length);
+            } else {
+                trim(&inside, &inside_length);
+                part = supports_declaration_text(sheet, inside,
+                                                 inside_length);
+                if (part < 0)
+                    part = supports_condition(sheet, inside, inside_length,
+                                              depth + 1u);
+                /* Anything else in parentheses is an unknown feature. */
+                if (part < 0) part = 0;
+            }
+            if (negated && result < 0) part = !part;
+            result = joined == 'a' ? result && part
+                : joined == 'o' ? result || part : part;
+            need_operator = true;
+            at = close + (close < length);
+        }
+        at = skip_css_space_and_comments(text, length, at);
+    }
+    return need_operator ? result : -1;
+}
+
 static bool supports_matches(Stylesheet *sheet, const char *text,
                              size_t length)
 {
-    return supports_matches_depth(sheet, text, length, 0);
+    return supports_condition(sheet, text, length, 0) > 0;
 }
 
+/* CSS.supports() and @import also take a declaration on its own. */
 bool stylesheet_supports_matches(Stylesheet *sheet, const char *query,
                                  size_t query_length)
 {
-    return sheet != NULL && query != NULL
-           && supports_matches(sheet, query, query_length);
+    if (sheet == NULL || query == NULL) return false;
+    trim(&query, &query_length);
+    int declaration = supports_declaration_text(sheet, query, query_length);
+    return declaration >= 0 ? declaration != 0
+        : supports_matches(sheet, query, query_length);
 }
 
 #ifndef TILEFINCH_NO_TRACE
@@ -1747,19 +1849,13 @@ static void diagnose_declarations(Stylesheet *sheet, const char *text,
                 value_length = declaration_value_length(value, value_length);
                 trim(&value, &value_length);
             }
-            if (span_contains_text(value, value_length, "var(")) {
+            if (style_find_var(value, value_length) != value + value_length) {
                 STYLE_DIAGNOSTIC_COUNT(sheet, diagnostic_deferred_declarations);
                 at = end + (end < length);
                 continue;
             }
-            char condition[320];
-            int written = snprintf(condition, sizeof(condition), "%.*s:%.*s",
-                                   (int) name_length, name,
-                                   (int) value_length, value);
-            bool supported = written >= 0
-                             && (size_t) written < sizeof(condition)
-                             && supports_matches_depth(
-                                    sheet, condition, (size_t) written, 0);
+            bool supported = stylesheet_supports_declaration(
+                sheet, name, name_length, value, value_length);
             if (supported) {
                 STYLE_DIAGNOSTIC_COUNT(sheet, diagnostic_supported_declarations);
             } else {
@@ -1785,83 +1881,57 @@ static unsigned register_layer(Stylesheet *sheet, const char *name,
                                size_t name_length)
 {
     trim(&name, &name_length);
-    _Static_assert(STYLE_LAYER_CAPACITY < UINT8_MAX,
-                   "layer IDs must fit in the packed cascade key");
     unsigned parent = sheet->current_layer == UINT_MAX
         ? UINT8_MAX : (sheet->current_layer & UINT8_MAX);
-    if (name_length == 0) {
-        if (sheet->layer_count >= STYLE_LAYER_CAPACITY) {
-            return STYLE_LAYER_CAPACITY - 1;
-        }
-        size_t anonymous = sheet->layer_count++;
-        sheet->layer_parents[anonymous] = (uint8_t) parent;
-        return (unsigned) anonymous;
-    }
-
-    /* A layer's durable identity is its qualified path.  Register every
-       path component so nested order can be flattened according to the
-       cascade spec without adding a heap-backed layer tree. */
-    char qualified[STYLE_LAYER_NAME_CAPACITY];
-    size_t qualified_length = 0;
-    if (parent != UINT8_MAX && parent < sheet->layer_count) {
-        qualified_length = strlen(sheet->layer_names[parent]);
-        if (qualified_length != 0
-            && qualified_length + 1 < sizeof(qualified)) {
-            memcpy(qualified, sheet->layer_names[parent], qualified_length);
-            qualified[qualified_length++] = '.';
-        }
-    }
-    unsigned result = parent;
-    for (size_t at = 0; at < name_length;) {
-        while (at < name_length
-               && isspace((unsigned char) name[at])) at++;
-        size_t end = at;
-        while (end < name_length && name[end] != '.') end++;
-        size_t component_end = end;
-        while (component_end > at
-               && isspace((unsigned char) name[component_end - 1])) {
-            component_end--;
-        }
-        size_t component_length = component_end - at;
-        if (component_length == 0
-            || qualified_length + component_length
-                   >= sizeof(qualified)) {
-            return result == UINT8_MAX ? STYLE_LAYER_CAPACITY - 1 : result;
-        }
-        memcpy(qualified + qualified_length, name + at, component_length);
-        qualified_length += component_length;
-        qualified[qualified_length] = '\0';
-
-        size_t found = sheet->layer_count;
-        for (size_t i = 0; i < sheet->layer_count; i++) {
-            if (strlen(sheet->layer_names[i]) == qualified_length
-                && memcmp(sheet->layer_names[i], qualified,
-                          qualified_length) == 0) {
-                found = i;
-                break;
-            }
-        }
+    size_t at = 0;
+    do {
+        /* A name is a path of layers, each within the one before. */
+        const char *part = name + at;
+        size_t length = 0;
+        while (at + length < name_length && part[length] != '.')
+            length += part[length] == '\\' ? 2u : 1u;
+        at += length + 1u;
+        if (at > name_length) length = (size_t) (name + name_length - part);
+        trim(&part, &length);
+        size_t found = 0;
+        while (found < sheet->layer_count
+               && (length == 0 || sheet->layers[found].parent != parent
+                   || sheet->layers[found].name_length != length
+                   || memcmp(sheet->layers[found].name, part, length) != 0))
+            found++;
         if (found == sheet->layer_count) {
-            if (sheet->layer_count >= STYLE_LAYER_CAPACITY) {
-                return result == UINT8_MAX
-                    ? STYLE_LAYER_CAPACITY - 1 : result;
+            if (found == sheet->layer_capacity
+                && found < STYLE_LAYER_LIMIT) {
+                size_t capacity = found == 0 ? 16u : found * 2u;
+                StyleLayer *layers = budget_realloc(
+                    sheet->budget, sheet->layers, capacity * sizeof(*layers));
+                if (layers != NULL) {
+                    sheet->layers = layers;
+                    sheet->layer_capacity = capacity;
+                }
             }
-            found = sheet->layer_count++;
-            memcpy(sheet->layer_names[found], qualified,
-                   qualified_length + 1u);
-            sheet->layer_parents[found] = (uint8_t) result;
+            const char *stored = NULL;
+            if (found >= STYLE_LAYER_LIMIT || found >= sheet->layer_capacity
+                || (length != 0
+                    && (stored = stylesheet_store_text(
+                            sheet, part, length)) == NULL)) {
+                /* Without a record its rules join the layer around it, or
+                   the last one there is. */
+                return parent != UINT8_MAX ? parent
+                    : found != 0 ? (unsigned) found - 1u : UINT_MAX;
+            }
+            if (sheet->current_origin != 0)
+                stylesheet_close_source_tables(sheet);
+            sheet->layers[sheet->layer_count++] = (StyleLayer) {
+                .name = stored, .name_length = (uint16_t) length,
+                .parent = (uint8_t) parent
+            };
         }
-        result = (unsigned) found;
-        if (end < name_length) {
-            if (qualified_length + 1 >= sizeof(qualified)) return result;
-            qualified[qualified_length++] = '.';
-            at = end + 1;
-        } else {
-            at = end;
-        }
-    }
-    return result;
+        parent = (unsigned) found;
+    } while (at < name_length);
+    return parent;
 }
+
 static void register_layer_list(Stylesheet *sheet, const char *text,
                                 size_t length)
 {
@@ -2007,9 +2077,13 @@ static bool web_font_format_supported(const char *text, size_t length)
     if (!style_css_unescape_value(text, length, format, sizeof(format))) {
         return false;
     }
-    for (size_t i = 0; format[i] != '\0'; i++) {
-        format[i] = (char) tolower((unsigned char) format[i]);
+    size_t end = 0;
+    for (; format[end] != '\0'; end++) {
+        format[end] = (char) tolower((unsigned char) format[end]);
     }
+    /* The older spelling of tech(variations). */
+    if (end > 11u && strcmp(format + end - 11u, "-variations") == 0)
+        format[end - 11u] = '\0';
     return strcmp(format, "woff") == 0
 #ifdef TILEFINCH_HAVE_BOUNDED_WOFF2
         || strcmp(format, "woff2") == 0
@@ -2040,17 +2114,34 @@ static char *web_font_source_item(Stylesheet *sheet, const char *text,
     size_t url_close = css_function_close(text, length, url_open);
     if (url_close == length) return NULL;
     size_t tail = skip_css_space_and_comments(text, length, url_close + 1);
-    if (tail != length) {
-        size_t format_open = 0;
+    size_t format_open = 0;
+    if (tail != length
+        && !css_function_at(text + tail, length - tail, "tech",
+                            &format_open)) {
         if (!css_function_at(text + tail, length - tail, "format",
                              &format_open)) return NULL;
         format_open += tail;
         size_t format_close = css_function_close(text, length, format_open);
         if (format_close == length
             || !web_font_format_supported(text + format_open + 1,
-                                          format_close - format_open - 1)
-            || skip_css_space_and_comments(text, length, format_close + 1)
-                != length) return NULL;
+                                          format_close - format_open - 1))
+            return NULL;
+        tail = skip_css_space_and_comments(text, length, format_close + 1);
+    }
+    if (tail != length) {
+        if (!css_function_at(text + tail, length - tail, "tech",
+                             &format_open)) return NULL;
+        format_open += tail;
+        size_t close = css_function_close(text, length, format_open);
+        const char *technology = text + format_open + 1;
+        size_t technology_length = close - format_open - 1;
+        if (close == length
+            || skip_css_space_and_comments(text, length, close + 1) != length)
+            return NULL;
+        trim(&technology, &technology_length);
+        if (!span_case_equal(technology, technology_length, "variations")
+            && !span_case_equal(technology, technology_length,
+                                "features-opentype")) return NULL;
     }
     const char *url = text + url_open + 1;
     size_t url_length = url_close - url_open - 1;
@@ -2082,11 +2173,12 @@ static char *web_font_source_item(Stylesheet *sheet, const char *text,
     return reference;
 }
 
-static size_t web_font_sources(Stylesheet *sheet, const char *text, size_t length,
-                               char *references[STYLE_WEB_FONT_SOURCE_LIMIT])
+/* The next source that can be used, from *CURSOR on; NULL at the end. */
+static char *web_font_next_source(Stylesheet *sheet, const char *text,
+                                  size_t length, size_t *cursor)
 {
-    size_t count = 0;
-    for (size_t at = 0; at < length;) {
+    char *candidate = NULL;
+    for (size_t at = *cursor; at < length && candidate == NULL;) {
         size_t end = at;
         int parentheses = 0;
         char quote = 0;
@@ -2114,23 +2206,11 @@ static size_t web_font_sources(Stylesheet *sheet, const char *text, size_t lengt
         }
         /* An unterminated comment ending the value steps past length. */
         if (end > length) end = length;
-        char *candidate = web_font_source_item(sheet, text + at, end - at);
-        if (candidate != NULL) {
-            bool duplicate = false;
-            for (size_t i = 0; i < count; i++) {
-                if (strcmp(references[i], candidate) == 0) duplicate = true;
-            }
-            if (!duplicate && count < STYLE_WEB_FONT_SOURCE_LIMIT) {
-                references[count] = candidate;
-                count++;
-                if (count == STYLE_WEB_FONT_SOURCE_LIMIT) break;
-            } else {
-                budget_free(sheet->budget, candidate);
-            }
-        }
+        candidate = web_font_source_item(sheet, text + at, end - at);
         at = end + (end < length);
+        *cursor = at;
     }
-    return count;
+    return candidate;
 }
 
 static char *web_font_copy(Stylesheet *sheet, const char *text,
@@ -2233,7 +2313,7 @@ static bool register_local_font(StyleWebFonts *fonts, const char *family,
                                 const char *text, size_t length)
 {
     for (size_t i = 0; i < fonts->local_count; i++)
-        if (strcmp(fonts->locals[i].name, family) == 0) return true;
+        if (strcasecmp(fonts->locals[i].name, family) == 0) return true;
     if (fonts->local_count == STYLE_LOCAL_FONT_LIMIT) return false;
     for (size_t at = 0; at + 6u < length; at++) {
         if (strncasecmp(text + at, "local(", 6) != 0) continue;
@@ -2257,6 +2337,143 @@ static bool register_local_font(StyleWebFonts *fonts, const char *family,
     return false;
 }
 
+/* What a @font-face rule says of the face its sources hold. */
+typedef struct {
+    char family[STYLE_WEB_FONT_NAME_CAPACITY];
+    const char *base, *policy;
+    uint16_t weight, weight_max;
+    FontFaceAdjust adjust;
+    bool italic;
+    uint8_t text_priority;
+} WebFontRule;
+
+typedef enum {
+    WEB_FONT_FULL,
+    WEB_FONT_KNOWN,
+    WEB_FONT_REFUSED,
+    WEB_FONT_KEPT
+} WebFontPlacement;
+
+/* Gives a face the source *REFERENCE, which it takes when kept. One that
+   covers more of the text takes the place of another where `replaces`. */
+static WebFontPlacement web_font_place(Stylesheet *sheet,
+                                       StyleWebFontFaceSource *face,
+                                       const WebFontRule *rule,
+                                       bool replaces, char **reference)
+{
+    StyleWebFonts *fonts = sheet->web_fonts;
+    for (size_t i = 0; i < face->source_count; i++) {
+        const char *base = face->source_bases[i];
+        if ((base == NULL) == (rule->base == NULL)
+            && (base == NULL
+                || (strcmp(base, rule->base) == 0
+                    && strcmp(face->source_referrer_policies[i],
+                              rule->policy) == 0))
+            && strcmp(face->references[i], *reference) == 0) {
+            fonts->stats.duplicate_sources++;
+            return WEB_FONT_KNOWN;
+        }
+    }
+    size_t index = face->source_count;
+    uint8_t lowest = rule->text_priority;
+    for (size_t i = 0; replaces && i < face->source_count
+             && face->source_count == STYLE_WEB_FONT_SOURCE_LIMIT; i++) {
+        if (face->text_priority[i] >= lowest) continue;
+        index = i;
+        lowest = face->text_priority[i];
+    }
+    if (index == STYLE_WEB_FONT_SOURCE_LIMIT) return WEB_FONT_FULL;
+    size_t bytes = budget_usable_size(*reference);
+    char *base = NULL;
+    bool fits = fonts->retained_source_bytes <= WEB_FONT_RETAINED_SOURCE_LIMIT
+        && bytes <= WEB_FONT_RETAINED_SOURCE_LIMIT
+            - fonts->retained_source_bytes;
+    if (fits) {
+        fonts->retained_source_bytes += bytes;
+        if (rule->base != NULL) {
+            base = web_font_copy(sheet, rule->base,
+                                 &fonts->retained_source_bytes);
+            if (base == NULL) fonts->retained_source_bytes -= bytes;
+        }
+    }
+    if (!fits || (rule->base != NULL && base == NULL)) {
+        fonts->stats.skipped_source_limit++;
+        return WEB_FONT_REFUSED;
+    }
+    if (index == face->source_count) {
+        face->source_count++;
+    } else {
+        fonts->retained_source_bytes -=
+            budget_usable_size(face->references[index]);
+        budget_free(sheet->budget, face->references[index]);
+        if (face->source_bases[index] != NULL) {
+            fonts->retained_source_bytes -=
+                budget_usable_size(face->source_bases[index]);
+            budget_free(sheet->budget, face->source_bases[index]);
+        }
+        face->tried &= (uint8_t) ~(1u << index);
+        fonts->stats.skipped_source_limit++;
+    }
+    face->adjust = rule->adjust;
+    face->text_priority[index] = rule->text_priority;
+    face->references[index] = *reference;
+    *reference = NULL;
+    face->source_bases[index] = base;
+    memset(face->source_referrer_policies[index], 0,
+           sizeof(face->source_referrer_policies[index]));
+    if (rule->base != NULL)
+        memcpy(face->source_referrer_policies[index], rule->policy,
+               strlen(rule->policy) + 1u);
+    fonts->stats.sources_selected++;
+    return WEB_FONT_KEPT;
+}
+
+/* Has the source wait for a slot of its family or a place in its face. */
+static void web_font_wait(Stylesheet *sheet, const WebFontRule *rule,
+                          char **reference)
+{
+    StyleWebFonts *fonts = sheet->web_fonts;
+    for (StyleWaitingFontFace *at = fonts->waiting; at != NULL;
+         at = at->next) {
+        if (at->italic == rule->italic && at->weight == rule->weight
+            && at->weight_max == rule->weight_max
+            && strcasecmp(at->name, rule->family) == 0
+            && web_font_place(sheet, &at->source, rule, false, reference)
+                != WEB_FONT_FULL) return;
+    }
+    StyleWebFontFaceSource source = {0};
+    if (web_font_place(sheet, &source, rule, false, reference)
+        != WEB_FONT_KEPT) return;
+    StyleWaitingFontFace *face = style_web_font_wait(
+        sheet->budget, fonts, rule->family, rule->weight, rule->weight_max,
+        rule->italic);
+    if (face != NULL) face->source = source;
+    else style_web_font_release_sources(sheet->budget, fonts, &source);
+}
+
+/* Whether the family has a face that is not italic. */
+static bool web_font_has_upright(const StyleWebFonts *fonts,
+                                 const char *family)
+{
+    for (size_t i = 0; i < fonts->family_count; i++)
+        if (!fonts->families[i].italic
+            && strcasecmp(fonts->families[i].name, family) == 0) return true;
+    for (const StyleWaitingFontFace *at = fonts->waiting; at != NULL;
+         at = at->next)
+        if (!at->italic && strcasecmp(at->name, family) == 0) return true;
+    return false;
+}
+
+/* A metric descriptor's percentage in tenths, or -1. */
+static int web_font_percentage(const char *text, size_t length)
+{
+    double value = 0.0;
+    if (length < 2u || text[length - 1u] != '%'
+        || !style_parse_number_or_percent(text, length, &value)
+        || value < 0.0) return -1;
+    return value > 60.0 ? 60000 : (int) (value * 1000.0 + 0.5);
+}
+
 static void register_font_face(Stylesheet *sheet, const char *declarations,
                                size_t length, const char *source_base_url,
                                const char *source_referrer_policy)
@@ -2268,8 +2485,12 @@ static void register_font_face(Stylesheet *sheet, const char *declarations,
     size_t family_length = 0;
     const char *source_value = NULL;
     size_t source_length = 0;
-    uint16_t weight = 400, weight_max = 0;
-    bool normal_style = true;
+    WebFontRule rule = {
+        .base = source_base_url,
+        .policy = source_referrer_policy == NULL ? "" : source_referrer_policy,
+        .weight = 400
+    };
+    bool valid = true;
     uint64_t unicode_pages = UINT64_MAX;
     for (size_t at = 0; at < length;) {
         at = skip_css_space_and_comments(declarations, length, at);
@@ -2284,7 +2505,22 @@ static void register_font_face(Stylesheet *sheet, const char *declarations,
             size_t value_length = end - colon - 1;
             trim(&name, &name_length);
             trim(&value, &value_length);
-            if (span_case_equal(name, name_length, "font-family")) {
+            uint16_t *metric =
+                span_case_equal(name, name_length, "ascent-override")
+                    ? &rule.adjust.ascent
+                : span_case_equal(name, name_length, "descent-override")
+                    ? &rule.adjust.descent
+                : span_case_equal(name, name_length, "line-gap-override")
+                    ? &rule.adjust.line_gap : NULL;
+            if (metric != NULL) {
+                /* `normal` and what is invalid leave the font's own. */
+                *metric = (uint16_t) (web_font_percentage(value, value_length)
+                                      + 1);
+            } else if (span_case_equal(name, name_length, "size-adjust")) {
+                int size = web_font_percentage(value, value_length);
+                if (size >= 0) rule.adjust.size = (int16_t) (
+                    size > 10000 ? 9000 : size - 1000);
+            } else if (span_case_equal(name, name_length, "font-family")) {
                 family_value = value;
                 family_length = value_length;
             } else if (span_case_equal(name, name_length, "src")) {
@@ -2296,178 +2532,96 @@ static void register_font_face(Stylesheet *sheet, const char *declarations,
                 size_t start = skip_css_space_and_comments(value, value_length, 0), split = start;
                 while (split < value_length && !isspace((unsigned char)value[split])
                     && !(value[split] == '/' && split+1 < value_length && value[split+1] == '*')) split++;
-                if (!style_parse_font_weight_component(value+start, split-start, &weight)) normal_style = false;
+                if (!style_parse_font_weight_component(value+start, split-start, &rule.weight)) valid = false;
                 start = skip_css_space_and_comments(value, value_length, split);
                 split = start;
                 while (split < value_length && !isspace((unsigned char)value[split])
                     && !(value[split] == '/' && split+1 < value_length && value[split+1] == '*')) split++;
                 if (start != value_length
-                    && (!style_parse_font_weight_component(value+start, split-start, &weight_max)
-                        || weight_max < weight
-                        || skip_css_space_and_comments(value,value_length,split) != value_length)) normal_style = false;
+                    && (!style_parse_font_weight_component(value+start, split-start, &rule.weight_max)
+                        || rule.weight_max < rule.weight
+                        || skip_css_space_and_comments(value,value_length,split) != value_length)) valid = false;
             } else if (span_case_equal(name, name_length, "font-style")) {
-                normal_style = normal_style && web_font_normal_style(value, value_length);
+                rule.italic = !web_font_normal_style(value, value_length);
             }
         }
         at = end + (end < length);
     }
-    char family[STYLE_WEB_FONT_NAME_CAPACITY];
-    if (!normal_style || family_value == NULL || source_value == NULL
+    if (!valid || family_value == NULL || source_value == NULL
         || !style_canonical_font_family_name(family_value, family_length,
-                                       family)) {
+                                             rule.family)) {
         fonts->stats.unsupported_sources++;
         return;
     }
-    char *references[STYLE_WEB_FONT_SOURCE_LIMIT] = {0};
-    size_t source_count = web_font_sources(sheet, source_value, source_length,
-                                           references);
-    if (source_count == 0) {
-        if (!register_local_font(fonts, family, source_value, source_length))
+    /* An italic face serves the upright text of a family that has no other,
+       and italic text is slanted from the upright one. */
+    if (rule.italic) {
+        fonts->stats.unsupported_sources++;
+        if (web_font_has_upright(fonts, rule.family)) return;
+    }
+    size_t cursor = 0;
+    char *reference = web_font_next_source(sheet, source_value, source_length,
+                                           &cursor);
+    if (reference == NULL) {
+        if (!rule.italic
+            && !register_local_font(fonts, rule.family, source_value,
+                                    source_length))
             fonts->stats.unsupported_sources++;
         return;
     }
-    size_t family_slot = fonts->family_count;
-    for (size_t i = 0; i < fonts->family_count; i++) {
-        if (strcmp(fonts->families[i].name, family) == 0) {
-            family_slot = i;
-            break;
-        }
-    }
-    if (family_slot == fonts->family_count) {
-        if (fonts->family_count == TILEFINCH_WEB_FONT_FAMILY_LIMIT) {
-            fonts->stats.skipped_family_limit++;
-            goto font_sources_done;
-        }
-        memcpy(fonts->families[family_slot].name, family,
-               strlen(family) + 1u);
-        fonts->family_count++;
-    }
-    uint16_t *weights = fonts->loaded.families[family_slot].weights;
-    uint16_t *maxima = fonts->loaded.families[family_slot].weight_max;
-    size_t face_slot = weight >= 600 ? 1u : 0u;
-    for (size_t i = 0; i < TILEFINCH_WEB_FONT_WEIGHT_LIMIT; i++) {
-        if (weights[i] == weight && maxima[i] == weight_max) { face_slot = i; break; }
-    }
-    if (weights[face_slot] != 0
-        && (weights[face_slot] != weight || maxima[face_slot] != weight_max)) {
-        for (face_slot = 2; face_slot < TILEFINCH_WEB_FONT_WEIGHT_LIMIT;
-             face_slot++) if (weights[face_slot] == 0) break;
-        if (face_slot == TILEFINCH_WEB_FONT_WEIGHT_LIMIT) {
-            fonts->stats.skipped_source_limit++;
-            goto font_sources_done;
-        }
-    }
-    weights[face_slot] = weight;
-    maxima[face_slot] = weight_max;
-    StyleWebFontFaceSource *destination =
-        &fonts->families[family_slot].faces[face_slot];
     /* Head-time streaming discovery can precede the text census. Give the
        common Latin subset priority then, but keep other sources as ordinary
        fallbacks. A known non-Latin document uses its actual page bloom. */
     uint64_t demanded_pages = sheet->font_text_pages != 0
         ? sheet->font_text_pages : UINT64_C(1);
-    uint8_t text_priority = 0;
     for (uint64_t shared = unicode_pages & demanded_pages; shared != 0;
-         shared &= shared - 1u) text_priority++;
+         shared &= shared - 1u) rule.text_priority++;
     /* One face loads one file. The one with most of the text comes before
        any that shares more pages through a few symbols or accents. */
     if (unicode_pages & (UINT64_C(1) << (sheet->font_primary_page & 63u)))
-        text_priority += 64u;
-    for (size_t source = 0; source < source_count; source++) {
-        bool duplicate = false;
-        for (size_t i = 0; i < destination->source_count; i++) {
-            const char *retained_base = destination->source_bases[i];
-            bool same_base = (retained_base == NULL
-                              && source_base_url == NULL)
-                || (retained_base != NULL && source_base_url != NULL
-                    && strcmp(retained_base, source_base_url) == 0);
-            bool same_policy = retained_base == NULL
-                ? source_base_url == NULL
-                : source_base_url != NULL
-                  && source_referrer_policy != NULL
-                  && strcmp(destination->source_referrer_policies[i],
-                            source_referrer_policy) == 0;
-            if (same_base && same_policy
-                && strcmp(destination->references[i], references[source])
-                       == 0) {
-                duplicate = true;
-                break;
-            }
+        rule.text_priority += 64u;
+
+    StyleWebFontFaceSource *destination = NULL;
+    bool replaces = false;
+    size_t slot = 0;
+    while (slot < fonts->family_count
+           && (fonts->families[slot].italic
+               || strcasecmp(fonts->families[slot].name, rule.family) != 0))
+        slot++;
+    if (rule.italic) {
+        slot = TILEFINCH_WEB_FONT_FAMILY_LIMIT;
+    } else if (slot == TILEFINCH_WEB_FONT_FAMILY_LIMIT) {
+        fonts->stats.skipped_family_limit++;
+    } else {
+        if (slot == fonts->family_count) {
+            memcpy(fonts->families[slot].name, rule.family,
+                   strlen(rule.family) + 1u);
+            fonts->family_count++;
         }
-        if (duplicate) {
-            fonts->stats.duplicate_sources++;
-            continue;
-        }
-        size_t replace = destination->source_count;
-        if (text_priority && destination->source_count == STYLE_WEB_FONT_SOURCE_LIMIT
-            && !fonts->loaded.families[family_slot].faces[face_slot].loaded) {
-            uint8_t lowest = text_priority;
-            for (size_t i = 0; i < destination->source_count; i++) {
-                if (destination->text_priority[i] < lowest) {
-                    replace = i;
-                    lowest = destination->text_priority[i];
-                }
-            }
-        }
-        if (replace == destination->source_count
-            && (destination->source_count == STYLE_WEB_FONT_SOURCE_LIMIT
-                || stylesheet_web_font_source_count(sheet)
-                    >= STYLE_WEB_FONT_TOTAL_SOURCE_LIMIT)) {
+        WebFontFamilyFaces *faces = &fonts->loaded.families[slot];
+        size_t face = style_web_font_face_slot(faces, rule.weight,
+                                               rule.weight_max);
+        if (face == TILEFINCH_WEB_FONT_WEIGHT_LIMIT) {
             fonts->stats.skipped_source_limit++;
-            continue;
+        } else {
+            faces->weights[face] = rule.weight;
+            faces->weight_max[face] = rule.weight_max;
+            destination = &fonts->families[slot].faces[face];
+            replaces = !faces->faces[face].loaded;
         }
-        char *reference = references[source];
-        size_t reference_bytes = budget_usable_size(reference);
-        if (fonts->retained_source_bytes > WEB_FONT_RETAINED_SOURCE_LIMIT
-            || reference_bytes > WEB_FONT_RETAINED_SOURCE_LIMIT
-                - fonts->retained_source_bytes) {
-            fonts->stats.skipped_source_limit++;
-            continue;
-        }
-        fonts->retained_source_bytes += reference_bytes;
-        char *base = NULL;
-        if (reference != NULL && source_base_url != NULL) {
-            base = web_font_copy(sheet, source_base_url,
-                                 &fonts->retained_source_bytes);
-        }
-        if (reference == NULL
-            || (source_base_url != NULL && base == NULL)) {
-            if (reference != NULL) {
-                size_t bytes = reference_bytes;
-                if (bytes <= fonts->retained_source_bytes) {
-                    fonts->retained_source_bytes -= bytes;
-                }
-            }
-            fonts->stats.skipped_source_limit++;
-            continue;
-        }
-        size_t index = replace;
-        if (index == destination->source_count) destination->source_count++;
-        else {
-            fonts->retained_source_bytes -= budget_usable_size(destination->references[index]);
-            budget_free(sheet->budget, destination->references[index]);
-            if (destination->source_bases[index] != NULL) {
-                fonts->retained_source_bytes -= budget_usable_size(destination->source_bases[index]);
-                budget_free(sheet->budget, destination->source_bases[index]);
-            }
-            memset(destination->source_referrer_policies[index], 0,
-                   sizeof(destination->source_referrer_policies[index]));
-            fonts->stats.skipped_source_limit++;
-        }
-        destination->text_priority[index] = text_priority;
-        destination->references[index] = reference;
-        references[source] = NULL;
-        destination->source_bases[index] = base;
-        if (source_base_url != NULL) {
-            memcpy(destination->source_referrer_policies[index],
-                   source_referrer_policy,
-                   strlen(source_referrer_policy) + 1u);
-        }
-        fonts->stats.sources_selected++;
     }
-font_sources_done:
-    for (size_t source = 0; source < source_count; source++)
-        budget_free(sheet->budget, references[source]);
+    for (; reference != NULL;
+         reference = web_font_next_source(sheet, source_value, source_length,
+                                          &cursor)) {
+        WebFontPlacement placement = destination == NULL ? WEB_FONT_FULL
+            : web_font_place(sheet, destination, &rule, replaces, &reference);
+        /* A subset without any of the text would only stand in for others. */
+        if (placement == WEB_FONT_FULL && rule.text_priority != 0)
+            web_font_wait(sheet, &rule, &reference);
+        else if (placement == WEB_FONT_FULL)
+            fonts->stats.skipped_source_limit++;
+        budget_free(sheet->budget, reference);
+    }
 }
 
 static size_t css_selector_item_end(const char *text, size_t length,
@@ -2504,6 +2658,136 @@ static size_t css_selector_item_end(const char *text, size_t length,
     return length;
 }
 
+/* A block's prelude as the rest of the parser reads it: a selector list in
+   its normal spelling, emptied when any of it is invalid (the rule then
+   does not apply), or an at-rule with its comments blanked. The text stays
+   where it is unless it changes. False when memory refuses. */
+static bool css_prelude_prepare(Stylesheet *sheet, const char **text,
+                                size_t *length, bool nested)
+{
+    const char *source = *text;
+    size_t source_length = *length;
+    if (source_length == 0) return true;
+    bool at_rule = source[0] == '@';
+    if (at_rule) {
+        const char *comment = source;
+        do {
+            comment = memchr(comment, '/', source_length
+                                 - (size_t) (comment - source));
+            if (comment == NULL) return true;
+            comment++;
+        } while (comment != source + source_length && *comment != '*');
+        if (comment == source + source_length) return true;
+    } else if (selector_syntax_plain(source, source_length)) {
+        return true;
+    }
+    if (at_rule || !selector_text_is_normal(source, source_length, nested)) {
+        if (source_length > (SIZE_MAX - 1u) / 6u) return false;
+        char *normal = budget_malloc(sheet->budget, source_length * 6u + 1u);
+        if (normal == NULL) return false;
+        if (at_rule) {
+            char quote = 0;
+            source_length = 0;
+            for (size_t at = 0; at < *length;) {
+                char c = source[at];
+                if (quote == 0 && c == '/' && at + 1u < *length
+                    && source[at + 1u] == '*') {
+                    at = skip_css_space_and_comments(source, *length, at);
+                    c = ' ';
+                } else {
+                    at++;
+                    if (quote != 0 ? c == quote : c == '"' || c == '\'')
+                        quote = quote != 0 ? 0 : c;
+                }
+                normal[source_length++] = c;
+            }
+        } else {
+            source_length = selector_text_normalize(
+                source, source_length, normal, nested);
+        }
+        source = stylesheet_store_text(sheet, normal, source_length);
+        budget_free(sheet->budget, normal);
+        if (source == NULL) {
+            /* Longer than any stored text: the rule goes, not the sheet. */
+            *length = 0;
+            return source_length >= STYLE_SELECTOR_CHUNK_MAX_BYTES;
+        }
+        trim(&source, &source_length);
+    }
+    if (!at_rule && !selector_syntax_valid_mode(source, source_length,
+            SELECTOR_SYNTAX_FORGIVING
+                | (nested ? SELECTOR_SYNTAX_RELATIVE : 0))) {
+        STYLE_DIAGNOSTIC_COUNT(sheet, diagnostic_selector_drops);
+        source_length = 0;
+    }
+    *text = source;
+    *length = source_length;
+    return true;
+}
+
+/* Writes out the escapes in a declaration block that stand for a letter, a
+   digit, `-` or `_`, where that spells the same name; the others mean what
+   the plain character would not. Custom properties keep their text. */
+__attribute__((noinline))
+static bool css_declarations_unescape(Stylesheet *sheet, const char **text,
+                                      size_t *text_length)
+{
+    const char *source = *text;
+    size_t length = *text_length, written = 0;
+    char *plain = budget_malloc(sheet->budget, length + 1u);
+    if (plain == NULL) return false;
+    for (size_t at = 0; at < length;) {
+        size_t start = skip_css_space_and_comments(source, length, at);
+        size_t end = find_declaration_end(source, length, start);
+        if (end < length) end++;
+        bool custom = end - start > 2 && source[start] == '-'
+            && source[start + 1] == '-';
+        size_t copied = custom ? end : start;
+        memcpy(plain + written, source + at, copied - at);
+        written += copied - at;
+        /* A digit after an escape left alone would join it. */
+        bool kept = false;
+        for (at = copied; at < end;) {
+            size_t next = at + 1u;
+            unsigned digit = 0, code = 0;
+            if (source[at] != '\\' || next >= end) {
+                plain[written++] = source[at++];
+                kept = false;
+                continue;
+            }
+            while (next < end && next < at + 7u
+                   && style_css_hex_digit((unsigned char) source[next],
+                                          &digit)) {
+                code = code * 16u + digit;
+                next++;
+            }
+            if (next == at + 1u) code = (unsigned char) source[next++];
+            else if (next < end && isspace((unsigned char) source[next]))
+                next++;
+            bool name = code < 0x80u && code != 0 && !kept
+                && name_character((char) code)
+                && (!isdigit((int) code)
+                    || (written != 0 && name_character(plain[written - 1])));
+            if (name) {
+                plain[written++] = (char) code;
+            } else {
+                memcpy(plain + written, source + at, next - at);
+                written += next - at;
+                kept = true;
+            }
+            at = next;
+        }
+    }
+    const char *stored = written == length ? NULL
+        : stylesheet_store_text(sheet, plain, written);
+    budget_free(sheet->budget, plain);
+    if (stored != NULL) {
+        *text = stored;
+        *text_length = written;
+    }
+    return true;
+}
+
 static bool selector_list_to_rules(StyleCssParseContext *context,
                                    const char *selectors,
                                    size_t selector_length,
@@ -2511,8 +2795,10 @@ static bool selector_list_to_rules(StyleCssParseContext *context,
                                    size_t declaration_length)
 {
     Stylesheet *sheet = context == NULL ? NULL : context->sheet;
-    stylesheet_note_motion_source(sheet, selectors, selector_length,
-                                   declarations, declaration_length, false);
+    if (sheet != NULL && declaration_length != 0
+        && memchr(declarations, '\\', declaration_length) != NULL
+        && !css_declarations_unescape(sheet, &declarations,
+                                      &declaration_length)) return false;
     if (!style_parsed_ir_builder_record(
             context, selectors, selector_length,
             declarations, declaration_length)) return false;
@@ -2551,156 +2837,189 @@ static bool selector_list_to_rules(StyleCssParseContext *context,
     return true;
 }
 
-static bool nested_selector_expand_one(const char *parent,
-                                       size_t parent_length,
-                                       const char *child,
-                                       size_t child_length,
-                                       char output[STYLE_SELECTOR_CAPACITY])
+/* Selector text being written for a rule inside another one. */
+typedef struct {
+    Budget *budget;
+    char *text;
+    size_t length;
+    size_t capacity;
+    bool failed;
+} StyleSelectorText;
+
+static void selector_text_append(StyleSelectorText *out, const char *text,
+                                 size_t length)
+{
+    size_t needed = out->length + length + 1u;
+    if (needed > out->capacity) {
+        size_t capacity = needed < 256u ? 256u : needed + needed / 2u;
+        char *grown = out->failed ? NULL
+            : budget_realloc(out->budget, out->text, capacity);
+        if (grown == NULL) {
+            out->failed = true;
+            return;
+        }
+        out->text = grown;
+        out->capacity = capacity;
+    }
+    memcpy(out->text + out->length, text, length);
+    out->length += length;
+    out->text[out->length] = '\0';
+}
+
+/* Appends one selector of a nested rule with `parent` for each `&`, or as
+   its descendant when it has none. Inside a longer selector the parent has
+   to stay one unit, as :is() keeps it. */
+static void nested_selector_expand(StyleSelectorText *out, const char *parent,
+                                   size_t parent_length, const char *child,
+                                   size_t child_length)
 {
     trim(&parent, &parent_length);
     trim(&child, &child_length);
-    if (parent_length == 0 || child_length == 0) return false;
-    size_t used = 0;
-    bool replaced = false;
+    size_t split = 0, parent_at = out->length;
+    char combinator = 0;
+    bool complex = style_selector_last_combinator(
+        parent, parent_length, &split, &combinator);
+    bool replaced = false, alone = true;
     char quote = 0;
     int square = 0;
+    size_t kept = 0;
+    selector_text_append(out, parent, parent_length);
+    selector_text_append(out, " ", 1);
+    size_t child_begin = out->length;
     for (size_t at = 0; at < child_length; at++) {
         char character = child[at];
-        if (quote != 0) {
-            if (character == '\\' && at + 1 < child_length) {
-                if (used + 2 >= STYLE_SELECTOR_CAPACITY) return false;
-                output[used++] = character;
-                output[used++] = child[++at];
-                continue;
-            }
+        if (character == '\\') {
+            at++;
+            alone = false;
+        } else if (quote != 0) {
             if (character == quote) quote = 0;
         } else if (character == '\'' || character == '"') {
             quote = character;
         } else if (character == '[') {
             square++;
-        } else if (character == ']' && square > 0) {
+        } else if (character == ']') {
             square--;
         } else if (character == '&' && square == 0) {
-            if (used + parent_length >= STYLE_SELECTOR_CAPACITY) return false;
-            memcpy(output + used, parent, parent_length);
-            used += parent_length;
+            char before = at == 0 ? ' ' : child[at - 1u];
+            bool plain = alone || (!complex
+                && (isspace((unsigned char) before) || before == '>'
+                    || before == '+' || before == '~'));
+            selector_text_append(out, child + kept, at - kept);
+            if (!plain) selector_text_append(out, ":is(", 4);
+            selector_text_append(out, parent, parent_length);
+            if (!plain) selector_text_append(out, ")", 1);
+            kept = at + 1u;
             replaced = true;
-            continue;
         }
-        if (used + 1 >= STYLE_SELECTOR_CAPACITY) return false;
-        output[used++] = character;
+        if (character == '(' || character == ',') alone = true;
+        else if (!isspace((unsigned char) character)) alone = false;
     }
-    if (!replaced) {
-        if (parent_length + 1 + child_length
-            >= STYLE_SELECTOR_CAPACITY) return false;
-        memmove(output + parent_length + 1, output, used);
-        memcpy(output, parent, parent_length);
-        output[parent_length] = ' ';
-        used += parent_length + 1;
+    selector_text_append(out, child + kept, child_length - kept);
+    if (replaced && !out->failed) {
+        memmove(out->text + parent_at, out->text + child_begin,
+                out->length - child_begin + 1u);
+        out->length -= child_begin - parent_at;
     }
-    output[used] = '\0';
-    return quote == 0 && square == 0;
 }
 
-/* Keeps the subject of a selector out of what the scope's limit holds. */
-static bool scope_limit_apply(const StyleCssParseContext *context,
-                              char output[STYLE_SELECTOR_CAPACITY])
+/* Keeps the subject of the selector written from `begin` on out of what the
+   scope's limit holds. */
+static void scope_limit_apply(const StyleCssParseContext *context,
+                              StyleSelectorText *out, size_t begin)
 {
-    if (context->scope_limit == NULL) return true;
+    if (context->scope_limit == NULL || out->failed) return;
     /* The limit is a condition on the subject, after its type selector. */
-    size_t total = strlen(output), at = 0;
+    size_t total = out->length - begin, at = 0;
+    const char *text = out->text + begin;
     char combinator = 0;
-    at = style_selector_last_combinator(output, total, &at, &combinator)
+    at = style_selector_last_combinator(text, total, &at, &combinator)
         ? at + 1u : 0;
-    while (at < total && isspace((unsigned char) output[at])) at++;
-    while (at < total && output[at] != ':' && output[at] != '.'
-           && output[at] != '#' && output[at] != '[')
-        at += output[at] == '\\' ? 2u : 1u;
-    if (at > total) return false;
-    char tail[STYLE_SELECTOR_CAPACITY];
-    memcpy(tail, output + at, total - at + 1u);
-    int written = snprintf(output + at, STYLE_SELECTOR_CAPACITY - at,
-        ":where(" STYLE_SCOPE_LIMIT_MARK "%s,%s,%s *,%s *)%s",
-        context->scope_start, context->scope_limit, context->scope_start,
-        context->scope_limit, tail);
-    return written > 0 && (size_t) written < STYLE_SELECTOR_CAPACITY - at;
+    while (at < total && isspace((unsigned char) text[at])) at++;
+    while (at < total && text[at] != ':' && text[at] != '.'
+           && text[at] != '#' && text[at] != '[')
+        at += text[at] == '\\' ? 2u : 1u;
+    if (at > total) at = total;
+    char *tail = budget_malloc(out->budget, total - at + 1u);
+    if (tail == NULL) {
+        out->failed = true;
+        return;
+    }
+    memcpy(tail, text + at, total - at + 1u);
+    out->length = begin + at;
+    const char *const parts[] = {
+        ":where(" STYLE_SCOPE_LIMIT_MARK, context->scope_start, ",",
+        context->scope_limit, ",", context->scope_start, " *,",
+        context->scope_limit, " *)", tail
+    };
+    for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++)
+        selector_text_append(out, parts[i], strlen(parts[i]));
+    budget_free(out->budget, tail);
 }
 
-/* Writes one selector of an @scope block as a plain one: `&` and `:scope`
+/* Appends one selector of an @scope block as a plain one: `&` and `:scope`
    are the scope's start, and a selector with neither is a descendant of it
-   (CSS Cascade 6, 2.5). Only `:scope` weighs anything. False if the result
-   does not fit. */
-static bool scope_selector_expand(const StyleCssParseContext *context,
+   (CSS Cascade 6, 2.5). Only `:scope` weighs anything. */
+static void scope_selector_expand(const StyleCssParseContext *context,
                                   const char *item, size_t length,
-                                  char output[STYLE_SELECTOR_CAPACITY])
+                                  StyleSelectorText *out)
 {
     static const char scope_class[] = "&:not(.-tilefinch-scope)";
-    char child[STYLE_SELECTOR_CAPACITY];
-    size_t used = 0;
-    trim(&item, &length);
+    StyleSelectorText child = {.budget = out->budget};
+    size_t begin = out->length;
     for (size_t at = 0; at < length;) {
-        const char *piece = item + at;
-        size_t piece_length = 1, consumed = 1;
-        if (item[at] == ':' && length - at >= 6u
-            && strncasecmp(item + at, ":scope", 6) == 0
-            && (at + 6u == length
-                || !(isalnum((unsigned char) item[at + 6u])
-                     || item[at + 6u] == '-' || item[at + 6u] == '_'))) {
-            piece = scope_class;
-            piece_length = sizeof(scope_class) - 1u;
-            consumed = 6u;
-        } else if (item[at] == '\\' && at + 1u < length) {
-            piece_length = consumed = 2u;
+        size_t next = at;
+        while (next < length && !(item[next] == ':' && length - next >= 6u
+                   && memcmp(item + next, ":scope", 6) == 0
+                   && (next + 6u == length
+                       || !name_character(item[next + 6u]))))
+            next += item[next] == '\\' ? 2u : 1u;
+        if (next > length) next = length;
+        selector_text_append(&child, item + at, next - at);
+        at = next;
+        if (at < length) {
+            selector_text_append(&child, scope_class, sizeof(scope_class) - 1u);
+            at += 6u;
         }
-        if (used + piece_length >= sizeof(child)) return false;
-        memcpy(child + used, piece, piece_length);
-        used += piece_length;
-        at += consumed;
     }
-    if (!nested_selector_expand_one(
-            context->scope_start, strlen(context->scope_start), child, used,
-            output)) return false;
-    return scope_limit_apply(context, output);
+    if (child.failed) out->failed = true;
+    else if (child.length != 0)
+        nested_selector_expand(out, context->scope_start,
+                               strlen(context->scope_start), child.text,
+                               child.length);
+    budget_free(out->budget, child.text);
+    scope_limit_apply(context, out, begin);
 }
 
 /* The list as `:where(...)`, each item written for the enclosing scope. */
 static bool scope_boundary(const StyleCssParseContext *context,
                            const char *list, size_t length,
-                           char output[STYLE_SELECTOR_CAPACITY])
+                           StyleSelectorText *out)
 {
-    size_t used = (size_t) snprintf(output, STYLE_SELECTOR_CAPACITY, ":where(");
+    if (!css_prelude_prepare(context->sheet, &list, &length,
+                             context->scope_start != NULL)) {
+        out->failed = true;
+        return false;
+    }
+    selector_text_append(out, ":where(", 7);
     for (size_t at = 0; at < length;) {
         size_t end = css_selector_item_end(list, length, at);
-        char one[STYLE_SELECTOR_CAPACITY];
-        const char *item = list + at;
-        size_t item_length = end - at;
-        trim(&item, &item_length);
-        if (context->scope_start != NULL) {
-            if (!scope_selector_expand(context, item, item_length, one))
-                return false;
-            item = one;
-            item_length = strlen(one);
-        }
-        if (item_length == 0
-            || used + item_length + 3u > STYLE_SELECTOR_CAPACITY) return false;
-        if (at != 0) output[used++] = ',';
-        memcpy(output + used, item, item_length);
-        used += item_length;
+        if (at != 0) selector_text_append(out, ",", 1);
+        if (context->scope_start != NULL)
+            scope_selector_expand(context, list + at, end - at, out);
+        else selector_text_append(out, list + at, end - at);
         at = end + (end < length);
     }
-    memcpy(output + used, ")", 2);
+    selector_text_append(out, ")", 1);
     return length != 0;
 }
 
 /* `(start) to (limit)`. A scope without a start is rooted at the style
-   element's parent, which no selector names: its rules are left out, as is
-   anything too long for a selector. */
+   element's parent, which no selector names: its rules are left out. */
 static bool scope_prelude(StyleCssParseContext *context, const char *text,
-                          size_t length, char start[STYLE_SELECTOR_CAPACITY],
-                          char limit[STYLE_SELECTOR_CAPACITY], bool *limited)
+                          size_t length, StyleSelectorText *start,
+                          StyleSelectorText *limit)
 {
     trim(&text, &length);
-    *limited = false;
     size_t close = css_function_close(text, length, 0);
     if (length == 0 || text[0] != '(' || close >= length
         || !scope_boundary(context, text + 1, close - 1u, start)) return false;
@@ -2713,9 +3032,11 @@ static bool scope_prelude(StyleCssParseContext *context, const char *text,
     length -= 2u;
     trim(&text, &length);
     close = css_function_close(text, length, 0);
-    if (length == 0 || text[0] != '(' || close + 1u != length) return false;
-    StyleCssParseContext inner = {.scope_start = start};
-    *limited = true;
+    if (length == 0 || text[0] != '(' || close + 1u != length
+        || start->failed) return false;
+    StyleCssParseContext inner = {
+        .sheet = context->sheet, .scope_start = start->text
+    };
     return scope_boundary(&inner, text + 1, close - 1u, limit);
 }
 
@@ -2733,15 +3054,19 @@ static bool parse_scoped_style_block(StyleCssParseContext *context,
                                      size_t end, const char *selectors,
                                      size_t selector_length, unsigned depth)
 {
-    for (size_t at = 0; at < selector_length;) {
+    StyleSelectorText one = {.budget = context->sheet->budget};
+    bool parsed = true;
+    for (size_t at = 0; parsed && at < selector_length;) {
         size_t item_end = css_selector_item_end(selectors, selector_length, at);
-        char one[STYLE_SELECTOR_CAPACITY];
-        if (scope_selector_expand(context, selectors + at, item_end - at, one)
-            && !parse_nested_style_block(context, css, begin, end, one,
-                                         strlen(one), depth)) return false;
+        one.length = 0;
+        scope_selector_expand(context, selectors + at, item_end - at, &one);
+        parsed = !one.failed
+            && parse_nested_style_block(context, css, begin, end, one.text,
+                                        one.length, depth);
         at = item_end + (item_end < selector_length);
     }
-    return true;
+    budget_free(one.budget, one.text);
+    return parsed;
 }
 
 static bool parse_css_range_nested(StyleCssParseContext *context,
@@ -2754,52 +3079,87 @@ static bool parse_scope_block(StyleCssParseContext *context, const char *css,
                               size_t begin, size_t end, const char *prelude,
                               size_t prelude_length, unsigned depth)
 {
-    char start[STYLE_SELECTOR_CAPACITY], limit[STYLE_SELECTOR_CAPACITY];
-    bool limited = false;
-    if (!scope_prelude(context, prelude, prelude_length, start, limit,
-                       &limited)) return true;
+    StyleSelectorText start = {.budget = context->sheet->budget};
+    StyleSelectorText limit = {.budget = context->sheet->budget};
+    bool scoped = scope_prelude(context, prelude, prelude_length, &start,
+                                &limit);
+    bool parsed = !start.failed && !limit.failed;
+    if (!scoped || !parsed) {
+        budget_free(start.budget, start.text);
+        budget_free(limit.budget, limit.text);
+        return parsed;
+    }
     const char *outer_start = context->scope_start;
     const char *outer_limit = context->scope_limit;
-    context->scope_start = start;
-    context->scope_limit = limited ? limit : NULL;
+    context->scope_start = start.text;
+    context->scope_limit = limit.text;
     /* The rules replayed from a parsed IR would lose their proximity. */
     style_parsed_ir_builder_disqualify(context);
     /* A resumed parse would come back without the scope. */
     context->unsplittable_depth++;
-    bool parsed = parse_css_range_nested(context, css, begin, end, depth,
-                                         false);
+    parsed = parse_css_range_nested(context, css, begin, end, depth, false);
     context->unsplittable_depth--;
     context->scope_start = outer_start;
     context->scope_limit = outer_limit;
+    budget_free(start.budget, start.text);
+    budget_free(limit.budget, limit.text);
     return parsed;
 }
 
-static bool css_header_is_keyframes(const char *header, size_t length)
+/* Keeps the rule's text, which layout reads (layout_counters.c). Without
+   memory for it, numbers in that style are decimal. */
+static TILEFINCH_OUT_OF_LINE void register_counter_style(
+    Stylesheet *sheet, const char *name, size_t name_length,
+    const char *body, size_t body_length)
 {
-    const char *name = NULL;
-    size_t name_length = 0;
-    return css_header_rule(header, length, "@keyframes", &name, &name_length)
-        || css_header_rule(header, length, "@-webkit-keyframes",
-                           &name, &name_length);
+    trim(&name, &name_length);
+    if (!style_is_identifier(name, name_length)
+        || body_length > STYLE_GENERATED_TEXT_LENGTH_LIMIT) return;
+    static const char initial[] = "{system:symbolic;";
+    char *rule = budget_malloc(
+        sheet->budget, name_length + body_length + sizeof(initial) + 1u);
+    if (rule == NULL) return;
+    size_t length = name_length + sizeof(initial);
+    rule[0] = '\1';
+    memcpy(rule + 1, name, name_length);
+    memcpy(rule + 1u + name_length, initial, sizeof(initial) - 1u);
+    char quote = 0;
+    for (size_t at = 0; at < body_length; at++) {
+        char c = body[at];
+        if (quote == 0 && c == '/' && at + 1u < body_length
+            && body[at + 1u] == '*') {
+            at = skip_css_space_and_comments(body, body_length, at) - 1u;
+            c = ' ';
+        } else if (c == '\\' && at + 1u < body_length) {
+            rule[length++] = c;
+            c = body[++at];
+        } else if (quote != 0 ? c == quote : c == '"' || c == '\'') {
+            quote = quote != 0 ? 0 : c;
+        }
+        rule[length++] = c;
+    }
+    if (style_store_generated_text(sheet, rule, length) != NULL)
+        sheet->has_counter_styles = true;
+    budget_free(sheet->budget, rule);
 }
 
-/* A @keyframes block feeds only the motion scheduler's source (the
-   bootstrap runs keyframe animations) and the parsed IR, which replays it
-   into that source. */
+static bool css_header_is_keyframes(const char *header, size_t length,
+                                    const char **name, size_t *name_length)
+{
+    return css_header_rule(header, length, "@keyframes", name, name_length)
+        || css_header_rule(header, length, "@-webkit-keyframes",
+                           name, name_length);
+}
+
+/* `name` is the header after its keyword. */
 static bool parse_keyframes_block(StyleCssParseContext *context,
-                                  const char *header, size_t header_length,
+                                  const char *name, size_t name_length,
                                   const char *body, size_t body_length)
 {
-    Stylesheet *sheet = context->sheet;
-    if (context->parsed_ir != NULL)
-        context->parsed_ir->has_motion_keyframes = true;
-    sheet->has_motion_keyframes = true;
-    if (!sheet->parsing_adopted_sheet)
-        sheet->motion_keyframes_outside_adopted = true;
-    stylesheet_note_motion_source(sheet, header, header_length,
-                                  body, body_length, true);
-    return style_parsed_ir_builder_append(context, STYLE_PARSED_IR_KEYFRAMES,
-        header, header_length, body, body_length);
+    return stylesheet_add_keyframes(context->sheet, name, name_length,
+                                    body, body_length)
+        && style_parsed_ir_builder_append(context, STYLE_PARSED_IR_KEYFRAMES,
+               name, name_length, body, body_length);
 }
 
 /* Share the statement scan, preserving the prelude's separate outside-
@@ -2808,28 +3168,109 @@ static TILEFINCH_OUT_OF_LINE size_t css_block_delimiter(
     const char *css, size_t at, size_t end, bool prelude)
 {
     int round = 0, square = 0;
-    char quote = 0;
     for (; at < end; at++) {
         char c = css[at];
-        if (quote != 0) {
-            if (c == '\\' && at + 1 < end) at++;
-            else if (c == quote) quote = 0;
-        } else if (prelude && c == '\\' && at + 1 < end) {
+        if (prelude && c == '\\' && at + 1 < end) {
             at++;
         } else if (c == '\'' || c == '"') {
-            quote = c;
+            at = style_css_string_end(css, end, at) - 1u;
         } else if (c == '/' && at + 1 < end && css[at + 1] == '*') {
             at += 2;
             while (at + 1 < end && !(css[at] == '*' && css[at + 1] == '/'))
                 at++;
             if (at + 1 < end) at++;
-        } else if (c == '(') round++;
-        else if (c == ')' && round > 0) round--;
+        } else if (c == '(') {
+            size_t url = style_css_url_end(css, end, at);
+            if (url == at) round++;
+            else if (url >= end) return end;
+            at = url;
+        } else if (c == ')' && round > 0) round--;
         else if (c == '[') square++;
         else if (c == ']' && square > 0) square--;
         else if (round == 0 && square == 0 && (c == ';' || c == '{')) break;
     }
     return at;
+}
+
+/* The selectors past which a nested rule keeps its parent list as :is()
+   rather than writing out every combination. */
+#define STYLE_NESTED_SELECTOR_COMBINATIONS 32u
+/* The most text one nested rule's selectors may come to. */
+#define STYLE_NESTED_SELECTOR_BYTES (64u * 1024u)
+
+/* A style rule inside another. Written out, each combination keeps an index
+   key of its own; but the parents then have to weigh the same, as `&` weighs
+   what the heaviest of them does. */
+__attribute__((noinline))
+static bool parse_nested_style_rule(StyleCssParseContext *context,
+                                    const char *css, size_t begin, size_t end,
+                                    const char *selectors,
+                                    size_t selector_length,
+                                    const char *header, size_t header_length,
+                                    unsigned depth)
+{
+    size_t parents = 0, children = 0;
+    unsigned weight = 0;
+    bool even = true;
+    for (size_t at = 0; at < header_length; children++)
+        at = css_selector_item_end(header, header_length, at) + 1u;
+    for (size_t at = 0; at < selector_length; parents++) {
+        size_t item_end = css_selector_item_end(selectors, selector_length, at);
+        if (at != 0 || item_end < selector_length) {
+            unsigned item = style_selector_specificity(
+                selectors + at, item_end - at, 0);
+            even = even && (at == 0 || item == weight);
+            weight = item;
+        }
+        at = item_end + 1u;
+    }
+    StyleSelectorText list = {.budget = context->sheet->budget};
+    StyleSelectorText out = {.budget = context->sheet->budget};
+    if (!even || parents > STYLE_NESTED_SELECTOR_COMBINATIONS
+        || children > STYLE_NESTED_SELECTOR_COMBINATIONS / parents) {
+        selector_text_append(&list, ":is(", 4);
+        selector_text_append(&list, selectors, selector_length);
+        selector_text_append(&list, ")", 1);
+        selectors = list.text;
+        selector_length = list.length;
+    }
+    for (size_t at = 0; !list.failed && at < selector_length;) {
+        size_t item_end = css_selector_item_end(selectors, selector_length, at);
+        for (size_t child = 0; child < header_length;) {
+            size_t child_end = css_selector_item_end(
+                header, header_length, child);
+            if (out.length != 0) selector_text_append(&out, ",", 1);
+            size_t item = out.length;
+            nested_selector_expand(&out, selectors + at, item_end - at,
+                                   header + child, child_end - child);
+            scope_limit_apply(context, &out, item);
+            child = child_end + 1u;
+        }
+        at = item_end + 1u;
+        /* Deeply nested lists double it at every level. */
+        if (out.length > STYLE_NESTED_SELECTOR_BYTES) break;
+    }
+    bool dropped = out.length > STYLE_NESTED_SELECTOR_BYTES;
+    if (dropped)
+        STYLE_DIAGNOSTIC_COUNT(context->sheet, diagnostic_selector_drops);
+    bool parsed = !list.failed && !out.failed
+        && (dropped || parse_nested_style_block(context, css, begin, end,
+                                                out.text, out.length, depth));
+    budget_free(list.budget, list.text);
+    budget_free(out.budget, out.text);
+    return parsed;
+}
+
+/* Whether what stands before a brace is `--name:`: a declaration whose value
+   holds the brace, not a nested rule. */
+static bool css_custom_declaration(const char *text, size_t length)
+{
+    size_t at = 2;
+    if (length < 3 || text[0] != '-' || text[1] != '-') return false;
+    while (at < length && (name_character(text[at]) || text[at] == '\\'))
+        at += text[at] == '\\' ? 2u : 1u;
+    at = skip_css_space_and_comments(text, length, at < length ? at : length);
+    return at < length && text[at] == ':';
 }
 
 static bool parse_nested_style_block(StyleCssParseContext *context,
@@ -2840,7 +3281,7 @@ static bool parse_nested_style_block(StyleCssParseContext *context,
                                      unsigned depth)
 {
     Stylesheet *sheet = context == NULL ? NULL : context->sheet;
-    if (depth > 8) return true;
+    if (depth > STYLE_BLOCK_DEPTH) return true;
     /* With no opening brace the nested-statement walk can only reach its
        final declaration span. Quotes and comments containing a brace keep
        the ordinary parser; the fast path does not interpret syntax. */
@@ -2854,7 +3295,11 @@ static bool parse_nested_style_block(StyleCssParseContext *context,
         if (item_start >= end) break;
         size_t delimiter = css_block_delimiter(css, item_start, end, false);
         if (delimiter >= end) break;
-        if (css[delimiter] == ';') {
+        if (css[delimiter] == '{'
+            && css_custom_declaration(css + item_start,
+                                      delimiter - item_start))
+            delimiter = find_declaration_end(css, end, item_start);
+        if (delimiter >= end || css[delimiter] != '{') {
             item_start = delimiter + 1;
             continue;
         }
@@ -2865,15 +3310,18 @@ static bool parse_nested_style_block(StyleCssParseContext *context,
                    css + declaration_start, item_start - declaration_start)) {
             return false;
         }
+        /* An open block ends with the one that holds it, as at EOF. */
         size_t close = find_matching_brace(css, delimiter, end);
-        if (close == end) return false;
         const char *header = css + item_start;
         size_t header_length = delimiter - item_start;
         trim(&header, &header_length);
+        if (!css_prelude_prepare(sheet, &header, &header_length, true))
+            return false;
         const char *condition = NULL;
         size_t condition_length = 0;
-        if (css_header_is_keyframes(header, header_length)) {
-            if (!parse_keyframes_block(context, header, header_length,
+        if (css_header_is_keyframes(header, header_length,
+                                    &condition, &condition_length)) {
+            if (!parse_keyframes_block(context, condition, condition_length,
                     css + delimiter + 1, close - delimiter - 1)) return false;
         } else if (css_header_rule(header, header_length, "@media",
                             &condition, &condition_length)) {
@@ -2920,59 +3368,10 @@ static bool parse_nested_style_block(StyleCssParseContext *context,
             sheet->current_layer = previous_layer;
             if (!parsed) return false;
         } else if (header_length != 0 && header[0] != '@') {
-            char expanded[STYLE_SELECTOR_CAPACITY * 8];
-            size_t expanded_length = 0;
-            size_t combinations = 0;
-            bool combination_limit = false;
-            for (size_t parent_at = 0; parent_at < selector_length;) {
-                size_t parent_end = css_selector_item_end(
-                    selectors, selector_length, parent_at);
-                for (size_t child_at = 0; child_at < header_length;) {
-                    size_t child_end = css_selector_item_end(
-                        header, header_length, child_at);
-                    char one[STYLE_SELECTOR_CAPACITY];
-                    if (++combinations > 32) {
-                        STYLE_DIAGNOSTIC_COUNT(sheet, diagnostic_selector_drops);
-                        combination_limit = true;
-                        break;
-                    }
-                    if (!nested_selector_expand_one(
-                               selectors + parent_at, parent_end - parent_at,
-                               header + child_at, child_end - child_at, one)) {
-                        return false;
-                    }
-                    if (!scope_limit_apply(context, one)) {
-                        child_at = child_end + (child_end < header_length);
-                        continue;
-                    }
-                    size_t one_length = strlen(one);
-                    if (expanded_length + one_length
-                            + (expanded_length != 0) + 1
-                        > sizeof(expanded)) {
-                        /* Flush a bounded selector batch instead of making
-                           a long but otherwise valid cartesian expansion
-                           invalidate the complete stylesheet. */
-                        expanded[expanded_length] = '\0';
-                        if (expanded_length == 0
-                            || !parse_nested_style_block(
-                                context, css, delimiter + 1, close, expanded,
-                                expanded_length, depth + 1)) return false;
-                        expanded_length = 0;
-                    }
-                    if (expanded_length != 0) {
-                        expanded[expanded_length++] = ',';
-                    }
-                    memcpy(expanded + expanded_length, one, one_length);
-                    expanded_length += one_length;
-                    child_at = child_end + (child_end < header_length);
-                }
-                if (combination_limit) break;
-                parent_at = parent_end + (parent_end < selector_length);
-            }
-            expanded[expanded_length] = '\0';
-            if (expanded_length != 0 && !parse_nested_style_block(
-                    context, css, delimiter + 1, close, expanded,
-                    expanded_length, depth + 1)) return false;
+            if (!parse_nested_style_rule(
+                    context, css, delimiter + 1, close, selectors,
+                    selector_length, header, header_length, depth + 1))
+                return false;
         }
         declaration_start = item_start = close + 1;
     }
@@ -2990,8 +3389,7 @@ static bool parse_css_range_nested(StyleCssParseContext *context,
                                    unsigned depth, bool font_faces_allowed)
 {
     Stylesheet *sheet = context == NULL ? NULL : context->sheet;
-    if (sheet == NULL || depth > 16) return true;
-    bool parse_style_rules = depth <= 8;
+    if (sheet == NULL || depth > STYLE_BLOCK_DEPTH) return true;
     if (begin == 0) {
         size_t start = skip_css_space_and_comments(css, length, 0);
         size_t end = length;
@@ -3018,7 +3416,7 @@ static bool parse_css_range_nested(StyleCssParseContext *context,
             && !tilefinch_platform_cooperate(
                 "stylesheet-parse", at)) return false;
         if (context->slice_deadline_us != 0 && !resume_item
-            && context->slice_items != 0 && parse_style_rules
+            && context->slice_items != 0 && depth < STYLE_CSS_RESUME_DEPTH
             && context->unsplittable_depth == 0
             && tilefinch_platform_monotonic_time_us()
                    >= context->slice_deadline_us) {
@@ -3030,19 +3428,33 @@ static bool parse_css_range_nested(StyleCssParseContext *context,
         if (!resume_item) context->slice_items++;
         at = skip_css_space_and_comments(css, length, at);
         if (at >= length) break;
+        if (depth == 0 && length - at >= 4u
+            && (memcmp(css + at, "<!--", 4) == 0
+                || memcmp(css + at, "-->", 3) == 0)) {
+            at += css[at] == '<' ? 4u : 3u;
+            continue;
+        }
         size_t prelude = at;
         size_t brace = css_block_delimiter(css, at, length, true);
+        /* A semicolon ends an at-rule. Outside @scope, which reads its block
+           as a style rule does, it spoils any other prelude it is in, and
+           the rule goes with its block. */
+        while (brace < length && css[brace] == ';' && css[prelude] != '@'
+               && context->scope_start == NULL)
+            brace = css_block_delimiter(css, brace + 1u, length, true);
         /* An unterminated comment ending the input steps past length. */
         if (brace >= length) break;
         if (css[brace] == ';') {
             const char *statement = css + prelude;
             size_t statement_length = brace - prelude;
             trim(&statement, &statement_length);
+            if (statement_length != 0 && statement[0] == '@'
+                && !css_prelude_prepare(sheet, &statement, &statement_length,
+                                        false)) return false;
             const char *layer_list = NULL;
             size_t layer_list_length = 0;
-            if (parse_style_rules
-                && css_header_rule(statement, statement_length, "@layer",
-                                &layer_list, &layer_list_length)) {
+            if (css_header_rule(statement, statement_length, "@layer",
+                            &layer_list, &layer_list_length)) {
                 style_parsed_ir_builder_disqualify(context);
                 register_layer_list(
                     sheet, layer_list, layer_list_length);
@@ -3061,16 +3473,16 @@ static bool parse_css_range_nested(StyleCssParseContext *context,
         const char *header = css + prelude;
         size_t header_length = brace - prelude;
         trim(&header, &header_length);
+        if (!css_prelude_prepare(sheet, &header, &header_length,
+                                 context->scope_start != NULL)) return false;
         const char *condition = NULL;
         size_t condition_length = 0;
         if (header_length != 0 && header[0] != '@') {
-            if (parse_style_rules
-                && !(context->scope_start != NULL
-                     ? parse_scoped_style_block : parse_nested_style_block)(
-                        context, css, brace + 1, close, header,
-                        header_length, depth + 1)) return false;
-        } else if (parse_style_rules
-                   && css_header_rule(header, header_length, "@scope",
+            if (!(context->scope_start != NULL
+                  ? parse_scoped_style_block : parse_nested_style_block)(
+                    context, css, brace + 1, close, header,
+                    header_length, depth + 1)) return false;
+        } else if (css_header_rule(header, header_length, "@scope",
                                       &condition, &condition_length)) {
             if (!parse_scope_block(context, css, brace + 1, close, condition,
                                    condition_length, depth + 1)) return false;
@@ -3086,24 +3498,27 @@ static bool parse_css_range_nested(StyleCssParseContext *context,
                     sheet->resolve_scratch
                         ->current_image_source_referrer_policy);
             }
-        } else if (parse_style_rules
-                   && css_header_rule(header, header_length, "@property",
+        } else if (css_header_rule(header, header_length, "@property",
                                       &condition, &condition_length)) {
             /* Registrations are not replayed from a parsed IR. */
             style_parsed_ir_builder_disqualify(context);
             if (!stylesheet_register_property(
                     sheet, condition, condition_length, css + brace + 1,
                     close - brace - 1)) return false;
-        } else if (parse_style_rules
-                   && css_header_rule(header, header_length, "@position-try",
+        } else if (css_header_rule(header, header_length, "@position-try",
                                       &condition, &condition_length)) {
             style_parsed_ir_builder_disqualify(context);
             if (!stylesheet_register_position_try(
                     sheet, condition, condition_length, css + brace + 1,
                     close - brace - 1)) return false;
-        } else if (parse_style_rules
-                   && css_header_is_keyframes(header, header_length)) {
-            if (!parse_keyframes_block(context, header, header_length,
+        } else if (css_header_rule(header, header_length, "@counter-style",
+                                   &condition, &condition_length)) {
+            style_parsed_ir_builder_disqualify(context);
+            register_counter_style(sheet, condition, condition_length,
+                                   css + brace + 1, close - brace - 1);
+        } else if (css_header_is_keyframes(header, header_length,
+                                           &condition, &condition_length)) {
+            if (!parse_keyframes_block(context, condition, condition_length,
                     css + brace + 1, close - brace - 1)) return false;
         } else if (css_header_rule(header, header_length, "@media",
                             &condition, &condition_length)) {
@@ -3120,7 +3535,7 @@ static bool parse_css_range_nested(StyleCssParseContext *context,
                                    &condition, &condition_length)) {
             bool supported = supports_matches(
                 sheet, condition, condition_length);
-            if (parse_style_rules && !supported) {
+            if (!supported) {
                 STYLE_DIAGNOSTIC_COUNT(sheet, diagnostic_supports_false_queries);
             }
             if (supported
@@ -3134,11 +3549,6 @@ static bool parse_css_range_nested(StyleCssParseContext *context,
             }
         } else if (css_header_rule(header, header_length, "@container",
                                    &condition, &condition_length)) {
-            if (!parse_style_rules) {
-                style_parsed_ir_builder_disqualify(context);
-                at = close < length ? close + 1 : length;
-                continue;
-            }
             uint8_t previous_query = sheet->current_container_query;
             uint8_t query = 0;
             if (!style_register_container_query(
@@ -3164,13 +3574,6 @@ static bool parse_css_range_nested(StyleCssParseContext *context,
         } else if (css_header_rule(header, header_length, "@layer",
                                    &condition, &condition_length)) {
             style_parsed_ir_builder_disqualify(context);
-            if (!parse_style_rules) {
-                if (!parse_css_range_nested(
-                        context, css, brace + 1, close, depth + 1,
-                        font_faces_allowed)) return false;
-                at = close < length ? close + 1 : length;
-                continue;
-            }
             unsigned previous_layer = sheet->current_layer;
             sheet->current_layer = register_layer(
                 sheet, condition, condition_length);
@@ -3524,9 +3927,9 @@ bool stylesheet_parse_ir_body(StyleCssParseContext *parse,
         }
         if (skipped != 0) continue;
         if (operation.kind == STYLE_PARSED_IR_KEYFRAMES) {
-            stylesheet_note_motion_source(sheet, selectors,
+            parsed = stylesheet_add_keyframes(sheet, selectors,
                 operation.selector_length, declarations,
-                operation.declaration_length, true);
+                operation.declaration_length);
             continue;
         }
         parsed = selector_list_to_rules(

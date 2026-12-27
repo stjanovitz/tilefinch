@@ -105,11 +105,12 @@ static bool private_snapshot_page(BrowserEngine *engine, NavigationSession *navi
             const char *value = document_control_value(control->node, &length);
             if (value == NULL)
                 value = document_attribute(control->node, "value", &length);
-            if (!redact && command->type == DRAW_TEXT && command->text != NULL)
-                redact = private_snapshot_contains(command->text,
-                    command->text_length, value, length)
+            const DrawCommand *drawn = layout_drawn_command(&visual, command);
+            if (!redact && drawn->type == DRAW_TEXT && drawn->text != NULL)
+                redact = private_snapshot_contains(drawn->text,
+                    drawn->text_length, value, length)
                     || private_snapshot_contains(value, length,
-                        command->text, command->text_length);
+                        drawn->text, drawn->text_length);
         }
         if (redact) {
             /* Changing type also excludes retained bidi glyphs and shadows. */
@@ -398,7 +399,8 @@ static bool private_snapshot_page(BrowserEngine *engine, NavigationSession *navi
     }
     size_t text_bytes = 0;
     for (size_t i = 0; i < visual.count && ok && text_bytes < MAX_TEXT; i++) {
-        const DrawCommand *command = &visual.commands[i];
+        const DrawCommand *command = layout_drawn_command(
+            &visual, &visual.commands[i]);
         if (command->type != DRAW_TEXT || command->text == NULL) continue;
         size_t length = command->text_length;
         if (length > MAX_TEXT - text_bytes) length = MAX_TEXT - text_bytes;

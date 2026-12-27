@@ -1550,26 +1550,72 @@ static bool reader_extract_prefixed_anchor_attribute(
     return true;
 }
 
+static bool reader_static_href(const char *href, size_t length, bool has_base)
+{
+    if (href == NULL) return false;
+    while (length != 0u && isspace((unsigned char) *href)) {
+        href++;
+        length--;
+    }
+    while (length != 0u && isspace((unsigned char) href[length - 1u]))
+        length--;
+    /* An empty href or bare hash commonly needs a script. A base URL can
+       give either a real destination. */
+    if (!has_base && (length == 0u || (length == 1u && href[0] == '#')))
+        return false;
+    return length < sizeof("javascript:") - 1u
+        || strncasecmp(href, "javascript:", sizeof("javascript:") - 1u) != 0;
+}
+
+bool reader_layout_has_static_content(const LayoutDocument *layout)
+{
+    /* Probe only on recovery, without allocating another tree. Hit regions
+       survive opacity:0, so also look for paint at a content link. Bound
+       the candidate set instead of rescanning the commands per link. */
+    const LinkRegion *links[4];
+    size_t count = 0;
+    for (size_t i = 0; i < layout->link_count && count < 4u; i++) {
+        const LinkRegion *link = &layout->links[i];
+        if (link->node && !link->pointer_transparent && !link->stretched
+            && link->width > 0 && link->height > 0
+            && reader_static_href(link->url, link->url_length, false)
+            && reader_basic_outside_chrome(link->node))
+            links[count++] = link;
+    }
+    if (!count) return false;
+    uint32_t bytes = 0;
+    bool painted_link = false;
+    for (size_t i = 0; i < layout->count; i++) {
+        const DrawCommand *c = &layout->commands[i];
+        if (c->opacity_scale == 0 || c->width <= 0 || c->height <= 0
+            || c->x >= layout->viewport.css_width || c->y >= layout->height
+            || (int64_t)c->x + c->width <= 0 || (int64_t)c->y + c->height <= 0)
+            continue;
+        if (c->type == DRAW_TEXT && !draw_command_is_text_shadow(c)) {
+            if (bytes < 64u)
+                bytes = reader_add_u32(bytes, reader_visible_text_bytes(
+                    c->text, c->text_length));
+        } else if (c->type != DRAW_IMAGE || !c->image) continue;
+        for (size_t j = 0; !painted_link && j < count; j++) {
+            const LinkRegion *link = links[j];
+            painted_link = c->x < (int64_t)link->x + link->width
+                && c->y < (int64_t)link->y + link->height
+                && link->x < (int64_t)c->x + c->width
+                && link->y < (int64_t)c->y + c->height;
+        }
+        if (bytes >= 64u && painted_link) return true;
+    }
+    return false;
+}
+
 static bool reader_extract_href(ReaderExtractBuffer *output,
                                 lxb_dom_node_t *node)
 {
     if (output->basic_mode) {
         size_t length = 0;
         const char *href = document_attribute(node, "href", &length);
-        if (href == NULL) return true;
-        while (length != 0u && isspace((unsigned char) *href)) {
-            href++;
-            length--;
-        }
-        while (length != 0u && isspace((unsigned char) href[length - 1u]))
-            length--;
-        /* An empty href or a bare hash is commonly a script-only action.
-           Keep the label/children, not a selectable trip to the same page.
-           Named fragments and genuine link destinations remain intact. */
-        if ((output->document->base_href_snapshot == NULL
-             && (length == 0u || (length == 1u && href[0] == '#')))
-            || (length >= sizeof("javascript:") - 1u
-                && strncasecmp(href, "javascript:", sizeof("javascript:") - 1u) == 0))
+        if (!reader_static_href(href, length,
+                                output->document->base_href_snapshot != NULL))
             return true;
     }
     /* Keep the authored URL in history. While an extracted presentation is

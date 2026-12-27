@@ -16,7 +16,6 @@
 #include <string.h>
 
 /* A `[slot="…"]` test; a rule for a longer slot name is dropped. */
-#define STYLE_SHADOW_SLOT_TEST_CAPACITY 96u
 
 /* The adopted sources of the nearest shadow tree. An outer adopting root
    does not style descendants inside a nested tree, even if that tree has
@@ -143,8 +142,11 @@ uint64_t style_adopted_cascade_order_in(const Stylesheet *sheet,
 typedef enum {
     STYLE_SHADOW_RULE_INSIDE,
     STYLE_SHADOW_RULE_HOST,
-    STYLE_SHADOW_RULE_SLOTTED
+    STYLE_SHADOW_RULE_SLOTTED,
+    STYLE_SHADOW_RULE_PART
 } StyleShadowRuleKind;
+
+static const char style_part_word[] = ":-tf-part(";
 
 /* Where a shadow-confined selector's subject lives, read from its text as
    style_shadow_selector_rewrite left it: a rightmost compound beginning
@@ -181,7 +183,16 @@ static StyleShadowRuleKind style_shadow_rule_kind(const char *selector,
         && rightmost == 8) {
         return STYLE_SHADOW_RULE_SLOTTED;
     }
+    if (length - rightmost >= sizeof(style_part_word)
+        && memcmp(selector + rightmost, style_part_word,
+                  sizeof(style_part_word) - 1u) == 0)
+        return STYLE_SHADOW_RULE_PART;
     return STYLE_SHADOW_RULE_INSIDE;
+}
+
+bool style_selector_is_part(const char *selector, size_t length)
+{
+    return style_shadow_rule_kind(selector, length) == STYLE_SHADOW_RULE_PART;
 }
 
 unsigned style_rule_shadow_context(const Stylesheet *sheet,
@@ -189,15 +200,124 @@ unsigned style_rule_shadow_context(const Stylesheet *sheet,
 {
     if (sheet == NULL || selector == NULL
         || (sheet->scopes.shadow_scope_count == 0
-            && sheet->scopes.adopted_source_count == 0)) return 0;
+            && sheet->scopes.adopted_source_count == 0)) return 1u;
     /* Unscoped sources drop :host and ::slotted() selectors
        (style_shadow_selector_rewrite), so a matched rule of either kind
        came from a shadow tree around the subject. */
     switch (style_shadow_rule_kind(selector, length)) {
-    case STYLE_SHADOW_RULE_HOST: return 2u;
-    case STYLE_SHADOW_RULE_SLOTTED: return 1u;
-    default: return 0;
+    case STYLE_SHADOW_RULE_HOST: return 3u;
+    case STYLE_SHADOW_RULE_SLOTTED: return 2u;
+    case STYLE_SHADOW_RULE_PART: return 0;
+    default: return 1u;
     }
+}
+
+bool style_node_is_part(const Stylesheet *sheet, const lxb_dom_node_t *node)
+{
+    size_t length = 0;
+    return sheet->scopes.part_rules && node->type == LXB_DOM_NODE_TYPE_ELEMENT
+        && document_attribute((lxb_dom_node_t *) node, "part", &length) != NULL;
+}
+
+/* Shadow trees a part is handed out through, one `exportparts` each. */
+#define STYLE_PART_TREE_LIMIT 8u
+/* Entries of all of them one rule looks at for an element. */
+#define STYLE_PART_ENTRY_LIMIT 256u
+
+static size_t style_part_token(const char *text, size_t length, size_t *at)
+{
+    while (*at < length && isspace((unsigned char) text[*at])) (*at)++;
+    size_t begin = *at;
+    while (*at < length && !isspace((unsigned char) text[*at])
+           && text[*at] != ',' && text[*at] != ':') (*at)++;
+    return *at - begin;
+}
+
+/* Whether `node` has the part `name` for the tree around hosts[level].
+   `entries` bounds the work: a name can be handed out several times on each
+   level. */
+static bool style_part_named(lxb_dom_node_t *node,
+                             lxb_dom_node_t *const *hosts, size_t level,
+                             const char *name, size_t length,
+                             unsigned *entries)
+{
+    size_t value_length = 0;
+    if (level == 0) {
+        const char *part = document_attribute(node, "part", &value_length);
+        return part != NULL
+            && class_contains_length(part, value_length, name, length);
+    }
+    const char *exported = document_attribute(hosts[level - 1u],
+                                              "exportparts", &value_length);
+    for (size_t at = 0; exported != NULL && at < value_length
+             && *entries != 0; at++) {
+        (*entries)--;
+        size_t inner_length = style_part_token(exported, value_length, &at);
+        const char *inner = exported + at - inner_length;
+        const char *outer = inner;
+        size_t outer_length = inner_length;
+        while (at < value_length && isspace((unsigned char) exported[at])) at++;
+        if (at < value_length && exported[at] == ':') {
+            at++;
+            outer_length = style_part_token(exported, value_length, &at);
+            outer = exported + at - outer_length;
+        }
+        while (at < value_length && exported[at] != ',') at++;
+        if (inner_length != 0 && outer_length == length
+            && memcmp(outer, name, length) == 0
+            && style_part_named(node, hosts, level - 1u, inner, inner_length,
+                                entries))
+            return true;
+    }
+    return false;
+}
+
+/* Whether the rule `P :-tf-part(a b)[part]` of cascade order `order` may
+   style `node`: some host around it lies in the rule's tree, matches P,
+   and hands the node out under every name. */
+static bool style_part_rule_admits(const Stylesheet *sheet, unsigned order,
+                                   const char *selector, size_t length,
+                                   const lxb_dom_node_t *subject)
+{
+    lxb_dom_node_t *node = (lxb_dom_node_t *) subject;
+    size_t split = 0;
+    char combinator = 0;
+    if (!style_selector_last_combinator(selector, length, &split, &combinator))
+        return false;
+    size_t names = split;
+    while (names < length && selector[names] != ':') names++;
+    names += sizeof(style_part_word) - 1u;
+    if (names > length) return false;
+    size_t names_end = names;
+    while (names_end < length && selector[names_end] != ')') names_end++;
+    lxb_dom_node_t *hosts[STYLE_PART_TREE_LIMIT];
+    unsigned entries = STYLE_PART_ENTRY_LIMIT;
+    const lxb_dom_node_t *carrier = document_shadow_carrier_containing(node);
+    bool own = style_shadow_rule_kind(selector, split)
+        == STYLE_SHADOW_RULE_HOST;
+    for (size_t level = 0; level < STYLE_PART_TREE_LIMIT && carrier != NULL;
+         level++) {
+        lxb_dom_node_t *host = carrier->parent;
+        if (host == NULL) return false;
+        hosts[level] = host;
+        const lxb_dom_node_t *around =
+            document_shadow_carrier_containing(host);
+        /* :host::part() is about the tree the rule is in. */
+        if (style_rule_in_tree(sheet, order, own ? carrier : around)
+            && style_selector_matches_profiled(sheet, host, selector, split)) {
+            bool all = true;
+            for (size_t at = names; all && at < names_end;) {
+                size_t name = style_part_token(selector, names_end, &at);
+                if (name == 0) break;
+                all = style_part_named(node, hosts, level,
+                                       selector + at - name, name, &entries);
+            }
+            if (all) return true;
+        }
+        if (own) return false;
+        carrier = around;
+    }
+    return false;
 }
 
 static const StyleShadowScope *style_shadow_scope_for_order(
@@ -212,6 +332,16 @@ static const StyleShadowScope *style_shadow_scope_for_order(
         else return scope;
     }
     return NULL;
+}
+
+bool style_rule_in_tree(const Stylesheet *sheet, unsigned order,
+                        const lxb_dom_node_t *carrier)
+{
+    uint64_t bit = style_adopted_source_bit(sheet, order);
+    if (bit != 0)
+        return ((carrier == NULL ? sheet->scopes.adopted_document_mask
+                 : style_node_adopted_scope(sheet, carrier)) & bit) != 0;
+    return style_shadow_scope_carrier(sheet, order) == carrier;
 }
 
 const lxb_dom_node_t *style_shadow_scope_carrier(const Stylesheet *sheet,
@@ -313,6 +443,9 @@ bool style_document_rule_admits(const Stylesheet *sheet, unsigned order,
             selector != NULL && memchr(selector, ':', selector_length) != NULL
             ? style_shadow_rule_kind(selector, selector_length)
             : STYLE_SHADOW_RULE_INSIDE;
+        if (kind == STYLE_SHADOW_RULE_PART)
+            return style_part_rule_admits(sheet, order, selector,
+                                          selector_length, node);
         if (kind == STYLE_SHADOW_RULE_INSIDE) {
             return !inside
                 || (style_subject_adopted_scope(sheet, subject, node) & bit)
@@ -322,8 +455,13 @@ bool style_document_rule_admits(const Stylesheet *sheet, unsigned order,
         return style_adopted_shadow_boundary_admits(sheet, bit, kind, node);
     }
     if (!inside) return true;
-    return sheet->scopes.shadow_scope_count != 0
-        && style_shadow_scope_for_order(sheet, order) != NULL;
+    if (sheet->scopes.shadow_scope_count != 0
+        && style_shadow_scope_for_order(sheet, order) != NULL) return true;
+    return selector != NULL
+        && style_node_is_part(sheet, node)
+        && style_selector_is_part(selector, selector_length)
+        && style_part_rule_admits(sheet, order, selector, selector_length,
+                                  node);
 }
 
 bool style_shadow_scope_admits(const Stylesheet *sheet, unsigned order,
@@ -344,6 +482,9 @@ bool style_shadow_scope_admits(const Stylesheet *sheet, unsigned order,
     if (bit == 0 && scope == NULL) return true;
     StyleShadowRuleKind kind = style_shadow_rule_kind(
         selector, selector_length);
+    if (kind == STYLE_SHADOW_RULE_PART)
+        return style_part_rule_admits(sheet, order, selector, selector_length,
+                                      node);
     if (kind == STYLE_SHADOW_RULE_INSIDE) {
         if (bit != 0) {
             return (style_subject_adopted_scope(sheet, subject, node) & bit)
@@ -407,7 +548,12 @@ static bool style_shadow_selector_mentions(const char *selector,
                                            size_t length, const char *word)
 {
     size_t word_length = strlen(word);
-    for (size_t i = 0; i + word_length <= length; i++) {
+    if (length < word_length) return false;
+    size_t starts = length - word_length + 1u;
+    for (size_t i = 0; i < starts; i++) {
+        const char *next = memchr(selector + i, word[0], starts - i);
+        if (next == NULL) return false;
+        i = (size_t) (next - selector);
         if (memcmp(selector + i, word, word_length) == 0
             && (i + word_length == length
                 || !(isalnum((unsigned char) selector[i + word_length])
@@ -438,89 +584,126 @@ static size_t style_shadow_group_end(const char *text, size_t length,
     return length + 1;
 }
 
-/* What the slot part of `P::slotted(X)` asks of the assigned child: a slot
-   named N holds the children with slot="N", and slot:not([name]) those with
-   none. Written as a test on the child, or "" when P does not say. P's other
-   conditions (a class of the slot, what it is inside) are not checked. */
-static bool style_shadow_slot_test(const char *slot, size_t length,
-                                   char *output, size_t capacity)
+/* Copies a selector with `:host(X)` as `:host:is(X)`, the host when it
+   matches X, and `:host-context(X)` as `:host:is(X,X *)`, the host when it
+   or an ancestor does. False when it does not fit. */
+static bool style_shadow_host_rewrite(const char *text, size_t length,
+                                      char *output, size_t capacity,
+                                      size_t *used, bool *rewritten)
 {
-    static const char unnamed[] = ":not([name])";
-    output[0] = '\0';
-    size_t start = length;
-    while (start != 0 && !isspace((unsigned char) slot[start - 1u])
-           && slot[start - 1u] != '>') start--;
-    slot += start;
-    length -= start;
-    size_t unnamed_length = sizeof(unnamed) - 1u;
-    int written = 0;
-    for (size_t at = 0; at < length; at++) {
-        if (length - at >= unnamed_length
-            && memcmp(slot + at, unnamed, unnamed_length) == 0) {
-            written = snprintf(output, capacity, ":not([slot])");
-            break;
+    for (size_t i = 0; i < length;) {
+        size_t open = i + 5u;
+        if (length - i >= 14u && memcmp(text + i, ":host-context(", 14) == 0)
+            open = i + 13u;
+        if (open < length && text[open] == '('
+            && memcmp(text + i, ":host", 5) == 0) {
+            size_t end = style_shadow_group_end(text, length, open);
+            if (end > length) return false;
+            int inner = (int) (end - open - 2u);
+            const char *argument = text + open + 1u;
+            int written = open == i + 5u
+                ? snprintf(output + *used, capacity - *used,
+                           ":host:is(%.*s)", inner, argument)
+                : snprintf(output + *used, capacity - *used,
+                           ":host:is(%.*s,%.*s *)", inner, argument, inner,
+                           argument);
+            if (written < 0 || (size_t) written >= capacity - *used)
+                return false;
+            *used += (size_t) written;
+            i = end;
+            *rewritten = true;
+            continue;
         }
-        if (slot[at] == ':') break;
-        if (length - at < 7 || memcmp(slot + at, "[name=", 6) != 0) continue;
-        const char *close = memchr(slot + at, ']', length - at);
-        if (close == NULL) return false;
-        written = snprintf(output, capacity, "[slot=%.*s",
-                           (int) (close - slot - at - 5), slot + at + 6);
-        break;
+        if (*used + 1u >= capacity) return false;
+        output[(*used)++] = text[i++];
     }
-    return written >= 0 && (size_t) written < capacity;
+    output[*used] = '\0';
+    return true;
 }
 
-bool style_shadow_selector_rewrite(const Stylesheet *sheet,
+/* `P::part(a b)Q` as `P :-tf-part(a b)[part]Q`. */
+static bool style_shadow_part_rewrite(Stylesheet *sheet, const char *selector,
+                                      size_t length, size_t at,
+                                      char *output, size_t capacity,
+                                      bool *rewritten)
+{
+    size_t end = style_shadow_group_end(selector, length, at + 6u), used = 0;
+    if (sheet == NULL || end > length
+        || !style_shadow_host_rewrite(selector, at, output, capacity, &used,
+                                      rewritten)) return false;
+    char last = used == 0 ? ' ' : output[used - 1u];
+    int written = snprintf(
+        output + used, capacity - used, "%s %s%.*s[part]%.*s",
+        isspace((unsigned char) last) || last == '>' || last == '+'
+            || last == '~' ? "*" : "", style_part_word,
+        (int) (end - at - 7u), selector + at + 7u,
+        (int) (length - end), selector + end);
+    if (written < 0 || (size_t) written >= capacity - used) return false;
+    sheet->scopes.part_rules = true;
+    *rewritten = true;
+    return true;
+}
+
+/* The top-level `::part(` of a selector, or its length. */
+static size_t style_shadow_part_at(const char *selector, size_t length)
+{
+    for (size_t at = 0; at + 7u < length; at++) {
+        if (selector[at] == '\\') at++;
+        else if (selector[at] == '[') {
+            while (at < length && selector[at] != ']') at++;
+        } else if (selector[at] == ':'
+                   && memcmp(selector + at, "::part(", 7) == 0) return at;
+    }
+    return length;
+}
+
+bool style_shadow_selector_rewrite(Stylesheet *sheet,
                                    const char *selector, size_t length,
                                    char *output, size_t capacity,
                                    bool *rewritten)
 {
     *rewritten = false;
-    bool host = style_shadow_selector_mentions(selector, length, ":host");
+    if (memchr(selector, ':', length) == NULL) return true;
+    bool host = style_shadow_selector_mentions(selector, length, ":host")
+        || style_shadow_selector_mentions(selector, length, ":host-context");
     bool slotted = style_shadow_selector_mentions(selector, length,
                                                   "::slotted");
-    if (!host && !slotted) return true;
-    if (sheet == NULL || !sheet->parsing_scoped_source) return false;
+    size_t part = style_shadow_part_at(selector, length);
+    if (!host && !slotted && part == length) return true;
+    if (sheet == NULL || ((host || slotted) && !sheet->parsing_scoped_source))
+        return false;
+    if (part < length)
+        return style_shadow_part_rewrite(sheet, selector, length, part, output,
+                                         capacity, rewritten);
     size_t used = 0;
-    const char *text = selector;
-    size_t text_length = length;
-    if (slotted) {
-        /* `P::slotted(X)`: the assigned light child matching X, of the
-           slot P names. */
-        size_t at = 0;
-        while (at + 10 <= length && memcmp(selector + at, "::slotted(", 10))
-            at++;
-        size_t end = style_shadow_group_end(selector, length, at + 9);
-        if (at + 10 > length || end != length) return false;
-        char slot[STYLE_SHADOW_SLOT_TEST_CAPACITY];
-        if (!style_shadow_slot_test(selector, at, slot, sizeof(slot)))
-            return false;
-        int written = snprintf(output, capacity, ":host > :is(%.*s)%s",
-                               (int) (end - at - 11), selector + at + 10,
-                               slot);
-        if (written < 0 || (size_t) written >= capacity) return false;
-        *rewritten = true;
-        return true;
-    }
-    /* `:host(X)` is the host when it matches X. */
-    for (size_t i = 0; i < text_length;) {
-        if (i + 6 <= text_length && memcmp(text + i, ":host(", 6) == 0) {
-            size_t end = style_shadow_group_end(text, text_length, i + 5);
-            if (end > text_length) return false;
-            int written = snprintf(output + used, capacity - used,
-                                   ":host:is(%.*s)", (int) (end - i - 7),
-                                   text + i + 6);
-            if (written < 0 || (size_t) written >= capacity - used)
-                return false;
-            used += (size_t) written;
-            i = end;
-            *rewritten = true;
-            continue;
-        }
-        if (used + 1 >= capacity) return false;
-        output[used++] = text[i++];
-    }
+    if (!slotted)
+        return style_shadow_host_rewrite(selector, length, output, capacity,
+                                         &used, rewritten);
+    /* `P::slotted(X)`: the assigned light child matching X, of a slot
+       matching P. */
+    size_t at = 0;
+    while (at + 10 <= length && memcmp(selector + at, "::slotted(", 10))
+        at++;
+    size_t end = style_shadow_group_end(selector, length, at + 9);
+    if (at + 10 > length || end != length) return false;
+    int written = snprintf(output, capacity, ":host > :is(%.*s)",
+                           (int) (end - at - 11), selector + at + 10);
+    if (written < 0 || (size_t) written >= capacity) return false;
+    *rewritten = true;
+    if (at == 0 || span_equal(selector, at, "slot")
+        || span_equal(selector, at, "*")) return true;
+    used = (size_t) written;
+    written = snprintf(output + used, capacity - used, ":-tf-slot(");
+    if (written < 0 || (size_t) written >= capacity - used) return false;
+    used += (size_t) written;
+    if (!style_shadow_host_rewrite(selector, at, output, capacity, &used,
+                                   rewritten)
+        || used + 2u >= capacity) return false;
+    /* `:host ::slotted(X)`: any slot after the combinator. */
+    char last = selector[at - 1];
+    if (isspace((unsigned char) last) || last == '>' || last == '+'
+        || last == '~') output[used++] = '*';
+    output[used++] = ')';
     output[used] = '\0';
     return true;
 }
@@ -863,6 +1046,65 @@ bool stylesheet_set_adopted_scopes(Stylesheet *sheet,
 {
     return stylesheet_set_appended_adopted_scopes(sheet, document, NULL, 0,
         changed, capacity, changed_count, global);
+}
+
+static bool retiring_node(Stylesheet *sheet, const lxb_dom_node_t *node,
+                          const lxb_dom_node_t *root)
+{
+    for (size_t depth = 0; node; node = node->parent) {
+        if (node == root) return true;
+        if (++depth > 4096) {
+            sheet->style_sources_bounded_out = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The stylesheet's recorded sources are compared by address during style
+   append; one that is freed could be mistaken for a later element at its
+   address. A plain <style> leaves a NULL in its place, by which the next
+   append takes its rules out (navigation_append_style_sources_in_place);
+   for any other the sheet stops vouching for every source. Until the next
+   rebuild its adopted rules apply by document scope alone, and the next
+   relayout rebuilds (navigation_relayout_body). */
+void stylesheet_retire_subtree(Stylesheet *sheet, const lxb_dom_node_t *root)
+{
+    if (!root || (!root->first_child && root->type != LXB_DOM_NODE_TYPE_ELEMENT))
+        return;
+    for (size_t i = 0; i < sheet->style_source_count; i++) {
+        const lxb_dom_node_t *source = sheet->style_source_nodes[i];
+        if (!retiring_node(sheet, source, root)) continue;
+        if (!stylesheet_style_source_removable(sheet, source))
+            sheet->style_sources_bounded_out = true;
+        sheet->style_source_nodes[i] = NULL;
+    }
+    /* A constructed sheet can outlive one of its adopting hosts. Compact
+       the sorted root list without disturbing the other adopters. */
+    size_t kept = 0;
+    for (size_t i = 0; i < sheet->scopes.adopted_scope_root_count; i++) {
+        StyleAdoptedScopeRoot *roots = sheet->scopes.adopted_scope_roots;
+        if (retiring_node(sheet, roots[i].root, root)) continue;
+        if (kept != i) roots[kept] = roots[i];
+        kept++;
+    }
+    sheet->scopes.adopted_scope_root_count = (uint16_t) kept;
+    /* NULL means light DOM. Keep orphaned rule ranges confined to an
+       identity that no live tree can match, and drop both indexes that
+       number their groups by the old carrier addresses. */
+    static const lxb_dom_node_t retired;
+    bool changed = false;
+    for (size_t i = 0; i < sheet->scopes.shadow_scope_count; i++) {
+        StyleShadowScope *scope = &sheet->scopes.shadow_scopes[i];
+        if (retiring_node(sheet, scope->carrier, root)) {
+            scope->carrier = &retired;
+            changed = true;
+        }
+    }
+    if (changed) {
+        stylesheet_drop_rule_index(sheet);
+        stylesheet_drop_custom_rule_index(sheet);
+    }
 }
 
 void style_scopes_release(Stylesheet *sheet)

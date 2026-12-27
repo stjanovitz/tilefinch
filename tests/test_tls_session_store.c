@@ -80,6 +80,18 @@ static int test_round_trip(void)
     CHECK(tls_session_store_save(store, g_path, PIN, 1000) == 0);
     tls_session_store_free(store);
 
+    /* Pin the v1 header, including the checksum of this exact payload. */
+    static const unsigned char header[] = {
+        'T', 'F', 'T', 'L', 'S', 'S', 1, 0, 1, 0, 0, 0, 32, 0, 0, 0,
+        0, 6, 6, 3, 1, 0, 0, 0, 53, 0, 0, 0, 0xd6, 0xd0, 0x03, 0xfd
+    };
+    unsigned char saved[sizeof(header)];
+    FILE *file = fopen(g_path, "rb");
+    CHECK(file != NULL);
+    size_t count = fread(saved, 1, sizeof(saved), file);
+    CHECK(fclose(file) == 0 && count == sizeof(saved)
+          && memcmp(saved, header, sizeof(saved)) == 0);
+
     TlsSessionStore *loaded = tls_session_store_load_in(
         &storage, g_path, PIN, 1000);
     CHECK(loaded != NULL && (void *) loaded == (void *) storage.bytes);

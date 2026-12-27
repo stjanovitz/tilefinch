@@ -12,13 +12,38 @@
 #include "tilefinch/style.h"
 #include "tilefinch/viewport.h"
 
+/* Elements whose hidden content still reaches the page outside the box
+   tree: the head (viewport and other metadata), inline SVG (rasterized
+   from its DOM), form option lists, media and picture sources, plugins,
+   and image maps. */
+static inline bool layout_hidden_content_escapes(const lxb_dom_node_t *element)
+{
+    switch (element->local_name) {
+    case LXB_TAG_HEAD: case LXB_TAG_SVG: case LXB_TAG_SELECT:
+    case LXB_TAG_DATALIST: case LXB_TAG_OPTION: case LXB_TAG_OPTGROUP:
+    case LXB_TAG_VIDEO: case LXB_TAG_AUDIO: case LXB_TAG_PICTURE:
+    case LXB_TAG_OBJECT: case LXB_TAG_EMBED: case LXB_TAG_MAP:
+        return true;
+    default:
+        return false;
+    }
+}
+
 #define LAYOUT_SPATIAL_BAND_HEIGHT 128
-#define LAYOUT_GRADIENT_LIMIT 32
+/* A stop against runaway pages; memory decides before it. */
+#define LAYOUT_GRADIENT_LIMIT 4096
+/* Distinct looks of underlines and strikes (LayoutDocument.text_lines), and
+   the spare byte of a text command's color that names the first one. */
+#define LAYOUT_TEXT_LINE_LIMIT 16
+#define LAYOUT_TEXT_LINE_CODE 128u
+#define LAYOUT_GRADIENT_CODE 127u
 /* Distinct `filter` lists of a page (LayoutDocument.color_filters). */
 #define LAYOUT_COLOR_FILTER_LIMIT 15
 #define LAYOUT_VISUAL_PRIORITY_LIMIT 128
-#define LAYOUT_GENERATED_TEXT_LIMIT 4096
-#define LAYOUT_STICKY_RANGE_LIMIT 64u
+/* A stop against runaway pages; memory bounds the text before it. */
+#define LAYOUT_GENERATED_TEXT_LIMIT (1024u * 1024u)
+/* A stop against runaway pages; memory decides before it. */
+#define LAYOUT_STICKY_RANGE_LIMIT 16384u
 /* Table entries summarized by one LayoutRunBounds value. */
 #define LAYOUT_BOUND_RUN 64u
 #define LAYOUT_FIXED_RANGE_LIMIT 64u
@@ -42,6 +67,13 @@
    command in both shows as a ghost. */
 #define LAYOUT_COMMAND_UNTILED \
     (LAYOUT_COMMAND_FIXED | LAYOUT_COMMAND_STICKY)
+/* A command painted over a fixed or sticky layer its stacking context
+   follows: a header above its own drawer. The compositor paints it, and
+   every layer command after it, last and in paint order. */
+#define LAYOUT_COMMAND_RAISED UINT8_C(128)
+/* What the tiles and the per-frame overflow stream leave out. */
+#define LAYOUT_COMMAND_LAYERED \
+    (LAYOUT_COMMAND_UNTILED | LAYOUT_COMMAND_RAISED)
 #define LAYOUT_IMAGE_FIT_STRETCH UINT8_C(0)
 #define LAYOUT_IMAGE_FIT_COVER UINT8_C(1)
 #define LAYOUT_IMAGE_FIT_CONTAIN UINT8_C(2)
@@ -56,6 +88,8 @@
 #define LAYOUT_IMAGE_FIT_SCALE_DOWN UINT8_C(8)
 /* Internal paint encoding: a stretch canvas with the rotated-fill payload. */
 #define LAYOUT_IMAGE_FIT_ROTATED UINT8_C(9)
+/* As DRAW_TURNED. */
+#define LAYOUT_IMAGE_FIT_TURNED UINT8_C(10)
 /* Image commands do not use the text-family bits. One bit identifies an
    empty, fixed-size inline mask's native paint-only publication slot. */
 #define LAYOUT_IMAGE_SLOT_MASK UINT8_C(1)
@@ -63,6 +97,9 @@
    height attributes (layout_ratio_image_slot), which paints in place only
    at exactly that natural size (layout_ratio_image_matches). */
 #define LAYOUT_IMAGE_SLOT_RATIO UINT8_C(2)
+/* A pending single inline background. text borrows the node, while the
+   sprite fields already hold the geometry for a square image. */
+#define LAYOUT_IMAGE_SLOT_BACKGROUND UINT8_C(4)
 #define LAYOUT_STROKE_SOLID UINT8_C(0)
 #define LAYOUT_STROKE_DASHED UINT8_C(1)
 #define LAYOUT_STROKE_DOTTED UINT8_C(2)
@@ -148,31 +185,6 @@
 #define LAYOUT_COMMAND_FILTER_MASK UINT8_C(0xe0)
 #define LAYOUT_FILL_GRADIENT_AS_MASK UINT8_C(1)
 
-static inline int layout_scale_radius_code(
-    int code, int numerator, int denominator)
-{
-    if (denominator <= 0 || numerator <= 0) return 0;
-    if (!style_border_radius_is_packed(code)) {
-        if (code <= 0) return 0;
-        int64_t scaled = (int64_t) code * numerator;
-        scaled = (scaled + denominator - 1) / denominator;
-        return scaled > INT_MAX ? INT_MAX : (int) scaled;
-    }
-    int values[4];
-    bool uniform = true;
-    for (unsigned corner = 0; corner < 4; corner++) {
-        int64_t scaled =
-            (int64_t) style_border_radius_corner(code, corner) * numerator;
-        scaled = (scaled + denominator - 1) / denominator;
-        if (scaled > 127) scaled = 127;
-        values[corner] = (int) scaled;
-        if (corner != 0 && values[corner] != values[0]) uniform = false;
-    }
-    return uniform ? values[0]
-        : style_border_radius_pack(
-              values[0], values[1], values[2], values[3]);
-}
-
 typedef enum {
     DRAW_FILL_RECT,
     DRAW_TEXT,
@@ -185,10 +197,10 @@ typedef enum {
        radius is the shadow rect's corner radius; the rasteriser recovers the
        shadow rect by deflating the command box by scale on every side. */
     DRAW_SHADOW_RECT,
-    /* Solid parallelogram, using existing payload words: text_length and
-       font_size retain local width/height, scale is horizontal Q10 shear,
-       radius is the local top-left Q10 offset inside the painted bounds. */
-    DRAW_SHEARED_FILL,
+    /* Another command seen through a matrix: text_length is its entry in
+       LayoutDocument.turned, the box is what it covers. A picture stays a
+       DRAW_IMAGE, with LAYOUT_IMAGE_FIT_TURNED. */
+    DRAW_TURNED,
     /* Rotated solid: text_length packs local uint16 width/height;
        font_size packs signed Q14 cosine/sine; radius/scale locate its
        original top-left in Q10 relative to the retained bounding box. */
@@ -248,6 +260,30 @@ typedef struct {
 _Static_assert(sizeof(DrawCommand) == 2 * sizeof(void *) + 48,
                "text tracking must not grow the retained command");
 
+/* What a turned command draws. The point (u, v) of `drawn`, whose box starts
+   at the origin, lands at (x + a u + c v, y + b u + d v) from the command's
+   corner, with `matrix` a, b, c, d. */
+typedef struct {
+    DrawCommand drawn;
+    float matrix[4];
+    float x;
+    float y;
+} LayoutTurned;
+
+/* The gradients of a box's mask, from back to front, placed from the corner
+   of a clip region of width by height. */
+typedef struct {
+    DrawCommand fill;
+    /* A STYLE_LAYER_ mode: what it does with the layers below it. */
+    unsigned mode;
+} LayoutMaskLayer;
+
+typedef struct LayoutMask {
+    int width, height;
+    unsigned count;
+    LayoutMaskLayer layer[];
+} LayoutMask;
+
 static inline void draw_command_set_shadow_offset(DrawCommand *command,
                                                   int x, int y)
 {
@@ -292,13 +328,10 @@ static inline void draw_command_set_text_scale(DrawCommand *command, int scale)
    bidi analysis. DrawCommand keeps logical UTF-8 and its stable PSP size;
    these glyphs supply shaped codepoints and exact visual positions to paint,
    hit testing, and find geometry without duplicating ordinary LTR text.
-   Each line's share is bounded by its paragraph's analysis limits
-   (TEXT_BIDI_CODEPOINT_LIMIT glyphs, LAYOUT_BIDI_FLOW_COMMAND_LIMIT
-   commands); these document totals (1 MiB and 192 KiB on the PSP at most,
-   grown under the Budget as right-to-left text is laid out) only stop
-   hostile input, not a long article. */
-#define LAYOUT_BIDI_GLYPH_LIMIT 65536u
-#define LAYOUT_BIDI_COMMAND_LIMIT 16384u
+   They grow under the Budget as right-to-left text is laid out; these
+   document totals only stop runaway input. */
+#define LAYOUT_BIDI_GLYPH_LIMIT 1048576u
+#define LAYOUT_BIDI_COMMAND_LIMIT 262144u
 typedef struct {
     uint32_t codepoint;
     int32_t x_fixed;
@@ -347,12 +380,26 @@ bool layout_bidi_visual_step(
 #define LAYOUT_COMMAND_BACKDROP_BLUR_SHIFT 6
 #define LAYOUT_COMMAND_BACKDROP_BLUR_MASK UINT8_C(0xc0)
 
-enum {
+/* In the order of the keywords in style_mix_blend_mode. */
+typedef enum {
     LAYOUT_MIX_BLEND_NORMAL,
     LAYOUT_MIX_BLEND_MULTIPLY,
     LAYOUT_MIX_BLEND_SCREEN,
-    LAYOUT_MIX_BLEND_DARKEN
-};
+    LAYOUT_MIX_BLEND_DARKEN,
+    LAYOUT_MIX_BLEND_LIGHTEN,
+    LAYOUT_MIX_BLEND_OVERLAY,
+    LAYOUT_MIX_BLEND_HARD_LIGHT,
+    LAYOUT_MIX_BLEND_SOFT_LIGHT,
+    LAYOUT_MIX_BLEND_COLOR_DODGE,
+    LAYOUT_MIX_BLEND_COLOR_BURN,
+    LAYOUT_MIX_BLEND_DIFFERENCE,
+    LAYOUT_MIX_BLEND_EXCLUSION
+} LayoutMixBlendMode;
+/* One channel of a mode other than normal, `over` on an opaque `under`. */
+unsigned layout_mix_blend_channel(unsigned under, unsigned over, unsigned mode);
+/* Distinct blend modes of a page (LayoutDocument.mix_blend_modes); a further
+   one takes the nearest of them. */
+#define LAYOUT_MIX_BLEND_LIMIT 3u
 
 static inline bool draw_command_font_italic(const DrawCommand *command)
 {
@@ -424,6 +471,13 @@ static inline bool draw_command_has_rotated_basis(const DrawCommand *command)
         || (command->type == DRAW_IMAGE && command->image_fit == LAYOUT_IMAGE_FIT_ROTATED);
 }
 
+static inline bool draw_command_turned(const DrawCommand *command)
+{
+    return command->type == DRAW_TURNED
+        || (command->type == DRAW_IMAGE
+            && command->image_fit == LAYOUT_IMAGE_FIT_TURNED);
+}
+
 static inline unsigned draw_command_rotated_width(const DrawCommand *command)
 {
     return command->text_length & 65535u;
@@ -459,20 +513,21 @@ static inline void draw_command_set_rotated_basis(DrawCommand *command,
         | ((uint32_t) (uint16_t) sine << 16));
 }
 
-static inline unsigned draw_command_blend_mode(const DrawCommand *command)
+/* One-based index into LayoutDocument.mix_blend_modes; 0 for normal. */
+static inline unsigned draw_command_blend_code(const DrawCommand *command)
 {
     return command == NULL ? 0u
         : (command->font_italic & LAYOUT_COMMAND_BLEND_MASK)
           >> LAYOUT_COMMAND_BLEND_SHIFT;
 }
 
-static inline void draw_command_set_blend_mode(
-    DrawCommand *command, unsigned mode)
+static inline void draw_command_set_blend_code(
+    DrawCommand *command, unsigned code)
 {
     if (command == NULL) return;
     command->font_italic = (uint8_t) (
         (command->font_italic & ~LAYOUT_COMMAND_BLEND_MASK)
-        | ((mode << LAYOUT_COMMAND_BLEND_SHIFT)
+        | ((code << LAYOUT_COMMAND_BLEND_SHIFT)
            & LAYOUT_COMMAND_BLEND_MASK));
 }
 
@@ -616,27 +671,48 @@ static inline void draw_command_set_fill_gradient(DrawCommand *command,
     command->font_size = (int) slot + 1;
 }
 
-/* Image commands do not use text weight. A mask can reuse that byte for
-   its background gradient without growing the retained display command. */
-static inline bool draw_command_mask_gradient(const DrawCommand *command,
-                                              size_t *slot)
+/* How an underline or strike looks when it is not a thin solid line in the
+   color of its text: `width` 0 is the usual one, `style` a STYLE_TEXT_LINE_*,
+   and without `colored` the color is the text's. */
+typedef struct {
+    uint32_t argb;
+    uint8_t width;
+    uint8_t style;
+    uint8_t colored;
+    uint8_t reserved;
+} LayoutTextLine;
+
+/* Colors take 24 bits. With LAYOUT_GRADIENT_CODE in the spare byte the rest
+   is a slot of LayoutDocument.gradients: what the glyphs of a text or the
+   ink of a mask shows, or how the tiles of any other picture are spaced.
+   From LAYOUT_TEXT_LINE_CODE it is the look of a text's lines. */
+static inline unsigned draw_command_text_paint_code(
+    const DrawCommand *command)
 {
-    if (command == NULL || command->type != DRAW_IMAGE
-        || draw_command_font_weight_code(command) == 0 || command->image == NULL
-        || !command->image->is_mask) return false;
-    if (slot != NULL) *slot = draw_command_font_weight_code(command) - 1u;
+    return command->type == DRAW_TEXT ? command->color >> 24 : 0u;
+}
+
+static inline bool draw_command_color_gradient(const DrawCommand *command,
+                                               size_t *slot)
+{
+    if ((command->type != DRAW_TEXT && command->type != DRAW_IMAGE)
+        || command->color >> 24 != LAYOUT_GRADIENT_CODE) return false;
+    if (slot != NULL) *slot = command->color & UINT32_C(0x00ffffff);
     return true;
 }
 
-static inline void draw_command_set_mask_gradient(DrawCommand *command,
-                                                  size_t slot)
+static inline void draw_command_set_color_gradient(DrawCommand *command,
+                                                   size_t slot)
 {
-    _Static_assert(LAYOUT_GRADIENT_LIMIT < LAYOUT_COMMAND_FONT_WEIGHT_MASK,
-                   "mask gradient index fits the unused image byte");
-    if (command != NULL && slot < LAYOUT_GRADIENT_LIMIT)
-        command->font_weight = (uint8_t) (
-            (command->font_weight & LAYOUT_COMMAND_POSITIONED_PHASE)
-            | (slot + 1u));
+    command->color = (uint32_t) slot | LAYOUT_GRADIENT_CODE << 24;
+}
+
+static inline bool draw_command_mask_gradient(const DrawCommand *command,
+                                              size_t *slot)
+{
+    return command->type == DRAW_IMAGE && command->image != NULL
+        && command->image->is_mask
+        && draw_command_color_gradient(command, slot);
 }
 
 /* radius and font_size are unused by DRAW_IMAGE; sprite commands retain
@@ -838,20 +914,32 @@ static inline void draw_command_set_text_shadow_blur(
         | (blur << LAYOUT_TEXT_SHADOW_BLUR_SHIFT);
 }
 
+/* text-transform's one-to-one case mapping for Latin, Greek and Cyrillic.
+   A mapped letter takes as many UTF-8 bytes as the original; others (a
+   sharp s, a dotless i) stay as they are. */
+unsigned layout_text_case_beyond_ascii(unsigned codepoint, bool upper);
+/* The same over UTF-8 text in place; `first` as for CAPITALIZE. */
+void layout_text_case_in_place(char *text, size_t length,
+                               TextTransformMode mode, bool first);
+
+static inline unsigned layout_text_case(unsigned codepoint,
+                                        TextTransformMode mode, bool first)
+{
+    bool upper = mode == TEXT_TRANSFORM_UPPERCASE
+        || (mode == TEXT_TRANSFORM_CAPITALIZE && first);
+    if (!upper && mode != TEXT_TRANSFORM_LOWERCASE) return codepoint;
+    if (codepoint >= 0x80u)
+        return layout_text_case_beyond_ascii(codepoint, upper);
+    if (upper) return codepoint >= 'a' && codepoint <= 'z'
+        ? codepoint - 32u : codepoint;
+    return codepoint >= 'A' && codepoint <= 'Z' ? codepoint + 32u : codepoint;
+}
+
 static inline unsigned draw_command_transform_codepoint(
     const DrawCommand *command, unsigned codepoint, bool word_start)
 {
-    TextTransformMode mode = draw_command_text_transform(command);
-    if ((mode == TEXT_TRANSFORM_UPPERCASE
-         || (mode == TEXT_TRANSFORM_CAPITALIZE && word_start))
-        && codepoint >= 'a' && codepoint <= 'z') {
-        return codepoint - 'a' + 'A';
-    }
-    if (mode == TEXT_TRANSFORM_LOWERCASE
-        && codepoint >= 'A' && codepoint <= 'Z') {
-        return codepoint - 'A' + 'a';
-    }
-    return codepoint;
+    return layout_text_case(codepoint, draw_command_text_transform(command),
+                            word_start);
 }
 
 static inline int draw_command_text_font_size_fixed(
@@ -896,6 +984,10 @@ _Static_assert(sizeof(DrawCommand) == 64,
 #error "Unsupported pointer width for DrawCommand layout"
 #endif
 
+/* A position:sticky box. An inset of INT_MAX is auto. The limits hold the
+   box's margins until its containing block has bound the range. An inset in
+   `percent_mask` (STYLE_INSET_*_PERCENT) is as authored until the size of
+   its scrollport is known. */
 typedef struct {
     size_t command_start;
     size_t command_end;
@@ -904,10 +996,26 @@ typedef struct {
     int bottom_y;
     int maximum_offset;
     int minimum_offset;
-    int bottom_inset;             /* INT_MAX is auto, as for top */
+    int bottom_inset;
+    int origin_x;
+    int left;
+    int right_x;
+    int maximum_x;
+    int minimum_x;
+    int right_inset;
+    bool bound, in_scrollport;
+    uint8_t percent_mask;
+    uint32_t outer_plus_one;      /* the sticky range around this one */
     const lxb_dom_node_t *node;
     size_t scrollport_box_plus_one;
 } StickyRange;
+
+/* How far a command's sticky boxes move it, and the box that decides each
+   axis (NULL: not moved). */
+typedef struct {
+    const StickyRange *range_x, *range_y;
+    int dx, dy;
+} StickyMove;
 
 typedef struct {
     size_t command_start;
@@ -921,6 +1029,22 @@ typedef struct {
     int inset;
     int scroll_end;
     bool from_bottom;
+    lxb_dom_node_t *node;
+    /* Its boxes: [box_start, box_end) of node_boxes. */
+    size_t box_start;
+    size_t box_end;
+    /* Insets place it on the axis, so moving a box around it does not. */
+    bool placed_x;
+    bool placed_y;
+    /* A ::before or ::after of `node`. It has no box, so its presses are
+       found here: its left edge and width, and the pointer order of the
+       last box painted before it. */
+    bool generated;
+    bool generated_beneath;       /* A negative z-index: under its flow. */
+    bool pointer_transparent;
+    uint16_t pointer_order;
+    int x;
+    int width;
     /* Nearest clip-path ancestor. clip-path clips every descendant, but a
        viewport-fixed one paints in viewport space, so the compositor
        intersects it with that ancestor's clip box at the current scroll
@@ -936,7 +1060,16 @@ typedef struct {
     int width;
     int height;
     int z_index;
-    uint32_t url_length;
+    uint32_t url_length : 29;
+    /* pointer-events: none on what the region covers. */
+    uint32_t pointer_transparent : 1;
+    /* A line under construction keeps the link's draw command in z_index,
+       as a one-based negative index (layout_add_link). */
+    uint32_t transient_command : 1;
+    /* The box of a generated ::before or ::after stretched beyond the link
+       (layout_stretched_link). It takes presses. Focus and its outline keep
+       to the link's other regions, if it has any. */
+    uint32_t stretched : 1;
 } LinkRegion;
 
 #if UINTPTR_MAX == UINT32_MAX
@@ -966,14 +1099,17 @@ typedef struct {
     int y;
     int width;
     int height;
-    ControlType type;
+    ControlType type : 31;
+    /* pointer-events: none. */
+    uint32_t pointer_transparent : 1;
     lxb_dom_node_t *node;
     int z_index;
 } ControlRegion;
 
 /* LayoutNodeBox.pointer_order_high's width: the pointer order is that many
-   bits above an 8-bit low byte. Contexts past the limit share it. */
-#define LAYOUT_POINTER_ORDER_HIGH_BITS 3
+   bits above an 8-bit low byte. Past the limit the units painted first
+   share the lowest order: what covers a page is painted last. */
+#define LAYOUT_POINTER_ORDER_HIGH_BITS 2
 #define LAYOUT_POINTER_ORDER_LIMIT \
     ((1u << (LAYOUT_POINTER_ORDER_HIGH_BITS + 8)) - 1u)
 
@@ -1024,10 +1160,14 @@ typedef struct {
     uint8_t scroll_hidden_x : 1;
     /* `pointer-events: none` or `visibility: hidden`: presses pass through. */
     uint8_t pointer_transparent : 1;
-    /* Paint-tree context order for transparent-layer hit testing, counting
-       to LAYOUT_POINTER_ORDER_LIMIT. Zero means this box did not establish
-       a retained stacking context. */
+    /* A stacking context with a negative z-index: under its parent's flow. */
+    uint8_t pointer_beneath : 1;
+    /* When a stacking context or positioned box paints, counting to
+       LAYOUT_POINTER_ORDER_LIMIT (layout_paint_compare). Zero for every
+       other box, and for all of them when memory refused the box index. */
     uint8_t pointer_order_high : LAYOUT_POINTER_ORDER_HIGH_BITS;
+    /* Until layout ends, 1 for an inline element's box on a line that is
+       still open: that line's baseline places it. */
     uint8_t pointer_order_low;
 } LayoutNodeBox;
 
@@ -1042,7 +1182,7 @@ typedef struct {
     lxb_dom_node_t *node;
     int x, y, width, height;
     uint32_t command;
-    uint16_t next, line;
+    uint32_t next : 20, line : 12;
 } LayoutInlineFragment;
 
 #define LAYOUT_SCROLL_CONTAINER_LIMIT 128u
@@ -1115,6 +1255,14 @@ static inline unsigned layout_node_box_clip_margin(
 /* The fourth packed clip-box value represents an empty clip-path. It is
    never an authored overflow-clip box and adds no per-node storage. */
 #define LAYOUT_NODE_CLIP_EMPTY 3u
+
+/* On a scroll container without a clip-path the same value says that it
+   scrolls up from its end (a column-reverse flex container). */
+static inline bool layout_node_box_scrolls_up(const LayoutNodeBox *box)
+{
+    return box->clips_y && !box->clip_only_y && !box->clip_path_clip
+        && box->clip_flags_reserved == LAYOUT_NODE_CLIP_EMPTY;
+}
 
 static inline StyleOverflowClipBox layout_node_box_clip_box(
     const LayoutNodeBox *box)
@@ -1362,11 +1510,21 @@ typedef struct LayoutRunBounds {
     bool lost;
 } LayoutRunBounds;
 
-/* The box one image of a gradient takes, from its command's top left corner;
-   it repeats over the command. Zero width: the command's own box. */
+/* The box one image of a gradient takes, from its command's top left corner,
+   and the room between two. Zero width: the command's own box. One that does
+   not repeat covers the command. */
 typedef struct {
     int x, y, width, height;
+    int gap_x, gap_y;
+    int repeats;
 } LayoutGradientTile;
+
+/* The stops lie behind the record. A ramp without stops only spaces the
+   tiles of a picture. */
+typedef struct {
+    StyleGradient ramp;
+    LayoutGradientTile tile;
+} LayoutGradient;
 
 typedef struct LayoutDocument {
     Budget *budget;
@@ -1379,6 +1537,8 @@ typedef struct LayoutDocument {
     ControlRegion *controls;
     size_t control_count;
     size_t control_capacity;
+    /* A region's tabindex is positive: focus does not follow the page. */
+    bool ordered_tabindex;
     /*
      * Build-only [link start/end, control start/end] ranges parallel to
      * node_boxes. Flex/grid translations use them to touch only one item's
@@ -1388,8 +1548,8 @@ typedef struct LayoutDocument {
     size_t node_interaction_capacity;
     /* Lazily allocated, fixed-capacity arena for runtime-expanded generated
        content and list markers referenced by retained draw commands. */
-    char *generated_text_storage;
-    size_t generated_text_used;
+    /* Generated text its commands point into (layout_counters.c). */
+    struct LayoutGeneratedTexts *generated_texts;
     LayoutBidiGlyph *bidi_glyphs;
     size_t bidi_glyph_count;
     size_t bidi_glyph_capacity;
@@ -1451,18 +1611,23 @@ typedef struct LayoutDocument {
     ImagePriorityTarget *visual_priority_targets;
     size_t visual_priority_count;
     size_t visual_priority_capacity;
-    /* Bounded, deduplicated gradient ramps referenced by fill commands.
-       Inline rather than heap-grown: a page of buttons sharing one ramp
-       costs a single slot, and a hostile page that exceeds the cap simply
-       stops getting new ramps (its fills paint their solid colour) instead
-       of demanding unbounded storage. */
-    StyleGradient gradients[LAYOUT_GRADIENT_LIMIT];
-    LayoutGradientTile gradient_tiles[LAYOUT_GRADIENT_LIMIT];
+    /* What commands name by slot. Boxes with one look share an entry. */
+    LayoutGradient **gradients;
     size_t gradient_count;
-    /* The filters commands name, deduplicated and bounded the same way: one
-       past the cap is not applied. */
+    size_t gradient_capacity;
+    /* One entry for each turned command. */
+    LayoutTurned *turned;
+    size_t turned_count;
+    size_t turned_capacity;
+    /* The filters commands name, deduplicated: one past the cap is not
+       applied. */
     uint16_t color_filters[LAYOUT_COLOR_FILTER_LIMIT][STYLE_FILTER_OP_LIMIT];
     size_t color_filter_count;
+    LayoutTextLine text_lines[LAYOUT_TEXT_LINE_LIMIT];
+    size_t text_line_count;
+    /* The blend modes commands name (LayoutMixBlendMode), 0 for a free
+       entry; one past the cap is not applied. */
+    uint8_t mix_blend_modes[LAYOUT_MIX_BLEND_LIMIT];
     const FontSet *fonts;
     const WebFontSet *web_fonts;
     StickyRange *sticky_ranges;
@@ -1480,13 +1645,17 @@ typedef struct LayoutDocument {
        as one that scrolls with the page. */
     const lxb_dom_node_t *empty_fixed_nodes[LAYOUT_EMPTY_FIXED_LIMIT];
     uint8_t empty_fixed_count;
+    /* Fixed bars that scroll with the page (layout_unpin_tall_fixed_stacks).
+       Script geometry still reports them pinned: a page that places its own
+       parts by a header's rectangle must not see it leave. */
+    const lxb_dom_node_t *unpinned_nodes[LAYOUT_EMPTY_FIXED_LIMIT];
+    uint8_t unpinned_count;
     LayoutNodeBox *node_boxes;
     LayoutUntransformedBox *untransformed_boxes;
     size_t untransformed_capacity;
     size_t untransformed_count;
     LayoutInlineFragments *inline_fragments;
     bool inline_fragments_disabled, untransformed_disabled;
-    bool needs_pointer_order;
     size_t node_box_count;
     size_t node_box_capacity;
     /* Build-only bounds of the command indices held by node boxes (the
@@ -1506,6 +1675,13 @@ typedef struct LayoutDocument {
     LayoutScrollSnapCandidate *scroll_snap_candidates;
     size_t scroll_snap_candidate_count;
     bool scroll_metadata_truncated;
+    /* True when the viewport overflow (html if scrollable, else body) hides
+       or clips vertical scroll, cached during layout_build_start so scroll
+       input does not re-cascade root styles. */
+    bool viewport_overflow_hidden;
+    /* Boxes before this index cannot represent html or body. A clone or
+       unfinished layout starts at zero, retaining the full search. */
+    uint16_t root_scroll_start;
     /* Probe-only packed horizontal/vertical padding sums. Allocated only
        when container geometry is being collected, rather than growing every
        PSP LayoutNodeBox. */
@@ -1577,6 +1753,20 @@ typedef struct LayoutDocument {
        can wait for a given distance rather than react to every step. */
     uint32_t scroll_travel;
 } LayoutDocument;
+
+/* Whether `left` paints over `right` (1), under it (-1), or both paint in
+   the flow of one unit (0). */
+int layout_paint_compare(const LayoutDocument *layout,
+                         const lxb_dom_node_t *left,
+                         const lxb_dom_node_t *right);
+
+/* How far a box in viewport-fixed content is from its document position at
+   scroll_y. False for any other box; *matched also says that it is fixed
+   content which has left the screen with its scroll scene. */
+bool layout_fixed_box_offset(const LayoutDocument *layout,
+                             lxb_dom_node_t *node,
+                             const LayoutNodeBox *box, int viewport_height,
+                             int scroll_y, bool *matched, int *dy);
 
 bool layout_build(LayoutDocument *layout, Budget *budget,
                   const PocDocument *document, const Stylesheet *stylesheet,
@@ -1832,6 +2022,17 @@ void layout_reuse_cache_parser_at(LayoutReuseCache *cache,
    styles it would have restyled. */
 void layout_reuse_cache_settle_parser(LayoutReuseCache *cache);
 
+/* What `command` draws: itself, or what it shows turned. */
+const DrawCommand *layout_drawn_command(const LayoutDocument *layout,
+                                        const DrawCommand *command);
+/* Whether what a command names by slot is the same in both layouts. */
+bool layout_command_looks_equal(const LayoutDocument *left,
+                                const DrawCommand *command,
+                                const LayoutDocument *right);
+/* The tables that commands name by slot: gradients and turned commands. */
+bool layout_gradients_equal(const LayoutDocument *left,
+                            const LayoutDocument *right);
+
 /* Geometry read proofs: whether the layout a script reads still holds after
    journaled writes, without a build. The cache vouches for the last build
    that stored every element style it resolved (LayoutDocument.reuse_serial,
@@ -2007,6 +2208,10 @@ void layout_reuse_cache_forget_focus_state(
    too many state rules to track. */
 void layout_reuse_cache_invalidate_checked(
     LayoutReuseCache *cache, lxb_dom_node_t *const *nodes, size_t count);
+/* Whether some rule reads a control's value, `emptied` when the value became
+   empty or stopped being so. True without a cache, which has not looked. */
+bool layout_reuse_cache_reads_value(const LayoutReuseCache *cache,
+                                    bool emptied);
 /* Computed CSS is independent of decoded image resources. Preserve it when
    provisional layout hands off to an image-complete authoritative pass,
    while invalidating only intrinsic/table measurements whose subtrees gained
@@ -2022,7 +2227,8 @@ bool layout_bind_fixed_mask_image(const Stylesheet *sheet,
    width and height attributes of `node` gave its ratio slot
    (LAYOUT_IMAGE_SLOT_RATIO): only then is the slot's box the box a layout
    with the image loaded gives. */
-bool layout_ratio_image_matches(lxb_dom_node_t *node,
+bool layout_ratio_image_matches(const Stylesheet *sheet,
+                                lxb_dom_node_t *node,
                                 const ImageResource *image);
 /* Rebind image pointers retained by an already-committed display list after
    append-only growth moved the bounded ImageResources table. Capture the old
@@ -2065,6 +2271,19 @@ lxb_dom_node_t *layout_pointer_node_at(const LayoutDocument *layout, int x, int 
                                        int *left, int *top);
 const ControlRegion *layout_control_at(const LayoutDocument *layout,
                                        int x, int y);
+/* An element whose parts take presses of their own: an inline <svg>, or an
+   <img> with an image map. */
+bool layout_node_has_shapes(const lxb_dom_node_t *node);
+/* The <area> of IMAGE's map at a point of the layout, or NULL. */
+lxb_dom_node_t *layout_map_area_at(const LayoutDocument *layout,
+                                   const lxb_dom_node_t *image, int x, int y);
+/* The part of NODE's picture at (X, Y) of its box that takes presses, or
+   NULL: a shape of an inline <svg>, the <area> of an image map. NODE is a
+   layout_node_has_shapes element. An <svg> is serialized and parsed for it. */
+lxb_dom_node_t *images_shape_at(PocDocument *document,
+                                Stylesheet *sheet,
+                                const LayoutDocument *layout,
+                                lxb_dom_node_t *node, int x, int y);
 const LayoutNodeBox *layout_box_for_node(const LayoutDocument *layout,
                                          const lxb_dom_node_t *node);
 /* Use the pre-transform layout coordinates and dimensions of a retained
@@ -2087,6 +2306,9 @@ const LayoutInlineFragment *layout_inline_fragment_at(
    holds the document). Only then does an element without fragments have no
    boxes. */
 bool layout_inline_fragments_complete(const LayoutDocument *layout);
+/* Whether `text` lies in the texts the layout itself keeps (generated
+   content, list markers), rather than in the document. */
+bool layout_owns_text(const LayoutDocument *layout, const char *text);
 /* A layout's element boxes lent to image loading (images_set_layout_boxes):
    a view of a live layout, or the box array taken from one about to be
    released (a full rebuild releases its layout before it loads images). */
@@ -2172,6 +2394,14 @@ typedef struct {
 } DrawTextFace;
 DrawTextFace draw_command_text_face(const LayoutDocument *layout,
                                     const DrawCommand *command);
+/* Maximum byte count for the bounded case-transform scratch. */
+#define LAYOUT_TEXT_TRANSFORM_LIMIT 511u
+/* Logical edge from the start of a non-shaped text command. DOM ranges
+   include trailing tracking; highlights stop at the command edge.
+   Only exact edges may be retained across frames. */
+int layout_text_prefix_width(const LayoutDocument *layout,
+                             const DrawCommand *command, size_t bytes,
+                             bool trailing, bool *exact);
 /* Exact final column widths, if admitted by the bounded optional sidecar. */
 size_t layout_grid_columns_for_node(const LayoutDocument *layout,
     const lxb_dom_node_t *node, const int **widths, unsigned *origin);
@@ -2195,6 +2425,9 @@ bool layout_apply_focus_pseudo_translation(
 bool layout_apply_focus_pseudo_visibility(
     LayoutDocument *layout, lxb_dom_node_t *node,
     const StyleFocusPseudoTranslation *change, bool focused, bool dry_run,
+    int *left, int *top, int *right, int *bottom);
+bool layout_apply_focus_underline(
+    LayoutDocument *layout, lxb_dom_node_t *node, bool underline, bool dry_run,
     int *left, int *top, int *right, int *bottom);
 /*
  * A COLOR_PAINT_ONLY focus change: recolour the retained text borrowed from
@@ -2220,13 +2453,42 @@ bool layout_apply_focus_color_paint(
     bool dry_run, int *left, int *top, int *right, int *bottom);
 bool layout_scroll_node(LayoutDocument *layout, lxb_dom_node_t *node,
                         int scroll_x, int scroll_y);
+void layout_resolve_sticky(LayoutDocument *layout, const Stylesheet *sheet);
 bool layout_build_scroll_metadata(LayoutDocument *layout,
                                   const Stylesheet *stylesheet);
+/* The pointer order of the unit that paints the node; 0 for the page's. */
+unsigned layout_paint_order_of(const LayoutDocument *layout,
+                               const lxb_dom_node_t *node);
+/* Whether the node is in a fixed bar that scrolls with the page. */
+bool layout_node_unpinned(const LayoutDocument *layout,
+                          const lxb_dom_node_t *node);
 int layout_sticky_offset(const LayoutDocument *layout, const StickyRange *range,
                          int viewport_scroll, int viewport_height);
-int layout_node_sticky_offset(const LayoutDocument *layout,
-                              const lxb_dom_node_t *node,
+int layout_sticky_offset_x(const LayoutDocument *layout,
+                           const StickyRange *range);
+/* The innermost sticky range that holds a command, or NULL. Its
+   `outer_plus_one` leads to the ones around it. */
+const StickyRange *layout_sticky_range_at(const LayoutDocument *layout,
+                                          size_t command);
+StickyMove layout_sticky_move(const LayoutDocument *layout, size_t command,
                               int viewport_scroll, int viewport_height);
+/* Apply both sticky axes to a scrolled point or displacement. The
+   scrollport clip itself stays in the ancestor's coordinates. */
+void layout_apply_node_sticky(const LayoutDocument *layout,
+                              const lxb_dom_node_t *node,
+                              int viewport_scroll, int viewport_height,
+                              int *x, int *y);
+/* The scroll offsets a box can take. */
+void layout_scroll_range(const LayoutNodeBox *box, int *minimum_x,
+                         int *maximum_x, int *minimum_y, int *maximum_y);
+/* Snaps node when it is a scroll container itself (CSS Scroll Snap 6.2). */
+bool layout_scroll_node_snap(LayoutDocument *layout, lxb_dom_node_t *node);
+/* The box a snapping container rests at, or NULL. */
+const LayoutNodeBox *layout_scroll_snapped_box(const LayoutDocument *layout,
+                                               const LayoutNodeBox *scroller);
+/* Rests a snapping container at `target` again after a relayout. */
+void layout_scroll_snap_to(LayoutDocument *layout, lxb_dom_node_t *scroller,
+                           const lxb_dom_node_t *target);
 /* Applies a delta to the deepest scroll container containing/focusing node,
    then chains through ancestors according to overscroll-behavior. */
 bool layout_scroll_node_chain(LayoutDocument *layout, lxb_dom_node_t *node,
@@ -2318,22 +2580,22 @@ bool layout_positioned_command_escapes_clip(
     const LayoutDocument *layout, size_t command_index,
     const LayoutNodeBox *clip_box);
 /* Stack-owned snapshot for one immutable layout/overflow preparation pass.
-   Excess boxes use a bitmap prefix and exhaustive tail, never partial answers. */
+   Excess boxes use a grouped bitmap covering the whole layout. */
 #define LAYOUT_POSITIONED_CLIP_INDEX_LIMIT 64u
 typedef struct {
     const LayoutDocument *layout;
     size_t node_box_count;
     size_t count;
     size_t candidates_visited; /* trace-only hot-loop writes */
-    /* Sorted indices when complete; otherwise membership bits for the
-       first limit*32 boxes. The remaining boxes are always scanned. */
+    /* Sorted indices when complete; otherwise each bit marks a group
+       of 2^group_shift boxes containing at least one positioned box. */
     uint32_t boxes[LAYOUT_POSITIONED_CLIP_INDEX_LIMIT];
     /* Every command in [owner_command, owner_until) has the same candidates. */
     const LayoutNodeBox *command_owner;
     size_t owner_command;
     size_t owner_until;
     bool owner_ready;
-    bool bitmap_prefix;
+    uint8_t group_shift;
     bool complete;
 } LayoutPositionedClipIndex;
 _Static_assert(sizeof(LayoutPositionedClipIndex) <= 320u,

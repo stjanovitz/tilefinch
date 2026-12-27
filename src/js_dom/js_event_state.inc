@@ -47,6 +47,18 @@ static void bridge_reopen_stuck_tree(DomBridge *bridge, lxb_dom_node_t *root)
     bridge_arm_wrapper_sweep(bridge);
 }
 
+/* Before a removal, a move or a child-list replacement, only the old
+   tree can lose the non-extensible wrapper blocking its hold. Once split,
+   finalization of the child can no longer find the old tree. */
+void js_dom_bridge_event_state_splitting(DomBridge *bridge,
+                                         lxb_dom_node_t *parent)
+{
+    if (!bridge->events.stuck_slots) return;
+    lxb_dom_node_t *root = bridge_owned_lifetime_root(parent);
+    if (root && !bridge_node_is_connected(root))
+        bridge_reopen_stuck_tree(bridge, root);
+}
+
 /* Event state (see BRIDGE_NODE_EVENT_ROOTED and dom.js). A detached tree
    whose state stays rooted can never be collected when a handler closes
    over its element, so the wrapper sweep hands each detached, unpinned

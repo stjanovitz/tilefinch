@@ -10,5 +10,5 @@ other target is removed or changes source. The restarted tail request still
 has a real, independently claimed response. The changed hero is yellow rather
 than red, allowing the test to check publication rather than only completion.
 
-The page's style sheet names a layer, so removing it rebuilds the page's
+The page's style sheet has an @import, so removing it rebuilds the page's
 resources: a sheet without one is taken out in place.

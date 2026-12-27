@@ -314,6 +314,10 @@ typedef struct {
        overflow-scrolled) is rasterized: its source index plus one, else 0.
        Text finds the source's visual-order glyphs from it. */
     size_t raster_copy_source;
+    /* What turned commands are drawn into first, kept once one is met. */
+    uint16_t *turn_layer;
+    /* The same for commands under a mask, with what the mask shows. */
+    struct RenderMaskLayer *mask_layer;
     /* Bidi commands examined to find a moved copy's glyphs by text. */
     uint64_t bidi_copy_scans;
     /* Glyphs a text raster looked at (acquired from the glyph cache). */
@@ -441,6 +445,13 @@ typedef struct {
     uint64_t max_frame_job_slice_us;
     uint64_t max_frame_job_unit_us;
     bool canvas_paint_pending;
+    /* Cached per-layout scan for canvas_fast_frame_candidate_impl, so each
+       animation frame avoids walking the entire display list. */
+    const LayoutDocument *canvas_scan_layout;
+    size_t canvas_scan_count;
+    size_t canvas_scan_index;
+    size_t canvas_scan_order;
+    bool canvas_scan_has_backdrop_filter;
     size_t canvas_fast_frames;
     size_t canvas_setup_frames;
     size_t canvas_fast_refusals;

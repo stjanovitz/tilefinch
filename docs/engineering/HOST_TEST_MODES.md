@@ -195,7 +195,6 @@ plans and pixel sizes, independent rounding for multiple lookups, and the
 
 | Mode | Checks |
 |---|---|
-| `--motion-cache-only` | bounded motion parsing across owner turns, focus/promise progress, class-only cache reuse, stylesheet/CSSOM invalidation, animation publication, teardown |
 | `--xhr-buffered-events-only` | the synthetic network queue and buffered XHR upload/response order in a fresh realm, including listener-free states and final `loadend`; run it under the sanitizer preset to guard dispatcher stack growth |
 | `--cssom-noop-only` | identical CSSOM writes skip mutation and layout invalidation; changed values, newly authorized styles, and DOM attribute writes still publish |
 | `--coalesced-tokens-only` | the retained style-cache token coalescing case |

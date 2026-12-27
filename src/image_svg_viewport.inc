@@ -1,7 +1,9 @@
 /* Keep nested SVG viewports and local clipping in the shared decoder. */
 #define SVG_VIEWPORT_DEPTH_LIMIT 32u
-#define SVG_CLIP_LIMIT 128u
-#define SVG_CLIP_SHAPE_LIMIT 4096u
+/* Stops for runaway markup; memory is the limit before them. */
+#define SVG_CLIP_LIMIT 1024u
+#define SVG_CLIP_SHAPE_LIMIT 16384u
+#define SVG_USE_DEPTH 4u
 
 typedef struct SvgClipDefinition {
     char id[64];
@@ -68,18 +70,30 @@ typedef struct {
     SvgClipUse *clip_stack[NSVG_MAX_ATTR];
     SvgTextStyle text_styles[NSVG_MAX_ATTR];
     unsigned element_depth, clip_count, definition_count;
-    /* While the document of an <image> is read: the depth of that element,
-       and until its root is read the element's attributes. */
+    /* While the document of an <image> is read: the depth of that element.
+       Until the root of that document, or the target of a <use>, is read:
+       the attributes that place it. */
     unsigned image_depth;
     const char **image_attributes;
+    /* The document as it was before the parse cut it up, for <use>
+       (image_svg_nested.inc), and the targets being read. */
+    const char *markup;
+    size_t markup_length, use_bytes;
+    /* Where each open <use> stands in the markup, the last target found,
+       and the text now read: a copy of the markup from `reading_start`. */
+    size_t use_places[SVG_USE_DEPTH], use_start, use_end, reading_start;
+    const char *reading;
+    unsigned use_depth;
+    /* The place of the <marker> about to be read, or read now. */
+    const struct SvgMarkerPlace *marker;
     /* The rest of that document is not drawn. */
     bool image_refused;
     /* Raster pictures in document order (image_svg_raster.inc); while
        rasterizing, the one being painted and the next to look for. */
     struct SvgRaster *rasters, *rasters_tail, *raster, *raster_cursor;
     unsigned raster_count;
-    /* The depth of the outermost open <pattern>, whose content is not
-       artwork, or 0. */
+    /* The depth of the outermost open <pattern>, <marker> or <symbol>, whose
+       content is not artwork, or 0. */
     unsigned pattern_depth;
     /* Nonzero inside a clipPath or mask past the definition limit: its
        content is dropped rather than drawn as artwork. */
@@ -97,6 +111,14 @@ typedef struct {
     float root_transform[6];
     unsigned char *scratch_mask;
     size_t mask_bytes;
+    /* The open elements, for selectors and custom properties; what the
+       engine made for one lasts until its next sibling. */
+    struct SvgOpenElement {
+        const char *name, *id, *classes;
+        char *style, *transform;
+    } elements[NSVG_MAX_ATTR];
+    struct SvgStyleRule *style_rules, *style_last;
+    struct SvgTurnedBox *turned_boxes;
     /* Two most recent masks, so A, B-inside-A, A alternation rebuilds
        neither. The second buffer is optional and only taken with ample
        budget headroom. Outside scratch_rect the scratch coverage is zero. */
@@ -111,6 +133,11 @@ typedef struct {
     /* Both root dimensions are known, including a dimension derived from
        the viewBox ratio. A viewBox alone gives a ratio, not a natural size. */
     bool natural_size, root_width_specified, root_height_specified;
+    bool root_has_box;
+    /* See ImageSvgLimit. */
+    bool keeps_ratio;
+    /* The root shows what overflows it, and has no viewBox. */
+    bool root_open;
 } SvgViewportParser;
 
 static SvgViewportParser *svg_clips;
@@ -158,7 +185,18 @@ static void svg_viewport_start_native(void *opaque, const char *name,
     };
     if (context->depth == 1) {
         svg_viewport_parse_attributes(p, attributes);
+        bool has_box = false;
         for (unsigned i = 0; attributes[i] != NULL; i += 2) {
+            has_box |= strcmp(attributes[i], "viewBox") == 0;
+            context->root_open |= strcmp(attributes[i], "overflow") == 0
+                && strcmp(attributes[i + 1], "visible") == 0;
+        }
+        context->root_open &= !has_box;
+        context->root_has_box = has_box;
+        /* A percentage or keyword gives a picture no size of its own. */
+        for (unsigned i = 0; attributes[i] != NULL; i += 2) {
+            if (isalpha((unsigned char) attributes[i + 1][0])
+                || strchr(attributes[i + 1], '%') != NULL) continue;
             if (strcmp(attributes[i], "width") == 0)
                 context->root_width_specified = true;
             else if (strcmp(attributes[i], "height") == 0)
@@ -244,14 +282,14 @@ static const char *svg_clip_attribute_from(const char **attributes,
     if (style == NULL) return attribute;
     size_t length = strlen(name);
     for (const char *at = style; *at != '\0';) {
-        while (*at == ' ' || *at == '\t' || *at == ';') at++;
+        while (*at == ';' || (*at != '\0' && nsvg__isspace(*at))) at++;
         if (strncmp(at, name, length) == 0) {
             const char *value = at + length;
             while (*value == ' ' || *value == '\t') value++;
             if (*value++ == ':') {
                 while (*value == ' ' || *value == '\t') value++;
                 if (in_style != NULL) *in_style = true;
-                return value;
+                attribute = value;
             }
         }
         while (*at != '\0' && *at != ';') at++;
@@ -339,11 +377,22 @@ static bool svg_clip_local_id(const char *value, char id[64])
     return true;
 }
 
+static const char *svg_raster_href(const char **attributes);
+static bool svg_use_find(const char *data, size_t length, const char *id,
+                         size_t *start, size_t *end);
+static size_t svg_text_count(const SvgViewportParser *context);
+static void svg_text_move(SvgViewportParser *context, size_t from,
+                          const float move[2]);
+#include "image_svg_style.inc"
 #include "image_svg_shadows.inc"
 #include "image_svg_text.inc"
 
 static void svg_image_start(SvgViewportParser *context,
                             const char **attributes);
+static bool svg_use_open(SvgViewportParser *context, const char **attributes);
+static void svg_markers_draw(SvgViewportParser *context,
+                             const char **attributes, const NSVGshape *shape);
+static void svg_use_draw(SvgViewportParser *context, const char **attributes);
 /* The document of an <image> is its own: it takes the place, opacity and
    visibility of the element, and none of the paint around it. */
 static void svg_image_paint_reset(NSVGattrib *attribute)
@@ -374,6 +423,7 @@ static void svg_viewport_start(void *opaque, const char *name,
         svg_limit_refused = true;
         return;
     }
+    svg_style_start(context, name, attributes);
     SvgClipUse *clip = context->element_depth != 0
         ? context->clip_stack[context->element_depth - 1] : NULL;
     SvgTextStyle *text_style = &context->text_styles[context->element_depth];
@@ -382,7 +432,13 @@ static void svg_viewport_start(void *opaque, const char *name,
     svg_text_style_read(text_style, attributes);
     context->clip_stack[context->element_depth++] = clip;
     if (context->discard_depth != 0) return;
+    bool use = strcmp(name, "use") == 0;
     if (context->clip_parser != NULL) {
+        if (use) {
+            if (svg_use_open(context, attributes))
+                svg_use_draw(context, attributes);
+            return;
+        }
         if (strcmp(name, "clipPath") == 0 || strcmp(name, "mask") == 0) {
             context->failed = true; return;
         }
@@ -433,6 +489,7 @@ static void svg_viewport_start(void *opaque, const char *name,
         parser->dpi = 96;
         parser->viewWidth = context->parser->viewWidth;
         parser->viewHeight = context->parser->viewHeight;
+        nsvg__getAttr(parser)->color = nsvg__getAttr(context->parser)->color;
         nsvg__startElement(parser, "g", attributes);
         return;
     }
@@ -463,7 +520,8 @@ static void svg_viewport_start(void *opaque, const char *name,
             nsvg__xformPremultiply(parent_transform, local);
         }
     }
-    svg_viewport_start_native(context, name, attributes);
+    if (use) use = svg_use_open(context, attributes);
+    else svg_viewport_start_native(context, name, attributes);
     if (context->failed) return;
     if (viewport && !nested) {
         /* Without a viewBox the picture's own size is what percentages
@@ -474,9 +532,12 @@ static void svg_viewport_start(void *opaque, const char *name,
         if (p->viewHeight == 0 && height > 0 && isfinite(height))
             p->viewHeight = height;
     }
-    if (context->pattern_depth == 0 && strcmp(name, "pattern") == 0)
+    if (context->pattern_depth == 0 && (strcmp(name, "pattern") == 0
+                                        || strcmp(name, "marker") == 0
+                                        || strcmp(name, "symbol") == 0)) {
         context->pattern_depth = context->element_depth;
-    else if (strcmp(name, "image") == 0) {
+        text_style->hidden = true;
+    } else if (strcmp(name, "image") == 0) {
         svg_raster_start(context, attributes);
         if (context->failed) return;
     }
@@ -535,7 +596,13 @@ static void svg_viewport_start(void *opaque, const char *name,
         }
         context->bindings[context->binding_count++] = (SvgClipBinding) {shape, clip};
     }
-    if (strcmp(name, "image") == 0) svg_image_start(context, attributes);
+    if (use) svg_use_draw(context, attributes);
+    else if (strcmp(name, "image") == 0) svg_image_start(context, attributes);
+    else if (first != NULL && (first->flags & NSVG_FLAGS_VISIBLE) != 0
+             && (strcmp(name, "path") == 0 || strcmp(name, "line") == 0
+                 || strcmp(name, "polyline") == 0
+                 || strcmp(name, "polygon") == 0))
+        svg_markers_draw(context, attributes, first);
 }
 
 /* Whether an <image>'s document is being read, outside its root element. */
@@ -554,6 +621,12 @@ static void svg_viewport_end(void *opaque, const char *name)
     if (svg_image_outside_root(context)) return;
     if (context->element_depth == 0) { context->failed = true; return; }
     svg_shadow_end(context);
+    /* The <symbol> a <use> draws was read as a nested <svg>. */
+    if (context->pattern_depth == 0 && strcmp(name, "symbol") == 0)
+        name = "svg";
+    /* And the <marker> of a line as a group. */
+    if (context->pattern_depth == 0 && strcmp(name, "marker") == 0)
+        name = "g";
     if (context->element_depth == context->pattern_depth)
         context->pattern_depth = 0;
     if (context->discard_depth != 0) {
@@ -574,6 +647,9 @@ static void svg_viewport_end(void *opaque, const char *name)
     } else if (!svg_text_end(context, name)) {
         svg_viewport_end_native(context, name);
     }
+    if (context->turned_boxes != NULL
+        && context->turned_boxes->depth == context->element_depth)
+        svg_turned_box_end(context);
     context->element_depth--;
 }
 
@@ -582,7 +658,7 @@ static void svg_viewport_content(void *opaque, const char *text)
     SvgViewportParser *context = opaque;
     if (context->failed || context->discard_depth != 0
         || svg_image_outside_root(context)) return;
-    if (context->clip_parser == NULL) svg_text_content(context, text);
+    if (context->clip_parser == NULL) svg_text_content(context, (char *) text);
     nsvg__content(context->clip_parser != NULL
         ? context->clip_parser : context->parser, text);
 }
@@ -613,7 +689,9 @@ static void svg_clip_root_transform(SvgViewportParser *context, NSVGparser *p)
         + nsvg__viewAlign(height * sy, output_height, p->alignY);
 }
 
-static NSVGimage *svg_parse_viewports(char *source, Budget *budget)
+/* Parses `source`, a terminated copy of `data` that it cuts up. */
+static NSVGimage *svg_parse_viewports(char *source, const char *data,
+                                      size_t length, Budget *budget)
 {
     SvgViewportParser *context = budget_calloc_category(
         budget, BUDGET_CATEGORY_RESOURCE, 1, sizeof(*context));
@@ -624,6 +702,9 @@ static NSVGimage *svg_parse_viewports(char *source, Budget *budget)
     svg_clips = context;
     NSVGparser *p = nsvg__createParser();
     context->parser = p;
+    context->markup = data;
+    context->markup_length = length;
+    context->reading = source;
     NSVGimage *result = NULL;
     if (p != NULL) {
         p->dpi = 96;
@@ -637,6 +718,8 @@ static NSVGimage *svg_parse_viewports(char *source, Budget *budget)
                clips are mapped into the root viewport. */
             if (p->viewWidth > 0 && p->viewHeight > 0
                 && isfinite(p->viewWidth) && isfinite(p->viewHeight)) {
+                context->keeps_ratio = context->root_has_box
+                    && p->alignType != NSVG_ALIGN_NONE;
                 float *width = &p->image->width, *height = &p->image->height;
                 bool width_only = *width > 0 && isfinite(*width)
                     && !context->root_height_specified;
@@ -659,6 +742,7 @@ static NSVGimage *svg_parse_viewports(char *source, Budget *budget)
         }
         nsvg__deleteParser(p);
     }
+    context->markup = NULL;
     return result;
 }
 

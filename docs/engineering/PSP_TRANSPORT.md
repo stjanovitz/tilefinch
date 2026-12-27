@@ -112,10 +112,12 @@ slots:
   and installation state.
 
 A request slot holds a body under 8 KiB and extra headers under 2 KiB inline.
-A larger body (up to `FETCH_REQUEST_BODY_LIMIT`, 96 KiB) or header block (up
-to 8 KiB) gets an exact-size Budget copy that the browser thread frees when
+A larger body (up to `FETCH_REQUEST_BODY_LIMIT`, 8 MiB) or header block (up
+to 32 KiB) gets an exact-size Budget copy that the browser thread frees when
 the slot is done, so every request shape the validator admits fits the
-worker.
+worker; the request fails when the Budget refuses the copy. What a page may
+send follows its memory: 256 KiB, or as much as one response may hold while
+the Budget has room (`js_fetch_request_limit`).
 
 On the PSP every scheduler request runs on the worker or fails; none falls
 back to curl on the browser thread. A request the worker cannot take fails
@@ -140,6 +142,12 @@ Worker hops keep the scheduler's own timing (`FetchWorkerTiming` in
 - a stream's deadline bounds only the wait for its response headers;
   afterwards the stream ends only when no byte arrives for its stall
   allowance;
+- a page's `fetch()` is timed like a stream (`body_on_arrival`): its response
+  settles once the headers are final, unless the body ends just after them, and
+  the body is handed over as the page reads it, so unread bytes slow the
+  transport. A JSON body, a request with `integrity`, an opaque (`no-cors`)
+  response and trace capture or replay are delivered whole, as is a body the
+  page leaves unread for a second;
 - other worker users keep the default: the deadline throughout, and a 6 s
   stall once a status line has arrived.
 

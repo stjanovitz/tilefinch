@@ -1175,7 +1175,7 @@ TILEFINCH_OUT_OF_LINE void psp_ui_draw_text_entry(
                 DANZEFF_INPUT_CROSS), character_color, character_scale);
         draw_danzeff_character(
             pixels, width, height, stride,
-            x + (selected ? 34 : 34), y + (selected ? 16 : 18),
+            x + 34, y + (selected ? 16 : 18),
             danzeff_input_character(
                 mode, view->shifted, cell,
                 DANZEFF_INPUT_CIRCLE), character_color, character_scale);

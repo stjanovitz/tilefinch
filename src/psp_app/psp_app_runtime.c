@@ -2305,6 +2305,7 @@ static void psp_queue_provisional_scroll(
 static void psp_serve_queued_page_scrolls(PspNavigationCooperate *cooperate)
 {
     if (!cooperate->active || !cooperate->owner_thread_only
+        || psp_completed_supervisor_page_input_count != 0
         || !__sync_bool_compare_and_swap(&cooperate->presenting, 0u, 1u))
         return;
     uint8_t served = 0;
@@ -2822,7 +2823,10 @@ static void psp_work_ui_tick(bool owner_thread)
         .owner = cooperate->media_surface ? PSP_INPUT_OWNER_MEDIA
             : cooperate->view != NULL ? PSP_INPUT_OWNER_LOADING_PAGE
             : PSP_INPUT_OWNER_PAGE_SERVICE,
-        .loop = !cooperate->owner_page_screen ? PSP_INPUT_LOOP_IN_MENU
+        .loop = owner_thread && (cooperate->pending_page_input_count
+                                 || psp_completed_supervisor_page_input_count)
+            ? PSP_INPUT_LOOP_BEHIND
+            : !cooperate->owner_page_screen ? PSP_INPUT_LOOP_IN_MENU
             : cooperate->forwarded_head != cooperate->forwarded_tail
                 ? PSP_INPUT_LOOP_BEHIND : PSP_INPUT_LOOP_ON_PAGE,
         .pressed = ui_pressed,
@@ -2937,8 +2941,11 @@ static void psp_work_ui_tick(bool owner_thread)
                press served during a layout completion is timed instead. */
             if (cooperate->view != NULL) psp_load_scroll_note_press();
             else if (psp_runtime_cooperate.served_press_us == 0)
+                /* Use the same origin as the queued path: a timed press
+                   can fall due between two completion checkpoints. */
                 psp_runtime_cooperate.served_press_us =
-                    sceKernelGetSystemTimeWide();
+                    scripted ? psp_input_script_request_time(now_us)
+                             : sceKernelGetSystemTimeWide();
 #endif
             cooperate->input_acknowledgements++;
             acknowledgement_started_us =
@@ -3154,6 +3161,7 @@ static bool psp_runtime_apply_completion_scrolls(
 static void psp_runtime_preview_queued_presses(
     PspNavigationCooperate *cooperate)
 {
+    if (psp_completed_supervisor_page_input_count != 0) return;
     int presses = psp_input_queued_page_presses(
         cooperate->pending_page_input, cooperate->pending_page_input_count);
     if (presses == psp_runtime_cooperate.previewed_presses
@@ -3256,7 +3264,8 @@ static void psp_runtime_cooperate_activate(PspNavigationCooperate *cooperate)
 
 /* Resumable owner boundaries: queued page input defers the next unit. */
 #define PSP_COOPERATE_YIELD_BOUNDARY \
-    (TILEFINCH_COOPERATE_PAGE_TASK | TILEFINCH_COOPERATE_RENDER_INPUT \
+    (TILEFINCH_COOPERATE_PAGE_TASK | TILEFINCH_COOPERATE_PAGE_JOB \
+     | TILEFINCH_COOPERATE_RENDER_INPUT \
      | TILEFINCH_COOPERATE_IMAGE_ADMISSION | TILEFINCH_COOPERATE_RESOURCE)
 
 bool psp_platform_cooperate(
@@ -3388,6 +3397,14 @@ bool psp_platform_cooperate(
                             | TILEFINCH_COOPERATE_RENDER_INPUT)) == 0)
             psp_runtime_preview_queued_presses(cooperate);
         if ((boundary & PSP_COOPERATE_YIELD_BOUNDARY) != 0) {
+            /* Unlike a completed task, the active checkpoint still owns
+               pending promises. Only a native page scroll can pass them. */
+            if (boundary & TILEFINCH_COOPERATE_PAGE_JOB) {
+                uint32_t first = psp_completed_supervisor_page_input_count
+                    ? psp_completed_supervisor_page_input[0]
+                    : cooperate->pending_page_input_count ? cooperate->pending_page_input[0] : 0;
+                return !first || (first & ~PSP_INPUT_ROUTE_SCROLL_BUTTONS) != 0;
+            }
             /* These are resumable owner boundaries, not VM interrupts.
                Leave jobs and prepared tiles intact; the main loop dispatches
                queued focus only after the borrowed page work has returned. */
@@ -3453,17 +3470,18 @@ bool psp_platform_cooperate(
         if (tilefinch_view_preview(
                 cooperate->view, &viewport)
             && viewport.maximum_scroll_y > 0
-            && viewport.scroll_y == 0
-            && tilefinch_view_preview_scroll(
-                cooperate->view, 1, true)) {
-            cooperate->validation_preview_scroll_injected = true;
-            cooperate->input_acknowledgements++;
-            (void) tilefinch_view_preview(
-                cooperate->view, &viewport);
-            printf("tilefinch-preview-validation: scroll=page-down "
-                   "y=%d/%d content-end=%d\n",
-                   viewport.scroll_y, viewport.maximum_scroll_y,
-                   viewport.content_end_y);
+            && viewport.scroll_y == 0) {
+            uint64_t request_us = sceKernelGetSystemTimeWide();
+            if (tilefinch_view_preview_scroll(cooperate->view, 1, true)) {
+                cooperate->validation_preview_scroll_injected = true;
+                cooperate->input_acknowledgements++;
+                (void) tilefinch_view_preview(
+                    cooperate->view, &viewport);
+                printf("tilefinch-preview-validation: scroll=page-down "
+                       "y=%d/%d content-end=%d requested-us=%llu\n",
+                       viewport.scroll_y, viewport.maximum_scroll_y,
+                       viewport.content_end_y, (unsigned long long) request_us);
+            }
         }
     }
     int provisional_scroll_requests = __sync_lock_test_and_set(

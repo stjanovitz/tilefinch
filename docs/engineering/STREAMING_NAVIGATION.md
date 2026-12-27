@@ -19,6 +19,11 @@ points are compatibility wrappers around the same candidate-load machinery.
 Blocking convenience functions pump this same object to a terminal result;
 they do not implement a second navigation path.
 
+Promotion replaces the resolved viewport, page, resource cache and load
+accounting. History, preferences, callbacks and the refresh guard stay with
+the live session. A callback can change the next load's policy during
+preparation without the staged page overwriting that decision.
+
 ## Delayed work
 
 Choose the owner of delayed work by what invalidates it:
@@ -26,6 +31,7 @@ Choose the owner of delayed work by what invalidates it:
 | Work | Check before delivery |
 | --- | --- |
 | Navigation request | The request generation is still current and not cancelled. |
+| Native prompt | Check the view turn as well as the document. Switching between Basic, Reader and normal view changes the actionable tree. A refused switch rolls back without invalidating the prompt. |
 | [Child document](JS_RUNTIME.md#loaded-child-documents) | Distinguish a new source assignment from a redirect or a rescan. A reused frame slot does not identify the previous document. |
 | Committed controls, queued activation, or a frame message carrying a key | The same page instance still owns the DOM. Also check the specific control, focus serial, or child frame lifecycle. |
 | Find, remembered Basic positions, and deferred Reader or media recovery | Use the committed document ID. Recheck the layout for Find, the history entry for Basic, and the content or node for recovery. |
@@ -77,6 +83,9 @@ receive offsets, clamped to their new extents.
   layout per token.
 - `DOMContentLoaded`, `load`, and final history adoption occur only after EOF
   and successful finalization.
+- `load` follows `DOMContentLoaded` once the near images, frames, style sheets
+  and scripts the page asked for have settled, at the latest after
+  `SCRIPT_LOAD_EVENT_WAIT_MS`. Lazy and distant resources never hold it.
 
 ## Transactional replacement
 
@@ -147,10 +156,12 @@ real pages:
   and the listeners are kept. The opened document takes every later write,
   from any script, until `document.close()`; the next write after that opens
   it again;
-- written markup is parsed in a microtask (or at `close()`), and a script in
-  it does not run. Chromium runs it as a parser-inserted script; inserting
-  it from the bootstrap would make it script-inserted, which a policy's
-  `'strict-dynamic'` trusts;
+- written markup is parsed in a microtask (or at `close()`), and its scripts
+  run once all of it is in the page. They count as the parser's, so a
+  policy's `'strict-dynamic'` does not trust them. A written `<body>` tag
+  gives its attributes to the page's body;
+- a frame's document is written as a whole and handed to the frame (see
+  [Loaded child documents](JS_RUNTIME.md#loaded-child-documents));
 - a timer's or handler's write while the document is still parsing is
   appended to the body, where Chromium would stop the parse and blank the
   page.

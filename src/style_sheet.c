@@ -119,9 +119,9 @@ static void stylesheet_rank_layer_children(Stylesheet *sheet,
                                            unsigned *next_rank)
 {
     for (size_t i = 0; i < sheet->layer_count; i++) {
-        if (sheet->layer_parents[i] != parent) continue;
+        if (sheet->layers[i].parent != parent) continue;
         stylesheet_rank_layer_children(sheet, (unsigned) i, next_rank);
-        sheet->layer_ranks[i] = (uint8_t) (*next_rank)++;
+        sheet->layers[i].rank = (uint8_t) (*next_rank)++;
     }
 }
 
@@ -134,7 +134,7 @@ static void stylesheet_refresh_layer_keys(Stylesheet *sheet)
         unsigned id = sheet->rules[i].layer & UINT8_MAX;
         if (id < sheet->layer_count) {
             sheet->rules[i].layer =
-                ((unsigned) sheet->layer_ranks[id] << 8) | id;
+                ((unsigned) sheet->layers[id].rank << 8) | id;
         }
     }
     for (size_t i = 0; i < sheet->custom_rule_count; i++) {
@@ -142,7 +142,7 @@ static void stylesheet_refresh_layer_keys(Stylesheet *sheet)
         unsigned id = sheet->custom_rules[i].layer & UINT8_MAX;
         if (id < sheet->layer_count) {
             sheet->custom_rules[i].layer =
-                ((unsigned) sheet->layer_ranks[id] << 8) | id;
+                ((unsigned) sheet->layers[id].rank << 8) | id;
         }
     }
     for (size_t i = 0; i < sheet->transition_rule_count; i++) {
@@ -150,7 +150,7 @@ static void stylesheet_refresh_layer_keys(Stylesheet *sheet)
         unsigned id = sheet->transition_rules[i].layer & UINT8_MAX;
         if (id < sheet->layer_count) {
             sheet->transition_rules[i].layer =
-                ((unsigned) sheet->layer_ranks[id] << 8) | id;
+                ((unsigned) sheet->layers[id].rank << 8) | id;
         }
     }
 }
@@ -164,6 +164,7 @@ static void stylesheet_finalize_rule_order(Stylesheet *sheet)
               compare_rules);
     }
     sheet->focus_rule_index_ready = false;
+    sheet->pointer_rule_index_ready = false;
     sheet->has_rule_index_ready = false;
     update_cascade_ranges(sheet);
     sheet->rule_batch_dirty = false;
@@ -178,7 +179,7 @@ bool stylesheet_build(Stylesheet *sheet, Budget *budget,
     return stylesheet_build_context(sheet, budget, document, &viewport);
 }
 
-static bool stylesheet_initialize(
+bool stylesheet_initialize(
     Stylesheet *sheet, Budget *budget, int viewport_width, int viewport_height,
     int device_width, int device_height)
 {
@@ -193,7 +194,6 @@ static bool stylesheet_initialize(
     sheet->device_height = device_height;
     sheet->prefers_dark = stylesheet_prefers_dark_color_scheme();
     sheet->current_layer = UINT_MAX;
-    memset(sheet->layer_parents, UINT8_MAX, sizeof(sheet->layer_parents));
     stylesheet_read_trace_environment(sheet);
     sheet->resolve_scratch = budget_calloc(
         budget, 1, sizeof(*sheet->resolve_scratch));
@@ -695,10 +695,8 @@ static void style_parsed_ir_builder_finish(
                 .magic = STYLE_PARSED_IR_MAGIC,
                 .version = STYLE_PARSED_IR_VERSION,
                 .flags = (uint16_t) (
-                    (builder->has_motion_keyframes
-                         ? STYLE_PARSED_IR_HAS_MOTION_KEYFRAMES : 0)
-                    | (stylesheet_prefers_dark_color_scheme()
-                         ? STYLE_PARSED_IR_PREFERS_DARK : 0)),
+                    stylesheet_prefers_dark_color_scheme()
+                         ? STYLE_PARSED_IR_PREFERS_DARK : 0),
                 .viewport_width = (uint32_t) viewport_width,
                 .viewport_height = (uint32_t) viewport_height,
                 .operation_count = (uint32_t) builder->operation_count,
@@ -785,8 +783,7 @@ static bool stylesheet_parsed_ir_validate(
     memcpy(&header, ir_data, sizeof(header));
     if (header.magic != STYLE_PARSED_IR_MAGIC
         || header.version != STYLE_PARSED_IR_VERSION
-        || (header.flags & ~(STYLE_PARSED_IR_HAS_MOTION_KEYFRAMES
-                             | STYLE_PARSED_IR_PREFERS_DARK)) != 0
+        || (header.flags & ~STYLE_PARSED_IR_PREFERS_DARK) != 0
         || ((header.flags & STYLE_PARSED_IR_PREFERS_DARK) != 0)
                != stylesheet_prefers_dark_color_scheme()
         || header.operation_count == 0
@@ -853,11 +850,6 @@ StyleParsedIrApplyResult stylesheet_add_parsed_ir_from_context(
         retained_policy = normalized_policy;
     }
     sheet->build_generation = stylesheet_next_generation();
-    if ((header.flags & STYLE_PARSED_IR_HAS_MOTION_KEYFRAMES) != 0) {
-        sheet->has_motion_keyframes = true;
-        if (!sheet->parsing_adopted_sheet)
-            sheet->motion_keyframes_outside_adopted = true;
-    }
     StyleParsedIrInput input = {ir_data, header.operation_count};
     if (!stylesheet_run_source_transaction(sheet, source, source_base_url,
             retained_policy, NULL, stylesheet_parse_ir_body, &input)) {
@@ -867,19 +859,24 @@ StyleParsedIrApplyResult stylesheet_add_parsed_ir_from_context(
     return STYLE_PARSED_IR_APPLIED;
 }
 
-/* Whether the text's only at-rules are conditions, scopes and keyframes. */
-static bool stylesheet_text_at_rules_plain(const char *css, size_t length,
-                                           bool document)
+/* What the text's at-rules leave in the sheet, as STYLE_SOURCE_*: plain
+   when the only ones are conditions, scopes and keyframes. A <style>'s
+   (`document`) may also be others the parser skips. */
+static uint8_t stylesheet_text_at_rules(const char *css, size_t length,
+                                        bool document)
 {
-    if (css == NULL || length == 0) return true;
-    static const char *const allowed[] = {
-        "media", "supports", "keyframes", "-webkit-keyframes",
-        /* A <style>'s only: the queries these leave behind go unused, but
-           an adopted sheet's would move the parse context. */
-        "container", "scope"
+    uint8_t kind = STYLE_SOURCE_PLAIN;
+    if (css == NULL || length == 0) return kind;
+    static const char *const plain[] = {
+        "media", "supports", "keyframes", "-webkit-keyframes"
     };
-    size_t allowed_count = sizeof(allowed) / sizeof(allowed[0])
-        - (document ? 0 : 2u);
+    static const char *const bound[] = {
+        "import", "font-face", "position-try", "counter-style"
+    };
+    static const char *const tables[] = {"layer", "property"};
+    const char *const *names = document ? bound : plain;
+    size_t name_count = document ? sizeof(bound) / sizeof(bound[0])
+                                 : sizeof(plain) / sizeof(plain[0]);
     for (size_t i = 0; i < length; i++) {
         const char *found = memchr(css + i, '@', length - i);
         if (found == NULL) break;
@@ -890,13 +887,17 @@ static bool stylesheet_text_at_rules_plain(const char *css, size_t length,
             end++;
         size_t name_length = end - i - 1;
         bool known = false;
-        for (size_t a = 0; !known && a < allowed_count; a++)
-            known = strlen(allowed[a]) == name_length
-                && strncasecmp(css + i + 1, allowed[a], name_length) == 0;
-        if (!known) return false;
+        for (size_t a = 0; !known && a < name_count; a++)
+            known = strlen(names[a]) == name_length
+                && strncasecmp(css + i + 1, names[a], name_length) == 0;
+        if (known == document) return STYLE_SOURCE_BOUND;
+        for (size_t a = 0; document && a < 2u; a++)
+            if (strlen(tables[a]) == name_length
+                && strncasecmp(css + i + 1, tables[a], name_length) == 0)
+                kind = STYLE_SOURCE_TABLES_LAST;
         i = end - 1;
     }
-    return true;
+    return kind;
 }
 
 bool stylesheet_style_source_removable(const Stylesheet *sheet,
@@ -906,19 +907,41 @@ bool stylesheet_style_source_removable(const Stylesheet *sheet,
         - sheet->scopes.adopted_source_count;
     for (size_t i = 0; i < documents; i++)
         if (sheet->style_source_nodes[i] == element)
-            return sheet->style_source_plain[i] != 0;
+            return sheet->style_source_plain[i] != STYLE_SOURCE_BOUND;
     return false;
+}
+
+void stylesheet_close_source_tables(Stylesheet *sheet)
+{
+    for (size_t i = 0; i < sheet->style_source_count; i++)
+        if (sheet->style_source_plain[i] == STYLE_SOURCE_TABLES_LAST)
+            sheet->style_source_plain[i] = STYLE_SOURCE_BOUND;
+    for (size_t i = 0; i < sheet->registered_property_count; i++)
+        sheet->registered_properties[i].last_source = false;
+}
+
+/* Takes back the layers and registrations of the last source that added
+   any: no other source has used the tables since. */
+static void stylesheet_undo_source_tables(Stylesheet *sheet)
+{
+    if (sheet->layer_count > sheet->style_source_last_layers)
+        sheet->layer_count = sheet->style_source_last_layers;
+    size_t kept = 0;
+    for (size_t i = 0; i < sheet->registered_property_count; i++)
+        if (!sheet->registered_properties[i].last_source)
+            sheet->registered_properties[kept++] =
+                sheet->registered_properties[i];
+    sheet->registered_property_count = kept;
 }
 
 static void stylesheet_head_mark_note(Stylesheet *sheet,
                                       const lxb_dom_node_t *element);
 
-void stylesheet_note_style_source(Stylesheet *sheet,
-                                  const lxb_dom_node_t *element)
+static void stylesheet_track_style_source(Stylesheet *sheet,
+                                          const lxb_dom_node_t *element)
 {
     if (sheet == NULL || element == NULL) return;
     stylesheet_head_mark_note(sheet, element);
-    sheet->motion_source_known = false;
     if (sheet->style_sources_bounded_out) return;
     for (size_t i = 0; i < sheet->style_source_count; i++) {
         if (sheet->style_source_nodes[i] == element) return;
@@ -934,59 +957,43 @@ void stylesheet_note_style_source(Stylesheet *sheet,
     sheet->style_source_nodes[sheet->style_source_count++] = element;
 }
 
+void stylesheet_note_style_source(Stylesheet *sheet,
+                                  const lxb_dom_node_t *element)
+{
+    if (sheet != NULL) stylesheet_close_source_tables(sheet);
+    stylesheet_track_style_source(sheet, element);
+}
+
 void stylesheet_note_style_element(Stylesheet *sheet,
                                    const lxb_dom_node_t *element)
 {
-    stylesheet_note_style_source(sheet, element);
+    if (sheet == NULL || element == NULL) return;
+    stylesheet_track_style_source(sheet, element);
     size_t at = sheet->style_source_count;
     while (at != 0 && sheet->style_source_nodes[at - 1u] != element) at--;
-    if (at == 0) return;
     size_t length = 0;
     const char *css = document_cssom_sheet_text(element, &length);
-    bool plain = css == NULL
-        || stylesheet_text_at_rules_plain(css, length, true);
+    uint8_t kind = stylesheet_text_at_rules(css, length, true);
     for (const lxb_dom_node_t *child = css == NULL ? element->first_child : NULL;
-         plain && child != NULL; child = child->next) {
-        const char *text = document_text_data(child, &length);
-        plain = text == NULL
-            || stylesheet_text_at_rules_plain(text, length, true);
+         kind != STYLE_SOURCE_BOUND && child != NULL; child = child->next) {
+        const char *text = document_text_data((lxb_dom_node_t *) child, &length);
+        uint8_t part = stylesheet_text_at_rules(text, length, true);
+        if (part != STYLE_SOURCE_PLAIN) kind = part;
     }
-    sheet->style_source_plain[at - 1u] = plain;
-    sheet->motion_source_known = at == sheet->style_source_count;
+    if (kind != STYLE_SOURCE_PLAIN) {
+        stylesheet_close_source_tables(sheet);
+        sheet->style_source_last_layers = (uint16_t) sheet->layer_count;
+    }
+    if (at != 0) sheet->style_source_plain[at - 1u] = kind;
 }
 
-/* Takes the animation text of the sources that leave out of motion_css. */
-static TILEFINCH_OUT_OF_LINE void stylesheet_drop_motion(
-    Stylesheet *sheet, const bool *gone, size_t sources)
+/* The summary follows the rules that are left when a source leaves. */
+static void stylesheet_note_keyframes(Stylesheet *sheet)
 {
-    size_t chunks = (size_t) sheet->motion_css_rules
-        + sheet->motion_css_keyframes;
-    size_t at = 0, end = 0, kept = 0;
-    for (size_t i = 0; i < chunks; i++) {
-        size_t length = sheet->motion_css_lengths[i];
-        uint8_t source = sheet->motion_css_sources[i];
-        size_t k = 0;
-        while (k < sources && !(source > 1u && gone[k]
-                                && sheet->style_source_plain[k] == source)) k++;
-        if (k < sources) {
-            if (sheet->motion_css[at] == '@') sheet->motion_css_keyframes--;
-            else sheet->motion_css_rules--;
-        } else {
-            memmove(sheet->motion_css + end, sheet->motion_css + at, length);
-            sheet->motion_css_lengths[kept] = (uint16_t) length;
-            sheet->motion_css_sources[kept++] = source;
-            end += length;
-        }
-        at += length;
-    }
-    if (kept == chunks) return;
-    sheet->motion_css_length = end;
-    sheet->motion_css[end] = '\0';
-    if (sheet->motion_css_keyframes != 0 || sheet->motion_css_bounded_out
-        || sheet->motion_keyframes_untracked) return;
-    sheet->motion_keyframes_outside_adopted = false;
-    if (sheet->scopes.adopted_source_count == 0)
-        sheet->has_motion_keyframes = false;
+    bool found = false;
+    for (size_t i = 0; !found && i < sheet->transition_rule_count; i++)
+        found = sheet->transition_rules[i].kind == STYLE_KEYFRAMES;
+    sheet->has_motion_keyframes = found;
 }
 
 static bool stylesheet_css_mentions(const char *css, size_t length,
@@ -1003,7 +1010,7 @@ static bool stylesheet_css_mentions(const char *css, size_t length,
 bool stylesheet_constructed_text_plain(const char *css, size_t length)
 {
     if (css == NULL || length == 0) return true;
-    return stylesheet_text_at_rules_plain(css, length, false)
+    return stylesheet_text_at_rules(css, length, false) == STYLE_SOURCE_PLAIN
         && !stylesheet_css_mentions(css, length, ":root")
         && !stylesheet_css_mentions(css, length, "rtl")
         && !stylesheet_css_mentions(css, length, "override");
@@ -1176,6 +1183,7 @@ bool stylesheet_append_sources_tracked(
             + (sheet->rules[i].important ? 1u : 0u);
     }
     size_t old_generated_text = sheet->generated_text_count;
+    size_t old_transitions = sheet->transition_rule_count;
     uint64_t signature_before = stylesheet_parse_context_signature(sheet);
     uint64_t fixed_before = stylesheet_head_fixed_signature(sheet);
     unsigned tail_start = sheet->next_order;
@@ -1194,7 +1202,9 @@ bool stylesheet_append_sources_tracked(
         || (sheet->generated_text_count > old_generated_text
             && stylesheet_parse_context_with_text_count(sheet, old_generated_text)
                  == signature_before);
+    /* Keyframes are among the transition rules, with no rule of their own. */
     result->cascade_unchanged = sheet->count == old_count
+        && sheet->transition_rule_count == old_transitions
         && !result->context_changed
         && stylesheet_head_fixed_signature(sheet) == fixed_before;
     /* A selector's normal and important declarations share `order`. Their
@@ -1577,12 +1587,17 @@ bool stylesheet_remove_sources_tracked(
     const unsigned *first = sheet->style_source_first_order;
     bool gone[STYLE_SOURCE_NODE_LIMIT] = {false};
     size_t gone_adopted = 0;
+    bool tables_gone = false;
     for (size_t i = 0; i < count; i++) {
         bool found = false;
         for (size_t k = 0; k < sources; k++) {
             if (sheet->style_source_nodes[k] != nodes[i] || gone[k]) continue;
+            if (k < base && sheet->style_source_plain[k]
+                                == STYLE_SOURCE_BOUND) return false;
             gone[k] = found = true;
             if (k >= base) gone_adopted++;
+            else if (sheet->style_source_plain[k]
+                         == STYLE_SOURCE_TABLES_LAST) tables_gone = true;
             if (nodes[i] != NULL) break;
         }
         if (!found) return false;
@@ -1683,6 +1698,8 @@ bool stylesheet_remove_sources_tracked(
         sheet->transition_rules[transition_kept++] = rule;
     }
     sheet->transition_rule_count = transition_kept;
+    sheet->animation_rules_linked = false;
+    stylesheet_note_keyframes(sheet);
     size_t revert_kept = 0;
     for (size_t j = 0; j < sheet->revert_rule_mask_count; j++) {
         unsigned order = style_removed_order_map(
@@ -1705,7 +1722,6 @@ bool stylesheet_remove_sources_tracked(
         sheet->scopes.shadow_scopes[scopes_kept++] = scope;
     }
     sheet->scopes.shadow_scope_count = (uint16_t) scopes_kept;
-    stylesheet_drop_motion(sheet, gone, sources);
     /* The source table loses the removed entries; the survivors' first
        orders close the gaps. */
     size_t at = 0;
@@ -1725,6 +1741,7 @@ bool stylesheet_remove_sources_tracked(
         at++;
     }
     sheet->style_source_count = at;
+    if (tables_gone) stylesheet_undo_source_tables(sheet);
     sheet->scopes.adopted_source_count = (uint8_t) (held - gone_adopted);
     if (held != 0) sheet->scopes.adopted_rule_order_end -= total;
     /* The orders before the adopted tail moved: a head mark no longer
@@ -1798,28 +1815,6 @@ static bool stylesheet_parse_adopted_sheet(Stylesheet *sheet,
         sheet, document, node, revision, css, length);
     sheet->parsing_scoped_source = false;
     return parsed_ok;
-}
-
-/* stylesheet_parse_adopted_sheet, recording whether this sheet's own rules
-   set the keyframes summary: removing it later recomputes the summary from
-   the sheets that stay. */
-static bool stylesheet_parse_adopted_sheet_noted(Stylesheet *sheet,
-                                                 const PocDocument *document,
-                                                 lxb_dom_node_t *node,
-                                                 uint32_t revision)
-{
-    bool summary = sheet->has_motion_keyframes;
-    sheet->has_motion_keyframes = false;
-    sheet->parsing_adopted_sheet = true;
-    bool parsed = stylesheet_parse_adopted_sheet(sheet, document, node,
-                                                 revision);
-    sheet->parsing_adopted_sheet = false;
-    bool own = sheet->has_motion_keyframes;
-    sheet->has_motion_keyframes = summary || own;
-    if (parsed)
-        document_constructed_sheet_note_keyframes(document, node, revision,
-                                                  own);
-    return parsed;
 }
 
 static bool stylesheet_parse_adopted_sheet_text(
@@ -1903,7 +1898,7 @@ bool stylesheet_add_adopted_sheet(Stylesheet *sheet,
        one is open). */
     bool own_batch = !sheet->rule_batch_active
         && stylesheet_begin_rule_batch(sheet);
-    bool parsed = stylesheet_parse_adopted_sheet_noted(sheet, document,
+    bool parsed = stylesheet_parse_adopted_sheet(sheet, document,
                                                        node, revision);
     if (own_batch && !stylesheet_end_rule_batch(sheet)) parsed = false;
     if (!parsed) return false;
@@ -1948,21 +1943,17 @@ bool stylesheet_add_adopted_sheets(Stylesheet *sheet,
 static uint64_t stylesheet_signature_container_queries(
     uint64_t hash, const Stylesheet *sheet)
 {
-    uint8_t query_count = sheet->conditional_queries == NULL ? 0
-        : sheet->conditional_queries->query_count;
-    uint8_t name_count = sheet->conditional_queries == NULL ? 0
-        : sheet->conditional_queries->name_count;
-    hash = stylesheet_signature_bytes(
-        hash, &query_count, sizeof(query_count));
-    hash = stylesheet_signature_bytes(
-        hash, &name_count, sizeof(name_count));
-    if (sheet->conditional_queries == NULL) return hash;
-    hash = stylesheet_signature_bytes(
-        hash, sheet->conditional_queries->queries,
-        query_count * sizeof(sheet->conditional_queries->queries[0]));
-    hash = stylesheet_signature_bytes(
-        hash, sheet->conditional_queries->names,
-        name_count * sizeof(sheet->conditional_queries->names[0]));
+    const StyleConditionalQueries *queries = sheet->conditional_queries;
+    uint8_t count = queries == NULL ? 0 : queries->query_count;
+    hash = stylesheet_signature_bytes(hash, &count, sizeof(count));
+    for (size_t i = 0; i < count; i++) {
+        const StyleContainerQuery *query = &queries->queries[i];
+        hash = stylesheet_signature_bytes(hash, &query->parent, 1u);
+        hash = stylesheet_signature_bytes(hash, query->name,
+                                          query->name_length + 1u);
+        hash = stylesheet_signature_bytes(hash, query->condition,
+                                          query->condition_length + 1u);
+    }
     return hash;
 }
 
@@ -2001,12 +1992,13 @@ static uint64_t stylesheet_parse_context_with_text_count(
     }
     hash = stylesheet_signature_bytes(
         hash, &sheet->layer_count, sizeof(sheet->layer_count));
-    hash = stylesheet_signature_bytes(
-        hash, sheet->layer_names,
-        sheet->layer_count * sizeof(sheet->layer_names[0]));
-    hash = stylesheet_signature_bytes(
-        hash, sheet->layer_parents,
-        sheet->layer_count * sizeof(sheet->layer_parents[0]));
+    for (size_t i = 0; i < sheet->layer_count; i++) {
+        const StyleLayer *layer = &sheet->layers[i];
+        hash = stylesheet_signature_bytes(
+            hash, layer->name, layer->name == NULL ? 0 : layer->name_length);
+        hash = stylesheet_signature_bytes(
+            hash, &layer->parent, sizeof(layer->parent));
+    }
     /* These intern pools have hard structural caps.  A suffix which consumes
        a slot before an already-compiled external sheet would change which
        later declarations survive a clean document-order rebuild even when
@@ -2015,15 +2007,12 @@ static uint64_t stylesheet_parse_context_with_text_count(
         hash, &sheet->image_url_count, sizeof(sheet->image_url_count));
     hash = stylesheet_signature_bytes(
         hash, &generated_text_count, sizeof(generated_text_count));
-    hash = stylesheet_signature_bytes(
-        hash, &sheet->counter_operation_set_count,
-        sizeof(sheet->counter_operation_set_count));
     uint8_t grid_area_name_count =
         sheet->grid_areas == NULL ? 0 : sheet->grid_areas->name_count;
     uint8_t grid_area_template_count =
         sheet->grid_areas == NULL ? 0 : sheet->grid_areas->template_count;
-    uint8_t grid_track_template_count =
-        sheet->grid_tracks == NULL ? 0 : (uint8_t) sheet->grid_tracks->count;
+    uint16_t grid_track_template_count =
+        sheet->grid_tracks == NULL ? 0 : (uint16_t) sheet->grid_tracks->count;
     uint8_t grid_line_name_count =
         sheet->grid_areas == NULL ? 0 : sheet->grid_areas->line_name_count;
     hash = stylesheet_signature_bytes(
@@ -2062,6 +2051,10 @@ static uint64_t stylesheet_parse_context_with_text_count(
             hash = stylesheet_signature_bytes(
                 hash, &local->family, sizeof(local->family));
         }
+        for (const StyleWaitingFontFace *face = sheet->web_fonts->waiting;
+             face != NULL; face = face->next)
+            hash = stylesheet_signature_bytes(
+                hash, face->name, strlen(face->name) + 1u);
         for (size_t i = 0; i < family_count; i++) {
             const StyleWebFontFamily *family =
                 &sheet->web_fonts->families[i];
@@ -2120,30 +2113,12 @@ static uint64_t stylesheet_head_fixed_signature(const Stylesheet *sheet)
         sheet->grid_areas == NULL ? 0 : sheet->grid_areas->line_name_count
     };
     hash = stylesheet_signature_bytes(hash, grid, sizeof(grid));
-    size_t families = sheet->web_fonts == NULL
-        ? 0 : sheet->web_fonts->family_count;
-    hash = stylesheet_signature_bytes(hash, &families, sizeof(families));
-    size_t locals = sheet->web_fonts == NULL
-        ? 0 : sheet->web_fonts->local_count;
-    hash = stylesheet_signature_bytes(hash, &locals, sizeof(locals));
-    for (size_t i = 0; i < families; i++) {
-        const StyleWebFontFamily *family = &sheet->web_fonts->families[i];
-        for (size_t face = 0; face < TILEFINCH_WEB_FONT_WEIGHT_LIMIT;
-             face++) {
-            hash = stylesheet_signature_bytes(
-                hash, &family->faces[face].source_count,
-                sizeof(family->faces[face].source_count));
-        }
-    }
-    size_t motion[3] = {
-        sheet->motion_css_length, sheet->motion_css_rules,
-        sheet->motion_css_keyframes
+    /* Not which families have slots: that follows the rules in use. */
+    size_t fonts[2] = {
+        sheet->web_fonts == NULL ? 0 : sheet->web_fonts->local_count,
+        sheet->web_fonts == NULL ? 0 : sheet->web_fonts->stats.sources_selected
     };
-    hash = stylesheet_signature_bytes(hash, motion, sizeof(motion));
-    bool flags[2] = {
-        sheet->has_motion_keyframes, sheet->motion_css_bounded_out
-    };
-    hash = stylesheet_signature_bytes(hash, flags, sizeof(flags));
+    hash = stylesheet_signature_bytes(hash, fonts, sizeof(fonts));
     size_t scopes[2] = {
         sheet->scopes.adopted_source_count,
         sheet->scopes.shadow_scope_count
@@ -2167,6 +2142,7 @@ static void stylesheet_head_mark_capture(Stylesheet *sheet)
         .image_variable_count = sheet->image_variable_count,
         .has_scroll_interaction_rules = sheet->has_scroll_interaction_rules,
         .has_cursor_rules = sheet->has_cursor_rules,
+        .has_accent_rules = sheet->has_accent_rules,
         .has_anchor_rules = sheet->has_anchor_rules,
         .has_intrinsic_size_rules = sheet->has_intrinsic_size_rules,
         .anchor_name_count = sheet->anchor_name_count,
@@ -2190,7 +2166,6 @@ static void stylesheet_head_mark_capture(Stylesheet *sheet)
             ? 0 : sheet->image_sources->count,
         .image_source_base_bytes = sheet->image_sources == NULL
             ? 0 : sheet->image_sources->retained_base_bytes,
-        .counter_operation_set_count = sheet->counter_operation_set_count,
         .border_color_set_count = sheet->border_color_set_count,
         .paint_stack_count = sheet->paint_storage == NULL
             ? 0 : sheet->paint_storage->count,
@@ -2261,8 +2236,6 @@ static bool stylesheet_head_mark_applies(const Stylesheet *sheet)
         || mark->image_url_count > sheet->image_url_count
         || mark->image_url_bytes > sheet->image_url_bytes
         || mark->image_source_count > image_sources
-        || mark->counter_operation_set_count
-               > sheet->counter_operation_set_count
         || mark->border_color_set_count > sheet->border_color_set_count
         || mark->paint_stack_count > paint_stacks
         || mark->custom_value_long_bytes > sheet->custom_value_long_bytes
@@ -2451,6 +2424,8 @@ bool stylesheet_truncate_to_head(Stylesheet *sheet, bool body_sources)
     }
     sheet->custom_rule_count = mark.custom_rule_count;
     sheet->transition_rule_count = mark.transition_rule_count;
+    sheet->animation_rules_linked = false;
+    stylesheet_note_keyframes(sheet);
     sheet->revert_rule_mask_count = mark.revert_rule_mask_count;
     for (size_t i = 0; i < mark.declaration_count; i++) {
         StyleDeclaration *d = &sheet->declarations[i];
@@ -2492,11 +2467,7 @@ bool stylesheet_truncate_to_head(Stylesheet *sheet, bool body_sources)
         * sizeof(*sheet->deferred_instructions);
     sheet->math_instruction_count = mark.math_instruction_count;
     sheet->math_program_count = mark.math_program_count;
-    for (size_t i = mark.generated_text_count;
-         i < sheet->generated_text_count; i++) {
-        budget_free(sheet->budget, sheet->generated_texts[i]);
-    }
-    sheet->generated_text_count = mark.generated_text_count;
+    style_generated_texts_truncate(sheet, mark.generated_text_count);
     sheet->generated_text_bytes = mark.generated_text_bytes;
     for (size_t i = mark.image_url_count; i < sheet->image_url_count; i++) {
         budget_free(sheet->budget,
@@ -2516,7 +2487,6 @@ bool stylesheet_truncate_to_head(Stylesheet *sheet, bool body_sources)
         sheet->image_sources->retained_base_bytes =
             mark.image_source_base_bytes;
     }
-    sheet->counter_operation_set_count = mark.counter_operation_set_count;
     sheet->border_color_set_count = mark.border_color_set_count;
     if (sheet->paint_storage != NULL)
         sheet->paint_storage->count = mark.paint_stack_count;
@@ -2535,6 +2505,10 @@ bool stylesheet_truncate_to_head(Stylesheet *sheet, bool body_sources)
         mark.text_tail->used = mark.text_tail_used;
     }
     sheet->selector_chunks_tail = mark.text_tail;
+    /* The container names a layout read were in that text; the next layout
+       lists its own. */
+    if (sheet->conditional_queries != NULL)
+        sheet->conditional_queries->name_list_count = 0;
     sheet->selector_bytes = mark.selector_bytes;
     sheet->selector_storage_bytes = mark.selector_storage_bytes;
     sheet->modern_property_mask = mark.modern_property_mask;
@@ -2552,6 +2526,7 @@ bool stylesheet_truncate_to_head(Stylesheet *sheet, bool body_sources)
     sheet->image_variable_closure_overflow = false;
     sheet->has_scroll_interaction_rules = mark.has_scroll_interaction_rules;
     sheet->has_cursor_rules = mark.has_cursor_rules;
+    sheet->has_accent_rules = mark.has_accent_rules;
     sheet->has_anchor_rules = mark.has_anchor_rules;
     sheet->has_intrinsic_size_rules = mark.has_intrinsic_size_rules;
     sheet->anchor_name_count = mark.anchor_name_count;
@@ -2562,6 +2537,7 @@ bool stylesheet_truncate_to_head(Stylesheet *sheet, bool body_sources)
     sheet->next_order = mark.next_order;
     update_cascade_ranges(sheet);
     sheet->focus_rule_index_ready = false;
+    sheet->pointer_rule_index_ready = false;
     sheet->has_rule_index_ready = false;
     sheet->has_class_hashes_ready = false;
     sheet->has_attribute_memo_count = 0;
@@ -2583,7 +2559,6 @@ bool stylesheet_add_user_css(Stylesheet *sheet, const char *css, size_t length)
        sheet (stylesheet_truncate_to_head). */
     if (sheet->head_mark.state == STYLE_HEAD_MARK_NONE)
         stylesheet_head_mark_capture(sheet);
-    sheet->motion_source_known = false;
     sheet->build_generation = stylesheet_next_generation();
     StyleCssTextInput input = {css, length};
     uint64_t context_before = stylesheet_parse_context_signature(sheet);
@@ -2660,13 +2635,317 @@ bool stylesheet_web_font_source(const Stylesheet *sheet, size_t index,
                     .face_slot = (uint8_t) face,
                     .weight = sheet->web_fonts->loaded.families[slot]
                                   .weights[face],
-                    .text_priority = selected->text_priority[candidate]
+                    .text_priority = selected->text_priority[candidate],
+                    .tried = (selected->tried >> candidate & 1u) != 0,
+                    .adjust = selected->adjust
                 };
                 return true;
             }
         }
     }
     return false;
+}
+
+void stylesheet_web_font_set_tried(Stylesheet *sheet, size_t index,
+                                   bool tried)
+{
+    StylesheetWebFontSource source;
+    if (!stylesheet_web_font_source(sheet, index, &source)) return;
+    StyleWebFontFaceSource *face = &sheet->web_fonts
+        ->families[source.family_slot].faces[source.face_slot];
+    for (unsigned i = 0; i < STYLE_WEB_FONT_SOURCE_LIMIT; i++) {
+        if (face->references[i] != source.reference) continue;
+        face->tried = (uint8_t) (tried ? face->tried | 1u << i
+                                       : face->tried & ~(1u << i));
+    }
+}
+
+void stylesheet_web_fonts_restart(Stylesheet *sheet)
+{
+    StyleWebFonts *fonts = sheet->web_fonts;
+    for (size_t i = 0; fonts != NULL && i < fonts->family_count; i++)
+        for (size_t face = 0; face < TILEFINCH_WEB_FONT_WEIGHT_LIMIT; face++)
+            if (!fonts->loaded.families[i].faces[face].loaded)
+                fonts->families[i].faces[face].tried = 0;
+}
+
+size_t style_web_font_face_slot(const WebFontFamilyFaces *faces,
+                                unsigned weight, unsigned weight_max)
+{
+    const uint16_t *weights = faces->weights;
+    for (size_t i = 0; i < TILEFINCH_WEB_FONT_WEIGHT_LIMIT; i++)
+        if (weights[i] == weight && faces->weight_max[i] == weight_max)
+            return i;
+    size_t slot = weight >= 600 ? 1u : 0u;
+    if (weights[slot] == 0) return slot;
+    for (slot = 2; slot < TILEFINCH_WEB_FONT_WEIGHT_LIMIT; slot++)
+        if (weights[slot] == 0) break;
+    return slot;
+}
+
+StyleWaitingFontFace *style_web_font_wait(Budget *budget,
+                                          StyleWebFonts *fonts,
+                                          const char *name, unsigned weight,
+                                          unsigned weight_max, bool italic)
+{
+    size_t length = strlen(name) + 1u;
+    StyleWaitingFontFace *face = budget_calloc(budget, 1,
+                                               sizeof(*face) + length);
+    if (face == NULL) return NULL;
+    face->weight = (uint16_t) weight;
+    face->weight_max = (uint16_t) weight_max;
+    face->italic = italic;
+    memcpy(face->name, name, length);
+    StyleWaitingFontFace **end = &fonts->waiting;
+    while (*end != NULL) end = &(*end)->next;
+    *end = face;
+    return face;
+}
+
+void style_web_font_release_sources(Budget *budget, StyleWebFonts *fonts,
+                                    StyleWebFontFaceSource *face)
+{
+    for (size_t i = 0; i < face->source_count; i++) {
+        size_t bytes = budget_usable_size(face->references[i])
+            + (face->source_bases[i] == NULL
+                   ? 0 : budget_usable_size(face->source_bases[i]));
+        fonts->retained_source_bytes -= bytes <= fonts->retained_source_bytes
+            ? bytes : fonts->retained_source_bytes;
+        budget_free(budget, face->source_bases[i]);
+        budget_free(budget, face->references[i]);
+    }
+    *face = (StyleWebFontFaceSource) {0};
+}
+
+/* Moves the waiting faces of the slot's family that find a place there. */
+static void style_web_font_seat(Budget *budget, StyleWebFonts *fonts,
+                                unsigned slot)
+{
+    StyleWebFontFamily *family = &fonts->families[slot];
+    WebFontFamilyFaces *faces = &fonts->loaded.families[slot];
+    for (StyleWaitingFontFace **at = &fonts->waiting; *at != NULL;) {
+        StyleWaitingFontFace *face = *at;
+        size_t seat = face->italic != family->italic
+                || strcasecmp(face->name, family->name) != 0
+            ? TILEFINCH_WEB_FONT_WEIGHT_LIMIT
+            : style_web_font_face_slot(faces, face->weight, face->weight_max);
+        if (seat == TILEFINCH_WEB_FONT_WEIGHT_LIMIT
+            || family->faces[seat].source_count != 0) {
+            at = &face->next;
+            continue;
+        }
+        family->faces[seat] = face->source;
+        faces->weights[seat] = face->weight;
+        faces->weight_max[seat] = face->weight_max;
+        *at = face->next;
+        budget_free(budget, face);
+    }
+}
+
+bool stylesheet_web_font_family_slot(Stylesheet *sheet, const char *name,
+                                     unsigned *slot)
+{
+    StyleWebFonts *fonts = sheet == NULL ? NULL : sheet->web_fonts;
+    if (fonts == NULL) return false;
+    /* Italic faces serve a family only when it has no others. */
+    const StyleWaitingFontFace *waiting = NULL;
+    unsigned at = TILEFINCH_WEB_FONT_FAMILY_LIMIT;
+    for (unsigned italic = 0; italic < 2u && waiting == NULL
+             && at == TILEFINCH_WEB_FONT_FAMILY_LIMIT; italic++) {
+        for (unsigned i = (unsigned) fonts->family_count; i-- != 0;)
+            if (fonts->families[i].italic == (italic != 0)
+                && strcasecmp(fonts->families[i].name, name) == 0) at = i;
+        for (waiting = fonts->waiting;
+             waiting != NULL && (waiting->italic != (italic != 0)
+                                 || strcasecmp(waiting->name, name) != 0);
+             waiting = waiting->next) {}
+        if (at != TILEFINCH_WEB_FONT_FAMILY_LIMIT) waiting = NULL;
+    }
+    if (waiting != NULL) {
+        at = (unsigned) fonts->family_count;
+        if (at < TILEFINCH_WEB_FONT_FAMILY_LIMIT) fonts->family_count++;
+        else for (at = 0; at < TILEFINCH_WEB_FONT_FAMILY_LIMIT; at++) {
+            unsigned used = fonts->named >> at & 1u;
+            for (size_t face = 0; face < TILEFINCH_WEB_FONT_WEIGHT_LIMIT;
+                 face++)
+                used |= fonts->loaded.families[at].faces[face].loaded
+                    || fonts->families[at].faces[face].tried != 0;
+            if (used == 0) break;
+        }
+        if (at == TILEFINCH_WEB_FONT_FAMILY_LIMIT) return false;
+        StyleWebFontFamily *family = &fonts->families[at];
+        WebFontFamilyFaces *faces = &fonts->loaded.families[at];
+        bool italic = waiting->italic;
+        for (size_t face = 0; face < TILEFINCH_WEB_FONT_WEIGHT_LIMIT; face++) {
+            if (family->faces[face].source_count != 0) {
+                StyleWaitingFontFace *kept = style_web_font_wait(
+                    sheet->budget, fonts, family->name, faces->weights[face],
+                    faces->weight_max[face], family->italic);
+                if (kept != NULL) kept->source = family->faces[face];
+                else style_web_font_release_sources(sheet->budget, fonts,
+                                                    &family->faces[face]);
+                family->faces[face] = (StyleWebFontFaceSource) {0};
+            }
+            faces->weights[face] = faces->weight_max[face] = 0;
+        }
+        size_t length = strlen(waiting->name) + 1u;
+        memcpy(family->name, waiting->name, length);
+        family->italic = italic;
+        style_web_font_seat(sheet->budget, fonts, at);
+    }
+    if (at == TILEFINCH_WEB_FONT_FAMILY_LIMIT) return false;
+    fonts->named |= (uint8_t) (1u << at);
+    *slot = at;
+    return true;
+}
+
+void stylesheet_web_font_want_weight(Stylesheet *sheet, unsigned slot,
+                                     unsigned weight, uint8_t keep)
+{
+    StyleWebFonts *fonts = sheet->web_fonts;
+    if (fonts == NULL || fonts->waiting == NULL
+        || slot >= fonts->family_count) return;
+    StyleWebFontFamily *family = &fonts->families[slot];
+    WebFontFamilyFaces *faces = &fonts->loaded.families[slot];
+    size_t best = font_family_face_slot_at_weight(faces, weight, false);
+    unsigned distance = best == SIZE_MAX ? UINT_MAX
+        : font_weight_distance(weight, faces->weights[best],
+                               faces->weight_max[best]);
+    StyleWaitingFontFace **wanted_link = NULL;
+    for (StyleWaitingFontFace **link = &fonts->waiting; *link != NULL;
+         link = &(*link)->next) {
+        StyleWaitingFontFace *at = *link;
+        if (at->source.source_count == 0 || at->italic != family->italic
+            || strcasecmp(at->name, family->name) != 0) continue;
+        unsigned other = font_weight_distance(weight, at->weight,
+                                              at->weight_max);
+        if (other >= distance) continue;
+        distance = other;
+        wanted_link = link;
+    }
+    if (wanted_link == NULL) return;
+    StyleWaitingFontFace *wanted = *wanted_link;
+    for (size_t at = 0; at < TILEFINCH_WEB_FONT_WEIGHT_LIMIT; at++) {
+        if ((keep >> at & 1u) != 0 || faces->faces[at].loaded
+            || family->faces[at].tried != 0) continue;
+        StyleWebFontFaceSource source = family->faces[at];
+        uint16_t low = faces->weights[at], high = faces->weight_max[at];
+        family->faces[at] = wanted->source;
+        faces->weights[at] = wanted->weight;
+        faces->weight_max[at] = wanted->weight_max;
+        if (source.source_count == 0) {
+            *wanted_link = wanted->next;
+            budget_free(sheet->budget, wanted);
+        } else {
+            wanted->source = source;
+            wanted->weight = low;
+            wanted->weight_max = high;
+        }
+        return;
+    }
+}
+
+bool stylesheet_web_font_refill(Stylesheet *sheet)
+{
+    StyleWebFonts *fonts = sheet->web_fonts;
+    bool refilled = false;
+    for (size_t slot = 0; fonts != NULL && fonts->waiting != NULL
+             && slot < fonts->family_count; slot++) {
+        StyleWebFontFamily *family = &fonts->families[slot];
+        const WebFontFamilyFaces *faces = &fonts->loaded.families[slot];
+        for (size_t at = 0; at < TILEFINCH_WEB_FONT_WEIGHT_LIMIT; at++) {
+            StyleWebFontFaceSource *face = &family->faces[at];
+            if (face->source_count == 0 || faces->faces[at].loaded
+                || face->tried != (1u << face->source_count) - 1u) continue;
+            StyleWaitingFontFace **next = &fonts->waiting;
+            while (*next != NULL
+                   && ((*next)->italic != family->italic
+                       || (*next)->weight != faces->weights[at]
+                       || (*next)->weight_max != faces->weight_max[at]
+                       || strcasecmp((*next)->name, family->name) != 0))
+                next = &(*next)->next;
+            if (*next == NULL) continue;
+            StyleWaitingFontFace *taken = *next;
+            style_web_font_release_sources(sheet->budget, fonts, face);
+            *face = taken->source;
+            *next = taken->next;
+            budget_free(sheet->budget, taken);
+            refilled = true;
+        }
+    }
+    return refilled;
+}
+
+void stylesheet_use_web_font(Stylesheet *sheet, unsigned slot,
+                             unsigned weight)
+{
+    const WebFontSet *fonts = stylesheet_web_font_set(sheet);
+    if (fonts == NULL || slot >= TILEFINCH_WEB_FONT_FAMILY_LIMIT) return;
+    const WebFontFamilyFaces *faces = &fonts->families[slot];
+    unsigned shift = slot * TILEFINCH_WEB_FONT_WEIGHT_LIMIT;
+    sheet->metric_web_font_faces |=
+        (uint64_t) font_family_face_usage_mask(faces, weight) << shift;
+    size_t primary = font_family_face_slot_at_weight(faces, weight, false);
+    if (primary != SIZE_MAX)
+        sheet->metric_web_font_primary_faces |=
+            UINT64_C(1) << (shift + primary);
+}
+
+/* Whether a face has a source, and one that is not script's. */
+static bool style_web_font_page_source(const StyleWebFontFaceSource *face)
+{
+    return face->source_count != 0
+        && strncmp(face->references[0], STYLE_SCRIPT_FONT_SCHEME,
+                   sizeof(STYLE_SCRIPT_FONT_SCHEME) - 1u) != 0;
+}
+
+bool stylesheet_visit_web_font_rules(const Stylesheet *sheet,
+                                     StylesheetWebFontVisitor visit,
+                                     void *opaque)
+{
+    const StyleWebFonts *fonts = sheet == NULL ? NULL : sheet->web_fonts;
+    if (fonts == NULL) return true;
+    for (unsigned slot = 0; slot < fonts->family_count; slot++) {
+        const WebFontFamilyFaces *faces = &fonts->loaded.families[slot];
+        for (unsigned at = 0; at < TILEFINCH_WEB_FONT_WEIGHT_LIMIT; at++) {
+            const StyleWebFontFamily *family = &fonts->families[slot];
+            StylesheetWebFontRule rule = {
+                family->name, faces->weights[at], faces->weight_max[at],
+                slot, at, family->italic
+            };
+            if (style_web_font_page_source(&family->faces[at])
+                && !visit(opaque, &rule)) return false;
+        }
+    }
+    for (const StyleWaitingFontFace *face = fonts->waiting; face != NULL;
+         face = face->next) {
+        if (!style_web_font_page_source(&face->source)) continue;
+        /* More sources of a face that has been named already. */
+        bool named = false;
+        for (unsigned slot = 0; slot < fonts->family_count && !named; slot++) {
+            const WebFontFamilyFaces *faces = &fonts->loaded.families[slot];
+            if (fonts->families[slot].italic != face->italic
+                || strcasecmp(fonts->families[slot].name, face->name) != 0)
+                continue;
+            for (unsigned at = 0; at < TILEFINCH_WEB_FONT_WEIGHT_LIMIT; at++)
+                named = named || (faces->weights[at] == face->weight
+                                  && faces->weight_max[at] == face->weight_max
+                                  && fonts->families[slot].faces[at]
+                                         .source_count != 0);
+        }
+        for (const StyleWaitingFontFace *other = fonts->waiting;
+             other != face && !named; other = other->next)
+            named = other->weight == face->weight
+                && other->weight_max == face->weight_max
+                && other->italic == face->italic
+                && strcasecmp(other->name, face->name) == 0;
+        StylesheetWebFontRule rule = {
+            face->name, face->weight, face->weight_max, UINT_MAX, 0,
+            face->italic
+        };
+        if (!named && !visit(opaque, &rule)) return false;
+    }
+    return true;
 }
 
 FontFace *stylesheet_web_font_face(Stylesheet *sheet, unsigned family_slot,
@@ -2687,6 +2966,19 @@ FontFace *stylesheet_web_font_face_at(Stylesheet *sheet, unsigned family_slot,
     return &faces->faces[face_slot];
 }
 
+const char *stylesheet_web_font_family(const Stylesheet *sheet, unsigned slot)
+{
+    return sheet == NULL || sheet->web_fonts == NULL
+            || slot >= sheet->web_fonts->family_count
+        ? NULL : sheet->web_fonts->families[slot].name;
+}
+
+WebFontSet *stylesheet_owned_web_font_set(Stylesheet *sheet)
+{
+    return sheet == NULL || sheet->web_fonts == NULL
+           ? NULL : &sheet->web_fonts->loaded;
+}
+
 const WebFontSet *stylesheet_web_font_set(const Stylesheet *sheet)
 {
     return sheet == NULL || sheet->web_fonts == NULL
@@ -2698,12 +2990,28 @@ void stylesheet_share_unchanged_web_fonts(Stylesheet *target,
 {
     if (target == NULL || source == NULL || target->web_fonts == source
         || target->web_fonts == NULL) return;
+    /* What was in use is so again before any rule asks for it. */
+    for (size_t from = 0; from < source->family_count; from++) {
+        const WebFontFamilyFaces *faces = &source->loaded.families[from];
+        unsigned slot = 0;
+        uint8_t keep = 0;
+        for (size_t face = 0; face < TILEFINCH_WEB_FONT_WEIGHT_LIMIT; face++) {
+            if (!faces->faces[face].loaded
+                || !stylesheet_web_font_family_slot(
+                    target, source->families[from].name, &slot)) continue;
+            stylesheet_web_font_want_weight(target, slot,
+                                            faces->weights[face], keep);
+            keep |= font_family_face_usage_mask(
+                &target->web_fonts->loaded.families[slot],
+                faces->weights[face]);
+        }
+    }
     for (size_t to = 0; to < target->web_fonts->family_count; to++) {
         for (size_t from = 0; from < source->family_count; from++) {
-            if (strcmp(target->web_fonts->families[to].name,
-                       source->families[from].name) != 0) continue;
+            if (strcasecmp(target->web_fonts->families[to].name,
+                           source->families[from].name) != 0) continue;
             for (size_t tw = 0; tw < TILEFINCH_WEB_FONT_WEIGHT_LIMIT; tw++) {
-                const StyleWebFontFaceSource *a = &target->web_fonts->families[to].faces[tw];
+                StyleWebFontFaceSource *a = &target->web_fonts->families[to].faces[tw];
                 if (a->source_count == 0) continue;
                 for (size_t sw = 0; sw < TILEFINCH_WEB_FONT_WEIGHT_LIMIT; sw++) {
                     const StyleWebFontFaceSource *b = &source->families[from].faces[sw];
@@ -2725,7 +3033,12 @@ void stylesheet_share_unchanged_web_fonts(Stylesheet *target,
                     if (same && font_face_share_encoded(
                         &target->web_fonts->loaded.families[to].faces[tw],
                         face, target->budget, face->data, face->data_length,
-                        maximum_backend_bytes)) break;
+                        maximum_backend_bytes)) {
+                        a->tried = (uint8_t) ((1u << a->source_count) - 1u);
+                        target->web_fonts->loaded.families[to].faces[tw]
+                            .adjust = a->adjust;
+                        break;
+                    }
                 }
             }
             break;
@@ -2740,11 +3053,14 @@ void stylesheet_release_web_fonts(Budget *budget, StyleWebFonts *fonts)
     for (size_t slot = 0; slot < fonts->family_count; slot++) {
         for (size_t face = 0; face < TILEFINCH_WEB_FONT_WEIGHT_LIMIT; face++) {
             StyleWebFontFaceSource *selected = &fonts->families[slot].faces[face];
-            for (size_t source = 0; source < selected->source_count; source++) {
-                budget_free(budget, selected->source_bases[source]);
-                budget_free(budget, selected->references[source]);
-            }
+            style_web_font_release_sources(budget, fonts, selected);
         }
+    }
+    while (fonts->waiting != NULL) {
+        StyleWaitingFontFace *face = fonts->waiting;
+        fonts->waiting = face->next;
+        style_web_font_release_sources(budget, fonts, &face->source);
+        budget_free(budget, face);
     }
     budget_free(budget, fonts);
 }
@@ -2776,8 +3092,9 @@ void stylesheet_destroy(Stylesheet *sheet)
         }
         style_scopes_release(sheet);
         budget_free(sheet->budget, sheet->rules);
-        budget_free(sheet->budget, sheet->motion_css);
         budget_free(sheet->budget, sheet->focus_rule_indices);
+        budget_free(sheet->budget, sheet->focus_custom_rule_indices);
+        budget_free(sheet->budget, sheet->pointer_rule_indices);
         budget_free(sheet->budget, sheet->has_rule_indices);
         budget_free(sheet->budget, sheet->has_custom_rule_indices);
         budget_free(sheet->budget, sheet->has_class_hashes);
@@ -2785,6 +3102,7 @@ void stylesheet_destroy(Stylesheet *sheet)
         budget_free(sheet->budget, sheet->declarations);
         budget_free(sheet->budget, sheet->declaration_values);
         budget_free(sheet->budget, sheet->revert_rule_masks);
+        budget_free(sheet->budget, sheet->layer_base);
         budget_free(sheet->budget, sheet->declaration_index_slots);
         StyleTextChunk *chunk = sheet->selector_chunks;
         while (chunk != NULL) {
@@ -2793,18 +3111,33 @@ void stylesheet_destroy(Stylesheet *sheet)
             chunk = next;
         }
         budget_free(sheet->budget, sheet->variables);
+        style_long_values_end(sheet, NULL);
         budget_free(sheet->budget, sheet->custom_rules);
         budget_free(sheet->budget, sheet->registered_properties);
+        budget_free(sheet->budget, sheet->layers);
         budget_free(sheet->budget, sheet->anchor_name_hashes);
         budget_free(sheet->budget, sheet->image_variable_hashes);
         budget_free(sheet->budget, sheet->position_try_rules);
         budget_free(sheet->budget, sheet->transition_rules);
-        budget_free(sheet->budget, sheet->conditional_queries);
+        if (sheet->conditional_queries != NULL) {
+            budget_free(sheet->budget, sheet->conditional_queries->queries);
+            budget_free(sheet->budget,
+                        (void *) sheet->conditional_queries->name_lists);
+            budget_free(sheet->budget, sheet->conditional_queries);
+        }
         if (sheet->paint_storage != NULL) {
             for (size_t block = 0;
                  block < sheet->paint_storage->capacity; block++) {
                 budget_free(
                     sheet->budget, sheet->paint_storage->blocks[block]);
+            }
+            for (size_t i = 0; i < STYLE_PAINT_RUN_BUCKETS; i++) {
+                StylePaintRun *run = sheet->paint_storage->runs[i];
+                while (run != NULL) {
+                    StylePaintRun *next = run->next;
+                    budget_free(sheet->budget, run);
+                    run = next;
+                }
             }
             budget_free(sheet->budget, sheet->paint_storage->blocks);
             budget_free(sheet->budget, sheet->paint_storage->hashes);
@@ -2819,7 +3152,19 @@ void stylesheet_destroy(Stylesheet *sheet)
             budget_free(sheet->budget, sheet->grid_tracks->blocks);
             budget_free(sheet->budget, sheet->grid_tracks);
         }
-        budget_free(sheet->budget, sheet->grid_areas);
+        if (sheet->grid_areas != NULL) {
+            StyleGridAreas *areas = sheet->grid_areas;
+            for (unsigned i = 0; i < areas->name_count; i++)
+                budget_free(sheet->budget, areas->names[i]);
+            for (unsigned i = 0; i < areas->line_name_count; i++)
+                budget_free(sheet->budget, areas->line_names[i]);
+            for (unsigned i = 0; i < areas->template_count; i++)
+                budget_free(sheet->budget, areas->templates[i].areas);
+            budget_free(sheet->budget, sheet->grid_areas->names);
+            budget_free(sheet->budget, sheet->grid_areas->line_names);
+            budget_free(sheet->budget, sheet->grid_areas->templates);
+            budget_free(sheet->budget, sheet->grid_areas);
+        }
         budget_free(sheet->budget, sheet->border_color_sets);
         budget_free(sheet->budget, sheet->custom_rule_index);
         budget_free(sheet->budget, (void *) sheet->shadow_carriers);
@@ -2848,11 +3193,8 @@ void stylesheet_destroy(Stylesheet *sheet)
         budget_free(sheet->budget, sheet->selector_append_offsets);
         budget_free(sheet->budget, sheet->math_instructions);
         budget_free(sheet->budget, sheet->math_programs);
-        for (size_t i = 0; i < sheet->generated_text_count; i++) {
-            budget_free(sheet->budget, sheet->generated_texts[i]);
-        }
+        style_generated_texts_truncate(sheet, 0);
         budget_free(sheet->budget, sheet->generated_texts);
-        budget_free(sheet->budget, sheet->counter_operation_sets);
         for (size_t i = 0; i < sheet->image_url_count; i++) {
             StyleImageReference *reference =
                 (StyleImageReference *)
@@ -2874,19 +3216,6 @@ void stylesheet_destroy(Stylesheet *sheet)
     memset(sheet, 0, sizeof(*sheet));
 }
 
-const StyleGradient *stylesheet_background_overlay_gradient(
-    const Stylesheet *sheet, uint16_t one_based_id)
-{
-    const StylePaintStack *stack = stylesheet_paint_stack(
-        sheet, one_based_id);
-    if (stack == NULL || stack->background_count == 0
-        || stack->backgrounds[0].kind != STYLE_PAINT_IMAGE_GRADIENT
-        || stack->backgrounds[0].gradient.stop_count < 2) {
-        return NULL;
-    }
-    return &stack->backgrounds[0].gradient;
-}
-
 const StyleGradient *stylesheet_background_gradient(
     const Stylesheet *sheet, const ComputedStyle *style)
 {
@@ -2896,11 +3225,10 @@ const StyleGradient *stylesheet_background_gradient(
         || (stack->components & STYLE_PAINT_COMPONENT_BACKGROUND_IMAGE) == 0) {
         return NULL;
     }
-    for (size_t i = stack->background_count; i-- > 0;) {
-        if (stack->backgrounds[i].kind == STYLE_PAINT_IMAGE_GRADIENT
-            && stack->backgrounds[i].gradient.stop_count >= 2) {
-            return &stack->backgrounds[i].gradient;
-        }
+    for (size_t i = stack->backgrounds.count; i-- > 0;) {
+        const StylePaintLayer *layer =
+            style_paint_layer(&stack->backgrounds, i);
+        if (layer->kind == STYLE_PAINT_IMAGE_GRADIENT) return &layer->gradient;
     }
     return NULL;
 }
@@ -2922,8 +3250,7 @@ const StyleBoxShadow *stylesheet_box_shadow(
         sheet, computed_style_paint_stack_id(style));
     if (stack == NULL
         || (stack->components & STYLE_PAINT_COMPONENT_BOX_SHADOW) == 0
-        || index >= stack->box_shadow_count
-        || index >= STYLE_BOX_SHADOW_LIMIT) return NULL;
+        || index >= stack->box_shadow_count) return NULL;
     return &stack->box_shadows[index];
 }
 

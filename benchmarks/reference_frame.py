@@ -229,7 +229,7 @@ def read_png_bytes(
         or decompressor.unconsumed_tail
     ):
         raise ValueError(f"{label}: decompressed PNG length is invalid")
-    previous = bytearray(row_bytes)
+    previous = bytes(row_bytes)
     rgb = bytearray(width * height * 3)
     source_at = 0
     output_at = 0
@@ -238,31 +238,40 @@ def read_png_bytes(
         source_at += 1
         encoded = raw[source_at : source_at + row_bytes]
         source_at += row_bytes
-        row = bytearray(row_bytes)
-        for index, value in enumerate(encoded):
-            left = row[index - channels] if index >= channels else 0
-            above = previous[index]
-            upper_left = previous[index - channels] if index >= channels else 0
-            if filter_kind == 0:
-                prediction = 0
-            elif filter_kind == 1:
-                prediction = left
-            elif filter_kind == 2:
-                prediction = above
-            elif filter_kind == 3:
-                prediction = (left + above) // 2
-            elif filter_kind == 4:
-                prediction = paeth(left, above, upper_left)
+        if filter_kind == 0:
+            row = encoded
+        elif filter_kind == 1:
+            row = bytearray(encoded)
+            for i in range(channels, row_bytes):
+                row[i] = (encoded[i] + row[i - channels]) & 255
+        elif filter_kind == 2:
+            # A zero Up residual repeats the entire preceding scanline.
+            if encoded.count(0) == row_bytes:
+                row = previous
             else:
-                raise ValueError(f"{label}: unknown PNG row filter")
-            row[index] = (value + prediction) & 0xFF
+                row = bytes((a + b) & 255 for a, b in zip(encoded, previous))
+        elif filter_kind in (3, 4):
+            row = bytearray(row_bytes)
+            for i, value in enumerate(encoded):
+                left = row[i - channels] if i >= channels else 0
+                above = previous[i]
+                if filter_kind == 3:
+                    prediction = (left + above) // 2
+                else:
+                    upper_left = previous[i - channels] if i >= channels else 0
+                    prediction = paeth(left, above, upper_left)
+                row[i] = (value + prediction) & 255
+        else:
+            raise ValueError(f"{label}: unknown PNG row filter")
+        previous = row
+        if color == 2:
+            rgb[output_at : output_at + row_bytes] = row
+            output_at += row_bytes
+            continue
         for x in range(width):
             offset = x * channels
             if color == 0:
                 red = green = blue = row[offset]
-                alpha = 255
-            elif color == 2:
-                red, green, blue = row[offset : offset + 3]
                 alpha = 255
             elif color == 4:
                 red = green = blue = row[offset]
@@ -274,7 +283,6 @@ def read_png_bytes(
             rgb[output_at + 1] = (green * alpha + 255 * inverse + 127) // 255
             rgb[output_at + 2] = (blue * alpha + 255 * inverse + 127) // 255
             output_at += 3
-        previous = row
     return width, height, bytes(rgb)
 
 

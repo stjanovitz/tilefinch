@@ -38,7 +38,7 @@ bool layout_block_replaced_section(LayoutContext *context,
     int ratio_width = 0, ratio_height = 0;
     if (!replaced_image
         && layout_unloaded_image_ratio(
-               node, style, &ratio_width, &ratio_height)) {
+               context->sheet, node, style, &ratio_width, &ratio_height)) {
         /* An unloaded <img> keeps the box its ratio and one specified
            dimension define (see layout_unloaded_image_ratio). */
         image_width = ratio_width;
@@ -46,6 +46,7 @@ bool layout_block_replaced_section(LayoutContext *context,
         replaced_image = true;
     }
     if (replaced_image) {
+        bool border_box = style->box_sizing_border_box;
         if (style->has_width && !style->width_max_content) {
             /* Block layout has already resolved the percentage against
                the containing block, including any flex/grid assignment.
@@ -53,6 +54,11 @@ bool layout_block_replaced_section(LayoutContext *context,
             int styled_width = style->width_percent ? content_width
                 : resolve_declared_length(context->sheet, style->width,
                                           false, content_width);
+            if (styled_width > 0 && border_box && !style->width_percent) {
+                styled_width -= style->padding.left + style->padding.right
+                    + style->border.left + style->border.right;
+                if (styled_width < 1) styled_width = 1;
+            }
             if (styled_width > 0) {
                 if (!fallback_dimensions) image_height = style->aspect_width > 0
                                && style->aspect_height > 0
@@ -73,6 +79,11 @@ bool layout_block_replaced_section(LayoutContext *context,
         }
         int styled_height = layout_block_style_resolved_height(
             context->sheet, style, image_width, containing_height);
+        if (styled_height > 0 && border_box) {
+            styled_height -= style->padding.top + style->padding.bottom
+                + style->border.top + style->border.bottom;
+            if (styled_height < 1) styled_height = 1;
+        }
         if (styled_height > 0) {
             if (!style->has_width && !assigned_width && image_height > 0 && !fallback_dimensions) {
                 image_width = style->aspect_width > 0
@@ -101,28 +112,13 @@ bool layout_block_replaced_section(LayoutContext *context,
             assigned_width || (style->has_width && !style->width_max_content),
             style->has_height, !fallback_dimensions,
             &image_width, &image_height);
-        bool definite_replaced_width = style->has_width
-            && !style->width_max_content && !style->width_percent;
+        bool definite_replaced_width = (style->has_width
+            && !style->width_max_content && !style->width_percent)
+            || layout_replaced_overflows(node, style, &replaced);
         if (image_width > content_width && !definite_replaced_width) {
             if (!fallback_dimensions) image_height = layout_scale_dimension(
                 image_height, content_width, image_width);
             image_width = content_width;
-        }
-        /* An inline SVG that a flex row shrank below its declared width fits
-           its picture into the box it got, as preserveAspectRatio does. */
-        uint8_t object_fit = style->object_fit;
-        if (image_width > content_width && definite_replaced_width
-            && document_node_is_tag(node, LXB_TAG_SVG)) {
-            image_width = content_width;
-            size_t length = 0;
-            const char *aspect = document_attribute(
-                node, "preserveaspectratio", &length);
-            if (aspect == NULL)
-                aspect = document_attribute(
-                    node, "preserveAspectRatio", &length);
-            if (aspect == NULL || length != 4
-                || memcmp(aspect, "none", 4) != 0)
-                object_fit = STYLE_OBJECT_FIT_CONTAIN;
         }
         if (image_width < 1) image_width = 1;
         if (image_height < 1) image_height = 1;
@@ -136,7 +132,7 @@ bool layout_block_replaced_section(LayoutContext *context,
                 .type = DRAW_IMAGE, .x = content_x, .y = line->y,
                 .width = image_width, .height = image_height,
                 .image = image_available ? block_image : NULL,
-                .image_fit = object_fit,
+                .image_fit = style->object_fit,
                 .text = fixed_image_slot || ratio_image_slot
                     ? (const char *) node : NULL,
                 .font_family = ratio_image_slot ? LAYOUT_IMAGE_SLOT_RATIO : 0,
@@ -145,6 +141,7 @@ bool layout_block_replaced_section(LayoutContext *context,
             draw_command_set_object_position(
                 &command, style->object_position_x,
                 style->object_position_y);
+            layout_place_inline_svg(&command, style);
             if (layout_add_command(context->layout, command) == NULL) {
                 return false;
             }
@@ -197,7 +194,7 @@ bool layout_block_mask_section(LayoutContext *context, lxb_dom_node_t *node,
     if (fixed_mask_slot) {
         const StylePaintStack *stack = stylesheet_paint_stack(
             context->sheet, computed_style_paint_stack_id(style));
-        fixed_mask_slot = stack != NULL && stack->mask_count == 1;
+        fixed_mask_slot = stack != NULL && stack->masks.count == 1;
     }
     bool replaced_mask = image_resource_available(block_mask) || fixed_mask_slot;
     if (replaced_mask) {
@@ -238,9 +235,7 @@ bool layout_block_mask_section(LayoutContext *context, lxb_dom_node_t *node,
         if (fixed_mask_slot && !image_resource_available(block_mask)) {
             command.text_length = computed_style_paint_stack_id(style);
         } else if (plan->mask_layer != NULL) {
-            layout_block_size_paint_image_command(
-                &command, plan->mask_layer, block_mask,
-                mask_width, mask_height);
+            layout_place_mask(&command, plan->mask_layer, block_mask);
         }
         layout_mask_background_gradient(context, style, &command);
         if (layout_add_command(context->layout, command) == NULL) return false;

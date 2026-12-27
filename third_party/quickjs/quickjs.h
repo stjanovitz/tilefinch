@@ -1186,6 +1186,14 @@ const void *JS_GetStackTop(JSRuntime *rt);
    allocate on or re-enter the runtime (Tilefinch profiler GC time). */
 void JS_SetGCHook(JSRuntime *rt, void (*hook)(void *opaque, int begin),
                   void *opaque);
+/* Tilefinch: optional native weak edges for this collection only. Set by
+   the begin hook. Runs with its opaque after JS tracing reaches a fixed
+   point. Mark only pending targets, release the added references in the
+   end hook. No allocation, script, or changes to weak references here. */
+typedef void JSGCWeakTrace(void *opaque, JS_MarkFunc *mark, int last);
+void JS_TraceWeakEdges(JSRuntime *rt, JSGCWeakTrace *trace);
+int JS_GCPendingStatefulTarget(JSRuntime *rt, JSValueConst target,
+                               const JSAtom *plain, int plain_count);
 /* Tilefinch GC pacing: after a collection the allocation threshold
    triggered, the hook gets the heap that collection left (`live`), the
    memory limit and QuickJS's own next threshold (`proposed`) and returns the
@@ -1315,7 +1323,9 @@ int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx);
                                            encode arbitrary object
                                            graph */
 /* Tilefinch: name the runtime's JS_PinAtomTable() atoms by index. Only a
-   runtime holding the same table reads the result. */
+   runtime holding the same table reads the result. Read with
+   JS_READ_OBJ_ROM_DATA, its inner functions are built at their first
+   closure, so the buffer must outlive the runtime. */
 #define JS_WRITE_OBJ_PINNED_ATOMS (1 << 4)
 /* Tilefinch: omit the variable table of a function whose locals nothing
    captures and whose table names none of them (compiled with JS_STRIP_DEBUG

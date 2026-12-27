@@ -234,7 +234,7 @@ static size_t news_link_regions(const LayoutDocument *layout,
     size_t url_length = strlen(url);
     for (size_t i = 0; i < layout->link_count; i++) {
         const LinkRegion *link = &layout->links[i];
-        if ((link->url_length & LAYOUT_LINK_URL_LENGTH_MASK) != url_length
+        if (link->url_length != url_length
             || memcmp(link->url, url, url_length) != 0) continue;
         if (count == 0) {
             *node = link->node;

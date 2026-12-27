@@ -215,6 +215,40 @@ static bool test_sheet_changes_reach_synchronous_reads(void)
          "void probe().offsetWidth;const u=document.createElement('style');"
          "u.textContent='#s{width:200px;height:30px;color:#008000}';"
          "root.appendChild(u)", wide, false},
+        /* Layers and registrations leave with the <style> that made them:
+           the next one orders them anew. */
+        {"a layered <style> gives way to another", setup[0],
+         "const y=(t)=>{const s=document.createElement('style');"
+         "s.textContent=t;document.body.appendChild(s);"
+         "void probe().offsetWidth;return s};"
+         "y('@property --w{syntax:\"<length>\";inherits:false;"
+         "initial-value:9px}@layer a,b;@layer a{#t{width:7px}}').remove();"
+         "y('@layer b,a;@layer a{#h{width:7px}}@layer b{#h{width:8px}}"
+         "#t{width:var(--w,200px);height:30px;color:#008000}')",
+         wide, false},
+        /* The handlers' reads see their own changes, and the committed
+           page holds the sources as the handlers left them. */
+        {"ready and load handlers change the sheets",
+         "globalThis.probe=()=>document.getElementById('t');"
+         "addEventListener('DOMContentLoaded',()=>{"
+         "const q=document.querySelector('style'),o=q.textContent;"
+         "q.textContent='#t{width:5px}';globalThis.w=probe().offsetWidth;"
+         "q.textContent=o});"
+         "addEventListener('load',()=>{"
+         "const s=document.createElement('style');"
+         "s.textContent='#t{width:150px}';document.head.append(s);"
+         "w+=getComputedStyle(probe()).width;s.remove()})",
+         "if(w==='5150px')probe().style.cssText="
+         "'width:200px;height:30px;color:#008000'",
+         wide, false},
+        {"handler changes taken back leave no rules",
+         "globalThis.probe=()=>document.getElementById('t');"
+         "addEventListener('DOMContentLoaded',()=>{"
+         "const q=document.querySelector('style'),o=q.textContent;"
+         "q.textContent='#t{width:5px}';void probe().offsetWidth;"
+         "q.textContent=o})",
+         "probe().style.color='#008000'",
+         "100|10|100|10|100px|rgb(0, 128, 0)", false},
     };
     bool ok = true;
     for (int pass = 0; pass < 3; pass++) {

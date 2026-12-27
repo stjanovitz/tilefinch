@@ -146,7 +146,8 @@ void tf_probe_psp_app_preview_published(
        that the PSP actually showed the moved frame. */
     TilefinchPreview viewport;
     if (shown && cooperate->preview_receipts < 8u
-        && psp_input_script_running() && cooperate->view != NULL
+        && (psp_input_script_running() || psp_validation_preview_scroll == 1)
+        && cooperate->view != NULL
         && tilefinch_view_preview(cooperate->view, &viewport)
         && viewport.pixels == pixels
         && (cooperate->preview_receipts == 0u

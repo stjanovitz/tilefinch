@@ -804,7 +804,8 @@ static bool navigation_stream_eof_parser_mutation_checkpoint(
         || stream->script_disabled_after_failure
         || !stream->session->scripts_enabled
         || !stream->session->document_scripts_enabled
-        || !document_parser_insertions_pending(&stream->parser->document)) {
+        || (!document_parser_insertions_pending(&stream->parser->document)
+            && stream->parser->document.declared_shadow_root_count == 0)) {
         return true;
     }
     NavigationParserScriptAllowance allowance = {0};
@@ -959,6 +960,48 @@ static bool navigation_stream_element_closed(void *opaque,
     return navigation_stream_script_closed(stream, document, element);
 }
 
+/* Both the ordinary path and the exhausted-script-slot path run
+   observers. Rebind only after that callback and re-read script metadata
+   before any caller accounts or evaluates the source. */
+static NavigationParserScriptAllowanceResult navigation_rebind_parser_script(
+    NavigationDocumentStream *stream, uint64_t callback_started,
+    lxb_dom_node_t **element, NavigationParserScriptShape *shape,
+    uint64_t *checkpoint_us)
+{
+    ScriptRuntime *runtime = stream->runtime;
+    long handle = script_runtime_node_weak_handle(runtime, *element);
+    if (handle == 0) {
+        navigation_stream_record_skipped_parser_script(stream);
+        return NAVIGATION_PARSER_SCRIPT_ALLOWANCE_SKIPPED;
+    }
+    NavigationParserScriptAllowance allowance = {0};
+    NavigationParserScriptAllowanceResult result =
+        navigation_stream_prepare_parser_script_allowance(
+            stream, 0u,
+            navigation_elapsed_us(callback_started, navigation_now_us()),
+            &allowance);
+    if (result != NAVIGATION_PARSER_SCRIPT_ALLOWANCE_READY) return result;
+    uint64_t started = navigation_now_us();
+    bool refused = navigation_test_consume_parser_checkpoint_fault(
+        NAVIGATION_TEST_PARSER_CHECKPOINT_MUTATION)
+        || !script_runtime_parser_mutation_checkpoint(runtime);
+    navigation_stream_finish_parser_script_allowance(runtime);
+    if (checkpoint_us)
+        *checkpoint_us = navigation_elapsed_us(started, navigation_now_us());
+    if (!refused) {
+        *element = script_runtime_node_handle_resolve_connected(runtime, handle);
+        if (*element) {
+            *shape = navigation_parser_script_shape(*element);
+            if (shape->parser_blocking)
+                return NAVIGATION_PARSER_SCRIPT_ALLOWANCE_READY;
+        }
+    }
+    return navigation_stream_finish_parser_mutation_checkpoint(
+               stream, started, allowance.deadline_us, refused)
+        ? NAVIGATION_PARSER_SCRIPT_ALLOWANCE_SKIPPED
+        : NAVIGATION_PARSER_SCRIPT_ALLOWANCE_FAILED;
+}
+
 /* The parser-time </script> work, kept out of line so the per-element
    callback above does not pay its stack frame and register saves for every
    other closed element. */
@@ -1008,48 +1051,11 @@ static TILEFINCH_OUT_OF_LINE bool navigation_stream_script_closed(
            intermediate sheet is unobservable and may be skipped. */
         && (session->progressive_paint == NULL
             || !preview_policy_awaiting_first(&stream->preview_policy))) {
-        long element_handle = script_runtime_node_weak_handle(
-            stream->runtime, element);
-        if (element_handle == 0) {
-            navigation_stream_record_skipped_parser_script(stream);
-            return true;
-        }
-        NavigationParserScriptAllowance mutation_allowance = {0};
-        NavigationParserScriptAllowanceResult mutation_allowance_result =
-            navigation_stream_prepare_parser_script_allowance(
-                stream, 0u,
-                navigation_elapsed_us(callback_started, navigation_now_us()),
-                &mutation_allowance);
-        if (mutation_allowance_result
-            != NAVIGATION_PARSER_SCRIPT_ALLOWANCE_READY) {
-            return mutation_allowance_result
-                == NAVIGATION_PARSER_SCRIPT_ALLOWANCE_SKIPPED;
-        }
-        ScriptRuntime *mutation_runtime = stream->runtime;
-        uint64_t mutation_started = navigation_now_us();
-        bool mutation_refused =
-            navigation_test_consume_parser_checkpoint_fault(
-                NAVIGATION_TEST_PARSER_CHECKPOINT_MUTATION)
-            || !script_runtime_parser_mutation_checkpoint(mutation_runtime);
-        navigation_stream_finish_parser_script_allowance(mutation_runtime);
-        if (mutation_refused) {
-            return navigation_stream_finish_parser_mutation_checkpoint(
-                stream, mutation_started, mutation_allowance.deadline_us, true);
-        }
-        element = script_runtime_node_handle_resolve_connected(
-            mutation_runtime, element_handle);
-        if (element == NULL) {
-            return navigation_stream_finish_parser_mutation_checkpoint(
-                stream, mutation_started, mutation_allowance.deadline_us,
-                false);
-        }
-        script_shape = navigation_parser_script_shape(element);
-        if (!script_shape.parser_blocking) {
-            return navigation_stream_finish_parser_mutation_checkpoint(
-                stream, mutation_started, mutation_allowance.deadline_us,
-                false);
-        }
-        parser_blocking = true;
+        NavigationParserScriptAllowanceResult rebound =
+            navigation_rebind_parser_script(stream, callback_started, &element,
+                                            &script_shape, NULL);
+        if (rebound != NAVIGATION_PARSER_SCRIPT_ALLOWANCE_READY)
+            return rebound == NAVIGATION_PARSER_SCRIPT_ALLOWANCE_SKIPPED;
         external = script_shape.external;
         inline_source_bytes = script_shape.inline_source_bytes;
         ScriptRuntimeTelemetry telemetry_before = {0};
@@ -1224,52 +1230,15 @@ static TILEFINCH_OUT_OF_LINE bool navigation_stream_script_closed(
     script_runtime_set_stylesheet(stream->runtime, NULL);
     stream->style_prepare.fresh = false;
     script_runtime_invalidate_document_base(stream->runtime);
-    long element_handle = script_runtime_node_weak_handle(
-        stream->runtime, element);
-    if (element_handle == 0) {
-        navigation_stream_record_skipped_parser_script(stream);
-        return true;
-    }
-    NavigationParserScriptAllowance mutation_allowance = {0};
-    NavigationParserScriptAllowanceResult mutation_allowance_result =
-        navigation_stream_prepare_parser_script_allowance(
-            stream, 0u,
-            navigation_elapsed_us(callback_started, navigation_now_us()),
-            &mutation_allowance);
-    if (mutation_allowance_result
-        != NAVIGATION_PARSER_SCRIPT_ALLOWANCE_READY) {
-        return mutation_allowance_result
-            == NAVIGATION_PARSER_SCRIPT_ALLOWANCE_SKIPPED;
-    }
-    ScriptRuntime *mutation_runtime = stream->runtime;
-    uint64_t mutation_started = navigation_now_us();
-    bool mutation_refused =
-        navigation_test_consume_parser_checkpoint_fault(
-            NAVIGATION_TEST_PARSER_CHECKPOINT_MUTATION)
-        || !script_runtime_parser_mutation_checkpoint(mutation_runtime);
-    navigation_stream_finish_parser_script_allowance(mutation_runtime);
-    uint64_t mutation_finished = navigation_now_us();
-    if (mutation_refused) {
-        return navigation_stream_finish_parser_mutation_checkpoint(
-            stream, mutation_started, mutation_allowance.deadline_us, true);
-    }
-    element = script_runtime_node_handle_resolve_connected(
-        mutation_runtime, element_handle);
-    if (element == NULL) {
-        return navigation_stream_finish_parser_mutation_checkpoint(
-            stream, mutation_started, mutation_allowance.deadline_us, false);
-    }
-    script_shape = navigation_parser_script_shape(element);
-    if (!script_shape.parser_blocking) {
-        return navigation_stream_finish_parser_mutation_checkpoint(
-            stream, mutation_started, mutation_allowance.deadline_us, false);
-    }
-    parser_blocking = true;
+    uint64_t mutation_checkpoint_us = 0;
+    NavigationParserScriptAllowanceResult rebound =
+        navigation_rebind_parser_script(stream, callback_started, &element,
+                                        &script_shape, &mutation_checkpoint_us);
+    if (rebound != NAVIGATION_PARSER_SCRIPT_ALLOWANCE_READY)
+        return rebound == NAVIGATION_PARSER_SCRIPT_ALLOWANCE_SKIPPED;
     external = script_shape.external;
     inline_source_bytes = script_shape.inline_source_bytes;
     uint64_t stylesheet_finished = navigation_now_us();
-    uint64_t mutation_checkpoint_us =
-        navigation_elapsed_us(mutation_started, mutation_finished);
     uint64_t stylesheet_us =
         navigation_elapsed_us(stylesheet_started, stylesheet_finished);
     /* The observer checkpoint runs author callbacks; report it apart from

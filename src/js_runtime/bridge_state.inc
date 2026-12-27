@@ -236,6 +236,27 @@ ElementScrollIntent *js_rt_bridge_scroll_intent_find(
     return NULL;
 }
 
+ElementScrollIntent *js_rt_bridge_scroll_intent_wanted(
+    DomBridge *bridge, const lxb_dom_node_t *node)
+{
+    ElementScrollIntent *intent = js_rt_bridge_scroll_intent_find(bridge, node);
+    return intent == NULL || intent->state != SCROLL_INTENT_WANTED
+        ? NULL : intent;
+}
+
+void js_rt_bridge_scroll_intents_retire(DomBridge *bridge,
+                                        const lxb_dom_node_t *root)
+{
+    size_t kept = 0;
+    for (size_t i = 0; i < bridge->scroll_intent_count; i++) {
+        const lxb_dom_node_t *at = bridge->scroll_intents[i].node;
+        while (at != NULL && at != root) at = at->parent;
+        if (at == NULL)
+            bridge->scroll_intents[kept++] = bridge->scroll_intents[i];
+    }
+    bridge->scroll_intent_count = kept;
+}
+
 ElementScrollIntent *js_rt_bridge_scroll_intent_set(
     DomBridge *bridge, lxb_dom_node_t *node, int scroll_x, int scroll_y)
 {
@@ -247,8 +268,11 @@ ElementScrollIntent *js_rt_bridge_scroll_intent_set(
     } else if (intent == NULL) {
         size_t oldest = 0;
         for (size_t i = 1; i < bridge->scroll_intent_count; i++) {
-            if (bridge->scroll_intents[i].sequence
-                < bridge->scroll_intents[oldest].sequence) oldest = i;
+            const ElementScrollIntent *at = &bridge->scroll_intents[i];
+            const ElementScrollIntent *least = &bridge->scroll_intents[oldest];
+            bool wanted = at->state == SCROLL_INTENT_WANTED;
+            if (wanted == (least->state == SCROLL_INTENT_WANTED)
+                ? at->sequence < least->sequence : !wanted) oldest = i;
         }
         intent = &bridge->scroll_intents[oldest];
     }
@@ -258,9 +282,65 @@ ElementScrollIntent *js_rt_bridge_scroll_intent_set(
         .node = node,
         .sequence = sequence,
         .scroll_x = scroll_x,
-        .scroll_y = scroll_y < 0 ? 0 : scroll_y
+        .scroll_y = scroll_y
     };
     return intent;
+}
+
+void js_rt_bridge_scroll_intents_apply(DomBridge *bridge,
+                                       LayoutDocument *layout,
+                                       ScrollIntentLayout kind)
+{
+    bool whole = kind != SCROLL_INTENT_STALE_LAYOUT
+        && layout->content_limit_y == 0;
+    for (size_t i = 0; i < bridge->scroll_intent_count; i++) {
+        ElementScrollIntent *intent = &bridge->scroll_intents[i];
+        if (!whole && intent->state != SCROLL_INTENT_WANTED) continue;
+        if (intent->state != SCROLL_INTENT_HELD)
+            (void) layout_scroll_node(layout, intent->node, intent->scroll_x,
+                                      intent->scroll_y);
+        const LayoutNodeBox *box = whole
+            ? layout_box_for_node(layout, intent->node) : NULL;
+        /* A box that cannot scroll at all lost its position as one that is
+           gone did: overflow:visible for a while. */
+        if (box != NULL && !box->clips_x && !box->clips_y) box = NULL;
+        if (box == NULL) {
+            if (whole && intent->state == SCROLL_INTENT_HELD)
+                intent->state = SCROLL_INTENT_AWAY;
+            continue;
+        }
+        bool taken = box->scroll_x == intent->scroll_x
+            && box->scroll_y == intent->scroll_y;
+        if (intent->state == SCROLL_INTENT_WANTED && !taken
+            && kind != SCROLL_INTENT_SNAPSHOT) continue;
+        /* A layout made for a script's question may never be shown. */
+        if (kind != SCROLL_INTENT_SNAPSHOT) intent->state = SCROLL_INTENT_HELD;
+        intent->scroll_x = box->scroll_x;
+        intent->scroll_y = box->scroll_y;
+    }
+}
+
+void js_rt_bridge_scroll_element(DomBridge *bridge, lxb_dom_node_t *node,
+                                 int x, int y, bool moving)
+{
+    bool current = bridge->relayout_dirty == NULL || !*bridge->relayout_dirty
+        || js_rt_bridge_flush_synchronous_layout(bridge, node);
+    LayoutDocument *layout = bridge->layout;
+    if (layout != NULL && layout_scroll_node(layout, node, x, y)) {
+        if (!moving) (void) layout_scroll_node_snap(layout, node);
+        const LayoutNodeBox *box = !current || layout->content_limit_y != 0
+            ? NULL : layout_box_for_node(layout, node);
+        if (box != NULL) {
+            /* What the box can take is where it is from now on. */
+            x = box->scroll_x;
+            y = box->scroll_y;
+        }
+    }
+    (void) js_rt_bridge_scroll_intent_set(bridge, node, x, y);
+    if (current && layout != NULL && bridge->host != NULL
+        && bridge->host->geometry_layout == NULL
+        && !bridge->layout_from_parser)
+        js_rt_bridge_scroll_intents_apply(bridge, layout, SCROLL_INTENT_PAGE);
 }
 
 ScriptElementState *js_rt_script_element_state_find(
@@ -283,6 +363,16 @@ ScriptElementState *js_rt_script_element_state_register(
     if (bridge == NULL || node == NULL
         || bridge->script_element_count >= SCRIPT_DYNAMIC_NODE_LIMIT) {
         return NULL;
+    }
+    if (bridge->script_element_count == bridge->script_element_capacity) {
+        size_t capacity = bridge->script_element_capacity == 0 ? 32u
+            : bridge->script_element_capacity * 2u;
+        ScriptElementState *grown = budget_realloc(
+            bridge->budget, bridge->script_elements,
+            capacity * sizeof(*grown));
+        if (grown == NULL) return NULL;
+        bridge->script_elements = grown;
+        bridge->script_element_capacity = capacity;
     }
     state = &bridge->script_elements[bridge->script_element_count++];
     uint32_t identity = ++bridge->next_script_element_identity;
@@ -310,21 +400,16 @@ bool js_rt_node_is_strict_descendant(const lxb_dom_node_t *node,
     return false;
 }
 
-void js_rt_script_element_states_purge_marked(
-    DomBridge *bridge,
-    const unsigned char marked[SCRIPT_DYNAMIC_NODE_LIMIT])
+void js_rt_script_element_states_purge_retiring(DomBridge *bridge)
 {
-    if (bridge == NULL || marked == NULL) return;
+    if (bridge == NULL) return;
     size_t output = 0;
     for (size_t i = 0; i < bridge->script_element_count; i++) {
-        if (marked[i]) continue;
+        if (bridge->script_elements[i].retiring) continue;
         if (output != i) bridge->script_elements[output] =
             bridge->script_elements[i];
         output++;
     }
-    memset(bridge->script_elements + output, 0,
-           (bridge->script_element_count - output)
-               * sizeof(bridge->script_elements[0]));
     bridge->script_element_count = output;
 }
 

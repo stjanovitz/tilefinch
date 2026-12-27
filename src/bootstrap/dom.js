@@ -7,6 +7,9 @@ const __tilefinchRealmGlobal = this;
    Register on first use
    so unused observers do not add eager closures to small startup heaps. */
 const __tilefinchTimerCapacity = [null, null, null, null, 0, null];
+/* Whether the page has the memory to go past the count of a kind any page may
+   have (js_may_grow). */
+const __tilefinchMayGrow = __tilefinchRealmGlobal.__tilefinchHeapRoom;
 /* Object as it is before author code: its statics (create, defineProperty
    and the rest) copied onto a frozen function that calls the realm's own
    Object. Each eager module binds its `Object` to it first thing, so a page
@@ -126,11 +129,12 @@ const __tilefinchObject = (() => {
     mathFloor = Math.floor,
     mathMin = Math.min,
     emptyTaskArguments = Object.freeze([]),
-    /* DOM mutation/event paths are iterative and may safely exceed the
-       renderer's 64-level recursive fast path. Keep a separate finite cap
-       so authored deep trees remain usable without making cycles unbounded. */
-    ancestorLimit = 256,
-    cloneDepthLimit = 64,
+    /* DOM mutation/event paths and the native clone are iterative: these
+       caps only keep a cycle from running without end. Nested templates do
+       recurse, one script call per level. */
+    ancestorLimit = 4096,
+    cloneDepthLimit = 4096,
+    nestedCloneLimit = 64,
     /* A cycle cannot end, so it always reaches the cap: the bound alone
        detects it without a Set and two calls per step on every dispatch. */
     boundedAncestorPath = (start, parentOf) => {
@@ -400,6 +404,7 @@ const __tilefinchObject = (() => {
       if (!__tilefinchSetInnerHTML(fragment.__handle, markup,
           context.nodeType === Node.ELEMENT_NODE ? context.__handle : 0))
         throw new Error("innerHTML mutation failed");
+      exposeParsedIds(fragment.__handle, true);
       return fragment;
     }
     const space = context.namespaceURI,
@@ -432,8 +437,19 @@ const __tilefinchObject = (() => {
   __tilefinchRealmGlobal.__tilefinchTaskRealm = "top";
   let activeTaskKind = "bootstrap",
     activeTaskSequence = 0,
-    nextTaskSequence = 1;
+    nextTaskSequence = 1,
+    currentEvent;
   Object.defineProperties(__tilefinchRealmGlobal, {
+    /* The event whose listener is running. Assigning replaces it. */
+    event: {
+      configurable: true,
+      enumerable: true,
+      get: () => currentEvent,
+      set(value) {
+        Object.defineProperty(this, "event",
+          { value, writable: true, enumerable: true, configurable: true });
+      },
+    },
     __tilefinchActiveTaskKind: {
       configurable: false,
       enumerable: false,
@@ -447,7 +463,13 @@ const __tilefinchObject = (() => {
   });
   __tilefinchRealmGlobal.__tilefinchRunTask = (kind, callback, thisArg, args) => {
     const previousKind = activeTaskKind,
-      previousSequence = activeTaskSequence;
+      previousSequence = activeTaskSequence,
+      previousEvent = currentEvent;
+    /* A listener inside a shadow tree leaves the page's event as it was. */
+    if (args !== undefined && isEvent(args[0]) &&
+        !(shadowRootCreated &&
+          containingShadowRoot(domShared.eventState(args[0]).currentTarget)))
+      currentEvent = args[0];
     activeTaskKind = typeof kind === "string" && kind.length <= 96
       ? kind : String(kind).slice(0, 96);
     activeTaskSequence = nextTaskSequence++;
@@ -464,6 +486,7 @@ const __tilefinchObject = (() => {
     } finally {
       activeTaskKind = previousKind;
       activeTaskSequence = previousSequence;
+      currentEvent = previousEvent;
     }
   };
   const uncaughtErrors = [];
@@ -1033,7 +1056,7 @@ const __tilefinchObject = (() => {
       }
     };
     const nativeNodeMap = (storage, field, node, create, dropCounter) => {
-      const handle = Number(node?.__handle) || 0;
+      const handle = numberFrom(node?.__handle) || 0;
       if (!handle) return null;
       let map = storage.get(handle);
       if (map) return map;
@@ -1116,8 +1139,17 @@ const __tilefinchObject = (() => {
   const formAssociatedTags =
       " button fieldset input object output select textarea img ",
     propertyHandlerRecordToken = {},
+    /* The handlers <body> holds for its window: the first six also exist on
+       every element, the others on Window, body and frameset. */
+    windowEventTypes = ("afterprint beforeprint beforeunload hashchange " +
+      "languagechange message messageerror offline online " +
+      "pagehide pageshow popstate rejectionhandled storage " +
+      "unhandledrejection unload").split(" "),
+    // Own keys are the finite set of cacheable handler names. True also
+    // means that the body's handler belongs to the window.
+    windowForwarded = Object.create(null),
     handlerTarget = (node, type) =>
-      (type === "load" || type === "error") &&
+      windowForwarded[type] === true &&
       node !== __tilefinchRealmGlobal && node === document.body
         ? __tilefinchRealmGlobal : node,
     installEventHandler = (
@@ -1136,6 +1168,8 @@ const __tilefinchObject = (() => {
         map.set(type, record);
       }
       record.sourceToken = token;
+      /* A body that comes later replaces it with its own attribute. */
+      record.beforeBody = node === __tilefinchRealmGlobal && !document.body;
       record.callback = typeof callback === "function" ? callback : null;
       const wantsWrapper = record.callback !== null ||
         token === inlineHandlerRecordToken;
@@ -1187,16 +1221,18 @@ const __tilefinchObject = (() => {
       return (add ? table.addListener : table.removeListener)(
         node, type, wrapper, false);
     },
+    inlineHandlerMisses = new WeakMap(),
     inlineEventHandler = (node, type, name) => {
       const target = handlerTarget(node, type);
-      if (target === __tilefinchRealmGlobal &&
-          (type === "load" || type === "error"))
+      if (target === __tilefinchRealmGlobal && windowForwarded[type] === true)
         node = document.body;
       const retained = eventHandlerMap(target, false);
       if (retained?.has(type)) {
         const value = retained.get(type);
         if (value?.token !== propertyHandlerRecordToken) return value;
-        if (value.sourceToken !== inlineHandlerRecordToken || value.callback)
+        if (value.beforeBody && typeof node?.getAttribute === "function" &&
+            node.getAttribute(name) !== null) value.beforeBody = false;
+        else if (value.sourceToken !== inlineHandlerRecordToken || value.callback)
           return value.callback;
       }
       if (
@@ -1204,8 +1240,20 @@ const __tilefinchObject = (() => {
         typeof node?.getAttribute !== "function"
       )
         return null;
+      const misses = layerGet(inlineHandlerMisses, node);
+      if (misses && misses[type] === true) return null;
       const source = node.getAttribute(name);
-      if (source === null) return null;
+      if (source === null) {
+        // Custom events may have a fresh name on every dispatch.
+        if (windowForwarded[type] === undefined) return null;
+        if (misses) misses[type] = true;
+        else {
+          const next = createObject(null);
+          next[type] = true;
+          layerSet(inlineHandlerMisses, node, next);
+        }
+        return null;
+      }
       let callable = null;
       try {
         /* HTML's handler scope: element, then its form owner when it is
@@ -1236,6 +1284,10 @@ const __tilefinchObject = (() => {
         value = map?.get(type),
         attributePresent = typeof node?.getAttribute === "function" &&
           node.getAttribute(name) !== null;
+      if (node) {
+        const misses = layerGet(inlineHandlerMisses, node);
+        if (misses) delete misses[type];
+      }
       if (attributePresent) {
         /* Reserve (or retain) the handler listener's current position now;
          * compile the changed source lazily immediately before dispatch. */
@@ -1552,65 +1604,126 @@ const __tilefinchObject = (() => {
           : { value, writable: true, enumerable: true, configurable: true };
       },
     };
-  const namedWindowProperties = new Map(),
-    namedWindowLimit = 128;
+  /* `windowProperties` stands behind Window.prototype (HTML 7.2.2.3): what
+     a script declares or sets on the global hides a name there. */
+  const windowProperties = Object.create(null),
+    namedWindowProperties = new Set(),
+    namedDocumentProperties = new Set(),
+    namedWindowLimit = 128,
+    /* The elements a document knows by their name. */
+    namedTag = /^(?:form|img|embed|object|iframe)$/;
   /* Window named properties: a child navigable's target name answers
      first (its WindowProxy; frames.js binds the lookup), then an element
-     id. Own Window properties shadow both. */
+     id. */
   let namedChildNavigable = null;
+  /* What `name` stands for among the elements known by their name: one of
+     them, a collection of several, or undefined. */
+  const namedElements = (name, onDocument) => {
+    const read = () => {
+        const own = onDocument ? document.getElementById(name) : null;
+        return __tilefinchArrayFrom(document.getElementsByName(name)).filter((node) =>
+          namedTag.test(node.localName) &&
+          (onDocument || node.localName !== "iframe")).concat(
+          own && own.getAttribute("name") !== name && (own.localName === "object" ||
+            (own.localName === "img" && own.getAttribute("name"))) ? own : []);
+      },
+      found = read();
+    return found.length > 1
+      ? __tilefinchRealmGlobal.__tilefinchLiveHTMLCollection(read)
+      : onDocument && found[0]?.localName === "iframe"
+        ? found[0].contentWindow : found[0];
+  };
   const namedWindowValue = (name) => {
     const view = namedChildNavigable?.(name);
     return view !== undefined
       ? view
-      : document.getElementById(name) || undefined;
+      : document.getElementById(name) || namedElements(name, false);
   };
   __tilefinchRealmGlobal.__tilefinchBindNamedChildNavigables = (lookup) => {
     delete __tilefinchRealmGlobal.__tilefinchBindNamedChildNavigables;
     namedChildNavigable = lookup;
-    /* Retire a name exposed for a child navigable that nothing answers. */
-    return (name) => {
-      const descriptor = Object.getOwnPropertyDescriptor(__tilefinchRealmGlobal, name);
-      if (!namedWindowProperties.has(name)) return;
-      /* A page can replace our accessor with defineProperty, bypassing
-         its setter. Retire only the exact accessor we installed. */
-      if (descriptor?.get !== namedWindowProperties.get(name)) {
-        namedWindowProperties.delete(name);
-        return;
-      }
-      if (namedWindowValue(name) !== undefined) return;
-      namedWindowProperties.delete(name);
-      delete __tilefinchRealmGlobal[name];
-    };
+    return retireName;
   };
+  /* Retire a name that nothing answers. */
+  const retireName = (name) => {
+    if (!namedWindowProperties.has(name) || namedWindowValue(name) !== undefined) return;
+    namedWindowProperties.delete(name);
+    delete windowProperties[name];
+  };
+  /* Whether a full table has room once names of departed elements go. A
+     sweep that finds none waits for as many more names as it kept. */
+  let namedSweepWait = 0;
+  const namedWindowRoom = () => {
+    if (namedWindowProperties.size < namedWindowLimit ||
+        (namedWindowProperties.size < 4096 &&
+         __tilefinchMayGrow(namedWindowProperties.size))) return true;
+    if (namedSweepWait-- > 0) return false;
+    /* One list of the names present spares a search for each of them. */
+    const present = new Set(),
+      names = __tilefinchNamedElementIds(document.documentElement?.__handle || 0) || [];
+    for (let at = 0; at < names.length; at++)
+      present.add(names[at][0] < "\x03" ? names[at].slice(1) : names[at]);
+    namedWindowProperties.forEach((name) => present.has(name) || retireName(name));
+    namedSweepWait =
+      namedWindowProperties.size < namedWindowLimit ? 0 : namedWindowProperties.size;
+    return !namedSweepWait;
+  };
+  const shadowName = (target, name, value) => {
+    if (target === document) namedDocumentProperties.delete(name);
+    Object.defineProperty(target, name, {
+      configurable: true, enumerable: true, writable: true, value,
+    });
+  };
+  /* A long article can expose thousands of IDs. Keep only the name in
+     each accessor pair, not a separate set of captured lookup inputs. */
+  const nameOn = (name, onDocument) => {
+    (onDocument ? namedDocumentProperties : namedWindowProperties).add(name);
+    Object.defineProperty(onDocument ? document : windowProperties, name, {
+      configurable: true,
+      enumerable: false,
+      get: onDocument ? () => namedElements(name, true) : () => namedWindowValue(name),
+      set: onDocument ? (value) => shadowName(document, name, value)
+                      : (value) => shadowName(__tilefinchRealmGlobal, name, value),
+    });
+  };
+  /* A name that starts with U+0001 is one of the document too, with
+     U+0002 (an iframe's) of the document alone. */
   __tilefinchRealmGlobal.__tilefinchExposeNamedProperty = (name) => {
     name = String(name || "");
+    if (name[0] === "\x01" || name[0] === "\x02") {
+      const alone = name[0] === "\x02";
+      name = name.slice(1);
+      if (name && name.length <= 128 && !(name in document) &&
+          (namedDocumentProperties.size < namedWindowLimit ||
+           __tilefinchMayGrow(namedDocumentProperties.size)))
+        nameOn(name, true);
+      if (alone) return true;
+    }
     if (
       !name ||
       name.length > 128 ||
       namedWindowProperties.has(name) ||
-      namedWindowProperties.size >= namedWindowLimit ||
-      Object.prototype.hasOwnProperty.call(__tilefinchRealmGlobal, name)
+      Object.prototype.hasOwnProperty.call(__tilefinchRealmGlobal, name) ||
+      /* Of very many names, those a script can write as a variable. */
+      (namedWindowProperties.size >= namedWindowLimit && !/^[A-Za-z_$][\w$]*$/.test(name)) ||
+      !namedWindowRoom()
     )
       return false;
-    const descriptor = {
-      configurable: true,
-      enumerable: false,
-      get() {
-        return namedWindowValue(name);
-      },
-      set(value) {
-        namedWindowProperties.delete(name);
-        Object.defineProperty(__tilefinchRealmGlobal, name, {
-          configurable: true,
-          enumerable: true,
-          writable: true,
-          value,
-        });
-      },
-    };
-    namedWindowProperties.set(name, descriptor.get);
-    Object.defineProperty(__tilefinchRealmGlobal, name, descriptor);
+    nameOn(name, false);
     return true;
+  };
+  /* Parsed markup's ids name Window properties, as setAttribute's do, once
+     it is in the document. */
+  let parsedIdsWait = false;
+  const exposeParsedIds = (target, checkWait = false) => {
+    const ids = __tilefinchNamedElementIds(target, checkWait);
+    if (ids === null) {
+      if (checkWait) parsedIdsWait = true;
+      return;
+    }
+    if (!ids) return;
+    for (let at = 0; at < ids.length; at++)
+      __tilefinchRealmGlobal.__tilefinchExposeNamedProperty(ids[at]);
   };
   class EventTarget {}
   class Node extends EventTarget {}
@@ -1741,7 +1854,18 @@ const __tilefinchObject = (() => {
     },
   });
   class CharacterData extends Node {}
+  /* new Text() and new Comment(): the native node, as an object of the
+     subclass that was called, if any. */
+  const madeData = (handle, called, own) => {
+    const node = wrap(handle);
+    if (called !== own) Object.setPrototypeOf(node, nativeLayer(called.prototype));
+    return node;
+  };
   class Text extends CharacterData {
+    constructor(data = "") {
+      super();
+      return madeData(__tilefinchCreateText(String(data)), new.target, Text);
+    }
     get wholeText() {
       let first = this;
       for (let count = 0; count < 8192; count++) {
@@ -1774,7 +1898,12 @@ const __tilefinchObject = (() => {
   };
   class CDATASection extends Text {}
   class ProcessingInstruction extends CharacterData {}
-  class Comment extends CharacterData {}
+  class Comment extends CharacterData {
+    constructor(data = "") {
+      super();
+      return madeData(__tilefinchCreateComment(String(data)), new.target, Comment);
+    }
+  }
   class DocumentType extends Node {}
   class Element extends Node {
     get prefix() {
@@ -1862,6 +1991,8 @@ const __tilefinchObject = (() => {
      stopCryptoScope. They are no globals: a page that could call them
      could fill the reserved slots or end the browser's own work. */
   const domShared = {
+    /* Whether the script heap can take this many more bytes. */
+    memoryFits: __tilefinchRealmGlobal.__tilefinchBlobFits,
     markPlatformLayer,
     createPrivateSlot,
     reflectString,
@@ -1874,6 +2005,8 @@ const __tilefinchObject = (() => {
     asciiLower,
     checkDoctypeName,
     contextFragment,
+    boundedAncestorPath,
+    cssLengthPixels,
     cloneCryptoKey: undefined,
     cryptoKeySize: undefined,
     stopCryptoJobs: undefined,
@@ -1971,11 +2104,28 @@ const __tilefinchObject = (() => {
       return new DOMRect();
     }
   }
-  /* SVG animations do not run. Their controls exist so that a handler that
-     starts one goes on to its other work. */
+  /* SVG animations do not run. One that keeps its last value (fill=freeze)
+     shows it as soon as a script starts it: the raster reads it from an
+     engine marker, and the authored attribute keeps its value. */
   class SVGAnimationElement extends SVGElement {
-    beginElement() {}
-    beginElementAt() {}
+    beginElement() {
+      const read = (name) => this.getAttribute(name) || "",
+        name = read("attributeName"),
+        value = (read("values") || read("to")).trim().replace(/\s*;$/, "")
+          .split(";").pop().trim(),
+        target = (read("href") || read("xlink:href")).startsWith("#")
+          ? document.getElementById(
+              (read("href") || read("xlink:href")).slice(1))
+          : this.parentElement;
+      if (read("fill") !== "freeze" || !name || !value || !target) return;
+      __tilefinchSetAttribute(target.__handle,
+        "data-tilefinch-animated-" + name, name + "=" +
+          (this.localName === "animateTransform"
+            ? (read("type") || "translate") + "(" + value + ")" : value));
+    }
+    beginElementAt() {
+      this.beginElement();
+    }
     endElement() {}
     endElementAt() {}
   }
@@ -2007,6 +2157,7 @@ const __tilefinchObject = (() => {
     return type;
   };
   domShared.validateFormSubmitter = validateFormSubmitter;
+  domShared.submitButtonType = submitButtonType;
   domShared.submitDialog = (form, submitter) => {
     if (!form.isConnected) return;
     for (let at = form.parentElement, depth = 0; at && depth < ancestorLimit;
@@ -2045,7 +2196,8 @@ const __tilefinchObject = (() => {
       if (nativeLayerHas(submittingForms, this)) return;
       nativeLayerAdd(submittingForms, this);
       try {
-        if (!this.noValidate && !submitter?.formNoValidate && !this.checkValidity())
+        if (!this.noValidate && !submitter?.formNoValidate &&
+            !domShared.submissionValid(this))
           return;
         const event = trustedEvent(newEvent("submit", {
           bubbles: true, cancelable: true, submitter,
@@ -2224,7 +2376,7 @@ const __tilefinchObject = (() => {
         get action() {
           const value = this.getAttribute("action") || "";
           try {
-            return new URL(value || location.href, location.href).href;
+            return new URL(value || location.href, document.baseURI).href;
           } catch {
             return value;
           }
@@ -2495,6 +2647,7 @@ const __tilefinchObject = (() => {
     detachedChildNodes = (node) =>
       node.__tilefinchChildNodeList ||
       liveChildNodes(node, () => node.__detachedChildren || []);
+  domShared.memoList = memoList;
   domShared.liveChildNodes = liveChildNodes;
   domShared.detachedChildNodes = detachedChildNodes;
   domShared.elementChildren = (node) => {
@@ -2575,6 +2728,12 @@ const __tilefinchObject = (() => {
       value: name,
     });
   Object.assign(__tilefinchRealmGlobal, domInterfaces);
+  Object.setPrototypeOf(windowProperties, EventTarget.prototype);
+  Object.defineProperty(windowProperties, Symbol.toStringTag, {
+    configurable: true,
+    value: "WindowProperties",
+  });
+  Object.setPrototypeOf(Window.prototype, windowProperties);
   if (!(__tilefinchRealmGlobal instanceof Window))
     Object.setPrototypeOf(__tilefinchRealmGlobal, Window.prototype);
   /* QuickJS gives its global object an internal `global` class tag which
@@ -2611,7 +2770,7 @@ const __tilefinchObject = (() => {
             named = (object, key) =>
               typeof key === "string" && key !== "" && !key.startsWith("__")
                 ? members(object).find(
-                    (item) => item.id === key || item.name === key,
+                    (item) => item.getAttribute("id") === key || item.getAttribute("name") === key,
                   ) ?? null
                 : null;
           const handler = {
@@ -2626,7 +2785,7 @@ const __tilefinchObject = (() => {
                   name = String(name);
                   return (
                     members(object).find(
-                      (item) => item.id === name || item.name === name,
+                      (item) => item.getAttribute("id") === name || item.getAttribute("name") === name,
                     ) ?? null
                   );
                 };
@@ -2644,6 +2803,10 @@ const __tilefinchObject = (() => {
                 return Number(key) < members(object).length;
               return key in object || named(object, key) !== null;
             },
+            ownKeys: (object) =>
+              domShared.collectionKeys(object, members(object)),
+            getOwnPropertyDescriptor: (object, key) =>
+              domShared.collectionProperty(object, key, members(object)),
           };
           const construct = Reflect.construct;
           create = (read, memoize) =>
@@ -3058,15 +3221,25 @@ const __tilefinchObject = (() => {
       };
       Object.defineProperties(host, descriptors);
     };
+  /* The carrier the parser made for a root the markup declared, while
+     attachShadow makes the root object for it. */
+  let declaredCarrier = 0;
   Element.prototype.attachShadow = function attachShadow(init) {
-    if (shadowRootForHost(this))
-      throw new DOMException(
-        "Shadow root already attached",
-        "NotSupportedError",
-      );
-    const mode = String(init?.mode || "");
+    const mode = String(init?.mode || ""), present = shadowRootForHost(this);
     if (mode !== "open" && mode !== "closed")
       throw new TypeError("ShadowRoot mode required");
+    if (present) {
+      const state = attributeState(present);
+      if (!state?.declaredShadow || present.mode !== mode)
+        throw new DOMException(
+          "Shadow root already attached",
+          "NotSupportedError",
+        );
+      /* A declared root is the component's to take over, once. */
+      state.declaredShadow = false;
+      while (present.firstChild) present.removeChild(present.firstChild);
+      return present;
+    }
     const assignment = init?.slotAssignment === undefined
       ? "named" : String(init.slotAssignment);
     if (assignment !== "manual" && assignment !== "named")
@@ -3094,7 +3267,7 @@ const __tilefinchObject = (() => {
     const detached = this.__handle === undefined,
       root = detached
         ? this.ownerDocument.createDocumentFragment()
-        : wrap(__tilefinchCreate("div"));
+        : wrap(declaredCarrier || __tilefinchCreate("div"));
     if (!root) throw new Error("ShadowRoot allocation failed");
     const detachedOperations = detached
       ? {
@@ -3118,9 +3291,11 @@ const __tilefinchObject = (() => {
           },
         });
     if (!detached) {
-      __tilefinchSetAttribute(root.__handle, "style", "display:contents");
-      if (!__tilefinchAppend(this.__handle, root.__handle))
-        throw new Error("ShadowRoot connection failed");
+      if (!declaredCarrier) {
+        __tilefinchSetAttribute(root.__handle, "style", "display:contents");
+        if (!__tilefinchAppend(this.__handle, root.__handle))
+          throw new Error("ShadowRoot connection failed");
+      }
       let registered = registerNativeShadowRoot(root.__handle, false, manual);
       if (!registered) {
         /* Disconnect reactions may already have weakened every eligible
@@ -3224,7 +3399,31 @@ const __tilefinchObject = (() => {
   };
   /* DOM "clone a node": a clonable root comes along whole, even on a shallow
      clone of its host. */
-  const attachShadowRoot = Element.prototype.attachShadow,
+  const attachDeclaredShadow = (host, mode, delegatesFocus, clonable) => {
+      const root = attachShadowRoot.call(host, { mode, delegatesFocus, clonable });
+      attributeState(root, true).declaredShadow = true;
+      return root;
+    },
+    /* setHTMLUnsafe() and parseHTMLUnsafe(): the markup's
+       <template shadowrootmode>s become shadow roots, inner ones first. */
+    declareShadows = (parsed) => {
+      const templates = parsed.querySelectorAll("template");
+      for (let index = 0; index < templates.length; index++) {
+        const template = templates[index], host = template.parentNode,
+          mode = asciiLower(template.getAttribute("shadowrootmode") || ""),
+          named = mode === "open" || mode === "closed";
+        declareShadows(template.content);
+        if (!named || !(host instanceof Element) || shadowRootForHost(host) ||
+            (!host.localName.includes("-") && !shadowHostNames.has(host.localName)))
+          continue;
+        attachDeclaredShadow(host, mode,
+          template.hasAttribute("shadowrootdelegatesfocus"),
+          template.hasAttribute("shadowrootclonable")).appendChild(template.content);
+        template.remove();
+      }
+      return parsed;
+    },
+    attachShadowRoot = Element.prototype.attachShadow,
     cloneClonableShadow = (source, copy) => {
       const root = source instanceof Element && shadowRootForHost(source);
       if (!root || !shadowClonableByRoot.get(root)) return;
@@ -3237,6 +3436,20 @@ const __tilefinchObject = (() => {
       for (const child of root.childNodes)
         shadow.appendChild(child.cloneNode(true));
     };
+  /* The roots the parser made since the last script ran. */
+  domShared.adoptDeclaredShadows = () => {
+    const list = __tilefinchDeclaredShadowRoots();
+    for (let at = 0; list && at < list.length; at += 3) {
+      const host = wrap(list[at]), carrier = list[at + 1], flags = list[at + 2];
+      if (!host || !carrier) continue;
+      declaredCarrier = carrier;
+      try {
+        attachDeclaredShadow(host, flags & 1 ? "closed" : "open", !!(flags & 2), !!(flags & 4));
+      } finally {
+        declaredCarrier = 0;
+      }
+    }
+  };
   Object.defineProperty(Element.prototype, "shadowRoot", Object.getOwnPropertyDescriptor({
     get shadowRoot() {
       const root = shadowRootForHost(this);
@@ -3539,7 +3752,7 @@ const __tilefinchObject = (() => {
   domShared.eventHandlerAttribute = eventHandlerAttribute;
   let preparingWindowHandler = false;
   domShared.prepareWindowHandler = (type) => {
-    if (preparingWindowHandler || (type !== "load" && type !== "error")) return;
+    if (preparingWindowHandler || windowForwarded[type] !== true) return;
     preparingWindowHandler = true;
     try {
       inlineEventHandler(__tilefinchRealmGlobal, type, "on" + type);
@@ -3552,6 +3765,7 @@ const __tilefinchObject = (() => {
      device has no touch screen, as a desktop browser leaves them out. */
   domShared.installEventHandlers = types => {
     for (const type of types) {
+      windowForwarded[type] ??= false;
       const descriptor = eventHandlerAttribute(type);
       for (const prototype of globalEventHandlerPrototypes)
         if (!(("on" + type) in prototype))
@@ -3589,19 +3803,23 @@ const __tilefinchObject = (() => {
     ["pointerlockchange", [Document.prototype]],
     ["pointerlockerror", [Document.prototype]],
     ["visibilitychange", [Document.prototype]],
+    ["readystatechange", [Document.prototype]],
   ]) {
     const descriptor = eventHandlerAttribute(type);
     for (const prototype of prototypes)
       if (!(("on" + type) in prototype))
         Object.defineProperty(prototype, "on" + type, descriptor);
   }
-  /* WindowEventHandlers (not reflected on <body>). */
-  for (const type of ("afterprint beforeprint beforeunload hashchange " +
-      "languagechange pagehide pageshow popstate rejectionhandled storage " +
-      "unhandledrejection unload").split(" "))
+  /* WindowEventHandlers; compat.js reflects them on <body>. */
+  domShared.windowEventTypes = windowEventTypes;
+  for (const type of windowEventTypes) {
+    windowForwarded[type] = true;
     if (!(("on" + type) in Window.prototype))
       Object.defineProperty(Window.prototype, "on" + type,
         eventHandlerAttribute(type));
+  }
+  for (const type of ["blur", "error", "focus", "load", "resize", "scroll"])
+    windowForwarded[type] = true;
   Object.defineProperty(NodeList.prototype, Symbol.toStringTag, {
     configurable: true,
     value: "NodeList",
@@ -3657,8 +3875,7 @@ const __tilefinchObject = (() => {
           (slot) =>
             slot instanceof HTMLSlotElement &&
             containingShadowRoot(slot) === root,
-        )
-        .slice(0, 128);
+        );
       /* Slots retain their parent/root. The cache belongs on that root so
          discarded component trees are not held by a global weak-key value. */
       attributeState(root, true).slots = slots;
@@ -3796,22 +4013,22 @@ const __tilefinchObject = (() => {
           : [];
       if (!flatten) return direct;
       seen.add(slot);
-      const flattened = [];
+      const flattened = [], append = (list, more) => {
+        for (let at = 0; at < more.length; at++) list.push(more[at]);
+      };
       for (const node of direct) {
         if (node instanceof HTMLSlotElement)
-          flattened.push(...assignedNodesInternal(node, true, seen));
+          append(flattened, assignedNodesInternal(node, true, seen));
         else flattened.push(node);
-        if (flattened.length >= 256) break;
       }
       seen.delete(slot);
-      if (flattened.length) return flattened.slice(0, 256);
+      if (flattened.length) return flattened;
       for (const child of slot.childNodes) {
         if (child instanceof HTMLSlotElement)
-          flattened.push(...assignedNodesInternal(child, true, seen));
+          append(flattened, assignedNodesInternal(child, true, seen));
         else flattened.push(child);
-        if (flattened.length >= 256) break;
       }
-      return flattened.slice(0, 256);
+      return flattened;
     },
     removedSignalledSlotsByRoot = new WeakMap(),
     pendingSlotRoots = new Set(),
@@ -3964,10 +4181,11 @@ const __tilefinchObject = (() => {
       /*
        * A component library can construct several independent shadow hosts in
        * one task.  The WPT slotchange matrix reaches 40 live roots before its
-       * compound microtask; 64 remains a small, reference-only bound while
-       * avoiding silent loss at the former 32-root ceiling.
+       * compound microtask, and a page of components far more: a root
+       * dropped here never hears of its content.
        */
-      if (pendingSlotRoots.size >= 64) return;
+      if (pendingSlotRoots.size >= 256
+          && !__tilefinchMayGrow(pendingSlotRoots.size)) return;
       pendingSlotRoots.add(root);
       if (!mutationDeliveryActive)
         preObserverSlotMutationRoots.add(root);
@@ -4030,7 +4248,7 @@ const __tilefinchObject = (() => {
       value: function assign(...nodes) {
         if (!(this instanceof HTMLSlotElement))
           throw new TypeError("Slot required");
-        if (nodes.length > 256)
+        if (nodes.length > 1024)
           throw new DOMException("Slot assignment limit exceeded", "QuotaExceededError");
         const next = [], touched = new Set();
         for (const node of nodes) {
@@ -4317,32 +4535,35 @@ const __tilefinchObject = (() => {
       }
     if (element.hasAttribute("disabled")) return true;
     for (
-      let at = element.parentElement, steps = 0;
+      let child = element, at = child.parentElement, steps = 0;
       at && steps < ancestorLimit;
-      at = at.parentElement, steps++
+      child = at, at = at.parentElement, steps++
     )
       if (
         String(at.localName || "").toLowerCase() === "fieldset" &&
-        at.hasAttribute("disabled")
+        at.hasAttribute("disabled") &&
+        !(child.localName === "legend" && at.querySelector(":scope > legend") === child)
       )
         return true;
     return false;
   };
-  /* For platform.js (:disabled, :enabled) and compat.js (focus), which
+  /* For platform.js (:disabled, :enabled) and compat.js (controls), which
      deletes it. */
   __tilefinchRealmGlobal.__tilefinchFormAssociatedCustomDisabled =
     formAssociatedCustomDisabled;
   HTMLElement.prototype.click = function click() {
-    if (this.disabled || formAssociatedCustomDisabled(this)) {
+    if (domShared.isDisabled(this)) {
       __tilefinchRealmGlobal.__tilefinchLastClickDefault = "disabled";
-      return false;
+      return;
     }
-    const inputReset =
-        this instanceof HTMLInputElement &&
-        String(this.getAttribute("type") || "text").toLowerCase() === "reset",
+    /* What the click activates may be around its target, as for a press. */
+    const owner = domShared.clickOwner?.(this) ?? this,
+      inputReset =
+        owner instanceof HTMLInputElement &&
+        String(owner.getAttribute("type") || "text").toLowerCase() === "reset",
       controlState = inputReset
         ? null
-        : __tilefinchRealmGlobal.__tilefinchBeginControlDefault?.(this) || null,
+        : __tilefinchRealmGlobal.__tilefinchBeginControlDefault?.(owner) || null,
       clickEvent = newEvent("click", {
           bubbles: true,
           cancelable: true,
@@ -4361,51 +4582,50 @@ const __tilefinchObject = (() => {
         false;
     if (!proceed) {
       __tilefinchRealmGlobal.__tilefinchLastClickDefault = "cancelled";
-      return false;
+      return;
     }
-    if (controlHandled || domShared.localAction?.(this)) __tilefinchRealmGlobal.__tilefinchLastClickDefault = "control";
+    if (controlHandled || domShared.localAction?.(owner)) __tilefinchRealmGlobal.__tilefinchLastClickDefault = "control";
     else if (
-      this instanceof HTMLInputElement &&
-      String(this.getAttribute("type") || "text").toLowerCase() === "reset"
+      owner instanceof HTMLInputElement &&
+      String(owner.getAttribute("type") || "text").toLowerCase() === "reset"
     ) {
-      const form = this.form;
+      const form = owner.form;
       __tilefinchRealmGlobal.__tilefinchLastClickDefault =
         form instanceof HTMLFormElement ? "reset" : "no-form";
       if (form instanceof HTMLFormElement)
         __tilefinchRealmGlobal.__tilefinchResetFormFromActivation(form);
     } else if (
-      this instanceof HTMLInputElement &&
-      submitButtonType(this)
+      owner instanceof HTMLInputElement &&
+      submitButtonType(owner)
     ) {
-      const form = this.form;
+      const form = owner.form;
       __tilefinchRealmGlobal.__tilefinchLastClickDefault =
         form instanceof HTMLFormElement ? "submit" : "no-form";
-      if (form instanceof HTMLFormElement) form.requestSubmit(this);
+      if (form instanceof HTMLFormElement) form.requestSubmit(owner);
     }
     else if (
-      this instanceof HTMLButtonElement &&
-      String(this.getAttribute("type") || "submit").toLowerCase() === "reset"
+      owner instanceof HTMLButtonElement &&
+      String(owner.getAttribute("type") || "submit").toLowerCase() === "reset"
     ) {
-      const form = this.form;
+      const form = owner.form;
       __tilefinchRealmGlobal.__tilefinchLastClickDefault =
         form instanceof HTMLFormElement ? "reset" : "no-form";
       if (form instanceof HTMLFormElement) form.reset();
     } else if (
-      this instanceof HTMLButtonElement &&
-      submitButtonType(this) === "submit"
+      owner instanceof HTMLButtonElement &&
+      submitButtonType(owner) === "submit"
     ) {
-      const form = this.form;
+      const form = owner.form;
       __tilefinchRealmGlobal.__tilefinchLastClickDefault =
         form instanceof HTMLFormElement ? "submit" : "no-form";
-      if (form instanceof HTMLFormElement) form.requestSubmit(this);
-    } else if (__tilefinchRealmGlobal.__tilefinchDetailsDefault?.(this))
+      if (form instanceof HTMLFormElement) form.requestSubmit(owner);
+    } else if (__tilefinchRealmGlobal.__tilefinchDetailsDefault?.(owner))
       __tilefinchRealmGlobal.__tilefinchLastClickDefault = "details";
-    else if (__tilefinchRealmGlobal.__tilefinchLabelDefault?.(this, false))
+    else if (__tilefinchRealmGlobal.__tilefinchLabelDefault?.(owner, false))
       __tilefinchRealmGlobal.__tilefinchLastClickDefault = "label";
-    else if (domShared.navigateLink && !domShared.navigateLink(this, false))
+    else if (domShared.navigateLink && !domShared.navigateLink(owner, false))
       __tilefinchRealmGlobal.__tilefinchLastClickDefault = "navigation";
     else __tilefinchRealmGlobal.__tilefinchLastClickDefault = "none";
-    return true;
   };
   Element.prototype.insertAdjacentHTML = function insertAdjacentHTML(position, source) {
     position = String(position).toLowerCase();
@@ -4430,121 +4650,23 @@ const __tilefinchObject = (() => {
       this.parentNode.insertBefore(fragment, this.nextSibling);
   };
   /* The HTML setters. chatgpt.com's unauthenticated composer refuses to
-     initialize without them and otherwise fetches a polyfill first.
-     Declarative shadow roots are not parsed, so this is innerHTML. */
+     initialize without them and otherwise fetches a polyfill first. */
   Element.prototype.setHTMLUnsafe = function setHTMLUnsafe(html) {
-    this.innerHTML = String(html);
+    const target = this.localName === "template" ? this.content : this;
+    target.replaceChildren(
+      declareShadows(contextFragment(this, String(html), target)));
   };
   if (typeof ShadowRoot === "function")
     ShadowRoot.prototype.setHTMLUnsafe = function setHTMLUnsafe(html) {
-      this.innerHTML = String(html);
+      this.replaceChildren(
+        declareShadows(contextFragment(this.host, String(html), this)));
     };
   if (typeof Document === "function")
     Document.parseHTMLUnsafe = function parseHTMLUnsafe(html) {
-      return new DOMParser().parseFromString(String(html), "text/html");
+      return declareShadows(
+        new DOMParser().parseFromString(String(html), "text/html"));
     };
-  /* Web Animations introspection over the animations Element.animate
-     started. chatgpt.com calls element.getAnimations().some(...) without a
-     feature test while positioning its composer. Stylesheet transitions are
-     not listed. */
-  /* The animation an effect belongs to supplies its local time; chatgpt.com's
-     streaming renderer reads effect.getComputedTiming().endTime to pace its
-     word reveal. */
-  const timingNumber = (value, fallback) => {
-    const number = Number(value);
-    return Number.isFinite(number) && number >= 0 ? number : fallback;
-  };
-  __tilefinchRealmGlobal.KeyframeEffect = class KeyframeEffect {
-    #target;
-    #keyframes;
-    #timing;
-    /* The clock reaches its animation and so this effect: kept here, not in
-       a WeakMap whose value would reach its key. */
-    #clock;
-    static {
-      __tilefinchRealmGlobal.__tilefinchBindEffectClock = (effect, clock) => {
-        if (#clock in Object(effect)) effect.#clock = clock;
-      };
-    }
-    constructor(target, keyframes, options) {
-      this.#target = target ?? null;
-      this.#keyframes = isArray(keyframes)
-        ? keyframes.slice(0, 16).map((frame) => ({ ...frame }))
-        : keyframes && typeof keyframes === "object"
-          ? [{ ...keyframes }]
-          : [];
-      const timing =
-        typeof options === "number"
-          ? { duration: options }
-          : options && typeof options === "object"
-            ? options
-            : {};
-      const easing = __tilefinchRealmGlobal.__tilefinchTimingFunction(
-        timing.easing === undefined ? "linear" : String(timing.easing),
-      );
-      if (easing === null) throw new TypeError("Invalid easing");
-      this.#timing = {
-        delay: timingNumber(timing.delay, 0),
-        endDelay: timingNumber(timing.endDelay, 0),
-        fill: ["none", "forwards", "backwards", "both", "auto"].includes(
-          String(timing.fill),
-        )
-          ? String(timing.fill)
-          : "auto",
-        iterationStart: timingNumber(timing.iterationStart, 0),
-        iterations: timingNumber(timing.iterations, 1),
-        duration: timingNumber(timing.duration, 0),
-        direction: [
-          "normal",
-          "reverse",
-          "alternate",
-          "alternate-reverse",
-        ].includes(String(timing.direction))
-          ? String(timing.direction)
-          : "normal",
-        easing,
-      };
-    }
-    get target() {
-      return this.#target;
-    }
-    getKeyframes() {
-      return this.#keyframes.map((frame) => ({ ...frame }));
-    }
-    getTiming() {
-      return { ...this.#timing };
-    }
-    getComputedTiming() {
-      const timing = this.#timing,
-        activeDuration = timing.duration * timing.iterations,
-        endTime = Math.max(
-          0,
-          timing.delay + activeDuration + timing.endDelay,
-        ),
-        clock = this.#clock,
-        localTime = clock ? clock() : null;
-      let progress = null,
-        currentIteration = null;
-      if (
-        typeof localTime === "number" &&
-        localTime >= timing.delay &&
-        localTime < timing.delay + activeDuration &&
-        timing.duration > 0
-      ) {
-        const elapsed = localTime - timing.delay;
-        currentIteration = Math.floor(elapsed / timing.duration);
-        progress = (elapsed % timing.duration) / timing.duration;
-      }
-      return {
-        ...timing,
-        activeDuration,
-        endTime,
-        localTime,
-        progress,
-        currentIteration,
-      };
-    }
-  };
+  /* The animations script started; those of stylesheets are not listed. */
   Element.prototype.getAnimations = function getAnimations() {
     return __tilefinchRealmGlobal.__tilefinchElementAnimations?.(this) || [];
   };
@@ -4690,14 +4812,18 @@ const __tilefinchObject = (() => {
     if (!node) throw new TypeError("Invalid classList receiver");
     return node;
   };
-  const classListTokens = (list) =>
+  const classListTokensFromRaw = (raw) =>
         [
           ...new Set(
-            String(classListNode(list).getAttribute(list[tokenListAttribute]) || "")
+            String(raw || "")
               .split(/[\t\n\f\r ]+/)
               .filter(Boolean),
           ),
         ];
+  const classListTokens = (list) =>
+        classListTokensFromRaw(
+          classListNode(list).getAttribute(list[tokenListAttribute]),
+        );
   const validateClassToken = (token) => {
         token = String(token);
         if (!token)
@@ -4776,10 +4902,10 @@ const __tilefinchObject = (() => {
             return;
           }
           if (rawContainsClassToken(raw, token)) {
-            writeClassTokens(this, classListTokens(this));
+            node.setAttribute(attr, classListTokensFromRaw(raw).join(" "));
             return;
           }
-          const tokens = classListTokens(this);
+          const tokens = classListTokensFromRaw(raw);
           tokens.push(token);
           node.setAttribute(attr, tokens.join(" "));
           return;
@@ -4797,10 +4923,10 @@ const __tilefinchObject = (() => {
           const raw = node.getAttribute(attr);
           if (raw === null) return;
           if (!rawContainsClassToken(raw, token)) {
-            writeClassTokens(this, classListTokens(this));
+            node.setAttribute(attr, classListTokensFromRaw(raw).join(" "));
             return;
           }
-          const tokens = classListTokens(this);
+          const tokens = classListTokensFromRaw(raw);
           const out = [];
           for (let i = 0; i < tokens.length; i++)
             if (tokens[i] !== token) out.push(tokens[i]);
@@ -4809,22 +4935,32 @@ const __tilefinchObject = (() => {
         }
         const removed = new Set(values.map(validateClassToken));
         const node = classListNode(this), attr = this[tokenListAttribute];
-        if (node.getAttribute(attr) === null) return;
-        const before = classListTokens(this),
+        const raw = node.getAttribute(attr);
+        if (raw === null) return;
+        const before = classListTokensFromRaw(raw),
           after = before.filter((value) => !removed.has(value));
-        writeClassTokens(this, after);
+        node.setAttribute(attr, after.join(" "));
       },
       toggle(token, force = undefined) {
         token = validateClassToken(token);
-        /* One parse: the same writes add() and remove() would make. */
-        const tokens = classListTokens(this),
-          present = tokens.includes(token),
-          next = force === undefined ? !present : !!force;
+        const node = classListNode(this), attr = this[tokenListAttribute];
+        const raw = node.getAttribute(attr);
+        const present = raw !== null && rawContainsClassToken(raw, token);
+        const next = force === undefined ? !present : !!force;
         if (next && !present) {
-          tokens.push(token);
-          writeClassTokens(this, tokens);
-        } else if (!next && present)
-          writeClassTokens(this, tokens.filter((value) => value !== token));
+          if (raw === null || raw === "") {
+            node.setAttribute(attr, token);
+          } else {
+            const tokens = classListTokensFromRaw(raw);
+            tokens.push(token);
+            node.setAttribute(attr, tokens.join(" "));
+          }
+        } else if (!next && present) {
+          const tokens = classListTokensFromRaw(raw), out = [];
+          for (let i = 0; i < tokens.length; i++)
+            if (tokens[i] !== token) out.push(tokens[i]);
+          node.setAttribute(attr, out.join(" "));
+        }
         return next;
       },
       replace(oldToken, newToken) {
@@ -4941,6 +5077,7 @@ const __tilefinchObject = (() => {
     if (attribute) Object.defineProperty(list, tokenListAttribute, { value: attribute });
     return new Proxy(list, classListProxyHandler);
   }
+  domShared.tokenList = makeClassList;
   const classListValue = Symbol("classList value");
   const classListDescriptor = {
     configurable: true,
@@ -5265,14 +5402,23 @@ const __tilefinchObject = (() => {
   // Receiver-only operations share function objects across native wrappers.
   // Keep handle/rebinding and listener closures per node, and copy descriptors
   // (not values) so own-property accessors and subclass overrides are preserved.
-  /* img.width and height (unsigned long): the attribute's dimension, else
-     the natural size, else 0. A rendered image reports its attribute or
-     natural size, not its laid-out box. */
+  /* img.width and height (unsigned long): a loaded picture's content box
+     where it is rendered, else the attribute's dimension, else the natural
+     size, else 0. */
   const imageDimension = (image, name) => {
+    const [size, field, before, after] = name === "width"
+        ? ["naturalWidth", 6, "padding-left", "padding-right"]
+        : ["naturalHeight", 7, "padding-top", "padding-bottom"],
+      natural = image[size] || 0;
+    if (natural && readLayoutGeometry(image)) {
+      const box = layoutGeometryFields[field],
+        style = getComputedStyle(image),
+        padding = (side) => parseFloat(style.getPropertyValue(side)) || 0;
+      return mathFloor(Math.max(0, box - padding(before) - padding(after)) + 0.5);
+    }
     const match = /^[\t\n\f\r ]*\+?([0-9]+)/.exec(image.getAttribute(name) ?? "");
     return match && match[1].length < 11 && +match[1] <= 2147483647
-      ? +match[1]
-      : image[name === "width" ? "naturalWidth" : "naturalHeight"] || 0;
+      ? +match[1] : natural;
   };
   /* The computed values offsetParent reads per ancestor, in one native
      call; an entry the native leaves undefined takes the general path. */
@@ -5285,6 +5431,9 @@ const __tilefinchObject = (() => {
       return (index) => values?.[index] ??
         (style ||= getComputedStyle(element)).getPropertyValue(OFFSET_STYLE_NAMES[index]);
     };
+  /* Controls whose read-only type is their tag name. */
+  const fixedControlType = (tag) =>
+    tag === "textarea" || tag === "output" || tag === "fieldset";
   const controlSupportsSelection = (control) => {
     if (control instanceof HTMLTextAreaElement) return true;
     if (!(control instanceof HTMLInputElement)) return false;
@@ -5349,11 +5498,16 @@ const __tilefinchObject = (() => {
       this.setAttribute("class", value);
     },
     get contentEditable() {
-      const value = this.getAttribute("contenteditable");
-      return value === null ? "inherit" : value;
+      const value = this.getAttribute("contenteditable")?.toLowerCase();
+      return value === "" ? "true" : value === "true" || value === "false" ||
+        value === "plaintext-only" ? value : "inherit";
     },
     set contentEditable(value) {
-      this.setAttribute("contenteditable", String(value));
+      value = String(value).toLowerCase();
+      if (value === "inherit") this.removeAttribute("contenteditable");
+      else if (value === "true" || value === "false" || value === "plaintext-only")
+        this.setAttribute("contenteditable", value);
+      else throw new DOMException("Not a contentEditable state", "SyntaxError");
     },
     get isContentEditable() {
       for (
@@ -5367,58 +5521,18 @@ const __tilefinchObject = (() => {
       return false;
     },
     get hidden() {
-      return this.hasAttribute("hidden");
+      const value = this.getAttribute("hidden");
+      return value === null ? false
+        : value.toLowerCase() === "until-found" ? "until-found" : true;
     },
     set hidden(value) {
-      this.toggleAttribute("hidden", !!value);
+      if (typeof value === "string" && value.toLowerCase() === "until-found")
+        this.setAttribute("hidden", "until-found");
+      else this.toggleAttribute("hidden", !!value);
     },
+    /* The attribute alone; domShared.isDisabled asks the ancestors too. */
     get disabled() {
-      if (this.hasAttribute("disabled")) return true;
-      const tag = String(this.tagName).toLowerCase();
-      if (tag === "option") {
-        for (
-          let at = this.parentElement, steps = 0;
-          at && steps < ancestorLimit;
-          at = at.parentElement, steps++
-        ) {
-          const parentTag = String(at.tagName).toLowerCase();
-          if (
-            (parentTag === "optgroup" || parentTag === "select") &&
-            at.hasAttribute("disabled")
-          )
-            return true;
-          if (parentTag === "select") break;
-        }
-      }
-      /* A disabled fieldset ancestor is rare: one native walk rules it out
-         (a script-side tree or a hit keeps the walk below, which also
-         applies the first-legend exception). The script walk cost about a
-         millisecond per read on a PSP, and menus read this per button. */
-      const parent = this.parentElement;
-      if (
-        parent &&
-        !parent.__tilefinchDetachedParent &&
-        Number(parent.__handle) > 0 &&
-        Number(__tilefinchClosest(parent.__handle, "fieldset[disabled]")) === 0
-      )
-        return false;
-      for (
-        let at = parent, steps = 0;
-        at && steps < ancestorLimit;
-        at = at.parentElement, steps++
-      ) {
-        if (
-          String(at.tagName).toLowerCase() !== "fieldset" ||
-          !at.hasAttribute("disabled")
-        )
-          continue;
-        const legend = at.children.find(
-          (child) => String(child.tagName).toLowerCase() === "legend",
-        );
-        if (legend && legend.contains(this)) continue;
-        return true;
-      }
-      return false;
+      return this.hasAttribute("disabled");
     },
     set disabled(value) {
       this.toggleAttribute("disabled", !!value);
@@ -5458,13 +5572,18 @@ const __tilefinchObject = (() => {
     },
     get type() {
       const tag = String(this.tagName).toLowerCase();
+      if (tag === "select")
+        return this.hasAttribute("multiple") ? "select-multiple" : "select-one";
+      if (fixedControlType(tag)) return tag;
       return __tilefinchRealmGlobal.__tilefinchControlType &&
         (tag === "input" || tag === "button")
         ? __tilefinchRealmGlobal.__tilefinchControlType(this)
         : this.getAttribute("type") || "";
     },
     set type(value) {
-      this.setAttribute("type", String(value));
+      const tag = String(this.tagName).toLowerCase();
+      if (tag !== "select" && !fixedControlType(tag))
+        this.setAttribute("type", String(value));
     },
     get checked() {
       return domShared.isChecked?.(this) ?? this.hasAttribute("checked");
@@ -5528,12 +5647,14 @@ const __tilefinchObject = (() => {
       start = Math.max(0, Math.min(length, Number(start) || 0));
       end = Math.max(0, Math.min(length, Number(end) || 0));
       if (end < start) start = end;
+      const moved = start !== (this.__selectionStart ?? 0) ||
+        end !== (this.__selectionEnd ?? 0);
       this.__selectionStart = start;
       this.__selectionEnd = end;
       this.__selectionDirection = ["forward", "backward"].includes(direction)
         ? direction
         : "none";
-      __tilefinchRealmGlobal.__tilefinchSelectionChanged?.(this);
+      __tilefinchRealmGlobal.__tilefinchSelectionChanged?.(this, moved);
     },
     setRangeText(replacement, start, end, mode = "preserve") {
       const oldStart = this.selectionStart, oldEnd = this.selectionEnd;
@@ -5570,13 +5691,15 @@ const __tilefinchObject = (() => {
           .test(realm.__tilefinchControlType?.(this))) {
         this.__selectionStart = 0;
         this.__selectionEnd = this.value.length;
-        realm.__tilefinchSelectionChanged?.(this);
+        realm.__tilefinchSelectionChanged?.(this, true);
       } else return;
       realm.__tilefinchSelectedControl = this;
     },
     get tabIndex() {
       const value = parseInt(this.getAttribute("tabindex"), 10);
-      return Number.isFinite(value) ? value : this.isContentEditable ? 0 : -1;
+      return Number.isFinite(value) ? value : this.isContentEditable ||
+        this.matches?.("a,area,button,input,select,textarea,iframe,details>summary:first-of-type,audio[controls],video[controls]")
+        ? 0 : -1;
     },
     set tabIndex(value) {
       this.setAttribute("tabindex", String(Number(value) || 0));
@@ -5623,13 +5746,17 @@ const __tilefinchObject = (() => {
           : null;
     },
     get lastElementChild() {
+      const h = this.__handle;
+      if (h !== undefined)
+        return __tilefinchRealmGlobal.__tilefinchCanonicalElement(
+          wrap(__tilefinchRelation(h, 9)));
       const values = this.children;
       return values.length ? values[values.length - 1] : null;
     },
     get childElementCount() {
-      return this.__handle === undefined
-        ? (this.children ? this.children.length : 0)
-        : __tilefinchChildren(this.__handle).length;
+      const h = this.__handle;
+      if (h !== undefined) return __tilefinchRelation(h, 10);
+      return this.children ? this.children.length : 0;
     },
     get src() {
       const value = this.getAttribute("src");
@@ -5894,8 +6021,11 @@ const __tilefinchObject = (() => {
          offsetParent and turned ordinary author geometry walks into cycles. */
       const owner = this.ownerDocument;
       if (this === owner.documentElement || this === owner.body) return null;
-      /* No layout box (not in a document, or display: none): null. */
-      if (!this.isConnected) return null;
+      /* No layout box (not in a document, or display: none here or on an
+         ancestor, which a null name asks for): null. */
+      if (!this.isConnected ||
+          __tilefinchComputedStyleValues(this.__handle, [null])?.[0])
+        return null;
       const own = offsetStyle(this);
       if (own(0) === "none") return null;
       const fixed = own(1) === "fixed";
@@ -6101,120 +6231,7 @@ const __tilefinchObject = (() => {
       return mathFloor(value + 0.5);
     },
     scrollIntoView(options = {}) {
-      const dictionary = options && typeof options === "object" ? options : {},
-        behavior = dictionary.behavior || "auto",
-        block =
-          options === false ? "end" : dictionary.block || "start",
-        inline = dictionary.inline || "nearest",
-        targetStyle = getComputedStyle(this),
-        targetFont = parseFloat(targetStyle.fontSize) || 16,
-        length = (style, name, font, reference) =>
-          cssLengthPixels(style.getPropertyValue(name), font, reference) || 0,
-        marginTop = length(targetStyle, "scroll-margin-top", targetFont),
-        marginBottom = length(targetStyle, "scroll-margin-bottom", targetFont),
-        marginLeft = length(targetStyle, "scroll-margin-left", targetFont),
-        marginRight = length(targetStyle, "scroll-margin-right", targetFont);
-      /* Both edges outside means the scrollport is already within a
-         large target. With just one outside edge the target size selects
-         which edge to align. */
-      const nearest = (current, start, end) => {
-        const before = start < current, after = end > current;
-        if (before === after) return current;
-        const large = end > start;
-        return before !== large ? start : end;
-      };
-      for (const at of boundedAncestorPath(
-        this.parentElement,
-        (node) => node.parentElement,
-      )) {
-        if (at === document.scrollingElement) continue;
-        const style = getComputedStyle(at);
-        const scrollsX = ["auto", "scroll", "hidden"].includes(
-            style.overflowX,
-          ),
-          scrollsY = ["auto", "scroll", "hidden"].includes(style.overflowY);
-        if (!scrollsX && !scrollsY)
-          continue;
-        const targetRect = this.getBoundingClientRect(),
-          containerRect = at.getBoundingClientRect(),
-          containerFont = parseFloat(style.fontSize) || 16,
-          paddingTop = length(style, "scroll-padding-top", containerFont,
-                              containerRect.height),
-          paddingBottom = length(style, "scroll-padding-bottom",
-                                 containerFont, containerRect.height),
-          paddingLeft = length(style, "scroll-padding-left", containerFont,
-                               containerRect.width),
-          paddingRight = length(style, "scroll-padding-right", containerFont,
-                                containerRect.width),
-          start =
-            at.scrollTop +
-            targetRect.top -
-            containerRect.top -
-            paddingTop -
-            marginTop,
-          end =
-            at.scrollTop +
-            targetRect.bottom -
-            containerRect.bottom +
-            paddingBottom +
-            marginBottom,
-          startX =
-            at.scrollLeft +
-            targetRect.left -
-            containerRect.left -
-            paddingLeft -
-            marginLeft,
-          endX =
-            at.scrollLeft +
-            targetRect.right -
-            containerRect.right +
-            paddingRight +
-            marginRight;
-        let top = at.scrollTop,
-          left = at.scrollLeft;
-        if (block === "end") top = end;
-        else if (block === "center") top = (start + end) / 2;
-        else if (block === "start") top = start;
-        else if (block === "nearest")
-          top = nearest(at.scrollTop, start, end);
-        if (inline === "end") left = endX;
-        else if (inline === "center") left = (startX + endX) / 2;
-        else if (inline === "start") left = startX;
-        else if (inline === "nearest")
-          left = nearest(at.scrollLeft, startX, endX);
-        at.scrollTo({
-          left: scrollsX ? left : at.scrollLeft,
-          top: scrollsY ? top : at.scrollTop,
-          behavior,
-        });
-      }
-      const root = document.scrollingElement;
-      if (root && typeof __tilefinchRealmGlobal.scrollTo === "function") {
-        const rootStyle = getComputedStyle(root),
-          rect = this.getBoundingClientRect(),
-          rootFont = parseFloat(rootStyle.fontSize) || 16,
-          paddingTop = length(rootStyle, "scroll-padding-top", rootFont,
-                              Number(__tilefinchRealmGlobal.innerHeight) || 0),
-          paddingBottom = length(rootStyle, "scroll-padding-bottom", rootFont,
-                                 Number(__tilefinchRealmGlobal.innerHeight) || 0),
-          viewportHeight =
-            Number(__tilefinchRealmGlobal.innerHeight) ||
-            Number(__tilefinchRealmGlobal.visualViewport?.height) ||
-            0,
-          start = __tilefinchRealmGlobal.scrollY + rect.top - paddingTop - marginTop,
-          end =
-            __tilefinchRealmGlobal.scrollY +
-            rect.bottom -
-            viewportHeight +
-            paddingBottom +
-            marginBottom;
-        let top = start;
-        if (block === "end") top = end;
-        else if (block === "center") top = (start + end) / 2;
-        else if (block === "nearest")
-          top = nearest(__tilefinchRealmGlobal.scrollY, start, end);
-        __tilefinchRealmGlobal.scrollTo({ top, behavior });
-      }
+      domShared.scrollIntoView(this, options);
     },
     getBoundingClientRect() {
       if (!this.isConnected) return new DOMRect(0, 0, 0, 0);
@@ -6229,7 +6246,8 @@ const __tilefinchObject = (() => {
         const x = geometryFields[0], y = geometryFields[1],
           authoritative = geometryFields[3],
           width = geometryFields[4], height = geometryFields[5];
-        if (authoritative && !(height <= 0 && shadowRootForHost(this)))
+        if (authoritative &&
+            !(height <= 0 && authoritative < 2 && shadowRootForHost(this)))
           return new DOMRect(x, y, width, height);
         g = { x, y, authoritative, width, height };
       } else g = geometryValue.call(this);
@@ -6240,6 +6258,7 @@ const __tilefinchObject = (() => {
       // not-yet-laid-out nodes.
       const authoritativeAutoHeight =
         g.authoritative &&
+        g.authoritative < 2 &&
         (Number(g.height) || 0) <= 0 &&
         shadowRootForHost(this);
       if (g.authoritative && !authoritativeAutoHeight)
@@ -6568,6 +6587,9 @@ const __tilefinchObject = (() => {
       const accepted = !value.defaultPrevented;
       if (controlState)
         __tilefinchRealmGlobal.__tilefinchFinishControlDefault?.(controlState, accepted);
+      else if (accepted && value.type === "click" && !value.__tilefinchControlDefaultPrepared &&
+          value instanceof eventInterfaces.MouseEvent)
+        domShared.navigateLink(this, false, value.bubbles ? path : [this]);
       return accepted;
     },
     __tilefinchGeometryValue() {
@@ -6672,14 +6694,20 @@ const __tilefinchObject = (() => {
         try {
           for (const child of shadowLightChildren(this))
             this.removeChild(child);
-          for (const child of replacements) this.appendChild(child);
+          for (const child of replacements) {
+            this.appendChild(child);
+            exposeParsedIds(child.__handle, true);
+          }
         } finally {
           dynamicPreparationSuppressed--;
           __tilefinchRealmGlobal.__tilefinchMutationSuppressed--;
         }
         shadowMutation = true;
-      } else if (!__tilefinchSetInnerHTML(target, value)) {
-        throw new Error("innerHTML mutation failed");
+      } else {
+        if (!__tilefinchSetInnerHTML(target, value))
+          throw new Error("innerHTML mutation failed");
+        exposeParsedIds(target, true);
+        domShared.groupsInserted?.(this, true);
       }
       const addedNodes = customLifecycle
         ? __tilefinchArrayFrom(this.childNodes).slice(0, 256)
@@ -6842,7 +6870,7 @@ const __tilefinchObject = (() => {
         !this.isConnected
       )
         return null;
-      __tilefinchRealmGlobal.__tilefinchLoadLocalFrame?.(this);
+      __tilefinchRealmGlobal.__tilefinchLoadLocalFrame?.(this, false, true);
       const view = __tilefinchRealmGlobal.__tilefinchFrameWindow?.(nativeReceiver.__handle),
         value = view?.document;
       return value instanceof Document ? value : null;
@@ -6904,7 +6932,9 @@ const __tilefinchObject = (() => {
         /* An Attr the page may hold follows; a new one waits for a read. */
         if (matching) matching.__tilefinchAttributeValue = value;
       }
-      if (lowerName === "id") __tilefinchRealmGlobal.__tilefinchExposeNamedProperty(value);
+      if (lowerName === "id" || (lowerName === "name" && namedTag.test(this.localName)))
+        __tilefinchRealmGlobal.__tilefinchExposeNamedProperty(
+          (lowerName === "id" ? "" : this.localName === "iframe" ? "\x02" : "\x01") + value);
       if (lowerName === "style" && this.__detachedOwner)
         __tilefinchRealmGlobal.__tilefinchInvalidateDetachedStyle(this);
       invalidateInlineEventHandler(this, lowerName);
@@ -6930,6 +6960,7 @@ const __tilefinchObject = (() => {
         emptyMutationNodes,
         oldValue,
       );
+      if (lowerName === "popover") domShared.popoverChanged?.(this, oldValue);
       if ((lowerName === "open" && oldValue === null || lowerName === "name") &&
           result && this instanceof HTMLDetailsElement) {
         if (lowerName === "open") domShared.detailsOpenChanged?.(this, true);
@@ -7021,8 +7052,11 @@ const __tilefinchObject = (() => {
           null,
           matching?.namespaceURI ?? null,
         );
+        if (lowerName === "popover") domShared.popoverChanged?.(this, oldValue);
         if (result && lowerName === "open" && this instanceof HTMLDetailsElement)
           domShared.detailsOpenChanged?.(this, false);
+        if (result && lowerName === "open" && this instanceof HTMLDialogElement)
+          domShared.dialogClosed?.(this);
         if (html && result && name === "multiple" && this instanceof HTMLSelectElement)
           domShared.selectMultipleRemoved?.(this);
         if (html && result && this instanceof HTMLInputElement &&
@@ -7081,6 +7115,9 @@ const __tilefinchObject = (() => {
         if (namespace === null && removed.localName === "open" &&
             this instanceof HTMLDetailsElement)
           domShared.detailsOpenChanged?.(this, false);
+        if (namespace === null && removed.localName === "open" &&
+            this instanceof HTMLDialogElement)
+          domShared.dialogClosed?.(this);
         if (namespace === null && name === "multiple" && this instanceof HTMLSelectElement)
           domShared.selectMultipleRemoved?.(this);
         if (namespace === null && this instanceof HTMLInputElement &&
@@ -7194,12 +7231,15 @@ const __tilefinchObject = (() => {
         startTop = this.scrollTop,
         acceptsX = scrollStyle.overflowX !== "visible",
         acceptsY = scrollStyle.overflowY !== "visible",
-        apply = (nextLeft, nextTop) => {
+        put = (nextLeft, nextTop, moving) =>
           __tilefinchSetElementScroll(
             nativeReceiver.__handle,
             acceptsX ? nextLeft : 0,
             acceptsY ? nextTop : 0,
-          );
+            moving,
+          ),
+        apply = (nextLeft, nextTop, moving) => {
+          put(nextLeft, nextTop, moving);
           dispatchNodeEvent(this, newEvent("scroll"));
           if (this.scrollTop !== startTop || this.scrollLeft !== startLeft)
             domShared.scrollEnd(this);
@@ -7212,6 +7252,11 @@ const __tilefinchObject = (() => {
         apply(left, top);
         return Promise.resolve();
       }
+      /* Where the box comes to rest: within its range, at a snap position. */
+      put(left, top);
+      left = this.scrollLeft;
+      top = this.scrollTop;
+      put(startLeft, startTop, true);
       const state = {
         frame: 0,
         lastLeft: startLeft,
@@ -7239,6 +7284,7 @@ const __tilefinchObject = (() => {
           apply(
             startLeft + (left - startLeft) * progress,
             startTop + (top - startTop) * progress,
+            true,
           );
           state.lastLeft = this.scrollLeft;
           state.lastTop = this.scrollTop;
@@ -7262,7 +7308,7 @@ const __tilefinchObject = (() => {
           "A shadow root cannot be cloned",
           "NotSupportedError",
         );
-      if (++cloneCallDepth > cloneDepthLimit) {
+      if (++cloneCallDepth > nestedCloneLimit) {
         cloneCallDepth--;
         throw new DOMException(
           "DOM clone exceeds the bounded depth limit",
@@ -7361,7 +7407,7 @@ const __tilefinchObject = (() => {
         this.contains(__tilefinchRealmGlobal.__tilefinchActiveElement) ||
         shadowEventPath(__tilefinchRealmGlobal.__tilefinchActiveElement, true).includes(this)
       )
-        __tilefinchRealmGlobal.__tilefinchActiveElement = document.body;
+        domShared.dropFocus();
       const result = __tilefinchRemove(nativeReceiver.__handle);
       if (result) __tilefinchRealmGlobal.__tilefinchCustomElementDisconnected?.(this);
       if (parent)
@@ -7378,6 +7424,24 @@ const __tilefinchObject = (() => {
       return undefined;
     },
   });
+  domShared.trustedEvent = trustedEvent;
+  domShared.mayGrow = __tilefinchMayGrow;
+  /* DOM "inner invoke": the browser's event reaches the listeners of its
+     prefixed name, under that name, where none took the standard one. */
+  const legacyEventTypes = {
+      __proto__: null,
+      animationstart: "webkitAnimationStart",
+      animationiteration: "webkitAnimationIteration",
+      animationend: "webkitAnimationEnd",
+      transitionend: "webkitTransitionEnd",
+    },
+    listenersOf = Function.call.bind(Map.prototype.get);
+  domShared.legacyListeners = (map, state) => {
+    const legacy = state.trusted && legacyEventTypes[state.type],
+      list = legacy && map && listenersOf(map, legacy);
+    if (list) state.type = legacy;
+    return list;
+  };
   /* compat.js's Node.prototype.insertBefore calls it for nodes it backs. */
   domShared.nativeInsertBefore = nativeNodeReceiverDescriptors.insertBefore.value;
   const internalNodeEvent = {},
@@ -7469,7 +7533,7 @@ const __tilefinchObject = (() => {
   const layerMemberOwners = {
     __proto__: null,
     disabled: " Button FieldSet Input Link OptGroup Option Select TextArea SVG ",
-    value: " Button Data Input LI Meter Option Output Param Progress Select TextArea ",
+    value: " Button Data Input LI Meter Option Param Progress Select TextArea ",
     name: " Anchor Button Details Embed FieldSet Form Frame IFrame Image Input Map Meta Object Output Param Select Slot TextArea ",
     type: " Anchor Button Embed FieldSet Input Link LI Object OList Output Param Script Select Source Style TextArea UList SVG ",
     checked: " Input ",
@@ -7482,7 +7546,7 @@ const __tilefinchObject = (() => {
     setRangeText: " Input TextArea ",
     select: " Input TextArea ",
     src: " Audio Video Media Embed Frame IFrame Image Input Script Source Track ",
-    href: " Anchor Area Base Link SVG ",
+    href: " Anchor Area Base Link ",
     hreflang: " Anchor Link ",
     rel: " Anchor Area Form Link ",
     width: " Canvas Embed HR IFrame Image Input Marquee Object Pre Source Table TableCell TableCol Video SVG ",
@@ -7657,7 +7721,7 @@ const __tilefinchObject = (() => {
         const value = element.getAttribute("autocapitalize");
         if (value === null) return null;
         const at = autocapitalizeWords.indexOf(" " + asciiLower(value) + "=");
-        return at < 0 || value === "" ? "sentences"
+        return value === "" ? "" : at < 0 ? "sentences"
           : autocapitalizeWords.slice(
               autocapitalizeWords.indexOf("=", at) + 1,
               autocapitalizeWords.indexOf(" ", at + 1));
@@ -7876,6 +7940,10 @@ const __tilefinchObject = (() => {
   /* Transitions from stylesheets have no timeline of their own: the motion
      module watches an element once something listens for them. */
   __tilefinchRealmGlobal.__tilefinchNoteTransitionListener = (target, type) => {
+    if (/animationiteration$/i.test(type) && !domShared.iterationsHeard) {
+      domShared.iterationsHeard = true;
+      __tilefinchRealmGlobal.__tilefinchMotionRecheck?.();
+    }
     if (!type.startsWith("transition") && type !== "webkitTransitionEnd") return;
     try {
       if (typeof __tilefinchRealmGlobal.__tilefinchWatchTransitions !== "function")
@@ -7924,7 +7992,25 @@ const __tilefinchObject = (() => {
      node's own interface lacks (Element's remove on a text node). Page
      code never reaches the marker. */
   delete __tilefinchRealmGlobal.__tilefinchMarkPlatformLayer;
-  let layerCommonDescriptors = null;
+  const layerParentMembers = {
+      __proto__: null, append: 1, prepend: 1, replaceChildren: 1,
+      moveBefore: 1, children: 1, childElementCount: 1, firstElementChild: 1,
+      lastElementChild: 1, querySelector: 1, querySelectorAll: 1,
+      getElementById: 1,
+    },
+    layerChildMembers = {
+      __proto__: null, before: 1, after: 1, remove: 1, replaceWith: 1,
+      nextElementSibling: 1, previousElementSibling: 1,
+    };
+  let layerCommonDescriptors = null, giveElementMembers = null, earlyLayers = [];
+  /* compat.js adds the members few pages use. */
+  domShared.setElementMembers = (give) => {
+    delete domShared.setElementMembers;
+    giveElementMembers = give;
+    for (let at = 0; at < earlyLayers.length; at += 2)
+      give(earlyLayers[at], earlyLayers[at + 1]);
+    earlyLayers = null;
+  };
   const nativeLayer = (base) => {
     let prototype = layerGet(nativePrototypes, base);
     if (!prototype) {
@@ -7953,20 +8039,45 @@ const __tilefinchObject = (() => {
               layerCommonDescriptors[name] =
                 nativeNodeReceiverDescriptors[name];
         }
-        defineProperties(prototype, layerCommonDescriptors);
+        /* What feature tests ask of a node: a text node has no
+           setAttribute, a fragment no tagName. Of the members Element
+           shares with them, each keeps those of its own mixins. */
+        const mixins = base === DocumentFragment.prototype ||
+              base instanceof DocumentFragment ? layerParentMembers
+            : base === Element.prototype || base instanceof Element ||
+              base === Document.prototype || base instanceof Document
+              ? null : layerChildMembers;
+        let members = layerCommonDescriptors;
+        if (mixins) {
+          members = {};
+          for (const name in layerCommonDescriptors)
+            if (name in base || name in mixins || name[0] === "_")
+              members[name] = layerCommonDescriptors[name];
+        }
+        defineProperties(prototype, members);
         const stem = layerStem(base);
         for (const name in layerMemberOwners)
           if (layerMemberOwners[name].includes(stem))
             Object.defineProperty(prototype, name,
                                   nativeNodeReceiverDescriptors[name]);
+        /* A doctype has no element siblings (NonDocumentTypeChildNode). */
+        if (base === DocumentType.prototype) {
+          delete prototype.nextElementSibling;
+          delete prototype.previousElementSibling;
+        }
+        /* SVGElement's own className is an object. */
+        if (base === SVGElement.prototype) delete prototype.className;
         /* A DocumentFragment has no innerHTML (a ShadowRoot has its own). */
         if (base === DocumentFragment.prototype) delete prototype.innerHTML;
+        if (base === HTMLFormElement.prototype) domShared.coverFormMembers?.(prototype);
         markPlatformLayer?.(prototype);
         if (base === HTMLElement.prototype)
           for (let at = 0; at < sharedLayerPrototypes.length; at++)
             setPrototypeOf(sharedLayerPrototypes[at], prototype);
       }
       layerSet(nativePrototypes, base, prototype);
+      if (giveElementMembers) giveElementMembers(base, prototype);
+      else earlyLayers.push(base, prototype);
     }
     return prototype;
   };
@@ -8031,7 +8142,7 @@ const __tilefinchObject = (() => {
     let fastSlot = -1;
     if (plainCache && !held) {
       const listeners = nativeNodeListeners.size
-        ? nativeNodeListeners.get(Number(handle)) || null
+        ? nativeNodeListeners.get(numberFrom(handle)) || null
         : null;
       const made = fastWrap(handle, listeners);
       if (made && typeof made === "object") return ownedWrapper(made, handle);
@@ -8055,8 +8166,8 @@ const __tilefinchObject = (() => {
          wrapper recreation; overflow maps remain owned by their live
          wrapper. */
       listeners =
-        (nativeNodeListeners.size ? nativeNodeListeners.get(Number(handle)) : null) ||
-        (held ? heldEventState(Number(handle))?.listeners : null) ||
+        (nativeNodeListeners.size ? nativeNodeListeners.get(numberFrom(handle)) : null) ||
+        (held ? heldEventState(numberFrom(handle))?.listeners : null) ||
         null,
       /* Own only where namespaceURI's default (XHTML for an element, null
          otherwise) would be wrong. */
@@ -8140,14 +8251,16 @@ const __tilefinchObject = (() => {
     };
   }
   //#endif
-  Document.prototype.elementsFromPoint = function elementsFromPoint(x, y) {
-    if (arguments.length < 2) throw new TypeError("Two coordinates required");
-    return pointHits(this, x, y);
-  };
-  Document.prototype.elementFromPoint = function elementFromPoint(x, y) {
-    if (arguments.length < 2) throw new TypeError("Two coordinates required");
-    return pointHits(this, x, y)[0] || null;
-  };
+  for (const { prototype } of [Document, ShadowRoot]) {
+    prototype.elementsFromPoint = function elementsFromPoint(x, y) {
+      if (arguments.length < 2) throw new TypeError("Two coordinates required");
+      return pointHits(this, x, y);
+    };
+    prototype.elementFromPoint = function elementFromPoint(x, y) {
+      if (arguments.length < 2) throw new TypeError("Two coordinates required");
+      return pointHits(this, x, y)[0] || null;
+    };
+  }
   __tilefinchRealmGlobal.__tilefinchDocumentListeners = documentListeners;
   const mutationObservers = [],
     pendingMutationObservers = new Set(),
@@ -8162,11 +8275,7 @@ const __tilefinchObject = (() => {
   const observeParserInsertions = __tilefinchObserveParserInsertions,
     nativeNodeType = __tilefinchNodeType,
     syncParserInsertionJournal = () => {
-      const armed = mutationObservers.some((observer) =>
-        mutationObserverStates
-          .get(observer)
-          ?.targets.some((item) => item.options.childList),
-      );
+      const armed = mutationInterestCounts[1] > 0;
       if (armed === parserInsertionsArmed) return;
       parserInsertionsArmed = armed;
       observeParserInsertions(armed);
@@ -8182,7 +8291,7 @@ const __tilefinchObject = (() => {
      same bound. Other record types past the limit are dropped and counted. */
   const mutationRecordLimit = 256,
     overflowRootLimit = 16,
-    overflowAncestorLimit = 256,
+    overflowAncestorLimit = ancestorLimit,
     overflowCommonAncestor = (left, right) => {
       const chain = new Set();
       for (
@@ -8240,7 +8349,8 @@ const __tilefinchObject = (() => {
       for (const node of addedNodes)
         folded = foldOverflowRoot(added, node) && folded;
       for (const node of removedNodes) {
-        if (removed.length >= mutationRecordLimit) {
+        if (removed.length >= mutationRecordLimit &&
+            !__tilefinchMayGrow(removed.length)) {
           folded = false;
           break;
         }
@@ -8297,19 +8407,64 @@ const __tilefinchObject = (() => {
     }
   };
   let mutationInterestMask = 0,
-    mutationSubtreeActive = false;
-  const refreshMutationInterest = () => {
-    let mask = 0,
-      subtree = false;
-    for (let i = 0; i < mutationObservers.length; i++) {
-      const s = mutationObserverStates.get(mutationObservers[i]);
-      if (!s) continue;
-      mask |= s.interest;
-      if (s.subtree) subtree = true;
-    }
-    mutationInterestMask = mask;
-    mutationSubtreeActive = subtree;
-  };
+    mutationSubtreeActive = false,
+    mutationObserverOrder = 0,
+    mutationIndex = null;
+  /* Listed observers that take attributes, childList, characterData, and
+     that observe a subtree. */
+  const mutationInterestCounts = [0, 0, 0, 0],
+    refreshMutationInterest = () => {
+      const counts = mutationInterestCounts;
+      mutationInterestMask = (counts[0] > 0 ? 1 : 0) |
+        (counts[1] > 0 ? 2 : 0) | (counts[2] > 0 ? 4 : 0);
+      mutationSubtreeActive = counts[3] > 0;
+    },
+    /* A listed observer's registrations are about to change (by -1) or
+       have changed (by 1). */
+    countMutationInterest = (observer, state, by) => {
+      for (let bit = 0; bit < 3; bit++)
+        if (state.interest & (1 << bit)) mutationInterestCounts[bit] += by;
+      if (state.subtree) mutationInterestCounts[3] += by;
+      if (mutationIndex !== null)
+        indexMutationObserver(mutationIndex, observer, state, by);
+    },
+    /* The observers a mutation can concern, by the handles they watch:
+       `loose` ones watch the document or a node without a handle, and
+       `roots` has those with transient registrations, by the handle of the
+       removed root or 0 (perhaps some that have ended since). Kept only while a page
+       has more observers than are cheap to ask one by one. */
+    indexMutationObserver = (index, observer, state, by) => {
+      for (let i = 0; i < state.targets.length; i++) {
+        const { handle, isDocument } = state.targets[i];
+        if (isDocument || !(handle > 0)) {
+          if (by > 0) index.loose.add(observer);
+          else index.loose.delete(observer);
+          continue;
+        }
+        const list = index.watched.get(handle);
+        if (by > 0) {
+          if (list) list.push(observer);
+          else index.watched.set(handle, [observer]);
+        } else if (list) {
+          const at = list.indexOf(observer);
+          if (at >= 0) list.splice(at, 1);
+          if (list.length === 0) index.watched.delete(handle);
+        }
+      }
+    },
+    indexTransientRoot = (index, observer, handle) => {
+      const near = index.roots.get(handle);
+      if (near) near.add(observer);
+      else index.roots.set(handle, new Set([observer]));
+    },
+    addTransientRegistration = (observer, state, root, registration) => {
+      const handle = root?.__handle > 0 ? root.__handle : 0;
+      transientMutationObservers.add(observer);
+      state.transientRoots.push({ root, handle, registration });
+      if (mutationIndex !== null)
+        indexTransientRoot(mutationIndex, observer, handle);
+      scheduleMutationDelivery();
+    };
   const mutationObserverInterest = (state) => {
     let interest = 0,
       subtree = false;
@@ -8347,6 +8502,9 @@ const __tilefinchObject = (() => {
            registrations): queueMutationRecords skips the rest unread. */
         interest: 0,
         subtree: false,
+        order: ++mutationObserverOrder,
+        /* Whether mutationObservers has it. */
+        listed: false,
       };
     }
     observe(target, options = {}) {
@@ -8400,6 +8558,7 @@ const __tilefinchObject = (() => {
             ? derefReference(item.targetRef)
             : item.strongTarget;
       const docElHandle = document.documentElement?.__handle || 0;
+      if (state.listed) countMutationInterest(this, state, -1);
       let at = -1;
       for (let i = state.targets.length - 1; i >= 0; i--) {
         const item = state.targets[i],
@@ -8423,19 +8582,25 @@ const __tilefinchObject = (() => {
       }
       else state.targets.push(registration);
       mutationObserverInterest(state);
-      if (!mutationObservers.includes(this)) {
+      if (!state.listed) {
         /* Observer registrations retain callback closures and target
-           wrappers. Sixty-four covers mature test/framework fan-out while
-           the QuickJS heap remains the authoritative PSP memory ceiling. */
-        if (mutationObservers.length < 64) mutationObservers.push(this);
-        else retentionStats.observerDrops++;
+           wrappers: the script heap is what bounds them. One refused here
+           never runs. */
+        if (mutationObservers.length < 256
+            || __tilefinchMayGrow(mutationObservers.length)) {
+          mutationObservers.push(this);
+          state.listed = true;
+        } else retentionStats.observerDrops++;
       }
+      if (state.listed) countMutationInterest(this, state, 1);
       refreshMutationInterest();
       syncParserInsertionJournal();
     }
     disconnect() {
       const state = mutationObserverStates.get(this);
       if (!state) throw new TypeError("Illegal invocation");
+      if (state.listed) countMutationInterest(this, state, -1);
+      state.listed = false;
       state.targets = [];
       state.records = [];
       state.overflowRecord = null;
@@ -8792,433 +8957,9 @@ const __tilefinchObject = (() => {
       }
     };
   }
-  {
-    __tilefinchRealmGlobal.IntersectionObserverEntry = class IntersectionObserverEntry {
-      constructor(init = {}) {
-        /* Copy entry fields as own data properties. Compatibility shims may
-           install getter-only prototype fields; ordinary assignment must
-           not invoke those inherited accessors and abort observer delivery. */
-        Object.defineProperties(this, Object.getOwnPropertyDescriptors({ ...init }));
-      }
-    };
-    Object.defineProperty(
-      IntersectionObserverEntry.prototype,
-      "intersectionRatio",
-      { value: 0, writable: true, configurable: true },
-    );
-    const parseMargin = (text) => {
-      /* DOMString with the default "0px": only a missing member takes
-         the default (null is the string "null", which does not parse). */
-      const source = String(text === undefined ? "0px" : text).trim() || "0px",
-        parts = source.split(/\s+/);
-      if (parts.length > 4) throw new SyntaxError("Invalid rootMargin");
-      const tokens = parts.map((part) => {
-        const match = /^([+-]?(?:\d+(?:\.\d*)?|\.\d+))(px|%)$/.exec(part);
-        if (!match) throw new SyntaxError("Invalid rootMargin");
-        const value = Number(match[1]);
-        if (!Number.isFinite(value))
-          throw new SyntaxError("Invalid rootMargin");
-        return { value, unit: match[2] };
-      });
-      if (tokens.length === 1) tokens.push(tokens[0], tokens[0], tokens[0]);
-      else if (tokens.length === 2) tokens.push(tokens[0], tokens[1]);
-      else if (tokens.length === 3) tokens.push(tokens[1]);
-      return {
-        tokens,
-        text: tokens.map((token) => `${token.value}${token.unit}`).join(" "),
-      };
-    };
-    /* Intersection Observer percentages use the root rectangle's width on
-       all four sides, including top and bottom. */
-    const resolveMargin = (parsed, width) =>
-      parsed.tokens.map((token) =>
-        token.unit === "%"
-          ? (token.value / 100) * width
-          : token.value,
-      );
-    const normalizeThresholds = (threshold) => {
-      /* (double or sequence<double>), Web IDL union conversion: an
-         object with @@iterator is the sequence; anything else, a string
-         such as "1.00" included, converts to one double. */
-      const values =
-        threshold === undefined
-          ? [0]
-          : threshold !== null &&
-              (typeof threshold === "object" ||
-                typeof threshold === "function") &&
-              threshold[Symbol.iterator] != null
-            ? __tilefinchArrayFrom(threshold)
-            : [threshold];
-      if (!values.length) values.push(0);
-      for (let index = 0; index < values.length; index++) {
-        const value = Number(values[index]);
-        if (!Number.isFinite(value))
-          throw new TypeError("threshold must be a finite number");
-        if (value < 0 || value > 1)
-          throw new RangeError("threshold must be between 0 and 1");
-        values[index] = value;
-      }
-      values.sort((left, right) => left - right);
-      return values.filter(
-        (value, index) => index === 0 || value !== values[index - 1],
-      );
-    };
-    const thresholdIndex = (thresholds, ratio) => {
-      let index = 0;
-      while (index < thresholds.length && thresholds[index] <= ratio) index++;
-      return index;
-    };
-    /*
-     * Every (observer, target) registration is re-evaluated on each update
-     * (after a layout commit and on scroll), so the page-wide registration
-     * count, not the number of observers, is what costs time. An observer
-     * with no target costs nothing per update and is not retained here;
-     * the Budget-charged JavaScript heap bounds observers like any other
-     * object. Pages commonly create one observer per lazy component
-     * (theguardian.com creates 75).
-     *
-     * An update step evaluates at most UPDATE_SLICE registrations and
-     * continues in the next render-observer task. A registration costs
-     * about 2.7 us of host lab time (mostly its getBoundingClientRect;
-     * entries are built only on a state change), roughly 0.25 ms on the
-     * PSP at the 80-100x calibration, so a step stays near 8 ms there
-     * however many targets a page observes. Notifications are queued as
-     * tasks anyway; a large page receives its later ones a few frames
-     * later instead of in one long step. REGISTRATION_LIMIT bounds a full
-     * pass to 32 steps and the retained state to about 150 KB of heap.
-     */
-    const REGISTRATION_LIMIT = 1024,
-      UPDATE_SLICE = 32,
-      active = new Set(),
-      fresh = [];
-    let registrations = 0,
-      freshAt = 0,
-      pass = null,
-      passRequested = false,
-      updateQueued = false,
-      continuationQueued = false,
-      stepId = 0;
-    const observerFields = layoutGeometryFields.concat([0, 0, 0, 0, 0]);
-    const rootBoundsFor = (observer) => {
-      if (observer._boundsStep === stepId) return observer._bounds;
-      let raw =
-          observer.root == null || observer.root === document
-            ? new DOMRect(0, 0, innerWidth, innerHeight)
-            : null;
-      if (!raw && observer.root.__handle && observer.root.isConnected) {
-        __tilefinchGeometry(observer.root.__handle, layoutGeometryFields, -2);
-        if (layoutGeometryFields[2])
-          raw = new DOMRect(layoutGeometryFields[0], layoutGeometryFields[1],
-                            layoutGeometryFields[4], layoutGeometryFields[5]);
-      }
-      raw ||= observer.root.getBoundingClientRect();
-      const margin = resolveMargin(observer._rootMargin, raw.width);
-      if (observer._scrollMarginArgs &&
-          (observer.root == null || observer.root === document ||
-           /^(?:auto|scroll|hidden)$/.test(getComputedStyle(observer.root).overflowX) ||
-           /^(?:auto|scroll|hidden)$/.test(getComputedStyle(observer.root).overflowY))) {
-        const scroll = resolveMargin(observer._scrollMargin, raw.width);
-        for (let side = 0; side < 4; side++) margin[side] += scroll[side];
-      }
-      observer._boundsStep = stepId;
-      return (observer._bounds = [
-        raw.left - margin[3],
-        raw.top - margin[0],
-        raw.width + margin[1] + margin[3],
-        raw.height + margin[0] + margin[2],
-      ]);
-    };
-    /* Queues an entry only when the intersecting state or the threshold
-       index changed; an unchanged target allocates nothing but its rect. */
-    const evaluate = (observer, item, time) => {
-      const bounds = rootBoundsFor(observer),
-        root = observer.root === document ? null : observer.root,
-        connected = item.isConnected && (!root || root.isConnected),
-        native = connected && item.__handle && (!root || root.__handle);
-      let rect, hasBox = false, inRoot = false,
-        clipL = -Infinity, clipT = -Infinity, clipR = Infinity, clipB = Infinity;
-      if (native) {
-        const handle = root ? root.__handle : 0;
-        if (observer._scrollMarginArgs)
-          __tilefinchGeometry(item.__handle, observerFields, handle,
-                              ...observer._scrollMarginArgs);
-        else __tilefinchGeometry(item.__handle, observerFields, handle);
-        if (observerFields[16] < 0) return false; // first layout will recheck
-        hasBox = !!observerFields[2];
-        inRoot = !!observerFields[16];
-        if (hasBox) {
-          rect = new DOMRect(observerFields[0], observerFields[1],
-                             observerFields[4], observerFields[5]);
-          clipL = observerFields[12]; clipT = observerFields[13];
-          clipR = observerFields[14]; clipB = observerFields[15];
-        }
-      }
-      if (!rect) {
-        rect = item.getBoundingClientRect();
-        hasBox = rect.width !== 0 || rect.height !== 0;
-        if (!native || !hasBox)
-          inRoot = connected && (!root || (root !== item && root.contains(item)));
-      }
-      const left = Math.max(rect.left, bounds[0], clipL),
-        top = Math.max(rect.top, bounds[1], clipT),
-        right = Math.min(rect.right, bounds[0] + bounds[2], clipR),
-        bottom = Math.min(rect.bottom, bounds[1] + bounds[3], clipB),
-        interWidth = Math.max(0, right - left),
-        interHeight = Math.max(0, bottom - top),
-        rectArea = rect.width * rect.height,
-        intersecting = connected && hasBox && inRoot &&
-          right >= left && bottom >= top,
-        ratio =
-          intersecting
-            ? rectArea > 0 ? (interWidth * interHeight) / rectArea : 1
-            : 0,
-        threshold = thresholdIndex(observer.thresholds, ratio),
-        previous = observer.lastState.get(item);
-      if (
-        previous !== undefined &&
-        previous.intersecting === intersecting &&
-        previous.threshold === threshold
-      )
-        return false;
-      observer.lastState.set(item, { intersecting, threshold });
-      if (observer.records.length >= 128) {
-        retentionStats.recordDrops++;
-        return false;
-      }
-      observer.records.push(
-        new IntersectionObserverEntry({
-          time,
-          target: item,
-          rootBounds: new DOMRect(bounds[0], bounds[1], bounds[2], bounds[3]),
-          boundingClientRect: rect,
-          intersectionRect: intersecting
-            ? new DOMRect(left, top, interWidth, interHeight)
-            : new DOMRect(),
-          isIntersecting: intersecting,
-          intersectionRatio: ratio,
-        }),
-      );
-      return true;
-    };
-    const scheduleDelivery = (observer) => {
-      if (observer.pending || !observer.records.length) return;
-      observer.pending = true;
-      observerMicrotask(() => {
-        observer.pending = false;
-        const entries = observer.takeRecords();
-        if (!entries.length) return;
-        try {
-          __tilefinchRealmGlobal.__tilefinchRunTask(
-            "intersection-observer",
-            observer.callback,
-            observer,
-            [entries, observer],
-          );
-        } catch (error) {
-          __tilefinchReportUncaught(error, "IntersectionObserver");
-        }
-      });
-    };
-    const step = () => {
-      if (freshAt >= fresh.length && !pass && !passRequested) return;
-      let budget = UPDATE_SLICE,
-        time;
-      const touched = new Set(),
-        visit = (observer, item) => {
-          budget--;
-          if (time === undefined) time = __tilefinchPerformanceSample(10);
-          if (evaluate(observer, item, time)) touched.add(observer);
-        };
-      stepId++;
-      /* First observations go first: a new target owes its initial entry. */
-      while (freshAt < fresh.length && budget > 0) {
-        const observer = fresh[freshAt],
-          item = fresh[freshAt + 1];
-        freshAt += 2;
-        if (observer.targets.has(item) && !observer.lastState.has(item))
-          visit(observer, item);
-      }
-      if (freshAt >= fresh.length) fresh.length = freshAt = 0;
-      while (budget > 0) {
-        if (!pass) {
-          if (!passRequested) break;
-          passRequested = false;
-          pass = { observers: __tilefinchArrayFrom(active), at: 0, items: null, item: 0 };
-        }
-        const observer = pass.observers[pass.at];
-        if (!observer) {
-          pass = null;
-          continue;
-        }
-        pass.items ||= __tilefinchArrayFrom(observer.targets);
-        while (pass.item < pass.items.length && budget > 0) {
-          const item = pass.items[pass.item++];
-          if (observer.targets.has(item)) visit(observer, item);
-        }
-        if (pass.item >= pass.items.length) {
-          pass.at++;
-          pass.items = null;
-          pass.item = 0;
-        }
-      }
-      for (const observer of touched) scheduleDelivery(observer);
-      if (
-        !continuationQueued &&
-        (freshAt < fresh.length || pass || passRequested)
-      ) {
-        queueContinuation();
-      }
-    };
-    let updateRetrySchedule = null, continuationRefused = false;
-    let continueStep, updateStep;
-    const queueContinuation = () => {
-        continueStep ||= () => { continuationQueued = false; step(); };
-        continuationRefused = true;
-        try {
-          continuationQueued = (
-            __tilefinchRealmGlobal.__tilefinchScheduleRenderObserver || observerMicrotask
-          )(continueStep) !== 0;
-          continuationRefused = !continuationQueued;
-        } finally {
-          if (continuationRefused) __tilefinchTimerCapacity[4] |= 1 << 3;
-        }
-      };
-    const queueUpdate = (schedule) => {
-      if (updateQueued) return;
-      updateStep ||= () => { updateQueued = false; step(); };
-      updateRetrySchedule = schedule;
-      try {
-        updateQueued = schedule(updateStep) !== 0;
-        if (updateQueued) updateRetrySchedule = null;
-      } finally {
-        if (updateRetrySchedule) __tilefinchTimerCapacity[4] |= 1 << 3;
-      }
-    };
-    /* The update microtask is queued even with nothing observed, as the
-       recheck always has been; recovery policies read a layout commit's
-       pending checkpoint as the page still settling. */
-    const requestPass = () => {
-      if (active.size) passRequested = true;
-      queueUpdate(observerMicrotask);
-    };
-    __tilefinchRealmGlobal.__tilefinchIntersectionRecheck = () => {
-      requestPass();
-      __tilefinchRealmGlobal.__tilefinchResizeRecheck?.();
-    };
-    let scrollHooked = false;
-    const hookScroll = () => {
-      if (scrollHooked || typeof __tilefinchRealmGlobal.addEventListener !== "function")
-        return;
-      scrollHooked = true;
-      __tilefinchRealmGlobal.addEventListener("scroll", requestPass, {
-        capture: true,
-        passive: true,
-      });
-    };
-    __tilefinchRealmGlobal.IntersectionObserver = class IntersectionObserver {
-      get scrollMargin() { return this._scrollMargin.text; }
-      constructor(callback, options = undefined) {
-        if (typeof callback !== "function")
-          throw new TypeError("callback required");
-        /* A dictionary: undefined and null are the empty one, any other
-           non-object is not convertible. */
-        if (options === undefined || options === null) options = {};
-        else if (typeof options !== "object" && typeof options !== "function")
-          throw new TypeError("options must be an object");
-        const root = options.root ?? null;
-        if (
-          root !== null &&
-          root !== document &&
-          !(root instanceof Element)
-        )
-          throw new TypeError("root must be an Element or Document");
-        this.callback = callback;
-        this.root = root;
-        this._rootMargin = parseMargin(options.rootMargin);
-        this.rootMargin = this._rootMargin.text;
-        this._scrollMargin = parseMargin(options.scrollMargin);
-        this._scrollMarginArgs = null;
-        if (this._scrollMargin.tokens.some(token => token.value !== 0)) {
-          let percentages = 0;
-          this._scrollMarginArgs = this._scrollMargin.tokens.map((token, side) => {
-            if (token.unit === "%") percentages |= 1 << side;
-            return Math.round(Math.min(1e6, Math.max(-1e6, token.value)) * 64);
-          });
-          this._scrollMarginArgs.push(percentages);
-        }
-        this.thresholds = normalizeThresholds(options.threshold);
-        this.targets = new Set();
-        this.lastState = new Map();
-        this.records = [];
-        this.pending = false;
-      }
-      observe(target) {
-        if (!(target instanceof Element))
-          throw new TypeError("Element required");
-        hookScroll();
-        if (!__tilefinchTimerCapacity[3]) __tilefinchTimerCapacity[3] = () => {
-          if (updateRetrySchedule) queueUpdate(updateRetrySchedule);
-          if (continuationRefused) queueContinuation();
-        };
-        if (this.targets.has(target)) return;
-        if (registrations >= REGISTRATION_LIMIT)
-          throw new RangeError("IntersectionObserver target limit reached");
-        registrations++;
-        this.targets.add(target);
-        active.add(this);
-        /* Observe/unobserve churn before the step runs must not grow the
-           queue past the live registrations. */
-        if (fresh.length - freshAt >= 4 * REGISTRATION_LIMIT) {
-          const live = [];
-          for (let at = freshAt; at < fresh.length; at += 2)
-            if (
-              fresh[at].targets.has(fresh[at + 1]) &&
-              !fresh[at].lastState.has(fresh[at + 1])
-            )
-              live.push(fresh[at], fresh[at + 1]);
-          fresh.length = freshAt = 0;
-          fresh.push(...live);
-        }
-        fresh.push(this, target);
-        /*
-         * Preserve the ordinary initial-observation microtask used by the
-         * lightweight runtime. When resize work is pending, place the
-         * intersection sample in the later render-fixup slot so the
-         * platform-mandated ResizeObserver ordering remains truthful.
-         */
-        queueUpdate(
-          __tilefinchRealmGlobal.__tilefinchResizeRecheck?.() === true
-            ? __tilefinchRealmGlobal.__tilefinchScheduleRenderFixup || observerMicrotask
-            : observerMicrotask,
-        );
-      }
-      unobserve(target) {
-        if (this.targets.delete(target)) {
-          registrations--;
-          if (!this.targets.size) active.delete(this);
-        }
-        this.lastState.delete(target);
-      }
-      disconnect() {
-        registrations -= this.targets.size;
-        this.targets.clear();
-        this.lastState.clear();
-        this.records = [];
-        active.delete(this);
-      }
-      takeRecords() {
-        return this.records.splice(0);
-      }
-    };
-  }
-  let motionInlineHintGeneration = 1,
-    styleSheetGeneration = 1,
-    motionInlineHintCheckedGeneration = 0,
-    motionInlineHintCached = false;
-  //#if TEST_PROBES
-  /* Inline-hint scans, for the test census. */
-  let motionInlineHintScans = 0;
-  //#endif
+  /* compat.js defines IntersectionObserver. */
+  domShared.observers = { observerMicrotask, retentionStats, layoutGeometryFields };
+  let styleSheetGeneration = 1;
   Object.defineProperty(__tilefinchRealmGlobal, "__tilefinchStyleSheetGeneration", {
     configurable: false,
     enumerable: false,
@@ -9243,182 +8984,29 @@ const __tilefinchObject = (() => {
       for (let index = 0; index < nodes.length; index++)
         if (mutationStyleSheetKind(nodes[index])) return true;
       return false;
-    },
-    mutationListHasStyleElement = (nodes) => {
-      for (let index = 0; index < nodes.length; index++)
-        if (nodes[index] instanceof Element &&
-            mutationStyleSheetKind(nodes[index]) === 1) return true;
-      return false;
     };
-  /* CSS motion's bounded style-text scan, shared with the lazy motion.js
-     (__tilefinchMotionStyleScan): at most 64 sibling elements per root,
-     256 KiB and 4096 text nodes in all. */
-  const nativeInlineMotionHint = __tilefinchRealmGlobal.__tilefinchInlineMotionHint,
-    MOTION_STYLE_LIMIT = 64,
-    MOTION_STYLE_BYTES_LIMIT = 256 * 1024,
-    MOTION_STYLE_NODE_LIMIT = 4096,
-    motionUtf8Length = (text) => {
-      /* ASCII text, the common case, is one byte per code unit: one native
-         regular-expression pass instead of a loop per character. */
-      if (!/[^\x00-\x7f]/.test(text)) return text.length;
-      let bytes = 0;
-      for (let at = 0; at < text.length; at++) {
-        const code = text.charCodeAt(at);
-        if (code <= 0x7f) bytes++;
-        else if (code <= 0x7ff) bytes += 2;
-        else if (
-          code >= 0xd800 &&
-          code <= 0xdbff &&
-          at + 1 < text.length &&
-          text.charCodeAt(at + 1) >= 0xdc00 &&
-          text.charCodeAt(at + 1) <= 0xdfff
-        ) {
-          bytes += 4;
-          at++;
-        } else bytes += 3;
-      }
-      return bytes;
-    },
-    motionStyleTextPrefix = (style, maximumBytes, maximumNodes) => {
-      if (!style || maximumBytes <= 0 || maximumNodes <= 0)
-        return { text: "", nodes: 0, bytes: 0 };
-      try {
-        const result = __tilefinchRealmGlobal.__tilefinchGetTextPrefix?.(
-            typeof style === "number" ? style : style.__handle,
-            Math.min(MOTION_STYLE_BYTES_LIMIT, maximumBytes),
-            Math.min(MOTION_STYLE_NODE_LIMIT, maximumNodes),
-          );
-        return result && typeof result === "object"
-          ? {
-              text: String(result.text || ""),
-              nodes: Math.max(0, Math.min(maximumNodes, result.nodes | 0)),
-              bytes: Math.max(
-                0,
-                Math.min(
-                  maximumBytes,
-                  typeof result.bytes === "number"
-                    ? result.bytes | 0
-                    : motionUtf8Length(String(result.text || "")),
-                ),
-              ),
-            }
-          : { text: "", nodes: 0, bytes: 0 };
-      } catch {
-        return { text: "", nodes: 0, bytes: 0 };
-      }
-    },
-    motionStyleAttributePrefix = (element, maximumBytes) => {
-      if (!element || maximumBytes <= 0) return "";
-      try {
-        return String(
-          __tilefinchRealmGlobal.__tilefinchGetStyleAttributePrefix?.(
-            typeof element === "number" ? element : element.__handle,
-            Math.min(MOTION_STYLE_BYTES_LIMIT, maximumBytes),
-          ) ?? "",
-        );
-      } catch {
-        return "";
-      }
-    },
-    /* Whether a <style> or style attribute in the head or body names
-       keyframes or an animation. */
-    motionInlineScan = () => {
-      const head = document.head, body = document.body;
-      if (nativeInlineMotionHint?.(head?.__handle || 0, body?.__handle || 0) === false)
-        return false;
-      let inspectedBytes = 0,
-        inspectedNodes = 0;
-      for (const root of [head, body]) {
-        let node = root?.firstElementChild || null;
-        for (
-          let visited = 0;
-          node &&
-          visited < MOTION_STYLE_LIMIT &&
-          inspectedBytes < MOTION_STYLE_BYTES_LIMIT &&
-          inspectedNodes < MOTION_STYLE_NODE_LIMIT;
-          visited++
-        ) {
-          const available = MOTION_STYLE_BYTES_LIMIT - inspectedBytes;
-          let text = "";
-          if (String(node.localName || "").toLowerCase() === "style") {
-            const retained = motionStyleTextPrefix(
-              node,
-              available,
-              MOTION_STYLE_NODE_LIMIT - inspectedNodes,
-            );
-            text = retained.text;
-            inspectedNodes += retained.nodes;
-            inspectedBytes += retained.bytes;
-          } else {
-            text = motionStyleAttributePrefix(node, available);
-            inspectedNodes++;
-            inspectedBytes += motionUtf8Length(text);
-          }
-          if (/@(?:-webkit-)?keyframes\b|\banimation(?:-name)?\s*:/i.test(text))
-            return true;
-          node = node.nextElementSibling;
-        }
-      }
-      return false;
-    },
-    /* The scan's answer changes only with the generation below, so every
-       caller shares one: a class change on a motion-free page must not cost
-       a walk of <head> and <body>. */
-    motionInlineHint = () => {
-      if (motionInlineHintCheckedGeneration !== motionInlineHintGeneration) {
-        motionInlineHintCached = false;
-        //#if TEST_PROBES
-        motionInlineHintScans++;
-        //#endif
-        motionInlineHintCached = motionInlineScan();
-        motionInlineHintCheckedGeneration = motionInlineHintGeneration;
-      }
-      return motionInlineHintCached;
-    };
-  Object.defineProperty(__tilefinchRealmGlobal, "__tilefinchMotionStyleScan", {
-    value: Object.freeze({
-      styleLimit: MOTION_STYLE_LIMIT,
-      bytesLimit: MOTION_STYLE_BYTES_LIMIT,
-      nodeLimit: MOTION_STYLE_NODE_LIMIT,
-      utf8Length: motionUtf8Length,
-      styleTextPrefix: motionStyleTextPrefix,
-      styleAttributePrefix: motionStyleAttributePrefix,
-      inlineHint: motionInlineHint,
-    }),
-  });
-  __tilefinchRealmGlobal.__tilefinchMaybeStartMotion = (parsedMore = false) => {
-    /* The parser notifies no mutations: the lists read may have grown. */
-    if (parsedMore) {
-      motionInlineHintGeneration++;
-      if (!motionInlineHintGeneration) motionInlineHintGeneration = 1;
-    }
-    if (typeof __tilefinchRealmGlobal.__tilefinchMotionRecheck === "function") {
-      __tilefinchRealmGlobal.__tilefinchBeginMotionObservation?.();
-      __tilefinchRealmGlobal.__tilefinchMotionRecheck();
-      return true;
-    }
-    let hinted = false;
+  /* Native code calls this after a layout that found animations. */
+  __tilefinchRealmGlobal.__tilefinchMaybeStartMotion = () => {
     try {
-      /* Dynamic inline styles may not have reached the native cascade yet.
-       * The native parse summary covers completed nested author styles. */
-      hinted = !!__tilefinchRealmGlobal.__tilefinchStylesheetHasMotionKeyframes?.()
-        || motionInlineHint();
+      if (!__tilefinchRealmGlobal.__tilefinchMotionRecheck)
+        __tilefinchRealmGlobal.__tilefinchEnsureMotionBootstrap?.();
+      __tilefinchRealmGlobal.__tilefinchMotionRecheck?.();
     } catch {}
-    if (!hinted) return false;
-    try {
-      if (!__tilefinchRealmGlobal.__tilefinchEnsureMotionBootstrap?.()) return false;
-    } catch {
-      return false;
-    }
-    __tilefinchRealmGlobal.__tilefinchBeginMotionObservation?.();
-    __tilefinchRealmGlobal.__tilefinchMotionRecheck?.();
-    return true;
   };
   /* This turn's attribute changes with their old values, so the transition
      watcher can recover the style before them for an element whose
      transitionend listener is added just after its class changed. */
   const recentAttrTargets = [], recentAttrNames = [], recentAttrOldValues = [];
   let recentAttributeChangesQueued = false;
+  /* Keeps the newest 64 at least. */
+  const noteRecentChange = (target, name, oldValue) => {
+    if (recentAttrTargets.length >= 128)
+      for (const list of [recentAttrTargets, recentAttrNames, recentAttrOldValues])
+        list.splice(0, list.length - 63);
+    recentAttrTargets.push(target);
+    recentAttrNames.push(name);
+    recentAttrOldValues.push(oldValue);
+  };
   __tilefinchRealmGlobal.__tilefinchRecentAttributeChanges = () => {
     const out = [];
     for (let i = 0; i < recentAttrTargets.length; i++)
@@ -9429,6 +9017,9 @@ const __tilefinchObject = (() => {
       });
     return out;
   };
+  /* Every observer with transient registrations, and perhaps some whose
+     registrations have ended since. */
+  const transientMutationObservers = new Set();
   const scheduleMutationDelivery = () => {
     if (!mutationDeliveryPending) {
       mutationDeliveryPending = true;
@@ -9438,10 +9029,14 @@ const __tilefinchObject = (() => {
       mutationPromiseThen(mutationPromiseResolve(), () => {
         mutationDeliveryPending = false;
         /* DOM "notify mutation observers": the observers pending now, in
-           the order they were queued, each taking its records, ending its
+           the order they were created (as browsers do), each taking its records, ending its
            transient registrations and then being called. One a callback
            queues waits for the next round. */
         const notifySet = [...pendingMutationObservers];
+        if (notifySet.length > 1)
+          notifySet.sort((left, right) =>
+            mutationObserverStates.get(left).order -
+            mutationObserverStates.get(right).order);
         pendingMutationObservers.clear();
         mutationDeliveryActive = true;
         for (const item of notifySet) {
@@ -9470,10 +9065,18 @@ const __tilefinchObject = (() => {
            observer), each an ancestor walk on every mutation. End them
            once this round's callbacks (which may still reach it through a
            removed subtree, and so queue it) have run. */
-        for (const item of mutationObservers) {
+        for (const item of transientMutationObservers) {
           const itemState = mutationObserverStates.get(item);
-          if (itemState && !itemState.pending && itemState.transientRoots.length)
-            itemState.transientRoots = [];
+          if (itemState.pending) continue;
+          itemState.transientRoots = [];
+          transientMutationObservers.delete(item);
+        }
+        if (mutationIndex !== null && mutationIndex.roots.size > 0) {
+          mutationIndex.roots.clear();
+          for (const item of transientMutationObservers)
+            for (const { handle } of
+                 mutationObserverStates.get(item).transientRoots)
+              indexTransientRoot(mutationIndex, item, handle);
         }
         if (pendingSlotRoots.size)
           flushShadowSlotChanges(true);
@@ -9490,7 +9093,42 @@ const __tilefinchObject = (() => {
     mutationPromiseThen = Function.call.bind(Promise.prototype.then),
     styleSheetAttributeNames = ["disabled", "href", "media", "rel", "type"],
     nativeIsAncestor = __tilefinchRealmGlobal.__tilefinchIsAncestor,
-    nativeNextAncestorEntry = __tilefinchRealmGlobal.__tilefinchNextAncestorEntry;
+    nativeNextAncestorEntry = __tilefinchRealmGlobal.__tilefinchNextAncestorEntry,
+    nativeAncestorHandles = __tilefinchRealmGlobal.__tilefinchAncestorHandles,
+    mutationChain = [];
+  /* The listed observers a mutation of the node with `targetHandle` can
+     concern, and perhaps more. */
+  const mutationObserversNear = (targetHandle) => {
+    if (mutationObservers.length <= 16) {
+      mutationIndex = null;
+      return mutationObservers;
+    }
+    const length = targetHandle > 0
+      ? nativeAncestorHandles(targetHandle, mutationChain) : undefined;
+    if (length === undefined) return mutationObservers;
+    if (mutationIndex === null) {
+      mutationIndex = { loose: new Set(), watched: new Map(),
+        roots: new Map() };
+      for (const observer of mutationObservers)
+        indexMutationObserver(
+          mutationIndex, observer, mutationObserverStates.get(observer), 1);
+      for (const observer of transientMutationObservers)
+        for (const { handle } of
+             mutationObserverStates.get(observer).transientRoots)
+          indexTransientRoot(mutationIndex, observer, handle);
+    }
+    const near = new Set(mutationIndex.loose),
+      roots = mutationIndex.roots.size > 0 ? mutationIndex.roots : null,
+      add = (list) => {
+        if (list) for (const observer of list) near.add(observer);
+      };
+    if (roots) add(roots.get(0));
+    for (let i = 0; i < length; i++) {
+      add(mutationIndex.watched.get(mutationChain[i]));
+      if (roots) add(roots.get(mutationChain[i]));
+    }
+    return [...near];
+  };
   /* Whether the node with `handle` is on the parentNode chain of the native
      mutation target, by one native parent-pointer walk instead of a wrapper
      per ancestor; undefined when only the wrapper walk can tell (either is
@@ -9545,12 +9183,13 @@ const __tilefinchObject = (() => {
       filterName = type === "attributes" ? String(attributeName) : "";
     let connected = null,
       ancestors = null;
+    const observers = mutationObserversNear(targetHandle);
     /* Indexed loops: a for-of here allocated an iterator per observer and
        per registration list, on every mutation. The array is read live,
        as an Array Iterator reads it. */
-    for (let observerIndex = 0; observerIndex < mutationObservers.length;
+    for (let observerIndex = 0; observerIndex < observers.length;
          observerIndex++) {
-      const observer = mutationObservers[observerIndex];
+      const observer = observers[observerIndex];
       retentionStats.observerVisits++;
       const observerState = mutationObserverStates.get(observer);
       if (!observerState) continue;
@@ -9627,12 +9266,8 @@ const __tilefinchObject = (() => {
             if (observerState.transientRoots.length >= 64) break;
             if (!observerState.transientRoots.some((item) =>
               item.root === root && item.registration === watched)) {
-              observerState.transientRoots.push({
-                root,
-                handle: root?.__handle > 0 ? root.__handle : 0,
-                registration: watched,
-              });
-              scheduleMutationDelivery();
+              addTransientRegistration(
+                observer, observerState, root, watched);
             }
           }
         }
@@ -9676,12 +9311,8 @@ const __tilefinchObject = (() => {
               if (!observerState.transientRoots.some((item) =>
                 item.root === root &&
                 item.registration === transient.registration)) {
-                observerState.transientRoots.push({
-                  root,
-                  handle: root?.__handle > 0 ? root.__handle : 0,
-                  registration: transient.registration,
-                });
-                scheduleMutationDelivery();
+                addTransientRegistration(
+                  observer, observerState, root, transient.registration);
               }
             }
           }
@@ -9692,11 +9323,13 @@ const __tilefinchObject = (() => {
           }
       }
       if (!matched) continue;
-      if (!observerState.pending && pendingMutationObservers.size >= 128) {
+      if (!observerState.pending && pendingMutationObservers.size >= 256
+          && !__tilefinchMayGrow(pendingMutationObservers.size)) {
         retentionStats.recordDrops++;
         continue;
       }
-      if (observerState.records.length >= mutationRecordLimit) {
+      if (observerState.records.length >= mutationRecordLimit
+          && !__tilefinchMayGrow(observerState.records.length)) {
         if (
           type !== "childList" ||
           !foldOverflowRecord(
@@ -9821,18 +9454,6 @@ const __tilefinchObject = (() => {
         prepareDynamicSubtree?.(to.__handle, node.__handle);
       return node;
     };
-  /* A node whose children the motion hint scan can read: <head>, <body>,
-     or what holds them (replacing either changes the lists read). */
-  const motionScanListParent = (node) => {
-    if (!node) return false;
-    /* The name first: this runs for every child-list mutation, and the
-       document's accessors each cost a bridge call and a wrapper lookup. */
-    const name = node.tagName;
-    if (name === "HEAD") return node === document.head;
-    if (name === "BODY") return node === document.body;
-    if (name === "HTML") return node === document.documentElement;
-    return node === document;
-  };
   /* Engine markers (data-tilefinch-*) are browser state that native layout
      reads; the bridge leaves them out of attribute lists and markup
      (bridge_attr_is_engine_marker), and observers get no records for them.
@@ -9863,10 +9484,16 @@ const __tilefinchObject = (() => {
     framesMoved = undefined,
   ) => {
     if (__tilefinchRealmGlobal.__tilefinchMutationSuppressed) return;
+    domShared.frameMutation?.(target);
     if (type !== "attributes")
       domShared.rangeMutation?.(target, type, addedNodes, removedNodes,
                                 previousSibling, nextSibling, oldValue,
                                 textOffset, textCount, textLength);
+    /* What was set before an element came into the tree changed nothing
+       that showed. */
+    if (type === "childList" && recentAttrTargets.length)
+      for (let at = 0; at < addedNodes.length && at < 64; at++)
+        noteRecentChange(addedNodes[at], null, null);
     if (type === "childList" && removedNodes.length)
       nodeIteratorHooks?.removed(
         target,
@@ -9879,14 +9506,7 @@ const __tilefinchObject = (() => {
       nativeTarget =
         handle > 0 && !target.__tilefinchDetachedParent ? handle : 0;
     if (type === "attributes" && attributeNamespace === null && handle > 0) {
-      if (recentAttrTargets.length >= 64) {
-        recentAttrTargets.shift();
-        recentAttrNames.shift();
-        recentAttrOldValues.shift();
-      }
-      recentAttrTargets.push(target);
-      recentAttrNames.push(attributeName);
-      recentAttrOldValues.push(oldValue);
+      noteRecentChange(target, attributeName, oldValue);
       if (!recentAttributeChangesQueued) {
         recentAttributeChangesQueued = true;
         /* A plain promise job holds the same queue position as
@@ -9898,6 +9518,10 @@ const __tilefinchObject = (() => {
       }
       __tilefinchRealmGlobal.__tilefinchTransitionsDirty?.(target, attributeName, oldValue);
     }
+    if (parsedIdsWait && nativeTarget && type === "childList")
+      for (let at = 0; at < addedNodes.length; at++)
+        if (addedNodes[at].nodeType === 1)
+          exposeParsedIds(addedNodes[at].__handle);
     __tilefinchRealmGlobal.__tilefinchQueueFocusFixup?.(
       target,
       type,
@@ -9936,22 +9560,18 @@ const __tilefinchObject = (() => {
         type === "attributes" ? target : null,
       );
     /* Names are read only for the mutation kinds that can use them. */
-    let styleSheetMutation = false,
-      motionStyleMutation = false;
+    let styleSheetMutation = false;
     if (type === "childList") {
       const targetIsStyle = mutationStyleSheetKind(target) === 1;
       styleSheetMutation =
         targetIsStyle ||
         mutationListHasStyleSheetNode(addedNodes) ||
         mutationListHasStyleSheetNode(removedNodes);
-      motionStyleMutation =
-        targetIsStyle || mutationListHasStyleElement(addedNodes);
     } else if (type === "characterData") {
-      styleSheetMutation = motionStyleMutation =
+      styleSheetMutation =
         String(target?.parentElement?.localName || "").toLowerCase() ===
         "style";
     } else if (type === "attributes") {
-      motionStyleMutation = attributeName === "style";
       const an = typeof attributeName === "string" ? attributeName : "";
       if (
         an === "disabled" || an === "href" || an === "media" ||
@@ -9968,24 +9588,6 @@ const __tilefinchObject = (() => {
       styleSheetGeneration++;
       if (!styleSheetGeneration) styleSheetGeneration = 1;
     }
-    /* The inline scan reads only the children of <head> and <body>: re-run
-       it when one of those lists or a listed child changes, not for each
-       style change in a component tree. */
-    if (type === "childList"
-      ? motionScanListParent(target) ||
-        (motionStyleMutation && motionScanListParent(target?.parentNode))
-      : motionStyleMutation &&
-        motionScanListParent(
-          type === "attributes" ? target?.parentNode
-            : target?.parentNode?.parentNode)) {
-      motionInlineHintGeneration++;
-      if (!motionInlineHintGeneration) motionInlineHintGeneration = 1;
-    }
-    if (motionStyleMutation ||
-        (type === "attributes" && attributeName === "class"))
-      __tilefinchRealmGlobal.__tilefinchMaybeStartMotion();
-    if (type !== "attributes" && nativeTarget)
-      __tilefinchRealmGlobal.__tilefinchMotionTreeChanged?.(nativeTarget);
     scheduleShadowSlotChange(target, removedNodes, type);
   };
   /* CSSOM writes (cssom.js) change the style attribute through the native
@@ -10027,7 +9629,6 @@ const __tilefinchObject = (() => {
       eventTargetCapacity: { get: () => nativeEventTargets.capacity },
       mutationObservers: { get: () => mutationObservers.length },
       slotAssignmentRoots: { get: () => pendingSlotRoots.size },
-      motionInlineHintScans: { get: () => motionInlineHintScans },
       datasetNameMappings: { get: () => datasetNameMappings },
     });
     __tilefinchRealmGlobal.__tilefinchRootCensus = census;

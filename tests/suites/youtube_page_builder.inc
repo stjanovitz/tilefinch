@@ -87,6 +87,34 @@ static int test_youtube_page_builder_long_strings(void)
     return 0;
 }
 
+/* The page can spell a card key with a JSON escape, independently
+   of escapes in values. Only the card's own members carry these flags. */
+static int test_youtube_page_builder_escaped_card_keys(void)
+{
+    static const char source[] =
+        "<script>var ytInitialData={\"contents\":["
+        "{\"videoRenderer\":{\"videoId\":\"PRIVATE0001\",\"is\\u0050layable\":false}},"
+        "{\"videoRenderer\":{\"videoId\":\"PLAYABLE001\","
+        "\"title\":{\"simpleText\":\"A\\u0026B\"},\"percentDurationWatche\\u0064\":37}},"
+        "{\"videoRenderer\":{\"videoId\":\"PLAYABLE002\","
+        "\"other\":{\"isPlayable\":false,\"percentDurationWatched\":99}}}"
+        "]};</script>";
+    Budget budget;
+    budget_init(&budget, 2u * MIB);
+    YoutubeLiteDocument document = {0};
+    CHECK(page_builder_build(&budget,
+        "https://www.youtube.com/results?search_query=fixture", source, &document) == 0);
+    CHECK(document.result_count == 2u
+        && !strstr(document.html, "PRIVATE0001")
+        && strstr(document.html, "watch?v=PLAYABLE001")
+        && strstr(document.html, "watch?v=PLAYABLE002")
+        && strstr(document.html, "aria-label=\"37 percent watched\"")
+        && !strstr(document.html, "aria-label=\"99 percent watched\""));
+    youtube_lite_document_destroy(&document);
+    CHECK(budget.current == 0);
+    return 0;
+}
+
 /* A private or deleted entry is a dimmed row with YouTube's own title: no
    link, thumbnail or player, no queue position, and Play all starts on a
    playable entry. On a playlist its owner can edit, the row keeps its
@@ -453,6 +481,7 @@ static int test_youtube_page_builder_signout_confirm(void)
 static int test_youtube_page_builder(void)
 {
     return test_youtube_page_builder_long_strings()
+        || test_youtube_page_builder_escaped_card_keys()
         || test_youtube_page_builder_unplayable_entries()
         || test_youtube_page_builder_link_forms()
         || test_youtube_page_builder_long_query()

@@ -162,7 +162,7 @@ static bool append_extra_headers(Budget *budget, struct curl_slist **headers,
 {
     if (serialized == NULL || serialized[0] == '\0') return true;
     if (!fetch_serialized_headers_valid(serialized)) return false;
-    char *line = budget_malloc(budget, FETCH_EXTRA_HEADER_LINE_MAX);
+    char *line = budget_malloc(budget, strlen(serialized) + 1u);
     if (line == NULL) return false;
     bool ok = true;
     const char *at = serialized;
@@ -1025,7 +1025,8 @@ struct FetchHopState {
     bool cookie_top_level_navigation;
     bool cookie_user_activated;
     bool cookie_initiator_opaque;
-    char cookie_header[BROWSER_COOKIE_HEADER_CAPACITY];
+    /* This hop's Cookie header, NULL when it sends none. */
+    char *cookie_header;
     size_t redirects;
     uint32_t redirect_transition_hashes[FETCH_REDIRECT_LIMIT];
     uint8_t redirect_transition_count;
@@ -1092,11 +1093,12 @@ bool fetch_hop_note_location(FetchHopState *hop, const char *value,
     return true;
 }
 
-/* The hop's address is one only a redirect chain's intermediate hop may
-   have. */
-bool fetch_hop_url_is_long(const FetchHopState *hop)
+/* The hop's address is one only a redirect chain's intermediate hop, or a
+   script's request that was not redirected, may have. */
+bool fetch_hop_ends_on_long_url(const FetchHopState *hop)
 {
     return hop != NULL
+        && (hop->redirects != 0 || fetch_request_is_navigation(hop->base))
         && ((hop->url != NULL
              && strlen(hop->url) >= TILEFINCH_URL_SERIALIZED_LIMIT)
             || (hop->logical_url != NULL
@@ -1153,10 +1155,12 @@ static char *hop_copy(Budget *budget, const char *value, size_t limit)
 static char *hop_normalized_url(Budget *budget, const char *value)
 {
     if (budget == NULL || value == NULL) return NULL;
-    char *copy = budget_malloc(budget, TILEFINCH_URL_SERIALIZED_LIMIT);
+    /* Longer than TILEFINCH_URL_SERIALIZED_LIMIT for a script's request. */
+    size_t capacity = strlen(value) < TILEFINCH_URL_SERIALIZED_LIMIT
+        ? TILEFINCH_URL_SERIALIZED_LIMIT : TILEFINCH_URL_LONG_LIMIT;
+    char *copy = budget_malloc(budget, capacity);
     if (copy == NULL) return NULL;
-    if (!tilefinch_url_normalize(
-            value, copy, TILEFINCH_URL_SERIALIZED_LIMIT)) {
+    if (!tilefinch_url_normalize_long(value, copy, capacity)) {
         budget_free(budget, copy);
         return NULL;
     }

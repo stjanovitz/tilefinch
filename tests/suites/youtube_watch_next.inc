@@ -295,7 +295,7 @@ static int test_youtube_watch_commit_defers_avatar(void)
     fetch_trace_end();
     CHECK(browser_engine_shutdown(engine));
     browser_engine_destroy(engine);
-    remove_youtube_records_replay(directory, 1);
+    remove_records_replay(directory, 1);
     CHECK(watch_next_release(&document) == 0);
     return 0;
 }
@@ -374,7 +374,7 @@ static int test_youtube_history_page(void)
         && strstr(document.html, "list=WL\">Watch Later</a><a href=\"https://www.youtube.com/feed/history\">History</a>"));
     youtube_lite_document_destroy(&document);
     fetch_trace_end();
-    remove_google_identity_replay(fixture, 3u);
+    remove_records_replay(fixture, 3u);
 
     /* Signed out: no request at all (an empty replay refuses any), only a
        pointer to sign-in. */
@@ -389,7 +389,7 @@ static int test_youtube_history_page(void)
         && !strstr(document.html, "No entries were returned"));
     youtube_lite_document_destroy(&document);
     fetch_trace_end();
-    remove_google_identity_replay(fixture, 0u);
+    remove_records_replay(fixture, 0u);
     browser_session_site_adapter_document_cache_clear(&session);
     browser_session_destroy(&session);
     CHECK(budget.current == 0 && budget.external_reserved == 0);

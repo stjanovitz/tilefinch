@@ -3,6 +3,14 @@
 #ifdef TILEFINCH_LIBRARY_DISPLAY
 #include "browser_engine/display.inc"
 #endif
+void browser_engine_note_layout_rendered(BrowserEngine *engine)
+{
+    NavigationSession *session = &engine->navigation;
+    engine->render_relayout_generation = session->incremental_relayouts;
+    memset(session->owed_damage, 0, sizeof(session->owed_damage));
+    session->owed_layout_damage = false;
+}
+
 static void browser_engine_reset_render_shell(BrowserEngine *engine)
 {
     if (engine == NULL) return;
@@ -98,7 +106,7 @@ void browser_engine_reset_provisional_viewport(BrowserEngine *engine)
     engine->provisional_viewport_height = 0;
     engine->provisional_focus_node = NULL;
     if (engine->provisional_activation == BROWSER_DEFERRED_ACTIVATION_WAITING)
-        engine->provisional_activation = BROWSER_DEFERRED_ACTIVATION_IDLE;
+        browser_engine_discard_activation(engine);
     engine->provisional_view = BROWSER_PREVIEW_VIEW_NONE;
     engine->navigation.provisional_reader_y = 0;
 }
@@ -150,8 +158,7 @@ static bool browser_engine_initialize_render_shell(
 #endif
     engine->render_shell_serial++;
     browser_engine_begin_initial_tile_hold(engine);
-    engine->render_relayout_generation =
-        engine->navigation.incremental_relayouts;
+    browser_engine_note_layout_rendered(engine);
     engine->render_focus_paint_generation =
         engine->navigation.focus_paint_generation;
     browser_engine_clear_error(engine);
@@ -364,8 +371,7 @@ void browser_engine_commit_candidate_shell(void *opaque)
 #endif
     engine->render_shell_serial++;
     browser_engine_begin_initial_tile_hold(engine);
-    engine->render_relayout_generation =
-        engine->navigation.incremental_relayouts;
+    browser_engine_note_layout_rendered(engine);
     engine->render_focus_paint_generation =
         engine->navigation.focus_paint_generation;
     memset(&engine->candidate_controller, 0,
@@ -571,7 +577,7 @@ bool browser_engine_focus_indicator_rect(const BrowserEngine *engine,
                                          int *width, int *height)
 {
     if (engine == NULL || x == NULL || y == NULL || width == NULL
-        || height == NULL
+        || height == NULL || engine->controller.focus_indicator_hidden
         || !controller_focused_rect(&engine->controller, x, y,
                                     width, height)) return false;
     browser_engine_clip_focus_rect(&engine->controller,
@@ -579,17 +585,29 @@ bool browser_engine_focus_indicator_rect(const BrowserEngine *engine,
     return true;
 }
 
-/* A node's first link region, else its first control region, in CSS page
-   coordinates. */
+/* Selection, drawing and activation must agree on the visible fragment.
+   Offscreen links can share a row with the first visible target. */
+static bool preview_region_visible(const BrowserEngine *engine,
+    const LayoutDocument *layout, int x, int y, int width, int height)
+{
+    int right = layout->viewport.css_width > 0 ? layout->viewport.css_width
+        : engine->config.device.framebuffer_width;
+    int top = engine->provisional_scroll_y;
+    return width > 0 && height > 0 && x < right && (int64_t)x + width > 0
+        && (int64_t)y + height > top
+        && y < (int64_t)top + browser_engine_provisional_viewport_height(engine, layout);
+}
+
 static bool browser_engine_preview_region(
-    const LayoutDocument *layout, const lxb_dom_node_t *node,
+    const BrowserEngine *engine, const LayoutDocument *layout, const lxb_dom_node_t *node,
     int *x, int *y, int *width, int *height, const LinkRegion **link)
 {
     if (link != NULL) *link = NULL;
     if (layout == NULL || node == NULL) return false;
     for (size_t i = 0; i < layout->link_count; i++) {
         const LinkRegion *region = &layout->links[i];
-        if (region->node != node) continue;
+        if (region->node != node || !preview_region_visible(engine, layout,
+                region->x, region->y, region->width, region->height)) continue;
         *x = region->x; *y = region->y;
         *width = region->width; *height = region->height;
         if (link != NULL) *link = region;
@@ -597,7 +615,8 @@ static bool browser_engine_preview_region(
     }
     for (size_t i = 0; i < layout->control_count; i++) {
         const ControlRegion *region = &layout->controls[i];
-        if (region->node != node) continue;
+        if (region->node != node || !preview_region_visible(engine, layout,
+                region->x, region->y, region->width, region->height)) continue;
         *x = region->x; *y = region->y;
         *width = region->width; *height = region->height;
         return true;
@@ -611,7 +630,7 @@ static void browser_engine_paint_provisional_focus(
     int x = 0, y = 0, width = 0, height = 0;
     if (engine->provisional_focus_node == NULL
         || !browser_engine_preview_region(
-               layout, engine->provisional_focus_node,
+               engine, layout, engine->provisional_focus_node,
                &x, &y, &width, &height, NULL)) return;
     const ViewportContext *viewport = &layout->viewport;
     render_paint_focus_outline(
@@ -860,11 +879,11 @@ static bool browser_engine_capture_provisional_viewport(
         }
         return false;
     }
+    engine->provisional_scroll_y = y;
     browser_engine_paint_provisional_focus(engine, layout, y);
     __sync_synchronize();
     if (engine->provisional_view == BROWSER_PREVIEW_VIEW_NONE)
         engine->provisional_view = BROWSER_PREVIEW_VIEW_FRAME;
-    engine->provisional_scroll_y = y;
     if (retains) {
         if (browser_preview_view_live(engine->provisional_view)) {
             TileCache *old =
@@ -1148,7 +1167,19 @@ bool browser_engine_apply_layout_damage(BrowserEngine *engine)
         return true;
     }
     browser_engine_cancel_idle_work(engine);
-    if (engine->navigation.canvas_paint_damage_pending) {
+    NavigationSession *session = &engine->navigation;
+    bool several = session->incremental_relayouts
+        != engine->render_relayout_generation + 1u;
+    int *owed = session->owed_damage;
+    if (several && owed[2] > owed[0] && owed[3] > owed[1]) {
+        session->relayout_damage_left = owed[0];
+        session->relayout_damage_top = owed[1];
+        session->relayout_damage_right = owed[2];
+        session->relayout_damage_bottom = owed[3];
+        session->relayout_damage_valid = true;
+    }
+    if (session->canvas_paint_damage_pending
+        && (!several || !session->owed_layout_damage)) {
         browser_engine_evict_canvas_rasters(engine);
         /* The fixed-image proof only admits script-free pages. Runtime canvas
            updates retain their unrelated overlay caches on every frame. */
@@ -1163,8 +1194,7 @@ bool browser_engine_apply_layout_damage(BrowserEngine *engine)
                 engine->navigation.relayout_damage_right,
                 engine->navigation.relayout_damage_bottom)) {
             engine->navigation.canvas_paint_damage_pending = false;
-            engine->render_relayout_generation =
-                engine->navigation.incremental_relayouts;
+            browser_engine_note_layout_rendered(engine);
             browser_engine_clear_error(engine);
             return true;
         }
@@ -1206,8 +1236,7 @@ bool browser_engine_apply_layout_damage(BrowserEngine *engine)
             canvas[0], canvas[1], canvas[2], canvas[3]);
     }
     memset(canvas, 0, sizeof(engine->navigation.painted_canvas_damage));
-    engine->render_relayout_generation =
-        engine->navigation.incremental_relayouts;
+    browser_engine_note_layout_rendered(engine);
     engine->render_focus_paint_generation =
         engine->navigation.focus_paint_generation;
     browser_engine_clear_error(engine);
@@ -1528,9 +1557,6 @@ bool browser_engine_provisional_focus_direction(
                != BROWSER_NAVIGATION_JOB_PENDING
         || browser_engine_provisional_front(engine) == NULL) return false;
     const LayoutDocument *layout = engine->provisional_layout;
-    int top = engine->provisional_scroll_y;
-    int bottom = top
-        + browser_engine_provisional_viewport_height(engine, layout);
     bool backward = direction == CONTROLLER_FOCUS_LEFT
         || direction == CONTROLLER_FOCUS_UP;
     bool vertical = direction == CONTROLLER_FOCUS_UP
@@ -1538,9 +1564,8 @@ bool browser_engine_provisional_focus_direction(
     int fx = 0, fy = 0, fw = 0, fh = 0;
     bool from = engine->provisional_focus_node != NULL
         && browser_engine_preview_region(
-               layout, engine->provisional_focus_node,
-               &fx, &fy, &fw, &fh, NULL)
-        && fy < bottom && fy + fh > top;
+               engine, layout, engine->provisional_focus_node,
+               &fx, &fy, &fw, &fh, NULL);
     lxb_dom_node_t *best = NULL;
     bool best_beam = false;
     int64_t best_score = INT64_MAX;
@@ -1560,8 +1585,7 @@ bool browser_engine_provisional_focus_direction(
             }
             /* Only what the reader can see; scrolling reaches the rest. */
             if (node == NULL || node == engine->provisional_focus_node
-                || width <= 0 || height <= 0
-                || y >= bottom || y + height <= top) continue;
+                || !preview_region_visible(engine, layout, x, y, width, height)) continue;
             int64_t score;
             bool beam = false;
             if (!from) {
@@ -1595,9 +1619,13 @@ bool browser_engine_provisional_focus_direction(
         }
     }
     if (best == NULL) return false;
+    lxb_dom_node_t *previous = engine->provisional_focus_node;
     engine->provisional_focus_node = best;
-    engine->provisional_activation = BROWSER_DEFERRED_ACTIVATION_IDLE;
-    (void) browser_engine_compose_provisional(engine, 0);
+    if (!browser_engine_compose_provisional(engine, 0)) {
+        engine->provisional_focus_node = previous;
+        return false;
+    }
+    browser_engine_discard_activation(engine);
     return true;
 }
 
@@ -1645,7 +1673,7 @@ BrowserPreviewActivation browser_engine_provisional_activate(
         node = engine->provisional_focus_node;
         if (node == NULL
             || !browser_engine_preview_region(
-                   layout, node, &x, &y, &width, &height, &link)) {
+                   engine, layout, node, &x, &y, &width, &height, &link)) {
             /* Nothing focused: the first press focuses, as on a page. */
             engine->provisional_focus_node = NULL;
             return browser_engine_provisional_focus_direction(
@@ -1666,7 +1694,7 @@ BrowserPreviewActivation browser_engine_provisional_activate(
         /* Leaving the page: the frontend cancels this load and follows. */
         action->type = CONTROLLER_ACTION_NAVIGATE;
         snprintf(action->method, sizeof(action->method), "GET");
-        engine->provisional_activation = BROWSER_DEFERRED_ACTIVATION_IDLE;
+        browser_engine_discard_activation(engine);
         return BROWSER_PREVIEW_ACTIVATION_NAVIGATE;
     }
     /* A control, a link within this page, or anything but a plain web
@@ -1677,19 +1705,25 @@ BrowserPreviewActivation browser_engine_provisional_activate(
     return BROWSER_PREVIEW_ACTIVATION_DEFERRED;
 }
 
+void browser_engine_discard_activation(BrowserEngine *engine)
+{
+    engine->provisional_activation = BROWSER_DEFERRED_ACTIVATION_IDLE;
+    engine->deferred_activation_target = NULL;
+    engine->deferred_activation_page = 0;
+    engine->deferred_activation_focus_serial = 0;
+}
+
 bool browser_engine_take_deferred_activation(BrowserEngine *engine)
 {
     if (engine == NULL || engine->provisional_activation
             != BROWSER_DEFERRED_ACTIVATION_READY) return false;
-    engine->provisional_activation = BROWSER_DEFERRED_ACTIVATION_IDLE;
     lxb_dom_node_t *target = engine->deferred_activation_target;
-    engine->deferred_activation_target = NULL;
+    bool current = engine->deferred_activation_page == engine->navigation.page.instance_id
+        && engine->deferred_activation_focus_serial == engine->controller.focus_serial;
+    browser_engine_discard_activation(engine);
     /* The frontend activates current focus on a true result. Do not hand
        it an old press if intervening input or author work changed focus. */
-    return engine->deferred_activation_page == engine->navigation.page.instance_id
-        && target != NULL && browser_engine_input_ready(engine)
-        && engine->deferred_activation_focus_serial
-               == engine->controller.focus_serial
+    return current && target != NULL && browser_engine_input_ready(engine)
         && controller_focused_node(&engine->controller) == target;
 }
 
@@ -2060,15 +2094,15 @@ bool browser_engine_canvas_frame_pending(const BrowserEngine *engine)
             || tile_cache_canvas_frame_work_pending(&engine->render));
 }
 
-bool browser_engine_page_task_runnable(const BrowserEngine *engine)
+bool browser_engine_poll_tasks(const BrowserEngine *engine, ScriptTaskSchedule *schedule)
 {
     if (!browser_engine_input_ready(engine)
         || !engine->navigation.page.loaded) return false;
     const NavigationPage *page = &engine->navigation.page;
-    if (script_runtime_task_runnable(page->runtime)) return true;
+    if (script_runtime_poll_tasks(page->runtime, schedule)) return true;
     for (size_t i = 0; i < page->frame_count; i++) {
-        if (page->frames[i].loaded
-            && script_runtime_task_runnable(page->frames[i].runtime))
+        if (page->frames[i]->loaded
+            && script_runtime_poll_tasks(page->frames[i]->runtime, schedule))
             return true;
     }
     return false;

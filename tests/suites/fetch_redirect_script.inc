@@ -305,7 +305,7 @@ static bool test_javascript_binary_responses(Budget *budget, unsigned port)
         "(()=>{const url=URL.createObjectURL(new Blob(['owned-response'])),"
         "x=new XMLHttpRequest;let ran=false,stayedSync=true;"
         "x.open('GET',url,false);x.onreadystatechange=()=>{"
-        "if(x.readyState===2)Promise.resolve().then(()=>ran=true)};"
+        "if(x.readyState===4)Promise.resolve().then(()=>ran=true)};"
         "x.onload=()=>{stayedSync=!ran};x.send();"
         "const t=new EventTarget;let queued=false;t.addEventListener('x',()=>{"
         "Promise.resolve().then(()=>queued=true)});"
@@ -359,7 +359,8 @@ static bool test_javascript_binary_responses(Budget *budget, unsigned port)
         const uint32_t *r = responses.rows[i];
         CHECK(r[0] == i + 9 && r[1] == 200 && r[2] == 11 && r[3] == 11);
         CHECK(r[4] == 5 && r[5] == 1 && r[6] == 1);
-        CHECK(r[7] == 3 && r[8] == 1 && r[9] == 1);
+        /* A synchronous request reports its end only. */
+        CHECK(r[7] == 1 && r[8] == 0 && r[9] == 1);
     }
 
     script_runtime_destroy(runtime);
@@ -1269,7 +1270,7 @@ static bool sync_xhr_run(ScriptRuntime *runtime, unsigned port,
         "(()=>{const xhr=new XMLHttpRequest;"
         "xhr.open('GET','http://localhost:%u/final?case=%s',false);"
         "try{xhr.send();globalThis.pocSummary='xhr:'+xhr.status}"
-        "catch(error){globalThis.pocSummary='threw:'+error}})()",
+        "catch(error){globalThis.pocSummary='threw:'+error.name}})()",
         port, label);
     uint64_t started = tilefinch_platform_monotonic_time_us();
     bool ok = written > 0 && (size_t) written < sizeof(source)
@@ -1316,16 +1317,16 @@ static bool test_javascript_sync_xhr_respects_page_hold(
         fprintf(stderr, "plain sync XHR summary=\"%s\"\n", result.summary);
     CHECK(plain_ok && strcmp(result.summary, "xhr:200") == 0);
 
-    /* The bootstrap reports a failed sync XHR as status 0. */
+    /* A failed sync XHR throws NetworkError. */
     size_t failures = result.network_failures;
     fetch_scheduler_domain_set_held(domain, true);
     bool held_ok = sync_xhr_run(runtime, document_port, "held", &result,
                                 &elapsed_us);
     fetch_scheduler_domain_set_held(domain, false);
-    if (!held_ok || strcmp(result.summary, "xhr:0") != 0)
+    if (!held_ok || strcmp(result.summary, "threw:NetworkError") != 0)
         fprintf(stderr, "held sync XHR %llu us summary=\"%s\"\n",
                 (unsigned long long) elapsed_us, result.summary);
-    CHECK(held_ok && strcmp(result.summary, "xhr:0") == 0
+    CHECK(held_ok && strcmp(result.summary, "threw:NetworkError") == 0
           && result.network_failures == failures + 1u
           && elapsed_us < UINT64_C(1000000));
 
@@ -1480,7 +1481,7 @@ static bool test_javascript_sync_xhr_blocked_wait(
             "sync XHR behind a full byte pool: %llu us, %zu fetch "
             "cooperations, summary=\"%s\"\n",
             (unsigned long long) elapsed_us, cooperations, result.summary);
-    CHECK(pool_ok && strcmp(result.summary, "xhr:0") == 0
+    CHECK(pool_ok && strcmp(result.summary, "threw:NetworkError") == 0
           && result.network_failures == failures + 1u
           && elapsed_us >= UINT64_C(1900000)
           && elapsed_us < UINT64_C(2900000) && cooperations < 2000u);

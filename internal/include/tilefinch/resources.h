@@ -66,9 +66,6 @@ typedef struct {
        mode and credentials.  In particular, a no-CORS preload must never
        satisfy a later crossorigin stylesheet request. */
     bool cors_validated;
-    /* Authorization of motion text for the author-realm scheduler, recorded
-       from the response grant independently of the request's CORS mode. */
-    bool motion_source_readable;
     TilefinchCredentialsMode credentials;
     /* A style preload charged this response to the current pass's preload
        lane; the first active link that replays it takes over the charge. */
@@ -79,6 +76,13 @@ typedef struct {
        and applied. */
     bool truncated;
 } StylesheetDocumentResource;
+
+/* Filters of class, id and tag tokens; powers of two. A utility sheet leaves
+   out rules for thousands of tokens, and a filter that they fill answers
+   yes to any token, each time for the price of reading the sheets again. */
+#define STYLESHEET_SELECTOR_TOKEN_BLOOM_WORDS 256u
+#define STYLESHEET_PRIORITY_TOKEN_BLOOM_WORDS 128u
+#define STYLESHEET_DROPPED_TOKEN_BLOOM_WORDS 512u
 
 typedef struct {
     Budget *budget;
@@ -137,8 +141,8 @@ typedef struct {
     /* Late inserted class/tag/id tokens can make a sampled large source
        relevant. Fixed metadata and eight optional transactional retries keep
        this recovery bounded without reloading CSS on ordinary mutations. */
-    uint32_t sampled_selector_tokens[64];
-    uint32_t dropped_large_source_tokens[64];
+    uint32_t sampled_selector_tokens[STYLESHEET_SELECTOR_TOKEN_BLOOM_WORDS];
+    uint32_t dropped_large_source_tokens[STYLESHEET_DROPPED_TOKEN_BLOOM_WORDS];
     uint8_t dynamic_selector_resamples;
     bool sampled_large_source;
     bool dropped_large_source_tracked;
@@ -229,12 +233,17 @@ typedef struct {
 typedef struct {
     size_t next_source;
     size_t pending_source;
+    /* The pending source's text, which names it when slots change. */
+    const char *pending_reference;
     uint64_t request_id;
     double started_ms;
     double deadline_ms;
-    uint64_t processed_sources;
     uint64_t required_faces;
     uint64_t preferred_faces;
+    /* The face behind a STYLE_SCRIPT_FONT_SCHEME source, NULL when it is
+       gone. Set after fonts_external_loader_begin(). */
+    const FontFace *(*script_face)(const void *opaque, uint32_t number);
+    const void *script_faces;
     bool usage_filter;
     bool cancelled;
     bool active;
@@ -282,6 +291,17 @@ static inline size_t image_attempt_limit(const Budget *budget)
 #define IMAGE_SWAP_WORK_FACTOR 8u
 /* Elements above a node whose inherited style can be resolved by itself. */
 #define IMAGE_SUBTREE_ANCESTOR_LIMIT 64u
+
+typedef enum {
+    /* Stretched, or not an inline SVG. */
+    IMAGE_SVG_BOX_STRETCHED,
+    /* No viewBox, a size in pixels: drawn at that size and cut. */
+    IMAGE_SVG_BOX_CUT,
+    /* No viewBox, a size layout decides: drawn again for the box. */
+    IMAGE_SVG_BOX_FOLLOWED,
+    /* A viewBox: its ratio stays. */
+    IMAGE_SVG_BOX_RATIO
+} ImageSvgBox;
 
 typedef struct ImageResource {
     lxb_dom_node_t *node;
@@ -354,7 +374,23 @@ typedef struct ImageResource {
        contains that ratio in its area (layout_image_auto_size), and
        source_width x source_height is only the viewBox's size. It sits
        in the alignment gap before pseudo. */
-    bool no_natural_size;
+    bool no_natural_size : 1;
+    /* An SVG with a viewBox keeps the ratio of its picture in a box of
+       another shape, unless its root asks to be stretched. */
+    bool keeps_ratio : 1;
+    /* An inline SVG drawn without something it names (a <use>, a gradient):
+       it is drawn again when the page adds SVG content with an id. */
+    bool lacks_definition : 1;
+    /* Drawn again for the shape of one box, so its url_hash no longer names
+       its picture. */
+    bool drawn_for_box : 1;
+    /* How an inline SVG meets a box of another size (ImageSvgBox). */
+    unsigned char svg_box : 2;
+    /* The picture of an IMAGE_SVG_BOX_CUT with overflow:visible is
+       full_width x full_height and starts this far left of and above its
+       box, in CSS pixels. */
+    bool svg_overflows : 1;
+    int16_t svg_left, svg_above;
     PseudoElement pseudo;
     bool owns_pixels;
     bool owns_encoded;
@@ -523,6 +559,21 @@ typedef struct {
     size_t inline_svg_id_visits;
 } ExternalImageStats;
 
+/* The page quota counts charged attempts, not aliases or small inline
+   surfaces. All additions (including retries) share the view ceiling. */
+static inline size_t image_attempts_spent(const ExternalImageStats *stats)
+{
+    return stats->attempted > stats->count_exempt
+        ? stats->attempted - stats->count_exempt : 0;
+}
+
+static inline size_t image_attempt_window(const Budget *budget,
+                                          size_t base, size_t extra)
+{
+    size_t limit = image_attempt_limit(budget);
+    return base >= limit || extra >= limit - base ? limit : base + extra;
+}
+
 typedef struct ImageResources {
     Budget *budget;
     ImageResource *items;
@@ -565,6 +616,10 @@ typedef struct ImageResources {
         size_t distant_restores;
         size_t distant_input_restores;
         uint64_t us;
+        /* The new pixels of a surface the last display step enlarged, or
+           averaged down, while it was painted: they look better than what
+           its painted tiles hold. Else NULL. */
+        const unsigned char *repaint;
     } retarget;
     /* The last load's decoded quota (stats.decoded_bytes), which display
        retargeting keeps to when it grows a surface; zero for none. */
@@ -587,7 +642,8 @@ typedef struct ImageResources {
        (image_current_source_hash) it failed for, so a newer source is not
        blamed; one per element, at most IMAGE_TRACKED_NODE_LIMIT. A record
        is dropped once the table publishes a resource for the same element
-       and source (a successful retry). */
+       and source (a successful retry). A rebuilt table takes them over, and
+       no walk of the document requests such a source again. */
     struct ImageFailure {
         lxb_dom_node_t *node;
         /* failure_serial when noted; a rolled-back load drops the records
@@ -737,6 +793,8 @@ typedef enum {
     IMAGE_DECODE_TRANSIENT_FAILURE
 } ImageDecodeStatus;
 
+bool stylesheet_mime_matches(const char *content_type);
+
 /* Upper estimate of the Budget bytes that parsing `css` adds to a sheet,
    including its share of the rule index built on first use. Stylesheet
    admission compares it, plus a layout reserve, with the remaining Budget.
@@ -821,9 +879,6 @@ bool stylesheets_load_external_tracked_with_origin_context(
    pass that stopped. A pass that stops leaves its rule batch open; the
    deferred parse and later sliced suffix passes continue in it, and the
    caller ends it (stylesheet_end_rule_batch) once the sheet is complete. */
-#define STYLESHEET_SELECTOR_TOKEN_BLOOM_WORDS 64u
-#define STYLESHEET_PRIORITY_TOKEN_BLOOM_WORDS 128u
-
 typedef struct {
     size_t minimum_bytes;
     StyleCssSlicedParse *parse;
@@ -936,7 +991,8 @@ bool stylesheet_document_resources_prepare_complete_census(
 bool stylesheet_document_resources_prepare_complete_census_for_document(
     StylesheetDocumentResources *resources, const PocDocument *document);
 bool stylesheet_document_resources_note_dynamic_tokens(
-    StylesheetDocumentResources *resources, lxb_dom_node_t *root);
+    StylesheetDocumentResources *resources, lxb_dom_node_t *root,
+    bool subtree);
 /* Whether the sheet a link's href names has had its rules applied (the
    ordered loaders apply one URL once; a later reference is a duplicate). */
 bool stylesheet_document_resources_link_applied(
@@ -996,6 +1052,11 @@ bool fonts_external_loader_step(
     BrowserSession *session, const TilefinchContentSecurityPolicy *csp,
     ExternalFontStats *stats,
     unsigned maximum_wait_ms, bool *face_loaded);
+/* Loads the faces script made that have a slot, whose bytes are here, so that
+   the next layout has them. True when there was one. */
+bool fonts_external_loader_take_script_faces(
+    ExternalFontLoader *loader, Stylesheet *sheet, Budget *budget,
+    size_t maximum_face_backend_bytes, ExternalFontStats *stats);
 void fonts_external_loader_cancel(ExternalFontLoader *loader,
                                   FetchScheduler *scheduler,
                                   ExternalFontStats *stats);
@@ -1007,7 +1068,7 @@ bool fonts_external_loader_pending(const ExternalFontLoader *loader);
    face of its family is still missing. Standalone loaders retain
    declaration-order behavior until this is set. */
 void fonts_external_loader_prioritize_faces(ExternalFontLoader *loader,
-    const Stylesheet *sheet, uint64_t required_faces, uint64_t preferred_faces);
+    Stylesheet *sheet, uint64_t required_faces, uint64_t preferred_faces);
 
 bool images_load_external(const PocDocument *document, Stylesheet *stylesheet,
                           ImageResources *images,
@@ -1323,6 +1384,10 @@ const char *image_noscript_placeholder_source(const Stylesheet *stylesheet,
 /* image_select_source as page script sees it: never the fallback. */
 const char *image_select_author_source(const Stylesheet *stylesheet,
                                        lxb_dom_node_t *node, size_t *length);
+/* The element whose width and height attributes size `node`: of an <img> in a
+   <picture> the source it takes, if that has either, else `node` itself. */
+lxb_dom_node_t *image_dimension_element(const Stylesheet *stylesheet,
+                                        lxb_dom_node_t *node);
 /* Whether image_select_source answers the fallback for `node` (an <img>). */
 bool image_noscript_fallback_shown(const Stylesheet *stylesheet,
                                    lxb_dom_node_t *node);

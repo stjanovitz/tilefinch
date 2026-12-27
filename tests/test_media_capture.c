@@ -1427,7 +1427,7 @@ static int navigation_frames_case(const char *directory, const char *top,
     CHECK(script_runtime_media_capture_allowed(navigation->page.runtime));
     size_t loaded = 0;
     for (size_t at = 0; at < navigation->page.frame_count; at++) {
-        NavigationFrame *frame = &navigation->page.frames[at];
+        NavigationFrame *frame = navigation->page.frames[at];
         if (!frame->loaded || frame->runtime == NULL) continue;
         loaded++;
         bool expected = false;

@@ -4,6 +4,7 @@
    the table, and the table is bounded and released under pressure. */
 
 #include "tilefinch/glyph_component.h"
+#include "tilefinch/page_find.h"
 
 typedef struct {
     const FontFace *face;
@@ -493,6 +494,59 @@ static int test_text_measure_cache_arabic(void)
     return 0;
 }
 
+static int test_run_geometry(Budget *budget, const FontSet *fonts)
+{
+    static const char html[] =
+        "<!doctype html><style>body{margin:0;font:16px sans-serif}"
+        "#run{text-transform:uppercase;letter-spacing:2px}</style>"
+        "<span id=run>wwwiii</span> <span id=single>i</span>";
+    PocDocument doc = {0};
+    Stylesheet sheet = {0};
+    LayoutDocument layout = {0};
+    ViewportContext vp;
+    CHECK(document_parse(&doc, budget, html, sizeof(html)-1, 17)
+          && viewport_context_init(&vp, 480, 272, 480, 272)
+          && stylesheet_build_context(&sheet, budget, &doc, &vp)
+          && layout_build_context(&layout, budget, &doc, &sheet, fonts, NULL, &vp));
+    lxb_dom_node_t *span = find_id(lxb_dom_interface_node(doc.html), "single");
+    CHECK(span && span->first_child);
+    ComputedStyle style = style_for_node(&sheet, span, NULL);
+    style.letter_spacing_fixed = 1; /* 1/64px: round the advance only once. */
+    LayoutContext context = {.layout = &layout, .document = &doc,
+                             .sheet = &sheet, .fonts = fonts};
+    int maximum, minimum;
+    intrinsic_text_widths(&context, span->first_child, &style, 480,
+                          &maximum, &minimum);
+    CHECK(maximum > 0 && minimum == maximum);
+    CHECK(intrinsic_min_text_width(&context, span->first_child, &style, 479)
+          == maximum);
+
+    PageFindIndex find = {0};
+    CHECK(page_find_build(&find, budget, &layout, "iii") && find.match_count == 1);
+    PageFindRect rect;
+    CHECK(page_find_match_rects(&find, &layout, 0, &rect, 1) == 1);
+    DrawCommand *cmd = &layout.commands[rect.command_index];
+    CHECK(cmd->text_length == 6);
+    DrawTextFace face = draw_command_text_face(&layout, cmd);
+    int www = font_text_width_for_family_at_size_fixed_mode(
+        face.face, face.metric_family, "WWW", 3,
+        draw_command_text_font_size_fixed(cmd), face.synthetic_bold,
+        face.bold_face, !draw_command_text_kerning_none(cmd));
+    CHECK(www > 0 && rect.x == cmd->x + (www + 32) / 64 + 6);
+    CHECK(rect.x + rect.width == cmd->x + cmd->width);
+    CHECK(find.matches[0].first_px != 0);
+    draw_command_set_text_letter_spacing_fixed(cmd, 0);
+    CHECK(page_find_refresh_geometry(&find, &layout));
+    CHECK(!find.matches[0].first_px);
+    CHECK(page_find_match_rects(&find, &layout, 0, &rect, 1) == 1
+          && rect.x == cmd->x + (www + 32) / 64);
+    page_find_clear(&find);
+    layout_destroy(&layout);
+    stylesheet_destroy(&sheet);
+    document_destroy(&doc);
+    return 0;
+}
+
 static int test_text_measure_cache_layout(void)
 {
     Budget budget;
@@ -506,6 +560,7 @@ static int test_text_measure_cache_layout(void)
                         TILEFINCH_TEST_SERIF_BOLD_FONT,
                         TILEFINCH_TEST_METRIC_SANS_FONT,
                         TILEFINCH_TEST_METRIC_SANS_BOLD_FONT, 2 * MIB));
+    CHECK(test_run_geometry(&budget, &fonts) == 0);
     static const char first[] =
         "<!doctype html><style>body{margin:0;font-size:13px}"
         "p{margin:0 0 2px}.box{width:150px}"

@@ -6,8 +6,11 @@
 #include "tilefinch/font.h"
 #include "tilefinch/platform.h"
 #include "tilefinch/style.h"
+#include "tilefinch/utf8_encode.h"
+#include "tilefinch_compiler.h"
 #include "tilefinch_test_faults.h"
 
+#include <ctype.h>
 #include <float.h>
 #include <limits.h>
 #include <math.h>
@@ -127,15 +130,16 @@ static void svg_free(void *pointer)
     budget_free(svg_budget, pointer);
 }
 
-/* Keep the preceding SVG paint if an optional modern colour declaration
-   can't be represented by NanoSVG's RGB + separate opacity fields. */
+/* A paint in NanoSVG's byte order with 255 - alpha on top. A value that is
+   no colour is an invalid declaration, which keeps the paint before it. */
 static bool svg_css_paint_color(const char *value, unsigned *output)
 {
     uint32_t rgb;
     uint8_t alpha;
-    if (!style_color_parse(value, strlen(value), &rgb, &alpha) || alpha != 255u)
+    if (!style_color_parse(value, strcspn(value, "!"), &rgb, &alpha))
         return false;
-    *output = ((rgb >> 16) & 255u) | (rgb & 0xff00u) | ((rgb & 255u) << 16);
+    *output = ((rgb >> 16) & 255u) | (rgb & 0xff00u) | ((rgb & 255u) << 16)
+        | (uint32_t) (255u - alpha) << 24;
     return true;
 }
 
@@ -150,7 +154,7 @@ static bool svg_css_paint_color(const char *value, unsigned *output)
 #pragma GCC diagnostic ignored "-Wsign-compare"
 #endif
 #define NANOSVG_IMPLEMENTATION
-#define NANOSVG_ALL_COLOR_KEYWORDS
+#define NANOSVG_NO_STYLES
 #define NANOSVG_CSS_PAINT_COLOR(value, output) svg_css_paint_color(value, output)
 #include <nanosvg.h>
 #undef NANOSVG_CSS_PAINT_COLOR
@@ -170,6 +174,54 @@ static bool svg_css_paint_color(const char *value, unsigned *output)
 
 #include "image_svg_viewport.inc"
 
+char *image_svg_markup_for_box(Budget *budget, const char *data,
+                               size_t length, const int box[4], bool placed,
+                               size_t *copied)
+{
+    enum { MORE = 96 };
+    size_t used = 0, from = 0;
+    *copied = length;
+    char *copy = budget_malloc_category(
+        budget, BUDGET_CATEGORY_RESOURCE, length + MORE);
+    if (copy == NULL) return NULL;
+    bool quoted = false;
+    unsigned found = 0;
+    for (size_t at = 0; at < length && found != 3u; at++) {
+        if (data[at] == '"') quoted = !quoted;
+        if (quoted) continue;
+        if (data[at] == '>') break;
+        bool across = length - at > 8u
+            && memcmp(data + at, " width=\"", 8) == 0;
+        size_t name = across ? 8u : 9u;
+        if (!across && (length - at <= 9u
+                || memcmp(data + at, " height=\"", 9) != 0)) continue;
+        const char *end = memchr(data + at + name, '"', length - at - name);
+        if (end == NULL) break;
+        memcpy(copy + used, data + from, at - from);
+        used += at - from;
+        if (placed && found == 0)
+            used += (size_t) snprintf(copy + used, 64,
+                " viewBox=\"%d %d %d %d\"", box[0], box[1], box[2], box[3]);
+        memcpy(copy + used, data + at, name);
+        used += name;
+        used += (size_t) snprintf(copy + used, 12, "%d",
+                                  across ? box[2] : box[3]);
+        from = (size_t) (end - data);
+        found |= across ? 1u : 2u;
+        at = from;
+    }
+    if (found != 3u) {
+        budget_free(budget, copy);
+        *copied = 0;
+        return NULL;
+    }
+    memcpy(copy + used, data + from, length - from);
+    used += length - from;
+    copy[used] = '\0';
+    *copied = used;
+    return copy;
+}
+
 unsigned char *image_svg_decode_bounded(
     const void *data, size_t length, Budget *budget,
     size_t maximum_decoded_bytes, int *width, int *height,
@@ -180,6 +232,28 @@ unsigned char *image_svg_decode_bounded(
         data, length, budget, maximum_decoded_bytes, width, height, target,
         opaque, NULL, NULL, source_width, source_height, limited, NULL, 0,
         NULL, NULL);
+}
+
+/* The left, top, right and bottom of the root and all it draws. */
+static void svg_drawn_area(const NSVGimage *svg, int drawn[4])
+{
+    float area[4] = {0.0f, 0.0f, svg->width, svg->height};
+    for (const NSVGshape *shape = svg->shapes; shape != NULL;
+         shape = shape->next) {
+        bool stroked = shape->stroke.type != NSVG_PAINT_NONE;
+        if ((shape->flags & NSVG_FLAGS_VISIBLE) == 0
+            || (!stroked && shape->fill.type == NSVG_PAINT_NONE)) continue;
+        float more = stroked ? shape->strokeWidth : 0.0f;
+        for (unsigned side = 0; side < 2u; side++) {
+            area[side] = fminf(area[side], shape->bounds[side] - more);
+            area[side + 2u] = fmaxf(area[side + 2u],
+                                    shape->bounds[side + 2u] + more);
+        }
+    }
+    for (unsigned side = 0; side < 4u; side++) {
+        float edge = fmaxf(-32767.0f, fminf(area[side], 32767.0f));
+        drawn[side] = (int) (side < 2u ? floorf(edge) : ceilf(edge));
+    }
 }
 
 /* A parsed document held between calls (image_svg_decode_deferrable's
@@ -293,6 +367,55 @@ static void svg_begin(Budget *budget)
     svg_budget = budget;
 }
 
+bool image_svg_outline(Budget *budget, char *markup,
+                       void (*point)(void *opaque, float x, float y,
+                                     bool starts), void *opaque)
+{
+    BudgetAllocationOwner scratch = BUDGET_ALLOCATION_OWNER_NONE;
+    if (svg_budget != NULL
+        || !budget_allocation_owner_create(budget, &scratch)) return false;
+    svg_begin(budget);
+    BudgetAllocationOwner previous =
+        budget_allocation_owner_enter(budget, scratch);
+    NSVGimage *svg = nsvgParse(markup, "px", 96.0f);
+    budget_allocation_owner_leave(budget, previous);
+    bool read = svg != NULL && !svg_allocation_failed;
+    for (const NSVGshape *shape = read ? svg->shapes : NULL; shape != NULL;
+         shape = shape->next)
+        for (const NSVGpath *path = shape->paths; path != NULL;
+             path = path->next) {
+            const float *at = path->pts;
+            if (path->npts != 0) point(opaque, at[0], at[1], true);
+            for (int i = 0; i + 3 < path->npts; i += 3, at += 6) {
+                /* How far the curve bends away from a line. */
+                float bend = fmaxf(
+                    fmaxf(fabsf(at[0] - 2.0f * at[2] + at[4]),
+                          fabsf(at[1] - 2.0f * at[3] + at[5])),
+                    fmaxf(fabsf(at[2] - 2.0f * at[4] + at[6]),
+                          fabsf(at[3] - 2.0f * at[5] + at[7])));
+                float root = sqrtf(bend * 3.0f);
+                /* A straight one has its control points on the way. */
+                float turn = fabsf((at[2] - at[0]) * (at[7] - at[1])
+                                   - (at[3] - at[1]) * (at[6] - at[0]))
+                    + fabsf((at[4] - at[0]) * (at[7] - at[1])
+                            - (at[5] - at[1]) * (at[6] - at[0]));
+                int steps = turn < 0.01f ? 1
+                    : root < 31.0f ? 1 + (int) root : 32;
+                for (int step = 1; step <= steps; step++) {
+                    float t = (float) step / (float) steps, u = 1.0f - t;
+                    float a = u * u * u, b = 3.0f * u * u * t;
+                    float c = 3.0f * u * t * t, d = t * t * t;
+                    point(opaque,
+                          a * at[0] + b * at[2] + c * at[4] + d * at[6],
+                          a * at[1] + b * at[3] + c * at[5] + d * at[7],
+                          false);
+                }
+            }
+        }
+    svg_finish(budget, scratch, svg);
+    return read;
+}
+
 /* Keeps a deferred document's parse (with its scratch) for a later
    raster, when it fits `limit` bytes. */
 static ImageSvgParse *svg_keep(Budget *budget,
@@ -378,7 +501,7 @@ unsigned char *image_svg_decode_deferrable(
     if (source != NULL) {
         svg_parses++;
         uint64_t parse_started = svg_profile_now_us();
-        svg = svg_parse_viewports(source, budget);
+        svg = svg_parse_viewports(source, data, length, budget);
         svg_profile_add(&svg_profile.parse_us, parse_started);
     }
     budget_allocation_owner_leave(budget, previous_owner);
@@ -390,9 +513,13 @@ unsigned char *image_svg_decode_deferrable(
     bool markup_rejected = !svg_allocation_failed && !svg_limit_refused
         && !svg_picture_busy
         && (svg == NULL || !(svg->width > 0.0f && svg->height > 0.0f));
+    if (limit != NULL && svg_clips != NULL)
+        limit->keeps_ratio = svg_clips->keeps_ratio;
     if (svg != NULL && !svg_allocation_failed
         && svg->width > 0.0f && svg->height > 0.0f
         && svg->width <= 32767.0f && svg->height <= 32767.0f) {
+        if (limit != NULL && svg_clips != NULL && svg_clips->root_open)
+            svg_drawn_area(svg, limit->drawn);
         output_width = (int) ceilf(svg->width);
         output_height = (int) ceilf(svg->height);
         intrinsic_width = output_width;
@@ -448,9 +575,10 @@ unsigned char *image_svg_decode_deferrable(
         return NULL;
     }
     if (pixels == NULL && limit != NULL && svg_allocation_failed)
-        *limit = (ImageSvgLimit) {IMAGE_SVG_LIMIT_BUDGET, svg_budget_shortfall};
+        *limit = (ImageSvgLimit) {.reason = IMAGE_SVG_LIMIT_BUDGET,
+            .budget_shortfall = svg_budget_shortfall};
     else if (pixels == NULL && limit != NULL && svg_picture_busy)
-        *limit = (ImageSvgLimit) {IMAGE_SVG_LIMIT_BUSY, 0};
+        *limit = (ImageSvgLimit) {.reason = IMAGE_SVG_LIMIT_BUSY};
     svg_finish(budget, scratch_owner, svg);
     if (pixels == NULL) {
         if (limited != NULL) *limited = !markup_rejected;
@@ -462,6 +590,109 @@ unsigned char *image_svg_decode_deferrable(
     if (source_width != NULL) *source_width = intrinsic_width;
     if (source_height != NULL) *source_height = intrinsic_height;
     return pixels;
+}
+
+typedef struct {
+    float x, y, reach;
+    int winding, crossings;
+    bool near;
+} SvgShapeProbe;
+
+static void svg_probe_edge(SvgShapeProbe *probe, const float *a, const float *b)
+{
+    float dx = b[0] - a[0], dy = b[1] - a[1];
+    float px = probe->x - a[0], py = probe->y - a[1];
+    if ((a[1] <= probe->y) != (b[1] <= probe->y) && py * dx / dy > px) {
+        probe->winding += dy > 0 ? 1 : -1;
+        probe->crossings++;
+    }
+    if (probe->reach <= 0) return;
+    float squared = dx * dx + dy * dy;
+    float along = squared > 0 ? (px * dx + py * dy) / squared : 0;
+    along = along < 0 ? 0 : along > 1 ? 1 : along;
+    px -= along * dx;
+    py -= along * dy;
+    if (px * px + py * py <= probe->reach * probe->reach) probe->near = true;
+}
+
+/* Whether the point is in the shape's stroke or, where it has one or
+   `inside` says so, its fill. */
+static bool svg_shape_covers(const NSVGshape *shape, float x, float y,
+                             bool inside)
+{
+    SvgShapeProbe probe = {.x = x, .y = y,
+        .reach = shape->stroke.type != NSVG_PAINT_NONE
+            ? shape->strokeWidth / 2 : 0};
+    if (x < shape->bounds[0] - probe.reach || x > shape->bounds[2] + probe.reach
+        || y < shape->bounds[1] - probe.reach
+        || y > shape->bounds[3] + probe.reach) return false;
+    for (const NSVGpath *path = shape->paths; path != NULL; path = path->next) {
+        if (path->npts < 1) continue;
+        float at[2] = {path->pts[0], path->pts[1]};
+        for (int i = 0; i + 3 < path->npts; i += 3) {
+            const float *p = path->pts + i * 2;
+            enum { STEPS = 10 };
+            for (int step = 1; step <= STEPS; step++) {
+                float t = (float) step / STEPS, u = 1 - t;
+                float to[2];
+                for (int axis = 0; axis < 2; axis++)
+                    to[axis] = u * u * u * p[axis] + 3 * u * u * t * p[2 + axis]
+                        + 3 * u * t * t * p[4 + axis] + t * t * t * p[6 + axis];
+                svg_probe_edge(&probe, at, to);
+                at[0] = to[0];
+                at[1] = to[1];
+            }
+        }
+        if (!path->closed) probe.reach = 0;
+        svg_probe_edge(&probe, at, path->pts);
+        if (shape->stroke.type != NSVG_PAINT_NONE)
+            probe.reach = shape->strokeWidth / 2;
+    }
+    return probe.near || ((inside || shape->fill.type != NSVG_PAINT_NONE)
+        && (shape->fillRule == NSVG_FILLRULE_EVENODD
+            ? (probe.crossings & 1) != 0 : probe.winding != 0));
+}
+
+size_t image_svg_shapes_at(const char *data, size_t length, Budget *budget,
+                           int width, int height, float x, float y,
+                           unsigned *ids, size_t capacity)
+{
+    BudgetAllocationOwner scratch = BUDGET_ALLOCATION_OWNER_NONE;
+    if (svg_budget != NULL
+        || !budget_allocation_owner_create(budget, &scratch)) return 0;
+    svg_begin(budget);
+    BudgetAllocationOwner previous =
+        budget_allocation_owner_enter(budget, scratch);
+    char *source = budget_malloc_category(
+        budget, BUDGET_CATEGORY_RESOURCE, length + 1);
+    NSVGimage *svg = NULL;
+    if (source != NULL) {
+        memcpy(source, data, length);
+        source[length] = '\0';
+        svg = svg_parse_viewports(source, data, length, budget);
+    }
+    budget_allocation_owner_leave(budget, previous);
+    size_t count = 0;
+    if (svg != NULL && svg->width > 0 && svg->height > 0) {
+        /* As svg_rasterize places it. */
+        float across = (float) width / svg->width;
+        float down = (float) height / svg->height;
+        float scale = across < down ? across : down;
+        for (const NSVGshape *shape = svg->shapes; shape != NULL;
+             shape = shape->next) {
+            char *end = NULL;
+            unsigned id = (unsigned) strtoul(shape->id, &end, 10);
+            if (id < 2u || *end != '\0'
+                || (shape->flags & NSVG_FLAGS_VISIBLE) == 0
+                || !svg_shape_covers(shape, x / scale, y / scale,
+                                     (id & 1u) != 0)) continue;
+            if (count < capacity) count++;
+            memmove(ids + 1, ids, (count - 1u) * sizeof(*ids));
+            ids[0] = id;
+        }
+    }
+    svg_finish(budget, scratch, svg);
+    return count;
 }
 
 bool image_svg_parse_matches(const ImageSvgParse *parse, const void *data,

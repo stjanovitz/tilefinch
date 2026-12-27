@@ -1333,6 +1333,8 @@ int main(void)
         "DATA\t4\t1\t1024\tfuture\n"
         "BLOCK\t0\n"
         "VIDLANG\t99\t99\t1\n"
+        "SUBSTYLE\t1\t0\tfuture\n"
+        "SUBSTYLE\t4294967296\t1junk\n"
         "UPDCHK\t0\t123\t7\tfuture\n"
         "FUTURE\tignored\twithout\tshifting\n",
         forward) >= 0);
@@ -1341,6 +1343,8 @@ int main(void)
     TilefinchSettings *forward_loaded = browser_profile_create(&budget);
     CHECK(forward_loaded != NULL
           && tilefinch_settings_load(forward_loaded, path)
+          && tilefinch_settings_web_font_mode(forward_loaded) == WEB_FONTS_ON
+          && !tilefinch_settings_youtube_topics(forward_loaded)
           && tilefinch_settings_ui_scale(forward_loaded) == 2
           && tilefinch_settings_page_font_percent(forward_loaded) == 125
           && tilefinch_settings_history_enabled(forward_loaded)
@@ -1363,6 +1367,12 @@ int main(void)
               == BROWSER_SUBTITLE_LANGUAGE_SYSTEM
           && tilefinch_settings_alternate_language(forward_loaded)
               == BROWSER_ALTERNATE_LANGUAGE_NONE);
+    /* Invalid numeric fields must not replace an earlier valid choice,
+       even when strtoul can represent a value wider than the enum. */
+    CHECK(tilefinch_settings_subtitle_size(forward_loaded)
+              == BROWSER_SUBTITLE_SIZE_SMALL
+          && tilefinch_settings_subtitle_background(forward_loaded)
+              == BROWSER_SUBTITLE_BACKGROUND_BOX);
     CHECK(tilefinch_settings_text_entry_mode(forward_loaded)
               == BROWSER_TEXT_ENTRY_OSK
           && tilefinch_settings_content_blocker_mode(forward_loaded)

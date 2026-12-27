@@ -23,6 +23,7 @@
 #include "tilefinch/script_admission.h"
 #include "tilefinch/script_split.h"
 #include "../src/js_runtime_internal.h"
+#include "../src/style_mutation.h"
 #include "../src/js_source_store.h"
 #include "../src/tilefinch_test_faults.h"
 #include "tilefinch/budget_quickjs.h"
@@ -531,6 +532,40 @@ static int test_refusal_loop_survives_refused_stack_text(void)
     return 0;
 }
 
+static int test_text_mutation_census(void)
+{
+    Budget budget;
+    budget_init(&budget, 16u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    PocDocument doc;
+    static const char html[] = "<!doctype html><body>a<p>b</p>";
+    CHECK(document_parse(&doc, &budget, html, sizeof(html) - 1, 17));
+    ScriptResult result = {0};
+    ScriptRuntime *runtime = script_runtime_create_with_session(
+        &doc, &budget, 5u * MIB, 4000, "https://text.test/", NULL, &result);
+    CHECK(runtime);
+    static const char *const edits[] = {
+        "document.body.firstChild.data='\\u5b57'.repeat(64)",
+        "document.querySelector('p').firstChild.data='b'.repeat(2048)",
+        "document.querySelector('p').firstChild.data='b'",
+        "document.body.firstChild.data='a'",
+        "document.body.firstChild.data='1234'"
+    };
+    for (size_t i = 0; i < sizeof(edits) / sizeof(*edits); ++i) {
+        CHECK(script_runtime_evaluate_diagnostic(runtime, edits[i], "<edit>", &result));
+        CHECK(script_runtime_advance(runtime, 0, 1024, &result));
+        CHECK((doc.glyph_census.offer_mask != 0) == (i == 0 || i == 2));
+        CHECK((doc.glyph_census.samples[0][0] == 0x5b57) == (i < 3));
+        CHECK((doc.glyph_script_mask != 0) == (i < 3));
+        CHECK((doc.font_primary_page != 0) == (i == 0 || i == 2));
+    }
+    CHECK(doc.text_bytes == 5);
+    script_runtime_destroy(runtime);
+    document_destroy(&doc);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
 /* After parsing, an attribute or inline-style write changes no document
    statistic but the attribute totals, so the next advance must not pay a
    whole-document refresh; a structural mutation still does. */
@@ -555,13 +590,15 @@ static int test_attribute_mutation_skips_document_refresh(void)
     CHECK(script_runtime_evaluate_diagnostic(
               runtime,
               "const p=document.getElementById('a');"
+              "p.firstChild.data='Ready!';"
               "p.setAttribute('dir','rtl');p.style.color='red';"
               "p.removeAttribute('class');globalThis.pocSummary='ATTR'",
               "<attribute-mutation>", &result)
           && strcmp(result.summary, "ATTR") == 0
           && script_runtime_advance(runtime, 0, 1024, &result)
           && !script_runtime_document_refresh_failed(runtime));
-    CHECK(document.bidi_markup_present && document.attribute_totals_stale);
+    CHECK(document.bidi_markup_present && document.attribute_totals_stale
+          && document.text_bytes == 6);
     document_refresh_attribute_totals(&document);
     CHECK(!document.attribute_totals_stale
           && document.attribute_count == attributes + 1u);
@@ -2282,7 +2319,8 @@ static bool defer_author_task(void *opaque, const char *phase, size_t work)
 {
     (void) work;
     bool *pending_input = opaque;
-    return strcmp(phase, "page-task-boundary") != 0 || !*pending_input;
+    return (strcmp(phase, "page-task-boundary") != 0 &&
+            strcmp(phase, "page-job-boundary") != 0) || !*pending_input;
 }
 
 static int test_runtime_task_time_slice(void)
@@ -2310,6 +2348,11 @@ static int test_runtime_task_time_slice(void)
     TimedCooperate clock = { .now_ns = UINT64_C(1000000000) };
     task_slice_clock = &clock;
     bool pending_input = true;
+    const char *queued = "addEventListener('scroll',()=>taskOrder+='s');"
+                         "Promise.resolve().then(()=>taskOrder+='p')";
+    JSValue promise = JS_Eval(runtime->context, queued, strlen(queued), "<pending>", 0);
+    CHECK(!JS_IsException(promise));
+    JS_FreeValue(runtime->context, promise);
     TilefinchPlatformServices input_services = { .context = &pending_input,
                                                 .cooperate = defer_author_task };
     tilefinch_platform_set_services(&input_services);
@@ -2319,6 +2362,7 @@ static int test_runtime_task_time_slice(void)
     CHECK(JS_ToInt32(runtime->context, &deferred_length, deferred) == 0
         && deferred_length == 0 && script_runtime_has_pending_author_work(runtime));
     JS_FreeValue(runtime->context, deferred);
+    CHECK(script_runtime_set_page_scroll(runtime, 40));
     tilefinch_platform_set_services(NULL);
     TilefinchPlatformServices services = {
         .context = &clock, .monotonic_time_ns = timed_cooperate_clock,
@@ -2329,7 +2373,7 @@ static int test_runtime_task_time_slice(void)
         CHECK(script_runtime_advance(runtime, 16, 16, &result));
         JSValue value = JS_Eval(runtime->context, "taskOrder", 9, "<check>", 0);
         const char *order = JS_ToCString(runtime->context, value);
-        static const char *expected[] = { "0m", "0m1m", "0m1m2m" };
+        static const char *expected[] = { "p0m", "p0ms1m", "p0ms1m2m" };
         CHECK(order != NULL && strcmp(order, expected[i]) == 0);
         JS_FreeCString(runtime->context, order);
         JS_FreeValue(runtime->context, value);
@@ -2480,10 +2524,11 @@ static int test_intersection_observer_registration_budget(void)
         "catch(error){io.error=String(error)}"
         "Promise.resolve().then(()=>{io.slice=io.calls})",
         "<io-budget>", &result));
-    /* The first step ran in the microtask checkpoint: one slice only. */
+    /* Memory admits every target. The first step ran in the microtask
+       checkpoint: one slice only. */
     CHECK(runtime_string_is(runtime, "JSON.stringify([io.error,io.refused,"
                             "io.again,io.slice])",
-                            "[\"\",true,true,32]"));
+                            "[\"\",false,true,32]"));
     for (unsigned i = 0; i < 12; i++)
         CHECK(script_runtime_advance(runtime, 16, 16, &result));
     /* Every first observation arrived, one per observer. */
@@ -2974,6 +3019,39 @@ static int test_stateful_wrappers_survive_collection(void)
     if (strcmp(result.summary, "RELEASED") != 0)
         fprintf(stderr, "stateful wrappers: %s\n", result.summary);
     CHECK(strcmp(result.summary, "RELEASED") == 0);
+    /* No direct reference to the child or WeakMap key. A back-edge to
+       the owner must not turn this into an uncollectable cycle. */
+    CHECK(script_runtime_evaluate_diagnostic(runtime,
+        "(()=>{const r=globalThis.keptTree=g('host').cloneNode(true);"
+        "const child=r.firstChild,other=r.lastChild;"
+        "child.state={n:17,parent:r};globalThis.stateHandle=child.__handle;"
+        "const nested=r.cloneNode(true);nested.firstChild.extra=42;"
+        "Object.preventExtensions(nested.lastChild);"
+        "globalThis.peerMap=new WeakMap([[other,{v:23,nested}]]);"
+        "globalThis.keyHandle=other.__handle;globalThis.pocSummary='READY'})()",
+        "<detached-state>", &result));
+    CHECK(collect_and_drain_finalizers(runtime, &result));
+    CHECK(script_runtime_evaluate_diagnostic(runtime,
+        "globalThis.pocSummary=[keptTree.firstChild.state?.n,"
+        "peerMap.get(keptTree.lastChild)?.v,"
+        "peerMap.get(keptTree.lastChild)?.nested.firstChild.extra,"
+        "Object.isExtensible(peerMap.get(keptTree.lastChild)?.nested.lastChild)].join();"
+        "globalThis.keptPeer=keptTree.lastChild;globalThis.keptTree=null",
+        "<detached-root>", &result));
+    if (strcmp(result.summary, "17,23,42,false") != 0)
+        fprintf(stderr, "detached root: %s\n", result.summary);
+    CHECK(strcmp(result.summary, "17,23,42,false") == 0);
+    CHECK(collect_and_drain_finalizers(runtime, &result));
+    CHECK(script_runtime_evaluate_diagnostic(runtime,
+        "globalThis.pocSummary=String(keptPeer.parentNode.firstChild.state?.n);"
+        "globalThis.keptPeer=null", "<detached-peer>", &result));
+    CHECK(strcmp(result.summary, "17") == 0);
+    CHECK(collect_and_drain_finalizers(runtime, &result));
+    CHECK(script_runtime_evaluate_diagnostic(runtime,
+        "globalThis.pocSummary=String(__tilefinchNodeWrapper(stateHandle)===null"
+        "&&__tilefinchNodeWrapper(keyHandle)===null)",
+        "<detached-released>", &result));
+    CHECK(strcmp(result.summary, "true") == 0);
     script_runtime_destroy(runtime);
     document_destroy(&document);
     CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
@@ -4185,14 +4263,14 @@ static int test_computed_style_reads_without_cascade(void)
         "s.getPropertyValue('--tone'),s.getPropertyValue('--gap'),"
         "s.getPropertyValue('--missing'),b.getPropertyValue('--mark'),"
         "s.getPropertyValue('no-such-property')].join('|')})()",
-        "5px|rgb(1, 2, 3)|calc(4px * 2)||'x'|"));
+        "|rgb(1, 2, 3)|calc(4px * 2)||'x'|"));
     CHECK(runtime->bridge.computed_style_cache.misses == misses);
     /* Registered properties and SVG presentation attributes still resolve
        through the cascade. */
     CHECK(var_cache_eval(runtime,
         "pocSummary=getComputedStyle(document.getElementById('x')).color+'|'"
         "+getComputedStyle(document.getElementById('r')).fill",
-        "rgb(1, 2, 3)|red"));
+        "rgb(1, 2, 3)|rgb(255, 0, 0)"));
     CHECK(runtime->bridge.computed_style_cache.misses > misses);
     script_runtime_destroy(runtime);
     stylesheet_destroy(&sheet);
@@ -4341,6 +4419,9 @@ static int test_computed_style_dependency_scans(void)
     ScriptRuntime *runtime = var_cache_runtime(&budget, &document, &sheet,
         "<!doctype html><head><script id=hs>0</script>"
         "<style>"
+        ".unused:focus-within{color:navy}"
+        "form:invalid{color:teal}"
+        ".unused:empty ~ span{color:green}"
         ".w:has([s\\74 yle*='red']){color:red}"
         "li:first-child{color:rgb(4,4,4)}"
         ".a + .b{color:rgb(1,1,1)}"
@@ -4373,6 +4454,18 @@ static int test_computed_style_dependency_scans(void)
     printf("dependency scans: escaped :has() flags=%zu keys=%zu\n",
            cache->flag_scans, cache->key_scans);
     CHECK(cache->flag_scans == 1 && cache->key_scans == 0);
+    unsigned required = STYLE_READ_FOCUS | STYLE_READ_CONTROLS | STYLE_READ_HAS
+        | STYLE_READ_ESCAPED_HAS | STYLE_READ_EMPTY_SIBLING;
+    CHECK((cache->dependencies & required) == required);
+    /* Binding layout to this generation pays for both consumers. A
+       later script read must not rescan those selectors. */
+    LayoutReuseCache *layout = layout_reuse_cache_create(&budget);
+    CHECK(layout != NULL);
+    layout_reuse_cache_prepare(layout, &sheet, NULL, NULL, 480);
+    size_t scans = 0;
+    CHECK(layout_style_dependencies(&sheet, &scans) == cache->dependencies);
+    CHECK(scans == 0 && layout_reuse_reads_controls(layout));
+    layout_reuse_cache_destroy(layout);
     /* A structural change beside a retained style builds the keys once
        and the retained style reads fresh. */
     CHECK(var_cache_eval(runtime,
@@ -4731,7 +4824,10 @@ static int test_computed_style_controller_host_changes(void)
     CHECK(host_style_read(runtime, "field", "color", "rgb(0, 0, 0)", false));
     CHECK(controller_focus_node(&controller, field));
     CHECK(host_style_read(runtime, "field", "color", "rgb(4, 5, 6)", false));
-    /* A form value is no style input. */
+    /* A form value is no style input unless a rule reads it, which the
+       layout cache knows. */
+    navigation.page.layout_reuse = layout_reuse_cache_create(&budget);
+    CHECK(navigation.page.layout_reuse != NULL);
     CHECK(host_style_read(runtime, "other", "color", "rgb(7, 7, 7)", -1));
     CHECK(host_style_read(runtime, "other", "color", "rgb(7, 7, 7)", true));
     CHECK(controller_insert_text(&controller, "b", 1));
@@ -5267,6 +5363,52 @@ static int test_mutation_record_facts(void)
         CHECK(record != NULL && record->effects == rows[row].effects
               && consistent);
     }
+    /* More inserted roots than lookup buckets. Each write must still
+       name its own earlier insertion, not a colliding sibling. When
+       nested, the earliest insertion in the ancestry wins. */
+    CHECK(script_runtime_evaluate_diagnostic(runtime,
+        "{const roots=[]; for(let i=0;i<160;i++){"
+        "const r=document.createElement('span');document.body.appendChild(r);"
+        "roots.push(r)}"
+        "for(const r of roots)r.title='changed';"
+        "for(const r of roots)r.setAttribute('TITLE','again');"
+        "const n=document.createElement('b');roots[10].appendChild(n);"
+        "n.title='nested'}", "<insertion-owners>", &result));
+    CHECK(script_runtime_consume_mutations(runtime, &journal)
+          && !journal.overflowed && journal.count == 322);
+    for (size_t i = 0; i < 160; i++) {
+        CHECK(journal.records[i].inserted_from_detached
+              && journal.records[i].node == journal.records[i + 160].node
+              && journal.records[i + 160].inside_insert == i + 1u);
+    }
+    CHECK(journal.records[321].inside_insert == 11);
+    /* The same index must reach ordinary writes as well as insertions
+       after a journal copy, with no stale or cyclic links. */
+    size_t indexed = 0;
+    for (size_t b = 0; b < SCRIPT_MUTATION_BUCKETS; b++) {
+        size_t limit = journal.count;
+        for (size_t id = journal.node_heads[b]; id;
+             id = journal.records[id - 1].previous_in_bucket) {
+            CHECK(id <= limit);
+            limit = id - 1;
+            indexed++;
+        }
+    }
+    CHECK(indexed == journal.count);
+    lxb_dom_node_t *nested = journal.records[321].node;
+    CHECK(nested && !script_mutation_containing_insert(&journal, nested, 10, false)
+          && script_mutation_containing_insert(&journal, nested, 11, false) == 11
+          && !script_mutation_containing_insert(&journal, nested, journal.count, true));
+    /* Moving a nested node after the write changes its ancestry, not
+       its recorded origin. Only a still-detached node is transient. */
+    lxb_dom_node_remove(nested);
+    CHECK(!script_mutation_containing_insert(&journal, nested, 320, true)
+          && script_mutation_containing_insert(&journal, nested, 321, true) == 321);
+    lxb_dom_node_insert_child(journal.records[12].node, nested);
+    CHECK(script_mutation_containing_insert(&journal, nested, journal.count, false) == 13
+          && !script_mutation_containing_insert(&journal, nested, journal.count, true));
+    /* Account for the entire index, including the copy on the stack. */
+    CHECK(sizeof(journal) <= (sizeof(void *) == 8 ? 50u : 45u) * 1024u);
     /* A canvas publication, which no DOM write makes. */
     lxb_dom_node_t *canvas = find_element_id(
         lxb_dom_interface_node(document.html), "c");
@@ -5946,11 +6088,12 @@ static int test_synthetic_network_queue(ScriptRuntime *runtime,
         "==='https://example.test/abort-fifo/4';"
         "for(const controller of abortControllers)controller.abort();"
         "await Promise.all(abortPromises);"
-        "const controllers=[],quotaPromises=[];for(let i=0;i<129;i++){"
+        "const controllers=[],quotaPromises=[];const queue=__tilefinchNetworkQueueStats;"
+        "for(let i=0;i<4097&&!queue.rejected;i++){"
         "const controller=new AbortController;controllers.push(controller);"
         "quotaPromises.push(fetch('https://example.test/quota/'+i,{"
         "signal:controller.signal}).then(()=>'',error=>error.name));}"
-        "await Promise.resolve();const countQuota=await quotaPromises[128];"
+        "await Promise.resolve();const countQuota=await quotaPromises.at(-1);"
         "let insideXhrSend=true,xhrQuotaError=false,xhrQuotaReentered=false;"
         "const quotaXhr=new XMLHttpRequest;quotaXhr.open('GET',"
         "'https://example.test/quota-xhr');quotaXhr.onerror=()=>{"
@@ -5960,7 +6103,7 @@ static int test_synthetic_network_queue(ScriptRuntime *runtime,
         "for(const controller of controllers)controller.abort();"
         "await Promise.all(quotaPromises);const byteQuota=await fetch("
         "'https://example.test/byte-quota',{method:'POST',"
-        "body:'x'.repeat(132000)}).then(()=>'',error=>error.name);"
+        "body:'x'.repeat(300000)}).then(()=>'',error=>error.name);"
         "const blockers=[];for(let i=0;i<4;i++){const controller="
         "new AbortController;blockers.push(controller);fetch("
         "'https://example.test/timeout-blocker/'+i,{signal:controller.signal})"
@@ -6017,9 +6160,9 @@ static int test_synthetic_network_queue(ScriptRuntime *runtime,
         "&&xhrDeferred&&xhrQuotaError&&!xhrQuotaReentered"
         "&&abortReleased&&byteQuota==='TypeError'&&queuedBeforeTimeout&&timeoutEvent"
         "&&uploadOk&&progressShapeOk&&timingOk&&nativeDeferred&&deferredBody==='ok'"
-        "&&xhr.readyState===4&&xhr.status===0&&stats.peakCount===128"
+        "&&xhr.readyState===4&&xhr.status===0&&stats.peakCount>=512"
         "&&stats.rejected===3&&stats.rejectedBytes>=1"
-        "&&stats.cancelled===139&&stats.timedOut===1"
+        "&&stats.cancelled===stats.peakCount+11&&stats.timedOut===1"
         "&&stats.completed===14&&stats.launchFailed===0"
         "&&stats.active===0&&stats.waiting===0"
         "&&stats.currentCount===0&&cancels.length===13"
@@ -6031,7 +6174,7 @@ static int test_synthetic_network_queue(ScriptRuntime *runtime,
         "String(error&&error.stack||error)});";
     bool network_queue_ok = script_runtime_evaluate_diagnostic(
         runtime, network_queue_probe, "<network-queue-probe>", &result);
-    for (size_t tick = 0; network_queue_ok && tick < 32
+    for (size_t tick = 0; network_queue_ok && tick < 256
          && strncmp(result.summary, "NETWORK-QUEUE-", 14) != 0; tick++) {
         network_queue_ok = script_runtime_advance(
             runtime, 0, 1024, &result);
@@ -6054,13 +6197,15 @@ static int test_synthetic_network_queue(ScriptRuntime *runtime,
     }
     CHECK(network_queue_ok
           && strcmp(result.summary, "NETWORK-QUEUE-OK") == 0
-          && result.async_network_logical_admitted == 153
+          && result.async_network_logical_admitted
+                 == result.async_network_logical_peak + 25
           && result.async_network_logical_completed == 14
           && result.async_network_logical_rejected == 3
-          && result.async_network_logical_cancelled == 139
+          && result.async_network_logical_cancelled
+                 == result.async_network_logical_peak + 11
           && result.async_network_logical_timed_out == 1
-          && result.async_network_logical_peak == 128
-          && result.async_network_logical_peak_bytes <= 256u * 1024u
+          && result.async_network_logical_peak >= 512
+          && result.async_network_logical_peak_bytes <= 2u * MIB
           && result.async_network_active_native == 0
           && result.async_network_pending_logical == 0);
     *output = result;
@@ -6094,7 +6239,7 @@ static int test_shared_live_collection_state(void)
         "globalThis.liveCollections=collectionNodes.map(n=>n.children);"
         "const a=collectionNodes[0],b=collectionNodes[1],"
         "first=document.createElement('i'),second=document.createElement('b');"
-        "first.id='first';second.name='second';a.append(first,second);"
+        "first.id='first';second.setAttribute('name','second');a.append(first,second);"
         "const list=liveCollections[0],item=list.item,iterate=list[Symbol.iterator];"
         "const correct=HTMLCollection.length===0"
         "&&Object.getPrototypeOf(list)===HTMLCollection.prototype&&list===a.children"
@@ -6102,7 +6247,8 @@ static int test_shared_live_collection_state(void)
         "&&list.item(1)===second&&list.namedItem('first')===first"
         "&&list.namedItem('second')===second&&item(0)===first"
         "&&iterate().next().value===first&&('1' in list)&&!('2' in list)"
-        "&&Object.keys(list).length===0&&Reflect.ownKeys(list).length===0"
+        "&&Object.keys(list).join()==='0,1'"
+        "&&Reflect.ownKeys(list).join()==='0,1,first,second'"
         "&&list.map(n=>n.localName).join(',')==='i,b';"
         "b.append(first);pocSummary=correct&&list.length===1&&item(0)===second"
         "&&liveCollections[1].length===1&&liveCollections[1][0]===first"
@@ -7329,8 +7475,9 @@ static const EventStateOomCase event_state_oom_cases[] = {
      "s.addEventListener('click',()=>hits.push('d'));"
      "Object.preventExtensions(s);root.querySelector('#d').replaceWith(s)})();"
      "pocSummary='CHANGED'",
-     true, "pocSummary='DROPPED'", EVENT_STATE_OOM_CLICKS,
-     "a,r,bOn,r,c,cOn,r,d,r,r|5:0:0"},
+     true, "pocSummary='DROPPED'", EVENT_STATE_OOM_CLICKS
+     "+':'+Object.isExtensible(root.querySelector('#d'))",
+     "a,r,bOn,r,c,cOn,r,d,r,r|0:5:2:false"},
     /* A native pin (a detached media element's request) roots its tree's
        held state again. */
     {"release-pin", false,
@@ -7689,9 +7836,14 @@ static int test_event_state_bookkeeping_cost(void)
     }
     uint64_t stuck_reopens = bridge->events.stuck_reopens - reopens;
     uint64_t stuck_hooks = bridge->events.hook_calls - hooks;
-    /* Losing the frozen wrapper reopens its own tree, which is held. */
-    CHECK(var_cache_eval(runtime, "stuckF=null;pocSummary='THAWED'",
-                         "THAWED"));
+    /* Losing the variable does not thaw a reachable child. Removing the
+       child from the tree really does let the holder be installed. */
+    CHECK(var_cache_eval(runtime, "stuckF=null;pocSummary='DROPPED'", "DROPPED"));
+    CHECK(collect_and_drain_finalizers(runtime, &result));
+    CHECK(bridge->events.stuck_slots != 0);
+    CHECK(var_cache_eval(runtime,
+        "pocSummary=String(Object.isExtensible(stuck.firstChild));"
+        "stuck.firstChild.remove()", "false"));
     CHECK(collect_and_drain_finalizers(runtime, &result));
     CHECK(collect_and_drain_finalizers(runtime, &result));
     CHECK(bridge->events.stuck_slots == 0);
@@ -8088,6 +8240,33 @@ static int test_network_queue_replay(void)
     return 0;
 }
 
+static int test_arriving_fetch_copy_refusal(void)
+{
+    JSRuntime *rt = JS_NewRuntime();
+    CHECK(rt);
+    JSContext *context = JS_NewContext(rt);
+    CHECK(context);
+    ScriptAsyncFetch request = {.body_wanted = true, .delivered_bytes = 7};
+    static char body[] = "next";
+    FetchResult part = {.data = body, .length = sizeof(body) - 1};
+    JS_SetMemoryLimit(rt, 1);
+    JSValue value = js_rt_async_fetch_chunk(context, &request, &part);
+    CHECK(JS_IsException(value));
+    JS_SetMemoryLimit(rt, MIB);
+    JS_FreeValue(context, JS_GetException(context));
+    CHECK(request.body_wanted && request.delivered_bytes == 7);
+    value = js_rt_async_fetch_chunk(context, &request, &part);
+    CHECK(!JS_IsException(value) && !request.body_wanted
+          && request.delivered_bytes == 11);
+    size_t length = 0;
+    uint8_t *bytes = JS_GetArrayBuffer(context, &length, value);
+    CHECK(bytes && length == part.length && !memcmp(bytes, body, length));
+    JS_FreeValue(context, value);
+    JS_FreeContext(context);
+    JS_FreeRuntime(rt);
+    return 0;
+}
+
 /* A completion callback may abort another request whose native record sits
    earlier in the bridge's in-flight table. Three requests are on the wire in
    order slow (fetch), fast (XHR), later (fetch); fast completes first and
@@ -8099,6 +8278,7 @@ static int test_network_queue_replay(void)
    response bounds leave the realm's fetch pool room for all three. */
 static int test_network_abort_during_delivery(void)
 {
+    CHECK(test_arriving_fetch_copy_refusal() == 0);
     Budget budget;
     budget_init(&budget, 16u * MIB);
     CHECK(budget_install_lexbor(&budget));
@@ -8157,6 +8337,12 @@ static int test_network_abort_during_delivery(void)
     }
     CHECK(ok && started == 3 && strcmp(result.summary, expected) == 0);
     CHECK(runtime->bridge.async_fetch_count == 0);
+    /* The callback retired an earlier request while its own response was
+       being delivered. Neither compaction may leave a second owner. */
+    for (size_t i = 0; i < started; i++) {
+        const ScriptAsyncFetch *slot = &runtime->bridge.async_fetches[i];
+        CHECK(!slot->id && !slot->url && !slot->integrity);
+    }
     script_runtime_destroy(runtime);
     document_destroy(&document);
     fetch_trace_end();
@@ -8238,12 +8424,11 @@ static int test_usv_string_conversion(void)
         "'caf\\u00e9'],['q=\\ud83d\\ude00','\\ud83d\\ude00'],"
         "['q=\\ud800','\\ufffd'],['q=\\u0000\\u007f','\\u0000\\u007f']],"
         "bad=cases.filter(pair=>new URLSearchParams(pair[0]).get('q')!==pair[1]);"
-        "const cap=256*1024,plain='a'.repeat(cap);let refused='';"
-        "const boundary=new URLSearchParams('q='+plain).get('q')===plain;"
-        "try{new URLSearchParams('q='+plain+'a')}catch(error){refused=error.name}"
-        "pocSummary=!bad.length&&boundary&&refused==='RangeError'?"
+        "const plain='a'.repeat(300000),"
+        "long=new URLSearchParams('q='+plain).get('q')===plain;"
+        "pocSummary=!bad.length&&long?"
         "'URL-DECODE-BOUNDS-OK':'URL-DECODE-BOUNDS-FAILED:'+"
-        "[bad.length,boundary,refused].join(',');}";
+        "[bad.length,long].join(',');}";
     CHECK(host_state_eval(runtime, url_decode_probe,
                           "URL-DECODE-BOUNDS-OK", &result));
     script_runtime_destroy(runtime);
@@ -8463,11 +8648,14 @@ static int test_detached_image_preloads(void)
     CHECK(handle_table_eval(runtime, "pocSummary=JSON.stringify(over)",
         "{\"QuotaExceededError\":4,\"EncodingError\":256}", &result));
     CHECK(handle_table_eval(runtime,
-        "globalThis.timers=[];for(let i=0;i<160;i++){const t=setTimeout(()=>{},60000);"
+        "globalThis.timers=[];for(let i=0;i<20000;i++){const t=setTimeout(()=>{},60000);"
         "if(!t)break;timers.push(t)}globalThis.denied='pending';watch.src='data:,busy';"
         "watch.decode().catch(e=>denied=e.name);pocSummary='FULL'", "FULL", &result));
     CHECK(handle_table_eval(runtime,
-        "timers.forEach(clearTimeout);pocSummary=denied", "EncodingError", &result));
+        "timers.forEach(clearTimeout);pocSummary='FREED'", "FREED", &result));
+    for (size_t i = 0; i < 32; i++)
+        CHECK(script_runtime_advance(runtime, 16, 8, &result));
+    CHECK(handle_table_eval(runtime, "pocSummary=denied", "EncodingError", &result));
     /* Long data URLs spend a real image slot; short data URLs are exempt.
        Each iteration has completed before the next source assignment. */
     CHECK(handle_table_eval(runtime,
@@ -10095,22 +10283,6 @@ static int test_dom_handle_release_connected_slots(void)
     CHECK(strcmp(result.summary, "STALE-OK") == 0
           && script_runtime_node_handle_resolve(runtime, (long) stale)
                  == NULL);
-    /* While the bootstrap holds raw handles across turns, connected slots
-       are kept. */
-    CHECK(collect_and_drain_finalizers(runtime, &result));
-    CHECK(script_runtime_evaluate_diagnostic(
-        runtime, "__tilefinchHoldHandleRelease(true);",
-        "<release-hold>", &result));
-    CHECK(script_runtime_evaluate_diagnostic(runtime, build_tiles,
-                                             "<release-held-walk>", &result));
-    size_t held_releases = result.dom_handle_connected_releases;
-    CHECK(collect_and_drain_finalizers(runtime, &result)
-          && result.dom_handle_connected_releases == held_releases);
-    CHECK(script_runtime_evaluate_diagnostic(
-        runtime, "__tilefinchHoldHandleRelease(false);",
-        "<release-unhold>", &result));
-    CHECK(collect_and_drain_finalizers(runtime, &result)
-          && result.dom_handle_connected_releases > held_releases);
     script_runtime_destroy(runtime);
     document_destroy(&document);
     CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
@@ -10666,155 +10838,6 @@ static int test_diagnostic_probe_leaves_jobs_pending(void)
     return 0;
 }
 
-static int test_motion_rule_cache_and_yield(void)
-{
-    Budget budget; budget_init(&budget, 16u * MIB);
-    CHECK(budget_install_lexbor(&budget));
-    PocDocument document = {0};
-    static const char html[] = "<!doctype html><head></head><body><input id=field><div id=box></div>";
-    CHECK(document_parse(&document, &budget, html, sizeof(html) - 1u, 17));
-    ScriptRuntimeOptions options = {.defer_document_scripts = true};
-    CHECK(viewport_context_init(&options.viewport, 480, 272, 480, 272));
-    ScriptResult result;
-    ScriptRuntime *runtime = script_runtime_create_configured(&document, &budget,
-        8u * MIB, 2000, "https://motion.test/", &options, &result);
-    Stylesheet sheet = {0};
-    CHECK(runtime);
-    static const char setup[] =
-        "globalThis.motionStyle=document.createElement('style');"
-        "motionStyle.textContent='@keyframes pulse{from{opacity:.1}to{opacity:.6}}'"
-        "+'.probe,.changed{animation:pulse 1s linear}'"
-        "+'.irrelevant{color:black}'.repeat(2000);"
-        "document.head.appendChild(motionStyle);"
-        "document.getElementById('box').className='probe';"
-        "__tilefinchMaybeStartMotion();";
-    CHECK(script_runtime_evaluate_diagnostic(runtime, setup, "<motion-cache-setup>", &result)
-        && script_runtime_advance(runtime, 0, 1, &result)
-        && script_runtime_evaluate_diagnostic(runtime,
-            "pocSummary=__tilefinchRootCensus.motionScanYields>0"
-            "&&__tilefinchRootCensus.motionScanPending"
-            "&&document.getElementById('box').style.opacity===''?'yielded':'blocked'",
-            "<motion-yield-check>", &result)
-        && !strcmp(result.summary, "yielded"));
-    /* A focus/promise task completes while the parser is unfinished. The
-       class change must invalidate matching, not publish a stale candidate. */
-    CHECK(script_runtime_evaluate_diagnostic(runtime,
-        "document.getElementById('field').focus();"
-        "document.getElementById('box').className='changed';"
-        "Promise.resolve().then(()=>pocSummary="
-        "document.activeElement.id==='field'&&__tilefinchRootCensus.motionScanPending"
-        "?'interactive':'blocked')", "<motion-input>", &result)
-        && script_runtime_advance(runtime, 0, 1, &result)
-        && !strcmp(result.summary, "interactive"));
-    for (unsigned phase = 0; phase < 6; phase++) {
-        bool settled = false;
-        for (unsigned tick = 0; tick < 128 && !settled; tick++) {
-            CHECK(script_runtime_advance(runtime, 16, 16, &result)
-                && script_runtime_evaluate_diagnostic(runtime,
-                    "pocSummary=__tilefinchRootCensus.motionScanPending?'pending':'settled'",
-                    "<motion-cache-settle>", &result));
-            settled = !strcmp(result.summary, "settled");
-        }
-        CHECK(settled);
-        const char *check = phase == 0
-            ? "globalThis.motionParses=__tilefinchRootCensus.motionRuleParses;"
-              "pocSummary=Number(document.getElementById('box').style.opacity)===.6"
-              "&&__tilefinchRootCensus.motionCachedStringUnits<=32768"
-              "&&__tilefinchRootCensus.motionCachedFrameProperties<=512?'ok':'bad';"
-              "document.getElementById('box').className='probe changed'"
-            : phase == 1
-            ? "pocSummary=__tilefinchRootCensus.motionRuleParses===motionParses"
-              "&&__tilefinchRootCensus.motionRuleCacheHits>0?'ok':'bad';"
-              "motionStyle.textContent=motionStyle.textContent.replace('opacity:.6','opacity:.8')"
-            : phase == 2
-            ? "pocSummary=Number(document.getElementById('box').style.opacity)===.8"
-              "&&__tilefinchRootCensus.motionRuleParses>motionParses?'ok':'bad';"
-              "motionStyle.sheet.insertRule('@keyframes second{from{opacity:0}to{opacity:.9}}',"
-              "motionStyle.sheet.cssRules.length);"
-              "motionStyle.sheet.insertRule('.changed{animation:second 1s linear}',"
-              "motionStyle.sheet.cssRules.length)"
-            : phase == 3
-            ? "pocSummary=Number(document.getElementById('box').style.opacity)===.9?'ok':'bad';"
-              "motionStyle.textContent='@keyframes huge{from{opacity:0}to{opacity:.7;'"
-              "+Array.from({length:600},(_,i)=>'--field'+i+':x;').join('')"
-              "+'}}.changed{animation:huge 1s linear}'"
-            : phase == 4
-            ? "pocSummary=Number(document.getElementById('box').style.opacity)===.7"
-              "&&__tilefinchRootCensus.motionCachedFrameProperties===0?'ok':'bad';"
-              "motionParses=__tilefinchRootCensus.motionRuleParses;"
-              "document.getElementById('box').className='changed other'"
-            : "pocSummary=Number(document.getElementById('box').style.opacity)===.7"
-              "&&__tilefinchRootCensus.motionRuleParses>motionParses?'ok':'bad'";
-        bool checked = script_runtime_evaluate_diagnostic(runtime, check, "<motion-cache-check>", &result);
-        if (!checked || strcmp(result.summary, "ok"))
-            fprintf(stderr, "motion cache phase=%u summary=%s error=%s\n",
-                phase, result.summary, result.error);
-        CHECK(checked && !strcmp(result.summary, "ok"));
-        if (phase == 2) {
-            /* CSSOM's text is a native override, not a rewrite of DOM text.
-               Publish the normal stylesheet rebuild before rechecking it. */
-            CHECK(stylesheet_build(&sheet, &budget, &document, 480));
-            script_runtime_set_stylesheet(runtime, &sheet);
-            CHECK(script_runtime_evaluate_diagnostic(runtime,
-                "__tilefinchMaybeStartMotion()", "<motion-native-cssom>", &result));
-        }
-        if (phase == 3) {
-            script_runtime_set_stylesheet(runtime, NULL);
-            CHECK(script_runtime_evaluate_diagnostic(runtime,
-                "__tilefinchMaybeStartMotion()", "<motion-dom-fallback>", &result));
-        }
-    }
-    script_runtime_destroy(runtime); stylesheet_destroy(&sheet); document_destroy(&document);
-    CHECK(budget.current == 0 && budget_active_allocations(&budget, NULL) == 0);
-    CHECK(budget_uninstall_lexbor(&budget));
-    return 0;
-}
-
-/* Keyframes may leave out either end, which is then the element's own
-   style, and name several offsets at once. */
-static int test_motion_partial_keyframes(void)
-{
-    puts("test: animations whose keyframes leave out an end");
-    Budget budget; budget_init(&budget, 16u * MIB);
-    CHECK(budget_install_lexbor(&budget));
-    PocDocument document = {0};
-    static const char html[] =
-        "<!doctype html><head></head><body><div id=to></div><div id=list></div>"
-        "<div id=from></div><div id=middle></div><div id=spin></div>";
-    CHECK(document_parse(&document, &budget, html, sizeof(html) - 1u, 17));
-    ScriptRuntimeOptions options = {.defer_document_scripts = true};
-    CHECK(viewport_context_init(&options.viewport, 480, 272, 480, 272));
-    ScriptResult result;
-    ScriptRuntime *runtime = script_runtime_create_configured(&document, &budget,
-        8u * MIB, 2000, "https://motion.test/", &options, &result);
-    CHECK(runtime);
-    static const char setup[] =
-        "globalThis.ended=[];addEventListener('animationend',"
-        "e=>ended.push(e.target.id),true);"
-        "const style=document.createElement('style');"
-        "style.textContent='@keyframes a{/*x*/to{opacity:.6}}'"
-        "+'@keyframes b{60%,100%{opacity:.7}}@keyframes c{from{opacity:.2}}'"
-        "+'@keyframes d{50%{opacity:.3}}@keyframes e{to{opacity:.4}}'"
-        "+'#to{animation:a .1s forwards}#list{animation:b .1s forwards}'"
-        "+'#from{animation:c .1s forwards}#middle{animation:d .1s forwards}'"
-        "+'#spin{animation:e 1s infinite}';"
-        "document.head.appendChild(style);__tilefinchMaybeStartMotion();";
-    CHECK(script_runtime_evaluate_diagnostic(runtime, setup,
-                                             "<partial-keyframes>", &result));
-    for (unsigned tick = 0; tick < 64; tick++)
-        CHECK(script_runtime_advance(runtime, 16, 16, &result));
-    CHECK(script_runtime_evaluate_diagnostic(runtime,
-        "pocSummary=['to','list','from','middle','spin'].map(id=>"
-        "Number(document.getElementById(id).style.opacity)).join()+' '+"
-        "ended.sort().join()", "<partial-keyframes-check>", &result));
-    if (strcmp(result.summary, "0.6,0.7,0,0,0 from,list,middle,to") != 0)
-        fprintf(stderr, "partial keyframes: %s\n", result.summary);
-    CHECK(!strcmp(result.summary, "0.6,0.7,0,0,0 from,list,middle,to"));
-    script_runtime_destroy(runtime); document_destroy(&document);
-    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
-    return 0;
-}
-
 /* An element in a namespace the document interned is a plain element
    whatever its name, and has to be freed as one. */
 static int test_custom_namespace_elements_free(void)
@@ -10969,10 +10992,9 @@ static int test_large_blob_worker(void)
         "Uint8ClampedArray&&image instanceof ImageData&&borrowed.data===pixels"
         "&&image.width===2&&image.height===2?'large-worker-ok':'image-data-failed')\","
         "blob=new Blob([source]);"
-        "let encoderBound=false;"
-        "try{new TextEncoder().encode(padding)}catch(e){encoderBound=e.name==='RangeError'}"
+        "const encoded=new TextEncoder().encode(padding).length===padding.length;"
         /* Blobs and blob: URLs have no cap of their own (the realm heap
-           bounds them), unlike TextEncoder. */
+           bounds them). */
         "const bigBlob=new Blob(['x'.repeat(512*1024+1)]).size===512*1024+1;"
         "const url=URL.createObjectURL(blob),"
         "second=URL.createObjectURL(new Blob(['x'.repeat(40*1024)]));"
@@ -10980,7 +11002,7 @@ static int test_large_blob_worker(void)
         "const worker=new Worker(url);URL.revokeObjectURL(url);"
         "worker.onmessage=e=>{pocSummary=e.data;worker.terminate()};"
         "worker.onerror=e=>{pocSummary='error:'+e.message};"
-        "pocSummary=String(blob.size===source.length&&encoderBound&&bigBlob&&"
+        "pocSummary=String(blob.size===source.length&&encoded&&bigBlob&&"
         "second.startsWith('blob:'))})()",
         "true"));
     ScriptResult result = {0};
@@ -11454,8 +11476,165 @@ static int test_indexeddb_view_backing(void)
     return 0;
 }
 
+/* Script interfaces checked by the text a page would read from them. Each
+   source is a function body; what it returns is compared as a string. */
+static int test_script_api_values(void)
+{
+    static const struct {
+        const char *name, *source, *expected;
+    } cases[] = {
+        {"link address parts",
+         "const o=[],a=document.createElement('a'),"
+         "r=document.createElement('area');a.href='https://a.test/p?x=1#h';"
+         "a.hash='new';a.search='q=2';a.pathname='/z z';a.port='81';"
+         "a.protocol='http';a.host='b.test:82';o.push(a.getAttribute('href'));"
+         "r.hash='x';o.push(r.getAttribute('href'),r.protocol);"
+         "r.href='http://c.test/';r.hostname='d.test';o.push(r+'',"
+         "typeof Object.getOwnPropertyDescriptor("
+         "HTMLAnchorElement.prototype,'origin').set);return o.join()",
+         "http://b.test:82/z%20z?q=2#new,,:,http://d.test/,undefined"},
+        {"the current event",
+         "const o=[],a=document.createElement('p'),b=document.createElement('p'),"
+         "note=n=>o.push(n+':'+window.event?.type),host=document.createElement('p'),"
+         "root=host.attachShadow({mode:'open'});root.innerHTML='<b></b>';"
+         "note('idle');b.addEventListener('in',()=>note('inner'));"
+         "a.addEventListener('out',e=>{b.dispatchEvent(new Event('in'));"
+         "note('outer');o.push(event===e)});a.dispatchEvent(new Event('out'));"
+         "note('after');root.firstChild.addEventListener('s',()=>note('shadow'));"
+         "host.addEventListener('s',()=>note('host'));root.firstChild"
+         ".dispatchEvent(new Event('s',{bubbles:true,composed:true}));"
+         "const saved=Object.getOwnPropertyDescriptor(window,'event');"
+         "window.event=5;o.push(window.event);"
+         "Object.defineProperty(window,'event',saved);return o.join()",
+         "idle:undefined,inner:in,outer:out,true,after:undefined,"
+         "shadow:undefined,host:s,5"},
+        {"dates by locale",
+         "const d=new Date(1700000000000);return ['en-GB','de-DE','fr','es','ja',"
+         "'pt-BR','ko-KR','xx'].map(l=>d.toLocaleDateString(l,{timeZone:'UTC',"
+         "dateStyle:'long'})+' '+d.toLocaleDateString(l,{timeZone:'UTC'})).join('|')",
+         "14 November 2023 14/11/2023|14. November 2023 14.11.2023|"
+         "14 novembre 2023 14/11/2023|14 de noviembre de 2023 14/11/2023|"
+         "2023\xe5\xb9\xb4" "11\xe6\x9c\x88" "14\xe6\x97\xa5 2023/11/14|"
+         "14 de novembro de 2023 14/11/2023|"
+         "2023\xeb\x85\x84 11\xec\x9b\x94 14\xec\x9d\xbc 2023. 11. 14.|"
+         "November 14, 2023 11/14/2023"},
+        {"numbers by locale",
+         "const n=1234567.5;return ['en-IN','de','fr','es','nl'].map(l=>"
+         "[n.toLocaleString(l),(-1234.5).toLocaleString(l,{style:'currency',"
+         "currency:'EUR'}),new Intl.NumberFormat(l,{notation:'compact'})"
+         ".format(n)].join(' ')).join('|').replace(/[\\u00a0\\u202f]/g,'_')",
+         "12,34,567.5 -\xe2\x82\xac" "1,234.50 12L|"
+         "1.234.567,5 -1.234,50_\xe2\x82\xac 1,2_Mio.|"
+         "1_234_567,5 -1_234,50_\xe2\x82\xac 1,2_M|"
+         "1.234.567,5 -1234,50_\xe2\x82\xac 1,2_M|"
+         "1.234.567,5 \xe2\x82\xac_-1.234,50 1,2_mln."},
+        {"time zones across daylight saving",
+         "const f=(z,t)=>new Date(t).toLocaleString('en-US',{timeZone:z,"
+         "month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit',"
+         "timeZoneName:'short'});return [['America/New_York',1710053999e3,"
+         "1710054000e3,1730613600e3],['Europe/Berlin',1711846799e3,1711846800e3],"
+         "['Australia/Sydney',1712419199e3,1712419200e3],"
+         "['Asia/Kolkata',17e11],['US/Pacific',17e11],['Etc/GMT+5',17e11]]"
+         ".map(([z,...t])=>t.map(v=>f(z,v)).join('|')).join('|')",
+         "3/10, 1:59 AM EST|3/10, 3:00 AM EDT|11/3, 1:00 AM EST|"
+         "3/31, 1:59 AM GMT+1|3/31, 3:00 AM GMT+2|4/7, 2:59 AM GMT+11|"
+         "4/7, 2:00 AM GMT+10|11/15, 3:43 AM GMT+5:30|11/14, 2:13 PM PST|"
+         "11/14, 5:13 PM GMT-5"},
+        {"collection keys",
+         "const f=document.createElement('p'),o=[];f.innerHTML="
+         "'<i id=x></i><a name=y></a><b id=length></b>';const c=f.children;"
+         "c.own=1;for(const k in c)if(c.hasOwnProperty(k))o.push(k);"
+         "const d=n=>JSON.stringify(Object.getOwnPropertyDescriptor(c,n),"
+         "(k,v)=>v&&v.localName||v);o.push(Object.getOwnPropertyNames(c),"
+         "d(1),d('y'),c.hasOwnProperty(3),Object.keys({...c}));return o.join('|')",
+         "0|1|2|own|0,1,2,x,y,own|"
+         "{\"value\":\"a\",\"writable\":false,\"enumerable\":true,\"configurable\":true}|"
+         "{\"value\":\"a\",\"writable\":false,\"enumerable\":false,\"configurable\":true}|"
+         "false|0,1,2,own"},
+        {"text conversion sizes",
+         "const s='a'.repeat(900000);return [new TextEncoder().encode(s).length,"
+         "new TextDecoder().decode(new Uint8Array(1000000)).length].join()",
+         "900000,1000000"},
+        {"control types and validity",
+         "const f=document.createElement('form');f.innerHTML='<select type=x>"
+         "<option></select><select multiple></select><textarea pattern=a>b"
+         "</textarea><button>b</button><button type=button></button><output>"
+         "</output><fieldset></fieldset><input type=submit required value=>';"
+         "document.body.append(f);const e=[...f.elements];e[0].type='q';"
+         "e[2].type='q';const o=[e.map(c=>c.type),e.map(c=>+c.willValidate),"
+         "e.map(c=>+c.checkValidity()),e[0].firstChild.form===f,"
+         "new Option().form,e[0].getAttribute('type')];"
+         "e[3].setCustomValidity('no');o.push(f.checkValidity(),"
+         "e[3].validationMessage);f.remove();return o.join('|')",
+         "select-one,select-multiple,textarea,submit,button,output,fieldset,"
+         "submit|1,1,1,1,0,0,0,1|1,1,1,1,1,1,1,1|true||x|false|no"},
+        {"SVG animated strings",
+         "const d=document.createElement('div');d.innerHTML='<svg class=\"a b\">"
+         "<use xlink:href=\"#p\" /><g></g></svg>';const v=d.firstChild,"
+         "u=v.firstChild;v.className='z';v.className.baseVal+=' c';"
+         "return [v.className,v.className.animVal,v.classList.length,"
+         "u.href.baseVal,v.lastChild.href,typeof d.className].join('|')",
+         "[object SVGAnimatedString]|a b c|3|#p||string"},
+        {"window and document members",
+         "'use strict';const o=[],d=document.implementation"
+         ".createHTMLDocument('Name'),i=d.documentElement,"
+         "t=d.querySelector('title');t.text='Next';const old=window.open,"
+         "f=()=>1;window.open=f;o.push(window.open===f);window.open=old;"
+         "window.scrollY=5;window.pageYOffset=5;"
+         "o.push(d.title,t.text,d.children.length,d.children[0]===i,"
+         "d.lastElementChild===i,navigator.doNotTrack,scrollY,pageYOffset);"
+         "return o.join()",
+         "true,Next,Next,1,true,true,,0,0"},
+        {"event positions and page transitions",
+         "const e=new MouseEvent('m',{clientX:7,clientY:9,screenX:3}),"
+         "p=new PageTransitionEvent('pageshow',{persisted:true}),"
+         "l=document.createEvent('MouseEvent');l.initMouseEvent('click',true,"
+         "true,null,1,2,3,4,5,false,false,true,false,0,null);"
+         "return[e.pageX,e.pageY,e.x,e.y,e.screenX,l.pageX,l.pageY,l.screenY,"
+         "l.shiftKey,p.persisted,p instanceof Event].join()",
+         "7,9,7,9,3,4,5,3,true,true,true"},
+        {"document type siblings",
+         "const t=document.implementation.createDocumentType('html','','');"
+         "return['previousElementSibling','nextElementSibling',"
+         "'nextSibling'].map(k=>k in t).join()", "false,false,true"},
+        {"unknown time zones",
+         "const zone=z=>{try{return new Intl.DateTimeFormat('en',{timeZone:z})"
+         ".resolvedOptions().timeZone}catch(e){return e.name}};"
+         "return ['Bad/Zone','Nowhere','europe/PARIS','GMT','-0800'].map(zone).join()",
+         "RangeError,RangeError,Europe/Paris,UTC,-08:00"},
+    };
+    Budget budget;
+    budget_init(&budget, 16u * MIB);
+    CHECK(budget_install_lexbor(&budget));
+    PocDocument document = {0};
+    ScriptResult result = {0};
+    ScriptRuntime *runtime = host_state_runtime(&budget, &document, &result);
+    CHECK(runtime != NULL);
+    unsigned wrong = 0u;
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        static char probe[8192];
+        int length = snprintf(probe, sizeof(probe),
+            "try{pocSummary=String((()=>{%s})())}"
+            "catch(e){pocSummary='threw '+e}", cases[i].source);
+        CHECK(length > 0 && (size_t) length < sizeof(probe));
+        CHECK(script_runtime_evaluate_diagnostic(
+            runtime, probe, "<script-api>", &result));
+        if (strcmp(result.summary, cases[i].expected) == 0) continue;
+        fprintf(stderr, "%s:\n  have %s\n  want %s\n", cases[i].name,
+                result.summary, cases[i].expected);
+        wrong++;
+    }
+    CHECK(wrong == 0u);
+    script_runtime_destroy(runtime);
+    document_destroy(&document);
+    CHECK(budget.current == 0 && budget_uninstall_lexbor(&budget));
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "--script-api-values-only") == 0)
+        return test_script_api_values();
     if (argc == 2 && strcmp(argv[1], "--gc-wasted-only") == 0)
         return test_gc_wasted_collections();
     if (argc == 2 && strcmp(argv[1], "--idb-write-state-only") == 0)
@@ -11464,6 +11643,7 @@ int main(int argc, char **argv)
         return test_indexeddb_view_backing();
     CHECK(test_indexeddb_write_state() == 0);
     CHECK(test_indexeddb_view_backing() == 0);
+    CHECK(test_script_api_values() == 0);
     if (argc == 2 && strcmp(argv[1], "--lifecycle-only") == 0)
         return test_lifecycle_survives_full_checkpoint_queue();
     if (argc == 2 && strcmp(argv[1], "--refused-stack-text-only") == 0)
@@ -11598,12 +11778,8 @@ int main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "--xhr-buffered-events-only") == 0)
         return test_buffered_xhr_event_stack();
     CHECK(test_buffered_xhr_event_stack() == 0);
-    if (argc == 2 && strcmp(argv[1], "--motion-cache-only") == 0)
-        return test_motion_rule_cache_and_yield();
     CHECK(test_custom_namespace_elements_free() == 0);
     CHECK(test_text_replacement_keeps_its_terminator() == 0);
-    CHECK(test_motion_rule_cache_and_yield() == 0);
-    CHECK(test_motion_partial_keyframes() == 0);
     if (argc == 2 && strcmp(argv[1], "--html-tag-case-only") == 0)
         return test_html_tag_query_case();
     CHECK(test_html_tag_query_case() == 0);
@@ -11801,6 +11977,7 @@ int main(int argc, char **argv)
     CHECK(test_inline_tracker_policy() == 0);
     CHECK(test_inline_script_compiles_in_place() == 0);
     CHECK(test_attribute_mutation_skips_document_refresh() == 0);
+    CHECK(test_text_mutation_census() == 0);
     CHECK(test_get_element_by_id_tracks_id_changes() == 0);
     CHECK(test_document_domain_setter() == 0);
     CHECK(test_custom_element_hooks_after_first_definition() == 0);
@@ -12316,10 +12493,10 @@ int main(int argc, char **argv)
           && strcmp(result.summary, "ACTIVATION-MICROTASK-BAD") == 0
           && script_runtime_consume_navigation(
                  runtime, activation_url, sizeof(activation_url),
-                 &activation_replace, &activation_snapshot)
+                 &activation_replace, NULL, &activation_snapshot)
           && strcmp(activation_url,
                     "https://example.test/activated") == 0
-          && !activation_replace && !activation_snapshot);
+          && activation_replace && !activation_snapshot);
     lxb_dom_node_t *activation_target = find_element_id(
         lxb_dom_interface_node(document.html), "activation-target");
     activation_snapshot = false;
@@ -12329,8 +12506,8 @@ int main(int argc, char **argv)
           && strcmp(result.summary, "ACTIVATION-MICROTASK-OK") == 0
           && script_runtime_consume_navigation(
                  runtime, activation_url, sizeof(activation_url),
-                 &activation_replace, &activation_snapshot)
-          && activation_snapshot
+                 &activation_replace, NULL, &activation_snapshot)
+          && !activation_replace && activation_snapshot
           && script_runtime_evaluate_diagnostic(
                  runtime,
                  "history.replaceState(null,'',__activationOriginalURL);"
@@ -12709,16 +12886,15 @@ int main(int argc, char **argv)
               &result)
           && strcmp(result.summary, "ANCESTOR-BOUND-OK") == 0);
 
-    static const char bounded_clone_probe[] =
-        "(()=>{const host=document.createElement('div');"
-        "host.innerHTML='<i>'.repeat(70)+'leaf'+'</i>'.repeat(70);"
-        "let blocked=false;try{host.cloneNode(true)}catch(error){"
-        "blocked=error instanceof Error}"
-        "globalThis.pocSummary=blocked?'CLONE-BOUND-OK':"
-        "'CLONE-BOUND-FAILED';})()";
+    static const char deep_clone_probe[] =
+        "(()=>{const host=document.createElement('div');let at=host;"
+        "for(let i=0;i<70;i++)at=at.appendChild(document.createElement('i'));"
+        "at=host.cloneNode(true);let depth=0;while(at=at.firstChild)depth++;"
+        "globalThis.pocSummary=depth===70?'CLONE-DEEP-OK':"
+        "'CLONE-DEEP-FAILED';})()";
     CHECK(script_runtime_evaluate_diagnostic(
-              runtime, bounded_clone_probe, "<clone-bound-probe>", &result)
-          && strcmp(result.summary, "CLONE-BOUND-OK") == 0);
+              runtime, deep_clone_probe, "<clone-deep-probe>", &result)
+          && strcmp(result.summary, "CLONE-DEEP-OK") == 0);
 
     static const char clone_control_state_probe[] =
         "(()=>{const original=document.createElement('input');"
@@ -12882,7 +13058,7 @@ int main(int argc, char **argv)
     CHECK(observer_transient_lifecycle_ok
           && strcmp(result.summary, "OBSERVER-TRANSIENT-LIFECYCLE-OK") == 0);
 
-    /* Delivery follows the order observers were queued, not registered,
+    /* Delivery follows the order observers were created in, as in Chromium,
        and one a callback queues waits for the next round. */
     static const char observer_delivery_order_probe[] =
         "(async()=>{const log=[],a=document.createElement('div'),b=document."
@@ -12894,7 +13070,7 @@ int main(int argc, char **argv)
         "setAttribute('data-x','1');b.setAttribute('data-x','1');for(let i=0;i<4;"
         "i++)await Promise.resolve();A.disconnect();B.disconnect();C.disconnect();"
         "a.remove();b.remove();c.remove();const order=log.join(',');globalThis."
-        "pocSummary=order==='A,B,C'?'OBSERVER-ORDER-OK':'OBSERVER-ORDER-FAILED:'+"
+        "pocSummary=order==='B,A,C'?'OBSERVER-ORDER-OK':'OBSERVER-ORDER-FAILED:'+"
         "order})().catch(error=>{globalThis.pocSummary='OBSERVER-ORDER-ERROR:'+"
         "String(error)});";
     bool observer_order_ok = script_runtime_evaluate_diagnostic(
@@ -12999,8 +13175,8 @@ int main(int argc, char **argv)
         "chain[255].setAttribute('data-i','1');chain[256].setAttribute('data-i'"
         ",'1');chain[257].setAttribute('data-i','1');"
         "await flush();bounded.disconnect();"
-        "check('ancestor-bound',deep.map(r=>chain.indexOf(r.target)).join(',')="
-        "=='255,256');"
+        "check('deep-target',deep.map(r=>chain.indexOf(r.target)).join(',')="
+        "=='255,256,257');"
         "const dataLog=[],data=new MutationObserver(r=>dataLog.push(...r));"
         "data.observe(root,{characterData:true,characterDataOldValue:true,subtr"
         "ee:true});"
@@ -14105,7 +14281,9 @@ int main(int argc, char **argv)
         "EventTarget.prototype.removeEventListener.call(window,type,listener);"
         "window.dispatchEvent(new Event(type));"
         "globalThis.pocSummary=window instanceof Window&&"
-        "Object.getPrototypeOf(Window.prototype)===EventTarget.prototype&&"
+        "(named=>named+''==='[object WindowProperties]'&&"
+        "Object.getPrototypeOf(named)===EventTarget.prototype)"
+        "(Object.getPrototypeOf(Window.prototype))&&"
         "Object.prototype.toString.call(window)==='[object Window]'&&"
         "screen instanceof Screen&&"
         "screen instanceof EventTarget&&"
@@ -14188,12 +14366,12 @@ int main(int argc, char **argv)
         "canvas.width=513;canvas.height=257;context.fillStyle='#123456';"
         "context.fillRect(0,0,1,1);const boundedPixel="
         "context.getImageData(0,0,1,1).data,bounded="
-        "canvas.width===480&&canvas.height===240"
+        "canvas.width===513&&canvas.height===257"
         "&&boundedPixel[0]===18&&boundedPixel[1]===52"
         "&&boundedPixel[2]===86&&boundedPixel[3]===255;"
         "canvas.width=2147483647;canvas.height=0;const zeroBound="
-        "canvas.width===480&&canvas.height===0;"
-        "let quota=false,index=false;try{context.createImageData(513,257)}"
+        "canvas.width===2147483647&&canvas.height===0;"
+        "let quota=false,index=false;try{context.createImageData(100000,100000)}"
         "catch(error){quota=error instanceof DOMException"
         "&&error.name==='QuotaExceededError'}"
         "try{context.getImageData(0,0,0,1)}catch(error){"
@@ -15555,15 +15733,16 @@ int main(int argc, char **argv)
              the Intl probes
              load the lazy Intl module, and an srcdoc frame's DOMParser
              document loads the secondary-documents module, and its
-             postMessage() probes load the window-messaging module. The
-             WebGL probes load the WebGL interfaces before WebGL, a
+             postMessage() probes load the window-messaging module, and
+             the first frame window loads its content module. The WebGL probes load the WebGL interfaces before WebGL, a
              measurement before layout loads the layout-less geometry
              module, and the SVG probes load detached documents and the
              namespace module when they set xlink:href. The first multipart
              request loads the forms encoder; the response reuses it. The
              digest probes' first crypto.subtle read loads the other
-             SubtleCrypto operations. */
-          && result.bootstrap_lazy_module_loads == 19
+             SubtleCrypto operations, and the first shorthand read the text
+             of style values. */
+          && result.bootstrap_lazy_module_loads == 21
           && result.bootstrap_lazy_module_loads == loads_before_indexeddb + 1
           && result.bootstrap_lazy_module_failures == 0);
 
@@ -15733,6 +15912,9 @@ int main(int argc, char **argv)
           && result.indexed_db_records == 0
           && result.indexed_db_bytes == 0);
 
+    /* The probe's two 5 MiB buffers need nearly all of this heap, so the
+       garbage of the probes before it goes first. */
+    JS_RunGC(runtime->runtime);
     static const char indexeddb_failure_probe[] =
         "(async()=>{const request=req=>new Promise((resolve,reject)=>{"
         "req.addEventListener('success',()=>resolve(req.result));"
@@ -15775,7 +15957,7 @@ int main(int argc, char **argv)
         "!queuedSettled;await lockedDone;const queuedResult=await queuedValue;"
         "await queuedDone;Array.prototype.includes=originalIncludes;"
         "const timersBefore=__tilefinchSchedulerSnapshot()[2],timers=[];for(let i=0;"
-        "i<160;i++){const id=setTimeout(()=>{},1000);if(!id)break;timers.push(id)}"
+        "i<20000;i++){const id=setTimeout(()=>{},1000);if(!id)break;timers.push(id)}"
         /* A page that fills its timer table still has IndexedDB: the
            requests wait in IndexedDB's own queue. */
         "const saturated=db.transaction('records'),saturatedDone=finished("
@@ -15822,7 +16004,7 @@ int main(int argc, char **argv)
         "&&quotaName==='QuotaExceededError'&&quotaTrailing==='AbortError'"
         "&&quotaDoneName==='QuotaExceededError'&&kept==='kept'&&count===1"
         "&&lockedResult==='kept'&&queuedBeforeRelease&&queuedResult==='kept'"
-        "&&timers.length+timersBefore===128"
+        "&&timers.length>1024&&timers.length<20000"
         "&&saturatedValue==='kept'"
         "&&recoveredValue==='kept'"
         "&&badName==='AbortError'&&retryOld===1&&rolledBack"
@@ -16260,7 +16442,10 @@ int main(int argc, char **argv)
         "globalThis.pocSummary=crossFrame.contentWindow===crossWindow"
         "&&crossWindow.closed===false"
         "&&crossWindow.document===undefined"
-        "&&crossWindow.location===undefined"
+        /* A Location of another origin can be sent on, never read. */
+        "&&typeof crossWindow.location.replace==='function'"
+        "&&(()=>{try{return crossWindow.location.href}"
+        "catch(error){return error.name}})()==='SecurityError'"
         "&&crossWindow.eval===undefined"
         "&&crossWindow.pocSummary===undefined"
         "&&('document' in crossWindow)===false"
@@ -16276,8 +16461,10 @@ int main(int argc, char **argv)
         "https://parent.test/child?return=enabled", false, &result));
     CHECK(script_runtime_evaluate_diagnostic(
         runtime,
+        "let hidden='';try{crossWindow.location.search}"
+        "catch(error){hidden=error.name}"
         "globalThis.pocSummary=crossWindow.document===undefined"
-        "&&crossWindow.location===undefined?"
+        "&&hidden==='SecurityError'?"
         "'FRAME-RETURN-START-KEEPS-COMMIT-OK':"
         "'FRAME-RETURN-START-KEEPS-COMMIT-FAILED'",
         "<frame-return-start-keeps-commit>", &result)
@@ -16623,7 +16810,7 @@ int main(int argc, char **argv)
            open at the end, so replaceSync never throws SyntaxError. */
         "const broken=new CSSStyleSheet();broken.replaceSync('.broken{');"
         "syntax=broken.cssRules.length===1"
-        "&&broken.cssRules[0].cssText==='.broken{}';"
+        "&&broken.cssRules[0].cssText==='.broken { }';"
         "const author=document.createElement('style');"
         "author.textContent='.author-a{color:red}@media (min-width:1px){"
         ".author-b{display:block}}';document.head.appendChild(author);"

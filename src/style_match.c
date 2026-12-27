@@ -6,9 +6,11 @@
 #include "style_internal.h"
 #include "style_cache_internal.h"
 #include "tilefinch/platform.h"
+#include "tilefinch/selector_syntax.h"
 #include "tilefinch_compiler.h"
 
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -16,6 +18,10 @@
 #include <lexbor/dom/interfaces/document.h>
 #include <lexbor/dom/interfaces/element.h>
 #include <lexbor/tag/const.h>
+
+/* Share the non-inlined splitter between rule indexing and matching. */
+extern inline bool style_selector_last_combinator(
+    const char *text, size_t length, size_t *split, char *combinator);
 
 #ifndef TILEFINCH_NO_TRACE
 #define STYLE_SELECTOR_COUNT(sheet, field, amount) do { \
@@ -119,6 +125,31 @@ bool style_tag_is(lxb_dom_node_t *node, const char *wanted)
    resolves style on one thread. */
 static StyleFocusOverride style_focus_override;
 
+/* The elements last focused by a press, compared and never followed. A few,
+   since each frame keeps its own focus. */
+static const lxb_dom_node_t *style_pressed_nodes[4];
+
+void style_focus_set_by_press(const lxb_dom_node_t *node, bool pressed)
+{
+    size_t count = sizeof(style_pressed_nodes) / sizeof(style_pressed_nodes[0]);
+    size_t at = 0;
+    while (at + 1u < count && style_pressed_nodes[at] != node) at++;
+    if (!pressed) {
+        if (style_pressed_nodes[at] == node) style_pressed_nodes[at] = NULL;
+        return;
+    }
+    for (; at != 0; at--) style_pressed_nodes[at] = style_pressed_nodes[at - 1u];
+    style_pressed_nodes[0] = node;
+}
+
+bool style_focus_by_press(const lxb_dom_node_t *node)
+{
+    for (size_t i = 0;
+         i < sizeof(style_pressed_nodes) / sizeof(style_pressed_nodes[0]); i++)
+        if (style_pressed_nodes[i] == node) return true;
+    return false;
+}
+
 uint8_t style_subject_attribute_bits(lxb_dom_node_t *node)
 {
     if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT
@@ -138,6 +169,11 @@ uint8_t style_subject_attribute_bits(lxb_dom_node_t *node)
         if (length >= 2) bits |= style_attribute_bit(name);
     }
     return bits;
+}
+
+bool style_focus_overridden(void)
+{
+    return style_focus_override.node != NULL;
 }
 
 StyleFocusOverride style_focus_override_swap(StyleFocusOverride next)
@@ -275,7 +311,9 @@ static lxb_dom_attr_id_t style_focus_marker_id_for_doc(
 enum {
     STYLE_STATE_ATTR_OPEN,
     STYLE_STATE_ATTR_MODAL,
-    STYLE_STATE_ATTR_POPOVER_OPEN
+    STYLE_STATE_ATTR_POPOVER_OPEN,
+    STYLE_STATE_ATTR_HOVER,
+    STYLE_STATE_ATTR_ACTIVE
 };
 
 /* Whether an element carries one of the :open/:modal/:popover-open state
@@ -286,7 +324,8 @@ static bool style_element_has_state_attr(const Stylesheet *sheet,
                                          lxb_dom_node_t *node, unsigned which)
 {
     static const char *const names[] = {
-        "open", "data-tilefinch-modal", "data-tilefinch-popover-open"
+        "open", "data-tilefinch-modal", "data-tilefinch-popover-open",
+        STYLE_HOVER_MARKER, STYLE_ACTIVE_MARKER
     };
     lxb_dom_element_t *element = lxb_dom_interface_element(node);
     if (element->first_attr == NULL) return false;
@@ -355,7 +394,7 @@ bool style_node_has_focus_marker(lxb_dom_node_t *node)
 
 #define style_node_descends_from document_node_within
 
-static bool style_node_effectively_disabled(lxb_dom_node_t *node)
+bool style_node_effectively_disabled(lxb_dom_node_t *node)
 {
     if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT) return false;
     if (style_element_has_builtin_attr(node, LXB_DOM_ATTR_DISABLED,
@@ -410,11 +449,7 @@ bool option_is_displayed_by_default(const Stylesheet *sheet,
         select = select->parent;
     }
     if (select == NULL) return true;
-    if (lxb_dom_element_has_attribute(
-            lxb_dom_interface_element(select),
-            (const lxb_char_t *) "multiple", 8)) {
-        return true;
-    }
+    if (document_select_list_box(select)) return true;
     (void) sheet;
     if (!document_option_selected(option)) {
         if (!document_option_enabled(option)) return false;
@@ -436,6 +471,21 @@ bool option_is_displayed_by_default(const Stylesheet *sheet,
         if (style_tag_is(at, "option") && document_option_selected(at)) return false;
     }
     return true;
+}
+
+/* The option its select has chosen: every selected one of a multiple
+   select, else the last, else the one a drop-down shows unasked. */
+static bool option_checked(const Stylesheet *sheet, lxb_dom_node_t *option)
+{
+    lxb_dom_node_t *select = option->parent;
+    while (select != NULL && !style_tag_is(select, "select"))
+        select = select->parent;
+    if (select == NULL || document_attribute(select, "multiple", NULL) != NULL)
+        return document_option_selected(option);
+    return document_select_list_box(select)
+        ? document_option_selected(option)
+              && document_selected_option(select) == option
+        : option_is_displayed_by_default(sheet, option);
 }
 
 /* Skip four ordinary non-space ASCII bytes at once. memcpy keeps unaligned
@@ -705,14 +755,13 @@ static bool decode_css_identifier(const char *text, size_t length,
 }
 
 /* Most selectors contain no escapes. Borrow their bounded span rather than
-   copying it into a temporary buffer for every candidate element. Keep the
-   exact same decoded-identifier limit and escape semantics. */
+   copying it into a temporary buffer for every candidate element; only a
+   decoded copy has to fit that buffer. */
 static const char *style_identifier_span(const char *text, size_t length,
                                          char *scratch, size_t capacity,
                                          size_t *decoded_length)
 {
     if (memchr(text, '\\', length) == NULL) {
-        if (length >= capacity) return NULL;
         *decoded_length = length;
         return text;
     }
@@ -813,16 +862,51 @@ static bool attribute_value_matches(AttributeOperator operator,
 #undef ATTRIBUTE_SPAN_EQUAL
 }
 
+/* The HTML attributes whose value a selector without a case flag compares
+   without regard to case. */
+static bool style_attribute_value_caseless(const char *name, size_t length)
+{
+    const char *names;
+    /* Asked for every attribute a selector tests: by first letter. */
+    switch (length == 0 ? 0 : name[0] | 0x20) {
+    case 'a': names = " accept accept-charset align alink axis "; break;
+    case 'b': names = " bgcolor "; break;
+    case 'c':
+        if (length == 5 && memcmp(name, "class", 5) == 0) return false;
+        names = " charset checked clear codetype color compact "; break;
+    case 'd': names = " declare defer dir direction disabled "; break;
+    case 'e': names = " enctype "; break;
+    case 'f': names = " face frame "; break;
+    case 'h': names = " hreflang http-equiv "; break;
+    case 'l': names = " lang language link "; break;
+    case 'm': names = " media method multiple "; break;
+    case 'n': names = " nohref noresize noshade nowrap "; break;
+    case 'r': names = " readonly rel rev rules "; break;
+    case 's': names = " scope scrolling selected shape "; break;
+    case 't': names = " target text type "; break;
+    case 'v': names = " valign valuetype vlink "; break;
+    default: return false;
+    }
+    char lower[16];
+    if (length >= sizeof(lower)) return false;
+    for (size_t i = 0; i < length; i++)
+        lower[i] = (char) tolower((unsigned char) name[i]);
+    return selector_word_find(names, lower, length) != NULL;
+}
+
 bool style_attribute_identity_test_parse(const char *text, size_t length,
-                                         unsigned *form, char *wanted,
+                                         unsigned *form, char *scratch,
+                                         const char **wanted,
                                          size_t *wanted_length)
 {
     trim(&text, &length);
     size_t at = skip_selector_identifier(text, length, 0);
     if (at == 0) return false;
+    size_t name_length = at;
     while (at < length && isspace((unsigned char) text[at])) at++;
     *form = STYLE_ATTRIBUTE_TEST_EXISTS;
     *wanted_length = 0;
+    *wanted = scratch;
     if (at == length) return true;
     AttributeOperator operator = ATTRIBUTE_EXACT;
     if (at + 1 < length && text[at + 1] == '=') {
@@ -871,11 +955,14 @@ bool style_attribute_identity_test_parse(const char *text, size_t length,
             *form |= STYLE_ATTRIBUTE_TEST_CASELESS;
         at++;
         while (at < length && isspace((unsigned char) text[at])) at++;
+    } else if (style_attribute_value_caseless(text, name_length)) {
+        *form |= STYLE_ATTRIBUTE_TEST_HTML_CASELESS;
     }
     if (at != length) return false;
-    return decode_css_identifier(
+    *wanted = style_identifier_span(
         text + wanted_start, wanted_source_length,
-        wanted, STYLE_SELECTOR_IDENTIFIER_CAPACITY, wanted_length);
+        scratch, STYLE_SELECTOR_IDENTIFIER_CAPACITY, wanted_length);
+    return *wanted != NULL;
 }
 
 bool style_attribute_identity_test_matches(unsigned form,
@@ -885,11 +972,13 @@ bool style_attribute_identity_test_matches(unsigned form,
                                            size_t actual_length)
 {
     if (actual == NULL) return false;
-    unsigned operator = form & ~STYLE_ATTRIBUTE_TEST_CASELESS;
+    const unsigned caseless = STYLE_ATTRIBUTE_TEST_CASELESS
+        | STYLE_ATTRIBUTE_TEST_HTML_CASELESS;
+    unsigned operator = form & ~caseless;
     if (operator == STYLE_ATTRIBUTE_TEST_EXISTS) return true;
     return attribute_value_matches(
         (AttributeOperator) (operator - 1u), actual, actual_length, wanted,
-        wanted_length, (form & STYLE_ATTRIBUTE_TEST_CASELESS) != 0);
+        wanted_length, (form & caseless) != 0);
 }
 
 static bool attribute_matches(lxb_dom_node_t *node, const char *text,
@@ -911,11 +1000,14 @@ static bool attribute_matches(lxb_dom_node_t *node, const char *text,
                node, (const lxb_char_t *) name, name_length);
     if (!exists) return false;
     unsigned form = 0;
-    char wanted[STYLE_SELECTOR_IDENTIFIER_CAPACITY];
+    char scratch[STYLE_SELECTOR_IDENTIFIER_CAPACITY];
+    const char *wanted = NULL;
     size_t wanted_length = 0;
-    if (!style_attribute_identity_test_parse(text, length, &form, wanted,
-                                             &wanted_length)) return false;
+    if (!style_attribute_identity_test_parse(text, length, &form, scratch,
+                                             &wanted, &wanted_length))
+        return false;
     if (form == STYLE_ATTRIBUTE_TEST_EXISTS) return true;
+    if (node->ns != LXB_NS_HTML) form &= ~STYLE_ATTRIBUTE_TEST_HTML_CASELESS;
     const char *actual = style_element_attribute(node, name, &value_length);
     return style_attribute_identity_test_matches(
         form, wanted, wanted_length, actual == NULL ? "" : actual,
@@ -924,10 +1016,9 @@ static bool attribute_matches(lxb_dom_node_t *node, const char *text,
 
 static bool style_selector_matches_internal(
     const Stylesheet *sheet, lxb_dom_node_t *node,
-    const char *text, size_t length, size_t prepared_offset,
-    bool prepared, unsigned functional_depth,
-    unsigned relationship_depth,
-    const lxb_dom_node_t *scope);
+    const char *text, size_t length, size_t rightmost,
+    unsigned functional_depth, const lxb_dom_node_t *scope,
+    const lxb_dom_node_t *anchor);
 
 static bool custom_element_navigation_fallback_is_authoritative(
     lxb_dom_node_t *node)
@@ -1029,13 +1120,26 @@ static bool custom_element_navigation_fallback_is_authoritative(
 const StylePseudoAttribute style_pseudo_attributes[] = {
     {STYLE_FOCUS_MARKER, ":focus"},
     {"checked", ":checked"}, {"selected", ":checked"},
+    {"data-tilefinch-option-selected", ":checked"},
+    {"data-tilefinch-option-selected", "valid"},
+    {"readonly", "valid"},
     {"disabled", ":disabled"}, {"disabled", ":enabled"},
     {"required", ":required"}, {"required", ":optional"},
     {"href", ":link"}, {"href", ":any-link"},
     {"open", ":open"}, {"open", ":modal"},
     {"data-tilefinch-modal", ":modal"},
     {"data-tilefinch-popover-open", ":popover-open"},
-    {"data-tilefinch-popover-open", ":open"}
+    {"value", ":placeholder-shown"}, {"placeholder", ":placeholder-shown"},
+    {"readonly", ":read-"}, {"disabled", ":read-"},
+    {"contenteditable", ":read-"},
+    {"value", "valid"}, {"checked", "valid"}, {"required", "valid"},
+    {"disabled", "valid"}, {"value", "-range"},
+    {"checked", ":default"}, {"checked", ":indeterminate"},
+    {"data-tilefinch-indeterminate", ":indeterminate"},
+    {"lang", ":lang("}, {"dir", ":dir("},
+    {STYLE_TARGET_MARKER, ":target"},
+    {STYLE_HOVER_MARKER, ":hover"}, {STYLE_ACTIVE_MARKER, ":active"},
+    {STYLE_STATE_MARKER, ":state("}
 };
 const size_t style_pseudo_attribute_count =
     sizeof(style_pseudo_attributes) / sizeof(style_pseudo_attributes[0]);
@@ -1051,44 +1155,57 @@ StylePseudoKind style_pseudo_kind(const char *text, size_t length)
     case 3:
         if (memcmp(text, "not", 3) == 0) return STYLE_PSEUDO_NOT;
         if (memcmp(text, "has", 3) == 0) return STYLE_PSEUDO_HAS;
+        if (memcmp(text, "dir", 3) == 0) return STYLE_PSEUDO_DIR;
         break;
     case 4:
         if (memcmp(text, "root", 4) == 0) return STYLE_PSEUDO_ROOT;
         if (memcmp(text, "link", 4) == 0) return STYLE_PSEUDO_LINK;
         if (memcmp(text, "host", 4) == 0) return STYLE_PSEUDO_HOST;
         if (memcmp(text, "open", 4) == 0) return STYLE_PSEUDO_OPEN;
+        if (memcmp(text, "lang", 4) == 0) return STYLE_PSEUDO_LANG;
         break;
     case 5:
-        if (memcmp(text, "hover", 5) == 0) return STYLE_PSEUDO_INTERACTIVE;
+        if (memcmp(text, "hover", 5) == 0) return STYLE_PSEUDO_HOVER;
         if (memcmp(text, "focus", 5) == 0) return STYLE_PSEUDO_FOCUS;
         if (memcmp(text, "scope", 5) == 0) return STYLE_PSEUDO_SCOPE;
+        if (memcmp(text, "state", 5) == 0) return STYLE_PSEUDO_STATE;
         if (memcmp(text, "empty", 5) == 0) return STYLE_PSEUDO_EMPTY;
         if (memcmp(text, "where", 5) == 0) return STYLE_PSEUDO_IS;
         if (memcmp(text, "modal", 5) == 0) return STYLE_PSEUDO_MODAL;
+        if (memcmp(text, "valid", 5) == 0) return STYLE_PSEUDO_VALID;
         break;
     case 6:
-        if (memcmp(text, "active", 6) == 0) return STYLE_PSEUDO_INTERACTIVE;
+        if (memcmp(text, "target", 6) == 0) return STYLE_PSEUDO_TARGET;
+        if (memcmp(text, "active", 6) == 0) return STYLE_PSEUDO_ACTIVE;
         break;
     case 7:
-        if (memcmp(text, "visited", 7) == 0) return STYLE_PSEUDO_INTERACTIVE;
+        if (memcmp(text, "visited", 7) == 0) return STYLE_PSEUDO_VISITED;
         if (memcmp(text, "defined", 7) == 0) return STYLE_PSEUDO_DEFINED;
         if (memcmp(text, "enabled", 7) == 0) return STYLE_PSEUDO_ENABLED;
         if (memcmp(text, "checked", 7) == 0) return STYLE_PSEUDO_CHECKED;
+        if (memcmp(text, "invalid", 7) == 0) return STYLE_PSEUDO_INVALID;
+        if (memcmp(text, "default", 7) == 0) return STYLE_PSEUDO_DEFAULT;
         break;
     case 8:
         if (memcmp(text, "-moz-any", 8) == 0) return STYLE_PSEUDO_IS;
+        if (memcmp(text, "-tf-slot", 8) == 0) return STYLE_PSEUDO_SLOT;
+        if (memcmp(text, "-tf-part", 8) == 0) return STYLE_PSEUDO_PART;
         if (memcmp(text, "disabled", 8) == 0) return STYLE_PSEUDO_DISABLED;
         if (memcmp(text, "required", 8) == 0) return STYLE_PSEUDO_REQUIRED;
         if (memcmp(text, "optional", 8) == 0) return STYLE_PSEUDO_OPTIONAL;
         if (memcmp(text, "any-link", 8) == 0) return STYLE_PSEUDO_LINK;
+        if (memcmp(text, "in-range", 8) == 0) return STYLE_PSEUDO_IN_RANGE;
         break;
     case 9:
         if (memcmp(text, "nth-child", 9) == 0) return STYLE_PSEUDO_NTH_CHILD;
+        if (memcmp(text, "read-only", 9) == 0) return STYLE_PSEUDO_READ_ONLY;
         break;
     case 10:
         if (memcmp(text, "fullscreen", 10) == 0) return STYLE_PSEUDO_FULLSCREEN;
         if (memcmp(text, "last-child", 10) == 0) return STYLE_PSEUDO_LAST;
         if (memcmp(text, "only-child", 10) == 0) return STYLE_PSEUDO_ONLY_CHILD;
+        if (memcmp(text, "read-write", 10) == 0) return STYLE_PSEUDO_READ_WRITE;
+        if (memcmp(text, "user-valid", 10) == 0) return STYLE_PSEUDO_USER_VALID;
         break;
     case 11:
         if (memcmp(text, "first-child", 11) == 0) return STYLE_PSEUDO_FIRST;
@@ -1100,29 +1217,42 @@ StylePseudoKind style_pseudo_kind(const char *text, size_t length)
         if (memcmp(text, "last-of-type", 12) == 0) return STYLE_PSEUDO_LAST_TYPE;
         if (memcmp(text, "only-of-type", 12) == 0) return STYLE_PSEUDO_ONLY_TYPE;
         if (memcmp(text, "popover-open", 12) == 0) return STYLE_PSEUDO_POPOVER_OPEN;
+        if (memcmp(text, "out-of-range", 12) == 0) return STYLE_PSEUDO_OUT_OF_RANGE;
+        if (memcmp(text, "user-invalid", 12) == 0) return STYLE_PSEUDO_USER_INVALID;
         break;
     case 13:
-        if (memcmp(text, "focus-visible", 13) == 0) return STYLE_PSEUDO_FOCUS;
+        if (memcmp(text, "focus-visible", 13) == 0)
+            return STYLE_PSEUDO_FOCUS_VISIBLE;
         if (memcmp(text, "first-of-type", 13) == 0) return STYLE_PSEUDO_FIRST_TYPE;
+        if (memcmp(text, "indeterminate", 13) == 0) return STYLE_PSEUDO_INDETERMINATE;
         break;
     case 14:
         if (memcmp(text, "nth-last-child", 14) == 0) return STYLE_PSEUDO_NTH_LAST_CHILD;
         break;
     case 16:
         if (memcmp(text, "nth-last-of-type", 16) == 0) return STYLE_PSEUDO_NTH_LAST_TYPE;
+        if (memcmp(text, "-webkit-any-link", 16) == 0) return STYLE_PSEUDO_LINK;
+        break;
+    case 17:
+        if (memcmp(text, "placeholder-shown", 17) == 0)
+            return STYLE_PSEUDO_PLACEHOLDER_SHOWN;
+        break;
+    case 19:
+        if (memcmp(text, "-webkit-full-screen", 19) == 0)
+            return STYLE_PSEUDO_FULLSCREEN;
         break;
     default: break;
     }
     return STYLE_PSEUDO_UNKNOWN;
 }
 
-bool style_selector_has_direct_never_match_pseudo(const char *selector,
-                                                  size_t length)
+unsigned style_selector_state_pseudos(const char *selector, size_t length)
 {
     if (selector == NULL || length == 0
         || memchr(selector, ':', length) == NULL) {
-        return false;
+        return 0;
     }
+    unsigned found = 0;
     unsigned round = 0;
     unsigned square = 0;
     char quote = '\0';
@@ -1147,21 +1277,31 @@ bool style_selector_has_direct_never_match_pseudo(const char *selector,
             round++;
         } else if (square == 0 && value == ')' && round != 0) {
             round--;
-        } else if (square == 0 && round == 0 && value == ':'
+        } else if (square == 0 && value == ':'
                    && at + 1u < length && selector[at + 1u] != ':') {
             size_t name = at + 1u;
             size_t end = skip_selector_identifier(selector, length, name);
             size_t name_length = end - name;
             StylePseudoKind kind =
                 style_pseudo_kind(selector + name, name_length);
-            if (kind == STYLE_PSEUDO_INTERACTIVE
-                || kind == STYLE_PSEUDO_UNKNOWN) {
-                return true;
-            }
+            if (kind == STYLE_PSEUDO_HOVER || kind == STYLE_PSEUDO_ACTIVE)
+                found |= round == 0
+                    ? STYLE_SELECTOR_POINTER | STYLE_SELECTOR_POINTER_DIRECT
+                    : STYLE_SELECTOR_POINTER;
+            else if (round == 0 && (kind == STYLE_PSEUDO_VISITED
+                                    || kind == STYLE_PSEUDO_UNKNOWN))
+                return STYLE_SELECTOR_NEVER_MATCHES;
             if (end > at) at = end - 1u;
         }
     }
-    return false;
+    return found;
+}
+
+bool style_selector_has_direct_never_match_pseudo(const char *selector,
+                                                  size_t length)
+{
+    return style_selector_state_pseudos(selector, length)
+        == STYLE_SELECTOR_NEVER_MATCHES;
 }
 
 static bool compound_matches_depth(
@@ -1353,15 +1493,20 @@ static bool nth_expression_matches(size_t index, const char *text,
     return difference % coefficient == 0 && difference / coefficient >= 0;
 }
 
-static size_t element_sibling_index(lxb_dom_node_t *node, bool same_type,
-                                    bool from_end)
+/* The first/last/only predicates need only distinguish index 1 from 2
+   or more. Stop at the first qualifying sibling for those queries. */
+static size_t element_sibling_index(const Stylesheet *sheet,
+                                    lxb_dom_node_t *node, bool same_type,
+                                    bool from_end, size_t limit)
 {
+    (void) sheet;
     size_t index = 1;
     size_t node_name_length = 0;
     const char *node_name = same_type
         ? document_element_name(node, &node_name_length) : NULL;
     for (lxb_dom_node_t *sibling = from_end ? node->next : node->prev;
          sibling != NULL; sibling = from_end ? sibling->next : sibling->prev) {
+        STYLE_SELECTOR_COUNT(sheet, selector_sibling_visits, 1);
         if (sibling->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
         if (same_type) {
             size_t sibling_name_length = 0;
@@ -1374,30 +1519,68 @@ static size_t element_sibling_index(lxb_dom_node_t *node, bool same_type,
             }
         }
         index++;
+        if (index == limit) break;
     }
     return index;
+}
+
+#define SELECTOR_LONG_BLOCK 32u
+
+static size_t selector_quote_close(const char *text, size_t length, size_t at)
+{
+    char quote = text[at];
+    while (++at < length) {
+        if (text[at] == quote) return at;
+        if (text[at] == '\\' && at + 1 < length) at++;
+    }
+    return length;
+}
+
+size_t style_selector_block_close(const char *text, size_t length, size_t start)
+{
+    if (start >= length) return length;
+    char open = text[start];
+    if (open == '"' || open == '\'')
+        return selector_quote_close(text, length, start);
+    char close = open == '(' ? ')' : ']';
+    /* Long, flat option lists are common. Only use the first delimiter
+       when no nested block, quote or escape could change its meaning. */
+    if (length - start > SELECTOR_LONG_BLOCK) {
+        const char *body = text + start + 1;
+        const char *hit = memchr(body, close, length - start - 1);
+        if (!hit) return length;
+        size_t span = (size_t) (hit - body);
+        if (!memchr(body, open, span) && !memchr(body, '\\', span)
+            && !memchr(body, '\'', span) && !memchr(body, '"', span))
+            return (size_t) (hit - text);
+    }
+    size_t depth = 1;
+    for (size_t at = start + 1; at < length; at++) {
+        char value = text[at];
+        if (value == close) {
+            if (--depth == 0) return at;
+        } else if (value == open) {
+            depth++;
+        } else if (value == '\\') {
+            if (at + 1 < length) at++;
+        } else if (value == '"' || value == '\'') {
+            at = selector_quote_close(text, length, at);
+            if (at == length) break;
+        }
+    }
+    return length;
 }
 
 size_t style_selector_list_option_end(const char *text, size_t length,
                                       size_t start)
 {
-    unsigned parentheses = 0, brackets = 0;
-    char quote = 0;
     for (size_t at = start; at < length; at++) {
-        char character = text[at];
-        if (quote != 0) {
-            if (character == '\\' && at + 1 < length) at++;
-            else if (character == quote) quote = 0;
-            continue;
-        }
-        if (character == '\'' || character == '"') quote = character;
-        else if (character == '(') parentheses++;
-        else if (character == ')' && parentheses != 0) parentheses--;
-        else if (character == '[') brackets++;
-        else if (character == ']' && brackets != 0) brackets--;
-        else if (character == ',' && parentheses == 0 && brackets == 0) {
-            return at;
-        }
+        char value = text[at];
+        if (value == ',') return at;
+        if (value == '(' || value == '[' || value == '"' || value == '\'') {
+            at = style_selector_block_close(text, length, at);
+            if (at == length) break;
+        } else if (value == '\\' && at + 1 < length) at++;
     }
     return length;
 }
@@ -1405,8 +1588,35 @@ size_t style_selector_list_option_end(const char *text, size_t length,
 enum {
     FUNCTIONAL_ARGUMENT_EMPTY = 0,
     FUNCTIONAL_ARGUMENT_PREPARED,
-    FUNCTIONAL_ARGUMENT_UNPREPARED
+    FUNCTIONAL_ARGUMENT_UNPREPARED,
+    FUNCTIONAL_ARGUMENT_WHOLE_BLOCK
 };
+
+static size_t functional_argument_slot(const char *text, size_t length)
+{
+    return (length * 7u + (unsigned char) text[0]
+            + (unsigned char) text[length / 2] * 3u
+            + (unsigned char) text[length - 1] * 11u)
+        % STYLE_FUNCTIONAL_ARGUMENT_CAPACITY;
+}
+
+/* Probe only the first slot. Reuse a validated closing delimiter only for
+   the same immutable slice, never for caller-owned text or a new sheet. */
+static size_t functional_close(const Stylesheet *sheet, const char *text,
+                               size_t length, size_t open)
+{
+    if (length - open > SELECTOR_LONG_BLOCK && text[length - 1] == ')' && sheet != NULL
+        && sheet->functional_argument_generation == sheet->build_generation) {
+        const char *body = text + open + 1;
+        size_t span = length - open - 2;
+        const StyleFunctionalArgument *entry = &sheet->functional_arguments[
+            functional_argument_slot(body, span)];
+        if (entry->state == FUNCTIONAL_ARGUMENT_WHOLE_BLOCK
+            && entry->text == body && entry->length == span)
+            return length - 1;
+    }
+    return style_selector_block_close(text, length, open);
+}
 
 /* The prepared form of a selector-list argument stored in `sheet`, or NULL
    when it cannot be held (the caller then matches the text directly). */
@@ -1426,10 +1636,7 @@ static const StyleFunctionalArgument *functional_argument_prepared(
     /* Generated rule families repeat the same long argument at different
        addresses. Probe by content; the stored spans are relative to the
        argument, so exact matches can share them across rules. */
-    size_t slot = (length * 7u + (unsigned char) text[0]
-                   + (unsigned char) text[length / 2] * 3u
-                   + (unsigned char) text[length - 1] * 11u)
-        % STYLE_FUNCTIONAL_ARGUMENT_CAPACITY;
+    size_t slot = functional_argument_slot(text, length);
     StyleFunctionalArgument *entry = NULL;
     for (size_t probe = 0; probe < STYLE_FUNCTIONAL_ARGUMENT_CAPACITY;
          probe++) {
@@ -1442,7 +1649,7 @@ static const StyleFunctionalArgument *functional_argument_prepared(
         if (candidate->length == length
             && (candidate->text == text
                 || memcmp(candidate->text, text, length) == 0)) {
-            return candidate->state == FUNCTIONAL_ARGUMENT_PREPARED
+            return candidate->state != FUNCTIONAL_ARGUMENT_UNPREPARED
                 ? candidate : NULL;
         }
     }
@@ -1450,8 +1657,9 @@ static const StyleFunctionalArgument *functional_argument_prepared(
     /* Only check ownership on admission. A caller's temporary selector
        may hit a stored key but must never become one. */
     const StyleTextChunk *chunk = sheet->selector_chunks;
+    uintptr_t offset;
     for (; chunk != NULL; chunk = chunk->next) {
-        uintptr_t offset = (uintptr_t) text - (uintptr_t) chunk->data;
+        offset = (uintptr_t) text - (uintptr_t) chunk->data;
         if (offset < chunk->used && length <= chunk->used - offset) break;
     }
     if (chunk == NULL) return NULL;
@@ -1490,7 +1698,14 @@ static const StyleFunctionalArgument *functional_argument_prepared(
             };
         entry->option_count++;
     }
-    entry->state = FUNCTIONAL_ARGUMENT_PREPARED;
+    /* Scope limits and nth filters also use this memo. Only a complete
+       argument of a matching parenthesis pair proves the boundary. */
+    bool whole = length + 2 > SELECTOR_LONG_BLOCK
+        && offset > 0 && length < chunk->used - offset
+        && text[-1] == '(' && text[length] == ')'
+        && style_selector_block_close(text - 1, length + 2, 0) == length + 1;
+    entry->state = whole ? FUNCTIONAL_ARGUMENT_WHOLE_BLOCK
+                         : FUNCTIONAL_ARGUMENT_PREPARED;
     return entry;
 }
 
@@ -1511,11 +1726,9 @@ static bool style_scope_limit_matches(
     size_t start_end = style_selector_list_option_end(text, length, start);
     size_t limit = start_end + (start_end < length);
     size_t limit_end = style_selector_list_option_end(text, length, limit);
-    unsigned depth = 0;
     for (lxb_dom_node_t *at = node;
-         at != NULL && at->type == LXB_DOM_NODE_TYPE_ELEMENT
-             && depth < STYLE_RELATIVE_SELECTOR_DEPTH_LIMIT;
-         at = at->parent, depth++) {
+         at != NULL && at->type == LXB_DOM_NODE_TYPE_ELEMENT;
+         at = at->parent) {
         if (!style_selector_cooperate_visit(sheet, at)) return false;
         if (selector_list_matches_node(sheet, at, text + start,
                 start_end - start, functional_depth + 1u, scope)) return true;
@@ -1530,7 +1743,7 @@ static bool selector_list_matches_node(
     const char *text, size_t length, unsigned functional_depth,
     const lxb_dom_node_t *scope)
 {
-    if (functional_depth >= 8) return false;
+    if (functional_depth >= STYLE_SELECTOR_FUNCTION_DEPTH) return false;
     if (length > sizeof(STYLE_SCOPE_LIMIT_MARK) - 1u
         && memcmp(text, STYLE_SCOPE_LIMIT_MARK,
                   sizeof(STYLE_SCOPE_LIMIT_MARK) - 1u) == 0)
@@ -1582,11 +1795,11 @@ static bool selector_list_matches_node(
                 }
                 if (!keyed) continue;
             }
-            bool located = option->rightmost != UINT16_MAX;
             if (style_selector_matches_internal(
                     sheet, node, text + option->offset, option->length,
-                    located ? option->rightmost : 0, located,
-                    functional_depth, 0, scope)) {
+                    option->rightmost == UINT16_MAX ? SIZE_MAX
+                        : option->rightmost,
+                    functional_depth, scope, NULL)) {
                 matched = true;
                 break;
             }
@@ -1604,18 +1817,12 @@ static bool selector_list_matches_node(
         trim(&option, &option_length);
         if (option_length != 0
             && style_selector_matches_internal(
-                sheet, node, option, option_length, 0, false,
-                functional_depth, 0, scope)) return true;
+                sheet, node, option, option_length, SIZE_MAX,
+                functional_depth, scope, NULL)) return true;
         at = end + (end < length);
     }
     return false;
 }
-
-typedef struct {
-    size_t visits;
-    bool exhausted;
-} RelativeSelectorWalk;
-
 
 void style_relative_selector_cache_begin(Stylesheet *sheet)
 {
@@ -1663,154 +1870,147 @@ static StyleRelativeSelectorCacheEntry *relative_selector_cache_entry(
     return &((Stylesheet *) sheet)->relative_selector_cache[slot];
 }
 
-static bool relative_selector_matches_from(
-    const Stylesheet *sheet, lxb_dom_node_t *anchor,
-    const char *text, size_t length, unsigned functional_depth,
-    unsigned tree_depth, RelativeSelectorWalk *walk,
-    const lxb_dom_node_t *scope);
+/* One compound of a complex selector, taken from the right. `prefix` is the
+   length of the text before `combinator`, which is 0 for the first compound
+   (a relative selector may put one before it too). */
+typedef struct {
+    size_t at;
+    size_t length;
+    size_t prefix;
+    char combinator;
+} SelectorStep;
 
-static bool relative_candidate_matches(
-    const Stylesheet *sheet, lxb_dom_node_t *candidate,
-    const char *compound, size_t compound_length,
-    const char *remainder, size_t remainder_length,
-    unsigned functional_depth, unsigned tree_depth,
-    RelativeSelectorWalk *walk, const lxb_dom_node_t *scope)
+static void selector_step(const char *text, size_t length, size_t rightmost,
+                          SelectorStep *step)
 {
-    if (candidate == NULL || walk == NULL || walk->exhausted) return false;
-    if (walk->visits >= STYLE_RELATIVE_SELECTOR_VISIT_LIMIT) {
-        walk->exhausted = true;
-        return false;
+    while (length != 0 && isspace((unsigned char) text[length - 1])) length--;
+    size_t split = 0;
+    char combinator = 0;
+    if (rightmost < length) {
+        /* The caller knows where the compound starts. */
+        split = rightmost;
+        while (split != 0 && isspace((unsigned char) text[split - 1])) split--;
+        if (split != 0) {
+            combinator = text[split - 1];
+            if ((combinator == '>' || combinator == '+' || combinator == '~')
+                && !style_selector_escaped(text, split - 1)) split--;
+            else combinator = ' ';
+        }
+    } else {
+        rightmost = style_selector_last_combinator(
+            text, length, &split, &combinator) ? split + 1u : 0;
+        while (rightmost < length
+               && isspace((unsigned char) text[rightmost])) rightmost++;
     }
-    walk->visits++;
-    STYLE_SELECTOR_COUNT(sheet, selector_descendant_visits, 1);
-    /* The no-layout preparation path has no outer node-yield cadence.
-       Keep these extra polls out of a layout context's charged work quota. */
-    if (sheet != NULL && sheet->selector_cooperate == NULL)
-        (void) style_selector_cooperate_visit(sheet, candidate);
-    if (candidate->type != LXB_DOM_NODE_TYPE_ELEMENT
-        || !compound_matches_depth(
-            sheet, candidate, compound, compound_length,
-            functional_depth, scope, NULL, true)) return false;
-    if (remainder_length == 0) return true;
-    return relative_selector_matches_from(
-        sheet, candidate, remainder, remainder_length,
-        functional_depth, tree_depth, walk, scope);
+    while (split != 0 && isspace((unsigned char) text[split - 1])) split--;
+    *step = (SelectorStep) {rightmost, length - rightmost, split, combinator};
 }
 
-static bool relative_descendant_matches(
-    const Stylesheet *sheet, lxb_dom_node_t *anchor,
-    const char *compound, size_t compound_length,
-    const char *remainder, size_t remainder_length,
-    unsigned functional_depth, unsigned tree_depth,
-    RelativeSelectorWalk *walk, const lxb_dom_node_t *scope)
+static lxb_dom_node_t *selector_sibling(lxb_dom_node_t *node, bool forward)
 {
-    if (anchor == NULL || walk == NULL || walk->exhausted
-        || tree_depth >= STYLE_RELATIVE_SELECTOR_DEPTH_LIMIT) return false;
-    for (lxb_dom_node_t *child = anchor->first_child;
-         child != NULL; child = child->next) {
-        if (child->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
-        if (relative_candidate_matches(
-                sheet, child, compound, compound_length,
-                remainder, remainder_length, functional_depth,
-                tree_depth + 1u, walk, scope)) return true;
-        if (relative_descendant_matches(
-                sheet, child, compound, compound_length,
-                remainder, remainder_length, functional_depth,
-                tree_depth + 1u, walk, scope)) return true;
-        if (walk->exhausted) return false;
+    do node = forward ? node->next : node->prev;
+    while (node != NULL && node->type != LXB_DOM_NODE_TYPE_ELEMENT);
+    return node;
+}
+
+/* Whether no element of `document` can match the compound `text`: it needs
+   the focus or the target of a link, and the document never had one, so the
+   name of the marker is not among its attribute names. */
+static bool selector_waits_for_marker(const lxb_dom_document_t *document,
+                                      const char *text, size_t length)
+{
+    static const struct {
+        char pseudo[8];
+        uint8_t pseudo_length, marker_length;
+        const char *marker;
+    } marks[] = {
+        {":focus", 6, sizeof(STYLE_FOCUS_MARKER) - 1u, STYLE_FOCUS_MARKER},
+        {":target", 7, sizeof(STYLE_TARGET_MARKER) - 1u, STYLE_TARGET_MARKER}
+    };
+    if (document == NULL || document->attrs == NULL
+        || style_focus_override.node != NULL
+        || memchr(text, '(', length) != NULL
+        || memchr(text, '[', length) != NULL
+        || memchr(text, '\\', length) != NULL) return false;
+    for (const char *at = text;
+         (at = memchr(at, ':', length - (size_t) (at - text))) != NULL; at++) {
+        size_t left = length - (size_t) (at - text);
+        for (size_t i = 0; i < sizeof(marks) / sizeof(marks[0]); i++) {
+            size_t size = marks[i].pseudo_length;
+            if (left < size || strncasecmp(at, marks[i].pseudo, size) != 0)
+                continue;
+            /* :focus begins :focus-visible and :focus-within too. */
+            if (i != 0 && left > size && name_character(at[size])) continue;
+            if (lxb_dom_attr_data_by_local_name(
+                    document->attrs, (const lxb_char_t *) marks[i].marker,
+                    marks[i].marker_length) == NULL) return true;
+        }
     }
     return false;
 }
 
-static bool relative_selector_matches_from(
+/* Whether an element that the :has() argument `text` can reach from
+   `anchor` matches it. The combinators say how far away its subject may
+   be, so only that part of the tree is walked; each candidate is then
+   matched back towards the anchor. */
+static bool relative_selector_matches(
     const Stylesheet *sheet, lxb_dom_node_t *anchor,
     const char *text, size_t length, unsigned functional_depth,
-    unsigned tree_depth, RelativeSelectorWalk *walk,
-    const lxb_dom_node_t *scope)
+    size_t *visits, const lxb_dom_node_t *scope)
 {
-    trim(&text, &length);
-    if (anchor == NULL || length == 0 || functional_depth >= 8
-        || tree_depth >= STYLE_RELATIVE_SELECTOR_DEPTH_LIMIT
-        || walk == NULL || walk->exhausted) return false;
-    char relation = ' ';
-    if (text[0] == '>' || text[0] == '+' || text[0] == '~') {
-        relation = text[0];
-        text++;
-        length--;
-        trim(&text, &length);
-        if (length == 0) return false;
-    }
-    unsigned parentheses = 0, brackets = 0;
-    char quote = 0;
-    size_t split = length;
-    for (size_t at = 0; at < length; at++) {
-        char character = text[at];
-        if (quote != 0) {
-            if (character == '\\' && at + 1 < length) at++;
-            else if (character == quote) quote = 0;
-            continue;
+    size_t levels = 0, siblings = 0, rightmost = SIZE_MAX;
+    for (size_t left = length;;) {
+        SelectorStep step;
+        selector_step(text, left, SIZE_MAX, &step);
+        if (step.length == 0) return false;
+        if (rightmost == SIZE_MAX) rightmost = step.at;
+        if (step.combinator == '~') siblings = SIZE_MAX;
+        else if (step.combinator == '+') siblings += siblings != SIZE_MAX;
+        else {
+            siblings = 0;
+            if (step.combinator != '>') levels = SIZE_MAX;
+            else levels += levels != SIZE_MAX;
         }
-        if (character == '\'' || character == '"') quote = character;
-        else if (character == '(') parentheses++;
-        else if (character == ')' && parentheses != 0) parentheses--;
-        else if (character == '[') brackets++;
-        else if (character == ']' && brackets != 0) brackets--;
-        else if (parentheses == 0 && brackets == 0
-                 && (character == '>' || character == '+'
-                     || character == '~'
-                     || isspace((unsigned char) character))) {
-            split = at;
-            break;
-        }
+        left = step.prefix;
+        if (step.combinator == 0 || left == 0) break;
     }
-    const char *compound = text;
-    size_t compound_length = split;
-    trim(&compound, &compound_length);
-    if (compound_length == 0) return false;
-    const char *remainder = text + split;
-    size_t remainder_length = length - split;
-    trim(&remainder, &remainder_length);
-
-    if (relation == '>') {
-        for (lxb_dom_node_t *child = anchor->first_child;
-             child != NULL; child = child->next) {
-            if (child->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
-            if (relative_candidate_matches(
-                    sheet, child, compound, compound_length,
-                    remainder, remainder_length, functional_depth,
-                    tree_depth + 1u, walk, scope)) return true;
+    if (selector_waits_for_marker(anchor->owner_document, text + rightmost,
+                                  length - rightmost)) return false;
+    bool shadow = document_shadow_trees_present();
+    bool beside = siblings != 0;
+    for (lxb_dom_node_t *root = beside ? selector_sibling(anchor, true) : anchor;
+         root != NULL; root = selector_sibling(root, true)) {
+        size_t depth = 0;
+        for (lxb_dom_node_t *at = root; at != NULL;) {
+            bool carrier = shadow && at != root
+                && document_node_is_shadow_carrier(at);
+            if (at->type == LXB_DOM_NODE_TYPE_ELEMENT && !carrier
+                && (depth == levels || (levels == SIZE_MAX && depth != 0))) {
+                /* A layout context charges each poll to its quota. */
+                if (sheet != NULL
+                    && (sheet->selector_cooperate == NULL
+                        || (*visits & 1023u) == 1023u)
+                    && !style_selector_cooperate_visit(sheet, at)) return false;
+                ++*visits;
+                STYLE_SELECTOR_COUNT(sheet, selector_descendant_visits, 1);
+                if (style_selector_matches_internal(
+                        sheet, at, text, length, rightmost, functional_depth,
+                        scope, anchor)) return true;
+            }
+            if (at->first_child != NULL && depth < levels && !carrier) {
+                at = at->first_child;
+                depth++;
+                continue;
+            }
+            while (at != root && at->next == NULL) {
+                at = at->parent;
+                depth--;
+            }
+            at = at == root ? NULL : at->next;
         }
-        return false;
+        if (!beside || (siblings != SIZE_MAX && --siblings == 0)) break;
     }
-    if (relation == '+') {
-        lxb_dom_node_t *sibling = anchor->next;
-        while (sibling != NULL
-               && sibling->type != LXB_DOM_NODE_TYPE_ELEMENT) {
-            sibling = sibling->next;
-        }
-        return relative_candidate_matches(
-            sheet, sibling, compound, compound_length,
-            remainder, remainder_length, functional_depth,
-            tree_depth, walk, scope);
-    }
-    if (relation == '~') {
-        for (lxb_dom_node_t *sibling = anchor->next;
-             sibling != NULL; sibling = sibling->next) {
-            if (sibling->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
-            STYLE_SELECTOR_COUNT(sheet, selector_sibling_visits, 1);
-            if (!style_selector_cooperate_visit(sheet, sibling)) return false;
-            if (relative_candidate_matches(
-                    sheet, sibling, compound, compound_length,
-                    remainder, remainder_length, functional_depth,
-                    tree_depth, walk, scope)) return true;
-            if (walk->exhausted) return false;
-        }
-        return false;
-    }
-    return relative_descendant_matches(
-        sheet, anchor, compound, compound_length,
-        remainder, remainder_length, functional_depth,
-        tree_depth, walk, scope);
+    return false;
 }
 
 static bool relative_selector_list_matches(
@@ -1818,17 +2018,16 @@ static bool relative_selector_list_matches(
     const char *text, size_t length, unsigned functional_depth,
     const lxb_dom_node_t *scope)
 {
-    if (functional_depth >= 8) return false;
+    if (functional_depth >= STYLE_SELECTOR_FUNCTION_DEPTH) return false;
     STYLE_SELECTOR_COUNT(sheet, selector_relative_queries, 1);
     /* A single pseudo that the compound matcher never accepts cannot
-       justify walking a subtree. Do not prune alternatives of a list:
-       they share the same visit limit. */
+       justify walking a subtree. */
     if (length > 1 && text[0] == ':') {
         size_t end = 1;
         while (end < length && name_character(text[end])) end++;
         if (end == length) {
             StylePseudoKind kind = style_pseudo_kind(text + 1, length - 1);
-            if (kind == STYLE_PSEUDO_UNKNOWN || kind == STYLE_PSEUDO_INTERACTIVE)
+            if (kind == STYLE_PSEUDO_UNKNOWN || kind == STYLE_PSEUDO_VISITED)
                 return false;
         }
     }
@@ -1847,7 +2046,7 @@ static bool relative_selector_list_matches(
         return cached->matched;
     }
     STYLE_SELECTOR_COUNT(sheet, selector_relative_walks, 1);
-    RelativeSelectorWalk walk = {0};
+    size_t visits = 0;
     bool matched = false;
     for (size_t at = 0; at < length;) {
         size_t end = style_selector_list_option_end(text, length, at);
@@ -1855,24 +2054,19 @@ static bool relative_selector_list_matches(
         size_t option_length = end - at;
         trim(&option, &option_length);
         if (option_length != 0
-            && relative_selector_matches_from(
+            && relative_selector_matches(
                 sheet, anchor, option, option_length,
-                functional_depth, 0, &walk, scope)) {
+                functional_depth, &visits, scope)) {
             matched = true;
             break;
         }
-        if (walk.exhausted) break;
         at = end + (end < length);
     }
-    STYLE_SELECTOR_COUNT(sheet, selector_relative_visits, walk.visits);
-    if (sheet != NULL
-        && walk.visits > sheet->selector_relative_max_visits) {
-        ((Stylesheet *) sheet)->selector_relative_max_visits = walk.visits;
+    STYLE_SELECTOR_COUNT(sheet, selector_relative_visits, visits);
+    if (sheet != NULL && visits > sheet->selector_relative_max_visits) {
+        ((Stylesheet *) sheet)->selector_relative_max_visits = visits;
     }
-    if (walk.exhausted) {
-        STYLE_SELECTOR_COUNT(sheet, selector_relative_exhaustions, 1);
-    }
-    if (cached != NULL) {
+    if (cached != NULL && !sheet->selector_cooperate_cancelled) {
         *cached = (StyleRelativeSelectorCacheEntry) {
             .text = text,
             .anchor = anchor,
@@ -1939,6 +2133,359 @@ static size_t filtered_sibling_index(
     return index;
 }
 
+#define STATE_PSEUDO_NODE_LIMIT 4096u
+
+/* What the type of a control lets it hold. */
+enum {
+    CONTROL_HOLDS_TEXT = 1u,
+    CONTROL_HOLDS_CHECK = 2u,
+    CONTROL_HOLDS_NUMBER = 4u,
+    CONTROL_SUBMITS = 8u,
+    CONTROL_NOT_VALIDATED = 16u
+};
+
+static unsigned control_traits(lxb_dom_node_t *node)
+{
+    static const struct { char type[9]; uint8_t traits; } types[] = {
+        {"checkbox", CONTROL_HOLDS_CHECK}, {"radio", CONTROL_HOLDS_CHECK},
+        {"number", CONTROL_HOLDS_TEXT | CONTROL_HOLDS_NUMBER},
+        {"range", CONTROL_HOLDS_NUMBER}, {"submit", CONTROL_SUBMITS},
+        {"image", CONTROL_SUBMITS}, {"file", 0}, {"color", 0},
+        {"hidden", CONTROL_NOT_VALIDATED}, {"reset", CONTROL_NOT_VALIDATED},
+        {"button", CONTROL_NOT_VALIDATED}
+    };
+    if (style_tag_is(node, "textarea")) return CONTROL_HOLDS_TEXT;
+    bool button = style_tag_is(node, "button");
+    if (!button && !style_tag_is(node, "input"))
+        return style_tag_is(node, "select") ? 0 : CONTROL_NOT_VALIDATED;
+    size_t length = 0;
+    const char *type = document_attribute(node, "type", &length);
+    for (size_t i = 0; type != NULL
+             && i < sizeof(types) / sizeof(types[0]); i++)
+        if (span_case_equal(type, length, types[i].type))
+            return types[i].traits;
+    return button ? CONTROL_SUBMITS : CONTROL_HOLDS_TEXT;
+}
+
+static lxb_dom_node_t *state_pseudo_next(lxb_dom_node_t *at,
+                                         const lxb_dom_node_t *root)
+{
+    if (at->first_child != NULL) return at->first_child;
+    while (at != root && at->next == NULL) at = at->parent;
+    return at == root ? NULL : at->next;
+}
+
+/* The slot that keeps one answer about the controls under `root` for the
+   matching window, beside the :has() answers; the tag is no depth a
+   selector can have. *known says it holds the answer already. */
+#define STATE_PSEUDO_CACHE_TAG UINT8_MAX
+static StyleRelativeSelectorCacheEntry *state_pseudo_cache(
+    const Stylesheet *sheet, lxb_dom_node_t *root,
+    const char *text, size_t length, bool *known)
+{
+    uint32_t hash = relative_selector_hash(text, length);
+    StyleRelativeSelectorCacheEntry *entry = relative_selector_cache_entry(
+        sheet, root, length, STATE_PSEUDO_CACHE_TAG, NULL, hash);
+    *known = entry != NULL
+        && entry->epoch == sheet->relative_selector_cache_epoch
+        && entry->hash == hash && entry->length == length
+        && entry->functional_depth == STATE_PSEUDO_CACHE_TAG
+        && entry->anchor == root && entry->scope == NULL
+        && entry->text != NULL && memcmp(entry->text, text, length) == 0;
+    return entry;
+}
+
+static void state_pseudo_remember(
+    const Stylesheet *sheet, lxb_dom_node_t *root,
+    const char *text, size_t length, bool matched, bool group_missing)
+{
+    bool known = false;
+    StyleRelativeSelectorCacheEntry *entry = state_pseudo_cache(
+        sheet, root, text, length, &known);
+    if (entry == NULL) return;
+    *entry = (StyleRelativeSelectorCacheEntry) {
+        .text = text, .anchor = root,
+        .epoch = sheet->relative_selector_cache_epoch,
+        .hash = relative_selector_hash(text, length),
+        .length = (uint16_t) length,
+        .functional_depth = STATE_PSEUDO_CACHE_TAG,
+        .matched = matched, .group_missing = group_missing
+    };
+}
+
+/* Whether a member of a radio button's group is checked or, with
+   `missing`, whether the group must have one and has not. */
+static bool radio_group_state(const Stylesheet *sheet, lxb_dom_node_t *node,
+                              bool missing)
+{
+    size_t length = 0, other = 0;
+    const char *name = document_attribute(node, "name", &length);
+    bool checked = document_control_checked(node);
+    bool required = document_attribute(node, "required", NULL) != NULL;
+    if (!checked && name != NULL && length != 0) {
+        lxb_dom_node_t *root = node;
+        while (root->parent != NULL && !style_tag_is(root, "form"))
+            root = root->parent;
+        bool known = false;
+        const StyleRelativeSelectorCacheEntry *entry = state_pseudo_cache(
+            sheet, root, name, length, &known);
+        if (known) return missing ? entry->group_missing : entry->matched;
+        size_t visited = 0;
+        for (lxb_dom_node_t *at = root; at != NULL && !checked
+                 && visited++ < STATE_PSEUDO_NODE_LIMIT;
+             at = state_pseudo_next(at, root)) {
+            if (!style_tag_is(at, "input")) continue;
+            const char *text = document_attribute(at, "name", &other);
+            if (text == NULL || other != length
+                || memcmp(text, name, length) != 0) continue;
+            text = document_attribute(at, "type", &other);
+            if (!span_case_equal(text, other, "radio")) continue;
+            checked = document_control_checked(at);
+            required = required
+                || document_attribute(at, "required", NULL) != NULL;
+        }
+        state_pseudo_remember(sheet, root, name, length, checked,
+                              required && !checked);
+    }
+    return missing ? required && !checked : checked;
+}
+
+/* The number in an attribute or value; `fallback` for none. */
+static double control_number(const char *text, size_t length, double fallback)
+{
+    char number[48];
+    if (text == NULL || length == 0 || length >= sizeof(number))
+        return fallback;
+    memcpy(number, text, length);
+    number[length] = '\0';
+    char *end = NULL;
+    double value = strtod(number, &end);
+    return end == number || !isfinite(value) ? fallback : value;
+}
+
+static bool control_out_of_range(lxb_dom_node_t *node)
+{
+    size_t length = 0;
+    const char *text = document_control_text(node, &length);
+    double value = control_number(text, length, NAN);
+    text = document_attribute(node, "min", &length);
+    double minimum = control_number(text, length, -INFINITY);
+    text = document_attribute(node, "max", &length);
+    return value < minimum
+        || value > control_number(text, length, INFINITY);
+}
+
+/* Controls no constraint applies to: neither valid nor invalid. */
+static bool control_barred(lxb_dom_node_t *node, unsigned traits)
+{
+    return (traits & CONTROL_NOT_VALIDATED) != 0
+        || document_attribute(node, "readonly", NULL) != NULL
+        || style_node_effectively_disabled(node);
+}
+
+/* Whether a control fails the checks its attributes ask for, or carries a
+   script's message, text its type cannot read or a later value its pattern
+   refuses (platform.js reports those). An authored value's pattern is not
+   seen here. */
+static bool control_invalid(const Stylesheet *sheet, lxb_dom_node_t *node)
+{
+    unsigned traits = control_traits(node);
+    if (control_barred(node, traits)) return false;
+    if ((document_control_validity(node) & DOCUMENT_CONTROL_INVALID) != 0)
+        return true;
+    if ((traits & CONTROL_SUBMITS) != 0) return false;
+    size_t length = 0, type_length = 0;
+    const char *type = document_attribute(node, "type", &type_length);
+    const char *text = NULL;
+    if ((traits & CONTROL_HOLDS_CHECK) != 0) {
+        if (span_case_equal(type, type_length, "radio"))
+            return radio_group_state(sheet, node, true);
+        length = document_control_checked(node);
+    } else if (style_tag_is(node, "select")) {
+        lxb_dom_node_t *option = document_selected_option(node);
+        text = option == NULL ? NULL
+            : document_attribute(option, "value", &length);
+        /* Without the attribute the label is the value. */
+        if (option != NULL && text == NULL) length = 1;
+    } else {
+        text = document_control_text(node, &length);
+    }
+    if (length == 0)
+        return document_attribute(node, "required", NULL) != NULL;
+    if ((traits & CONTROL_HOLDS_NUMBER) != 0) return control_out_of_range(node);
+    if (type == NULL || text == NULL || traits != CONTROL_HOLDS_TEXT)
+        return false;
+    if (span_case_equal(type, type_length, "url"))
+        return memchr(text, ':', length) == NULL;
+    if (!span_case_equal(type, type_length, "email")) return false;
+    const char *at = memchr(text, '@', length);
+    return at == NULL || at == text || at + 1 == text + length;
+}
+
+/* The pseudo-classes that read what a control holds. */
+__attribute__((noinline))
+static bool state_pseudo_matches(const Stylesheet *sheet,
+                                 lxb_dom_node_t *node, StylePseudoKind kind)
+{
+    unsigned traits = control_traits(node);
+    bool text = (traits & CONTROL_HOLDS_TEXT) != 0;
+    size_t length = 0;
+    switch (kind) {
+    case STYLE_PSEUDO_PLACEHOLDER_SHOWN:
+        if (!text || document_attribute(node, "placeholder", NULL) == NULL)
+            return false;
+        (void) document_control_text(node, &length);
+        return length == 0;
+    case STYLE_PSEUDO_READ_WRITE:
+    case STYLE_PSEUDO_READ_ONLY: {
+        bool writes = text && !style_node_effectively_disabled(node)
+            && document_attribute(node, "readonly", NULL) == NULL;
+        if (!style_tag_is(node, "input") && !style_tag_is(node, "textarea")) {
+            const char *editable = NULL;
+            for (; node != NULL && editable == NULL; node = node->parent)
+                if (node->type == LXB_DOM_NODE_TYPE_ELEMENT)
+                    editable = document_attribute(node, "contenteditable",
+                                                  &length);
+            writes = editable != NULL
+                && !span_case_equal(editable, length, "false");
+        }
+        return writes == (kind == STYLE_PSEUDO_READ_WRITE);
+    }
+    case STYLE_PSEUDO_VALID:
+    case STYLE_PSEUDO_INVALID: {
+        bool invalid = false;
+        if (style_tag_is(node, "form") || style_tag_is(node, "fieldset")) {
+            bool known = false;
+            const StyleRelativeSelectorCacheEntry *entry =
+                state_pseudo_cache(sheet, node, ":invalid", 8, &known);
+            if (known) return entry->matched == (kind == STYLE_PSEUDO_INVALID);
+            size_t visited = 0;
+            for (lxb_dom_node_t *at = node; at != NULL && !invalid
+                     && visited++ < STATE_PSEUDO_NODE_LIMIT;
+                 at = state_pseudo_next(at, node))
+                invalid = at->type == LXB_DOM_NODE_TYPE_ELEMENT
+                    && control_invalid(sheet, at);
+            state_pseudo_remember(sheet, node, ":invalid", 8, invalid, false);
+        } else if (control_barred(node, traits)) {
+            return false;
+        } else {
+            invalid = control_invalid(sheet, node);
+        }
+        return invalid == (kind == STYLE_PSEUDO_INVALID);
+    }
+    case STYLE_PSEUDO_IN_RANGE:
+    case STYLE_PSEUDO_OUT_OF_RANGE:
+        return (traits & CONTROL_HOLDS_NUMBER) != 0
+            && (document_attribute(node, "min", NULL) != NULL
+                || document_attribute(node, "max", NULL) != NULL)
+            && control_out_of_range(node)
+                   == (kind == STYLE_PSEUDO_OUT_OF_RANGE);
+    case STYLE_PSEUDO_DEFAULT: {
+        if (style_tag_is(node, "option"))
+            return document_attribute(node, "selected", NULL) != NULL;
+        if ((traits & CONTROL_HOLDS_CHECK) != 0)
+            return document_attribute(node, "checked", NULL) != NULL;
+        if ((traits & CONTROL_SUBMITS) == 0) return false;
+        /* A form's first submit button. */
+        lxb_dom_node_t *form = node->parent;
+        while (form != NULL && !style_tag_is(form, "form"))
+            form = form->parent;
+        size_t visited = 0;
+        for (lxb_dom_node_t *at = form;
+             at != NULL && visited++ < STATE_PSEUDO_NODE_LIMIT;
+             at = state_pseudo_next(at, form))
+            if (at->type == LXB_DOM_NODE_TYPE_ELEMENT
+                && (control_traits(at) & CONTROL_SUBMITS) != 0)
+                return at == node;
+        return false;
+    }
+    default: {
+        if (style_tag_is(node, "progress"))
+            return document_attribute(node, "value", NULL) == NULL;
+        if ((traits & CONTROL_HOLDS_CHECK) == 0) return false;
+        const char *type = document_attribute(node, "type", &length);
+        return span_case_equal(type, length, "radio")
+            ? !radio_group_state(sheet, node, false)
+            : document_attribute(node, "data-tilefinch-indeterminate", NULL)
+                != NULL;
+    }
+    }
+}
+
+/* The nearest `lang` or `dir` above decides :lang() and :dir(). */
+static const char *inherited_attribute(lxb_dom_node_t *node, const char *name,
+                                       size_t *length)
+{
+    const char *value = NULL;
+    for (; node != NULL && value == NULL; node = node->parent)
+        if (node->type == LXB_DOM_NODE_TYPE_ELEMENT)
+            value = document_attribute(node, name, length);
+    return value;
+}
+
+static bool language_matches(const char *value, size_t value_length,
+                             const char *text, size_t length)
+{
+    if (value == NULL) return false;
+    size_t cursor = 0, start = 0, end = 0;
+    while (style_next_top_level(text, length, ',', &cursor, &start, &end)) {
+        if (end - start >= 2 && (text[start] == '"' || text[start] == '\'')) {
+            start++;
+            end--;
+        }
+        size_t range = end - start;
+        if (range != 0 && range <= value_length
+            && strncasecmp(value, text + start, range) == 0
+            && (range == value_length || value[range] == '-')) return true;
+    }
+    return false;
+}
+
+__attribute__((noinline))
+static bool argument_pseudo_matches(lxb_dom_node_t *node, StylePseudoKind kind,
+                                    const char *text, size_t length)
+{
+    if (kind == STYLE_PSEUDO_PART)
+        return document_shadow_carrier_containing(node) != NULL;
+    if (kind == STYLE_PSEUDO_STATE) {
+        size_t states_length = 0;
+        const char *states = document_attribute(node, STYLE_STATE_MARKER,
+                                                &states_length);
+        return states != NULL
+            && class_contains_length(states, states_length, text, length);
+    }
+    bool language = kind == STYLE_PSEUDO_LANG;
+    size_t value_length = 0;
+    const char *value = inherited_attribute(node, language ? "lang" : "dir",
+                                            &value_length);
+    if (language) return language_matches(value, value_length, text, length);
+    return span_case_equal(text, length, "rtl")
+        == (value != NULL && span_case_equal(value, value_length, "rtl"));
+}
+
+/* A rule that is one `:lang(...)`, as language font tables are written:
+   every element is its candidate, so the language is found once per element
+   and not once per rule. Returns false for any other selector. */
+static bool lone_language_rule(const StyleRule *rule, lxb_dom_node_t *node,
+                               const StyleMatchSubject *subject, bool *matched)
+{
+    const char *text = rule->selector;
+    size_t length = rule->selector_length;
+    if (subject == NULL || subject->node != node || text == NULL
+        || length < 8u
+        || memcmp(text, ":lang(", 6) != 0
+        || memchr(text, ')', length) != text + length - 1u) return false;
+    StyleMatchSubject *memo = (StyleMatchSubject *) subject;
+    if (!memo->language_known) {
+        memo->language = inherited_attribute(node, "lang",
+                                             &memo->language_length);
+        memo->language_known = true;
+    }
+    *matched = language_matches(memo->language, memo->language_length,
+                                text + 6, length - 7u);
+    return true;
+}
+
 /* Pseudo-classes that take no argument, evaluated identically by the
    string matcher and the compiled STYLE_SELECTOR_PSEUDO instruction. The
    caller has already rejected unknown and interactive kinds. */
@@ -1949,17 +2496,31 @@ static bool simple_pseudo_matches(const Stylesheet *sheet,
     switch (kind) {
     case STYLE_PSEUDO_FOCUS:
         return style_node_has_focus_marker_cached(sheet, node);
+    case STYLE_PSEUDO_FOCUS_VISIBLE:
+        return style_node_has_focus_marker_cached(sheet, node)
+            && !style_focus_by_press(node);
     case STYLE_PSEUDO_FOCUS_WITHIN:
         return node_or_descendant_has_focus(sheet, node);
+    case STYLE_PSEUDO_HOVER:
+    case STYLE_PSEUDO_ACTIVE:
+        return style_element_has_state_attr(
+            sheet, node, kind == STYLE_PSEUDO_HOVER ? STYLE_STATE_ATTR_HOVER
+                                                    : STYLE_STATE_ATTR_ACTIVE);
+    case STYLE_PSEUDO_TARGET:
+        return style_element_has_custom_attr(node, STYLE_TARGET_MARKER,
+                                             sizeof(STYLE_TARGET_MARKER) - 1u);
     case STYLE_PSEUDO_FULLSCREEN:
         return sheet != NULL && sheet->fullscreen_node == node;
     case STYLE_PSEUDO_ROOT:
         return style_tag_is_id(node, LXB_TAG_HTML, "html");
     case STYLE_PSEUDO_SCOPE:
-        if (scope != NULL) return node == scope;
+        if (scope != NULL && scope->type != LXB_DOM_NODE_TYPE_DOCUMENT)
+            return node == scope;
         return style_tag_is_id(node, LXB_TAG_HTML, "html");
     case STYLE_PSEUDO_HOST:
-        return document_shadow_carrier_of_host(node) != NULL;
+        /* A DOM query never finds the host itself: it is outside the tree
+           the query searches. */
+        return scope == NULL && document_shadow_carrier_of_host(node) != NULL;
     case STYLE_PSEUDO_DEFINED: {
         lxb_dom_element_t *element = lxb_dom_interface_element(node);
         bool built_in = node->local_name >= LXB_TAG__BEGIN
@@ -1980,15 +2541,15 @@ static bool simple_pseudo_matches(const Stylesheet *sheet,
         }
         return true;
     case STYLE_PSEUDO_FIRST_TYPE:
-        return element_sibling_index(node, true, false) == 1;
+        return element_sibling_index(sheet, node, true, false, 2) == 1;
     case STYLE_PSEUDO_LAST_TYPE:
-        return element_sibling_index(node, true, true) == 1;
+        return element_sibling_index(sheet, node, true, true, 2) == 1;
     case STYLE_PSEUDO_ONLY_TYPE:
-        return element_sibling_index(node, true, false) == 1
-            && element_sibling_index(node, true, true) == 1;
+        return element_sibling_index(sheet, node, true, false, 2) == 1
+            && element_sibling_index(sheet, node, true, true, 2) == 1;
     case STYLE_PSEUDO_ONLY_CHILD:
-        return element_sibling_index(node, false, false) == 1
-            && element_sibling_index(node, false, true) == 1;
+        return element_sibling_index(sheet, node, false, false, 2) == 1
+            && element_sibling_index(sheet, node, false, true, 2) == 1;
     case STYLE_PSEUDO_DISABLED:
     case STYLE_PSEUDO_ENABLED: {
         STYLE_SELECTOR_COUNT(sheet, selector_pseudo_state_checks, 1);
@@ -2043,11 +2604,8 @@ static bool simple_pseudo_matches(const Stylesheet *sheet,
         if (style_tag_is_id(node, LXB_TAG_INPUT, "input")) {
             return document_control_checked(node);
         }
-        if (style_tag_is_id(node, LXB_TAG_OPTION, "option")) {
-            return style_element_has_builtin_attr(
-                node, LXB_DOM_ATTR_SELECTED, "selected", 8);
-        }
-        return false;
+        return style_tag_is_id(node, LXB_TAG_OPTION, "option")
+            && option_checked(sheet, node);
     case STYLE_PSEUDO_LINK:
         return (style_tag_is_id(node, LXB_TAG_A, "a")
                 || style_tag_is_id(node, LXB_TAG_AREA, "area"))
@@ -2066,10 +2624,12 @@ static bool simple_pseudo_matches(const Stylesheet *sheet,
                                             STYLE_STATE_ATTR_MODAL);
     case STYLE_PSEUDO_OPEN:
         STYLE_SELECTOR_COUNT(sheet, selector_pseudo_state_checks, 1);
-        return style_element_has_state_attr(sheet, node,
-                                            STYLE_STATE_ATTR_OPEN)
-            || style_element_has_state_attr(
-                   sheet, node, STYLE_STATE_ATTR_POPOVER_OPEN);
+        /* An open popover is :popover-open alone. */
+        return node->ns == LXB_NS_HTML
+            && (node->local_name == LXB_TAG_DETAILS
+                || node->local_name == LXB_TAG_DIALOG)
+            && style_element_has_state_attr(sheet, node,
+                                            STYLE_STATE_ATTR_OPEN);
     case STYLE_PSEUDO_EMPTY:
         for (lxb_dom_node_t *child = node->first_child;
              child != NULL; child = child->next) {
@@ -2082,6 +2642,22 @@ static bool simple_pseudo_matches(const Stylesheet *sheet,
             }
         }
         return true;
+    case STYLE_PSEUDO_USER_VALID:
+    case STYLE_PSEUDO_USER_INVALID:
+        return (document_control_validity(node) & DOCUMENT_CONTROL_TOUCHED) != 0
+            && state_pseudo_matches(sheet, node, kind == STYLE_PSEUDO_USER_VALID
+                                    ? STYLE_PSEUDO_VALID : STYLE_PSEUDO_INVALID);
+    case STYLE_PSEUDO_PLACEHOLDER_SHOWN:
+    case STYLE_PSEUDO_READ_WRITE:
+    case STYLE_PSEUDO_READ_ONLY:
+    case STYLE_PSEUDO_VALID:
+    case STYLE_PSEUDO_INVALID:
+    case STYLE_PSEUDO_IN_RANGE:
+    case STYLE_PSEUDO_OUT_OF_RANGE:
+    case STYLE_PSEUDO_DEFAULT:
+    case STYLE_PSEUDO_INDETERMINATE:
+        STYLE_SELECTOR_COUNT(sheet, selector_pseudo_state_checks, 1);
+        return state_pseudo_matches(sheet, node, kind);
     default:
         return true;
     }
@@ -2095,7 +2671,7 @@ static bool compound_matches_depth(
 {
     STYLE_SELECTOR_COUNT(sheet, selector_compound_calls, 1);
     trim(&text, &length);
-    if (functional_depth >= 8 || length == 0 || node == NULL
+    if (functional_depth >= STYLE_SELECTOR_FUNCTION_DEPTH || length == 0 || node == NULL
         || node->type != LXB_DOM_NODE_TYPE_ELEMENT) return false;
     /* The compiled caller already prepared this exact element. General
        functional selectors prepare it lazily only for tag/ID/class tests;
@@ -2174,12 +2750,13 @@ static bool compound_matches_depth(
             size_t end = ++at;
             while (end < length && name_character(text[end])) end++;
             StylePseudoKind kind = style_pseudo_kind(text + at, end - at);
-            if (kind == STYLE_PSEUDO_UNKNOWN || kind == STYLE_PSEUDO_INTERACTIVE) {
+            if (kind == STYLE_PSEUDO_UNKNOWN || kind == STYLE_PSEUDO_VISITED) {
                 return false;
             }
             if (!simple_pseudo_matches(sheet, node, kind, scope)) return false;
             bool not_pseudo = kind == STYLE_PSEUDO_NOT;
-            bool is_pseudo = kind == STYLE_PSEUDO_IS;
+            bool slot_pseudo = kind == STYLE_PSEUDO_SLOT;
+            bool is_pseudo = kind == STYLE_PSEUDO_IS || slot_pseudo;
             bool has_pseudo = kind == STYLE_PSEUDO_HAS;
             bool nth_child_pseudo = kind == STYLE_PSEUDO_NTH_CHILD;
             bool nth_type_pseudo = kind == STYLE_PSEUDO_NTH_TYPE;
@@ -2189,23 +2766,15 @@ static bool compound_matches_depth(
             bool nth_pseudo = nth_child_pseudo || nth_type_pseudo
                               || nth_last_child_pseudo
                               || nth_last_type_pseudo;
-            if (nth_pseudo
+            bool argument_pseudo = kind == STYLE_PSEUDO_LANG
+                || kind == STYLE_PSEUDO_DIR || kind == STYLE_PSEUDO_PART
+                || kind == STYLE_PSEUDO_STATE;
+            if ((nth_pseudo || argument_pseudo)
                 && (at >= length || text[at] != '(')) return false;
             if (at < length && text[at] == '(') {
-                int depth = 1;
-                size_t close = ++at;
-                if (length - at >= 32) {
-                    const char *end = memchr(text + at, ')', length - at);
-                    if (end == NULL) return false;
-                    if (!memchr(text + at, '(', (size_t) (end - (text + at))))
-                        close = (size_t) (end - text);
-                }
-                while (close < length && depth != 0) {
-                    if (text[close] == '(') depth++;
-                    else if (text[close] == ')') depth--;
-                    if (depth != 0) close++;
-                }
-                if (depth != 0) return false;
+                size_t close = functional_close(sheet, text, length, at);
+                if (close == length) return false;
+                at++;
                 if (nth_pseudo) {
                     bool same_type = nth_type_pseudo || nth_last_type_pseudo;
                     bool from_end = nth_last_child_pseudo
@@ -2238,7 +2807,7 @@ static bool compound_matches_depth(
                         expression_length = of;
                     } else {
                         index = element_sibling_index(
-                            node, same_type, from_end);
+                            sheet, node, same_type, from_end, SIZE_MAX);
                     }
                     if (!nth_expression_matches(
                             index, expression, expression_length)) {
@@ -2250,6 +2819,13 @@ static bool compound_matches_depth(
                 const char *functional_text = text + at;
                 size_t functional_length = close - at;
                 trim(&functional_text, &functional_length);
+                if (argument_pseudo) {
+                    if (!argument_pseudo_matches(node, kind, functional_text,
+                                                 functional_length))
+                        return false;
+                    at = close + 1;
+                    continue;
+                }
                 bool suppress_unresolved_hiding = false;
                 if (not_pseudo && sheet != NULL
                     && sheet->static_custom_element_fallback
@@ -2265,12 +2841,15 @@ static bool compound_matches_depth(
                         && !custom_element_navigation_fallback_is_authoritative(
                                node);
                 }
+                lxb_dom_node_t *tested = slot_pseudo
+                    ? document_flat_parent(node) : node;
+                if (slot_pseudo && tested == node->parent) return false;
                 bool any = suppress_unresolved_hiding || (has_pseudo
                     ? relative_selector_list_matches(
                         sheet, node, functional_text, functional_length,
                         functional_depth + 1u, scope)
                     : selector_list_matches_node(
-                        sheet, node, functional_text, functional_length,
+                        sheet, tested, functional_text, functional_length,
                         functional_depth + 1u, scope));
                 if (not_pseudo && any) return false;
                 if ((is_pseudo || has_pseudo) && !any) return false;
@@ -2306,129 +2885,156 @@ static bool selector_is_scope(const char *text, size_t length)
     return length == 6 && strncasecmp(text, ":scope", 6) == 0;
 }
 
-static bool style_selector_matches_internal(const Stylesheet *sheet,
-                                            lxb_dom_node_t *node,
-                                            const char *text, size_t length,
-                                            size_t prepared_offset,
-                                            bool prepared,
-                                            unsigned functional_depth,
-                                            unsigned relationship_depth,
-                                            const lxb_dom_node_t *scope)
+/* A shadow root is a fragment, so a selector climbs from its tree to the
+   host only with a last compound of :host, alone or as an option of an
+   :is() that is the whole compound. */
+__attribute__((noinline))
+static bool selector_climbs_to_host(const Stylesheet *sheet,
+                                    lxb_dom_node_t *host,
+                                    const char *text, size_t length,
+                                    unsigned functional_depth)
 {
-    if (functional_depth >= 8 || relationship_depth >= 64) return false;
-    trim(&text, &length);
-    if (length == 0) return false;
-    size_t split = length;
+    static const char *const lists[] = {
+        ":is(", ":where(", ":-webkit-any(", ":-moz-any("
+    };
+    size_t split = 0;
     char combinator = 0;
-    if (prepared && prepared_offset != 0 && prepared_offset < length) {
-        size_t left = prepared_offset;
-        while (left != 0
-               && isspace((unsigned char) text[left - 1])) left--;
-        if (left != 0 && (text[left - 1] == '>'
-                          || text[left - 1] == '+'
-                          || text[left - 1] == '~')
-            && !style_selector_escaped(text, left - 1)) {
-            split = left - 1;
-            combinator = text[left - 1];
-        } else {
-            split = left;
-            combinator = ' ';
-        }
-    } else if (!prepared || prepared_offset >= length) {
-        (void) style_selector_last_combinator(
-            text, length, &split, &combinator);
-    }
-    const char *compound = prepared && prepared_offset < length
-        ? text + prepared_offset
-        : (combinator == 0 ? text : text + split + 1);
-    size_t compound_length = prepared && prepared_offset < length
-        ? length - prepared_offset
-        : (combinator == 0 ? length : length - split - 1);
-    trim(&compound, &compound_length);
-    if (!compound_matches_depth(
-            sheet, node, compound, compound_length,
-            functional_depth, scope, NULL, false)) {
+    trim(&text, &length);
+    if (functional_depth >= STYLE_SELECTOR_FUNCTION_DEPTH || length < 5
+        || style_selector_last_combinator(text, length, &split, &combinator))
         return false;
-    }
-    if (combinator == 0) return true;
-    size_t prefix_length = split;
-    while (prefix_length != 0
-           && isspace((unsigned char) text[prefix_length - 1])) prefix_length--;
-    if (combinator == '>') {
-        lxb_dom_node_t *parent = node->parent;
-        while (parent != NULL && parent->type != LXB_DOM_NODE_TYPE_ELEMENT) parent = parent->parent;
-        if (scope != NULL && document_shadow_trees_present()
-            && document_node_is_shadow_carrier(parent))
-            return parent == scope && selector_is_scope(text, prefix_length);
-        if (parent != NULL) {
-            STYLE_SELECTOR_COUNT(sheet, selector_ancestor_visits, 1);
-            if (!style_selector_cooperate_visit(sheet, parent)) return false;
-        }
-        return parent != NULL
-               && style_selector_matches_internal(
-                   sheet, parent, text, prefix_length, 0, false,
-                   functional_depth, relationship_depth + 1u, scope);
-    }
-    if (combinator == '+') {
-        lxb_dom_node_t *sibling = node->prev;
-        while (sibling != NULL
-               && sibling->type != LXB_DOM_NODE_TYPE_ELEMENT) {
-            sibling = sibling->prev;
-        }
-        if (sibling != NULL) {
-            STYLE_SELECTOR_COUNT(sheet, selector_sibling_visits, 1);
-            if (!style_selector_cooperate_visit(sheet, sibling)) return false;
-        }
-        return sibling != NULL
-               && style_selector_matches_internal(
-                   sheet, sibling, text, prefix_length, 0, false,
-                   functional_depth, relationship_depth + 1u, scope);
-    }
-    /* Every candidate in a sibling/ancestor walk tests the same prefix.
-       Locate its rightmost compound once, particularly for long :is()
-       lists. As in the prepared rule path, zero means a single compound. */
-    size_t rightmost = 0, boundary;
-    char relation;
-    if (style_selector_last_combinator(text, prefix_length,
-                                       &boundary, &relation)) {
-        rightmost = boundary + 1;
-        while (rightmost < prefix_length
-               && isspace((unsigned char) text[rightmost])) rightmost++;
-    }
-    if (combinator == '~') {
-        size_t visits = 0;
-        for (lxb_dom_node_t *sibling = node->prev;
-             sibling != NULL && visits < STYLE_RELATIVE_SELECTOR_VISIT_LIMIT;
-             sibling = sibling->prev, visits++) {
-            STYLE_SELECTOR_COUNT(sheet, selector_sibling_visits, 1);
-            if (!style_selector_cooperate_visit(sheet, sibling)) return false;
-            if (sibling->type == LXB_DOM_NODE_TYPE_ELEMENT
-                && style_selector_matches_internal(
-                    sheet, sibling, text, prefix_length, rightmost, true,
-                    functional_depth, relationship_depth + 1u, scope)) {
+    if (strncasecmp(text, ":host", 5) == 0)
+        return compound_matches_depth(sheet, host, text, length,
+                                      functional_depth, NULL, NULL, false);
+    for (size_t i = 0; i < sizeof(lists) / sizeof(lists[0]); i++) {
+        size_t open = strlen(lists[i]);
+        if (length <= open || strncasecmp(text, lists[i], open) != 0
+            || style_selector_list_option_end(text, length, 0) != length
+            || text[length - 1] != ')') continue;
+        size_t cursor = 0, start = 0, end = 0;
+        while (style_next_top_level(text + open, length - open - 1u, ',',
+                                    &cursor, &start, &end))
+            if (selector_climbs_to_host(sheet, host, text + open + start,
+                                        end - start, functional_depth + 1u))
                 return true;
-            }
-        }
-        return false;
-    }
-    unsigned ancestor_depth = 0;
-    for (lxb_dom_node_t *parent = node->parent;
-         parent != NULL
-             && ancestor_depth < STYLE_RELATIVE_SELECTOR_DEPTH_LIMIT;
-         parent = parent->parent, ancestor_depth++) {
-        /* A shadow carrier is a fragment in DOM queries, not an ordinary
-           ancestor through which a selector can reach the host. */
-        if (scope != NULL && document_shadow_trees_present()
-            && document_node_is_shadow_carrier(parent))
-            return parent == scope && selector_is_scope(text, prefix_length);
-        STYLE_SELECTOR_COUNT(sheet, selector_ancestor_visits, 1);
-        if (!style_selector_cooperate_visit(sheet, parent)) return false;
-        if (parent->type == LXB_DOM_NODE_TYPE_ELEMENT
-            && style_selector_matches_internal(
-                sheet, parent, text, prefix_length, rightmost, true,
-                functional_depth, relationship_depth + 1u, scope)) return true;
     }
     return false;
+}
+
+/* What a query inside a shadow tree may still ask of its host: a lone
+   :host, or :host(X). */
+__attribute__((noinline))
+static bool selector_matches_own_host(const Stylesheet *sheet,
+                                      lxb_dom_node_t *host,
+                                      const char *text, size_t length,
+                                      unsigned functional_depth)
+{
+    trim(&text, &length);
+    if (host == NULL || length < 5 || strncasecmp(text, ":host", 5) != 0)
+        return false;
+    if (length == 5) return true;
+    return text[5] == '('
+        && style_selector_list_option_end(text, length, 0) == length
+        && text[length - 1] == ')'
+        && selector_list_matches_node(sheet, host, text + 6, length - 7,
+                                      functional_depth + 1u, NULL);
+}
+
+/* Matches a complex selector from its rightmost compound (at `rightmost`,
+   or SIZE_MAX to find it). With `anchor`, the selector is a :has() argument
+   relative to that element.
+
+   When a compound fails, only the latest ` ` and the latest `~` can still
+   help: an earlier one would look at a subset of the same elements. The
+   sibling choices end where the match has moved up, since all of them share
+   their ancestors. So two saved places are enough, no element is tried
+   twice for one compound, and the stack does not grow with the selector. */
+static bool style_selector_matches_internal(
+    const Stylesheet *sheet, lxb_dom_node_t *node,
+    const char *text, size_t length, size_t rightmost,
+    unsigned functional_depth, const lxb_dom_node_t *scope,
+    const lxb_dom_node_t *anchor)
+{
+    if (functional_depth >= STYLE_SELECTOR_FUNCTION_DEPTH) return false;
+    size_t lead = 0;
+    while (lead < length && isspace((unsigned char) text[lead])) lead++;
+    if (lead == length) return false;
+    text += lead;
+    length -= lead;
+    SelectorStep step, above = {0}, beside = {0};
+    char combinator = 0;
+    lxb_dom_node_t *above_node = NULL, *beside_node = NULL;
+    selector_step(text, length, rightmost == SIZE_MAX || rightmost < lead
+                      ? SIZE_MAX : rightmost - lead, &step);
+    for (;;) {
+        if (step.length == 0 ? node == anchor
+                : compound_matches_depth(
+                      sheet, node, text + step.at, step.length,
+                      functional_depth, scope, NULL, anchor != NULL)) {
+            combinator = step.combinator;
+            /* The rest is about the part's host. */
+            if (combinator == ' ' && text[step.at] == ':'
+                && step.length > 10u
+                && memcmp(text + step.at, ":-tf-part(", 10) == 0) return true;
+            if (combinator == 0) {
+                if (anchor == NULL || step.length == 0) return true;
+                combinator = ' ';
+            }
+            selector_step(text, step.prefix, SIZE_MAX, &step);
+            if (combinator == '+') {
+                node = selector_sibling(node, false);
+            } else if (combinator == '~') {
+                beside = step;
+                beside_node = node;
+                node = NULL;
+            } else {
+                beside_node = NULL;
+                if (combinator == ' ') {
+                    above = step;
+                    above_node = node;
+                }
+                goto up;
+            }
+        } else {
+            node = NULL;
+        }
+        if (node == NULL && beside_node != NULL) {
+            step = beside;
+            node = beside_node = selector_sibling(beside_node, false);
+        }
+        if (node != NULL) {
+            STYLE_SELECTOR_COUNT(sheet, selector_sibling_visits, 1);
+            if (!style_selector_cooperate_visit(sheet, node)) return false;
+            continue;
+        }
+        if (above_node == NULL) return false;
+        step = above;
+        node = above_node;
+        combinator = ' ';
+up:
+        do node = node->parent;
+        while (node != NULL && node->type != LXB_DOM_NODE_TYPE_ELEMENT);
+        /* Above the anchor there is nothing it could be related to. */
+        if (node == NULL || (node == anchor && step.length != 0)) return false;
+        if (combinator == ' ') above_node = node;
+        if (document_shadow_trees_present()
+            && document_node_is_shadow_carrier(node)) {
+            /* A shadow root is a fragment, not an ordinary ancestor through
+               which a selector can reach the host. */
+            if (scope != NULL)
+                return (node == scope
+                        && selector_is_scope(text, step.at + step.length))
+                    || selector_matches_own_host(sheet, node->parent, text,
+                                                 step.at + step.length,
+                                                 functional_depth);
+            return anchor == NULL
+                && selector_climbs_to_host(sheet, node->parent, text,
+                                           step.at + step.length,
+                                           functional_depth);
+        }
+        STYLE_SELECTOR_COUNT(sheet, selector_ancestor_visits, 1);
+        if (!style_selector_cooperate_visit(sheet, node)) return false;
+    }
 }
 
 bool style_selector_matches_profiled(const Stylesheet *sheet,
@@ -2439,7 +3045,7 @@ bool style_selector_matches_profiled(const Stylesheet *sheet,
     TILEFINCH_WORK_ADD(selector_matches, 1);
     STYLE_SELECTOR_COUNT(sheet, selector_match_characters, length);
     bool matched = style_selector_matches_internal(
-        sheet, node, text, length, 0, false, 0, 0, NULL);
+        sheet, node, text, length, SIZE_MAX, 0, NULL, NULL);
     if (matched) {
         STYLE_SELECTOR_COUNT(sheet, selector_match_successes, 1);
         TILEFINCH_WORK_ADD(selector_match_successes, 1);
@@ -2456,8 +3062,7 @@ bool style_selector_matches_prepared(const Stylesheet *sheet,
     TILEFINCH_WORK_ADD(selector_matches, 1);
     STYLE_SELECTOR_COUNT(sheet, selector_match_characters, length);
     bool matched = style_selector_matches_internal(
-        sheet, node, text, length, rightmost_compound_offset, true, 0, 0,
-        NULL);
+        sheet, node, text, length, rightmost_compound_offset, 0, NULL, NULL);
     if (matched) {
         STYLE_SELECTOR_COUNT(sheet, selector_match_successes, 1);
         TILEFINCH_WORK_ADD(selector_match_successes, 1);
@@ -2465,7 +3070,19 @@ bool style_selector_matches_prepared(const Stylesheet *sheet,
     return matched;
 }
 
-static bool style_selector_program_matches_at(
+/* A failure also says how far it reaches, so that an outer ` ` or `~` step
+   does not repeat a search that has already run out of candidates. */
+typedef enum {
+    /* This element does not match; another may. */
+    STYLE_SELECTOR_FAILS,
+    STYLE_SELECTOR_MATCHES,
+    /* No earlier sibling of it can match either. */
+    STYLE_SELECTOR_FAILS_BESIDE,
+    /* Nor can any earlier sibling or ancestor. */
+    STYLE_SELECTOR_FAILS_ABOVE
+} StyleSelectorOutcome;
+
+static StyleSelectorOutcome style_selector_program_matches_at(
     const Stylesheet *sheet, const StyleRule *rule, lxb_dom_node_t *node,
     size_t instruction, unsigned depth,
     const StyleMatchSubject *known_subject);
@@ -2537,15 +3154,38 @@ static bool style_class_token_has_prefix(
     return false;
 }
 
-static bool style_selector_program_matches_uncached(
+/* selector_climbs_to_host for the compiled compound at `instruction`. */
+static bool style_program_climbs_to_host(const Stylesheet *sheet,
+                                         const StyleRule *rule,
+                                         lxb_dom_node_t *host,
+                                         size_t instruction, unsigned depth)
+{
+    const StyleSelectorInstruction *op =
+        &sheet->selector_program[instruction];
+    bool compound = style_instruction_opcode(op) == STYLE_SELECTOR_COMPOUND;
+    if (host == NULL) return false;
+    if (compound
+        ? strncasecmp(rule->selector + op->text_offset, ":host", 5) == 0
+        : op->opcode == STYLE_SELECTOR_PSEUDO
+            && op->text_offset == STYLE_PSEUDO_HOST)
+        return style_selector_program_matches_at(
+                   sheet, rule, host, instruction, depth, NULL)
+            == STYLE_SELECTOR_MATCHES;
+    return compound && op[1].opcode == STYLE_SELECTOR_END
+        && selector_climbs_to_host(sheet, host,
+                                   rule->selector + op->text_offset,
+                                   style_instruction_length(op), 0);
+}
+
+static StyleSelectorOutcome style_selector_program_matches_uncached(
     const Stylesheet *sheet, const StyleRule *rule, lxb_dom_node_t *node,
     size_t instruction, unsigned depth,
     const StyleMatchSubject *known_subject)
 {
     if (sheet == NULL || rule == NULL || node == NULL
         || node->type != LXB_DOM_NODE_TYPE_ELEMENT
-        || depth > STYLE_SELECTOR_PROGRAM_DEPTH_LIMIT) return false;
-    if (sheet->selector_cooperate_cancelled) return false;
+        || depth > STYLE_SELECTOR_PROGRAM_DEPTH_LIMIT) return STYLE_SELECTOR_FAILS;
+    if (sheet->selector_cooperate_cancelled) return STYLE_SELECTOR_FAILS;
     STYLE_SELECTOR_COUNT(sheet, selector_compound_calls, 1);
     StyleMatchSubject local_subject = {0};
     const StyleMatchSubject *subject = known_subject;
@@ -2557,13 +3197,14 @@ static bool style_selector_program_matches_uncached(
     }
     const char *attribute_value = "";
     size_t attribute_value_length = 0;
-    bool attribute_loaded = false;
+    const char *attribute_name = NULL;
+    size_t attribute_name_length = 0;
     while (instruction < sheet->selector_program_instruction_count) {
         const StyleSelectorInstruction *op =
             &sheet->selector_program[instruction++];
         if (op->opcode == STYLE_SELECTOR_TAG_ID) {
             STYLE_SELECTOR_COUNT(sheet, selector_tag_id_checks, 1);
-            if (subject->tag_id != (uintptr_t) op->text_offset) return false;
+            if (subject->tag_id != (uintptr_t) op->text_offset) return STYLE_SELECTOR_FAILS;
             continue;
         }
         /* Pseudo instructions hold an enum, not a selector byte offset.
@@ -2572,35 +3213,35 @@ static bool style_selector_program_matches_uncached(
             STYLE_SELECTOR_COUNT(sheet, selector_pseudo_checks, 1);
             StylePseudoKind kind = (StylePseudoKind) op->text_offset;
             if (kind == STYLE_PSEUDO_UNKNOWN
-                || kind == STYLE_PSEUDO_INTERACTIVE
-                || !simple_pseudo_matches(sheet, node, kind, NULL)) return false;
+                || kind == STYLE_PSEUDO_VISITED
+                || !simple_pseudo_matches(sheet, node, kind, NULL)) return STYLE_SELECTOR_FAILS;
             continue;
         }
         const char *wanted = rule->selector + op->text_offset;
         size_t wanted_length = op->text_length;
         if (op->opcode == STYLE_SELECTOR_TAG) {
             if (!style_subject_tag_matches(subject, wanted, wanted_length)) {
-                return false;
+                return STYLE_SELECTOR_FAILS;
             }
             continue;
         }
         if (op->opcode == STYLE_SELECTOR_CLASS) {
             if (!style_subject_has_class(
-                    sheet, subject, wanted, wanted_length)) return false;
+                    sheet, subject, wanted, wanted_length)) return STYLE_SELECTOR_FAILS;
             continue;
         }
         if (op->opcode == STYLE_SELECTOR_ID) {
             if (subject->id == NULL
                 || subject->id_length != wanted_length
                 || memcmp(subject->id, wanted, wanted_length) != 0) {
-                return false;
+                return STYLE_SELECTOR_FAILS;
             }
             continue;
         }
         if (op->opcode == STYLE_SELECTOR_ATTRIBUTE_PRESENT) {
             if (!style_element_has_attribute(
                     node, (const lxb_char_t *) wanted, wanted_length))
-                return false;
+                return STYLE_SELECTOR_FAILS;
             continue;
         }
         if (op->opcode == STYLE_SELECTOR_ATTRIBUTE_NAME) {
@@ -2608,7 +3249,7 @@ static bool style_selector_program_matches_uncached(
             if (wanted_length >= sizeof(name)
                 || !style_element_has_attribute(
                        node, (const lxb_char_t *) wanted, wanted_length)) {
-                return false;
+                return STYLE_SELECTOR_FAILS;
             }
             memcpy(name, wanted, wanted_length);
             name[wanted_length] = '\0';
@@ -2616,34 +3257,42 @@ static bool style_selector_program_matches_uncached(
             attribute_value = style_element_attribute(
                 node, name, &attribute_value_length);
             if (attribute_value == NULL) attribute_value = "";
-            attribute_loaded = true;
+            attribute_name = wanted;
+            attribute_name_length = wanted_length;
             continue;
         }
         if (op->opcode >= STYLE_SELECTOR_ATTRIBUTE_EXACT
             && op->opcode <= STYLE_SELECTOR_ATTRIBUTE_DASH) {
-            if (!attribute_loaded
-                || !attribute_value_matches(
-                       (AttributeOperator) (op->opcode
-                                            - STYLE_SELECTOR_ATTRIBUTE_EXACT),
-                       attribute_value, attribute_value_length,
-                       wanted, wanted_length, false)) return false;
+            AttributeOperator operator = (AttributeOperator) (
+                op->opcode - STYLE_SELECTOR_ATTRIBUTE_EXACT);
+            if (attribute_name == NULL
+                || (!attribute_value_matches(
+                        operator, attribute_value, attribute_value_length,
+                        wanted, wanted_length, false)
+                    && (!attribute_value_matches(
+                            operator, attribute_value, attribute_value_length,
+                            wanted, wanted_length, true)
+                        || node->ns != LXB_NS_HTML
+                        || !style_attribute_value_caseless(
+                               attribute_name, attribute_name_length))))
+                return STYLE_SELECTOR_FAILS;
             continue;
         }
         if (style_instruction_opcode(op) == STYLE_SELECTOR_COMPOUND) {
             if (!compound_matches_depth(
                     sheet, node, wanted, style_instruction_length(op),
                     0, NULL, subject, false)) {
-                return false;
+                return STYLE_SELECTOR_FAILS;
             }
             continue;
         }
-        if (op->opcode == STYLE_SELECTOR_END) return true;
+        if (op->opcode == STYLE_SELECTOR_END) return STYLE_SELECTOR_MATCHES;
         /* Keep this uncommon opcode after the hot tag/class/id/attribute
            and END cases rather than in their predicate chain. */
         if (op->opcode == STYLE_SELECTOR_CLASS_TOKEN_PREFIX) {
             if (!style_class_token_has_prefix(
                     subject->classes, subject->classes_length,
-                    wanted, wanted_length)) return false;
+                    wanted, wanted_length)) return STYLE_SELECTOR_FAILS;
             continue;
         }
         if (op->opcode == STYLE_SELECTOR_PARENT) {
@@ -2652,14 +3301,24 @@ static bool style_selector_program_matches_uncached(
                    && parent->type != LXB_DOM_NODE_TYPE_ELEMENT) {
                 parent = parent->parent;
             }
+            if (parent != NULL && document_shadow_trees_present()
+                && document_node_is_shadow_carrier(parent)) {
+                return style_program_climbs_to_host(
+                           sheet, rule, parent->parent, instruction, depth + 1u)
+                    ? STYLE_SELECTOR_MATCHES : STYLE_SELECTOR_FAILS_ABOVE;
+            }
             if (parent != NULL) {
                 STYLE_SELECTOR_COUNT(sheet, selector_ancestor_visits, 1);
                 if (!style_selector_cooperate_visit(sheet, parent)) {
-                    return false;
+                    return STYLE_SELECTOR_FAILS;
                 }
             }
-            return parent != NULL && style_selector_program_matches_at(
+            if (parent == NULL) return STYLE_SELECTOR_FAILS_ABOVE;
+            StyleSelectorOutcome outcome = style_selector_program_matches_at(
                 sheet, rule, parent, instruction, depth + 1u, NULL);
+            /* The parent's siblings are not this element's. */
+            return outcome == STYLE_SELECTOR_FAILS_BESIDE
+                ? STYLE_SELECTOR_FAILS : outcome;
         }
         if (op->opcode == STYLE_SELECTOR_ADJACENT) {
             lxb_dom_node_t *sibling = node->prev;
@@ -2670,10 +3329,11 @@ static bool style_selector_program_matches_uncached(
             if (sibling != NULL) {
                 STYLE_SELECTOR_COUNT(sheet, selector_sibling_visits, 1);
                 if (!style_selector_cooperate_visit(sheet, sibling)) {
-                    return false;
+                    return STYLE_SELECTOR_FAILS;
                 }
             }
-            return sibling != NULL && style_selector_program_matches_at(
+            if (sibling == NULL) return STYLE_SELECTOR_FAILS_BESIDE;
+            return style_selector_program_matches_at(
                 sheet, rule, sibling, instruction, depth + 1u, NULL);
         }
         if (op->opcode == STYLE_SELECTOR_GENERAL_SIBLING) {
@@ -2683,32 +3343,30 @@ static bool style_selector_program_matches_uncached(
             /* Read the summary now: matching a sibling below may reuse
                this slot. */
             const lxb_dom_node_t *frontier = NULL;
-            bool frontier_matched = false;
+            StyleSelectorOutcome frontier_outcome = STYLE_SELECTOR_FAILS_BESIDE;
             if (run != NULL && node->parent != NULL
                 && run->parent == node->parent
                 && run->rule_index == rule_index
                 && run->instruction == instruction && run->depth == depth) {
                 frontier = run->frontier;
-                frontier_matched = run->matched;
+                frontier_outcome = (StyleSelectorOutcome) run->outcome;
             }
-            bool matched = false;
+            StyleSelectorOutcome outcome = STYLE_SELECTOR_FAILS_BESIDE;
             for (lxb_dom_node_t *sibling = node->prev; sibling != NULL;
                  sibling = sibling->prev) {
                 if (sibling == frontier) {
-                    matched = frontier_matched;
+                    outcome = frontier_outcome;
                     break;
                 }
                 STYLE_SELECTOR_COUNT(sheet, selector_sibling_visits, 1);
                 if (!style_selector_cooperate_visit(sheet, sibling)) {
-                    return false;
+                    return STYLE_SELECTOR_FAILS;
                 }
-                if (sibling->type == LXB_DOM_NODE_TYPE_ELEMENT
-                    && style_selector_program_matches_at(
-                        sheet, rule, sibling, instruction, depth + 1u,
-                        NULL)) {
-                    matched = true;
-                    break;
-                }
+                if (sibling->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
+                outcome = style_selector_program_matches_at(
+                    sheet, rule, sibling, instruction, depth + 1u, NULL);
+                if (outcome != STYLE_SELECTOR_FAILS) break;
+                outcome = STYLE_SELECTOR_FAILS_BESIDE;
             }
             if (run != NULL && node->parent != NULL && node->prev != NULL
                 && !sheet->selector_cooperate_cancelled
@@ -2717,33 +3375,45 @@ static bool style_selector_program_matches_uncached(
                     .parent = node->parent, .frontier = node->prev,
                     .rule_index = rule_index,
                     .instruction = (uint16_t) instruction,
-                    .depth = (uint8_t) depth, .matched = matched
+                    .depth = (uint8_t) depth, .outcome = (uint8_t) outcome
                 };
             }
-            return matched;
+            return outcome;
         }
         if (op->opcode == STYLE_SELECTOR_ANCESTOR) {
+            /* The rest is about the part's host. */
+            if (depth == 0 && sheet->scopes.part_rules
+                && style_selector_is_part(rule->selector,
+                                          rule->selector_length))
+                return STYLE_SELECTOR_MATCHES;
+            bool shadow = document_shadow_trees_present();
             for (lxb_dom_node_t *parent = node->parent; parent != NULL;
                  parent = parent->parent) {
+                if (shadow && document_node_is_shadow_carrier(parent)) {
+                    return style_program_climbs_to_host(
+                               sheet, rule, parent->parent, instruction,
+                               depth + 1u)
+                        ? STYLE_SELECTOR_MATCHES : STYLE_SELECTOR_FAILS_ABOVE;
+                }
                 STYLE_SELECTOR_COUNT(sheet, selector_ancestor_visits, 1);
                 if (!style_selector_cooperate_visit(sheet, parent)) {
-                    return false;
+                    return STYLE_SELECTOR_FAILS;
                 }
-                if (parent->type == LXB_DOM_NODE_TYPE_ELEMENT
-                    && style_selector_program_matches_at(
-                        sheet, rule, parent, instruction, depth + 1u,
-                        NULL)) {
-                    return true;
-                }
+                if (parent->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
+                StyleSelectorOutcome outcome =
+                    style_selector_program_matches_at(
+                        sheet, rule, parent, instruction, depth + 1u, NULL);
+                if (outcome == STYLE_SELECTOR_MATCHES
+                    || outcome == STYLE_SELECTOR_FAILS_ABOVE) return outcome;
             }
-            return false;
+            return STYLE_SELECTOR_FAILS_ABOVE;
         }
-        return false;
+        return STYLE_SELECTOR_FAILS;
     }
-    return false;
+    return STYLE_SELECTOR_FAILS;
 }
 
-static bool style_selector_program_matches_at(
+static StyleSelectorOutcome style_selector_program_matches_at(
     const Stylesheet *sheet, const StyleRule *rule, lxb_dom_node_t *node,
     size_t instruction, unsigned depth,
     const StyleMatchSubject *known_subject)
@@ -2751,7 +3421,7 @@ static bool style_selector_program_matches_at(
     if (sheet == NULL || rule == NULL || node == NULL
         || node->type != LXB_DOM_NODE_TYPE_ELEMENT
         || depth > STYLE_SELECTOR_PROGRAM_DEPTH_LIMIT
-        || sheet->selector_cooperate_cancelled) return false;
+        || sheet->selector_cooperate_cancelled) return STYLE_SELECTOR_FAILS;
     StyleAncestorBloomCache *cache = sheet->resolve_scratch == NULL
         ? NULL : sheet->resolve_scratch->ancestor_bloom_cache;
     /* Compiled instructions are bounded by the uint16 offset format. Keep
@@ -2766,18 +3436,18 @@ static bool style_selector_program_matches_at(
         && cache->results[slot].rule_index == rule_index
         && cache->results[slot].instruction == instruction
         && cache->results[slot].depth == depth) {
-        return cache->results[slot].matched;
+        return (StyleSelectorOutcome) cache->results[slot].matched;
     }
-    bool matched = style_selector_program_matches_uncached(
+    StyleSelectorOutcome outcome = style_selector_program_matches_uncached(
         sheet, rule, node, instruction, depth, known_subject);
     if (cache != NULL && !sheet->selector_cooperate_cancelled) {
         cache->results[slot].node = node;
         cache->results[slot].rule_index = rule_index;
         cache->results[slot].instruction = (uint16_t) instruction;
         cache->results[slot].depth = (uint8_t) depth;
-        cache->results[slot].matched = matched;
+        cache->results[slot].matched = (uint8_t) outcome;
     }
-    return matched;
+    return outcome;
 }
 
 bool style_rule_selector_matches_subject(
@@ -2800,7 +3470,8 @@ bool style_rule_selector_matches_subject(
             STYLE_SELECTOR_COUNT(sheet, selector_match_calls, 1);
             TILEFINCH_WORK_ADD(selector_matches, 1);
             bool matched = style_selector_program_matches_at(
-                sheet, rule, node, instruction, 0, subject);
+                sheet, rule, node, instruction, 0, subject)
+                    == STYLE_SELECTOR_MATCHES;
             if (matched) {
                 STYLE_SELECTOR_COUNT(sheet, selector_match_successes, 1);
                 TILEFINCH_WORK_ADD(selector_match_successes, 1);
@@ -2811,9 +3482,11 @@ bool style_rule_selector_matches_subject(
         }
     }
     STYLE_SELECTOR_COUNT(sheet, selector_fallback_rule_calls, 1);
+    bool language = false;
+    if (lone_language_rule(rule, node, subject, &language)) return language;
     return style_selector_matches_prepared(
         sheet, node, rule->selector, rule->selector_length,
-        style_rule_rightmost_compound(rule));
+        rule->rightmost_compound_offset);
 }
 
 bool style_rule_selector_matches(const Stylesheet *sheet,
@@ -2835,7 +3508,7 @@ bool style_selector_matches_scoped(lxb_dom_node_t *node, const char *text,
                                    const lxb_dom_node_t *scope)
 {
     return style_selector_matches_internal(
-        NULL, node, text, length, 0, false, 0, 0, scope);
+        NULL, node, text, length, SIZE_MAX, 0, scope, NULL);
 }
 
 bool style_query_selector_list_matches(const StyleQuerySelectorList *list,
@@ -2894,13 +3567,9 @@ bool style_query_selector_list_matches(const StyleQuerySelectorList *list,
             }
             if (!carries) return false;
         }
-        return item->rightmost != SIZE_MAX
-            ? style_selector_matches_internal(
-                  NULL, node, item->text, item->length, item->rightmost,
-                  true, 0, 0, scope)
-            : style_selector_matches_internal(
-                  NULL, node, item->text, item->length, 0, false, 0, 0,
-                  scope);
+        return style_selector_matches_internal(
+            NULL, node, item->text, item->length, item->rightmost, 0, scope,
+            NULL);
     }
     StyleMatchSubject subject;
     bool subject_ready = false;
@@ -2945,14 +3614,9 @@ bool style_query_selector_list_matches(const StyleQuerySelectorList *list,
             }
             if (!carries) continue;
         }
-        bool matched = item->rightmost != SIZE_MAX
-            ? style_selector_matches_internal(
-                  NULL, node, item->text, item->length, item->rightmost,
-                  true, 0, 0, scope)
-            : style_selector_matches_internal(
-                  NULL, node, item->text, item->length, 0, false, 0, 0,
-                  scope);
-        if (matched) return true;
+        if (style_selector_matches_internal(
+                NULL, node, item->text, item->length, item->rightmost, 0,
+                scope, NULL)) return true;
     }
     return false;
 }

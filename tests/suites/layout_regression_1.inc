@@ -27,7 +27,7 @@
     CHECK(test_has_attribute_dependency_classification(&budget) == 0);
     CHECK(test_level_four_selector_matching(&budget) == 0);
     CHECK(test_prepared_query_selectors_match_direct(&budget) == 0);
-    CHECK(test_selector_walk_bounds(&budget) == 0);
+    CHECK(test_deep_selectors_match(&budget) == 0);
     CHECK(test_relative_walk_scope(&budget) == 0);
     CHECK(test_has_unrelated_scoped_reuse_converges(&budget) == 0);
     CHECK(test_deep_layout_case(&budget, DEEP_LAYOUT_BLOCK, 16, true));
@@ -83,6 +83,18 @@
     puts("test: Unicode line opportunities and bounded RTL flow");
     CHECK(test_international_line_flow(&budget) == 0);
     CHECK(test_bidi_long_document(&budget) == 0);
+    CHECK(test_bidi_source_white_space(&budget) == 0);
+    CHECK(test_preserved_white_space_widths(&budget) == 0);
+    CHECK(test_flow_boxes(&budget) == 0);
+    CHECK(test_overflowing_lines(&budget) == 0);
+    CHECK(test_line_clamp_across_blocks(&budget) == 0);
+    CHECK(test_inline_boxes_follow_their_text(&budget) == 0);
+    CHECK(test_words_across_elements(&budget) == 0);
+    CHECK(test_lines_beside_generated_and_shadows(&budget) == 0);
+    CHECK(test_layout_containment_keeps_margins(&budget) == 0);
+    CHECK(test_plaintext_line_sides(&budget) == 0);
+    CHECK(test_trailing_letter_spacing(&budget) == 0);
+    CHECK(test_line_height_inheritance(&budget) == 0);
     CHECK(test_bidi_direction_change_values(&budget) == 0);
     CHECK(test_control_text_visual_order(&budget) == 0);
     CHECK(test_bidi_glyphs_follow_subtree_translation(&budget) == 0);
@@ -223,6 +235,7 @@
     puts("test: generated content counters and list markers");
     CHECK(test_generated_content_counters_and_markers(&budget) == 0);
     CHECK(test_generated_counter_analysis_is_shared(&budget) == 0);
+    CHECK(test_counter_scopes_and_styles(&budget) == 0);
     CHECK(test_generated_counter_resource_reuse(&budget) == 0);
     CHECK(test_generated_counter_measurements_follow_class(&budget) == 0);
     CHECK(test_generated_counter_measurements_other_shapes(&budget) == 0);
@@ -303,7 +316,7 @@
     CHECK(test_linear_gradient_raster(&budget) == 0);
     CHECK(test_background_layers_paint_front_to_back(&budget) == 0);
     puts("test: hostile object-position remains inside decoded pixels");
-    CHECK(test_cover_object_position_stays_in_source(&budget) == 0);
+    CHECK(test_cover_object_position_leaves_box(&budget) == 0);
     CHECK(test_rounded_image_radius_fits_tiled_spans(&budget) == 0);
     puts("test: visual clones preserve packed image positions");
     CHECK(test_visual_clone_preserves_object_position(&budget) == 0);
@@ -333,8 +346,22 @@
     CHECK(test_filter_lists_apply_amounts(&budget) == 0);
     CHECK(test_many_paint_records(&budget) == 0);
     CHECK(test_gradient_geometry(&budget) == 0);
+    CHECK(test_effect_stand_ins(&budget) == 0);
     CHECK(test_turned_and_clipped_paint(&budget) == 0);
+    CHECK(test_tiled_gradient_text(&budget) == 0);
     CHECK(test_rotated_boxes(&budget) == 0);
+    CHECK(test_mix_blend_modes(&budget) == 0);
+    CHECK(test_color_functions(&budget) == 0);
+    CHECK(test_background_clip_text(&budget) == 0);
+    CHECK(test_paint_lists(&budget) == 0);
+    CHECK(test_canvas_background(&budget) == 0);
+    CHECK(test_clip_path_shapes(&budget) == 0);
+    CHECK(test_whole_transforms(&budget) == 0);
+    CHECK(test_border_lines(&budget) == 0);
+    CHECK(test_gradient_masks(&budget) == 0);
+    CHECK(test_float_over_block(&budget) == 0);
+    CHECK(test_picture_stays_in_its_box(&budget) == 0);
+    CHECK(test_paint_details(&budget) == 0);
     CHECK(test_rounded_border_sides(&budget) == 0);
     CHECK(test_broken_border_sides(&budget) == 0);
     CHECK(test_inherited_border_colors(&budget) == 0);
@@ -643,7 +670,7 @@
     ComputedStyle cards_style = style_for_node(&mobile_sheet, cards, NULL);
     CHECK(cards_style.display == DISPLAY_FLEX);
     CHECK(cards_style.gap == 12 && cards_style.color == 0x123456
-          && cards_style.word_spacing == 1);
+          && cards_style.word_spacing == 64);
     CHECK(cards_style.align_items == ALIGN_CENTER
           && cards_style.justify_content == JUSTIFY_CENTER
           && cards_style.min_height == 50);
@@ -778,7 +805,8 @@
     CHECK(centered_style.text_align == TEXT_ALIGN_CENTER
           && nowrap_style.white_space_mode == WHITE_SPACE_NOWRAP
           && grid_style.display == DISPLAY_GRID
-          && computed_style_grid_column_count(&grid_style) == 2
+          && stylesheet_grid_track_count(
+                 &mobile_sheet, &grid_style, false) == 2
           && grid_style.gap == 10
           && grid_style.row_gap == 6 && grid_style.has_background
           && grid_style.background == 0x112244

@@ -3,8 +3,8 @@
 #include <limits.h>
 #include <string.h>
 
-_Static_assert(sizeof(PageFindMatch) * PAGE_FIND_MATCH_LIMIT <= 8u * 1024u,
-               "page-find retained table must stay below 8 KiB");
+_Static_assert(sizeof(PageFindMatch) * PAGE_FIND_MATCH_LIMIT <= 7u * 1024u,
+               "page-find retained table must fit in 7 KiB");
 
 static unsigned char find_fold(unsigned char value)
 {
@@ -71,6 +71,7 @@ static void find_match_vertical_bounds(const LayoutDocument *layout,
     match->top = INT_MAX;
     match->bottom = INT_MIN;
     match->fixed = false;
+    match->first_px = match->last_px = 0;
     if (layout == NULL || match->start.command_index >= layout->count
         || match->end.command_index >= layout->count
         || match->end.command_index < match->start.command_index
@@ -306,6 +307,24 @@ static void find_command_range(const PageFindMatch *match,
     if (*end < *start) *end = *start;
 }
 
+static int find_edge(const LayoutDocument *layout, const DrawCommand *cmd,
+                     PageFindMatch *match, size_t bytes, bool first)
+{
+    unsigned cached = first ? match->first_px : match->last_px;
+    if (cached) return (int)cached - 1;
+    /* Bound the measurement work for long unbroken strings with many
+       overlapping matches. Keep both ends on the same coordinate scale. */
+    if (cmd->text_length > LAYOUT_TEXT_TRANSFORM_LIMIT)
+        return (int)((int64_t)cmd->width * (int64_t)bytes / cmd->text_length);
+    bool exact;
+    int edge = layout_text_prefix_width(layout, cmd, bytes, false, &exact);
+    if (exact && edge < 32767) {
+        if (first) match->first_px = (unsigned)edge + 1;
+        else match->last_px = (unsigned)edge + 1;
+    }
+    return edge;
+}
+
 size_t page_find_match_rects(const PageFindIndex *index,
                              const LayoutDocument *layout,
                              size_t match_index, PageFindRect *rects,
@@ -314,7 +333,7 @@ size_t page_find_match_rects(const PageFindIndex *index,
     if (index == NULL || layout == NULL || rects == NULL || capacity == 0
         || match_index >= index->match_count) return 0;
     if (capacity > PAGE_FIND_RECT_LIMIT) capacity = PAGE_FIND_RECT_LIMIT;
-    const PageFindMatch *match = &index->matches[match_index];
+    PageFindMatch *match = &index->matches[match_index];
     if (match->start.command_index >= layout->count
         || match->end.command_index >= layout->count
         || match->end.command_index < match->start.command_index
@@ -380,22 +399,16 @@ size_t page_find_match_rects(const PageFindIndex *index,
             continue;
         }
         int width = command->width > 0 ? command->width : 1;
-        int64_t first = (int64_t) width * (int64_t) start
-                        / (int64_t) command->text_length;
-        int64_t last = (int64_t) width * (int64_t) end
-                       / (int64_t) command->text_length;
-        int left = draw_command_text_rtl(command)
-            ? command->x + width - (int) last
-            : command->x + (int) first;
-        int right = draw_command_text_rtl(command)
-            ? command->x + width - (int) first
-            : command->x + (int) last;
-        if (right <= left) right = left + 1;
+        int first = start ? find_edge(layout, command, match, start, true) : 0;
+        int last = end < command->text_length
+            ? find_edge(layout, command, match, end, false) : width;
+        int left = command->x
+            + (draw_command_text_rtl(command) ? width - last : first);
         PageFindRect rect = {
             .command_index = (uint32_t)at,
             .x = left,
             .y = command->y,
-            .width = right - left,
+            .width = last > first ? last - first : 1,
             .height = command->height > 0 ? command->height : 1,
             .fixed = layout->command_flags != NULL
                 && (layout->command_flags[at] & LAYOUT_COMMAND_FIXED) != 0

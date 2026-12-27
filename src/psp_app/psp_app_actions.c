@@ -1914,14 +1914,16 @@ static void psp_app_dispatch_heavy_action(
             app->interactive->previous_buttons = 0;
             break;
         }
-        case PSP_UI_ACTION_HOME: {
+        case PSP_UI_ACTION_HOME:
+        case PSP_UI_ACTION_SHOW_HOMEPAGE: {
             /*
              * The built-in start page is now native chrome: it draws
              * immediately and never enters tab history. A profile
              * that opted into a custom homepage still gets its own
              * page, which is a document like any other.
              */
-            if (!tilefinch_settings_custom_homepage_enabled(profile)) {
+            bool explicit_homepage = intent->action == PSP_UI_ACTION_SHOW_HOMEPAGE;
+            if (!explicit_homepage && !tilefinch_settings_custom_homepage_enabled(profile)) {
                 psp_home_sync_ui(
                     &app->process->presentation.ui, &app->process->presentation.home_surface, profile, tabs, true);
                 psp_ui_show_home(&app->process->presentation.ui);
@@ -1936,7 +1938,9 @@ static void psp_app_dispatch_heavy_action(
                 (void) tilefinch_view_capture_tab(app->browser->view);
             psp_tabs_sync_ui(&app->process->presentation.ui, tabs, &app->process->presentation.tab_view);
             psp_ui_show_status(
-                &app->process->presentation.ui, opened ? "My homepage" : "Homepage unavailable",
+                &app->process->presentation.ui,
+                explicit_homepage ? (opened ? "MY HOMEPAGE" : "HOMEPAGE UNAVAILABLE")
+                                  : (opened ? "My homepage" : "Homepage unavailable"),
                 180);
             break;
         }
@@ -2023,31 +2027,13 @@ static void psp_app_dispatch_heavy_action(
             save_bookmark(app, frame, found ? entry.url : NULL, found ? entry.title : NULL, false);
             break;
         }
-        case PSP_UI_ACTION_SHOW_HOMEPAGE: {
-            psp_text_input_before_navigation(&app->process->text_input);
-            bool opened = psp_profile_open_page(
-                app->browser, &app->process->presentation.ui, profile, PSP_PROFILE_PAGE_HOMEPAGE);
-            frame->page_dirty = opened || frame->page_dirty;
-            (void) psp_engine_views_refresh(app->views, app->browser->view);
-            if (opened && tilefinch_view_tab_list(tabs).count)
-                (void) tilefinch_view_capture_tab(app->browser->view);
-            psp_tabs_sync_ui(&app->process->presentation.ui, tabs, &app->process->presentation.tab_view);
-            psp_ui_show_status(
-                &app->process->presentation.ui, opened ? "MY HOMEPAGE" : "HOMEPAGE UNAVAILABLE",
-                180);
-            break;
-        }
         case PSP_UI_ACTION_SHOW_OFFLINE:
         case PSP_UI_ACTION_SHOW_DOWNLOADS:
         case PSP_UI_ACTION_SHOW_BOOKMARKS:
         case PSP_UI_ACTION_SHOW_HISTORY: {
-            /*
-             * All three are one native surface on a section. The
-             * engine's HTML generators still exist for the host lab
-             * and tests; the frontend simply stops routing to them,
-             * so the chrome no longer waits on a document to show a
-             * list it already has in memory.
-             */
+            /* These actions open the native Library without navigating.
+               Saved pages and downloads may need a fresh index from disk.
+               Direct URLs at startup can still open generated documents. */
             PspUiCollectionSection section =
                 psp_collections_action_section(
                     intent->action,

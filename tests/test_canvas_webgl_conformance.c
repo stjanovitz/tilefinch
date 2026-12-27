@@ -117,7 +117,7 @@ static bool run_webgl_budget_refusal_ownership(void)
         for (unsigned i = 0; i < 17; i++) {
             CHECK(images_prepare_canvas_surface_bounded(&images, &budget,
                 &layers[i], 8, 8, &pixels, 4194304, 8388608)
-                == (i < 16 ? IMAGE_CANVAS_COMMIT_CREATED : IMAGE_CANVAS_COMMIT_REFUSED));
+                == IMAGE_CANVAS_COMMIT_CREATED);
         }
         /* Retained paint commands borrow entry addresses. Reclaiming a
            detached backing layer must never shift the visible surfaces. */
@@ -127,11 +127,18 @@ static bool run_webgl_budget_refusal_ownership(void)
             CHECK(visible->node == &layers[1]);
             CHECK(images_prepare_canvas_surface_bounded(&images, &budget,
                 &layers[0], 8, 8, &pixels, 4194304, 8388608) == IMAGE_CANVAS_COMMIT_CREATED);
-            CHECK(images.count == 16 && visible->node == &layers[1]);
+            CHECK(images.count == 17 && visible->node == &layers[1]);
         }
-        for (unsigned i = 0; i < 16; i++)
+        for (unsigned i = 0; i < 17; i++)
             CHECK(images_release_canvas(&images, &budget, &layers[i]));
         CHECK(images.count == 0);
+        /* Past the default allowance the page keeps memory for the rest. */
+        CHECK(images_prepare_canvas_surface_bounded(&images, &budget,
+            &layers[0], 512, 512, &pixels, 4194304, 1048576)
+            == IMAGE_CANVAS_COMMIT_CREATED);
+        CHECK(images_prepare_canvas_surface_bounded(&images, &budget,
+            &layers[1], 512, 512, &pixels, 4194304, 1048576)
+            == IMAGE_CANVAS_COMMIT_REFUSED);
         images_destroy(&images);
         CHECK(budget.current == baseline);
     }
@@ -2419,7 +2426,7 @@ static const char canvas_origin_clean_script[] =
     "for(const name of ['__tilefinchCanvasPrivateImageSource',"
     "'__tilefinchCanvasTaint','__tilefinchCanvasOriginClean',"
     "'__tilefinchCanvasNativeSurface','__tilefinchCanvasBitmapSurface',"
-    "'__tilefinchCanvasRasterPattern','__tilefinchCanvasPngChecksum'])"
+    "'__tilefinchCanvasFont','__tilefinchCanvasPngChecksum'])"
     "if(name in globalThis)fails.push('exposed:'+name);"
     /* A forged sameOrigin answer must not keep the canvas clean. */
     "Object.defineProperty(Object.prototype,'sameOrigin',{configurable:true,"
@@ -6154,7 +6161,7 @@ static bool run_prism_break_offline_reopen(void)
                         "flags=%02x rect=%d,%d,%d,%d blend=%u canvas=%d\n",
                         order, index, command->type, flags, command->x,
                         command->y, command->width, command->height,
-                        draw_command_blend_mode(command),
+                        draw_command_blend_code(command),
                         command->type == DRAW_IMAGE && command->image != NULL
                             && command->image->is_canvas);
             }

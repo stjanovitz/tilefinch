@@ -15,29 +15,8 @@ if [ -e "$output_dir" ]; then
 fi
 mkdir -p "$output_dir"
 
-python3 fixtures/server.py > "$output_dir/server.log" 2>&1 &
-server_pid=$!
-cleanup() {
-  kill "$server_pid" 2>/dev/null || true
-  wait "$server_pid" 2>/dev/null || true
-}
-trap cleanup EXIT HUP INT TERM
-
-ready=0
-i=0
-while [ "$i" -lt 50 ]; do
-  if curl --silent --fail http://127.0.0.1:8765/interactive.html \
-      > /dev/null 2>&1; then
-    ready=1
-    break
-  fi
-  sleep 0.1
-  i=$((i + 1))
-done
-if [ "$ready" -ne 1 ]; then
-  printf 'Fixture server did not become ready\n' >&2
-  exit 1
-fi
+. benchmarks/fixture-server.sh
+start_fixture "$output_dir" interactive.html
 
 started=$(date +%s)
 "$lab" --url http://127.0.0.1:8765/interactive.html \

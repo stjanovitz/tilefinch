@@ -480,7 +480,7 @@ globalThis.__tilefinchInstallWorker = (
       }
       class Request extends OwnerRequest{
         constructor(input,init){
-          super(input,init);this.headers=new Headers(this.headers);
+          super(input,init);Object.setPrototypeOf(this.headers,Headers.prototype);
         }
         arrayBuffer(){
           return localPromise(Reflect.apply(requestArrayBuffer,this,[]))
@@ -496,7 +496,7 @@ globalThis.__tilefinchInstallWorker = (
       let localizeResponse;
       class Response extends OwnerResponse{
         constructor(body=null,init={}){
-          super(body,init);this.headers=new Headers(this.headers);
+          super(body,init);Object.setPrototypeOf(this.headers,Headers.prototype);
         }
         arrayBuffer(){
           return localPromise(Reflect.apply(responseArrayBuffer,this,[]))
@@ -1055,9 +1055,9 @@ globalThis.__tilefinchInstallWorker = (
     ]),
     workerPerformanceObserverStates = workerIntrinsics.createPrivateSlot(),
     deferredWorkerPerformanceObservers = new Set(),
-    workerPerformanceEntryLimit = 128,
-    workerPerformanceObserverLimit = 16,
-    workerPerformanceObserverRecordLimit = 64,
+    /* Entries stay until cleared while memory lasts; then the oldest go. */
+    workerPerformanceRoom = (count) => (count & 127) || !count
+      || (count < 8192 && share.mayGrow(count)),
     workerPerformanceMarkTime = (state, name) => {
       name = String(name);
       for (let at = state.entries.length - 1; at >= 0; at--) {
@@ -1072,13 +1072,13 @@ globalThis.__tilefinchInstallWorker = (
     appendWorkerPerformanceEntry = (performance, entry) => {
       const state = workerPerformanceStates.get(performance);
       if (!state) throw new TypeError("Illegal invocation");
-      if (state.entries.length >= workerPerformanceEntryLimit)
+      if (!workerPerformanceRoom(state.entries.length))
         state.entries.shift();
       state.entries.push(entry);
       for (const observer of state.observers) {
         const observerState = workerPerformanceObserverStates.get(observer);
         if (!observerState || !observerState.types.has(entry.entryType)) continue;
-        if (observerState.records.length >= workerPerformanceObserverRecordLimit) {
+        if (!workerPerformanceRoom(observerState.records.length)) {
           observerState.records.shift();
           observerState.dropped++;
         }
@@ -1218,7 +1218,11 @@ globalThis.__tilefinchInstallWorker = (
     markNative(descriptor?.get);
     markNative(descriptor?.set);
   }
-  const startupMessageLimit = 32;
+  /* A page may run two; more need room for a realm and its script, up to
+     native's SCRIPT_WORKER_REALM_LIMIT. */
+  const workerRealmKilobytes = 256,
+    mayStartWorker = () => activeWorkers < 2
+      || (activeWorkers < 16 && share.mayGrow(workerRealmKilobytes));
   let activeWorkers = 0, nextWorkerId = 1;
   const workerProgressClock = createWorkerPerformance(),
     workerProgress = {
@@ -1280,7 +1284,8 @@ globalThis.__tilefinchInstallWorker = (
          exact value so a stateful toString() cannot split validation from
          use. */
       const workerReference = trustedString(url),
-        workerURL = new URL(workerReference, workerCreatorURL).href,
+        workerURL = new URL(
+          workerReference, document.baseURI || workerCreatorURL).href,
         workerOptions = options == null ? null : options,
         workerName = workerOptions == null || workerOptions.name === undefined
           ? "" : trustedString(workerOptions.name),
@@ -1305,7 +1310,13 @@ globalThis.__tilefinchInstallWorker = (
             workerOrigin + "'",
           "SecurityError",
         );
-      if (activeWorkers >= 2) throw new RangeError("worker quota exceeded");
+      if (!mayStartWorker()) {
+        /* As when its script does not load: the page hears of it later. */
+        workerStates.set(this, { active: false, handlers: newHandlerSlots() });
+        scheduleTask(() => reportWorkerError(
+          this, new RangeError("Too many workers"), workerURL));
+        return;
+      }
       activeWorkers++;
       workerProgress.starts++;
       let state = null;
@@ -1652,15 +1663,14 @@ globalThis.__tilefinchInstallWorker = (
             types = new Set(requested.filter(type =>
               workerPerformanceEntryTypes.includes(type)));
           if (!performanceState.observers.has(this) &&
-              performanceState.observers.size >= workerPerformanceObserverLimit)
+              !workerPerformanceRoom(performanceState.observers.size << 5))
             throw new RangeError("PerformanceObserver quota exceeded");
           observerState.types = types;
           performanceState.observers.add(this);
           if (hasType && options.buffered && types.has(requested[0])) {
             for (const entry of performanceState.entries) {
               if (entry.entryType !== requested[0]) continue;
-              if (observerState.records.length >=
-                  workerPerformanceObserverRecordLimit) {
+              if (!workerPerformanceRoom(observerState.records.length)) {
                 observerState.records.shift();
                 observerState.dropped++;
               }
@@ -2582,8 +2592,6 @@ globalThis.__tilefinchInstallWorker = (
           throw new DOMException("Worker is terminated", "InvalidStateError");
         if (workerType === "module")
           throw new TypeError("importScripts is unavailable in a module Worker");
-        if (urls.length > 8)
-          throw new RangeError("worker importScripts quota exceeded");
         for (const value of urls) {
           /* Absolute URLs ignore the worker's base, so a blob: Worker can
              import network scripts; a relative one against blob: fails. */
@@ -2907,7 +2915,7 @@ globalThis.__tilefinchInstallWorker = (
       };
       const inbox = state.startupInbound;
       let entry = null;
-      if (inbox && inbox.length < startupMessageLimit) {
+      if (inbox) {
         entry = { deliver, task: 0 };
         // Reserve the scheduler slot before detaching transferables, just
         // like ordinary delivery. Yielding during startup parks the entry.

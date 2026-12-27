@@ -5,9 +5,8 @@
    These cases check that every answer still equals what a cold cache
    resolves, for each way such a change crosses its scope: :host,
    ::slotted, inheritance and custom properties into light children, slot
-   assignment, nested components, @property, keyframes and adoption
-   order (::part and :host-context do not match in this cascade; their
-   cases pin that).
+   assignment, nested components, @property, keyframes, adoption order,
+   ::part and :host-context.
 
    Each case warms the cache on every probed element (inside and outside
    the change's scope), makes its change and reads again, in the change's
@@ -30,10 +29,6 @@ typedef struct {
     const char *expect;
     /* The change must not empty the retained styles wholesale. */
     bool scoped;
-    /* The cascade does not match what the change touches (:host-context
-       and ::part are not implemented): every answer must stay as it was.
-       Pinned so that implementing them revisits the scope. */
-    bool inert;
 } StyleScopeCase;
 
 #define STYLE_SCOPE_PROBE \
@@ -176,7 +171,7 @@ static bool style_scope_case(const StyleScopeCase *test, int pass)
     bool scoped = ok && unscoped == 0;
     bool same = ok && strcmp(kept, cold) == 0 && strcmp(after, after_cold) == 0
         && (test->expect == NULL || strstr(after_cold, test->expect) != NULL)
-        && (strcmp(after_cold, before) != 0) != test->inert;
+        && strcmp(after_cold, before) != 0;
     /* Under a refusal the change may not take effect until a later
        install; equality with the cold cache is what must hold. */
     if (refused && ok && strcmp(kept, cold) == 0
@@ -359,7 +354,7 @@ static bool test_style_scope_matches_cold_cache(void)
          "ri.getElementById('is').remove()", NULL, true},
         {"an inner shadow element gains a part", nested_setup,
          "ri.getElementById('ip').setAttribute('part','p')",
-         NULL, true, true},
+         "rgb(4, 4, 4)", true},
         {"a root adopts held sheets in another order", order_setup,
          "rb.adoptedStyleSheets=[y,x]", "rgb(10, 0, 0)", true},
         {"a new root adopts a sheet with @property and keyframes",
@@ -368,10 +363,10 @@ static bool test_style_scope_matches_cold_cache(void)
          "r.adoptedStyleSheets=[s]", NULL, true},
         {"a new root adopts a sheet with :host-context", context_setup,
          "const r=b.attachShadow({mode:'open'});r.innerHTML='<slot></slot>';"
-         "r.adoptedStyleSheets=[s]", NULL, true, true},
+         "r.adoptedStyleSheets=[s]", NULL, true},
         /* Changes that reach outside one host keep the whole clear. */
         {"an ancestor class moves :host-context", context_setup,
-         "document.body.className=''", NULL, false, true},
+         "document.body.className=''", NULL, false},
         {"the document adopts the held sheet", held_setup,
          "const d=new CSSStyleSheet();d.replaceSync("
          "'.out{margin-left:11px}');document.adoptedStyleSheets=[d]",

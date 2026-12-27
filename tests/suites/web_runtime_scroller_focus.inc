@@ -518,6 +518,65 @@ static int test_scroller_focus_stuck_sticky_hits(void)
     return 0;
 }
 
+/* A press stores the unshifted box. Its focus ring must still follow the
+   sticky bar after further scrolling, even without a native link region. */
+static int test_sticky_pointer_focus(void)
+{
+    Budget budget;
+    budget_init(&budget, 16 * MIB);
+    budget_install_lexbor(&budget);
+    static ScrollerFocusPage page;
+    CHECK(scroller_focus_open(&page, &budget,
+        "<!doctype html><meta name=viewport content='width=device-width'>"
+        "<style>body{margin:0}#bar{position:sticky;top:0;height:30px;background:red}"
+        "</style><div id=bar>Sticky</div><div style='height:1800px'></div>"));
+    BrowserController *c = &page.controller;
+    bool activate;
+    int y;
+    CHECK(navigation_set_scroll(&page.navigation, 300));
+    CHECK(controller_pointer_event(c, CONTROLLER_POINTER_DOWN, 5, 5, &activate)
+          && c->focus_kind == CONTROLLER_FOCUS_POINTER
+          && controller_pointer_target(c) == scroller_focus_node(&page, "bar"));
+    CHECK(controller_focused_rect(c, NULL, &y, NULL, NULL) && y == 300);
+    CHECK(navigation_set_scroll(&page.navigation, 600));
+    CHECK(controller_focused_rect(c, NULL, &y, NULL, NULL) && y == 600);
+    navigation_destroy(&page.navigation);
+    CHECK(budget.current == 0);
+    return 0;
+}
+
+/* A replacement down supersedes even an unfinished resize. Releasing it
+   must click the link, never apply the old grip's dimensions to the link. */
+static int test_pointer_replaces_resize(void)
+{
+    Budget budget;
+    budget_init(&budget, 16 * MIB);
+    budget_install_lexbor(&budget);
+    static ScrollerFocusPage page;
+    CHECK(scroller_focus_open(&page, &budget,
+        "<!doctype html><meta name=viewport content='width=device-width'>"
+        "<style>textarea{display:block;width:100px;height:50px;resize:both}</style>"
+        "<textarea id=t>test</textarea><a id=a href=/ok>Open</a>"));
+    const LayoutNodeBox *box = scroller_focus_box(&page, "t");
+    const LinkRegion *link = page.navigation.page.layout.links;
+    CHECK(box && page.navigation.page.layout.link_count);
+    BrowserController *c = &page.controller;
+    bool activate;
+    CHECK(controller_pointer_event(c, CONTROLLER_POINTER_DOWN,
+              box->x + box->width - 3, box->y + box->height - 3, &activate)
+          && c->pointer_resize_active);
+    int x = link->x + 2, y = link->y + 2;
+    CHECK(controller_pointer_event(c, CONTROLLER_POINTER_DOWN, x, y, &activate)
+          && !c->pointer_resize_active && c->pointer_down_active);
+    CHECK(controller_pointer_event(c, CONTROLLER_POINTER_UP, x, y, &activate)
+          && activate && !c->pointer_down_active);
+    controller_pointer_discard_click(c);
+    CHECK(!c->pointer_click_pending && !c->pointer_click_target);
+    navigation_destroy(&page.navigation);
+    CHECK(budget.current == 0);
+    return 0;
+}
+
 /* An app shell one screen tall keeps its content in one inner scroller.
    With nothing focused or hovered, scroll presses the document cannot take
    reach the scroller that shows most of the screen; a sidebar parked off
@@ -656,6 +715,8 @@ static int test_scroller_focus(void)
     CHECK(test_scroller_focus_pointer() == 0);
     CHECK(test_scroller_focus_hits_match_exact_path() == 0);
     CHECK(test_scroller_focus_stuck_sticky_hits() == 0);
+    CHECK(test_sticky_pointer_focus() == 0);
+    CHECK(test_pointer_replaces_resize() == 0);
     CHECK(test_scroller_reach_app_shell() == 0);
     CHECK(test_scroller_reach_after_document_end() == 0);
     CHECK(test_scroller_page_remainder_reaches_app_shell() == 0);

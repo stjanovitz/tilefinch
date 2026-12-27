@@ -26,6 +26,7 @@
 #include "tilefinch/media_discovery.h"
 #include "tilefinch/url.h"
 #include "tilefinch_test_faults.h"
+#include "style_animations.h"
 
 #define budget_malloc(b, s) budget_malloc_category((b), BUDGET_CATEGORY_DOM, (s))
 #define budget_calloc(b, n, s) budget_calloc_category((b), BUDGET_CATEGORY_DOM, (n), (s))
@@ -34,7 +35,6 @@
 /* A malformed or author-generated tree must not turn maintenance passes into
    unbounded work.  The walkers below use parent/sibling links rather than the
    C call stack and fail their public operation if this ceiling is reached. */
-#define DOCUMENT_TRAVERSAL_NODE_LIMIT 65536u
 /* A whole-document parse is a single call, and a site adapter makes it the
    first thing a navigation pump does once the adapter hands its document
    over.  Every later stage of that commit -- statistics, style, resources,
@@ -53,7 +53,8 @@
    the parse. Lexbor's default capacity is 16 KiB. */
 #define DOCUMENT_TOKENIZER_RETAINED_BYTES (64u * 1024u)
 #define DOCUMENT_TOKENIZER_TRIM_SLACK (16u * 1024u)
-#define DOCUMENT_CONTROL_STATE_LIMIT 128u
+/* Each record is charged to the page budget; only a runaway page gets here. */
+#define DOCUMENT_CONTROL_STATE_LIMIT 65536u
 #define DOCUMENT_CONTROL_STATE_MAGIC UINT32_C(0x4354524c)
 #define DOCUMENT_BODY_SNAPSHOT_LIMIT (256u * 1024u)
 #define DOCUMENT_BODY_SNAPSHOT_CAPACITY (DOCUMENT_BODY_SNAPSHOT_LIMIT + 1u)
@@ -194,6 +195,48 @@ static bool document_mark_shadow_carrier_mode(lxb_dom_node_t *node, bool manual)
     return true;
 }
 
+/* Nodes under `root`, counted no further than one past the limit. */
+static size_t document_count_descendants(const lxb_dom_node_t *root)
+{
+    size_t count = 0;
+    const lxb_dom_node_t *node = root->first_child;
+    while (node != NULL && count <= DOCUMENT_TRAVERSAL_NODE_LIMIT) {
+        count++;
+        if (node->first_child != NULL) {
+            node = node->first_child;
+            continue;
+        }
+        while (node != root && node->next == NULL) node = node->parent;
+        node = node == root ? NULL : node->next;
+    }
+    return count;
+}
+
+bool document_admit_markup(PocDocument *document, const lxb_dom_node_t *parent,
+                           bool connected, const lxb_dom_node_t *parsed,
+                           size_t length, size_t *nodes)
+{
+    /* Markup makes no more nodes than it has bytes, so most sets need no
+       count of their own. */
+    *nodes = length;
+    if (length <= DOCUMENT_TRAVERSAL_NODE_LIMIT
+        && document->node_bound <= DOCUMENT_TRAVERSAL_NODE_LIMIT - length) {
+        if (connected) document->node_bound += length;
+        return true;
+    }
+    *nodes = document_count_descendants(parsed);
+    size_t kept = document_count_descendants(
+        lxb_dom_interface_node(document->html));
+    if (connected) {
+        size_t old = document_count_descendants(parent);
+        kept -= old < kept ? old : kept;
+    }
+    if (*nodes > DOCUMENT_TRAVERSAL_NODE_LIMIT
+        || kept > DOCUMENT_TRAVERSAL_NODE_LIMIT - *nodes) return false;
+    if (connected) document->node_bound = kept + *nodes;
+    return true;
+}
+
 bool document_mark_shadow_carrier(lxb_dom_node_t *node)
 {
     return document_mark_shadow_carrier_mode(node, false);
@@ -283,7 +326,7 @@ lxb_dom_node_t *document_shadow_carrier_containing(
 {
     if (document_shadow_carriers_marked == 0) return NULL;
     size_t steps = 0;
-    for (const lxb_dom_node_t *at = node; at != NULL && steps < 256u;
+    for (const lxb_dom_node_t *at = node; at != NULL && steps < DOCUMENT_ANCESTOR_LIMIT;
          at = at->parent, steps++) {
         if (at->type == LXB_DOM_NODE_TYPE_ELEMENT
             && at->local_name == LXB_TAG_DIV
@@ -384,7 +427,7 @@ static lxb_dom_node_t *document_flat_light_carrier(const lxb_dom_node_t *node)
 bool document_manual_shadow_excludes(const lxb_dom_node_t *node)
 {
     if (!document_manual_shadow_enabled(node)) return false;
-    for (unsigned depth = 0; node != NULL && depth < 256u;
+    for (unsigned depth = 0; node != NULL && depth < DOCUMENT_ANCESTOR_LIMIT;
          node = node->parent, depth++) {
         lxb_dom_node_t *carrier = document_flat_light_carrier(node);
         if (carrier != NULL && document_shadow_manual(carrier)
@@ -517,21 +560,45 @@ bool document_flat_node_within(const lxb_dom_node_t *node,
     return false;
 }
 
+unsigned document_modal_order(const lxb_dom_node_t *node)
+{
+    if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT
+        || node->local_name != LXB_TAG_DIALOG || node->ns != LXB_NS_HTML
+        || document_attribute_node((lxb_dom_node_t *) node, "open", 4u) == NULL)
+        return 0;
+    const lxb_dom_attr_t *modal = document_attribute_node(
+        (lxb_dom_node_t *) node, "data-tilefinch-modal", 20u);
+    if (modal == NULL) return 0;
+    size_t length = 0;
+    const lxb_char_t *digits = lxb_dom_attr_value((lxb_dom_attr_t *) modal, &length);
+    unsigned order = 0;
+    for (size_t i = 0; i < length && i < 9u && digits[i] >= '0' && digits[i] <= '9'; i++)
+        order = order * 10u + (unsigned) (digits[i] - '0');
+    return order == 0 ? 1u : order;
+}
+
 bool document_node_is_inert(lxb_dom_node_t *node)
 {
     size_t depth = 0;
     for (; node != NULL && depth < 512u;
          node = document_flat_parent(node), depth++) {
         if (node->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
-        lxb_dom_element_t *element = lxb_dom_interface_element(node);
         if (document_attribute_node(node, "inert", 5u) != NULL) return true;
-        if (node->local_name == LXB_TAG_DIALOG && node->ns == LXB_NS_HTML
-            && lxb_dom_element_has_attribute(element,
-                (const lxb_char_t *) "open", 4)
-            && lxb_dom_element_has_attribute(element,
-                (const lxb_char_t *) "data-tilefinch-modal", 20)) return false;
+        if (document_modal_order(node) != 0) return false;
     }
     return node != NULL;
+}
+
+bool document_tabindex(const lxb_dom_node_t *node, int *value)
+{
+    size_t length = 0;
+    const char *text = document_attribute(
+        (lxb_dom_node_t *) node, "tabindex", &length);
+    if (text == NULL || length == 0) return false;
+    char *end = NULL;
+    long parsed = strtol(text, &end, 10);
+    *value = parsed > 32767 ? 32767 : parsed < -1 ? -1 : (int) parsed;
+    return end != text;
 }
 
 bool document_shadow_text_rendered(lxb_dom_node_t *text)
@@ -574,6 +641,7 @@ struct DocumentNonceRegistry {
     bool hide;
     struct DocumentCssomSheets *cssom;
     struct DocumentManualSlot *manual_slots;
+    StyleAnimations animations;
     /* This document has marked a manual-assignment shadow carrier, so its
        flat-tree steps must look for the manual marker. */
     bool manual_shadow;
@@ -658,11 +726,14 @@ struct DocumentControlState {
     char *default_value;
     size_t default_length;
     bool default_value_known;
+    /* Script holds a longer value than memory let this record copy. */
+    bool value_refused;
     /* The user changed the value (document_control_mark_user_edit). */
     bool user_edited;
     int resized_width;
     int resized_height;
     uint8_t checked_state;
+    uint8_t validity; /* DOCUMENT_CONTROL_INVALID, DOCUMENT_CONTROL_TOUCHED */
     struct DocumentControlState *next;
 };
 
@@ -961,6 +1032,7 @@ static DocumentNonceRegistry *document_nonce_registry_ensure(
     registry->magic = DOCUMENT_NONCE_REGISTRY_MAGIC;
     registry->budget = document->budget;
     registry->owner = document->allocation_owner;
+    registry->animations.budget = document->budget;
     registry->document = dom;
     document->nonce_registry = registry;
     dom->user = registry;
@@ -1056,6 +1128,12 @@ bool document_shadow_assign_manually(PocDocument *document, lxb_dom_node_t *slot
     return true;
 }
 
+StyleAnimations *document_animations(const lxb_dom_node_t *node)
+{
+    DocumentNonceRegistry *registry = document_nonce_registry(node);
+    return registry == NULL ? NULL : &registry->animations;
+}
+
 struct DocumentCssomSheets *document_cssom_registry(const lxb_dom_node_t *node)
 {
     DocumentNonceRegistry *registry = document_nonce_registry(node);
@@ -1089,6 +1167,7 @@ static void document_nonce_registry_destroy(PocDocument *document)
         registry->manual_slots = entry->next;
         budget_free(document->budget, entry);
     }
+    style_animations_destroy(&registry->animations);
     registry->magic = 0;
     budget_free(document->budget, registry);
     document->nonce_registry = NULL;
@@ -1187,7 +1266,8 @@ bool document_nonce_clone_subtree(lxb_dom_node_t *source,
                                   lxb_dom_node_t *clone, bool deep)
 {
     if (source == NULL || clone == NULL
-        || document_nonce_registry(source) == NULL) return true;
+        || document_nonce_registry(source) == NULL
+        || document_nonce_registry(source)->values == NULL) return true;
     lxb_dom_node_t *from = source, *to = clone;
     for (size_t visited = 0;; visited++) {
         if (visited >= DOCUMENT_TRAVERSAL_NODE_LIMIT || to == NULL)
@@ -1530,6 +1610,8 @@ static lxb_status_t document_style_node_removed(lxb_dom_node_t *node,
             document_removal_listeners[i].listener(
                 document_removal_listeners[i].opaque, node);
     }
+    StyleAnimations *animations = document_animations(node);
+    if (animations != NULL) style_animations_node_removed(animations, node);
     document_style_note_write(old_parent);
     return document_style_tree_base->removed == NULL ? LXB_STATUS_OK
         : document_style_tree_base->removed(node, old_parent);
@@ -1611,6 +1693,11 @@ static lxb_status_t document_parser_node_inserted(lxb_dom_node_t *node)
 {
     if (document_node_is_tag(node, LXB_TAG_NOSCRIPT))
         document_noscript_insertions++;
+    if (node != NULL && node->type == LXB_DOM_NODE_TYPE_ELEMENT
+        && node->ns == LXB_NS_HTML
+        && (node->local_name == LXB_TAG_IFRAME
+            || node->local_name == LXB_TAG_FRAME))
+        document_frame_insertions++;
     PocDocument *document = document_insertion_recorder;
     if (document != NULL && document->html != NULL && node != NULL
         && node->parent != NULL
@@ -1690,9 +1777,18 @@ void document_parser_insertions_discard_subtree(PocDocument *document,
                    != DOCUMENT_ANCESTRY_OUTSIDE)
             parser->executing[i] = NULL;
     }
+    size_t write = 0;
+    for (size_t i = 0; document != NULL
+             && i < document->declared_shadow_root_count; i++) {
+        DocumentDeclaredShadowRoot entry = document->declared_shadow_roots[i];
+        if (document_ancestry(root, entry.carrier)
+            == DOCUMENT_ANCESTRY_OUTSIDE)
+            document->declared_shadow_roots[write++] = entry;
+    }
+    if (document != NULL) document->declared_shadow_root_count = write;
     if (!document_parser_insertions_pending(document)) return;
     DocumentParserInsertionJournal *journal = &document->parser_insertions;
-    size_t write = 0;
+    write = 0;
     for (size_t i = 0; i < journal->count; i++) {
         DocumentParserInsertion entry = journal->entries[i];
         /* An undecidable ancestry is treated as inside: dropping a record
@@ -1849,6 +1945,98 @@ static bool document_parser_adopt_raw_text(
     return true;
 }
 
+/* Whether an element with this name may host a shadow tree. */
+static bool document_shadow_host_name(lxb_dom_node_t *node)
+{
+    if (node->ns != LXB_NS_HTML) return false;
+    switch (node->local_name) {
+    case LXB_TAG_ARTICLE: case LXB_TAG_ASIDE: case LXB_TAG_BLOCKQUOTE:
+    case LXB_TAG_BODY: case LXB_TAG_DIV: case LXB_TAG_FOOTER:
+    case LXB_TAG_H1: case LXB_TAG_H2: case LXB_TAG_H3: case LXB_TAG_H4:
+    case LXB_TAG_H5: case LXB_TAG_H6: case LXB_TAG_HEADER:
+    case LXB_TAG_MAIN: case LXB_TAG_NAV: case LXB_TAG_P:
+    case LXB_TAG_SECTION: case LXB_TAG_SPAN:
+        return true;
+    default: {
+        size_t length = 0;
+        const char *name = document_element_name(node, &length);
+        return node->local_name >= LXB_TAG__LAST_ENTRY && name != NULL
+            && memchr(name, '-', length) != NULL;
+    }
+    }
+}
+
+/* A closed <template shadowrootmode>: its contents become the shadow tree
+   of its parent, laid out as script's attachShadow() does (a marked <div>),
+   and it leaves the document. It stays a plain template when the parent
+   cannot host one, already does, or memory is short. */
+static void document_parser_declare_shadow_root(PocDocument *document,
+                                                lxb_dom_node_t *template_node)
+{
+    size_t length = 0;
+    const char *mode = document_attribute(template_node, "shadowrootmode",
+                                          &length);
+    bool closed = mode != NULL && length == 6
+        && strncasecmp(mode, "closed", 6) == 0;
+    lxb_dom_node_t *host = template_node->parent;
+    if (mode == NULL
+        || (!closed && !(length == 4 && strncasecmp(mode, "open", 4) == 0))
+        || host == NULL || host->type != LXB_DOM_NODE_TYPE_ELEMENT
+        || !document_shadow_host_name(host)
+        || document_shadow_carrier_of_host(host) != NULL) return;
+    if (document->declared_shadow_root_count
+        == document->declared_shadow_root_capacity) {
+        size_t capacity = document->declared_shadow_root_capacity == 0
+            ? 8u : document->declared_shadow_root_capacity * 2u;
+        DocumentDeclaredShadowRoot *grown = budget_realloc(
+            document->budget, document->declared_shadow_roots,
+            capacity * sizeof(*grown));
+        if (grown == NULL) return;
+        document->declared_shadow_roots = grown;
+        document->declared_shadow_root_capacity = capacity;
+    }
+    lxb_dom_element_t *carrier = lxb_dom_document_create_element(
+        host->owner_document, (const lxb_char_t *) "div", 3, NULL);
+    if (carrier == NULL) return;
+    lxb_dom_node_t *root = lxb_dom_interface_node(carrier);
+    if (lxb_dom_element_set_attribute(
+            carrier, (const lxb_char_t *) "style", 5,
+            (const lxb_char_t *) "display:contents", 16) == NULL
+        || !document_mark_shadow_carrier(root)) return;
+    unsigned flags = closed ? DOCUMENT_DECLARED_SHADOW_CLOSED : 0;
+    if (document_attribute(template_node, "shadowrootdelegatesfocus",
+                           &length) != NULL)
+        flags |= DOCUMENT_DECLARED_SHADOW_DELEGATES_FOCUS;
+    if (document_attribute(template_node, "shadowrootclonable", &length)
+        != NULL) flags |= DOCUMENT_DECLARED_SHADOW_CLONABLE;
+    lxb_dom_node_t *content = lxb_dom_interface_node(
+        lxb_html_interface_template(template_node)->content);
+    while (content != NULL && content->first_child != NULL) {
+        lxb_dom_node_t *child = content->first_child;
+        lxb_dom_node_remove(child);
+        lxb_dom_node_insert_child(root, child);
+    }
+    document_parser_insertions_discard_subtree(document, template_node);
+    lxb_dom_node_remove(template_node);
+    lxb_dom_node_insert_child(host, root);
+    document->declared_shadow_roots[document->declared_shadow_root_count++] =
+        (DocumentDeclaredShadowRoot) { root, flags };
+    document_style_changed();
+}
+
+/* The <template> an end tag about to be processed closes, or NULL. */
+static lxb_dom_node_t *document_parser_open_template(lxb_html_tree_t *tree)
+{
+    size_t count = tree->open_elements == NULL ? 0
+        : lexbor_array_length(tree->open_elements);
+    while (count != 0) {
+        lxb_dom_node_t *node = lexbor_array_get(tree->open_elements, --count);
+        if (node != NULL && node->local_name == LXB_TAG_TEMPLATE
+            && node->ns == LXB_NS_HTML) return node;
+    }
+    return NULL;
+}
+
 static lxb_html_token_t *document_parser_token(
     lxb_html_tokenizer_t *tokenizer, lxb_html_token_t *token, void *opaque)
 {
@@ -1933,6 +2121,10 @@ static lxb_html_token_t *document_parser_token(
     lxb_dom_node_t *parser_form = !record_form_owner
         ? NULL : lxb_dom_interface_node(tree->form);
     lxb_dom_node_t *closed = NULL;
+    lxb_dom_node_t *closed_template = tree != NULL
+            && token->tag_id == LXB_TAG_TEMPLATE
+            && (token->type & LXB_HTML_TOKEN_TYPE_CLOSE) != 0
+        ? document_parser_open_template(tree) : NULL;
     lxb_dom_node_t *self_closing_parent = NULL;
     if ((token->type & LXB_HTML_TOKEN_TYPE_CLOSE) != 0
         && tree != NULL) {
@@ -1950,6 +2142,15 @@ static lxb_html_token_t *document_parser_token(
             self_closing_parent = current;
         }
     }
+    /* A template left open is a shadow root all the same. */
+    if (tree != NULL && token->tag_id == LXB_TAG__END_OF_FILE
+        && tree->open_elements != NULL)
+        for (size_t at = lexbor_array_length(tree->open_elements); at-- > 0;) {
+            lxb_dom_node_t *open = lexbor_array_get(tree->open_elements, at);
+            if (open != NULL && open->local_name == LXB_TAG_TEMPLATE
+                && open->ns == LXB_NS_HTML)
+                document_parser_declare_shadow_root(&parser->document, open);
+        }
     lxb_dom_document_t *dom = parser->document.parser_insertions.armed
             && parser->document.html != NULL
         ? &parser->document.html->dom_document : NULL;
@@ -1972,6 +2173,10 @@ static lxb_html_token_t *document_parser_token(
         dom->mutation = mutation;
         document_insertion_recorder = previous_recorder;
     }
+    if (processed != NULL && closed_template != NULL
+        && document_parser_open_template(tree) != closed_template)
+        document_parser_declare_shadow_root(&parser->document,
+                                            closed_template);
     /* A <meta> policy takes effect where the parser inserts it: before the
        next token, so a later script, style or image is checked against it
        and an earlier one is not. */
@@ -1997,7 +2202,7 @@ static lxb_html_token_t *document_parser_token(
         bool ordinary_ancestor = false;
         lxb_dom_node_t *ancestor = candidate == NULL
             ? NULL : candidate->parent;
-        for (size_t depth = 0; ancestor != NULL && depth < 256;
+        for (size_t depth = 0; ancestor != NULL && depth < DOCUMENT_ANCESTOR_LIMIT;
              depth++, ancestor = ancestor->parent) {
             if (ancestor != parser_form) continue;
             ordinary_ancestor = true;
@@ -2512,8 +2717,11 @@ bool document_parser_begin(DocumentParser *parser, Budget *budget)
     BudgetAllocationOwner previous = budget_allocation_owner_enter(
         budget, parser->document.allocation_owner);
     parser->document.html = lxb_html_document_create();
-    if (parser->document.html != NULL)
+    if (parser->document.html != NULL) {
         document_style_track(parser->document.html);
+        /* Its animations live there. Without it nothing animates. */
+        (void) document_nonce_registry_ensure(&parser->document);
+    }
     parser->document.frame_insertions_at_parse = document_frame_insertions;
     bool began = parser->document.html != NULL
         && lxb_html_document_parse_chunk_begin(parser->document.html)
@@ -3377,7 +3585,7 @@ bool document_parse_with_transport_encoding(
     return true;
 }
 
-bool document_refresh(PocDocument *document)
+static bool document_refresh_content(PocDocument *document, bool title_changed)
 {
     if (document == NULL || document->html == NULL
         || document->budget == NULL) return false;
@@ -3389,27 +3597,30 @@ bool document_refresh(PocDocument *document)
         document_allocation_owner_leave(document, previous);
         return false;
     }
-    size_t title_length = 0;
-    const lxb_char_t *title = lxb_html_document_title(document->html,
-                                                      &title_length);
-    if (title_length == SIZE_MAX) {
-        document_allocation_owner_leave(document, previous);
-        return false;
+    if (title_changed) {
+        size_t title_length = 0;
+        const lxb_char_t *title = lxb_html_document_title(document->html,
+                                                          &title_length);
+        if (title_length == SIZE_MAX) {
+            document_allocation_owner_leave(document, previous);
+            return false;
+        }
+        char *new_title = budget_malloc(document->budget, title_length + 1);
+        if (new_title == NULL) {
+            document_allocation_owner_leave(document, previous);
+            return false;
+        }
+        if (title != NULL && title_length != 0) {
+            memcpy(new_title, title, title_length);
+        }
+        new_title[title_length] = '\0';
+        budget_free(document->budget, document->title);
+        document->title = new_title;
     }
-    char *new_title = budget_malloc(document->budget, title_length + 1);
-    if (new_title == NULL) {
-        document_allocation_owner_leave(document, previous);
-        return false;
-    }
-    if (title != NULL && title_length != 0) {
-        memcpy(new_title, title, title_length);
-    }
-    new_title[title_length] = '\0';
-    budget_free(document->budget, document->title);
     budget_free(document->budget, document->body_text);
-    document->title = new_title;
     document->body_text = NULL;
     document->node_count = stats.nodes;
+    document->node_bound = stats.nodes;
     document->element_count = stats.elements;
     document->text_node_count = stats.text_nodes;
     document->attribute_count = stats.attributes;
@@ -3421,6 +3632,7 @@ bool document_refresh(PocDocument *document)
     document->glyph_script_mask = stats.glyph_script_mask;
     document->font_text_pages = stats.font_text_pages;
     document->font_primary_page = document_primary_font_page(&stats);
+    document->font_script_letters_present = stats.font_script_letters != 0;
     document->glyph_census = stats.glyph_census;
     document->glyph_census.offer_mask = 0;
     for (unsigned index = 0; index < DOCUMENT_GLYPH_SCRIPT_KINDS; index++) {
@@ -3440,6 +3652,16 @@ bool document_refresh(PocDocument *document)
     document_note_connected_mutation(document);
     document_allocation_owner_leave(document, previous);
     return true;
+}
+
+bool document_refresh(PocDocument *document)
+{
+    return document_refresh_content(document, true);
+}
+
+bool document_refresh_restored_text(PocDocument *document)
+{
+    return document_refresh_content(document, false);
 }
 
 static bool document_name_is(lxb_dom_node_t *node, const char *wanted)
@@ -4309,6 +4531,71 @@ void document_note_attribute_mutation(PocDocument *document,
         document->bidi_markup_present = true;
 }
 
+static bool text_is_ascii(const char *text, size_t length)
+{
+    for (size_t i = 0; i < length; ++i)
+        if ((unsigned char) text[i] >= 128) return false;
+    return true;
+}
+
+bool document_text_change_is_ascii(lxb_dom_node_t *node,
+                                   const char *text, size_t length)
+{
+    size_t old_length = 0;
+    const char *old = document_text_data(node, &old_length);
+    return text_is_ascii(old, old_length) && text_is_ascii(text, length);
+}
+
+bool document_note_text_mutation(PocDocument *document,
+                                 const lxb_dom_node_t *node,
+                                 size_t old_length, size_t new_length,
+                                 bool ascii_change)
+{
+    if (document == NULL || document->html == NULL || node == NULL
+        || node->type != LXB_DOM_NODE_TYPE_TEXT) return false;
+    bool in_body = false, hidden = false, connected = false;
+    const lxb_dom_node_t *doc_root = lxb_dom_interface_node(document->html);
+    for (const lxb_dom_node_t *at = node->parent; at != NULL; at = at->parent) {
+        if (at == doc_root) {
+            connected = true;
+            break;
+        }
+        if (at->type != LXB_DOM_NODE_TYPE_ELEMENT) continue;
+        if (at->local_name == LXB_TAG_TITLE) return false;
+        if (at->local_name == LXB_TAG_BODY) in_body = true;
+        if (stats_hidden_container(at)) hidden = true;
+    }
+    if (!connected) return true;
+    if (in_body && !hidden) {
+        /* Samples and majority votes cannot be subtracted. Even an ASCII
+           length change can move a mixed page across a share threshold,
+           and clearing a node can remove the last Latin page bit. */
+        if (!ascii_change || (old_length != new_length &&
+            (!new_length || document->glyph_script_mask ||
+             document->font_script_letters_present))) return false;
+        if (document->body_text != NULL && document->budget != NULL) {
+            BudgetAllocationOwner previous =
+                document_allocation_owner_enter(document);
+            budget_free(document->budget, document->body_text);
+            document_allocation_owner_leave(document, previous);
+            document->body_text = NULL;
+            document->body_text_length = 0;
+        }
+        if (new_length >= old_length) {
+            size_t delta = new_length - old_length;
+            if (delta <= SIZE_MAX - document->text_bytes)
+                document->text_bytes += delta;
+        } else {
+            size_t delta = old_length - new_length;
+            document->text_bytes = document->text_bytes >= delta
+                ? document->text_bytes - delta : 0;
+        }
+        if (new_length) document->font_text_pages |= UINT64_C(1);
+    }
+    document_note_connected_mutation(document);
+    return true;
+}
+
 void document_refresh_attribute_totals(PocDocument *document)
 {
     if (document == NULL || !document->attribute_totals_stale
@@ -4747,6 +5034,7 @@ void document_destroy(PocDocument *document)
             state = next;
         }
         budget_free(document->budget, document->parser_insertions.entries);
+        budget_free(document->budget, document->declared_shadow_roots);
         budget_free(document->budget, document->title);
         budget_free(document->budget, document->body_text);
         budget_free(document->budget, document->base_href_snapshot);
@@ -4913,6 +5201,19 @@ const char *document_control_value(lxb_dom_node_t *node, size_t *length)
     return state->value;
 }
 
+const char *document_control_text(lxb_dom_node_t *node, size_t *length)
+{
+    const char *text = document_control_value(node, length);
+    if (text != NULL) return text;
+    if (!document_name_is(node, "textarea"))
+        return document_attribute(node, "value", length);
+    for (node = node->first_child; node != NULL && *length == 0;
+         node = node->next)
+        if (node->type == LXB_DOM_NODE_TYPE_TEXT)
+            text = document_text_data(node, length);
+    return text;
+}
+
 bool document_control_value_changed(lxb_dom_node_t *node)
 {
     const DocumentControlState *state = document_control_state_live(node);
@@ -4949,15 +5250,16 @@ bool document_has_parser_form_owners(const PocDocument *document)
     return document != NULL && document->parser_form_owner_count != 0;
 }
 
+/* The value the markup gives a field. A NULL output only measures it. */
 static bool document_control_authored_value(
     lxb_dom_node_t *node, char *output, size_t *length)
 {
-    if (node == NULL || output == NULL || length == NULL) return false;
+    if (node == NULL || length == NULL) return false;
     *length = 0;
     if (document_name_is(node, "input")) {
         const char *source = document_attribute(node, "value", length);
         if (*length > DOCUMENT_CONTROL_VALUE_LIMIT) return false;
-        if (source != NULL && *length != 0)
+        if (output != NULL && source != NULL && *length != 0)
             memcpy(output, source, *length);
         return true;
     }
@@ -4970,7 +5272,7 @@ static bool document_control_authored_value(
             const char *text = document_text_data(at, &text_length);
             if (text_length > DOCUMENT_CONTROL_VALUE_LIMIT - *length)
                 return false;
-            if (text_length != 0)
+            if (output != NULL && text_length != 0)
                 memcpy(output + *length, text, text_length);
             *length += text_length;
         }
@@ -4991,12 +5293,12 @@ bool document_control_value_set(PocDocument *document, lxb_dom_node_t *node,
     if (state != NULL
         && (state->magic != DOCUMENT_CONTROL_STATE_MAGIC
             || state->node != node)) return false;
-    char authored[DOCUMENT_CONTROL_VALUE_LIMIT + 1u];
     size_t authored_length = 0;
     bool capture_default = state == NULL || !state->default_value_known;
     if (capture_default
         && !document_control_authored_value(
-               node, authored, &authored_length)) capture_default = false;
+               node, NULL, &authored_length)) capture_default = false;
+    if (!capture_default) authored_length = 0;
     BudgetAllocationOwner previous = document_allocation_owner_enter(document);
     size_t required_capacity = length > authored_length
         ? length + 1u : authored_length + 1u;
@@ -5016,8 +5318,8 @@ bool document_control_value_set(PocDocument *document, lxb_dom_node_t *node,
             document_allocation_owner_leave(document, previous);
             return false;
         }
-        if (authored_length != 0)
-            memcpy(default_copy, authored, authored_length);
+        (void) document_control_authored_value(node, default_copy,
+                                               &authored_length);
         default_copy[authored_length] = '\0';
     }
     if (state == NULL) state = document_control_state_ensure(document, node);
@@ -5034,14 +5336,63 @@ bool document_control_value_set(PocDocument *document, lxb_dom_node_t *node,
     }
     if (length != 0) memmove(copy, value, length);
     copy[length] = '\0';
+    if (document->control_writes_end == 0
+        || (uintptr_t) copy < document->control_writes_start)
+        document->control_writes_start = (uintptr_t) copy;
+    if ((uintptr_t) copy + length + 1u > document->control_writes_end)
+        document->control_writes_end = (uintptr_t) copy + length + 1u;
     if (copy != state->value)
         budget_free(document->budget, state->value);
     state->value = copy;
     state->length = length;
+    state->value_refused = false;
     state->value_capacity = required_capacity > state->value_capacity
         ? required_capacity : state->value_capacity;
     document_allocation_owner_leave(document, previous);
     return true;
+}
+
+bool document_control_value_forget(PocDocument *document, lxb_dom_node_t *node)
+{
+    DocumentControlState *state = document_control_state_live(node);
+    if (document == NULL || state == NULL
+        || (state->value == NULL && !state->value_refused)) return false;
+    budget_free(document->budget, state->value);
+    state->value = NULL;
+    state->length = state->value_capacity = 0;
+    state->value_refused = false;
+    return true;
+}
+
+void document_control_value_refuse(PocDocument *document, lxb_dom_node_t *node)
+{
+    DocumentControlState *state = document_control_state_ensure(document, node);
+    if (state != NULL) state->value_refused = true;
+    else document->control_value_lost = true;
+}
+
+unsigned document_control_validity(const lxb_dom_node_t *node)
+{
+    const DocumentControlState *state =
+        document_control_state_live((lxb_dom_node_t *) node);
+    return state != NULL ? state->validity : 0;
+}
+
+bool document_control_validity_set(PocDocument *document, lxb_dom_node_t *node,
+                                   unsigned flag, bool on)
+{
+    if (((document_control_validity(node) & flag) != 0) == on) return false;
+    DocumentControlState *state = document_control_state_ensure(document, node);
+    if (state == NULL) return false;
+    state->validity = (uint8_t) (state->validity ^ flag);
+    return true;
+}
+
+bool document_control_value_refused(const PocDocument *document,
+                                    lxb_dom_node_t *node)
+{
+    const DocumentControlState *state = document_control_state_live(node);
+    return state != NULL ? state->value_refused : document->control_value_lost;
 }
 
 bool document_control_value_snapshot(
@@ -5277,12 +5628,18 @@ bool document_control_default_value(
         if (live == NULL) {
             /* Snapshot the authored default transactionally by setting the
                current live value to that same default. */
-            char authored[DOCUMENT_CONTROL_VALUE_LIMIT + 1u];
             size_t authored_length = 0;
             if (!document_control_authored_value(
-                    node, authored, &authored_length)) return false;
-            if (!document_control_value_set(
-                    document, node, authored, authored_length)) return false;
+                    node, NULL, &authored_length)) return false;
+            char *authored = budget_malloc(document->budget,
+                                           authored_length + 1u);
+            bool set = authored != NULL
+                && document_control_authored_value(
+                       node, authored, &authored_length)
+                && document_control_value_set(
+                       document, node, authored, authored_length);
+            budget_free(document->budget, authored);
+            if (!set) return false;
         }
         state = document_control_state_of(node);
     }
@@ -5313,6 +5670,14 @@ bool document_option_enabled(lxb_dom_node_t *option)
              && document_attribute(option->parent, "disabled", NULL));
 }
 
+bool document_select_list_box(lxb_dom_node_t *select)
+{
+    if (!document_node_is_tag(select, LXB_TAG_SELECT)) return false;
+    if (document_attribute(select, "multiple", NULL) != NULL) return true;
+    const char *size = document_attribute(select, "size", NULL);
+    return size != NULL && strtol(size, NULL, 10) > 1;
+}
+
 /* Reset reads the authored defaults, not the browser's dirty markers.
    A live explicitly empty selection is distinct from no default. */
 static lxb_dom_node_t *select_choice(lxb_dom_node_t *select, bool reset)
@@ -5320,8 +5685,7 @@ static lxb_dom_node_t *select_choice(lxb_dom_node_t *select, bool reset)
     if (!document_node_is_tag(select, LXB_TAG_SELECT)) return NULL;
     size_t length, visited = 0;
     bool multiple = document_attribute(select, "multiple", &length) != NULL;
-    const char *size = document_attribute(select, "size", &length);
-    bool fallback = !multiple && !(size && strtol(size, NULL, 10) > 1);
+    bool fallback = !document_select_list_box(select);
     lxb_dom_node_t *first = NULL, *selected = NULL;
     for (lxb_dom_node_t *at = select->first_child; at && visited++ < 65536u;) {
         if (document_node_is_tag(at, LXB_TAG_OPTION)) {

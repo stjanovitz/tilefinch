@@ -1,0 +1,271 @@
+diff --git a/src/nanosvg.h b/src/nanosvg.h
+--- a/src/nanosvg.h
++++ b/src/nanosvg.h
+@@ -401,6 +401,11 @@
+ typedef struct NSVGradialData {
+ 	NSVGcoordinate cx, cy, r, fx, fy;
+ } NSVGradialData;
++
++#define NSVG_GRADIENT_COORDS 0x1f
++#define NSVG_GRADIENT_UNITS 0x20
++#define NSVG_GRADIENT_SPREAD 0x40
++#define NSVG_GRADIENT_XFORM 0x80
+ 
+ typedef struct NSVGgradientData
+ {
+@@ -410,9 +415,11 @@
+ 	union {
+ 		NSVGlinearData linear;
+ 		NSVGradialData radial;
++		NSVGcoordinate coords[5];
+ 	};
+ 	char spread;
+ 	char units;
++	unsigned char set;	// The attributes given: a bit for each coordinate, then NSVG_GRADIENT_*
+ 	float xform[6];
+ 	int nstops;
+ 	NSVGgradientStop* stops;
+@@ -472,7 +479,7 @@
+ 	int alignX, alignY, alignType;
+ 	float dpi;
+ 	char pathFlag;
+-	char defsFlag;
++	int defsFlag;	// How many <defs> are open.
+ 	char styleFlag;
+ } NSVGparser;
+ 
+@@ -856,44 +863,52 @@
+ 
+ static NSVGgradient* nsvg__createGradient(NSVGparser* p, const char* id, const float* localBounds, float *xform, signed char* paintType)
+ {
+-	NSVGgradientData* data = NULL;
++	NSVGgradientData merged;
++	NSVGgradientData* data = &merged;
+ 	NSVGgradientData* ref = NULL;
+-	NSVGgradientStop* stops = NULL;
+ 	NSVGgradient* grad;
+ 	float ox, oy, sw, sh, sl;
+-	int nstops = 0;
+-	int refIter;
++	float box[6] = {
++		localBounds[2] - localBounds[0], 0.0f, 0.0f,
++		localBounds[3] - localBounds[1], localBounds[0], localBounds[1]
++	};
++	int i, refIter;
+ 
+-	data = nsvg__findGradientData(p, id);
+-	if (data == NULL) return NULL;
++	ref = nsvg__findGradientData(p, id);
++	if (ref == NULL) return NULL;
++	merged = *ref;
+ 
+-	// TODO: use ref to fill in all unset values too.
+-	ref = data;
+-	refIter = 0;
+-	while (ref != NULL) {
+-		NSVGgradientData* nextRef = NULL;
+-		if (stops == NULL && ref->stops != NULL) {
+-			stops = ref->stops;
+-			nstops = ref->nstops;
+-			break;
+-		}
+-		nextRef = nsvg__findGradientData(p, ref->ref);
+-		if (nextRef == ref) break; // prevent infite loops on malformed data
+-		ref = nextRef;
+-		refIter++;
+-		if (refIter > 32) break; // prevent infite loops on malformed data
+-	}
+-	if (stops == NULL) return NULL;
++	// What a gradient leaves out comes from the one it refers to; the count
++	// ends a chain that leads back to itself.
++	for (refIter = 0; refIter < 32; refIter++) {
++		int missing;
++		ref = nsvg__findGradientData(p, ref->ref);
++		if (ref == NULL) break;
++		missing = ref->set & ~merged.set;
++		if (ref->type != merged.type) missing &= ~NSVG_GRADIENT_COORDS;
++		for (i = 0; i < 5; i++)
++			if (missing & (1 << i)) merged.coords[i] = ref->coords[i];
++		if (missing & NSVG_GRADIENT_UNITS) merged.units = ref->units;
++		if (missing & NSVG_GRADIENT_SPREAD) merged.spread = ref->spread;
++		if (missing & NSVG_GRADIENT_XFORM) memcpy(merged.xform, ref->xform, sizeof(merged.xform));
++		merged.set |= (unsigned char)missing;
++		if (merged.stops == NULL) {
++			merged.stops = ref->stops;
++			merged.nstops = ref->nstops;
++		}
++	}
++	if (merged.stops == NULL) return NULL;
+ 
+-	grad = (NSVGgradient*)malloc(sizeof(NSVGgradient) + sizeof(NSVGgradientStop)*(nstops-1));
+-	if (grad == NULL) return NULL;
++	// A shape without area has no box to paint.
++	if (data->units == NSVG_OBJECT_SPACE && !(box[0] > 0.0f && box[3] > 0.0f)) return NULL;
+ 
+-	// The shape width and height.
++	grad = (NSVGgradient*)malloc(sizeof(NSVGgradient) + sizeof(NSVGgradientStop)*(merged.nstops-1));
++	if (grad == NULL) return NULL;
++
+ 	if (data->units == NSVG_OBJECT_SPACE) {
+-		ox = localBounds[0];
+-		oy = localBounds[1];
+-		sw = localBounds[2] - localBounds[0];
+-		sh = localBounds[3] - localBounds[1];
++		// Coordinates are fractions of the shape's box, mapped onto it below.
++		ox = oy = 0.0f;
++		sw = sh = 1.0f;
+ 	} else {
+ 		ox = nsvg__actualOrigX(p);
+ 		oy = nsvg__actualOrigY(p);
+@@ -930,11 +945,13 @@
+ 	}
+ 
+ 	nsvg__xformMultiply(grad->xform, data->xform);
++	if (data->units == NSVG_OBJECT_SPACE)
++		nsvg__xformMultiply(grad->xform, box);
+ 	nsvg__xformMultiply(grad->xform, xform);
+ 
+ 	grad->spread = data->spread;
+-	memcpy(grad->stops, stops, nstops*sizeof(NSVGgradientStop));
+-	grad->nstops = nstops;
++	memcpy(grad->stops, merged.stops, merged.nstops*sizeof(NSVGgradientStop));
++	grad->nstops = merged.nstops;
+ 
+ 	*paintType = data->type;
+ 
+@@ -2839,7 +2856,10 @@
+ 
+ static void nsvg__parseGradient(NSVGparser* p, const char** attr, signed char type)
+ {
+-	int i;
++	static const char* const names[2][5] = {
++		{"x1", "y1", "x2", "y2", ""}, {"cx", "cy", "r", "fx", "fy"}
++	};
++	int i, n;
+ 	NSVGgradientData* grad = (NSVGgradientData*)malloc(sizeof(NSVGgradientData));
+ 	if (grad == NULL) return;
+ 	memset(grad, 0, sizeof(NSVGgradientData));
+@@ -2868,26 +2888,10 @@
+ 					grad->units = NSVG_OBJECT_SPACE;
+ 				else
+ 					grad->units = NSVG_USER_SPACE;
++				grad->set |= NSVG_GRADIENT_UNITS;
+ 			} else if (strcmp(attr[i], "gradientTransform") == 0) {
+ 				nsvg__parseTransform(grad->xform, attr[i + 1]);
+-			} else if (strcmp(attr[i], "cx") == 0) {
+-				grad->radial.cx = nsvg__parseCoordinateRaw(attr[i + 1]);
+-			} else if (strcmp(attr[i], "cy") == 0) {
+-				grad->radial.cy = nsvg__parseCoordinateRaw(attr[i + 1]);
+-			} else if (strcmp(attr[i], "r") == 0) {
+-				grad->radial.r = nsvg__parseCoordinateRaw(attr[i + 1]);
+-			} else if (strcmp(attr[i], "fx") == 0) {
+-				grad->radial.fx = nsvg__parseCoordinateRaw(attr[i + 1]);
+-			} else if (strcmp(attr[i], "fy") == 0) {
+-				grad->radial.fy = nsvg__parseCoordinateRaw(attr[i + 1]);
+-			} else if (strcmp(attr[i], "x1") == 0) {
+-				grad->linear.x1 = nsvg__parseCoordinateRaw(attr[i + 1]);
+-			} else if (strcmp(attr[i], "y1") == 0) {
+-				grad->linear.y1 = nsvg__parseCoordinateRaw(attr[i + 1]);
+-			} else if (strcmp(attr[i], "x2") == 0) {
+-				grad->linear.x2 = nsvg__parseCoordinateRaw(attr[i + 1]);
+-			} else if (strcmp(attr[i], "y2") == 0) {
+-				grad->linear.y2 = nsvg__parseCoordinateRaw(attr[i + 1]);
++				grad->set |= NSVG_GRADIENT_XFORM;
+ 			} else if (strcmp(attr[i], "spreadMethod") == 0) {
+ 				if (strcmp(attr[i+1], "pad") == 0)
+ 					grad->spread = NSVG_SPREAD_PAD;
+@@ -2895,10 +2899,17 @@
+ 					grad->spread = NSVG_SPREAD_REFLECT;
+ 				else if (strcmp(attr[i+1], "repeat") == 0)
+ 					grad->spread = NSVG_SPREAD_REPEAT;
+-			} else if (strcmp(attr[i], "xlink:href") == 0) {
++				grad->set |= NSVG_GRADIENT_SPREAD;
++			} else if (strcmp(attr[i], "href") == 0 || (strcmp(attr[i], "xlink:href") == 0 && grad->ref[0] == '\0')) {
+ 				const char *href = attr[i+1];
+-				strncpy(grad->ref, href+1, 62);
++				strncpy(grad->ref, *href ? href+1 : href, 62);
+ 				grad->ref[62] = '\0';
++			} else {
++				for (n = 0; n < 5; n++) {
++					if (strcmp(attr[i], names[type == NSVG_PAINT_RADIAL_GRADIENT][n]) != 0) continue;
++					grad->coords[n] = nsvg__parseCoordinateRaw(attr[i + 1]);
++					grad->set |= (unsigned char)(1 << n);
++				}
+ 			}
+ 		}
+ 	}
+@@ -2953,19 +2964,25 @@
+ {
+ 	NSVGparser* p = (NSVGparser*)ud;
+ 
+-	if (p->defsFlag) {
+-		// Skip everything but gradients and styles in defs
+-		if (strcmp(el, "linearGradient") == 0) {
+-			nsvg__parseGradient(p, attr, NSVG_PAINT_LINEAR_GRADIENT);
+-		} else if (strcmp(el, "radialGradient") == 0) {
+-			nsvg__parseGradient(p, attr, NSVG_PAINT_RADIAL_GRADIENT);
+-		} else if (strcmp(el, "stop") == 0) {
+-			nsvg__parseGradientStop(p, attr);
+-		} else if (strcmp(el, "style") == 0) {
+-			p->styleFlag = 1;
+-		}
+-		return;
++	// A gradient's own attributes reach its stops and nothing after it.
++	if (strcmp(el, "linearGradient") == 0) {
++		nsvg__pushAttr(p);
++		nsvg__parseGradient(p, attr, NSVG_PAINT_LINEAR_GRADIENT);
++	} else if (strcmp(el, "radialGradient") == 0) {
++		nsvg__pushAttr(p);
++		nsvg__parseGradient(p, attr, NSVG_PAINT_RADIAL_GRADIENT);
++	} else if (strcmp(el, "stop") == 0) {
++		nsvg__pushAttr(p);
++		nsvg__parseGradientStop(p, attr);
++		nsvg__popAttr(p);
++	} else if (strcmp(el, "style") == 0) {
++		p->styleFlag = 1;
++	} else if (strcmp(el, "defs") == 0) {
++		p->defsFlag++;
+ 	}
++	// Skip everything else in defs
++	if (p->defsFlag)
++		return;
+ 
+ 	if (strcmp(el, "g") == 0) {
+ 		nsvg__pushAttr(p);
+@@ -3000,18 +3017,8 @@
+ 		nsvg__pushAttr(p);
+ 		nsvg__parsePoly(p, attr, 1);
+ 		nsvg__popAttr(p);
+-	} else  if (strcmp(el, "linearGradient") == 0) {
+-		nsvg__parseGradient(p, attr, NSVG_PAINT_LINEAR_GRADIENT);
+-	} else if (strcmp(el, "radialGradient") == 0) {
+-		nsvg__parseGradient(p, attr, NSVG_PAINT_RADIAL_GRADIENT);
+-	} else if (strcmp(el, "stop") == 0) {
+-		nsvg__parseGradientStop(p, attr);
+-	} else if (strcmp(el, "defs") == 0) {
+-		p->defsFlag = 1;
+ 	} else if (strcmp(el, "svg") == 0) {
+ 		nsvg__parseSVG(p, attr);
+-	} else if (strcmp(el, "style") == 0) {
+-		p->styleFlag = 1;
+ 	}
+ }
+ 
+@@ -3020,11 +3027,16 @@
+ 	NSVGparser* p = (NSVGparser*)ud;
+ 
+ 	if (strcmp(el, "g") == 0) {
++		// Pushed nothing in defs.
++		if (!p->defsFlag)
++			nsvg__popAttr(p);
++	} else if (strcmp(el, "linearGradient") == 0 || strcmp(el, "radialGradient") == 0) {
+ 		nsvg__popAttr(p);
+ 	} else if (strcmp(el, "path") == 0) {
+ 		p->pathFlag = 0;
+ 	} else if (strcmp(el, "defs") == 0) {
+-		p->defsFlag = 0;
++		if (p->defsFlag > 0)
++			p->defsFlag--;
+ 	} else if (strcmp(el, "style") == 0) {
+ 		p->styleFlag = 0;
+ 	}

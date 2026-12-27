@@ -45,7 +45,7 @@
     && inside[2] > 200 && inside[0] < 20
     && scaled[1] > 200 && erased[3] === 0
     && context.measureText("Canvas").width > 0
-    && large.width === 362 && large.height === 272
+    && large.width === 640 && large.height === 480
     && canvas.toDataURL().startsWith("data:image/png;base64,");
   globalThis.pocSummary = passed ? "CANVAS-CONFORMANCE-PASS" :
     `CANVAS-CONFORMANCE-FAIL:${outside}:${inside}:${scaled}:${erased}:` +

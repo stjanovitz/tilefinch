@@ -114,7 +114,9 @@ static int test_frame_image_source_swaps(void)
         "data-r='" FRAME_MEDIA_SWATCH("ff0000") "' "
         "data-b='" FRAME_MEDIA_SWATCH("0000ff") "' "
         "data-g='" FRAME_MEDIA_SWATCH("00ff00") "' "
-        "data-bad='data:image/png;base64,AAAA'></body>";
+        "data-bad='data:image/png;base64,AAAA'><div id=roll style='width:40px;"
+        "height:9px;overflow:auto'><p style='margin:0;height:90px'></div>"
+        "</body>";
     static const char parent[] =
         "<!doctype html><body style='margin:0'><iframe id=host "
         "src='/child.html' style='border:0;width:60px;height:30px'>"
@@ -135,7 +137,7 @@ static int test_frame_image_source_swaps(void)
               NULL, NULL, true)
           && navigation_advance_runtime(&navigation, 1, 8)
           && navigation.page.frame_count == 1);
-    NavigationFrame *frame = &navigation.page.frames[0];
+    NavigationFrame *frame = navigation.page.frames[0];
     CHECK(frame_media_supply_child(&navigation, &budget, frame,
                                    "https://frame-swap.test/", child,
                                    sizeof(child) - 1));
@@ -147,6 +149,9 @@ static int test_frame_image_source_swaps(void)
           == 'r');
     CHECK(frame_media_node_entries(&frame->images, pic) == 1);
 
+    CHECK(script_runtime_evaluate_diagnostic(
+        frame->runtime, "document.getElementById('roll').scrollTop=40",
+        "https://frame-swap.test/roll.js", &frame->script_result));
     static const char *const swaps[] = {"b", "r", "b", "g", "r", "g", "b"};
     for (size_t i = 0; i < sizeof(swaps) / sizeof(swaps[0]); i++) {
         char script[96];
@@ -166,6 +171,13 @@ static int test_frame_image_source_swaps(void)
                     frame->images.count, frame->images.stats.attempted);
         CHECK(shown == swaps[i][0] && entries == 1);
     }
+
+    /* A scrolled box keeps its place through the new presentations. */
+    CHECK(script_runtime_evaluate_diagnostic(
+        frame->runtime, "globalThis.pocSummary=String("
+        "document.getElementById('roll').scrollTop)",
+        "https://frame-swap.test/roll.js", &frame->script_result));
+    CHECK(strcmp(frame->script_result.summary, "40") == 0);
 
     /* A replacement that cannot decode: the frame shows what the top-level
        page shows for the same change. */
@@ -257,7 +269,7 @@ static int frame_media_device_features_case(const char *parent)
               NULL, NULL, true)
           && navigation_advance_runtime(&navigation, 1, 8)
           && navigation.page.frame_count == 1);
-    NavigationFrame *frame = &navigation.page.frames[0];
+    NavigationFrame *frame = navigation.page.frames[0];
     CHECK(frame_media_supply_child(&navigation, &budget, frame,
                                    "https://frame-media.test/", child,
                                    sizeof(child) - 1));
@@ -498,7 +510,7 @@ static bool swap_open(NavigationSession *navigation, BrowserSession *browser,
         return true;
     }
     if (navigation->page.frame_count != 1) return false;
-    host->frame = &navigation->page.frames[0];
+    host->frame = navigation->page.frames[0];
     return frame_media_supply_child(navigation, budget, host->frame,
                                     SWAP_ORIGIN, child, strlen(child))
         && navigation_test_refresh_frame_presentation(navigation,

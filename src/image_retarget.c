@@ -18,7 +18,18 @@ typedef struct {
        distance; both true without a reader. */
     bool near;
     bool kept;
+    /* The CSS size of an inline SVG's box (layout_place_inline_svg), 16 bits
+       a side; not zero and other than another paint's: boxes_differ. */
+    bool boxes_differ;
+    uint32_t box;
 } RetargetNeed;
+
+static void retarget_note_box(RetargetNeed *need, uint32_t box)
+{
+    if (box == 0) return;
+    need->boxes_differ |= need->box != 0 && need->box != box;
+    need->box = box;
+}
 
 struct ImageRetargetPlan {
     const DrawCommand *commands;
@@ -92,11 +103,7 @@ static bool retarget_command_floats(const LayoutDocument *layout,
         if (index >= layout->fixed_ranges[r].command_start
             && index < layout->fixed_ranges[r].command_end) return true;
     }
-    for (size_t r = 0; r < layout->sticky_count; r++) {
-        if (index >= layout->sticky_ranges[r].command_start
-            && index < layout->sticky_ranges[r].command_end) return true;
-    }
-    return false;
+    return layout_sticky_range_at(layout, index) != NULL;
 }
 
 /* Whether [top, top + height) comes within `distance` of the reader's
@@ -200,6 +207,8 @@ static bool retarget_scan(const ImageResources *images,
            reductions do not compound rounding of its aspect. */
         int pw = item->full_width > 0 ? item->full_width : item->width;
         int ph = item->full_height > 0 ? item->full_height : item->height;
+        if (item->svg_box >= IMAGE_SVG_BOX_FOLLOWED)
+            retarget_note_box(need, command->text_length);
         if (pw <= 0 || ph <= 0 || draw_command_image_turned(command)) {
             need->fixed = true;
             continue;
@@ -305,7 +314,9 @@ static void retarget_replace(ImageResources *images, const void *old_identity,
     images->stats.decoded_bytes += new_bytes;
 }
 
-/* Point-samples the current surface down to width x height. */
+/* Averages the current surface down to width x height, each source pixel
+   counting as much as it is opaque. At most 16 rows and 16 columns are read
+   for one target pixel. */
 static unsigned char *retarget_sample(const ImageResources *images,
                                       const ImageResource *owner,
                                       int width, int height)
@@ -314,8 +325,35 @@ static unsigned char *retarget_sample(const ImageResources *images,
         images->budget, BUDGET_CATEGORY_RESOURCE,
         (size_t) width * (size_t) height * 4u);
     if (target == NULL) return NULL;
-    image_point_sample_rgba(owner->pixels, owner->width, owner->height,
-                            target, width, height);
+    unsigned char *out = target;
+    for (int y = 0; y < height; y++) {
+        int top = image_point_sample_index(y, owner->height, height);
+        int bottom = image_point_sample_index(y + 1, owner->height, height);
+        int step_y = (bottom - top + 15) / 16;
+        for (int x = 0; x < width; x++, out += 4) {
+            int left = image_point_sample_index(x, owner->width, width);
+            int right = image_point_sample_index(x + 1, owner->width, width);
+            uint32_t red = 0, green = 0, blue = 0, alpha = 0, area = 0;
+            int step_x = (right - left + 15) / 16;
+            for (int sy = top; sy < bottom; sy += step_y) {
+                const unsigned char *in = owner->pixels
+                    + ((size_t) sy * (size_t) owner->width + (size_t) left)
+                      * 4u;
+                for (int sx = left; sx < right;
+                     sx += step_x, in += (size_t) step_x * 4u, area++) {
+                    red += (uint32_t) in[0] * in[3];
+                    green += (uint32_t) in[1] * in[3];
+                    blue += (uint32_t) in[2] * in[3];
+                    alpha += in[3];
+                }
+            }
+            uint32_t half = alpha / 2u;
+            out[0] = alpha == 0 ? 0 : (unsigned char) ((red + half) / alpha);
+            out[1] = alpha == 0 ? 0 : (unsigned char) ((green + half) / alpha);
+            out[2] = alpha == 0 ? 0 : (unsigned char) ((blue + half) / alpha);
+            out[3] = (unsigned char) ((alpha + area / 2u) / area);
+        }
+    }
     return target;
 }
 
@@ -541,6 +579,8 @@ static void retarget_fold_need(RetargetNeed *into, const RetargetNeed *other)
     into->fixed |= other->fixed;
     into->near |= other->near;
     into->kept |= other->kept;
+    into->boxes_differ |= other->boxes_differ;
+    retarget_note_box(into, other->box);
     if (other->width > into->width) into->width = other->width;
     if (other->height > into->height) into->height = other->height;
 }
@@ -554,6 +594,93 @@ static void retarget_mark_group(ImageResources *images, const void *identity,
         item->retarget_flags = (uint8_t) ((item->retarget_flags & ~clear)
                                           | set);
     }
+}
+
+/* Whether an inline SVG is drawn for a box of another size: any other, or
+   one of another ratio when a viewBox scales it. */
+static bool retarget_box_changed(const ImageResource *owner,
+                                 const RetargetNeed *need)
+{
+    if (need->box == 0 || need->boxes_differ || owner->encoded_body != NULL)
+        return false;
+    int64_t across = need->box & UINT32_C(0xffff), down = need->box >> 16;
+    int64_t width = owner->full_width > 0 ? owner->full_width : owner->width;
+    int64_t height = owner->full_height > 0
+        ? owner->full_height : owner->height;
+    if (owner->svg_box == IMAGE_SVG_BOX_FOLLOWED)
+        return across != width || down != height;
+    int64_t apart = across * height - down * width;
+    if (apart < 0) apart = -apart;
+    return apart > width && apart > height;
+}
+
+/* Draws an inline SVG again for the box layout gave it, so that lengths in
+   percent, the alignment of its viewBox and what the box cuts are right. */
+static ImageRetargetOutcome retarget_draw_for_box(
+    ImageResources *images, ImageResource *owner, const RetargetNeed *need,
+    const ViewportContext *viewport, BrowserSession *session)
+{
+    int full_width = (int) (need->box & UINT32_C(0xffff));
+    int full_height = (int) (need->box >> 16);
+    int width = full_width, height = full_height;
+    if (viewport->scale_numerator > 0
+        && viewport->scale_numerator < viewport->scale_denominator) {
+        width = retarget_scaled(width, viewport->scale_numerator,
+                                viewport->scale_denominator);
+        height = retarget_scaled(height, viewport->scale_numerator,
+                                 viewport->scale_denominator);
+    }
+    size_t length = 1;
+    ImageResource drawn = *owner;
+    const int box[4] = {0, 0, full_width, full_height};
+    char *markup = image_svg_markup_for_box(
+        images->budget, (const char *) owner->encoded, owner->encoded_length,
+        box, false, &length);
+    if (markup == NULL && length != 0) return IMAGE_RETARGET_RETRY;
+    unsigned char *pixels = NULL;
+    drawn.encoded = (unsigned char *) markup;
+    drawn.encoded_length = length;
+    size_t held = images->stats.decoded_bytes;
+    ImageDecodeStatus status = markup == NULL
+        || (images->decoded_limit != 0
+            && ((size_t) width * (size_t) height > images->decoded_limit / 4u
+                || held > images->decoded_limit
+                       - (size_t) width * (size_t) height * 4u))
+        ? IMAGE_DECODE_DETERMINISTIC_FAILURE
+        : retarget_decode(images, &drawn, width, height, &pixels);
+    const void *identity = retarget_identity(owner);
+    if (status != IMAGE_DECODE_SUCCEEDED) {
+        budget_free(images->budget, markup);
+        if (status == IMAGE_DECODE_TRANSIENT_FAILURE) {
+            images->retarget.deferred++;
+            return IMAGE_RETARGET_RETRY;
+        }
+        retarget_mark_group(images, identity, IMAGE_RETARGET_REFUSED, 0);
+        return IMAGE_RETARGET_CHANGED;
+    }
+    unsigned char *old = owner->encoded;
+    images->stats.encoded_bytes -= owner->encoded_length
+        < images->stats.encoded_bytes ? owner->encoded_length
+                                      : images->stats.encoded_bytes;
+    images->stats.encoded_bytes += length;
+    for (size_t i = 0; i < images->count; i++) {
+        ImageResource *item = &images->items[i];
+        if (item->encoded != old) continue;
+        item->encoded = drawn.encoded;
+        item->encoded_length = length;
+        item->full_width = full_width;
+        item->full_height = full_height;
+        item->drawn_for_box = true;
+        item->retarget_flags &= (uint8_t) ~(IMAGE_RETARGET_SHRUNK
+            | IMAGE_RETARGET_GROWN | IMAGE_RETARGET_DROPPED
+            | IMAGE_RETARGET_DISTANT);
+    }
+    budget_free(images->budget, old);
+    images->retarget.rasters++;
+    retarget_replace(images, retarget_identity(owner), owner, pixels, width,
+                     height, width < full_width ? IMAGE_RETARGET_SHRUNK : 0,
+                     session);
+    return IMAGE_RETARGET_CHANGED;
 }
 
 /* The size a released surface is decoded at once painted again, and the
@@ -701,7 +828,9 @@ size_t images_retarget_decode_awaiting(ImageResources *images,
     bool awaiting = false;
     for (size_t i = 0; i < images->count && !awaiting; i++)
         awaiting = (images->items[i].retarget_flags
-                    & IMAGE_RETARGET_AWAITING_LAYOUT) != 0;
+                    & IMAGE_RETARGET_AWAITING_LAYOUT) != 0
+            || (images->items[i].svg_box >= IMAGE_SVG_BOX_FOLLOWED
+                && images->items[i].owns_encoded);
     if (!awaiting) {
         retarget_sweep_svg_parses(images);
         return 0;
@@ -714,8 +843,10 @@ size_t images_retarget_decode_awaiting(ImageResources *images,
     bool scanned = retarget_scan(images, layout, needs, reader, NULL);
     for (size_t i = 0; scanned && i < images->count; i++) {
         ImageResource *item = &images->items[i];
-        if ((item->retarget_flags & IMAGE_RETARGET_AWAITING_LAYOUT) == 0)
-            continue;
+        bool waits = (item->retarget_flags
+                      & IMAGE_RETARGET_AWAITING_LAYOUT) != 0;
+        if (!waits && (item->svg_box < IMAGE_SVG_BOX_FOLLOWED
+                       || !item->owns_encoded)) continue;
         const void *identity = retarget_identity(item);
         RetargetNeed need = needs[i];
         for (size_t j = i + 1; j < images->count; j++) {
@@ -727,7 +858,12 @@ size_t images_retarget_decode_awaiting(ImageResources *images,
         if (identity == NULL || !need.painted) continue;
         bool eligible = false;
         ImageResource *owner = retarget_owner(images, 0, identity, &eligible);
-        if (!eligible || owner->pixels != NULL) continue;
+        if (!eligible) continue;
+        if (!waits && need.near && retarget_box_changed(owner, &need)
+            && retarget_draw_for_box(images, owner, &need, &layout->viewport,
+                                     session) == IMAGE_RETARGET_CHANGED)
+            decoded++;
+        if (!waits || owner->pixels != NULL) continue;
         int full_width = owner->full_width > 0
             ? owner->full_width : owner->width;
         int full_height = owner->full_height > 0
@@ -755,6 +891,15 @@ size_t images_retarget_decode_awaiting(ImageResources *images,
         retarget_mark_group(images, identity, 0,
                             IMAGE_RETARGET_AWAITING_LAYOUT
                             | IMAGE_RETARGET_DISTANT);
+        if (inline_vector && retarget_box_changed(owner, &need)) {
+            (void) retarget_draw_for_box(images, owner, &need,
+                                         &layout->viewport, session);
+            if (owner->pixels != NULL) {
+                images->stats.inline_svg_rasterized++;
+                decoded++;
+                continue;
+            }
+        }
         /* Inline SVG markup is rasterized once at its painted size when that
            saves at least half the raster bytes (avoiding a 2nd parse in
            display retargeting). Background SVGs keep full size so first paint
@@ -788,7 +933,8 @@ size_t images_retarget_decode_awaiting(ImageResources *images,
                 images->stats.inline_svg_rasterized++;
                 size_t decoded_bytes =
                     (size_t) owner->width * (size_t) owner->height * 4u;
-                if (!shrunk && owner->owns_encoded && owner->encoded != NULL
+                if (!shrunk && owner->svg_box != IMAGE_SVG_BOX_FOLLOWED
+                    && owner->owns_encoded && owner->encoded != NULL
                     && owner->encoded_body == NULL
                     && owner->encoded_length > decoded_bytes / 2u) {
                     const void *new_identity = retarget_identity(owner);
@@ -880,6 +1026,7 @@ ImageRetargetOutcome images_retarget_display_step(
     if (images == NULL || layout == NULL || images->count == 0
         || images->budget == NULL) return IMAGE_RETARGET_IDLE;
     uint64_t started = tilefinch_platform_monotonic_time_us();
+    images->retarget.repaint = NULL;
     struct ImageRetargetPlan *plan = images->retarget_plan;
     if (plan != NULL && (plan->generation != generation
         || plan->commands != layout->commands || plan->items != images->items
@@ -975,6 +1122,14 @@ ImageRetargetOutcome images_retarget_display_step(
         bool distant = reader != NULL && retarget_distant_eligible(owner);
         bool marked_distant = reader != NULL
             && (flags & IMAGE_RETARGET_DISTANT) != 0;
+        if (need.painted && (need.near || !(distant || marked_distant))
+            && retarget_box_changed(owner, &need)) {
+            outcome = retarget_draw_for_box(images, owner, &need,
+                                            &layout->viewport, session);
+            if (outcome == IMAGE_RETARGET_CHANGED)
+                images->retarget.repaint = owner->pixels;
+            goto done;
+        }
         if (owner->pixels == NULL) {
             /* Released while unpainted: decode once it is painted again, at
                the painted size (never above the original). A distant SVG
@@ -1018,8 +1173,13 @@ ImageRetargetOutcome images_retarget_display_step(
             goto done;
         }
         bool vector = (owner->retarget_flags & IMAGE_RETARGET_VECTOR) != 0;
-        bool larger = need.fixed || need.width > owner->width
-            || need.height > owner->height;
+        /* A raster first decoded below its source is only worth another
+           decode when a paint enlarges it visibly. */
+        bool first_reduced = !vector && (flags & IMAGE_RETARGET_SHRUNK) == 0;
+        int slack_width = first_reduced ? owner->width / 8 : 0;
+        int slack_height = first_reduced ? owner->height / 8 : 0;
+        bool larger = need.fixed || need.width - slack_width > owner->width
+            || need.height - slack_height > owner->height;
         if (larger) {
             if (owner->width >= full_width && owner->height >= full_height)
                 continue;
@@ -1032,12 +1192,13 @@ ImageRetargetOutcome images_retarget_display_step(
                 SIZE_MAX, &fit_width, &fit_height, &needed);
             if (!budget_make_room(images->budget, needed))
                 continue;
-            /* A raster grows back to its first-decoded size. SVG markup is
-               rasterized at the painted size instead, at least doubling, so
-               a size that keeps growing (zoom steps, an animation) costs a
-               few rasterizations at most; neither is reduced again. */
+            /* A reduced raster grows back to its first-decoded size. SVG
+               markup, and a raster first decoded below its source, take the
+               painted size instead, at least doubling, so a size that keeps
+               growing (zoom steps, an animation) costs a few decodes at
+               most; neither is reduced again. */
             int width = full_width, height = full_height;
-            if (vector && !need.fixed) {
+            if (!need.fixed && (vector || first_reduced)) {
                 width = need.width > 2 * owner->width
                     ? need.width : 2 * owner->width;
                 height = need.height > 2 * owner->height
@@ -1057,6 +1218,8 @@ ImageRetargetOutcome images_retarget_display_step(
             outcome = retarget_restore(
                 images, owner, identity, width, height,
                 IMAGE_RETARGET_GROWN, session, &images->retarget.grows);
+            if (owner->pixels != identity)
+                images->retarget.repaint = owner->pixels;
             goto done;
         }
         if ((flags & IMAGE_RETARGET_GROWN) != 0
@@ -1080,6 +1243,7 @@ ImageRetargetOutcome images_retarget_display_step(
         retarget_replace(images, identity, owner, pixels, need.width,
                          need.height, IMAGE_RETARGET_SHRUNK, session);
         images->retarget.shrinks++;
+        images->retarget.repaint = pixels;
         outcome = IMAGE_RETARGET_CHANGED;
         goto done;
     }

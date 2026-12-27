@@ -6,6 +6,7 @@
 
 #include "navigation/navigation_internal.h"
 #include "navigation/navigation_probes.h"
+#include "style_mutation.h"
 
 /* Classifies a script mutation journal before relayout: transient,
    semantic-only and paint-only focus changes, plus node retirement binding. */
@@ -96,40 +97,11 @@ bool navigation_head_scripts_are_nonvisual(const NavigationPage *page,
     return style.display == DISPLAY_NONE;
 }
 
-/* The stylesheet's recorded sources are compared by address during style
-   append; one that is freed could be mistaken for a later element at its
-   address. A plain <style> leaves a NULL in its place, by which the next
-   append takes its rules out (navigation_append_style_sources_in_place);
-   for any other the sheet stops vouching for every source. Until the next
-   rebuild its adopted rules apply by document scope alone, and the next
-   relayout rebuilds (navigation_relayout_body). */
-static void navigation_retire_style_sources(Stylesheet *sheet,
-                                            const lxb_dom_node_t *root)
-{
-    if (sheet->style_sources_bounded_out) return;
-    for (size_t i = 0; i < sheet->style_source_count; i++) {
-        size_t depth = 0;
-        for (const lxb_dom_node_t *at = sheet->style_source_nodes[i];
-             at != NULL; at = at->parent) {
-            if (at == root || ++depth > 4096) {
-                if (at == root && stylesheet_style_source_removable(
-                        sheet, sheet->style_source_nodes[i])) {
-                    sheet->style_source_nodes[i] = NULL;
-                    break;
-                }
-                sheet->style_sources_bounded_out = true;
-                return;
-            }
-        }
-    }
-}
-
-static void navigation_retire_subtree(void *opaque,
-                                      const lxb_dom_node_t *root)
+void navigation_retire_subtree(void *opaque, const lxb_dom_node_t *root)
 {
     NavigationSession *session = opaque;
     if (session == NULL) return;
-    navigation_retire_style_sources(&session->page.stylesheet, root);
+    stylesheet_retire_subtree(&session->page.stylesheet, root);
     /* The read-time scope may name a host inside: walk the whole document. */
     if (session->page.read_sheet_settle.host_count != 0) {
         session->page.read_sheet_settle.whole_document = true;
@@ -161,7 +133,7 @@ static void navigation_stream_retire_subtree(void *opaque,
                                              const lxb_dom_node_t *root)
 {
     NavigationDocumentStream *stream = opaque;
-    navigation_retire_style_sources(&stream->blocking_stylesheet, root);
+    stylesheet_retire_subtree(&stream->blocking_stylesheet, root);
     layout_reuse_cache_retire_subtree(stream->preview_layout_reuse, root);
 }
 
@@ -190,29 +162,13 @@ bool navigation_mutation_is_transient(
         && record->kind != SCRIPT_MUTATION_INLINE_STYLE
         && record->kind != SCRIPT_MUTATION_TEXT
         && record->kind != SCRIPT_MUTATION_INNER_HTML) return false;
-    const lxb_dom_node_t *ancestors[64];
-    size_t depth = 0;
-    for (const lxb_dom_node_t *at = record->node; at != NULL; at = at->parent) {
-        if (at->type == LXB_DOM_NODE_TYPE_DOCUMENT || depth == 64) return false;
-        ancestors[depth++] = at;
-    }
-    /* Every accepted record is inside a now-detached root whose *earlier*
-       first child mutation inserted detached content. Connected-node moves
-       and pre-existing removals remain observable changes even if their final
-       parent happens to be a transient probe. No allocation or DOM rewrite. */
-    for (size_t i = 0; i <= index; i++) {
-        const ScriptMutationRecord *first = &mutations->records[i];
-        if (!first->inserted_from_detached) continue;
-        for (size_t ancestor = 0; ancestor < depth; ancestor++) {
-            if (ancestors[ancestor] == first->node) {
-                SCRIPT_MUTATION_FACT_ACTED(mutations, first,
-                                           SCRIPT_MUTATION_EFFECT_INSERTED,
-                                           "transient");
-                return true;
-            }
-        }
-    }
-    return false;
+    uint16_t first = script_mutation_containing_insert(
+        mutations, record->node, index + 1u, true);
+    if (first)
+        SCRIPT_MUTATION_FACT_ACTED(mutations, &mutations->records[first - 1u],
+                                   SCRIPT_MUTATION_EFFECT_INSERTED,
+                                   "transient");
+    return first != 0;
 }
 
 static bool navigation_attribute_is_non_presentational(const char *name)
@@ -309,7 +265,8 @@ static bool navigation_focus_parent_style(
         bool translation_only = parent->transform_scale_q14 == 16384
             && parent->individual_rotate_quadrants == 0
             && !parent->transform_mirrored
-            && !parent->has_perspective;
+            && !parent->has_perspective
+            && style_transform_turn(sheet, parent) == NULL;
         if (parent->opacity != 255
             || (parent->has_transform && !translation_only)
             || parent->has_filter)
@@ -344,7 +301,13 @@ static bool navigation_focus_paint_candidate(
     bool valid = false;
     for (unsigned pass = 0; pass < 4; pass++) {
         int l, u, r, b;
-        if (pass == 3) {
+        if (pass == 3 && candidate->normal.text_decoration_state
+                != candidate->focused.text_decoration_state) {
+            if (!layout_apply_focus_underline(&session->page.layout, candidate->node,
+                    computed_style_has_text_underline(candidate->focused_now
+                        ? &candidate->focused : &candidate->normal),
+                    dry_run, &l, &u, &r, &b)) return false;
+        } else if (pass == 3) {
             if (candidate->change != STYLE_FOCUS_CHANGE_COLOR_PAINT_ONLY) continue;
             if (!layout_apply_focus_color_paint(&session->page.layout,
                     candidate->node,
@@ -429,6 +392,13 @@ bool navigation_focus_geometry_unchanged(
         if (change == STYLE_FOCUS_CHANGE_UNSAFE
             || change == STYLE_FOCUS_CHANGE_PSEUDO_TRANSLATION_ONLY
             || style_focus_pseudo_changes(&translation)) return false;
+        if (normal.text_decoration_state != focused.text_decoration_state) {
+            int l, t, r, b;
+            bool on = document_attribute(record->node, "data-tilefinch-focus", NULL) != NULL;
+            if (!layout_apply_focus_underline(&session->page.layout, record->node,
+                    computed_style_has_text_underline(on ? &focused : &normal),
+                    true, &l, &t, &r, &b)) return false;
+        }
     }
     return true;
 }
@@ -578,7 +548,9 @@ bool navigation_mutations_are_paint_only_focus(
        but its match lists are not. A recoloured element's descendants
        inherit the colour. */
     for (size_t i = 0; i < mutations->count; i++) {
-        if (candidates[i].change == STYLE_FOCUS_CHANGE_COLOR_PAINT_ONLY)
+        if (candidates[i].change == STYLE_FOCUS_CHANGE_COLOR_PAINT_ONLY
+            || candidates[i].normal.text_decoration_state
+                != candidates[i].focused.text_decoration_state)
             layout_reuse_cache_invalidate_local_focus(
                 session->page.layout_reuse, candidates[i].node);
         else

@@ -1162,9 +1162,6 @@
       const transformer = {
         transform(value) {
           const chunk = compressionChunk(value);
-          if (chunks.length >= streamQueueLimit ||
-              chunk.byteLength > compressionByteLimit - bytes)
-            throw new RangeError("compression input exceeds bounded size");
           chunks.push(chunk);
           bytes += chunk.byteLength;
         },
@@ -1187,7 +1184,7 @@
         },
       };
       largeStreamEndpoints.add(transformer);
-      /* The bounded whole-input codec emits only at flush. Allow it to
+      /* The whole-input codec emits only at flush. Allow it to
          accept input before there is any output consumers could read. */
       return new TransformStream(transformer, undefined, { highWaterMark: 1 });
     };

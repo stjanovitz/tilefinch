@@ -7,7 +7,7 @@ external-cancel=0
 transport-timeout=0
 error=
 status=200
-length=120
+length=139
 effective-url=https://refresh.test/href
 content-type=text/html; charset=utf-8
 server=fixture

@@ -12,6 +12,7 @@
   const order = [];
   form.addEventListener("submit", (event) => order.push("submit:" + event.isTrusted));
   form.addEventListener("formdata", () => order.push("formdata"));
+  // The close event is queued: it runs after this script, never inside it.
   dialog.addEventListener("close", () => order.push("close"));
   outer.showModal();
   dialog.showModal();
@@ -25,7 +26,7 @@
   accept.click();
   check("normal click closes only closest", outer.open && !dialog.open);
   check("button value", dialog.returnValue === "yes");
-  check("submit/formdata/close", order.join() === "submit:true,submit:true,formdata,close");
+  check("submit/formdata", order.join() === "submit:true,submit:true,formdata");
   if (dialog.open) {
     globalThis.pocSummary = "FAIL " + errors.join(", ");
     return;
@@ -33,7 +34,7 @@
   dialog.showModal();
   form.submit();
   check("submit bypasses event and keeps result", !dialog.open &&
-    dialog.returnValue === "yes" && order.slice(-2).join() === "formdata,close");
+    dialog.returnValue === "yes" && order.at(-1) === "formdata" && !order.includes("close"));
   dialog.show();
   form.requestSubmit(unset);
   check("missing value keeps result", !dialog.open && dialog.returnValue === "yes");
@@ -53,9 +54,9 @@
   form.requestSubmit(image);
   check("formdata changes method; image coordinates use form convention",
     !dialog.open && dialog.returnValue === "0,0");
-  const closeCount = order.length;
+  const count = order.length;
   outside.requestSubmit(outside.querySelector("button"));
   check("no ancestor does not navigate", !globalThis.__tilefinchSubmitted);
-  check("only one close", order.length === closeCount);
+  check("nothing more submitted", order.length === count);
   globalThis.pocSummary = errors.length ? "FAIL " + errors.join(", ") : "OK";
 })();

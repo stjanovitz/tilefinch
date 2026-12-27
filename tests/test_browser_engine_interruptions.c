@@ -316,8 +316,77 @@ static bool interruption_checkpoint(void *opaque, const char *phase, size_t work
     return !p->font_work;
 }
 
+/* A held direction and its reversal arrive at the native feedback boundary.
+   Drain each queued step only after the previous author handler returns. */
+typedef struct { unsigned count; int queued; } FocusBurst;
+
+static bool queue_focus_step(void *opaque, const char *phase, size_t work)
+{
+    FocusBurst *burst = opaque;
+    if (work && !strcmp(phase, "page-focus-feedback")) {
+        burst->count++;
+        burst->queued = burst->count == 1 ? 1 : burst->count < 4 ? -1 : 0;
+    }
+    return true;
+}
+
+static int test_focus_burst(void)
+{
+    char html[16384] = "<!doctype html><style>a{display:block;height:32px}"
+        "a:focus .child{width:100px}.panel\\/list:focus-within p{height:40px}"
+        "</style><a href='/1' id=a>A</a><a href='/2' id=b>B</a><a href='/3' id=c>C</a>"
+        "<div hidden>";
+    size_t len = strlen(html);
+    for (unsigned i = 0; i < 1100; i++, len += 7) memcpy(html + len, "<i></i>", 7);
+    memcpy(html + len, "</div>", 7);
+    BrowserDeviceProfile profile;
+    browser_device_profile_psp3000(&profile);
+    BrowserConfig config;
+    browser_config_init(&config, &profile);
+    config.javascript.enabled = config.javascript.document_scripts_enabled = true;
+    char error[256] = {0};
+    BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    CHECK(engine && browser_engine_commit_html(engine, "https://burst.test/", html, len + 6, true));
+    NavigationSession *nav = browser_engine_navigation(engine);
+    CHECK(browser_engine_focus_node(engine,
+        test_reader_find_id(lxb_dom_interface_node(nav->page.document.html), "a"))
+        && browser_engine_render_frame(engine, NULL));
+    ScriptResult result = {0};
+    CHECK(script_runtime_evaluate_diagnostic(nav->page.runtime,
+        "var moves='';document.querySelectorAll('a').forEach(function(a){"
+        "a.addEventListener('focus',function(){moves+=this.id;void this.offsetWidth;});});"
+        "void document.body.offsetWidth;", "<burst>", &result) && result.success);
+    size_t builds = result.geometry_snapshot_builds, layouts = nav->incremental_relayouts;
+    size_t pixels = 0;
+    static uint16_t initial[480 * 272];
+    const uint16_t *frame = browser_engine_framebuffer(engine, &pixels);
+    CHECK(frame && pixels == 480 * 272);
+    memcpy(initial, frame, sizeof(initial));
+    FocusBurst burst = { .queued = 1 };
+    TilefinchPlatformServices services = { .context = &burst, .cooperate = queue_focus_step };
+    for (unsigned i = 0; i < 4; i++) {
+        CHECK(burst.queued != 0);
+        int dir = burst.queued;
+        burst.queued = 0;
+        tilefinch_platform_set_services(&services);
+        bool moved = browser_engine_focus_direction(engine,
+            dir > 0 ? CONTROLLER_FOCUS_DOWN : CONTROLLER_FOCUS_UP);
+        tilefinch_platform_set_services(NULL);
+        CHECK(moved && burst.count == i + 1 && browser_engine_render_frame(engine, NULL));
+        CHECK(navigation_current(nav)->scroll_y == 0);
+    }
+    CHECK(!burst.queued && script_runtime_evaluate_diagnostic(nav->page.runtime,
+        "if(moves!=='bcba')throw Error(moves)", "<burst-order>", &result) && result.success);
+    CHECK(result.geometry_snapshot_builds == builds && nav->incremental_relayouts == layouts);
+    CHECK(!memcmp(initial, browser_engine_framebuffer(engine, &pixels), sizeof(initial)));
+    CHECK(browser_engine_shutdown(engine));
+    browser_engine_destroy(engine);
+    return 0;
+}
+
 int test_background_interruption_journey(void)
 {
+    CHECK(test_focus_burst() == 0);
     CHECK(test_paint_preparation_preserves_incumbent() == 0);
     CHECK(test_focus_feedback_before_author_work(true) == 0);
     CHECK(test_focus_feedback_before_author_work(false) == 0);

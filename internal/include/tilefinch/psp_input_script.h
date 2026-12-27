@@ -113,6 +113,8 @@ typedef struct {
     uint32_t stalled_ticks;
     uint64_t stall_started_us;
     bool armed;
+    /* Timing runs must not block the next press on validation VRAM reads. */
+    bool no_focus_hashes;
     bool finished;
     bool stalled;
     bool reached_end;

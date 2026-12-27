@@ -1012,6 +1012,94 @@ static int test_fixed_image_publication(void)
         CHECK(reference_count == count && actual == frame_checksum(reference, reference_count)
             && nav->page.layout.height == retained_height);
     }
+    /* The discovered single background behind an inline link can bind
+       a square sprite in place. Exercise cancellation, stale resources and
+       geometry that must still take the full-flow fallback. */
+    enum {
+        ICON_OK, ICON_FILTER, ICON_RATIO, ICON_SOURCE, ICON_STALE, ICON_REPEAT,
+        ICON_LAYERS, ICON_CLONE
+    };
+    for (unsigned lane = ICON_OK; lane <= ICON_CLONE; lane++) {
+        fetch_trace_end();
+        CHECK(fetch_trace_replay_begin_response_keyed(replay, error, sizeof(error)));
+        nav->external_resources_enabled = false;
+        char html[768];
+        int length = snprintf(html, sizeof(html),
+            "<!doctype html><title>Link icon</title><p style='%s'>Before "
+            "<a id=icon href='#end' style='background-image:"
+            "url(https://i.ytimg.com/vi/TFTEST00002/default.jpg)%s;"
+            "background-size:12px auto;background-position:75%% 50%%;"
+            "background-repeat:%s;border:1px solid green;padding-right:16px;"
+            "background-clip:padding-box;%s'>%s</a> after</p>",
+            lane == ICON_FILTER ? "filter:invert(1)" : "width:160px",
+            lane == ICON_LAYERS ? ",linear-gradient(red,blue)" : "",
+            lane == ICON_REPEAT ? "repeat" : "no-repeat",
+            lane == ICON_CLONE ? "box-decoration-break:clone" : "",
+            lane == ICON_CLONE
+                ? "one two three four five six seven eight nine ten eleven twelve"
+                : "Sample");
+        CHECK(length > 0 && (size_t) length < sizeof(html)
+            && browser_engine_commit_html(engine, "https://i.ytimg.com/fixture/",
+                html, (size_t) length, true));
+        nav = browser_engine_navigation(engine);
+        if (nav->page.layout_reuse == NULL)
+            nav->page.layout_reuse = layout_reuse_cache_create(nav->budget);
+        CHECK(nav->page.layout_reuse != NULL);
+        layout_reuse_cache_record_unresolved_visuals(nav->page.layout_reuse, true);
+        CHECK(navigation_relayout(nav));
+        layout_reuse_cache_record_unresolved_visuals(nav->page.layout_reuse, false);
+        CHECK(nav->page.images.count == 0
+            && nav->page.layout.visual_priority_count == 1);
+        const DrawCommand *commands = nav->page.layout.commands;
+        size_t before_relayouts = nav->performance.background_image_relayouts;
+        CHECK(browser_engine_render_frame(engine, NULL));
+        const uint16_t *empty = browser_engine_framebuffer(engine, &count);
+        uint64_t pending_hash = frame_checksum(empty, count);
+        navigation_enable_external_resources(nav, 16, 2u * MIB, 512u * 1024u,
+            24, 4u * MIB, MIB, 4u * MIB, 1000);
+        nav->page.resource_scheduler = fetch_scheduler_create_in_domain(
+            nav->page.fetch_domain, 4, 4u * MIB);
+        nav->page.visual_batch_targets = budget_malloc(
+            nav->budget, sizeof(ImagePriorityTarget));
+        CHECK(nav->page.resource_scheduler != NULL
+            && nav->page.visual_batch_targets != NULL);
+        nav->page.visual_batch_targets[0] = nav->page.layout.visual_priority_targets[0];
+        nav->page.visual_batch_count = 1;
+        VisualPublicationProbe probe = {.navigation = nav, .mode = 0};
+        TilefinchPlatformServices services = {
+            .context = &probe, .cooperate = test_visual_publication_cooperate};
+        tilefinch_platform_set_services(&services);
+        NavigationBackgroundWorkOutcome result = navigation_run_background_resources(nav);
+        tilefinch_platform_set_services(NULL);
+        CHECK(result == NAVIGATION_BACKGROUND_WORK_SUCCESS
+            && nav->page.visual_image_publication_pending
+            && nav->page.images.count == 1 && nav->page.layout.commands == commands);
+        CHECK(browser_engine_render_frame(engine, NULL));
+        empty = browser_engine_framebuffer(engine, &count);
+        CHECK(frame_checksum(empty, count) == pending_hash);
+        if (lane == ICON_RATIO) nav->page.images.items[0].source_width = 8;
+        if (lane == ICON_SOURCE) nav->page.images.items[0].source_hash ^= 1u;
+        if (lane == ICON_STALE) nav->page.layout.image_content_generation++;
+        CHECK(navigation_run_background_resources(nav) == NAVIGATION_BACKGROUND_WORK_SUCCESS);
+        CHECK(!nav->page.visual_image_publication_pending
+            && nav->performance.background_image_relayouts
+                == before_relayouts + (lane > ICON_FILTER));
+        if (lane <= ICON_FILTER) CHECK(nav->page.layout.commands == commands);
+        if (lane == ICON_FILTER) {
+            bool filtered = false;
+            for (size_t k = 0; k < nav->page.layout.count; k++)
+                if (commands[k].type == DRAW_IMAGE && commands[k].image != NULL
+                    && draw_command_filter_code(&commands[k]) != 0) filtered = true;
+            CHECK(filtered);
+        }
+        CHECK(browser_engine_render_frame(engine, NULL));
+        actual_pixels = browser_engine_framebuffer(engine, &count);
+        actual = frame_checksum(actual_pixels, count);
+        if (lane == ICON_OK) CHECK(actual != pending_hash);
+        CHECK(navigation_relayout(nav) && browser_engine_render_frame(engine, NULL));
+        reference = browser_engine_framebuffer(engine, &reference_count);
+        CHECK(reference_count == count && actual == frame_checksum(reference, reference_count));
+    }
     fetch_trace_end();
     for (size_t i = 0; i < 4; i++) {
         char file[256];
@@ -2331,8 +2419,7 @@ static bool write_google_identity_replay(
         && fclose(trace) == 0;
 }
 
-static void remove_google_identity_replay(const char *directory,
-                                          size_t count)
+static void remove_records_replay(const char *directory, size_t count)
 {
     char path[256];
     for (size_t i = 0; i < count; i++) {
@@ -2823,7 +2910,7 @@ static int test_google_search_identity(void)
     fetch_trace_end();
     CHECK(browser_engine_shutdown(engine));
     browser_engine_destroy(engine);
-    remove_google_identity_replay(replay, record_count);
+    remove_records_replay(replay, record_count);
     site_identity_reset();
     return 0;
 }
@@ -3151,7 +3238,7 @@ static int test_google_accounts_identity(void)
           && accounts_identity_realm(navigation->page.runtime, google_ua,
                                      result)
           && navigation->page.frame_count == 1u
-          && accounts_identity_realm(navigation->page.frames[0].runtime,
+          && accounts_identity_realm(navigation->page.frames[0]->runtime,
                                      google_ua, result));
 
     /* Out of accounts.google.com (YouTube's sign-in hands off through
@@ -3305,7 +3392,7 @@ static int test_google_accounts_identity(void)
     faults->replay_lane_runs_page_hops = false;
     CHECK(browser_engine_shutdown(engine));
     browser_engine_destroy(engine);
-    remove_google_identity_replay(replay, record_count);
+    remove_records_replay(replay, record_count);
     site_identity_reset();
     return 0;
 }
@@ -3617,7 +3704,7 @@ static int test_accounts_password_redirect_chain(void)
     faults->replay_lane_runs_page_hops = false;
     CHECK(browser_engine_shutdown(engine));
     browser_engine_destroy(engine);
-    remove_google_identity_replay(replay, record_count);
+    remove_records_replay(replay, record_count);
     site_identity_reset();
     return 0;
 }
@@ -3851,7 +3938,7 @@ static int test_long_redirect_hop_chain(void)
     faults->replay_lane_runs_page_hops = false;
     CHECK(browser_engine_shutdown(engine));
     browser_engine_destroy(engine);
-    remove_google_identity_replay(replay, record_count);
+    remove_records_replay(replay, record_count);
     return 0;
 }
 
@@ -4000,7 +4087,7 @@ static int test_handoff_chain_facts(void)
     faults->replay_lane_runs_page_hops = false;
     CHECK(browser_engine_shutdown(engine));
     browser_engine_destroy(engine);
-    remove_google_identity_replay(replay, record_count);
+    remove_records_replay(replay, record_count);
     return 0;
 }
 
@@ -4119,7 +4206,7 @@ static int test_worker_path_response_cookies(void)
     faults->replay_lane_runs_page_hops = false;
     CHECK(browser_engine_shutdown(engine));
     browser_engine_destroy(engine);
-    remove_google_identity_replay(replay, record_count);
+    remove_records_replay(replay, record_count);
     return 0;
 }
 
@@ -4945,7 +5032,7 @@ static int test_blank_reader_frontend_recovery(void)
        become an automatic failure surface when the bounded extractor could
        not inspect or retain the complete document. */
     static const char bounded_prefix[] =
-        "<!doctype html><style>.staged{transform:scale(0)}</style><body>"
+        "<!doctype html><style>.staged{position:absolute;clip:rect(0,0,0,0)}</style><body>"
         "<article class=staged><h1>Oversized report</h1>";
     static const char bounded_unit[] =
         "<p>Bounded semantic paragraph with useful retained evidence.</p>";
@@ -5242,7 +5329,7 @@ static int test_blank_reader_frontend_recovery(void)
        independently useful extracted semantic tree of this main-root
        article whatever its confidence. */
     static const char degraded_article[] =
-        "<!doctype html><style>.staged{transform:scale(0)}</style><body>"
+        "<!doctype html><style>.staged{position:absolute;clip:rect(0,0,0,0)}</style><body>"
         "<main class=staged>" RECOVERY_PROSE
         "<a href=/details>Read details</a></main>"
         "<script>throw new Error('bundle initialization failed')"
@@ -6348,7 +6435,7 @@ static int test_basic_view_admission_and_presentation(void)
     return 0;
 }
 
-static int test_basic_view_recovery_memory_limited_case(bool late)
+static int test_basic_view_recovery_memory_limited_case(bool late, bool shell)
 {
     BrowserDeviceProfile profile;
     browser_device_profile_psp3000(&profile);
@@ -6366,11 +6453,11 @@ static int test_basic_view_recovery_memory_limited_case(bool late)
         browser_engine_navigation(engine), true);
     browser_engine_test_set_recovery_time_us(UINT64_MAX);
     static const char page_format[] =
-        "<!doctype html><header><a href='/'>Home</a></header>"
+        "<!doctype html>%s<header><a href='/'>Home</a></header>"
         "<main><h1>Retained catalog</h1><p>The useful server response "
         "survives an application that cannot initialize on this device.</p>"
-        "<p><a id=next href='/next'>Next entry</a></p>"
-        "<p><a id=jump href='#end'>Jump to final entry</a></p>"
+        "%s<p><a id=next href='/next'>Next entry</a></p>"
+        "<p><a id=jump href='#end'>Jump to final entry</a></p>%s"
         "<form role=search action='/find'><label>Search<input name=q></label>"
         "<button id=submit>Go</button></form>"
         "<p>First retained catalog paragraph.</p>"
@@ -6388,9 +6475,11 @@ static int test_basic_view_recovery_memory_limited_case(bool late)
         "'LATE AUTHOR REPLACEMENT';},60000);"
         "function exhaust(){globalThis.hold=[];for(let i=0;i<50000;i++)"
         "hold.push({value:i,text:'stored-'+i});}%s</script>";
-    char page[sizeof(page_format) + 64u];
+    char page[sizeof(page_format) + 192u];
     int length = snprintf(page, sizeof(page), page_format,
-                          late ? "setTimeout(exhaust,1000);" : "exhaust();");
+        shell ? "<a href='#'>Open</a><a href='javascript:void(0)'>Menu</a>" : "",
+        shell ? "<header>" : "", shell ? "</header>" : "",
+        late ? "setTimeout(exhaust,1000);" : "exhaust();");
     CHECK(length > 0 && (size_t)length < sizeof(page));
     CHECK(browser_engine_commit_html(engine, "https://catalog.example.test/",
                                     page, (size_t)length, true));
@@ -6414,8 +6503,46 @@ static int test_basic_view_recovery_memory_limited_case(bool late)
         (void) browser_engine_advance_runtime(engine, 1u, 4u, NULL);
         recovery = browser_engine_prepare_basic_view_recovery(engine, &basic);
     }
-    CHECK(recovery == BROWSER_BASIC_VIEW_RECOVERY_AVAILABLE
-          && basic.kind == READER_PAGE_BASIC && basic.retained_forms == 1u);
+    if (shell) {
+        CHECK(recovery == BROWSER_BASIC_VIEW_RECOVERY_AVAILABLE);
+    } else {
+        CHECK(recovery == BROWSER_BASIC_VIEW_RECOVERY_NONE && !basic.prepared
+              && !navigation->page.reader_root && !navigation->page.runtime);
+        lxb_dom_node_t *raw = test_reader_find_id(
+            lxb_dom_interface_node(navigation->page.document.html), "next");
+        ControllerAction follow = {0};
+        CHECK(raw && browser_engine_focus_node(engine, raw)
+              && browser_engine_activate(engine, &follow)
+              && follow.type == CONTROLLER_ACTION_NAVIGATE
+              && !strcmp(follow.url, "https://catalog.example.test/next"));
+        /* A hit region is not enough: an invisible link under a page of
+           unrelated text or a short loading label still needs recovery. */
+        static const char prose[] =
+            "This paragraph survives the failed script and is long enough "
+            "to be useful to someone reading the page.";
+        DrawCommand painted[] = {
+            {.type = DRAW_TEXT, .text = prose, .text_length = sizeof(prose)-1,
+             .width = 400, .height = 24, .opacity_scale = 256},
+            {.type = DRAW_TEXT, .text = "Next", .text_length = 4,
+             .width = 30, .height = 12, .y = 28}
+        };
+        LinkRegion region = {.node = raw, .url = "/next", .url_length = 5,
+                             .y = 28, .width = 30, .height = 12};
+        LayoutDocument sample = {.links = &region, .link_count = 1,
+            .commands = painted, .count = 2, .height = 48,
+            .viewport = navigation->page.layout.viewport};
+        CHECK(!reader_layout_has_static_content(&sample));
+        painted[1].opacity_scale = 256;
+        CHECK(reader_layout_has_static_content(&sample));
+        region.pointer_transparent = true;
+        CHECK(!reader_layout_has_static_content(&sample));
+        region.pointer_transparent = false;
+        painted[0].opacity_scale = 0;
+        CHECK(!reader_layout_has_static_content(&sample));
+        /* The manual switch must still work on the very same document. */
+        CHECK(browser_engine_prepare_basic_view(engine, &basic));
+    }
+    CHECK(basic.kind == READER_PAGE_BASIC && basic.retained_forms == 1u);
     char css[SITE_ADAPTER_READER_CSS_LIMIT], adapter[32];
     CHECK(site_adapter_reader_css("https://catalog.example.test/",
               SITE_ADAPTER_READER_FONT_SANS, 100u, css, sizeof(css),
@@ -6499,8 +6626,9 @@ static int test_basic_view_recovery_memory_limited_case(bool late)
 
 static int test_basic_view_recovery_memory_limited_with_navigation(void)
 {
-    CHECK(test_basic_view_recovery_memory_limited_case(false) == 0);
-    CHECK(test_basic_view_recovery_memory_limited_case(true) == 0);
+    CHECK(test_basic_view_recovery_memory_limited_case(false, false) == 0);
+    CHECK(test_basic_view_recovery_memory_limited_case(true, false) == 0);
+    CHECK(test_basic_view_recovery_memory_limited_case(false, true) == 0);
     return 0;
 }
 
@@ -6511,6 +6639,45 @@ static int test_basic_view_recovery_memory_limited_with_navigation(void)
    The page whose content never appeared is due for another look and is
    offered Basic with its links and declared video; the page that kept its
    content after the same error is left alone. */
+/* An image button submits its form and sends the pressed place. */
+static int test_image_button_submits_place(void)
+{
+    BrowserDeviceProfile profile;
+    browser_device_profile_psp3000(&profile);
+    BrowserConfig config;
+    browser_config_init(&config, &profile);
+    config.memory_limit = 16u * MIB;
+    config.javascript.enabled = false;
+    char error[128] = {0};
+    BrowserEngine *engine =
+        browser_engine_create(&config, error, sizeof(error));
+    CHECK(engine != NULL);
+    static const char page[] =
+        "<!doctype html><form action=/find><input name=q value=tea>"
+        "<input id=named type=image name=go alt=Go>"
+        "<input id=plain type=image alt=Go></form>";
+    CHECK(browser_engine_commit_html(engine, "https://shop.test/", page,
+                                     sizeof(page) - 1, true));
+    lxb_dom_node_t *root = lxb_dom_interface_node(
+        browser_engine_navigation(engine)->page.document.html);
+    static const char *const presses[][2] = {
+        {"named", "https://shop.test/find?q=tea&go.x=0&go.y=0"},
+        {"plain", "https://shop.test/find?q=tea&x=0&y=0"}
+    };
+    for (size_t i = 0; i < 2; i++) {
+        ControllerAction action = {0};
+        CHECK(browser_engine_focus_node(
+                  engine, test_reader_find_id(root, presses[i][0]))
+              && browser_engine_activate(engine, &action)
+              && action.type == CONTROLLER_ACTION_FORM_SUBMIT
+              && strcmp(action.url, presses[i][1]) == 0);
+    }
+    Budget *budget = browser_engine_budget(engine);
+    CHECK(browser_engine_shutdown(engine) && budget->current == 0);
+    browser_engine_destroy(engine);
+    return 0;
+}
+
 static int test_basic_view_recovery_live_realm_oom_case(bool content_shown)
 {
     BrowserDeviceProfile profile;
@@ -6653,6 +6820,11 @@ static int test_readable_update_oom(bool refuse_static_layout)
     for (unsigned k=0; k<8 && n->page.runtime; k++)
         CHECK(browser_engine_advance_runtime(e,1000,4,NULL));
     CHECK(!n->page.runtime && n->page.script_memory_limited && n->page.loaded);
+    ReaderDocumentAnalysis recovery = {0};
+    size_t retained = budget->current;
+    CHECK(browser_engine_prepare_basic_view_recovery(e, &recovery)
+              == BROWSER_BASIC_VIEW_RECOVERY_NONE
+          && !recovery.prepared && budget->current == retained);
     CHECK(test_reader_find_id(lxb_dom_interface_node(n->page.document.html), "filter") != NULL);
     CHECK(budget->injected_failure_count == refused + (refuse_static_layout ? 1u : 0u));
     CHECK(navigation_current(n)->scroll_y == scroll && browser_engine_render_frame(e,NULL));
@@ -7374,6 +7546,7 @@ static int test_basic_view_keeps_both_positions(void)
     CHECK(frame != NULL);
     uint64_t raw_frame = frame_checksum(frame, pixels);
     CHECK(browser_engine_prepare_basic_view(engine, NULL));
+    BrowserNativeRequest raw_prompt = browser_native_request(engine, 1);
     nav->page.visual_image_publication_pending = true;
     nav->page.viewport_images_pending = false;
     browser_engine_test_refuse_next_render_shell_init();
@@ -7381,15 +7554,21 @@ static int test_basic_view_keeps_both_positions(void)
           && navigation_current(nav)->scroll_y == 347
           && controller_focused_node(controller) == raw);
     CHECK(nav->page.visual_image_publication_pending && !nav->page.viewport_images_pending);
+    CHECK(browser_native_current(engine, &raw_prompt));
     CHECK(browser_engine_apply_basic_presentation(engine, css, strlen(css))
           && browser_engine_activate_basic_view(engine));
+    CHECK(!browser_native_current(engine, &raw_prompt));
+    BrowserNativeRequest basic_prompt = browser_native_request(engine, 2);
     lxb_dom_node_t *root = nav->page.reader_root;
     CHECK(root != NULL && root->parent != NULL);
     browser_engine_test_refuse_next_render_shell_init();
     CHECK(!browser_engine_apply_user_css(engine, "", 0u)
           && nav->page.basic_presentation && root->parent != NULL);
+    CHECK(browser_native_current(engine, &basic_prompt));
     uint64_t attempt = navigation_begin(nav);
     navigation_cancel(nav, attempt);
+    basic_prompt = browser_native_request(engine, 3);
+    CHECK(browser_native_current(engine, &basic_prompt));
     /* The link is inside a closed disclosure in Basic. Do not substitute
        its summary or activate anything. Returning unchanged gets it back. */
     CHECK(controller_focused_node(controller) == NULL
@@ -7400,6 +7579,7 @@ static int test_basic_view_keeps_both_positions(void)
           && browser_engine_render_frame(engine, NULL));
     frame = browser_engine_framebuffer(engine, &pixels);
     CHECK(frame != NULL && frame_checksum(frame, pixels) == raw_frame);
+    CHECK(!browser_native_current(engine, &basic_prompt));
     CHECK(browser_engine_prepare_basic_view(engine, NULL) && root->parent == NULL);
     browser_engine_test_refuse_next_render_shell_init();
     CHECK(!browser_engine_apply_basic_presentation(engine, css, strlen(css))
@@ -8489,6 +8669,8 @@ static int test_reader_activation_freezes_exact_native_root(void)
               &navigation->page.document)->last_child
           && browser_engine_prepare_reader(engine, NULL)
           && navigation->page.reader_root == native_root);
+    BrowserNativeRequest prompt = browser_native_request(engine, 1);
+    CHECK(browser_native_current(engine, &prompt));
     char css[SITE_ADAPTER_READER_CSS_LIMIT];
     char adapter[32];
     CHECK(site_adapter_reader_css(
@@ -8501,6 +8683,7 @@ static int test_reader_activation_freezes_exact_native_root(void)
           && navigation->page.reader_root_handle == 0
           && navigation->page.reader_root == native_root
           && navigation->page.reader_root != lookalike);
+    CHECK(!browser_native_current(engine, &prompt));
     const PageOutline *outline = browser_engine_page_outline(engine);
     CHECK(outline && outline->count == 2
           && !strcmp(outline->rows[0].text, "Exact native Reader root"));
@@ -8578,7 +8761,8 @@ static int test_reader_activation_retires_frame_without_main_runtime(void)
           && analysis.kind == READER_PAGE_ARTICLE
           && navigation->page.reader_root != NULL
           && navigation->page.reader_root_handle == 0);
-    NavigationFrame *frame = &navigation->page.frames[0];
+    NavigationFrame *frame = navigation_test_add_frame(navigation);
+    CHECK(frame != NULL);
     static const char child[] =
         "<!doctype html><body><p>Independent child realm</p></body>";
     Budget *budget = browser_engine_budget(engine);
@@ -8590,7 +8774,6 @@ static int test_reader_activation_retires_frame_without_main_runtime(void)
         "https://frame-retire.example.test/child", NULL,
         &frame->script_result);
     frame->loaded = true;
-    navigation->page.frame_count = 1u;
     CHECK(frame->runtime != NULL);
     char css[SITE_ADAPTER_READER_CSS_LIMIT];
     char adapter[32];
@@ -8601,7 +8784,7 @@ static int test_reader_activation_retires_frame_without_main_runtime(void)
           && browser_engine_apply_user_css(engine, css, strlen(css))
           && browser_engine_activate_reader_view(engine)
           && navigation->page.runtime == NULL
-          && navigation->page.frames[0].runtime == NULL);
+          && navigation->page.frames[0]->runtime == NULL);
 
     CHECK(browser_engine_shutdown(engine)
           && budget->current == 0u
@@ -8916,7 +9099,7 @@ static int test_reader_alias_relocation_rebinds_declined_auto_layout(void)
     NavigationSession *navigation = browser_engine_navigation(engine);
     CHECK(navigation != NULL && navigation->page.images.count == 16u
           && navigation->page.images.capacity
-                 == 16u + NAVIGATION_FRAME_LIMIT);
+                 == 16u + NAVIGATION_FRAME_UNASKED);
     TileCache *render = browser_engine_render_shell(engine);
     CHECK(render != NULL && render->owns_visual_layout
           && render->source_layout == &navigation->page.layout
@@ -9835,7 +10018,7 @@ static int test_youtube_channel_picker(void)
                   && session->provider_channel.login == 0 && faults->replayed_request_count == 0u);
             browser_engine_destroy(engine);
             fetch_trace_end();
-            remove_google_identity_replay(directory, count);
+            remove_records_replay(directory, count);
             continue;
         }
         CHECK(browser_engine_begin_navigation_action(engine, &action, MIB, 8000)
@@ -9855,7 +10038,7 @@ static int test_youtube_channel_picker(void)
             faults->provider_header_prefix = NULL;
             browser_engine_destroy(engine);
             fetch_trace_end();
-            remove_google_identity_replay(directory, count);
+            remove_records_replay(directory, count);
             continue;
         }
         CHECK(html != NULL && strstr(html, "Active: Default channel (@test-222)")
@@ -9910,7 +10093,7 @@ static int test_youtube_channel_picker(void)
         faults->provider_header_prefix = NULL;
         browser_engine_destroy(engine);
         fetch_trace_end();
-        remove_google_identity_replay(directory, count);
+        remove_records_replay(directory, count);
     }
     return 0;
 }
@@ -10383,7 +10566,7 @@ static int test_youtube_recent_history(void)
         browser_session_destroy(&session);
         CHECK(budget.current == 0 && budget.external_reserved == 0);
         fetch_trace_end();
-        remove_google_identity_replay(fixture, 3u);
+        remove_records_replay(fixture, 3u);
     }
     return 0;
 }
@@ -10471,7 +10654,7 @@ static int test_youtube_rating_session_owner(void)
         }
         browser_session_destroy(&session);
         fetch_trace_end();
-        remove_google_identity_replay(fixture, record_count);
+        remove_records_replay(fixture, record_count);
         CHECK(budget.current == 0 && budget.external_reserved == 0);
     }
     return 0;
@@ -10556,7 +10739,7 @@ static int test_youtube_rating_status_confirmation(void)
         youtube_lite_feed_destroy(job);
         browser_session_destroy(&session);
         fetch_trace_end();
-        remove_google_identity_replay(fixture, 2u);
+        remove_records_replay(fixture, 2u);
         CHECK(budget.current == 0 && budget.external_reserved == 0);
     }
     return 0;
@@ -10829,7 +11012,7 @@ static int test_youtube_library_actions(void)
                 CHECK(diagnostics.selection == (desired ? 1u : 2u));
             }
             youtube_lite_feed_destroy(job); browser_session_destroy(&session); fetch_trace_end();
-            remove_google_identity_replay(fixture, record_count);
+            remove_records_replay(fixture, record_count);
             tilefinch_platform_set_services(NULL);
             CHECK(budget.current == 0 && budget.external_reserved == 0);
         }
@@ -10893,7 +11076,7 @@ static int test_youtube_library_native_action(void)
         }
         Budget *budget = browser_engine_budget(engine);
         CHECK(browser_engine_shutdown(engine) && budget->current == 0);
-        browser_engine_destroy(engine); fetch_trace_end(); remove_google_identity_replay(fixture, 3u);
+        browser_engine_destroy(engine); fetch_trace_end(); remove_records_replay(fixture, 3u);
     }
     return 0;
 }
@@ -11042,7 +11225,7 @@ static int test_youtube_like_action(void)
         CHECK(browser_engine_shutdown(engine));
         browser_engine_destroy(engine);
         fetch_trace_end();
-        remove_google_identity_replay(fixture, 5u);
+        remove_records_replay(fixture, 5u);
     }
     return 0;
 }
@@ -11104,7 +11287,7 @@ static int test_youtube_like_canonical_link(void)
     CHECK(browser_engine_shutdown(engine));
     browser_engine_destroy(engine);
     fetch_trace_end();
-    remove_google_identity_replay(fixture, 3u);
+    remove_records_replay(fixture, 3u);
     return 0;
 }
 

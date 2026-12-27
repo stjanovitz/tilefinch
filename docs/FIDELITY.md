@@ -264,17 +264,28 @@ a `data:` URL holding a raster picture, or SVG markup under one `<svg>` root;
 neither inside another such picture, a `<pattern>` or a mask, and external
 references are not.
 
+The rules of a `<style>` element inside an SVG picture apply to it, and the
+rules of the page to an inline `<svg>` and to the symbols, gradients and clips
+it takes from elsewhere in the page. Lines take their `<marker>` elements. A
+`<pattern>` fill, a filter and `<foreignObject>` are not drawn.
+
+An inline `<svg>` without a viewBox keeps one unit to a CSS pixel whatever
+the size of its box, which cuts it; with `overflow: visible` it shows what
+lies outside while the image budget has room for it. With a viewBox it keeps
+its ratio and is always cut.
+
 A `url()` in a background, a mask or `content` may hold a whole picture as
 a `data:` address, written in the property or in a custom property. Long
 addresses are kept once per page, up to a bounded length each and in total;
 past either bound the declaration is dropped. `content: url()` replaces an
-element's contents, and is not drawn on `::before` and `::after`.
+element's contents, and is drawn as a picture on `::before` and `::after`.
 
-`clip-path` accepts `inset()`, `circle()`, `ellipse()` and `polygon()`, concave
-and crossed outlines included, with up to sixteen vertices each and a bounded
-number of different outlines per page. Any other shape, `path()` and `url()`
-leave the box unclipped. Edges are not smoothed. A quarter turn of the box turns
-its clip with it.
+`clip-path` accepts `inset()`, `rect()`, `xywh()`, `circle()`, `ellipse()`,
+`polygon()` and `path()`, and `url()` naming a `<clipPath>` of the same page,
+concave and crossed outlines included. Page memory bounds the outlines, with a
+fixed stop for a runaway page. `shape()` and a `url()` to another document leave
+the box unclipped. Edges are not smoothed. A quarter turn of the box turns its
+clip with it.
 
 `tests/test_visual_boxes.py` checks the geometry and pixels of these shapes,
 fades to `transparent`, SVG text, inline labels, generated boxes, spanning grid

@@ -124,7 +124,7 @@ static bool test_contextual_fragment_contexts(Budget *budget)
         "o.push(f.ownerDocument===other,f.firstChild.tagName);"
         /* The innerHTML byte ceiling bounds it too. */
         "let bounded='none';try{r.selectNodeContents(d);"
-        "r.createContextualFragment('x'.repeat(256*1024+1));}"
+        "r.createContextualFragment('x'.repeat(1024*1024+1));}"
         "catch(e){bounded=e.name;}o.push(bounded);"
         /* Cheap Range members beside it. */
         "const s=document.getElementById('s'),q=document.createRange();"

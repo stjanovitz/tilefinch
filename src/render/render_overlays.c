@@ -114,18 +114,28 @@ static int overflow_clip_radius(const LayoutDocument *layout,
     return layout_node_box_effective_clip_radius_code(layout, box);
 }
 
-static int sticky_clip_offset(const LayoutNodeBox *box,
-                              const StickyRange *range, int offset)
+static bool sticky_clip_moves(const LayoutNodeBox *box,
+                              const StickyRange *range)
 {
-    if (range == NULL || offset == 0) return 0;
-    if (box->command_start < range->command_start
-        || box->command_end > range->command_end) return 0;
+    if (range == NULL || box->command_start < range->command_start
+        || box->command_end > range->command_end) return false;
     const lxb_dom_node_t *at = box->node, *end = range->node;
     for (unsigned depth = 0; at != NULL && depth < 256u;
          depth++, at = at->parent) {
-        if (at == end) return offset;
+        if (at == end) return true;
     }
-    return 0;
+    return false;
+}
+
+/* A clip box inside the sticky box that moves a command moves with it. */
+static void sticky_clip_offset(const LayoutNodeBox *box,
+                               const StickyMove *move, int *x, int *y)
+{
+    if (move == NULL) return;
+    if (sticky_clip_moves(box, move->range_x))
+        *x = render_saturating_add_int(*x, move->dx);
+    if (sticky_clip_moves(box, move->range_y))
+        *y = render_saturating_add_int(*y, move->dy);
 }
 
 bool render_overflow_command_geometry_moved(const LayoutDocument *layout,
@@ -133,7 +143,7 @@ bool render_overflow_command_geometry_moved(const LayoutDocument *layout,
                                       int *clip_left, int *clip_top,
                                       int *clip_right, int *clip_bottom,
                                       OverflowFallback *fallback,
-                                      const StickyRange *sticky, int sticky_dy)
+                                      const StickyMove *sticky)
 {
     overflow_fallback_prepare(layout, fallback);
     bool found = false;
@@ -157,7 +167,7 @@ bool render_overflow_command_geometry_moved(const LayoutDocument *layout,
         *dy -= box->scroll_y;
         int x = 0, y = 0;
         box_visual_origin(layout, box, &x, &y, fallback);
-        y = render_saturating_add_int(y, sticky_clip_offset(box, sticky, sticky_dy));
+        sticky_clip_offset(box, sticky, &x, &y);
         int left, top, right, bottom;
         layout_node_box_clip_rect(box, x, y, &left, &top, &right, &bottom);
         if (box->clips_x) {
@@ -175,7 +185,7 @@ bool render_overflow_command_geometry_moved(const LayoutDocument *layout,
 size_t render_overflow_rounded_clips_moved(const LayoutDocument *layout,
                                      size_t index, RoundedClip *clips,
                                      size_t capacity, OverflowFallback *fallback,
-                                     const StickyRange *sticky, int sticky_dy)
+                                     const StickyMove *sticky)
 {
     overflow_fallback_prepare(layout, fallback);
     size_t count = 0;
@@ -192,7 +202,7 @@ size_t render_overflow_rounded_clips_moved(const LayoutDocument *layout,
         if (count >= capacity) continue;
         int x = 0, y = 0;
         box_visual_origin(layout, box, &x, &y, fallback);
-        y = render_saturating_add_int(y, sticky_clip_offset(box, sticky, sticky_dy));
+        sticky_clip_offset(box, sticky, &x, &y);
         int left, top, right, bottom;
         layout_node_box_clip_rect(box, x, y, &left, &top, &right, &bottom);
         int radius = overflow_clip_radius(layout, box);
@@ -882,6 +892,12 @@ static bool fixed_screen_command(const TileCache *cache,
     return true;
 }
 
+static bool command_raised(const LayoutDocument *layout, size_t i)
+{
+    return layout->command_flags != NULL
+        && (layout->command_flags[i] & LAYOUT_COMMAND_RAISED) != 0;
+}
+
 /* The innermost fixed range containing a command (SIZE_MAX for none); of
    equal spans the earlier range owns it. */
 static size_t fixed_command_owner(const LayoutDocument *layout,
@@ -914,6 +930,15 @@ typedef struct {
    the pass walks the display list, which painting dominates anyway. */
 #define RENDER_OVERLAY_INDEX_LIMIT 4096u
 
+/* A few raised commands next to each other in paint order, and the rows
+   they cover: every row for a layer or a scrolled command. */
+#define RENDER_RAISED_RUN 8u
+#define OVERLAY_STICKY_RUN 16u
+typedef struct {
+    uint32_t low, high;
+    int top, bottom;
+} OverlayRaisedRun;
+
 struct RenderOverlayIndex {
     const LayoutDocument *layout;
     size_t count;
@@ -924,6 +949,13 @@ struct RenderOverlayIndex {
     size_t fixed_entries;
     OverlayPaintEntry *sticky;
     size_t sticky_entries;
+    OverlayRaisedRun *raised;
+    size_t raised_runs;
+    /* The rows each OVERLAY_STICKY_RUN entries of `sticky` stand in, top and
+       bottom: every row where one of them can move up or down. */
+    int (*sticky_rows)[2];
+    /* Runs from here on paint over a fixed layer before them. */
+    size_t raised_over_fixed;
     bool fixed_indexed;
     bool sticky_indexed;
 };
@@ -933,26 +965,89 @@ void render_overlay_index_release(TileCache *cache)
     if (cache == NULL || cache->overlay_index == NULL) return;
     budget_free(cache->budget, cache->overlay_index->fixed);
     budget_free(cache->budget, cache->overlay_index->sticky);
+    budget_free(cache->budget, cache->overlay_index->sticky_rows);
+    budget_free(cache->budget, cache->overlay_index->raised);
     budget_free(cache->budget, cache->overlay_index);
     cache->overlay_index = NULL;
 }
 
 static bool overlay_command_sticky(const LayoutDocument *layout,
-                                   size_t command_index, size_t range_count)
+                                   size_t command_index)
 {
     if (layout->command_flags != NULL)
         return (layout->command_flags[command_index]
                 & LAYOUT_COMMAND_STICKY) != 0;
-    for (size_t r = 0; r < range_count; r++) {
-        const StickyRange *range = &layout->sticky_ranges[r];
-        if (command_index >= range->command_start
-            && command_index < range->command_end) return true;
-    }
-    return false;
+    return layout_sticky_range_at(layout, command_index) != NULL;
 }
 
 /* The index for the current layout, or NULL when it cannot be held (the
    passes then walk the display list as before). */
+static void overlay_raised_run_add(const LayoutDocument *layout,
+                                   OverlayRaisedRun *run, size_t order,
+                                   size_t i, bool first)
+{
+    const DrawCommand *command = &layout->commands[i];
+    bool moves = (layout->command_flags[i]
+                  & (LAYOUT_COMMAND_UNTILED | LAYOUT_COMMAND_OVERFLOW)) != 0;
+    int top = moves ? INT_MIN : command->y;
+    int bottom = moves ? INT_MAX
+        : render_saturating_add_int(command->y, command->height);
+    if (first) *run = (OverlayRaisedRun) { (uint32_t) order, 0, top, bottom };
+    if (top < run->top) run->top = top;
+    if (bottom > run->bottom) run->bottom = bottom;
+    run->high = (uint32_t) order + 1u;
+}
+
+/* What sticks to a side alone, in boxes none of which scrolls up or down,
+   never leaves its rows: a table's first column. */
+static bool overlay_sticky_keeps_rows(const LayoutDocument *layout, size_t i)
+{
+    const StickyRange *range = layout_sticky_range_at(layout, i);
+    if (range == NULL || range->top != INT_MAX
+        || range->bottom_inset != INT_MAX || range->outer_plus_one != 0)
+        return false;
+    const lxb_dom_node_t *node = range->node;
+    for (unsigned depth = 0; node != NULL; node = node->parent, depth++) {
+        const LayoutNodeBox *box = depth > 256u ? NULL
+            : layout_box_for_node(layout, node);
+        if (depth > 256u || (box != NULL && box->clips_y
+                             && box->content_height > box->client_height))
+            return false;
+    }
+    return true;
+}
+
+static void overlay_sticky_rows_fill(TileCache *cache,
+                                     struct RenderOverlayIndex *index)
+{
+    const LayoutDocument *layout = cache->layout;
+    size_t runs = (index->sticky_entries + OVERLAY_STICKY_RUN - 1u)
+        / OVERLAY_STICKY_RUN;
+    /* A few are cheaper to paint than to ask about. */
+    if (runs < 4u) return;
+    index->sticky_rows = budget_malloc(cache->budget,
+                                       runs * sizeof(*index->sticky_rows));
+    for (size_t run = 0; index->sticky_rows != NULL && run < runs; run++) {
+        int top = INT_MAX, bottom = INT_MIN;
+        for (size_t at = run * OVERLAY_STICKY_RUN;
+             at < index->sticky_entries && at < (run + 1u) * OVERLAY_STICKY_RUN;
+             at++) {
+            size_t i = index->sticky[at].command;
+            const DrawCommand *command = &layout->commands[i];
+            if (!overlay_sticky_keeps_rows(layout, i)) {
+                top = INT_MIN;
+                bottom = INT_MAX;
+                break;
+            }
+            int end = render_saturating_add_int(command->y, command->height);
+            if (command->y < top) top = command->y;
+            if (end > bottom) bottom = end;
+        }
+        index->sticky_rows[run][0] = render_saturating_subtract_int(top, 64);
+        index->sticky_rows[run][1] = render_saturating_add_int(bottom, 64);
+    }
+}
+
 static const struct RenderOverlayIndex *overlay_index_prepare(TileCache *cache)
 {
     const LayoutDocument *layout = cache->layout;
@@ -965,8 +1060,6 @@ static const struct RenderOverlayIndex *overlay_index_prepare(TileCache *cache)
     render_overlay_index_release(cache);
     if (layout->count > UINT32_MAX) return NULL;
     size_t sticky_ranges = layout->sticky_count;
-    if (sticky_ranges > LAYOUT_STICKY_RANGE_LIMIT)
-        sticky_ranges = LAYOUT_STICKY_RANGE_LIMIT;
     /* The commands any fixed or sticky range can hold. */
     size_t low = SIZE_MAX, high = 0;
     for (size_t r = 0; r < layout->fixed_count; r++) {
@@ -985,6 +1078,7 @@ static const struct RenderOverlayIndex *overlay_index_prepare(TileCache *cache)
     bool flagged = layout->command_flags != NULL;
     bool ordered = layout->paint_order_count == layout->count;
     size_t fixed_entries = 0, sticky_entries = 0;
+    size_t raised_runs = 0, raised_over_fixed = SIZE_MAX;
     for (size_t pass = 0; pass < 2; pass++) {
         if (pass == 1) {
             index = budget_calloc(cache->budget, 1, sizeof(*index));
@@ -998,17 +1092,37 @@ static const struct RenderOverlayIndex *overlay_index_prepare(TileCache *cache)
                 cache->budget, fixed_entries * sizeof(*index->fixed));
             index->sticky = sticky_entries == 0 ? NULL : budget_malloc(
                 cache->budget, sticky_entries * sizeof(*index->sticky));
+            index->raised = raised_runs == 0 ? NULL : budget_malloc(
+                cache->budget, raised_runs * sizeof(*index->raised));
             cache->overlay_index = index;
-            if ((fixed_entries != 0 && index->fixed == NULL)
+            if ((raised_runs != 0 && index->raised == NULL)
+                || (fixed_entries != 0 && index->fixed == NULL)
                 || (sticky_entries != 0 && index->sticky == NULL)) {
                 render_overlay_index_release(cache);
                 return NULL;
             }
         }
         size_t fixed_at = 0, sticky_at = 0;
+        size_t runs = 0, run_start = 0, run_end = SIZE_MAX;
+        raised_over_fixed = SIZE_MAX;
         for (size_t order = 0; order < layout->count; order++) {
             render_prepare_checkpoint(cache);
             size_t i = ordered ? layout->paint_order[order] : order;
+            if (raised_over_fixed == SIZE_MAX && flagged
+                && (layout->command_flags[i] & LAYOUT_COMMAND_FIXED) != 0) {
+                raised_over_fixed = runs;
+                run_end = SIZE_MAX;
+            }
+            if (command_raised(layout, i)) {
+                if (order != run_end || order - run_start >= RENDER_RAISED_RUN) {
+                    run_start = order;
+                    runs++;
+                }
+                run_end = order + 1u;
+                if (pass == 1)
+                    overlay_raised_run_add(layout, &index->raised[runs - 1u],
+                                           order, i, order == run_start);
+            }
             if ((pass == 0 || index->fixed_indexed)
                 && i >= low && i < high
                 && fixed_command_owner(layout, i) != SIZE_MAX) {
@@ -1019,7 +1133,7 @@ static const struct RenderOverlayIndex *overlay_index_prepare(TileCache *cache)
             if ((pass == 0 || index->sticky_indexed)
                 && sticky_ranges != 0
                 && (flagged || (i >= sticky_low && i < sticky_high))
-                && overlay_command_sticky(layout, i, sticky_ranges)) {
+                && overlay_command_sticky(layout, i)) {
                 if (pass == 1) index->sticky[sticky_at] = (OverlayPaintEntry) {
                     (uint32_t) order, (uint32_t) i };
                 sticky_at++;
@@ -1027,6 +1141,7 @@ static const struct RenderOverlayIndex *overlay_index_prepare(TileCache *cache)
         }
         fixed_entries = fixed_at;
         sticky_entries = sticky_at;
+        raised_runs = runs;
     }
     index->layout = layout;
     index->count = layout->count;
@@ -1035,6 +1150,9 @@ static const struct RenderOverlayIndex *overlay_index_prepare(TileCache *cache)
     index->paint_order = layout->paint_order;
     index->fixed_entries = fixed_entries;
     index->sticky_entries = sticky_entries;
+    index->raised_runs = raised_runs;
+    index->raised_over_fixed = raised_over_fixed;
+    if (index->sticky_indexed) overlay_sticky_rows_fill(cache, index);
     cache->overlay_index_builds++;
     return index;
 }
@@ -1267,15 +1385,20 @@ bool render_build_fixed_cache(TileCache *cache, int viewport_width,
     cache->fixed_backdrop_masked = false;
     cache->fixed_cache_bytes = 0;
     int left = viewport_width, top = viewport_height, right = 0, bottom = 0;
+    const struct RenderOverlayIndex *index = overlay_index_prepare(cache);
+    bool indexed = index != NULL && index->fixed_indexed;
+    size_t scan_end = indexed ? index->fixed_entries : cache->layout->count;
     /* Global paint order, not range order: stacking between separate
        fixed elements follows z-index (a z-index:2 drawer above the
        z-index:1 scrim that follows it in the document). */
-    for (size_t order = 0; order < cache->layout->count; order++) {
-        size_t i = cache->layout->paint_order_count == cache->layout->count
-                   ? cache->layout->paint_order[order] : order;
+    for (size_t order = 0; order < scan_end; order++) {
+        size_t i = indexed ? index->fixed[order].command
+                   : (cache->layout->paint_order_count == cache->layout->count
+                      ? cache->layout->paint_order[order] : order);
         render_prepare_checkpoint(cache);
         size_t range_index = fixed_command_owner(cache->layout, i);
-        if (range_index == SIZE_MAX) continue;
+        if (range_index == SIZE_MAX || command_raised(cache->layout, i))
+            continue;
         const FixedRange *range = &cache->layout->fixed_ranges[range_index];
         if (range->scroll_end != INT_MAX) continue;
         {
@@ -1359,12 +1482,14 @@ bool render_build_fixed_cache(TileCache *cache, int viewport_width,
     /* Global paint order, not range order: stacking between separate
        fixed elements follows z-index (a z-index:2 drawer above the
        z-index:1 scrim that follows it in the document). */
-    for (size_t order = 0; order < cache->layout->count; order++) {
-        size_t i = cache->layout->paint_order_count == cache->layout->count
-                   ? cache->layout->paint_order[order] : order;
+    for (size_t order = 0; order < scan_end; order++) {
+        size_t i = indexed ? index->fixed[order].command
+                   : (cache->layout->paint_order_count == cache->layout->count
+                      ? cache->layout->paint_order[order] : order);
         render_prepare_checkpoint(cache);
         size_t range_index = fixed_command_owner(cache->layout, i);
-        if (range_index == SIZE_MAX) continue;
+        if (range_index == SIZE_MAX || command_raised(cache->layout, i))
+            continue;
         const FixedRange *range = &cache->layout->fixed_ranges[range_index];
         if (range->scroll_end != INT_MAX) continue;
         {
@@ -1446,9 +1571,15 @@ bool render_fixed_cache_patch(TileCache *cache, int left, int top,
     int screen_left = INT_MAX, screen_top = INT_MAX;
     int screen_right = INT_MIN, screen_bottom = INT_MIN;
     FixedScreenCommand fixed;
-    for (size_t i = 0; i < cache->layout->count; i++) {
+    const struct RenderOverlayIndex *patch_index = overlay_index_prepare(cache);
+    bool patch_indexed = patch_index != NULL && patch_index->fixed_indexed;
+    size_t patch_end = patch_indexed
+        ? patch_index->fixed_entries : cache->layout->count;
+    for (size_t at = 0; at < patch_end; at++) {
+        size_t i = patch_indexed ? patch_index->fixed[at].command : at;
         size_t range_index = fixed_command_owner(cache->layout, i);
-        if (range_index == SIZE_MAX) continue;
+        if (range_index == SIZE_MAX || command_raised(cache->layout, i))
+            continue;
         const FixedRange *range = &cache->layout->fixed_ranges[range_index];
         const DrawCommand *raw = &cache->layout->commands[i];
         if (range->scroll_end != INT_MAX
@@ -1501,7 +1632,8 @@ bool render_fixed_cache_patch(TileCache *cache, int left, int top,
             : cache->layout->paint_order_count == cache->layout->count
                 ? cache->layout->paint_order[at] : at;
         size_t range_index = fixed_command_owner(cache->layout, i);
-        if (range_index == SIZE_MAX) continue;
+        if (range_index == SIZE_MAX || command_raised(cache->layout, i))
+            continue;
         const FixedRange *range = &cache->layout->fixed_ranges[range_index];
         if (range->scroll_end != INT_MAX
             || !fixed_screen_command_geometry(
@@ -1630,71 +1762,82 @@ void render_paint_cached_fixed_overlays(TileCache *cache, uint16_t *frame,
    geometry of a run (which folds every box that applies to it) cannot be
    used as is. Walking every node box per command instead cost a frame
    ~1.3 ms on a host page of 8,000 boxes. `clips` lists the cached clip
-   boxes whose scroll range meets the range's commands, with bit 31 set for
-   those that move with it; the last run's moved geometry is kept, since
-   every command of a run has the same clip boxes. */
+   boxes whose scroll range meets the commands of the ranges that move the
+   command, with bits set for those that move along an axis; the last run's
+   moved geometry is kept, since every command of a run has the same clip
+   boxes. */
 enum { STICKY_CLIP_LIST = 24 };
 typedef struct {
-    const StickyRange *range;
+    const StickyRange *range_x, *range_y;
     size_t count;
     bool complete;
     uint32_t clips[STICKY_CLIP_LIST];
     const OverflowGeometry *run;
-    const StickyRange *run_range;
-    int run_dy;
+    StickyMove move;
     OverflowGeometry geometry;
     RoundedClip rounded[MAXIMUM_ROUNDED_CLIPS];
     size_t rounded_count;
 } StickyClipScratch;
 
-#define STICKY_CLIP_MOVES UINT32_C(0x80000000)
+#define STICKY_CLIP_MOVES_X UINT32_C(0x80000000)
+#define STICKY_CLIP_MOVES_Y UINT32_C(0x40000000)
+#define STICKY_CLIP_INDEX UINT32_C(0x3fffffff)
 
-static bool sticky_clip_meets_range(const LayoutNodeBox *box,
-                                    const StickyRange *range)
+/* Clip box `c` with its bits, or UINT32_MAX when it holds none of the
+   commands. */
+static uint32_t sticky_clip_entry(TileCache *cache, size_t c,
+                                  const StickyMove *move)
 {
-    return (box->clips_x || box->clips_y)
-        && box->scroll_command_start < range->command_end
-        && box->scroll_command_end > range->command_start;
+    const LayoutNodeBox *box = &cache->layout->node_boxes[
+        cache->overflow_cache->clip_boxes[c].box_index];
+    const StickyRange *range =
+        move->range_y != NULL ? move->range_y : move->range_x;
+    cache->sticky_overflow_box_visits++;
+    if ((!box->clips_x && !box->clips_y)
+        || box->scroll_command_start >= range->command_end
+        || box->scroll_command_end <= range->command_start) return UINT32_MAX;
+    return (uint32_t) c
+        | (sticky_clip_moves(box, move->range_x) ? STICKY_CLIP_MOVES_X : 0)
+        | (sticky_clip_moves(box, move->range_y) ? STICKY_CLIP_MOVES_Y : 0);
 }
 
 static void sticky_clip_list_prepare(TileCache *cache,
                                      StickyClipScratch *scratch,
-                                     const StickyRange *range)
+                                     const StickyMove *move)
 {
-    if (scratch->range == range) return;
+    if (scratch->range_x == move->range_x
+        && scratch->range_y == move->range_y) return;
     const struct RenderOverflowCache *overflow = cache->overflow_cache;
-    const LayoutDocument *layout = cache->layout;
-    scratch->range = range;
+    scratch->range_x = move->range_x;
+    scratch->range_y = move->range_y;
     scratch->count = 0;
     scratch->complete = true;
     scratch->run = NULL;
     for (size_t c = 0; c < overflow->clip_count; c++) {
-        cache->sticky_overflow_box_visits++;
-        const LayoutNodeBox *box =
-            &layout->node_boxes[overflow->clip_boxes[c].box_index];
-        if (!sticky_clip_meets_range(box, range)) continue;
-        if (scratch->count == STICKY_CLIP_LIST || c >= STICKY_CLIP_MOVES) {
+        uint32_t entry = sticky_clip_entry(cache, c, move);
+        if (entry == UINT32_MAX) continue;
+        if (scratch->count == STICKY_CLIP_LIST) {
             scratch->complete = false;
             return;
         }
-        uint32_t entry = (uint32_t) c;
-        if (sticky_clip_offset(box, range, 1) != 0) entry |= STICKY_CLIP_MOVES;
         scratch->clips[scratch->count++] = entry;
     }
 }
 
-/* The cached geometry of `run` with the clip boxes inside `range` moved by
-   `sticky_dy`: the same boxes, origins and rounded clips the uncached walk
+/* The cached geometry of `run` with the clip boxes inside the sticky boxes
+   moved: the same boxes, origins and rounded clips the uncached walk
    (render_overflow_command_geometry_moved) finds for the run's commands. */
 static const OverflowGeometry *sticky_run_geometry(
     TileCache *cache, StickyClipScratch *scratch,
-    const OverflowGeometry *run, const StickyRange *range, int sticky_dy)
+    const OverflowGeometry *run, const StickyMove *move)
 {
-    if (scratch->run == run && scratch->run_range == range
-        && scratch->run_dy == sticky_dy) return &scratch->geometry;
+    if (scratch->run == run && scratch->move.range_x == move->range_x
+        && scratch->move.range_y == move->range_y
+        && scratch->move.dx == move->dx
+        && scratch->move.dy == move->dy) return &scratch->geometry;
     struct RenderOverflowCache *overflow = cache->overflow_cache;
     const LayoutDocument *layout = cache->layout;
-    sticky_clip_list_prepare(cache, scratch, range);
+    sticky_clip_list_prepare(cache, scratch, move);
     size_t command = run->command_index;
     OverflowGeometry *geometry = &scratch->geometry;
     *geometry = (OverflowGeometry) {
@@ -1708,21 +1851,10 @@ static const OverflowGeometry *sticky_run_geometry(
     scratch->rounded_count = 0;
     size_t total = scratch->complete ? scratch->count : overflow->clip_count;
     for (size_t at = 0; at < total; at++) {
-        size_t c;
-        bool moves;
-        if (scratch->complete) {
-            c = scratch->clips[at] & ~STICKY_CLIP_MOVES;
-            moves = (scratch->clips[at] & STICKY_CLIP_MOVES) != 0;
-        } else {
-            cache->sticky_overflow_box_visits++;
-            c = at;
-            if (!sticky_clip_meets_range(
-                    &layout->node_boxes[overflow->clip_boxes[c].box_index],
-                    range)) continue;
-            moves = sticky_clip_offset(
-                &layout->node_boxes[overflow->clip_boxes[c].box_index],
-                range, 1) != 0;
-        }
+        uint32_t entry = scratch->complete ? scratch->clips[at]
+            : sticky_clip_entry(cache, at, move);
+        if (entry == UINT32_MAX) continue;
+        size_t c = entry & STICKY_CLIP_INDEX;
         const OverflowClipBox *clip = &overflow->clip_boxes[c];
         const LayoutNodeBox *box = &layout->node_boxes[clip->box_index];
         if (command < box->scroll_command_start
@@ -1732,10 +1864,12 @@ static const OverflowGeometry *sticky_run_geometry(
         geometry->found = true;
         geometry->dx -= box->scroll_x;
         geometry->dy -= box->scroll_y;
+        int x = render_saturating_add_int(clip->visual_x,
+            (entry & STICKY_CLIP_MOVES_X) != 0 ? move->dx : 0);
         int y = render_saturating_add_int(clip->visual_y,
-                                          moves ? sticky_dy : 0);
+            (entry & STICKY_CLIP_MOVES_Y) != 0 ? move->dy : 0);
         int left, top, right, bottom;
-        layout_node_box_clip_rect(box, clip->visual_x, y,
+        layout_node_box_clip_rect(box, x, y,
                                   &left, &top, &right, &bottom);
         if (box->clips_x) {
             if (left > geometry->clip_left) geometry->clip_left = left;
@@ -1758,48 +1892,49 @@ static const OverflowGeometry *sticky_run_geometry(
         }
     }
     scratch->run = run;
-    scratch->run_range = range;
-    scratch->run_dy = sticky_dy;
+    scratch->move = *move;
     return geometry;
 }
 
-/* Paints sticky command `i` moved down by `sticky_dy`, clipped like the
-   tile pass would clip it when it sits in an overflow box. */
-static void paint_sticky_command(TileCache *cache, uint16_t *frame, size_t i,
-                                 const StickyRange *sticky, int sticky_dy, int scroll_y,
-                                 int viewport_width, int viewport_height,
-                                 StickyClipScratch *scratch)
+/* Paints sticky command `i` moved with its sticky boxes, clipped like the
+   tile pass would clip it when it sits in an overflow box. `layer`: into the
+   cached sticky layer instead of the frame. */
+static void paint_sticky_command(TileCache *cache,
+                                 RasterTarget *base_target, size_t i,
+                                 const StickyMove *move, int scroll_y,
+                                 bool layer, StickyClipScratch *scratch)
 {
-    const DrawCommand *source = &cache->layout->commands[i];
-    DrawCommand command = *source;
-    command.y = render_saturating_add_int(command.y, sticky_dy);
+    DrawCommand command = cache->layout->commands[i];
+    command.x = render_saturating_add_int(command.x, move->dx);
+    command.y = render_saturating_add_int(command.y, move->dy);
     if (cache->layout->command_flags == NULL
-        || !(cache->layout->command_flags[i]
-             & LAYOUT_COMMAND_OVERFLOW)) {
-        cache->raster_copy_source = i + 1u;
-        render_paint_overlay_command(cache, frame, &command, scroll_y,
-                              viewport_width, viewport_height);
-        cache->raster_copy_source = 0;
+        || !(cache->layout->command_flags[i] & LAYOUT_COMMAND_OVERFLOW)) {
+        if (!layer) {
+            cache->raster_copy_source = i + 1u;
+            render_paint_overlay_command(cache, base_target->pixels, &command,
+                                         scroll_y, base_target->width,
+                                         base_target->height);
+            cache->raster_copy_source = 0;
+        } else if (intersects(&command, base_target->left, base_target->top,
+                              base_target->right, base_target->bottom)) {
+            rasterize_command_copy(cache, base_target, &command, i);
+        }
         return;
     }
-
     int dx = 0, dy = 0, clip_left = 0, clip_top = 0;
     int clip_right = 0, clip_bottom = 0;
     const OverflowGeometry *geometry = overflow_cached_geometry(cache, i);
     const RoundedClip *moved_rounded = NULL;
     size_t moved_rounded_count = 0;
-    if (geometry != NULL && sticky_dy != 0) {
-        geometry = sticky_run_geometry(cache, scratch, geometry, sticky,
-                                       sticky_dy);
+    if (geometry != NULL && (move->dx != 0 || move->dy != 0)) {
+        geometry = sticky_run_geometry(cache, scratch, geometry, move);
         moved_rounded = scratch->rounded;
         moved_rounded_count = scratch->rounded_count;
     }
     if (geometry != NULL) {
         if (!geometry->found
             || geometry->clip_right <= geometry->clip_left
-            || geometry->clip_bottom <= geometry->clip_top) {
-            return;
-        }
+            || geometry->clip_bottom <= geometry->clip_top) return;
         dx = geometry->dx;
         dy = geometry->dy;
         clip_left = geometry->clip_left;
@@ -1810,57 +1945,53 @@ static void paint_sticky_command(TileCache *cache, uint16_t *frame, size_t i,
         cache->sticky_overflow_box_visits += cache->layout->node_box_count;
         if (!render_overflow_command_geometry_moved(
                 cache->layout, i, &dx, &dy, &clip_left, &clip_top,
-                &clip_right, &clip_bottom, NULL, sticky, sticky_dy)) return;
+                &clip_right, &clip_bottom, NULL, move)) return;
     }
     command.x = render_saturating_add_int(command.x, dx);
     command.y = render_saturating_add_int(command.y, dy);
+    RasterTarget target = *base_target;
+    if (clip_left > target.left) target.left = clip_left;
+    if (clip_right < target.right) target.right = clip_right;
+    if (clip_top > target.top) target.top = clip_top;
+    if (clip_bottom < target.bottom) target.bottom = clip_bottom;
+    if (target.right <= target.left || target.bottom <= target.top
+        || !intersects(&command, target.left, target.top, target.right,
+                       target.bottom)) return;
     RoundedClip rounded_clips[MAXIMUM_ROUNDED_CLIPS];
-    const RoundedClip *clips = rounded_clips;
-    size_t rounded_clip_count;
+    target.rounded_clips = rounded_clips;
     if (moved_rounded != NULL) {
-        clips = moved_rounded;
-        rounded_clip_count = moved_rounded_count;
+        target.rounded_clips = moved_rounded;
+        target.rounded_clip_count = moved_rounded_count;
     } else if (geometry != NULL) {
-        rounded_clip_count = render_overflow_cached_rounded_clips(
+        target.rounded_clip_count = render_overflow_cached_rounded_clips(
             cache, i, rounded_clips, MAXIMUM_ROUNDED_CLIPS);
     } else {
-        rounded_clip_count = render_overflow_rounded_clips_moved(
+        target.rounded_clip_count = render_overflow_rounded_clips_moved(
             cache->layout, i, rounded_clips, MAXIMUM_ROUNDED_CLIPS, NULL,
-            sticky, sticky_dy);
+            move);
     }
-    int visible_left = clip_left > 0 ? clip_left : 0;
-    int visible_right = clip_right < viewport_width
-        ? clip_right : viewport_width;
-    int visible_top = clip_top > scroll_y ? clip_top : scroll_y;
-    int viewport_bottom = render_saturating_add_int(
-        scroll_y, viewport_height);
-    int visible_bottom = clip_bottom < viewport_bottom
-        ? clip_bottom : viewport_bottom;
-    if (visible_right <= visible_left
-        || visible_bottom <= visible_top
-        || !intersects(&command, visible_left, visible_top,
-                       visible_right, visible_bottom)) {
-        return;
-    }
-    RasterTarget target = {
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    if (!layer)
+        render_damage_ink_command(cache, &command, target.left, target.top,
+                                  target.right, target.bottom, scroll_y);
+#endif
+    rasterize_command_copy(cache, &target, &command, i);
+}
+
+static RasterTarget sticky_frame_target(uint16_t *frame, int scroll_y,
+                                        int viewport_width,
+                                        int viewport_height)
+{
+    return (RasterTarget) {
         .pixels = frame,
         .stride = (size_t) viewport_width,
-        .origin_x = 0,
         .origin_y = scroll_y,
         .width = viewport_width,
         .height = viewport_height,
-        .left = visible_left,
-        .top = visible_top,
-        .right = visible_right,
-        .bottom = visible_bottom,
-        .rounded_clips = clips,
-        .rounded_clip_count = rounded_clip_count
+        .top = scroll_y,
+        .right = viewport_width,
+        .bottom = render_saturating_add_int(scroll_y, viewport_height)
     };
-#ifdef TILEFINCH_LIBRARY_DISPLAY
-    render_damage_ink_command(cache, &command, visible_left, visible_top,
-                       visible_right, visible_bottom, scroll_y);
-#endif
-    rasterize_command_copy(cache, &target, &command, i);
 }
 
 static void paint_cached_sticky_overlays(TileCache *cache, uint16_t *frame,
@@ -1916,85 +2047,7 @@ static void paint_cached_sticky_overlays(TileCache *cache, uint16_t *frame,
     cache->sticky_cache_blits++;
 }
 
-static void paint_sticky_command_into_target(
-    TileCache *cache, RasterTarget *base_target, size_t i,
-    const StickyRange *sticky, int sticky_dy, int scroll_y,
-    int viewport_width, int viewport_height, StickyClipScratch *scratch)
-{
-    const DrawCommand *source = &cache->layout->commands[i];
-    DrawCommand command = *source;
-    command.y = render_saturating_add_int(command.y, sticky_dy);
-    if (cache->layout->command_flags == NULL
-        || !(cache->layout->command_flags[i] & LAYOUT_COMMAND_OVERFLOW)) {
-        if (!intersects(&command, base_target->left, base_target->top,
-                        base_target->right, base_target->bottom)) return;
-        rasterize_command_copy(cache, base_target, &command, i);
-        return;
-    }
-    int dx = 0, dy = 0, clip_left = 0, clip_top = 0;
-    int clip_right = 0, clip_bottom = 0;
-    const OverflowGeometry *geometry = overflow_cached_geometry(cache, i);
-    const RoundedClip *moved_rounded = NULL;
-    size_t moved_rounded_count = 0;
-    if (geometry != NULL && sticky_dy != 0) {
-        geometry = sticky_run_geometry(cache, scratch, geometry, sticky,
-                                       sticky_dy);
-        moved_rounded = scratch->rounded;
-        moved_rounded_count = scratch->rounded_count;
-    }
-    if (geometry != NULL) {
-        if (!geometry->found
-            || geometry->clip_right <= geometry->clip_left
-            || geometry->clip_bottom <= geometry->clip_top) return;
-        dx = geometry->dx; dy = geometry->dy;
-        clip_left = geometry->clip_left; clip_top = geometry->clip_top;
-        clip_right = geometry->clip_right; clip_bottom = geometry->clip_bottom;
-    } else {
-        cache->sticky_overflow_box_visits += cache->layout->node_box_count;
-        if (!render_overflow_command_geometry_moved(
-                cache->layout, i, &dx, &dy, &clip_left, &clip_top,
-                &clip_right, &clip_bottom, NULL, sticky, sticky_dy)) return;
-    }
-    command.x = render_saturating_add_int(command.x, dx);
-    command.y = render_saturating_add_int(command.y, dy);
-    RoundedClip rounded_clips[MAXIMUM_ROUNDED_CLIPS];
-    const RoundedClip *clips = rounded_clips;
-    size_t rounded_clip_count;
-    if (moved_rounded != NULL) {
-        clips = moved_rounded;
-        rounded_clip_count = moved_rounded_count;
-    } else if (geometry != NULL) {
-        rounded_clip_count = render_overflow_cached_rounded_clips(
-            cache, i, rounded_clips, MAXIMUM_ROUNDED_CLIPS);
-    } else {
-        rounded_clip_count = render_overflow_rounded_clips_moved(
-            cache->layout, i, rounded_clips, MAXIMUM_ROUNDED_CLIPS, NULL,
-            sticky, sticky_dy);
-    }
-    int visible_left = clip_left > base_target->left
-        ? clip_left : base_target->left;
-    int visible_right = clip_right < base_target->right
-        ? clip_right : base_target->right;
-    int visible_top = clip_top > base_target->top
-        ? clip_top : base_target->top;
-    int visible_bottom = clip_bottom < base_target->bottom
-        ? clip_bottom : base_target->bottom;
-    (void) scroll_y; (void) viewport_width; (void) viewport_height;
-    if (visible_right <= visible_left || visible_bottom <= visible_top
-        || !intersects(&command, visible_left, visible_top,
-                       visible_right, visible_bottom)) return;
-    RasterTarget target = *base_target;
-    target.left = visible_left;
-    target.top = visible_top;
-    target.right = visible_right;
-    target.bottom = visible_bottom;
-    target.rounded_clips = clips;
-    target.rounded_clip_count = rounded_clip_count;
-    rasterize_command_copy(cache, &target, &command, i);
-}
-
-static bool build_sticky_cache(TileCache *cache, const int *offsets,
-                               size_t range_count, int scroll_y,
+static bool build_sticky_cache(TileCache *cache, int scroll_y,
                                int viewport_width, int viewport_height,
                                uint64_t state_hash, bool indexed,
                                const OverlayPaintEntry *entries,
@@ -2003,41 +2056,64 @@ static bool build_sticky_cache(TileCache *cache, const int *offsets,
     const LayoutDocument *layout = cache->layout;
     int viewport_bottom = render_saturating_add_int(scroll_y, viewport_height);
     int left = viewport_width, top = viewport_height, right = 0, bottom = 0;
+    StickyClipScratch clip_scratch = { .range_x = NULL };
     size_t end = indexed ? entry_count : layout->count;
     for (size_t at = 0; at < end; at++) {
         size_t i = indexed ? entries[at].command
             : ordered ? layout->paint_order[at] : at;
-        if ((layout->command_flags[i] & LAYOUT_COMMAND_STICKY) == 0) continue;
-        int sticky_dy = 0;
-        const StickyRange *owner = NULL;
-        for (size_t r = 0; r < range_count; r++) {
-            const StickyRange *range = &layout->sticky_ranges[r];
-            int dy = offsets[r];
-            if (i >= range->command_start && i < range->command_end
-                && (owner == NULL || (dy > sticky_dy && dy > 0)
-                    || (dy < sticky_dy && sticky_dy <= 0))) {
-                owner = range;
-                sticky_dy = dy;
-            }
-        }
-        if (owner == NULL) continue;
+        if ((layout->command_flags[i] & LAYOUT_COMMAND_RAISED) != 0
+            || (layout->command_flags[i] & LAYOUT_COMMAND_STICKY) == 0) continue;
+        StickyMove move = layout_sticky_move(layout, i, scroll_y,
+                                             viewport_height);
         const DrawCommand *cmd = &layout->commands[i];
         if (draw_command_backdrop_blur(cmd) != 0u
-            || draw_command_blend_mode(cmd) != LAYOUT_MIX_BLEND_NORMAL
+            || draw_command_blend_code(cmd) != 0
             || (cmd->type == DRAW_IMAGE && cmd->image != NULL
                 && cmd->image->is_canvas)) {
             return false;
         }
-        int doc_y = render_saturating_add_int(cmd->y, sticky_dy);
-        int doc_b = render_saturating_add_int(doc_y, cmd->height);
-        if (doc_b <= scroll_y || doc_y >= viewport_bottom) continue;
-        int screen_l = cmd->x;
-        int screen_r = render_saturating_add_int(cmd->x, cmd->width);
-        int screen_t = render_saturating_subtract_int(doc_y, scroll_y);
-        int screen_b = render_saturating_subtract_int(doc_b, scroll_y);
-        if (cmd->type == DRAW_TEXT) {
-            screen_l -= 2; screen_t -= 2; screen_r += 2; screen_b += 2;
+        int screen_l = 0, screen_r = viewport_width;
+        int doc_y = scroll_y, doc_b = viewport_bottom;
+        if ((layout->command_flags[i] & LAYOUT_COMMAND_OVERFLOW) != 0) {
+            /* Where its scroll containers show it. */
+            int dx, dy, clip_left, clip_top, clip_right, clip_bottom;
+            const OverflowGeometry *geometry =
+                overflow_cached_geometry(cache, i);
+            if (geometry != NULL
+                && (move.dx != 0 || move.dy != 0))
+                geometry = sticky_run_geometry(cache, &clip_scratch, geometry,
+                                               &move);
+            if (geometry != NULL) {
+                if (!geometry->found) continue;
+                dx = geometry->dx;
+                dy = geometry->dy;
+                clip_left = geometry->clip_left;
+                clip_top = geometry->clip_top;
+                clip_right = geometry->clip_right;
+                clip_bottom = geometry->clip_bottom;
+            } else if (!render_overflow_command_geometry_moved(
+                           layout, i, &dx, &dy, &clip_left, &clip_top,
+                           &clip_right, &clip_bottom, NULL, &move)) {
+                continue;
+            }
+            move.dx = render_saturating_add_int(move.dx, dx);
+            move.dy = render_saturating_add_int(move.dy, dy);
+            if (clip_left > screen_l) screen_l = clip_left;
+            if (clip_right < screen_r) screen_r = clip_right;
+            if (clip_top > doc_y) doc_y = clip_top;
+            if (clip_bottom < doc_b) doc_b = clip_bottom;
         }
+        int ink = cmd->type == DRAW_TEXT ? 2 : 0;
+        int x = render_saturating_add_int(cmd->x, move.dx);
+        int y = render_saturating_add_int(cmd->y, move.dy);
+        if (x - ink > screen_l) screen_l = x - ink;
+        if (y - ink > doc_y) doc_y = y - ink;
+        x = render_saturating_add_int(x, cmd->width + ink);
+        y = render_saturating_add_int(y, cmd->height + ink);
+        if (x < screen_r) screen_r = x;
+        if (y < doc_b) doc_b = y;
+        if (doc_b <= doc_y || screen_r <= screen_l) continue;
+        int screen_t = doc_y - scroll_y, screen_b = doc_b - scroll_y;
         if (screen_l < left) left = screen_l;
         if (screen_t < top) top = screen_t;
         if (screen_r > right) right = screen_r;
@@ -2094,29 +2170,16 @@ static bool build_sticky_cache(TileCache *cache, const int *offsets,
         .right = right,
         .bottom = render_saturating_add_int(scroll_y, bottom)
     };
-    StickyClipScratch clip_scratch = { .range = NULL };
     for (size_t at = 0; at < end; at++) {
         cache->overlay_commands_visited++;
         size_t i = indexed ? entries[at].command
             : ordered ? layout->paint_order[at] : at;
-        if ((layout->command_flags[i] & LAYOUT_COMMAND_STICKY) == 0) continue;
-        int sticky_dy = 0;
-        const StickyRange *owner = NULL;
-        for (size_t r = 0; r < range_count; r++) {
-            const StickyRange *range = &layout->sticky_ranges[r];
-            int dy = offsets[r];
-            if (i >= range->command_start && i < range->command_end
-                && (owner == NULL || (dy > sticky_dy && dy > 0)
-                    || (dy < sticky_dy && sticky_dy <= 0))) {
-                owner = range;
-                sticky_dy = dy;
-            }
-        }
-        if (owner != NULL) {
-            paint_sticky_command_into_target(
-                cache, &target, i, owner, sticky_dy, scroll_y,
-                viewport_width, viewport_height, &clip_scratch);
-        }
+        if ((layout->command_flags[i] & LAYOUT_COMMAND_RAISED) != 0
+            || (layout->command_flags[i] & LAYOUT_COMMAND_STICKY) == 0) continue;
+        StickyMove move = layout_sticky_move(layout, i, scroll_y,
+                                             viewport_height);
+        paint_sticky_command(cache, &target, i, &move, scroll_y, true,
+                             &clip_scratch);
     }
     for (size_t y = 0; y < height; y++) {
         uint16_t first = UINT16_MAX, last = 0;
@@ -2157,29 +2220,29 @@ void render_paint_sticky_overlays(TileCache *cache, uint16_t *frame,
 {
     const LayoutDocument *layout = cache->layout;
     bool untiled = layout->command_flags != NULL;
-    size_t range_count = layout->sticky_count;
-    if (range_count > LAYOUT_STICKY_RANGE_LIMIT) {
-        range_count = LAYOUT_STICKY_RANGE_LIMIT;
-    }
-    int offsets[LAYOUT_STICKY_RANGE_LIMIT];
-    StickyClipScratch clip_scratch = { .range = NULL };
-    bool painting = false;
+    StickyClipScratch clip_scratch = { .range_x = NULL };
+    bool painting = untiled && layout->sticky_count != 0;
     uint64_t state_hash = UINT64_C(14695981039346656037);
     bool any_pinned = false;
-    for (size_t range_index = 0; range_index < range_count; range_index++) {
+    for (size_t range_index = 0; range_index < layout->sticky_count;
+         range_index++) {
         const StickyRange *range = &layout->sticky_ranges[range_index];
         int dy = layout_sticky_offset(layout, range, scroll_y, viewport_height);
-        offsets[range_index] = untiled || dy != 0 ? dy : INT_MIN;
-        painting |= untiled || dy != 0;
         int screen_top = render_saturating_subtract_int(
             render_saturating_add_int(range->origin_y, dy), scroll_y);
         int screen_bottom = render_saturating_subtract_int(
             render_saturating_add_int(range->bottom_y, dy), scroll_y);
-        if (screen_bottom > -64 && screen_top < viewport_height + 64) {
-            if (dy != 0) any_pinned = true;
+        bool shown = screen_bottom > -64 && screen_top < viewport_height + 64;
+        if (!shown && painting) continue;
+        int dx = layout_sticky_offset_x(layout, range);
+        painting |= dx != 0 || dy != 0;
+        if (shown) {
+            if (dx != 0 || dy != 0) any_pinned = true;
             uint64_t key = ((uint64_t) (range_index + 1u) << 32)
                 | (uint32_t) render_saturating_subtract_int(dy, scroll_y);
             state_hash ^= key;
+            state_hash *= UINT64_C(1099511628211);
+            state_hash ^= (uint32_t) dx;
             state_hash *= UINT64_C(1099511628211);
         }
     }
@@ -2211,7 +2274,7 @@ void render_paint_sticky_overlays(TileCache *cache, uint16_t *frame,
                 return;
             }
             if (state_hash == cache->sticky_last_hash
-                && build_sticky_cache(cache, offsets, range_count, scroll_y,
+                && build_sticky_cache(cache, scroll_y,
                                       viewport_width, viewport_height,
                                       state_hash, indexed, entries,
                                       entry_count, ordered)) {
@@ -2223,72 +2286,91 @@ void render_paint_sticky_overlays(TileCache *cache, uint16_t *frame,
         } else if (first_order == 0) {
             cache->sticky_last_hash = 0;
         }
-        /* One pass in paint order, each command once. A sticky box nested
-           in another moves with it and sticks on its own once that takes
-           it further: the largest offset of the ranges holding it. */
-        size_t end = indexed ? entry_count : layout->count;
-        for (size_t at = indexed ? entry_start : first_order; at < end;
-             at++) {
-            cache->overlay_commands_visited++;
-            size_t i = indexed ? entries[at].command
-                : ordered ? layout->paint_order[at] : at;
-            if ((layout->command_flags[i] & LAYOUT_COMMAND_STICKY) == 0)
-                continue;
-            int sticky_dy = 0;
-            const StickyRange *owner = NULL;
-            for (size_t range_index = 0; range_index < range_count;
-                 range_index++) {
-                const StickyRange *range =
-                    &layout->sticky_ranges[range_index];
-                int dy = offsets[range_index];
-                if (i >= range->command_start && i < range->command_end
-                    && (owner == NULL || (dy > sticky_dy && dy > 0)
-                        || (dy < sticky_dy && sticky_dy <= 0))) {
-                    owner = range;
-                    sticky_dy = dy;
-                }
-            }
-            if (owner != NULL) {
-                paint_sticky_command(cache, frame, i, owner, sticky_dy, scroll_y,
-                                     viewport_width, viewport_height,
-                                     &clip_scratch);
-            }
-        }
-        return;
     }
-    for (size_t range_index = 0; range_index < range_count; range_index++) {
-        const StickyRange *range = &layout->sticky_ranges[range_index];
-        if (offsets[range_index] == INT_MIN) continue;
-        size_t end = indexed ? entry_count : layout->count;
-        for (size_t at = indexed ? entry_start : first_order; at < end;
-             at++) {
-            cache->overlay_commands_visited++;
-            size_t i = indexed ? entries[at].command
-                : ordered ? layout->paint_order[at] : at;
-            if (i < range->command_start || i >= range->command_end) continue;
-            paint_sticky_command(cache, frame, i, range, offsets[range_index],
-                                 scroll_y, viewport_width, viewport_height,
-                                 &clip_scratch);
+    /* One pass in paint order, each command once. */
+    RasterTarget target = sticky_frame_target(frame, scroll_y, viewport_width,
+                                              viewport_height);
+    size_t end = indexed ? entry_count : layout->count;
+    int screen_end = render_saturating_add_int(scroll_y, viewport_height);
+    for (size_t at = indexed ? entry_start : first_order; at < end; at++) {
+        if (indexed && index->sticky_rows != NULL
+            && (at == entry_start || at % OVERLAY_STICKY_RUN == 0)) {
+            const int *rows = index->sticky_rows[at / OVERLAY_STICKY_RUN];
+            if (rows[1] <= scroll_y || rows[0] >= screen_end) {
+                at |= OVERLAY_STICKY_RUN - 1u;
+                continue;
+            }
         }
+        cache->overlay_commands_visited++;
+        size_t i = indexed ? entries[at].command
+            : ordered ? layout->paint_order[at] : at;
+        if (!overlay_command_sticky(layout, i) || command_raised(layout, i))
+            continue;
+        StickyMove move = layout_sticky_move(layout, i, scroll_y,
+                                             viewport_height);
+        if (!untiled && move.dx == 0 && move.dy == 0) continue;
+        paint_sticky_command(cache, &target, i, &move, scroll_y, false,
+                             &clip_scratch);
     }
 }
 
-void render_paint_fixed_overlays(TileCache *cache, uint16_t *frame,
+/* Paints a command of a fixed range at its place on the screen. */
+static void paint_fixed_command(TileCache *cache, uint16_t *frame, size_t i,
+                                const FixedRange *range, int scroll_y,
+                                int viewport_width, int viewport_height)
+{
+    if (range->scroll_end != INT_MAX && scroll_y >= range->scroll_end) return;
+    FixedScreenCommand fixed;
+    if (!fixed_screen_command_geometry(cache, range, i, viewport_width,
+                                       viewport_height, &fixed)) return;
+    if (range->clip_node != NULL) {
+        /* The clip-path ancestor scrolls with the document. */
+        const LayoutNodeBox *owner = layout_box_for_node(
+            cache->layout, range->clip_node);
+        if (owner == NULL) return;
+        int inset_x = owner->clip_inset_left;
+        int inset_y = owner->clip_inset_top;
+        int owner_x = owner->x, owner_y = owner->y;
+        layout_apply_node_sticky(cache->layout, owner->node, scroll_y,
+                                 viewport_height, &owner_x, &owner_y);
+        int left = render_saturating_add_int(owner_x, inset_x);
+        int right = render_saturating_add_int(
+            owner_x, owner->width - inset_x);
+        int top = render_saturating_subtract_int(
+            render_saturating_add_int(owner_y, inset_y), scroll_y);
+        int bottom = render_saturating_subtract_int(
+            render_saturating_add_int(
+                owner_y, owner->height - inset_y), scroll_y);
+        if (left > fixed.clip_left) fixed.clip_left = left;
+        if (right < fixed.clip_right) fixed.clip_right = right;
+        if (top > fixed.clip_top) fixed.clip_top = top;
+        if (bottom < fixed.clip_bottom) fixed.clip_bottom = bottom;
+        if (fixed.clip_right <= fixed.clip_left
+            || fixed.clip_bottom <= fixed.clip_top) return;
+    }
+    RasterTarget clipped = {
+        .pixels = frame,
+        .stride = (size_t) viewport_width,
+        .width = viewport_width,
+        .height = viewport_height,
+        .left = fixed.clip_left,
+        .top = fixed.clip_top,
+        .right = fixed.clip_right,
+        .bottom = fixed.clip_bottom,
+        .rounded_clips = fixed.rounded_clips,
+        .rounded_clip_count = fixed.rounded_clip_count
+    };
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    render_damage_ink_command(cache, &fixed.command, clipped.left,
+                       clipped.top, clipped.right, clipped.bottom, 0);
+#endif
+    rasterize_command_copy(cache, &clipped, &fixed.command, i);
+}
+
+static void paint_fixed_overlays(TileCache *cache, uint16_t *frame,
                                  int scroll_y, int viewport_width,
                                  int viewport_height, bool bounded_only)
 {
-    RasterTarget target = {
-        .pixels = frame,
-        .stride = (size_t) viewport_width,
-        .origin_x = 0,
-        .origin_y = 0,
-        .width = viewport_width,
-        .height = viewport_height,
-        .left = 0,
-        .top = 0,
-        .right = viewport_width,
-        .bottom = viewport_height
-    };
     const struct RenderOverlayIndex *index = overlay_index_prepare(cache);
     bool indexed = index != NULL && index->fixed_indexed;
     if (indexed && bounded_only) {
@@ -2305,52 +2387,113 @@ void render_paint_fixed_overlays(TileCache *cache, uint16_t *frame,
             : cache->layout->paint_order_count == cache->layout->count
                 ? cache->layout->paint_order[at] : at;
         size_t range_index = fixed_command_owner(cache->layout, i);
-        if (range_index == SIZE_MAX) continue;
+        if (range_index == SIZE_MAX || command_raised(cache->layout, i))
+            continue;
         const FixedRange *range = &cache->layout->fixed_ranges[range_index];
         if (bounded_only && range->scroll_end == INT_MAX) continue;
-        if (range->scroll_end != INT_MAX
-            && scroll_y >= range->scroll_end) continue;
-        {
-            FixedScreenCommand fixed;
-            if (!fixed_screen_command_geometry(
-                    cache, range, i, viewport_width, viewport_height,
-                    &fixed)) continue;
-            if (range->clip_node != NULL) {
-                /* The clip-path ancestor scrolls with the document. */
-                const LayoutNodeBox *owner = layout_box_for_node(
-                    cache->layout, range->clip_node);
-                if (owner == NULL) continue;
-                int inset_x = owner->clip_inset_left;
-                int inset_y = owner->clip_inset_top;
-                int left = render_saturating_add_int(owner->x, inset_x);
-                int right = render_saturating_add_int(
-                    owner->x, owner->width - inset_x);
-                int top = render_saturating_subtract_int(
-                    render_saturating_add_int(owner->y, inset_y), scroll_y);
-                int bottom = render_saturating_subtract_int(
-                    render_saturating_add_int(
-                        owner->y, owner->height - inset_y), scroll_y);
-                if (left > fixed.clip_left) fixed.clip_left = left;
-                if (right < fixed.clip_right) fixed.clip_right = right;
-                if (top > fixed.clip_top) fixed.clip_top = top;
-                if (bottom < fixed.clip_bottom) fixed.clip_bottom = bottom;
-                if (fixed.clip_right <= fixed.clip_left
-                    || fixed.clip_bottom <= fixed.clip_top) continue;
-            }
-            RasterTarget clipped = target;
-            clipped.left = fixed.clip_left;
-            clipped.top = fixed.clip_top;
-            clipped.right = fixed.clip_right;
-            clipped.bottom = fixed.clip_bottom;
-            clipped.rounded_clips = fixed.rounded_clips;
-            clipped.rounded_clip_count = fixed.rounded_clip_count;
-#ifdef TILEFINCH_LIBRARY_DISPLAY
-            render_damage_ink_command(cache, &fixed.command, clipped.left,
-                               clipped.top, clipped.right, clipped.bottom, 0);
-#endif
-            rasterize_command_copy(cache, &clipped, &fixed.command, i);
+        paint_fixed_command(cache, frame, i, range, scroll_y, viewport_width,
+                            viewport_height);
+    }
+}
+
+static void paint_raised_run(TileCache *cache, uint16_t *frame, size_t low,
+                             size_t high, int scroll_y, int viewport_width,
+                             int viewport_height)
+{
+    const LayoutDocument *layout = cache->layout;
+    StickyClipScratch clip_scratch = { .range_x = NULL };
+    RasterTarget target = sticky_frame_target(frame, scroll_y, viewport_width,
+                                              viewport_height);
+    OverflowFallback fallback = {0};
+    for (size_t at = low; at < high; at++) {
+        size_t i = layout->paint_order[at];
+        uint8_t flags = layout->command_flags[i];
+        if ((flags & LAYOUT_COMMAND_RAISED) == 0) continue;
+        cache->overlay_commands_visited++;
+        size_t fixed = fixed_command_owner(layout, i);
+        if (fixed != SIZE_MAX) {
+            paint_fixed_command(cache, frame, i, &layout->fixed_ranges[fixed],
+                                scroll_y, viewport_width, viewport_height);
+            continue;
+        }
+        if ((flags & LAYOUT_COMMAND_STICKY) != 0) {
+            StickyMove move = layout_sticky_move(layout, i, scroll_y,
+                                                 viewport_height);
+            paint_sticky_command(cache, &target, i, &move, scroll_y, false,
+                                 &clip_scratch);
+        }
+        else if ((flags & LAYOUT_COMMAND_OVERFLOW) != 0)
+            render_paint_overflow_command(cache, frame, i, scroll_y,
+                                          viewport_width, viewport_height,
+                                          &fallback);
+        else
+            render_paint_overlay_command(cache, frame, &layout->commands[i],
+                                         scroll_y, viewport_width,
+                                         viewport_height);
+    }
+}
+
+/* The commands above a layer they follow, and the layers above those:
+   either the ones that come before every fixed layer or the others. */
+static __attribute__((noinline)) void paint_raised_overlays(
+    TileCache *cache, uint16_t *frame, int scroll_y, int viewport_width,
+    int viewport_height, bool over_fixed)
+{
+    const LayoutDocument *layout = cache->layout;
+    const struct RenderOverlayIndex *index = overlay_index_prepare(cache);
+    if (layout->command_flags == NULL
+        || layout->paint_order_count != layout->count
+        || (index != NULL && index->raised_runs == 0)) return;
+    if (index == NULL) {
+        size_t split = 0;
+        while (split < layout->count
+               && (layout->command_flags[layout->paint_order[split]]
+                   & LAYOUT_COMMAND_FIXED) == 0) split++;
+        paint_raised_run(cache, frame, over_fixed ? split : 0,
+                         over_fixed ? layout->count : split, scroll_y,
+                         viewport_width, viewport_height);
+        return;
+    }
+    for (size_t at = 0; at < index->raised_runs; at++) {
+        const OverlayRaisedRun *run = &index->raised[at];
+        if ((at >= index->raised_over_fixed) == over_fixed
+            && run->bottom > scroll_y
+            && run->top < render_saturating_add_int(scroll_y, viewport_height))
+            paint_raised_run(cache, frame, run->low, run->high, scroll_y,
+                             viewport_width, viewport_height);
+    }
+}
+
+/* The fixed layers over the page and its sticky ones, then what paints over
+   them. `fixed_cached`: render_build_fixed_cache() holds the layer. */
+void render_paint_layers(TileCache *cache, uint16_t *frame, int scroll_y,
+                         int viewport_width, int viewport_height,
+                         bool fixed_cached)
+{
+    bool layered = cache->layout->fixed_count != 0
+        || cache->layout->sticky_count != 0;
+    if (layered)
+        paint_raised_overlays(cache, frame, scroll_y, viewport_width,
+                              viewport_height, false);
+    if (cache->layout->fixed_count != 0) {
+        bool bounded_first = false;
+        if (fixed_cached)
+            (void) render_fixed_cache_composition_order(cache->layout,
+                                                        &bounded_first);
+        if (!fixed_cached || bounded_first)
+            paint_fixed_overlays(cache, frame, scroll_y, viewport_width,
+                                 viewport_height, fixed_cached);
+        if (fixed_cached) {
+            render_paint_cached_fixed_overlays(cache, frame, viewport_width,
+                                               viewport_height);
+            if (!bounded_first)
+                paint_fixed_overlays(cache, frame, scroll_y, viewport_width,
+                                     viewport_height, true);
         }
     }
+    if (layered)
+        paint_raised_overlays(cache, frame, scroll_y, viewport_width,
+                              viewport_height, true);
 }
 
 static bool layout_has_fixed_backdrop(const LayoutDocument *layout,

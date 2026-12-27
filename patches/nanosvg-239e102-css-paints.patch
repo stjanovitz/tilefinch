@@ -1,0 +1,136 @@
+diff --git a/src/nanosvg.h b/src/nanosvg.h
+--- a/src/nanosvg.h
++++ b/src/nanosvg.h
+@@ -978,6 +978,11 @@
+ 	}
+ }
+ 
++static unsigned int nsvg__paintAlpha(unsigned int color, float opacity)
++{
++	return (color & 0xffffff) | (unsigned int)(opacity*(255 - (color >> 24))) << 24;
++}
++
+ static void nsvg__addShape(NSVGparser* p)
+ {
+ 	NSVGattrib* attr = nsvg__getAttr(p);
+@@ -1032,7 +1037,7 @@
+ 		shape->fill.type = NSVG_PAINT_COLOR;
+ 		// Resolve inherited currentColor on the shape, after its own color.
+ 		shape->fill.color = attr->hasFill == 3 ? attr->color : attr->fillColor;
+-		shape->fill.color |= (unsigned int)(attr->fillOpacity*255) << 24;
++		shape->fill.color = nsvg__paintAlpha(shape->fill.color, attr->fillOpacity);
+ 	} else if (attr->hasFill == 2) {
+ 		shape->fill.type = NSVG_PAINT_UNDEF;
+ 	}
+@@ -1043,7 +1048,7 @@
+ 	} else if (attr->hasStroke == 1 || attr->hasStroke == 3) {
+ 		shape->stroke.type = NSVG_PAINT_COLOR;
+ 		shape->stroke.color = attr->hasStroke == 3 ? attr->color : attr->strokeColor;
+-		shape->stroke.color |= (unsigned int)(attr->strokeOpacity*255) << 24;
++		shape->stroke.color = nsvg__paintAlpha(shape->stroke.color, attr->strokeOpacity);
+ 	} else if (attr->hasStroke == 2) {
+ 		shape->stroke.type = NSVG_PAINT_UNDEF;
+ 	}
+@@ -1332,6 +1337,15 @@
+ 	return s;
+ }
+ 
++// Reads a paint color. The top byte holds how transparent the color itself
++// is (0 for opaque), which nsvg__paintAlpha() folds into the paint's opacity.
++// Returns 0, leaving *color, for a value that is no color.
++#ifdef NANOSVG_CSS_PAINT_COLOR
++static int nsvg__parsePaintColor(const char* value, unsigned int* color)
++{
++	return NANOSVG_CSS_PAINT_COLOR(value, color);
++}
++#else
+ static unsigned int nsvg__parseColorHex(const char* str)
+ {
+ 	unsigned int r=0, g=0, b=0;
+@@ -1580,6 +1594,13 @@
+ 	return nsvg__parseColorName(str);
+ }
+ 
++static int nsvg__parsePaintColor(const char* value, unsigned int* color)
++{
++	*color = nsvg__parseColor(value);
++	return 1;
++}
++#endif
++
+ static float nsvg__parseOpacity(const char* str)
+ {
+ 	float val = nsvg__atof(str);
+@@ -1948,11 +1969,7 @@
+ 		// Don't reset ->visible on display:inline, one display:none hides the whole subtree
+ 
+ 	} else if (strcmp(name, "color") == 0) {
+-#ifdef NANOSVG_CSS_PAINT_COLOR
+-		(void)NANOSVG_CSS_PAINT_COLOR(value, &attr->color);
+-#else
+-		if (strcasecmp(value, "currentColor") != 0) attr->color = nsvg__parseColor(value);
+-#endif
++		if (strcasecmp(value, "currentColor") != 0) (void)nsvg__parsePaintColor(value, &attr->color);
+ 	} else if (strcmp(name, "fill") == 0) {
+ 		if (strcasecmp(value, "currentColor") == 0) {
+ 			attr->hasFill = 3;
+@@ -1961,14 +1978,8 @@
+ 		} else if (strncmp(value, "url(", 4) == 0) {
+ 			attr->hasFill = 2;
+ 			nsvg__parseUrl(attr->fillGradient, value);
+-		} else if (strncmp(value, "color(", 6) == 0) {
+-#ifdef NANOSVG_CSS_PAINT_COLOR
+-			if (NANOSVG_CSS_PAINT_COLOR(value, &attr->fillColor))
+-				attr->hasFill = 1;
+-#endif
+-		} else {
++		} else if (nsvg__parsePaintColor(value, &attr->fillColor)) {
+ 			attr->hasFill = 1;
+-			attr->fillColor = nsvg__parseColor(value);
+ 		}
+ 	} else if (strcmp(name, "opacity") == 0) {
+ 		attr->opacity = nsvg__parseOpacity(value);
+@@ -1982,14 +1993,8 @@
+ 		} else if (strncmp(value, "url(", 4) == 0) {
+ 			attr->hasStroke = 2;
+ 			nsvg__parseUrl(attr->strokeGradient, value);
+-		} else if (strncmp(value, "color(", 6) == 0) {
+-#ifdef NANOSVG_CSS_PAINT_COLOR
+-			if (NANOSVG_CSS_PAINT_COLOR(value, &attr->strokeColor))
+-				attr->hasStroke = 1;
+-#endif
+-		} else {
++		} else if (nsvg__parsePaintColor(value, &attr->strokeColor)) {
+ 			attr->hasStroke = 1;
+-			attr->strokeColor = nsvg__parseColor(value);
+ 		}
+ 	} else if (strcmp(name, "stroke-width") == 0) {
+ 		attr->strokeWidth = nsvg__parseCoordinate(p, value, 0.0f, nsvg__actualLength(p));
+@@ -2013,13 +2018,10 @@
+ 		nsvg__parseTransform(xform, value);
+ 		nsvg__xformPremultiply(attr->xform, xform);
+ 	} else if (strcmp(name, "stop-color") == 0) {
+-		if (strncmp(value, "color(", 6) == 0) {
+-#ifdef NANOSVG_CSS_PAINT_COLOR
+-			(void)NANOSVG_CSS_PAINT_COLOR(value, &attr->stopColor);
+-#endif
+-		} else {
+-			attr->stopColor = nsvg__parseColor(value);
+-		}
++		if (strcasecmp(value, "currentColor") == 0)
++			attr->stopColor = attr->color;
++		else
++			(void)nsvg__parsePaintColor(value, &attr->stopColor);
+ 	} else if (strcmp(name, "stop-opacity") == 0) {
+ 		attr->stopOpacity = nsvg__parseOpacity(value);
+ 	} else if (strcmp(name, "offset") == 0) {
+@@ -2943,8 +2945,7 @@
+ 	}
+ 
+ 	stop = &grad->stops[idx];
+-	stop->color = curAttr->stopColor;
+-	stop->color |= (unsigned int)(curAttr->stopOpacity*255) << 24;
++	stop->color = nsvg__paintAlpha(curAttr->stopColor, curAttr->stopOpacity);
+ 	stop->offset = curAttr->stopOffset;
+ }
+ 

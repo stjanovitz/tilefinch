@@ -20,6 +20,8 @@ bool session_cookie_site_usage(const BrowserSession *session, const char *url,
 /* Clears every cookie the site at url would receive. False when url is not
    a cookie URL. */
 bool session_cookie_clear_site(BrowserSession *session, const char *url);
+/* Frees every cookie and the table. */
+void session_cookies_release(BrowserSession *session);
 
 /* Defined in session.c: whether url's site is in a security allow list
    (the mixed-content and third-party-cookie lists). */

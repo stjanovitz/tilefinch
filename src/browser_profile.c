@@ -54,6 +54,36 @@ typedef struct {
 } ViewOverride;
 #define VIEW_SITE_LIMIT 8u
 
+/* Field order within VIDLANG and SUBSTYLE is part of the file format.
+   The public getters and setters retain their enum types. */
+typedef enum {
+    MEDIA_VIDEO_LANGUAGE, MEDIA_SUBTITLE_LANGUAGE, MEDIA_ALTERNATE_LANGUAGE,
+    MEDIA_SUBTITLE_SIZE, MEDIA_SUBTITLE_BACKGROUND, MEDIA_CHOICE_COUNT
+} MediaChoice;
+
+static const struct {
+    uint8_t initial, limit;
+} media_choices[MEDIA_CHOICE_COUNT] = {
+    [MEDIA_VIDEO_LANGUAGE] = {
+        BROWSER_VIDEO_LANGUAGE_SYSTEM, BROWSER_VIDEO_LANGUAGE_COUNT},
+    [MEDIA_SUBTITLE_LANGUAGE] = {
+        BROWSER_SUBTITLE_LANGUAGE_SYSTEM, BROWSER_SUBTITLE_LANGUAGE_COUNT},
+    [MEDIA_ALTERNATE_LANGUAGE] = {
+        BROWSER_ALTERNATE_LANGUAGE_NONE, BROWSER_ALTERNATE_LANGUAGE_COUNT},
+    [MEDIA_SUBTITLE_SIZE] = {
+        BROWSER_SUBTITLE_SIZE_STANDARD, BROWSER_SUBTITLE_SIZE_COUNT},
+    [MEDIA_SUBTITLE_BACKGROUND] = {
+        BROWSER_SUBTITLE_BACKGROUND_SHADOW, BROWSER_SUBTITLE_BACKGROUND_COUNT}
+};
+
+static bool profile_valid_choice(MediaChoice field, unsigned long value)
+{
+    return value < media_choices[field].limit
+        && (field != MEDIA_ALTERNATE_LANGUAGE
+            || value == BROWSER_ALTERNATE_LANGUAGE_NONE
+            || value >= BROWSER_ALTERNATE_LANGUAGE_ENGLISH);
+}
+
 struct TilefinchSettings {
     Budget *budget;
 #ifdef TILEFINCH_HOST_VIEWS
@@ -116,11 +146,7 @@ struct TilefinchSettings {
     BrowserColorMode color_mode;
     BrowserChromeTheme chrome_theme;
     char chrome_theme_file[BROWSER_PROFILE_THEME_FILE_LIMIT];
-    BrowserVideoLanguage video_language;
-    BrowserSubtitleLanguage subtitle_language;
-    BrowserAlternateLanguage alternate_language;
-    BrowserSubtitleSize subtitle_size;
-    BrowserSubtitleBackground subtitle_background;
+    uint8_t media[MEDIA_CHOICE_COUNT];
     bool resume_offline_downloads;
     bool save_playback_positions;
     /* Two-valued, so it is stored as the bool it is and lands in the padding
@@ -307,38 +333,26 @@ _Static_assert(BROWSER_CHROME_THEME_FINCH == 0
                    && BROWSER_CHROME_THEME_EMBER == 3,
                "serialized chrome theme values changed");
 
-static bool profile_valid_video_language(BrowserVideoLanguage language)
+/* The loader has already split the first column. Check each remaining
+   column before narrowing, ignoring a missing or unknown suffix. */
+static void profile_read_choices(TilefinchSettings *profile, MediaChoice from,
+                                 MediaChoice through, const char *first,
+                                 const char *rest)
 {
-    return language >= BROWSER_VIDEO_LANGUAGE_SYSTEM
-        && language < BROWSER_VIDEO_LANGUAGE_COUNT;
-}
-
-static bool profile_valid_subtitle_language(
-    BrowserSubtitleLanguage language)
-{
-    return language >= BROWSER_SUBTITLE_LANGUAGE_SYSTEM
-        && language < BROWSER_SUBTITLE_LANGUAGE_COUNT;
-}
-
-static bool profile_valid_alternate_language(
-    BrowserAlternateLanguage language)
-{
-    return language == BROWSER_ALTERNATE_LANGUAGE_NONE
-        || (language >= BROWSER_ALTERNATE_LANGUAGE_ENGLISH
-            && language < BROWSER_ALTERNATE_LANGUAGE_COUNT);
-}
-
-static bool profile_valid_subtitle_size(BrowserSubtitleSize size)
-{
-    return size >= BROWSER_SUBTITLE_SIZE_STANDARD
-        && size < BROWSER_SUBTITLE_SIZE_COUNT;
-}
-
-static bool profile_valid_subtitle_background(
-    BrowserSubtitleBackground background)
-{
-    return background >= BROWSER_SUBTITLE_BACKGROUND_BOX
-        && background < BROWSER_SUBTITLE_BACKGROUND_COUNT;
+    const char *at = first;
+    for (unsigned field = from; at && field <= (unsigned) through; field++) {
+        char *end;
+        unsigned long value = strtoul(at, &end, 10);
+        if (*at >= '0' && *at <= '9' && (!*end || *end == '\t')
+            && profile_valid_choice((MediaChoice) field, value))
+            profile->media[field] = (uint8_t) value;
+        if (field == (unsigned) through) break;
+        if (field == (unsigned) from) at = rest;
+        else {
+            at = strchr(at, '\t');
+            if (at) at++;
+        }
+    }
 }
 
 static bool profile_valid_language_tag(const char *language)
@@ -458,11 +472,8 @@ TilefinchSettings *browser_profile_create(Budget *budget)
     /* Compact rows are the default. A saved choice (MEDIA field 5) wins only
        next to a YTRESULTS record; see the load. */
     profile->provider.compact_results = true;
-    profile->video_language = BROWSER_VIDEO_LANGUAGE_SYSTEM;
-    profile->subtitle_language = BROWSER_SUBTITLE_LANGUAGE_SYSTEM;
-    profile->alternate_language = BROWSER_ALTERNATE_LANGUAGE_NONE;
-    profile->subtitle_size = BROWSER_SUBTITLE_SIZE_STANDARD;
-    profile->subtitle_background = BROWSER_SUBTITLE_BACKGROUND_SHADOW;
+    for (unsigned i = 0; i < MEDIA_CHOICE_COUNT; i++)
+        profile->media[i] = media_choices[i].initial;
     profile->video_startup_buffering = true;
     profile->content_blocker_mode = CONTENT_BLOCKER_BASIC;
     profile->content_blocker_cosmetic_hiding = true;
@@ -980,14 +991,14 @@ static bool profile_serialize(ProfileWriter *writer,
         /* Separate append-only record: older A/B slots ignore it and retain
            their historical system-language behavior. */
         ok = profile_writef(writer, "VIDLANG\t%u\t%u\t%u\n",
-                     (unsigned) profile->video_language,
-                     (unsigned) profile->subtitle_language,
-                     (unsigned) profile->alternate_language);
+                     (unsigned) profile->media[MEDIA_VIDEO_LANGUAGE],
+                     (unsigned) profile->media[MEDIA_SUBTITLE_LANGUAGE],
+                     (unsigned) profile->media[MEDIA_ALTERNATE_LANGUAGE]);
     }
     if (ok) {
         ok = profile_writef(writer, "SUBSTYLE\t%u\t%u\n",
-                     (unsigned) profile->subtitle_size,
-                     (unsigned) profile->subtitle_background);
+                     (unsigned) profile->media[MEDIA_SUBTITLE_SIZE],
+                     (unsigned) profile->media[MEDIA_SUBTITLE_BACKGROUND]);
     }
     if (ok) {
         /* Independent of browser input: this mapping is consulted only after
@@ -1316,37 +1327,19 @@ static ProfileRead profile_load_internal(
     FILE *file = store_open(path, "rb");
     if (file == NULL) return errno == ENOENT
         ? PROFILE_READ_MISSING : PROFILE_READ_UNAVAILABLE;
-    TilefinchSettings *loaded = budget_calloc_category(
-        profile->budget, BUDGET_CATEGORY_SESSION, 1, sizeof(*loaded));
+    TilefinchSettings *loaded = browser_profile_create(profile->budget);
     if (loaded == NULL) {
         fclose(file);
         return PROFILE_READ_UNAVAILABLE;
     }
-    *loaded = (TilefinchSettings) {
 #ifdef TILEFINCH_HOST_VIEWS
-        .owner = profile->owner,
-        .activate = profile->activate,
+    loaded->owner = profile->owner;
+    loaded->activate = profile->activate;
 #endif
-        .budget = profile->budget,
-        .ui_scale = 1,
-        .page_font_percent = 100,
-        .page_zoom_percent = VIEWPORT_PAGE_ZOOM_DEFAULT,
-        .search_engine = BROWSER_SEARCH_DUCKDUCKGO,
-        .quick_search = { PROFILE_LEFT_DEFAULT, QUICK_SEARCH_WIKIPEDIA },
-        .analog_cursor_enabled = true,
-        .live_cache_kib = BROWSER_PROFILE_TRANSIENT_CACHE_KIB,
-        .provider.quality = 360u,
-        .provider.compact_results = true,
-        .subtitle_background = BROWSER_SUBTITLE_BACKGROUND_SHADOW,
-        .video_startup_buffering = true,
-        .content_blocker_mode = CONTENT_BLOCKER_BASIC,
-        .content_blocker_cosmetic_hiding = true,
-        .update_check_enabled = true,
-        .tls_session_persistence = true,
-        .javascript_enabled = true,
-        .site_data_allowed = true,
-        .site_storage_offers = true
-    };
+    /* Profiles predating these records keep their historical behaviour.
+       Only a fresh installation starts with Smart fonts and discovery. */
+    loaded->web_font_mode = WEB_FONTS_ON;
+    loaded->provider.topics = false;
     char line[4096];
     bool header = false;
     bool complete = true;
@@ -1534,40 +1527,16 @@ static ProfileRead profile_load_internal(
             if (seventh != NULL)
                 loaded->rotate_hint_always = strtoul(seventh, NULL, 10) != 0;
         } else if (strcmp(line, "VIDLANG") == 0) {
-            BrowserVideoLanguage language =
-                (BrowserVideoLanguage) strtoul(first, NULL, 10);
-            if (profile_valid_video_language(language))
-                loaded->video_language = language;
-            if (second != NULL) {
-                char *third = strchr(second, '\t');
-                if (third != NULL) *third++ = '\0';
-                BrowserSubtitleLanguage subtitle =
-                    (BrowserSubtitleLanguage) strtoul(second, NULL, 10);
-                if (profile_valid_subtitle_language(subtitle))
-                    loaded->subtitle_language = subtitle;
-                if (third != NULL) {
-                    BrowserAlternateLanguage alternate =
-                        (BrowserAlternateLanguage) strtoul(third, NULL, 10);
-                    if (profile_valid_alternate_language(alternate))
-                        loaded->alternate_language = alternate;
-                }
-            }
+            profile_read_choices(loaded, MEDIA_VIDEO_LANGUAGE,
+                                 MEDIA_ALTERNATE_LANGUAGE, first, second);
         } else if (strcmp(line, "GAMEPAD") == 0) {
             TilefinchGamepadFaceMapping mapping =
                 (TilefinchGamepadFaceMapping) strtoul(first, NULL, 10);
             if (profile_valid_gamepad_face_mapping(mapping))
                 loaded->gamepad_face_mapping = mapping;
         } else if (strcmp(line, "SUBSTYLE") == 0) {
-            BrowserSubtitleSize size =
-                (BrowserSubtitleSize) strtoul(first, NULL, 10);
-            if (profile_valid_subtitle_size(size))
-                loaded->subtitle_size = size;
-            if (second != NULL) {
-                BrowserSubtitleBackground background =
-                    (BrowserSubtitleBackground) strtoul(second, NULL, 10);
-                if (profile_valid_subtitle_background(background))
-                    loaded->subtitle_background = background;
-            }
+            profile_read_choices(loaded, MEDIA_SUBTITLE_SIZE,
+                                 MEDIA_SUBTITLE_BACKGROUND, first, second);
         } else if (strcmp(line, "BLOCK") == 0) {
             ContentBlockerMode mode =
                 (ContentBlockerMode) strtoul(first, NULL, 10);
@@ -2350,40 +2319,23 @@ const char *tilefinch_settings_chrome_theme_file(
 }
 
 
-BrowserVideoLanguage tilefinch_settings_video_language(
-    const TilefinchSettings *profile)
-{
-    return profile == NULL
-        ? BROWSER_VIDEO_LANGUAGE_SYSTEM : profile->video_language;
-}
+#define MEDIA_ACCESSORS(field, type, id)                                     \
+    type tilefinch_settings_##field(const TilefinchSettings *profile)         \
+    {                                                                        \
+        return (type) (profile ? profile->media[id] : media_choices[id].initial); \
+    }                                                                        \
+    void tilefinch_settings_set_##field(TilefinchSettings *profile, type value) \
+    {                                                                        \
+        if (profile && profile_valid_choice(id, (unsigned) value))           \
+            profile->media[id] = (uint8_t) value;                            \
+    }
 
-BrowserSubtitleLanguage tilefinch_settings_subtitle_language(
-    const TilefinchSettings *profile)
-{
-    return profile == NULL
-        ? BROWSER_SUBTITLE_LANGUAGE_SYSTEM : profile->subtitle_language;
-}
-
-BrowserAlternateLanguage tilefinch_settings_alternate_language(
-    const TilefinchSettings *profile)
-{
-    return profile == NULL
-        ? BROWSER_ALTERNATE_LANGUAGE_NONE : profile->alternate_language;
-}
-
-BrowserSubtitleSize tilefinch_settings_subtitle_size(
-    const TilefinchSettings *profile)
-{
-    return profile == NULL
-        ? BROWSER_SUBTITLE_SIZE_STANDARD : profile->subtitle_size;
-}
-
-BrowserSubtitleBackground tilefinch_settings_subtitle_background(
-    const TilefinchSettings *profile)
-{
-    return profile == NULL
-        ? BROWSER_SUBTITLE_BACKGROUND_SHADOW : profile->subtitle_background;
-}
+MEDIA_ACCESSORS(video_language, BrowserVideoLanguage, MEDIA_VIDEO_LANGUAGE)
+MEDIA_ACCESSORS(subtitle_language, BrowserSubtitleLanguage, MEDIA_SUBTITLE_LANGUAGE)
+MEDIA_ACCESSORS(alternate_language, BrowserAlternateLanguage, MEDIA_ALTERNATE_LANGUAGE)
+MEDIA_ACCESSORS(subtitle_size, BrowserSubtitleSize, MEDIA_SUBTITLE_SIZE)
+MEDIA_ACCESSORS(subtitle_background, BrowserSubtitleBackground, MEDIA_SUBTITLE_BACKGROUND)
+#undef MEDIA_ACCESSORS
 
 static const char *profile_explicit_video_language_tag(unsigned language)
 {
@@ -2406,7 +2358,7 @@ static const char *profile_explicit_video_language_tag(unsigned language)
 const char *tilefinch_settings_video_language_tag(
     BrowserVideoLanguage language, const char *system_language)
 {
-    if (!profile_valid_video_language(language)) language =
+    if (!profile_valid_choice(MEDIA_VIDEO_LANGUAGE, (unsigned) language)) language =
         BROWSER_VIDEO_LANGUAGE_SYSTEM;
     if (language == BROWSER_VIDEO_LANGUAGE_ORIGINAL) return NULL;
     if (language == BROWSER_VIDEO_LANGUAGE_SYSTEM)
@@ -2420,7 +2372,7 @@ const char *tilefinch_settings_subtitle_language_tag(
     BrowserSubtitleLanguage language, const char *system_language,
     const char *audio_language)
 {
-    if (!profile_valid_subtitle_language(language))
+    if (!profile_valid_choice(MEDIA_SUBTITLE_LANGUAGE, (unsigned) language))
         language = BROWSER_SUBTITLE_LANGUAGE_SYSTEM;
     if (language == BROWSER_SUBTITLE_LANGUAGE_SYSTEM)
         return profile_valid_language_tag(system_language)
@@ -2434,7 +2386,7 @@ const char *tilefinch_settings_subtitle_language_tag(
 const char *tilefinch_settings_alternate_language_tag(
     BrowserAlternateLanguage language)
 {
-    if (!profile_valid_alternate_language(language)
+    if (!profile_valid_choice(MEDIA_ALTERNATE_LANGUAGE, (unsigned) language)
         || language == BROWSER_ALTERNATE_LANGUAGE_NONE) return NULL;
     return profile_explicit_video_language_tag((unsigned) language);
 }
@@ -3108,42 +3060,6 @@ bool tilefinch_settings_set_screen_timeout(
         return false;
     profile->screen_timeout_mode = (uint8_t) mode;
     return true;
-}
-
-
-void tilefinch_settings_set_video_language(
-    TilefinchSettings *profile, BrowserVideoLanguage language)
-{
-    if (profile != NULL && profile_valid_video_language(language))
-        profile->video_language = language;
-}
-
-void tilefinch_settings_set_subtitle_language(
-    TilefinchSettings *profile, BrowserSubtitleLanguage language)
-{
-    if (profile != NULL && profile_valid_subtitle_language(language))
-        profile->subtitle_language = language;
-}
-
-void tilefinch_settings_set_alternate_language(
-    TilefinchSettings *profile, BrowserAlternateLanguage language)
-{
-    if (profile != NULL && profile_valid_alternate_language(language))
-        profile->alternate_language = language;
-}
-
-void tilefinch_settings_set_subtitle_size(
-    TilefinchSettings *profile, BrowserSubtitleSize size)
-{
-    if (profile != NULL && profile_valid_subtitle_size(size))
-        profile->subtitle_size = size;
-}
-
-void tilefinch_settings_set_subtitle_background(
-    TilefinchSettings *profile, BrowserSubtitleBackground background)
-{
-    if (profile != NULL && profile_valid_subtitle_background(background))
-        profile->subtitle_background = background;
 }
 
 

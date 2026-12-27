@@ -20,12 +20,8 @@ static bool compile_literal_generated_content(
         while (isspace((unsigned char) *at)) at++;
         if (*at == '\0') break;
         if (*at == '\'' || *at == '"') {
-            char decoded[STYLE_GENERATED_TEXT_CAPACITY];
-            size_t decoded_length = style_decode_generated_text(
-                at, decoded, sizeof(decoded));
-            if (decoded_length > capacity - written - 1) return false;
-            memcpy(output + written, decoded, decoded_length);
-            written += decoded_length;
+            written += style_decode_generated_text(at, output + written,
+                                                   capacity - written);
             at = generated_content_string_end(at);
             continue;
         }
@@ -50,6 +46,68 @@ static bool compile_literal_generated_content(
     output[written] = '\0';
     *length = written;
     return true;
+}
+
+/* Whether `at` is a content list, with or without the alternative text. */
+__attribute__((noinline))
+static bool generated_content_valid(const char *at)
+{
+    bool any = false, alternative = false;
+    for (;;) {
+        while (isspace((unsigned char) *at)) at++;
+        if (*at == '\0') return any;
+        if (*at == '"' || *at == '\'') {
+            at = generated_content_string_end(at);
+            any = true;
+            continue;
+        }
+        if (*at == '/') {
+            if (!any || alternative) return false;
+            alternative = true;
+            any = false;
+            at++;
+            continue;
+        }
+        const char *name = at;
+        at += strcspn(at, " \t\r\n\f(/\"',");
+        size_t length = (size_t) (at - name);
+        if (length == 0) return false;
+        any = true;
+        if (*at != '(') {
+            if (alternative
+                || style_word_set(name, length,
+                                  "open-quote|close-quote|no-open-quote"
+                                  "|no-close-quote") == 0) return false;
+            continue;
+        }
+        const char *inside = at + 1;
+        size_t url = style_css_url_end(name, strlen(name), length);
+        at = name + url;
+        for (unsigned depth = 0; url == length && *at != '\0';) {
+            if (*at == '"' || *at == '\'') {
+                at = generated_content_string_end(at);
+                continue;
+            }
+            if (*at == '(') depth++;
+            else if (*at == ')' && --depth == 0) break;
+            at++;
+        }
+        if (*at == ')') at++;
+        unsigned kind = style_word_set(name, length,
+                                       "attr|counter|counters");
+        if (kind == 0) {
+            if (alternative
+                || !style_names_image_function(name, length + 1u))
+                return false;
+            continue;
+        }
+        while (isspace((unsigned char) *inside)) inside++;
+        length = strcspn(inside, " \t\r\n\f,)");
+        if (!style_is_identifier(inside, length)) return false;
+        inside += length;
+        while (isspace((unsigned char) *inside)) inside++;
+        if (kind == 4u && *inside != ',') return false;
+    }
 }
 
 /* Cuts `content` before the alternative text (`"*" / "new"`), which is read
@@ -80,24 +138,23 @@ static bool style_property_content(const StylePropertyParse *parse)
     size_t value_length = parse->value_length;
     ComputedStyle *style = parse->style;
     uint64_t *mask = parse->mask;
-            char resolved[STYLE_CUSTOM_RESOLVED_CAPACITY];
-        if (style_resolve_value(sheet, value, value_length, resolved,
-                          sizeof(resolved), 0)) {
+    char small[STYLE_CUSTOM_RESOLVED_CAPACITY];
+    char *resolved = style_resolve_text(sheet, value, value_length, small);
+        if (resolved != NULL) {
+            bool content = style_word_set(
+                resolved, strlen(resolved),
+                "none|normal|unset|initial|revert|revert-layer|inherit") == 0;
+            if (content && !generated_content_valid(resolved)) return true;
             style_content_drop_alternative(resolved);
-            static const char *const no_content[] = {
-                "none", "normal", "unset", "initial", "revert", "revert-layer"
-            };
-            style->generated_content = true;
-            for (size_t i = 0;
-                 i < sizeof(no_content) / sizeof(no_content[0]); i++)
-                if (strcmp(resolved, no_content[i]) == 0)
-                    style->generated_content = false;
+            style->generated_content = content;
             style->generated_attr = NULL;
             style->generated_attr_length = 0;
             style->generated_expression = false;
             style->generated_image = false;
             const char *image = NULL;
-            if (style->generated_content
+            /* A string may spell url(. */
+            if (style->generated_content && resolved[0] != '"'
+                && resolved[0] != '\''
                 && style_parse_image_url(sheet, resolved, strlen(resolved), &image)
                 && image != NULL) {
                 style->generated_image = true;
@@ -106,7 +163,6 @@ static bool style_property_content(const StylePropertyParse *parse)
                 *mask |= S_CONTENT;
                 return true;
             }
-            char decoded[STYLE_GENERATED_TEXT_CAPACITY];
             const char *attribute = resolved;
             size_t attribute_length = strlen(resolved);
             trim(&attribute, &attribute_length);
@@ -117,7 +173,7 @@ static bool style_property_content(const StylePropertyParse *parse)
                 attribute_length -= 6;
                 trim(&attribute, &attribute_length);
                 bool valid = attribute_length != 0
-                             && attribute_length < 32;
+                    && attribute_length < STYLE_GENERATED_SCALAR_LENGTH;
                 for (size_t i = 0; valid && i < attribute_length; i++) {
                     unsigned char character =
                         (unsigned char) attribute[i];
@@ -130,13 +186,20 @@ static bool style_property_content(const StylePropertyParse *parse)
                     style->generated_attr == NULL
                     ? 0 : (uint8_t) attribute_length;
             }
+            /* An escaped NUL grows from two bytes to three. */
+            char short_text[STYLE_GENERATED_TEXT_CAPACITY];
+            size_t room = strlen(resolved) * 2u + 1u;
+            char *decoded = room <= sizeof(short_text)
+                ? short_text : style_long_value(sheet, room);
+            if (decoded == NULL) return false;
             size_t decoded_length = 0;
             bool literal = style->generated_content
                 && style->generated_attr == NULL
                 && compile_literal_generated_content(
-                    resolved, decoded, sizeof(decoded), &decoded_length);
+                    resolved, decoded, room, &decoded_length);
+            decoded_length = style_generated_text_fit(decoded, decoded_length);
             style->generated_text_length = literal
-                ? (uint8_t) decoded_length : 0;
+                ? (uint16_t) decoded_length : 0;
             bool scalar = literal && decoded_length == 3
                 && (unsigned char) decoded[0] >= 0xe0u
                 && (unsigned char) decoded[0] <= 0xefu
@@ -157,15 +220,11 @@ static bool style_property_content(const StylePropertyParse *parse)
             }
             if (!literal && style->generated_content && style->generated_attr == NULL) {
                 size_t expression_length = strlen(resolved);
-                if (expression_length < STYLE_GENERATED_TEXT_CAPACITY) {
-                    style->generated_text = style_store_generated_text(
-                        sheet, resolved, expression_length);
-                    style->generated_text_length =
-                        style->generated_text == NULL
-                        ? 0 : (uint8_t) expression_length;
-                    style->generated_expression =
-                        style->generated_text != NULL;
-                }
+                style->generated_text = style_store_generated_text(
+                    sheet, resolved, expression_length);
+                style->generated_text_length = style->generated_text == NULL
+                    ? 0 : (uint16_t) expression_length;
+                style->generated_expression = style->generated_text != NULL;
             }
             if (style->generated_attr_length != STYLE_GENERATED_SCALAR_LENGTH
                 && style->generated_text == NULL) {
@@ -180,10 +239,10 @@ static bool style_property_content(const StylePropertyParse *parse)
 
 static bool style_property_clip_path(const StylePropertyParse *parse)
 {
-    char resolved[STYLE_CUSTOM_RESOLVED_CAPACITY];
-    if (!style_resolve_value(parse->sheet, parse->value,
-                             parse->value_length, resolved,
-                             sizeof(resolved), 0)) {
+    char small[STYLE_CUSTOM_RESOLVED_CAPACITY];
+    char *resolved = style_resolve_text(
+        parse->sheet, parse->value, parse->value_length, small);
+    if (resolved == NULL) {
         return true;
     }
     char *text = resolved;
@@ -194,32 +253,18 @@ static bool style_property_clip_path(const StylePropertyParse *parse)
         || strcmp(text, "revert-layer") == 0) {
         state = STYLE_CLIP_PATH_NONE;
     } else {
-        /* path() and geometry boxes are not approximated: an incorrect
-           security/visibility clip is worse than dropping it. */
         ClipShape shape;
-        if (!clip_shape_parse(text, &shape)) return true;
-        unsigned inset = 0;
+        if (!clip_shape_parse(parse->sheet, text, &shape)) return true;
+        unsigned inset = 0, radius = 0;
         bool percent = false;
         if (clip_shape_always_empty(&shape)) {
             state = STYLE_CLIP_PATH_INSET | STYLE_CLIP_PATH_INSET_PERCENT
                 | (UINT16_C(50) << STYLE_CLIP_PATH_INSET_SHIFT);
-        } else if (shape.kind == CLIP_SHAPE_CIRCLE
-                   && strncasecmp(text, "circle()", 8) == 0) {
+        } else if (strcasecmp(text, "circle()") == 0) {
             state = STYLE_CLIP_PATH_CIRCLE
                 | (UINT16_C(63) << STYLE_CLIP_PATH_RADIUS_SHIFT);
-        } else if (clip_shape_uniform_inset(&shape, 127u, &inset, &percent)) {
-            unsigned radius = 0;
-            const char *round = strstr(text, "round");
-            if (round != NULL) {
-                round += 5;
-                while (isspace((unsigned char) *round)) round++;
-                char *radius_unit = NULL;
-                double parsed = strtod(round, &radius_unit);
-                if (radius_unit != round && isfinite(parsed) && parsed > 0.0) {
-                    radius = parsed >= 63.0 ? 63u : (unsigned) (parsed + 0.5);
-                    if (radius > 63u) radius = 63u;
-                }
-            }
+        } else if (clip_shape_uniform_inset(&shape, 127u, 63u, &inset,
+                                            &percent, &radius)) {
             state = (uint16_t) (
                 STYLE_CLIP_PATH_INSET
                 | (inset << STYLE_CLIP_PATH_INSET_SHIFT)
@@ -408,6 +453,8 @@ static bool style_property_clip(const StylePropertyParse *parse)
         if (parse_empty_clip_rect(sheet, value, value_length,
                                   &empty)) {
             style->clip_rect_empty = empty;
+            style->clip_rect = !empty
+                && !span_case_equal(value, value_length, "auto");
             *mask_high |= S2_CLIP_RECT;
         }
     
@@ -416,179 +463,135 @@ static bool style_property_clip(const StylePropertyParse *parse)
 
 static bool style_property_visibility(const StylePropertyParse *parse)
 {
-    if (span_case_equal(parse->value, parse->value_length, "inherit")
-        || span_case_equal(parse->value, parse->value_length, "unset")) {
-        *parse->inherit_mask |= S_VISIBILITY;
-        *parse->mask |= S_VISIBILITY;
-        return true;
-    }
-    if (span_case_equal(parse->value, parse->value_length, "initial")
-        || span_case_equal(parse->value, parse->value_length, "revert")
-        || span_case_equal(parse->value, parse->value_length,
-                           "revert-layer")) {
-        parse->style->visibility_hidden = false;
-        *parse->mask |= S_VISIBILITY;
-        return true;
-    }
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-            char resolved[STYLE_KEYWORD_RESOLVED_CAPACITY];
-        if (style_resolve_value(sheet, value, value_length, resolved,
-                          sizeof(resolved), 0)) {
-            if (strcmp(resolved, "visible") != 0
-                && strcmp(resolved, "hidden") != 0
-                && strcmp(resolved, "collapse") != 0) return true;
-            style->visibility_hidden = strcmp(resolved, "hidden") == 0
-                                       || strcmp(resolved, "collapse") == 0;
-            *mask |= S_VISIBILITY;
-        }
-    
+    if (style_text_inherits(parse, S_VISIBILITY)) return true;
+    int keyword = style_declared_keyword(parse, "visible|hidden|collapse");
+    if (keyword < 0) return true;
+    parse->style->visibility_hidden = keyword != 0;
+    style_text_own_value(parse, S_VISIBILITY);
     return true;
 }
 
 static bool style_property_position(const StylePropertyParse *parse)
 {
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
+    int keyword = style_declared_keyword(
+        parse, "static|relative|absolute|fixed|sticky");
+    if (keyword < 0) return true;
     ComputedStyle *style = parse->style;
-    uint64_t *mask = parse->mask;
-            char resolved[STYLE_KEYWORD_RESOLVED_CAPACITY];
-        if (style_resolve_value(sheet, value, value_length, resolved,
-                          sizeof(resolved), 0)) {
-            style->fixed_position = strcmp(resolved, "fixed") == 0;
-            style->out_of_flow = strcmp(resolved, "absolute") == 0;
-            style->relative_position = strcmp(resolved, "relative") == 0;
-            style->sticky_position = strcmp(resolved, "sticky") == 0
-                                     || strcmp(resolved,
-                                               "-webkit-sticky") == 0;
-            *mask |= S_POSITION;
-        }
-    
+    style->relative_position = keyword == 1;
+    style->out_of_flow = keyword == 2;
+    style->fixed_position = keyword == 3;
+    style->sticky_position = keyword == 4;
+    *parse->mask |= S_POSITION;
     return true;
 }
 
 static bool style_property_float(const StylePropertyParse *parse)
 {
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask_high = parse->mask_high;
-            char resolved[STYLE_KEYWORD_RESOLVED_CAPACITY];
-        if (style_resolve_value(sheet, value, value_length, resolved,
-                          sizeof(resolved), 0)) {
-            style->float_mode = strcmp(resolved, "left") == 0
-                || strcmp(resolved, "inline-start") == 0
-                ? FLOAT_LEFT
-                : (strcmp(resolved, "right") == 0
-                   || strcmp(resolved, "inline-end") == 0
-                   ? FLOAT_RIGHT : FLOAT_NONE);
-            *mask_high |= S2_FLOAT;
-        }
-    
+    int keyword = style_declared_keyword(
+        parse, "none|left|inline-start|right|inline-end");
+    if (keyword < 0) return true;
+    parse->style->float_mode = keyword == 0 ? FLOAT_NONE
+        : keyword <= 2 ? FLOAT_LEFT : FLOAT_RIGHT;
+    *parse->mask_high |= S2_FLOAT;
     return true;
 }
 
 static bool style_property_clear(const StylePropertyParse *parse)
 {
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    uint64_t *mask_high = parse->mask_high;
-            char resolved[STYLE_KEYWORD_RESOLVED_CAPACITY];
-        if (style_resolve_value(sheet, value, value_length, resolved,
-                          sizeof(resolved), 0)) {
-            if (strcmp(resolved, "left") == 0
-                || strcmp(resolved, "inline-start") == 0) {
-                style->clear_mode = CLEAR_LEFT;
-            } else if (strcmp(resolved, "right") == 0
-                       || strcmp(resolved, "inline-end") == 0) {
-                style->clear_mode = CLEAR_RIGHT;
-            } else if (strcmp(resolved, "both") == 0) {
-                style->clear_mode = CLEAR_BOTH;
-            } else {
-                style->clear_mode = CLEAR_NONE;
-            }
-            *mask_high |= S2_CLEAR;
-        }
-    
+    int keyword = style_declared_keyword(
+        parse, "none|left|inline-start|right|inline-end|both");
+    if (keyword < 0) return true;
+    parse->style->clear_mode = keyword == 0 ? CLEAR_NONE
+        : keyword <= 2 ? CLEAR_LEFT
+        : keyword <= 4 ? CLEAR_RIGHT : CLEAR_BOTH;
+    *parse->mask_high |= S2_CLEAR;
     return true;
 }
 
-static bool style_radius_tokens(const Stylesheet *sheet,
-                                const char *text, size_t length,
-                                int radii[4], size_t *count)
+/* One axis of border-radius: one to four radii. */
+static bool style_radius_axis(const Stylesheet *sheet, const char *text,
+                              size_t length, int16_t radii[4])
+{
+    size_t count = 0, cursor = 0, at = 0, end = 0;
+    /* Radii split at the top level, so `calc(4px + 2px)` is one radius. */
+    while (style_next_top_level_token(text, length, &cursor, &at, &end)) {
+        double pixels = 0.0, share = 0.0;
+        int used = 0;
+        if (count == 4) return false;
+        if (style_math_length(sheet, text + at, end - at, NULL, &pixels,
+                              &share)) {
+            /* One of a mixed sum's parts is kept: a large share rounds the
+               corner whatever is taken from it. */
+            if (share < 25.0 && pixels > 0.0) share = 0.0;
+        } else {
+            /* min() and max() of both, on a box of common size. */
+            if (!style_math_used_length(sheet, text + at, end - at, 1000,
+                                        &used)) return false;
+            pixels = used;
+        }
+        if (share == 0.0 && pixels < 0.0) {
+            if (text[end - 1u] != ')') return false;
+            pixels = 0.0;
+        }
+        if (share < 0.0) return false;
+        radii[count++] = (int16_t) (share > 0.0
+            ? -(int) (fmin(share * 10.0, 32000.0) + 0.5)
+            : (int) (fmin(pixels, 32767.0) + 0.5));
+    }
+    if (count == 0) return false;
+    if (count == 1) radii[1] = radii[0];
+    if (count <= 2) radii[2] = radii[0];
+    if (count <= 3) radii[3] = radii[1];
+    return true;
+}
+
+bool style_radius_tokens(const Stylesheet *sheet, const char *text,
+                         size_t length, unsigned corner, int *code)
 {
     char resolved[STYLE_CUSTOM_RESOLVED_CAPACITY];
-    if (count == NULL
-        || !style_resolve_value(
-            sheet, text, length, resolved, sizeof(resolved), 0)
-        || strchr(resolved, '/') != NULL) return false;
-    *count = 0;
-    size_t resolved_length = strlen(resolved);
-    /* Radii split at the top level, so `calc(4px + 2px)` is one radius. */
-    size_t cursor = 0, at = 0, end = 0;
-    while (*count < 4 && style_next_top_level_token(
-               resolved, resolved_length, &cursor, &at, &end)) {
-        bool percent = false;
-        int radius = style_parse_length(
-            sheet, resolved + at, end - at, -1, &percent);
-        if (radius < 0) return false;
-        /* The compact radius code has no per-box percentage payload. The
-           overwhelmingly common circular/pill spelling is losslessly
-           represented by an intentionally oversized uniform radius; used
-           value resolution already caps that to half the smaller side. */
-        if (percent) {
-            if (radius < 50) return false;
-            radius = 32767;
-        }
-        radii[(*count)++] = radius;
+    StyleCornerRadii radii;
+    if (!style_resolve_value(sheet, text, length, resolved,
+                             sizeof(resolved), 0)) return false;
+    char *slash = resolved;
+    for (int depth = 0; *slash != '\0' && (*slash != '/' || depth != 0);
+         slash++) {
+        if (*slash == '(') depth++;
+        else if (*slash == ')') depth--;
     }
-    if (*count == 0) return false;
-    if (*count == 1) {
-        radii[1] = radii[2] = radii[3] = radii[0];
-    } else if (*count == 2) {
-        radii[2] = radii[0];
-        radii[3] = radii[1];
-    } else if (*count == 3) {
-        radii[3] = radii[1];
+    if (!style_radius_axis(sheet, resolved, (size_t) (slash - resolved),
+                           radii.across)) return false;
+    memcpy(radii.down, radii.across, sizeof(radii.down));
+    if (corner < 4u) {
+        /* One corner names its two radii without a slash. */
+        if (*slash == '/' || radii.across[2] != radii.across[0]
+            || radii.across[3] != radii.across[1]) return false;
+        radii.across[corner] = radii.down[0];
+        radii.down[corner] = radii.down[1];
+        *code = style_border_radius_write(&radii, 1u << corner);
+        return true;
     }
-    return !style_next_top_level_token(
-        resolved, resolved_length, &cursor, &at, &end);
+    if (*slash == '/'
+        && !style_radius_axis(sheet, slash + 1, strlen(slash + 1),
+                              radii.down)) return false;
+    *code = style_border_radius_write(&radii, 15u);
+    return true;
 }
 
 static bool style_property_border_radius(const StylePropertyParse *parse)
 {
     /* Not inherited by default, but `inherit` is common on a pseudo-element
-       that fills its box (chatgpt.com's round send button). */
+       that fills its box. */
     if (span_case_equal(parse->value, parse->value_length, "inherit")) {
         *parse->inherit_mask |= S_BORDER_RADIUS;
         *parse->mask |= S_BORDER_RADIUS;
         return true;
     }
-    if (span_case_equal(parse->value, parse->value_length, "initial")
-        || span_case_equal(parse->value, parse->value_length, "unset")) {
-        parse->style->border_radius = 0;
-        *parse->mask |= S_BORDER_RADIUS;
-        return true;
-    }
-    int radii[4] = {0};
-    size_t count = 0;
-    if (!style_radius_tokens(parse->sheet, parse->value,
-                             parse->value_length, radii, &count)) {
-        return true;
-    }
-    parse->style->border_radius = radii[0] == radii[1]
-                                  && radii[0] == radii[2]
-                                  && radii[0] == radii[3]
-        ? radii[0]
-        : style_border_radius_pack(
-              radii[0], radii[1], radii[2], radii[3]);
+    int code = 0;
+    if (!span_case_equal(parse->value, parse->value_length, "initial")
+        && !span_case_equal(parse->value, parse->value_length, "unset")
+        && !style_radius_tokens(parse->sheet, parse->value,
+                                parse->value_length, 4u, &code)) return true;
+    parse->style->border_radius = code;
     *parse->mask |= S_BORDER_RADIUS;
     return true;
 }
@@ -596,95 +599,58 @@ static bool style_property_border_radius(const StylePropertyParse *parse)
 static bool style_property_border_corner_radius(
     const StylePropertyParse *parse)
 {
-    int radii[4] = {0};
-    size_t count = 0;
-    if (!style_radius_tokens(parse->sheet, parse->value,
-                             parse->value_length, radii, &count)
-        || count > 2 || radii[0] != radii[1]) {
-        /* Elliptical corners need two radii in every raster predicate. Do not
-           collapse them to a circle and silently alter authored geometry. */
-        return true;
-    }
-    size_t corner = parse->name[7] == 't'
+    int code = 0;
+    unsigned corner = parse->name[7] == 't'
         ? (parse->name[11] == 'l' ? 0u : 1u)
         : (parse->name[14] == 'r' ? 2u : 3u);
-    uint8_t present = (*parse->mask & S_BORDER_RADIUS) != 0
-        ? style_border_radius_present(parse->style->border_radius) : 0;
-    parse->style->border_radius = style_border_radius_set_corner_present(
-        parse->style->border_radius, present, corner, radii[0]);
+    if (!style_radius_tokens(parse->sheet, parse->value,
+                             parse->value_length, corner, &code)) return true;
+    parse->style->border_radius = (*parse->mask & S_BORDER_RADIUS) != 0
+        ? style_border_radius_merge(parse->style->border_radius, code) : code;
     *parse->mask |= S_BORDER_RADIUS;
     return true;
 }
 
-/* An unparseable box-shadow leaves both style and mask untouched, so the P1
-   invalid-value fallback keeps whatever shadow was cascaded before it. */
-static bool style_property_box_shadow(const StylePropertyParse *parse)
-{
-    StyleBoxShadow shadows[STYLE_BOX_SHADOW_LIMIT] = {0};
-    uint8_t count = 0;
-    if (!style_parse_box_shadow(parse->sheet, parse->value,
-                                parse->value_length, shadows, &count)) {
-        return true;
-    }
-    StylePaintStack stack = style_paint_stack_copy(
-        parse->sheet, parse->style);
-    memset(stack.box_shadows, 0, sizeof(stack.box_shadows));
-    memcpy(stack.box_shadows, shadows, sizeof(shadows));
-    stack.box_shadow_count = count;
-    stack.components |= STYLE_PAINT_COMPONENT_BOX_SHADOW;
-    bool retained = false;
-    if (!style_apply_paint_stack(
-            parse->sheet, parse->style, &stack, &retained)) return false;
-    if (!retained) return true;
-    *parse->mask_high |= S2_BOX_SHADOW;
-    return true;
-}
-
-static bool style_property_text_shadow(const StylePropertyParse *parse)
+/* An unparseable shadow leaves both style and mask untouched, so the
+   invalid-value fallback keeps whatever was cascaded before it. */
+static bool style_property_shadow(const StylePropertyParse *parse)
 {
     const char *value = parse->value;
     size_t length = parse->value_length;
-    while (length != 0 && isspace((unsigned char) *value)) {
-        value++;
-        length--;
+    bool text = parse->name[0] == 't';
+    trim(&value, &length);
+    if (text) {
+        /* text-shadow is inherited. Leaving inherit/unset absent from this
+           declaration preserves the inherited paint component already
+           seeded by default_style(). */
+        if (span_case_equal(value, length, "inherit")
+            || span_case_equal(value, length, "unset")) return true;
+        if (span_case_equal(value, length, "initial")) {
+            value = "none";
+            length = 4;
+        }
     }
-    while (length != 0
-           && isspace((unsigned char) value[length - 1])) {
-        length--;
-    }
-    /* text-shadow is inherited. Leaving inherit/unset absent from this
-       declaration preserves the inherited paint component already seeded
-       by default_style(). */
-    if (span_case_equal(value, length, "inherit")
-        || span_case_equal(value, length, "unset")) {
-        return true;
-    }
-
-    StyleBoxShadow shadows[STYLE_BOX_SHADOW_LIMIT] = {0};
+    const StyleBoxShadow *shadows = NULL;
     uint8_t count = 0;
-    bool reset = span_case_equal(value, length, "initial");
-    if (!reset
-        && !style_parse_text_shadow(
-               parse->sheet, value, length, shadows, &count)) {
-        return true;
+    if (!style_parse_box_shadow(parse->sheet, value, length, text, &shadows,
+                                &count)) return true;
+    StylePaintStack stack = style_paint_stack_copy(parse->sheet, parse->style);
+    if (text) {
+        stack.text_shadows = shadows;
+        stack.text_shadow_count = count;
+        stack.components |= STYLE_PAINT_COMPONENT_TEXT_SHADOW;
+    } else {
+        stack.box_shadows = shadows;
+        stack.box_shadow_count = count;
+        stack.components |= STYLE_PAINT_COMPONENT_BOX_SHADOW;
     }
-    StylePaintStack stack = {0};
-    const StylePaintStack *current = stylesheet_paint_stack(
-        parse->sheet, computed_style_paint_stack_id(parse->style));
-    if (current != NULL) stack = *current;
-    memset(stack.text_shadows, 0, sizeof(stack.text_shadows));
-    memcpy(stack.text_shadows, shadows, sizeof(shadows));
-    stack.text_shadow_count = count;
-    stack.components |= STYLE_PAINT_COMPONENT_TEXT_SHADOW;
-    uint16_t id = 0;
-    StylePaintInternResult result =
-        style_intern_paint_stack(parse->sheet, &stack, &id);
-    if (result == STYLE_PAINT_INTERN_LIMIT) return true;
-    if (result != STYLE_PAINT_INTERN_RETAINED) return false;
-    computed_style_set_paint_stack_id(parse->style, id);
+    bool retained = false;
+    if (!style_apply_paint_stack(
+            parse->sheet, parse->style, &stack, &retained)) return false;
     /* Optional paint components share one presence lane; apply_paint_values
        merges only the component bits present in this declaration. */
-    *parse->mask_high |= S2_BACKGROUND_BOX;
+    if (retained)
+        *parse->mask_high |= text ? S2_BACKGROUND_BOX : S2_BOX_SHADOW;
     return true;
 }
 
@@ -734,10 +700,7 @@ static bool style_property_text_stroke(const StylePropertyParse *parse)
             return true;
         }
     }
-    StylePaintStack stack = {0};
-    const StylePaintStack *current = stylesheet_paint_stack(
-        parse->sheet, computed_style_paint_stack_id(parse->style));
-    if (current != NULL) stack = *current;
+    StylePaintStack stack = style_paint_stack_copy(parse->sheet, parse->style);
     if (takes_width) stack.text_stroke_width = width == 0 ? 1u : width;
     if (takes_color) {
         stack.text_stroke_color = color == STYLE_TEXT_STROKE_COLOR_UNSET
@@ -754,38 +717,3 @@ static bool style_property_text_stroke(const StylePropertyParse *parse)
     return true;
 }
 
-static bool style_property_background_repeat(const StylePropertyParse *parse)
-{
-    Stylesheet *sheet = parse->sheet;
-    const char *value = parse->value;
-    size_t value_length = parse->value_length;
-    ComputedStyle *style = parse->style;
-    char resolved[STYLE_CUSTOM_RESOLVED_CAPACITY];
-    if (!style_resolve_value(sheet, value, value_length, resolved,
-                             sizeof(resolved), 0)) return true;
-    uint8_t cleared = (uint8_t) ~(STYLE_BACKGROUND_NO_REPEAT_X
-                                  | STYLE_BACKGROUND_NO_REPEAT_Y);
-    style->background_size_flags &= cleared;
-    if (strcmp(resolved, "no-repeat") == 0) {
-        style->background_size_flags |= STYLE_BACKGROUND_NO_REPEAT_X
-                                        | STYLE_BACKGROUND_NO_REPEAT_Y;
-    } else if (strcmp(resolved, "repeat-x") == 0) {
-        style->background_size_flags |= STYLE_BACKGROUND_NO_REPEAT_Y;
-    } else if (strcmp(resolved, "repeat-y") == 0) {
-        style->background_size_flags |= STYLE_BACKGROUND_NO_REPEAT_X;
-    }
-    const StylePaintStack *paint = stylesheet_paint_stack(
-        sheet, computed_style_paint_stack_id(style));
-    if (paint != NULL && paint->background_count != 0) {
-        StylePaintStack stack = *paint;
-        for (size_t i = 0; i < stack.background_count
-                           && i < STYLE_PAINT_LAYER_LIMIT; i++) {
-            stack.backgrounds[i].flags = (uint8_t) (
-                (stack.backgrounds[i].flags & cleared)
-                | (style->background_size_flags & (uint8_t) ~cleared));
-        }
-        (void) style_apply_paint_stack(sheet, style, &stack, NULL);
-    }
-    *parse->mask_high |= S2_BACKGROUND_REPEAT;
-    return true;
-}

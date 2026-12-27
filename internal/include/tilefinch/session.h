@@ -16,8 +16,14 @@
    RAM can be moved to the Memory Stick when the user agrees, for this
    session or always. Byte counts are key plus value (or path plus data). */
 #define BROWSER_SITE_STORAGE_SITES 48u
-#define BROWSER_SITE_STORAGE_ITEMS 1024u
+/* Items a site can count on (the Game Profile's figure). Past them the byte
+   allowance and the page budget decide, up to these runaway stops. */
 #define BROWSER_SITE_STORAGE_SITE_ITEMS 256u
+#define BROWSER_SITE_STORAGE_SITE_ITEMS_MAXIMUM 16384u
+#define BROWSER_SITE_STORAGE_ITEMS 32768u
+/* Bytes of a storage key, terminator included. A Memory Stick log holds no
+   longer one. */
+#define BROWSER_STORAGE_KEY_LIMIT 256
 #define BROWSER_SITE_STORAGE_INITIAL_BYTES (32u * 1024u)
 #define BROWSER_SITE_STORAGE_MEMORY_SITE_BYTES (512u * 1024u)
 #define BROWSER_SITE_STORAGE_MEMORY_TOTAL_BYTES (1024u * 1024u)
@@ -29,16 +35,20 @@
 #define BROWSER_OPFS_PATH_LIMIT 256
 #define BROWSER_OPFS_FILE_BYTE_LIMIT (64u * 1024u)
 #define BROWSER_OPFS_STICK_FILE_BYTE_LIMIT (512u * 1024u)
-#define BROWSER_COOKIE_ENTRIES 64
-#define BROWSER_COOKIE_PER_DOMAIN_LIMIT 32
+/* The jar's table grows from nothing as cookies arrive, so these bound a
+   site that never stops setting them; an ordinary jar pays for what it
+   holds. The per-domain count is the one other browsers keep. */
+#define BROWSER_COOKIE_ENTRIES 1024
+#define BROWSER_COOKIE_PER_DOMAIN_LIMIT 180
 #define BROWSER_COOKIE_LONG_PATH_LIMIT 2048
 #define BROWSER_COOKIE_LONG_PATH_BYTES (8u * 1024u)
-/* The one bound on a Cookie request header, terminator included, shared by
-   every header builder (provider and page requests) and the transport's
-   fixed request descriptors. The jar holds 16 KiB of cookie values by
-   default (DEFAULT_COOKIE_BYTES in session.c). A header that would not
-   fit leaves out its lowest-priority cookies
-   instead of going out empty (see browser_session_cookie_header_context). */
+/* The bound on a page request's Cookie header, terminator included: what
+   common servers accept. A header that would not fit leaves out its
+   lowest-priority cookies instead of going out empty (see
+   browser_session_cookie_header_context). */
+#define BROWSER_COOKIE_HEADER_LIMIT 16384u
+/* The bound where the header sits in a fixed buffer (provider requests and
+   the transport's inline request fields). */
 #define BROWSER_COOKIE_HEADER_CAPACITY 4096u
 /* A large article page can cycle ~30 tiny mask/icon responses plus content
    images and stylesheets through this LRU across script-driven re-renders;
@@ -101,24 +111,25 @@ typedef struct {
     uint64_t generation;
 } BrowserOpfsView;
 
+/* A free slot is all zero. A live one owns one budget block that starts at
+   `value` and also holds the other strings. */
 typedef struct {
-    char domain[BROWSER_ORIGIN_LIMIT];
-    char path[BROWSER_ORIGIN_LIMIT];
-    /* Ordinary paths stay inline. Exceptional long paths are allocated only
-       on demand and share a separate bounded session quota. */
-    char *long_path;
-    size_t path_length;
-    char name[BROWSER_KEY_LIMIT];
     char *value;
+    const char *domain;
+    const char *path;
+    const char *name;
+    const char *partition_key;
     size_t value_length;
+    size_t path_length;
     int64_t expires_at;
+    size_t creation_sequence;
+    BrowserCookieSameSite same_site;
     bool host_only;
     bool secure;
     bool http_only;
-    BrowserCookieSameSite same_site;
     bool partitioned;
-    char partition_key[BROWSER_ORIGIN_LIMIT];
-    size_t creation_sequence;
+    /* The strings belong to the request-private copy's shared block. */
+    bool pooled;
 } BrowserCookieEntry;
 
 /* Deterministic HTTP traces may begin after a challenge or other preparatory
@@ -258,7 +269,8 @@ typedef struct {
     bool module_javascript_mime_validated;
     /* The decoded_image_pixels copy is of an SVG with no natural size
        (ImageResource.no_natural_size). Kept last, in the tail padding. */
-    bool decoded_image_no_natural_size;
+    bool decoded_image_no_natural_size : 1;
+    bool decoded_image_keeps_ratio : 1;
 } BrowserCacheEntry;
 
 typedef enum {
@@ -463,7 +475,7 @@ typedef struct {
 #endif
 #if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
     /* Cookies left out of a Cookie header that would have exceeded
-       BROWSER_COOKIE_HEADER_CAPACITY (host and validation builds only).
+       BROWSER_COOKIE_HEADER_LIMIT (host and validation builds only).
        Counted where the transport builds the header it sends, from a
        request's private overlay, once per hop. Neither document.cookie
        nor a header built straight from the jar (a caller's prepared or
@@ -496,7 +508,9 @@ typedef struct BrowserSession {
     /* Outlives the store, so an OPFS writer from before a clear can never
        match a recreated file's generation. */
     uint64_t site_storage_generation;
-    BrowserCookieEntry cookies[BROWSER_COOKIE_ENTRIES];
+    /* Grows with the jar, up to BROWSER_COOKIE_ENTRIES slots. */
+    BrowserCookieEntry *cookies;
+    size_t cookie_capacity;
     BrowserCacheEntry cache[BROWSER_CACHE_ENTRIES];
     BrowserSiteAdapterState site_adapter_state;
 #ifdef TILEFINCH_APP_PROVIDER
@@ -858,11 +872,17 @@ bool browser_session_cookie_get(const BrowserSession *session,
 bool browser_session_cookie_get_context(const BrowserSession *session,
                                         const TilefinchRequestContext *context,
                                         char *output, size_t output_capacity);
+/* What script reads, at any length, in a string of its own size owned by
+   the session's budget; NULL when it is empty. */
+bool browser_session_cookie_get_copy(const BrowserSession *session,
+                                     const TilefinchRequestContext *context,
+                                     char **cookies);
 bool browser_session_cookie_header(const BrowserSession *session,
                                    const char *url, char *output,
                                    size_t output_capacity);
 /* With output_capacity >= BROWSER_COOKIE_HEADER_CAPACITY the header is
-   bounded by that constant and always built: when every matching cookie
+   bounded by the buffer (at most BROWSER_COOKIE_HEADER_LIMIT) and always
+   built: when every matching cookie
    would not fit, the lowest-priority ones are left out, the way a browser
    bounds what it sends. Kept first are the site's registered credential
    cookies, then cookies the server marked HttpOnly or __Host-/__Secure-,
@@ -931,6 +951,12 @@ bool browser_cookie_overlay_header_context(
     const BrowserCookieOverlay *overlay,
     const TilefinchRequestContext *context,
     char *output, size_t output_capacity);
+/* The same header, bounded by BROWSER_COOKIE_HEADER_LIMIT, in a string of
+   its own size owned by `budget`; NULL when there is no cookie to send.
+   False when it could not be built. */
+bool browser_cookie_overlay_header_copy(
+    const BrowserCookieOverlay *overlay,
+    const TilefinchRequestContext *context, Budget *budget, char **header);
 bool browser_cookie_overlay_set_http_context(
     BrowserCookieOverlay *overlay,
     const TilefinchRequestContext *context,
@@ -1383,6 +1409,7 @@ typedef struct {
     int width;
     int height;
     bool no_natural_size;
+    bool keeps_ratio;
 } BrowserDecodedImage;
 /* Acquires a decoded target only from the exact partition-authorized image
    response supplied by source/source_length. The returned lease must be
@@ -1407,7 +1434,7 @@ bool browser_session_decoded_image_put(
     const TilefinchRequestContext *request_context,
     const unsigned char *source, size_t source_length,
     BrowserSharedBody *pixels, int source_width, int source_height,
-    int width, int height, bool no_natural_size);
+    int width, int height, bool no_natural_size, bool keeps_ratio);
 bool browser_session_cache_put_http_shared(
     BrowserSession *session, const char *url, BrowserSharedBody *body,
     const char *etag, const char *last_modified, const char *content_type,

@@ -481,13 +481,13 @@ static bool test_frame_response_policy_precedes_child_execution(void)
     size_t failed_before = navigation.frames_failed;
     bool completed = committed
         && navigation_test_complete_frame_with_headers(
-               &navigation, &navigation.page.frames[0], 200, allowed_child,
+               &navigation, navigation.page.frames[0], 200, allowed_child,
                sizeof(allowed_child) - 1u, NULL);
     /* The refused child is a contained frame failure, not a page failure:
        the completion itself still answers. */
     completed = completed
         && navigation_test_complete_frame_with_headers(
-               &navigation, &navigation.page.frames[1], 200, denied_child,
+               &navigation, navigation.page.frames[1], 200, denied_child,
                sizeof(denied_child) - 1u, "x-frame-options: DENY\n");
     char cookies[256] = {0};
     bool read = completed && browser_session_cookie_get(
@@ -495,10 +495,10 @@ static bool test_frame_response_policy_precedes_child_execution(void)
     bool ok = read
         && navigation.frames_loaded == 1u
         && navigation.frames_failed == failed_before + 1u
-        && navigation.page.frames[0].loaded
-        && !navigation.page.frames[1].loaded
-        && navigation.page.frames[1].runtime == NULL
-        && navigation.page.frames[1].document.html == NULL
+        && navigation.page.frames[0]->loaded
+        && !navigation.page.frames[1]->loaded
+        && navigation.page.frames[1]->runtime == NULL
+        && navigation.page.frames[1]->document.html == NULL
         && strstr(cookies, "allowed=ran") != NULL
         && strstr(cookies, "denied=ran") == NULL;
     if (!ok) {
@@ -556,7 +556,7 @@ static bool test_frame_eval_obeys_child_response_policy(void)
         && navigation.page.frame_count == 3u;
     for (size_t i = 0; committed && i < 3u; i++) {
         committed = navigation_test_complete_frame_with_headers(
-            &navigation, &navigation.page.frames[i], 200, child,
+            &navigation, navigation.page.frames[i], 200, child,
             sizeof(child) - 1u, headers[i]);
     }
     ScriptResult result = {0};
@@ -633,7 +633,7 @@ static bool test_stale_frame_snapshot_press(bool pointer, bool refuse_first)
         ok = navigation_advance_runtime(&navigation, 1, 8);
     }
     ok = ok && navigation.page.frame_count == 1;
-    NavigationFrame *frame = ok ? &navigation.page.frames[0] : NULL;
+    NavigationFrame *frame = ok ? navigation.page.frames[0] : NULL;
     ok = ok && script_runtime_set_frame_window_state(
              navigation.page.runtime, frame->parent_handle, true, true, false,
              "https://frame-owner.test/child.html", true,
@@ -2329,10 +2329,9 @@ static bool test_redirected_critical_ch_retries_final_origin(void)
     navigation_enable_scripts(&navigation, 3 * MIB, 1000);
     navigation_enable_document_scripts(
         &navigation, 4, 32 * 1024, 16 * 1024, 1000);
-    snprintf(navigation.pending_navigation_referer,
-             sizeof(navigation.pending_navigation_referer), "%s",
+    snprintf(navigation.intent.initiator_url,
+             sizeof(navigation.intent.initiator_url), "%s",
              "https://critical.test/page");
-    navigation.pending_navigation_same_origin = true;
     size_t history_before = navigation.history_count;
     uint64_t generation = navigation_begin(&navigation);
     bool loaded = navigation_load_url(
@@ -2364,10 +2363,3 @@ static bool test_redirected_critical_ch_retries_final_origin(void)
     browser_session_destroy(&browser);
     return ok && budget.current == 0;
 }
-
-typedef struct {
-    size_t active_calls;
-    size_t final_calls;
-    size_t indices[4];
-    size_t final_index;
-} ScriptFrontierProbe;

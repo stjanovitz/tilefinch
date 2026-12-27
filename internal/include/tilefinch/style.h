@@ -17,14 +17,33 @@
 #define STYLE_BACKGROUND_POSITION_PIXELS UINT8_C(32)
 #define STYLE_BACKGROUND_NO_REPEAT_X    UINT8_C(64)
 #define STYLE_BACKGROUND_NO_REPEAT_Y    UINT8_C(128)
+
+/* A background size or position percentage may carry the pixels of a
+   `calc(100% - 4px)`: such a pair is one 16-bit code from the base up. */
+#define STYLE_PERCENT_OFFSET_BASE  0x1000
+#define STYLE_PERCENT_OFFSET_LIMIT 280
+#define STYLE_PERCENT_OFFSET_SPAN  (2 * STYLE_PERCENT_OFFSET_LIMIT + 1)
+
+/* The percentage of a stored background size or position, and the pixels
+   beside it. */
+static inline int style_percent_offset_split(int value, int *offset)
+{
+    int code = (int) (uint16_t) value - STYLE_PERCENT_OFFSET_BASE;
+    *offset = 0;
+    if (code < 0 || code >= 101 * STYLE_PERCENT_OFFSET_SPAN) return value;
+    *offset = code % STYLE_PERCENT_OFFSET_SPAN - STYLE_PERCENT_OFFSET_LIMIT;
+    return code / STYLE_PERCENT_OFFSET_SPAN;
+}
 #include "tilefinch/font.h"
 
-/* Bounded gradient storage. Gradients are retained in the stylesheet's
-   shared paint table rather than copied into every ComputedStyle. A value
-   with more stops than this is simply unparseable, and the P1 fallback
-   semantics then leave the previous background in force. */
-#define STYLE_GRADIENT_STOP_LIMIT 8
+/* A ramp keeps up to this many stops; a longer one is sampled down to it. */
+#define STYLE_GRADIENT_STOP_LIMIT 255u
+/* StyleGradientStop.pixels of a stop placed between its neighbours when the
+   ramp is painted. */
+#define STYLE_GRADIENT_STOP_AUTO INT16_MIN
 #define STYLE_GRADIENT_ANGLE_MASK UINT16_C(0x01ff)
+/* Around the center, from the angle in the low bits. */
+#define STYLE_GRADIENT_CONIC UINT16_C(0x1000)
 #define STYLE_GRADIENT_REPEATING UINT16_C(0x2000)
 #define STYLE_GRADIENT_RADIAL_CIRCLE UINT16_C(0x4000)
 #define STYLE_GRADIENT_RADIAL UINT16_C(0x8000)
@@ -36,24 +55,17 @@
 #define STYLE_GRADIENT_FARTHEST_SIDE UINT8_C(3)
 #define STYLE_GRADIENT_RADII UINT8_C(0x04)
 #define STYLE_GRADIENT_PIXEL_STOPS UINT8_C(0x08)
+/* A stop holds this for `currentcolor`. */
+#define STYLE_GRADIENT_CURRENT_COLOR UINT8_C(0x10)
+#define STYLE_GRADIENT_CURRENT_COLOR_ARGB UINT32_C(0x00010203)
 
-/* Bounded shared `box-shadow` storage, on the same no-per-element-allocation
-   rule as the gradient ramp above.  The limits are not cosmetic: the shadow
-   rasteriser touches (width + 2*(blur+spread)) x (height + 2*(blur+spread))
-   pixels per layer, so an unclamped blur or spread from a hostile page would
-   demand an unbounded raster job.  These caps hold the worst case to a
-   bounded skirt around the box, mirroring TILEFINCH_FONT_RASTER_PIXEL_LIMIT.
-   Offsets are clamped rather than rejected (a huge offset simply pushes the
-   shadow off-screen, where the tile cull discards it), while a layer list
-   longer than the cap is unparseable so the P1 fallback keeps the previous
-   declaration. */
-#define STYLE_BOX_SHADOW_LIMIT 4
-#define STYLE_BOX_SHADOW_OFFSET_LIMIT 64
-#define STYLE_BOX_SHADOW_BLUR_LIMIT 32
-#define STYLE_BOX_SHADOW_SPREAD_LIMIT 32
+/* The shadow rasteriser touches the box grown by the blur on every side, so
+   only the blur is held to a drawing limit. A list keeps its topmost
+   STYLE_PAINT_LIST_LIMIT layers. */
+#define STYLE_BOX_SHADOW_BLUR_LIMIT 63
+#define STYLE_PAINT_LIST_LIMIT 64u
 
-/* blur packs two flag bits above its 0..STYLE_BOX_SHADOW_BLUR_LIMIT value so
-   a shadow layer stays at eight bytes. */
+/* blur packs two flag bits above its 0..STYLE_BOX_SHADOW_BLUR_LIMIT value. */
 #define STYLE_BOX_SHADOW_BLUR_MASK UINT8_C(0x3f)
 #define STYLE_BOX_SHADOW_CURRENT_COLOR UINT8_C(0x40)
 #define STYLE_BOX_SHADOW_INSET UINT8_C(0x80)
@@ -77,21 +89,21 @@
    for ordinary selectors. Retained selectors charge only their actual bytes
    to the sheet arena; long :is()/ :where() lists need no larger stack buffer. */
 #define STYLE_SELECTOR_CAPACITY 256
-#define STYLE_SELECTOR_TEXT_CAPACITY 1024
 #define STYLE_FAST_KEY_CAPACITY 64
-#define STYLE_LAYER_CAPACITY 16
-#define STYLE_LAYER_NAME_CAPACITY 48
+/* A cascade key holds a layer in one byte, whose last value is "none". */
+#define STYLE_LAYER_LIMIT 254
 #define STYLE_GENERATED_TEXT_CAPACITY 64
 #define STYLE_DIAGNOSTIC_PROPERTY_CAPACITY 16
 #define STYLE_DIAGNOSTIC_PROPERTY_NAME_CAPACITY 40
-/* Many icon-font literals are only one codepoint. Bound their entry metadata
-   separately while retaining the previous maximum 64-by-64 string payload. */
-#define STYLE_GENERATED_TEXT_LIMIT 512
-#define STYLE_GENERATED_TEXT_BYTE_LIMIT 4096
+/* The page's memory bounds generated text; these stop a runaway page. Marks
+   are named by a two-byte id into the same table. */
+#define STYLE_GENERATED_TEXT_LIMIT 65535
+#define STYLE_GENERATED_TEXT_LENGTH_LIMIT 32768
 #define STYLE_WEB_FONT_NAME_CAPACITY 64
 #define STYLE_WEB_FONT_SOURCE_LIMIT 2
-/* Shared with the font continuation's fixed 64-bit processed-source ledger. */
-#define STYLE_WEB_FONT_TOTAL_SOURCE_LIMIT 64
+#define STYLE_WEB_FONT_TOTAL_SOURCE_LIMIT \
+    (TILEFINCH_WEB_FONT_FAMILY_LIMIT * TILEFINCH_WEB_FONT_WEIGHT_LIMIT \
+     * STYLE_WEB_FONT_SOURCE_LIMIT)
 #define STYLE_WEB_FONT_REFERRER_POLICY_CAPACITY 40
 
 typedef struct {
@@ -107,6 +119,9 @@ typedef struct {
     uint16_t weight;
     /* How much of the document's text the source covers; higher first. */
     uint8_t text_priority;
+    /* The font loader has asked for it. */
+    bool tried;
+    FontFaceAdjust adjust;
 } StylesheetWebFontSource;
 
 typedef struct {
@@ -126,6 +141,8 @@ typedef int32_t StyleLength;
 #define STYLE_LENGTH_MIN_CONTENT (INT32_MAX - 1)
 #define STYLE_LENGTH_MAX_CONTENT (INT32_MAX - 2)
 #define STYLE_LENGTH_FIT_CONTENT (INT32_MAX - 3)
+/* `stretch`, until the cascade ends and it becomes a percentage. */
+#define STYLE_LENGTH_STRETCH (INT32_MAX - 4)
 #define STYLE_LENGTH_DIRECT_LIMIT INT32_C(1048575)
 
 /* ComputedStyle.line_height: zero is the `normal` keyword, a negative value
@@ -136,6 +153,9 @@ typedef int32_t StyleLength;
    zero-height line box rather than advancing flow with normal metrics. */
 #define STYLE_LINE_HEIGHT_ZERO INT32_MIN
 #define STYLE_LINE_HEIGHT_INVALID (INT32_MIN + 1)
+/* A percentage or em line height still to be resolved, in thousandths below
+   this: its pixels inherit, where a plain number inherits as the number. */
+#define STYLE_LINE_HEIGHT_RELATIVE (-0x1000000)
 
 #define STYLE_INSET_TOP_PERCENT UINT8_C(1)
 #define STYLE_INSET_RIGHT_PERCENT UINT8_C(2)
@@ -148,6 +168,10 @@ typedef int32_t StyleLength;
 #define GRID_TRACK_FIXED UINT8_C(1)
 #define GRID_TRACK_FLEX UINT8_C(2)
 #define GRID_TRACK_PERCENT UINT8_C(3)
+/* A percentage track, a percentage floor and a fit-content() cap hold
+   hundredths of a percent (pixels for the cap); from here up they name a math
+   program of the stylesheet instead, such as calc(50% - 8px). */
+#define GRID_TRACK_PROGRAM_BASE UINT16_C(0xff00)
 /*
  * GRID_TRACK_AUTO values retain the content-sizing function without adding
  * bytes to ComputedStyle. Zero remains the ordinary stretchable `auto`
@@ -160,55 +184,24 @@ typedef int32_t StyleLength;
 #define GRID_TRACK_MAX_CONTENT_VALUE UINT16_C(2)
 #define GRID_TRACK_FIT_CONTENT_FLAG UINT16_C(0x8000)
 #define GRID_TRACK_FIT_CONTENT_MASK UINT16_C(0x7fff)
-/*
- * The second grid-auto-columns/rows track, packed into 16 bits: the track
- * type in the top two bits and a 14-bit value. Zero means "no second
- * track", so an AUTO track stores its keyword value plus one (auto is 1,
- * min-content 2, max-content 3); every other type has a non-zero type
- * field. A fit-content() track or a value over 14 bits does not fit and
- * is not packed.
- */
-#define GRID_AUTO_SECOND_VALUE_MASK UINT16_C(0x3fff)
-static inline bool grid_auto_second_pack(uint8_t type, unsigned value,
-                                         uint16_t *packed)
-{
-    if (type == GRID_TRACK_AUTO) {
-        if (value > GRID_TRACK_MAX_CONTENT_VALUE) return false;
-        value++;
-    } else if (type > GRID_TRACK_PERCENT
-               || value > GRID_AUTO_SECOND_VALUE_MASK) {
-        return false;
-    }
-    *packed = (uint16_t) (((unsigned) type << 14) | value);
-    return true;
-}
-static inline uint8_t grid_auto_second_type(uint16_t packed)
-{
-    return (uint8_t) (packed >> 14);
-}
-static inline unsigned grid_auto_second_value(uint16_t packed)
-{
-    unsigned value = packed & GRID_AUTO_SECOND_VALUE_MASK;
-    return grid_auto_second_type(packed) == GRID_TRACK_AUTO && value != 0
-        ? value - 1u : value;
-}
-/* Explicit tracks per axis. Realistic page grids (12-column mobile
-   layouts, 14- and 16-column editorial grids, 24-column frameworks) must
-   keep every track; the stylesheet track-template tables and the transient
-   layout arrays scale with this bound, ComputedStyle does not. */
-#define GRID_TRACK_REPEAT_LIMIT 24
-#define STYLE_GRID_AREA_TEMPLATE_LIMIT 32
-#define STYLE_GRID_AREA_NAME_LIMIT 32
-#define STYLE_GRID_AREA_NAME_CAPACITY 32
-#define STYLE_GRID_AREA_RECT_LIMIT 12
+/* Explicit tracks per axis: as many as a 32-bit row of the placement bitmap
+   holds, so that 24-column frameworks with edge tracks keep every one. The
+   stylesheet track-template tables and the transient layout arrays scale
+   with this bound, ComputedStyle does not. */
+#define GRID_TRACK_REPEAT_LIMIT 31
+/* Page-wide tables, grown as declarations need them and numbered from one in
+   a byte. */
+#define STYLE_GRID_AREA_TEMPLATE_LIMIT 255
+#define STYLE_GRID_AREA_NAME_LIMIT 255
+#define STYLE_GRID_AREA_NAME_CAPACITY 128
 #define STYLE_GRID_AREA_ROW_LIMIT GRID_TRACK_REPEAT_LIMIT
-#define STYLE_GRID_TRACK_TEMPLATE_LIMIT 31
+#define STYLE_GRID_TRACK_TEMPLATE_LIMIT 1023
 /* Distinct line names per stylesheet and names per line. Editorial grids
    name each line for several areas at once (Guardian's front sections use
    `[content-end title-end hide-end]` and ~20 names across their templates);
    a template over either bound is rejected whole. The name table lives only
    in grid-using stylesheets (StyleGridAreas). */
-#define STYLE_GRID_LINE_NAME_LIMIT 40
+#define STYLE_GRID_LINE_NAME_LIMIT 255
 #define STYLE_GRID_LINE_NAMES_PER_LINE 4
 
 typedef uint8_t DisplayMode;
@@ -359,7 +352,16 @@ enum {
     TEXT_ALIGN_CENTER,
     TEXT_ALIGN_END,
     TEXT_ALIGN_LEFT,
-    TEXT_ALIGN_RIGHT
+    TEXT_ALIGN_RIGHT,
+    /* Declared only: resolved against the parent when it is applied. */
+    TEXT_ALIGN_MATCH_PARENT,
+    TEXT_ALIGN_JUSTIFY,
+    /* Declared only: a rule that sets text-align-last alone. */
+    TEXT_ALIGN_UNSET,
+    /* Flag on CENTER, LEFT or RIGHT: <center>, the HTML align attribute and
+       the -webkit- keywords align block-level children too. Inherited with
+       the alignment, but not by a table. */
+    TEXT_ALIGN_BLOCKS = 8
 };
 
 /* Retained in one byte inside ComputedStyle.  The legacy `break-word`
@@ -523,60 +525,114 @@ typedef struct {
     int16_t pixels_q2;
 } StyleGradientLength;
 
-/* A bounded static linear/radial colour ramp.  Colour and alpha share
-   one word per stop (0xAARRGGBB); a stop sits at stop_position 255ths of
-   the gradient line plus stop_pixels quarter pixels.
-   `angle` stores CSS degrees in its low nine bits; the high bits distinguish
-   radial/circular/repeating ramps without growing every computed style. */
-typedef struct {
-    uint32_t stop_argb[STYLE_GRADIENT_STOP_LIMIT];
-    int16_t stop_position[STYLE_GRADIENT_STOP_LIMIT];
-    int16_t stop_pixels[STYLE_GRADIENT_STOP_LIMIT];
-    uint16_t angle;
-    uint8_t stop_count;
-    /* One bit per stop: placed between its neighbours when painted. Only a
-       ramp with STYLE_GRADIENT_PIXEL_STOPS leaves any. */
-    uint8_t stop_auto;
-    uint8_t flags;
-    uint8_t reserved[3];
-    /* Of a radial ramp, zero otherwise. The center counts from the box's
-       top left corner; the radii are set by STYLE_GRADIENT_RADII. */
-    StyleGradientLength center[2];
-    StyleGradientLength radius[2];
-} StyleGradient;
-
-/* Compact storage shared by box-shadow and text-shadow. Text shadows keep
-   spread at zero and never set the inset flag. */
+/* Colour and alpha share one word (0xAARRGGBB); a stop sits at `position`
+   255ths of the gradient line plus `pixels` quarter pixels. */
 typedef struct {
     uint32_t argb;
-    int8_t offset_x;
-    int8_t offset_y;
-    int8_t spread;
+    int16_t position;
+    int16_t pixels;
+} StyleGradientStop;
+
+/* A static colour ramp. `angle` stores CSS degrees in its low nine bits; the
+   high bits distinguish radial/circular/conic/repeating ramps. The stops
+   belong to the stylesheet that parsed the ramp, which holds one copy of
+   equal lists, or to the layout that retains it. */
+typedef struct {
+    const StyleGradientStop *stops;
+    /* Of a radial or conic ramp, zero otherwise. The center counts from the
+       box's top left corner; the radii are set by STYLE_GRADIENT_RADII. */
+    StyleGradientLength center[2];
+    StyleGradientLength radius[2];
+    uint16_t angle;
+    uint8_t stop_count;
+    uint8_t flags;
+    /* What currentcolor is, once a layout knows. */
+    uint32_t current;
+} StyleGradient;
+
+/* Shared by box-shadow and text-shadow. Text shadows keep spread at zero and
+   never set the inset flag. */
+typedef struct {
+    uint32_t argb;
+    int16_t offset_x;
+    int16_t offset_y;
+    int16_t spread;
     uint8_t blur;
+    uint8_t reserved;
 } StyleBoxShadow;
 
+/* How a text line is drawn: the text-decoration-style keywords. */
+enum {
+    STYLE_TEXT_LINE_UNSET,
+    STYLE_TEXT_LINE_SOLID,
+    STYLE_TEXT_LINE_DOUBLE,
+    STYLE_TEXT_LINE_DOTTED,
+    STYLE_TEXT_LINE_DASHED,
+    STYLE_TEXT_LINE_WAVY
+};
+
+/* The corners of a box in one word, in one of three forms.
+
+   Plain: up to 32767 pixels, for four equal circles.
+
+   Packed: four corners of seven bits, and above them the mask of those that
+   were named (a longhand names one; the cascade merges them until all four
+   are). A corner holds pixels up to STYLE_BORDER_RADIUS_PIXEL_LIMIT, then
+   the percentages in style_radius.c, then the full round. The slot of a
+   corner that is not named holds the second radius of one that is.
+
+   Ellipse: from STYLE_BORDER_RADIUS_ELLIPSE up, two radii that some or all
+   corners share, or the percentages of corners that fill every side. */
 #define STYLE_BORDER_RADIUS_CORNER_MASK UINT32_C(0x7f)
 #define STYLE_BORDER_RADIUS_PRESENT_SHIFT 28u
 #define STYLE_BORDER_RADIUS_PRESENT_MASK UINT32_C(0xf0000000)
+#define STYLE_BORDER_RADIUS_ELLIPSE UINT32_C(0x04000000)
+
+#define STYLE_BORDER_RADIUS_PIXEL_LIMIT 103
+#define STYLE_BORDER_RADIUS_FULL 127
+
+/* Both radii of each corner, clockwise from the top left: pixels, or tenths
+   of a percent of the box's own side as a negative. */
+typedef struct {
+    int16_t across[4];
+    int16_t down[4];
+} StyleCornerRadii;
+
+static inline bool style_border_radius_value_is_percent(int value)
+{
+    return value > STYLE_BORDER_RADIUS_PIXEL_LIMIT
+        && value < STYLE_BORDER_RADIUS_FULL;
+}
+
+static inline int style_border_radius_pixels(int64_t pixels)
+{
+    if (pixels <= 0) return 0;
+    if (pixels <= STYLE_BORDER_RADIUS_PIXEL_LIMIT) return (int) pixels;
+    return pixels < STYLE_BORDER_RADIUS_FULL
+        ? STYLE_BORDER_RADIUS_PIXEL_LIMIT : STYLE_BORDER_RADIUS_FULL;
+}
+
+static inline bool style_border_radius_is_plain(int code)
+{
+    return (uint32_t) code < STYLE_BORDER_RADIUS_ELLIPSE;
+}
 
 static inline bool style_border_radius_is_packed(int code)
 {
     return ((uint32_t) code & STYLE_BORDER_RADIUS_PRESENT_MASK) != 0;
 }
 
-static inline uint8_t style_border_radius_present(int code)
+static inline bool style_border_radius_is_ellipse(int code)
 {
-    return style_border_radius_is_packed(code)
-        ? (uint8_t) ((uint32_t) code >> STYLE_BORDER_RADIUS_PRESENT_SHIFT)
-        : UINT8_C(0x0f);
+    return !style_border_radius_is_plain(code)
+        && !style_border_radius_is_packed(code);
 }
 
-static inline int style_border_radius_corner(int code, unsigned corner)
+static inline unsigned style_border_radius_present(int code)
 {
-    if (!style_border_radius_is_packed(code)) return code > 0 ? code : 0;
-    if (corner > 3) corner = 3;
-    return (int) (((uint32_t) code >> (corner * 7u))
-                  & STYLE_BORDER_RADIUS_CORNER_MASK);
+    return style_border_radius_is_packed(code)
+        ? (unsigned) ((uint32_t) code >> STYLE_BORDER_RADIUS_PRESENT_SHIFT)
+        : 15u;
 }
 
 static inline int style_border_radius_pack(
@@ -593,165 +649,29 @@ static inline int style_border_radius_pack(
     return (int) packed;
 }
 
-static inline int style_border_radius_set_corner_present(
-    int code, uint8_t present, unsigned corner, int value)
-{
-    if (corner > 3) corner = 3;
-    int values[4];
-    for (unsigned at = 0; at < 4; at++) {
-        values[at] = style_border_radius_corner(code, at);
-    }
-    if (value < 0) value = 0;
-    if (value > 127) value = 127;
-    values[corner] = value;
-    present |= (uint8_t) (UINT8_C(1) << corner);
-    uint32_t packed = (uint32_t) present
-                      << STYLE_BORDER_RADIUS_PRESENT_SHIFT;
-    for (unsigned at = 0; at < 4; at++) {
-        packed |= (uint32_t) values[at] << (at * 7u);
-    }
-    return (int) packed;
-}
+void style_border_radius_read(int code, StyleCornerRadii *radii);
+/* The word nearest to `radii`, of which the corners in `present` count. */
+int style_border_radius_write(const StyleCornerRadii *radii, unsigned present);
+/* One corner as a plain word's pixels or a packed corner value; the smaller
+   radius of an ellipse. */
+int style_border_radius_corner(int code, unsigned corner);
+int style_border_radius_merge(int current, int incoming);
+/* In pixels; a corner that needs its box for them counts as one. */
+int style_border_radius_maximum(int code);
+/* The pixels of a box's corners, fitted beside each other: the four radii
+   across, then the four down. */
+void style_border_radius_resolve_corners(int code, int width, int height,
+                                         int radii[8]);
+int style_border_radius_adjust(int code, int delta);
+/* Grown by the CSS correction for an outset: sharp corners stay sharp. */
+int style_border_radius_outset(int code, int outset, int edge_width,
+                               int edge_height);
+/* Rounded up. */
+int style_border_radius_scale(int code, int numerator, int denominator);
+/* The corners of the box after quarter turns clockwise, or after a flip
+   left to right. */
+int style_border_radius_turn(int code, unsigned quadrants, bool mirrored);
 
-static inline int style_border_radius_merge(int current, int incoming)
-{
-    if (!style_border_radius_is_packed(incoming)) return incoming;
-    uint8_t present = style_border_radius_present(incoming);
-    int values[4];
-    bool uniform = true;
-    for (unsigned corner = 0; corner < 4; corner++) {
-        values[corner] = (present & (UINT8_C(1) << corner)) != 0
-            ? style_border_radius_corner(incoming, corner)
-            : style_border_radius_corner(current, corner);
-        if (corner != 0 && values[corner] != values[0]) uniform = false;
-    }
-    return uniform ? values[0]
-        : style_border_radius_pack(
-              values[0], values[1], values[2], values[3]);
-}
-
-static inline int style_border_radius_maximum(int code)
-{
-    int maximum = 0;
-    for (unsigned corner = 0; corner < 4; corner++) {
-        int value = style_border_radius_corner(code, corner);
-        if (value > maximum) maximum = value;
-    }
-    return maximum;
-}
-
-static inline void style_border_radius_resolve_corners(
-    int code, int width, int height, int radii[4])
-{
-    if (radii == NULL) return;
-    if (width <= 0 || height <= 0) {
-        radii[0] = radii[1] = radii[2] = radii[3] = 0;
-        return;
-    }
-    for (unsigned corner = 0; corner < 4; corner++) {
-        radii[corner] = style_border_radius_corner(code, corner);
-    }
-    if (!style_border_radius_is_packed(code)) {
-        int maximum = width < height ? width / 2 : height / 2;
-        if (radii[0] > maximum) radii[0] = maximum;
-        radii[1] = radii[2] = radii[3] = radii[0];
-        return;
-    }
-    int64_t factor = INT64_C(32768);
-    const int sums[4] = {
-        radii[0] + radii[1], radii[3] + radii[2],
-        radii[0] + radii[3], radii[1] + radii[2]
-    };
-    const int limits[4] = {width, width, height, height};
-    for (unsigned pair = 0; pair < 4; pair++) {
-        if (sums[pair] <= 0 || sums[pair] <= limits[pair]) continue;
-        int64_t candidate =
-            (int64_t) limits[pair] * INT64_C(32768) / sums[pair];
-        if (candidate < factor) factor = candidate;
-    }
-    if (factor >= INT64_C(32768)) return;
-    for (unsigned corner = 0; corner < 4; corner++) {
-        radii[corner] = (int) ((int64_t) radii[corner] * factor
-                               / INT64_C(32768));
-    }
-}
-
-static inline int style_border_radius_adjust(int code, int delta)
-{
-    if (!style_border_radius_is_packed(code)) {
-        int value = code + delta;
-        return value > 0 ? value : 0;
-    }
-    int values[4];
-    bool uniform = true;
-    for (unsigned corner = 0; corner < 4; corner++) {
-        values[corner] = style_border_radius_corner(code, corner) + delta;
-        if (values[corner] < 0) values[corner] = 0;
-        if (corner != 0 && values[corner] != values[0]) uniform = false;
-    }
-    if (uniform) return values[0];
-    for (unsigned corner = 0; corner < 4; corner++) {
-        if (values[corner] > 127) values[corner] = 127;
-    }
-    if (values[0] == values[1] && values[0] == values[2]
-        && values[0] == values[3]) return values[0];
-    return style_border_radius_pack(
-        values[0], values[1], values[2], values[3]);
-}
-
-/* Apply the CSS outset corner correction without floating point. The input
-   radii describe the selected edge before expansion; zero-radius corners
-   stay sharp, while sufficiently round corners grow by the full outset. */
-static inline int style_border_radius_outset(
-    int code, int outset, int edge_width, int edge_height)
-{
-    if (outset <= 0) return style_border_radius_adjust(code, outset);
-    int edge_maximum = edge_width > edge_height ? edge_width : edge_height;
-    if (edge_maximum <= 0) return code;
-    int values[4];
-    bool uniform = true;
-    for (unsigned corner = 0; corner < 4; corner++) {
-        int radius = style_border_radius_corner(code, corner);
-        if (radius <= 0) {
-            values[corner] = 0;
-        } else if (radius > outset) {
-            values[corner] = radius + outset;
-        } else {
-            int64_t coverage =
-                (int64_t) 2 * radius * INT64_C(32768) / edge_maximum;
-            if (coverage > INT64_C(32768)) {
-                values[corner] = radius + outset;
-            } else {
-                int64_t ratio =
-                    (int64_t) radius * INT64_C(32768) / outset;
-                int64_t inverse_ratio = INT64_C(32768) - ratio;
-                int64_t inverse_ratio_cube =
-                    ((inverse_ratio * inverse_ratio) >> 15)
-                    * inverse_ratio >> 15;
-                int64_t coverage_cube =
-                    ((coverage * coverage) >> 15) * coverage >> 15;
-                int64_t factor = INT64_C(32768)
-                    - ((inverse_ratio_cube
-                        * (INT64_C(32768) - coverage_cube)) >> 15);
-                values[corner] = radius + (int) (
-                    ((int64_t) outset * factor + INT64_C(16384)) >> 15);
-            }
-        }
-        if (corner != 0 && values[corner] != values[0]) uniform = false;
-    }
-    if (uniform) return values[0];
-    for (unsigned corner = 0; corner < 4; corner++) {
-        if (values[corner] > 127) values[corner] = 127;
-    }
-    if (values[0] == values[1] && values[0] == values[2]
-        && values[0] == values[3]) return values[0];
-    return style_border_radius_pack(
-        values[0], values[1], values[2], values[3]);
-}
-
-/* One box- or text-shadow layer, held to eight bytes: colour and alpha share
-   a word (0xAARRGGBB), geometry is byte-sized because it is hard-clamped, and
-   blur carries the inset/currentColor flags in its top two bits. */
 static inline int style_box_shadow_blur(const StyleBoxShadow *shadow)
 {
     return shadow == NULL ? 0 : (shadow->blur & STYLE_BOX_SHADOW_BLUR_MASK);
@@ -792,21 +712,23 @@ typedef enum {
     LIST_STYLE_LOWER_ROMAN,
     LIST_STYLE_UPPER_ROMAN,
     LIST_STYLE_DISCLOSURE_CLOSED,
-    LIST_STYLE_DISCLOSURE_OPEN
+    LIST_STYLE_DISCLOSURE_OPEN,
+    /* STYLE_MARK_LIST_TYPE holds a counter style's name, or a quote mark
+       and the marker's text. */
+    LIST_STYLE_NAMED
 } ListStyleType;
 
-#define STYLE_COUNTER_OPERATION_LIMIT 2
-#define STYLE_COUNTER_OPERATION_SET_LIMIT 255
-
-typedef struct {
-    const char *name;
-    int value;
-} StyleCounterOperation;
-
-typedef struct {
-    uint8_t count;
-    StyleCounterOperation operations[STYLE_COUNTER_OPERATION_LIMIT];
-} StyleCounterOperations;
+/* What few boxes have beside their ComputedStyle (ComputedStyle.marks_id):
+   a named list style, the marker's picture and the counter properties, each
+   as "name value name value". A box's marks are one interned record. */
+typedef enum {
+    STYLE_MARK_LIST_TYPE = 0,
+    STYLE_MARK_LIST_IMAGE,
+    STYLE_MARK_COUNTER_RESET,
+    STYLE_MARK_COUNTER_INCREMENT,
+    STYLE_MARK_COUNTER_SET,
+    STYLE_MARK_COUNT
+} StyleMark;
 
 #define WHITE_SPACE_NORMAL UINT8_C(0)
 #define WHITE_SPACE_NOWRAP UINT8_C(1)
@@ -855,6 +777,10 @@ typedef struct {
        without growing this byte (or every cached style). */
     bool has_background : 1;
     bool background_current_color : 1;
+    /* Which words has_layout_containment stands for, for getComputedStyle:
+       0 for `content`, else 1 for layout and 2 for paint. Without it, 1 is
+       style containment alone. */
+    uint8_t contain_words : 2;
     /* Packed into the existing two-byte alignment hole.  This retains both
        the element's inherited underline offset and the offset belonging to
        an ancestor-originated decoration without growing ComputedStyle. */
@@ -891,9 +817,23 @@ typedef struct {
     uint8_t root_font_size_fraction;
     FontFamily font_family;
     uint16_t font_weight;
-    bool font_bold;
-    bool font_italic;
+    uint8_t font_bold : 1;
+    /* The size comes from a length, so the generic monospace family does not
+       scale it. Inherits. */
+    uint8_t font_size_absolute : 1;
+    /* The family is `monospace` and nothing else. */
+    uint8_t font_monospace : 1;
+    /* caption-side, which inherits: 1 top, 2 bottom, 0 the initial top. */
+    uint8_t caption_side : 2;
+    /* text-align-last, which inherits: a TextAlign plus one, 0 auto. As a
+       declaration MATCH_PARENT stands for auto. */
+    uint8_t text_align_last : 3;
+    bool font_italic : 1;
+    /* CSSOM can recover the winning inline list without storing a string
+       per style. The renderer only needs the selected face above. */
+    bool font_family_inline : 1;
     VerticalAlign vertical_align;
+    /* Signed 26.6 pixels. */
     int16_t word_spacing;
     /* Signed 26.6 pixels, for VERTICAL_LENGTH only. */
     int16_t vertical_raise;
@@ -931,19 +871,16 @@ typedef struct {
     int border_radius;
     int gap;
     int row_gap;
-    /*
-     * Low eight bits retain the explicit column count; bits 8..15 retain a
-     * one-based stylesheet-local named-area template. Packing the uncommon
-     * template reference here avoids growing every PSP ComputedStyle.
-     */
+    /* The COMPUTED_GRID_* flags and automatic repetitions: packing them
+       avoids growing every PSP ComputedStyle. */
     int grid_columns;
-    /* The repeat(auto-fill/auto-fit, minmax(<floor>, ...)) floor: a
-       StyleLength, so a percentage or mixed floor waits for the grid
-       container's inline size in layout. Zero means no floor. */
-    StyleLength grid_min_column_width;
     FlexDirection flex_direction;
-    bool flex_wrap;
-    bool flex_wrap_reverse;
+    bool flex_wrap : 1;
+    bool flex_wrap_reverse : 1;
+    /* The used color scheme, which inherits. */
+    bool color_scheme_dark : 1;
+    /* The one-based stylesheet id of grid-template-areas. */
+    uint8_t grid_template_area;
     /* A five-bit integral length, a temporary em-unit bit, and a two-bit
        overflow visual-box selector. */
     uint8_t overflow_clip_margin;
@@ -996,11 +933,9 @@ typedef struct {
     JustifyContent align_content;
     JustifyContent justify_content;
     const char *mask_image;
-    bool list_style_none;
     bool generated_content;
-    uint8_t generated_text_length;
-    /* Uses alignment padding before generated_text. */
     bool table_layout_fixed;
+    uint16_t generated_text_length;
     /* Authored outline colour uses the alignment slot before generated_text. */
     uint32_t outline_color;
     const char *generated_text;
@@ -1038,25 +973,22 @@ typedef struct {
     uint16_t overflow_x_clip_only : 1;
     uint16_t overflow_y_clip_only : 1;
     uint16_t has_z_index : 1;
-    uint16_t grid_auto_column_type : 2;
-    uint16_t grid_auto_row_type : 2;
     uint16_t visibility_hidden : 1;
     /* The element hosts a shadow root (it has a carrier child): its light
        children consult their slot (document_shadow_light_child_rendered). */
     uint16_t shadow_host : 1;
     /* Preserve the hidden keyword for CSSOM without enlarging the style. */
     uint16_t overflow_y_hidden : 1;
-    /* grid-auto-columns/rows keep at most two implicit track sizes: the
-       first here and the second, packed by grid_auto_second_pack(), below.
-       A longer list, or a second track the packing cannot hold, is
-       rejected until cyclic implicit track lists justify more per-style
-       storage. */
-    uint16_t grid_auto_column_value;
-    uint16_t grid_auto_row_value;
-    /* A second bounded implicit sizing function is independent of the
-       explicit template and therefore stays in the computed style. */
-    uint16_t grid_auto_column_second;
-    uint16_t grid_auto_row_second;
+    /* tab-size: 0 is the initial value; see computed_style_tab_size(). */
+    uint16_t tab_stop : 14;
+    /* `clip` names an area with a size: layout reads the authored value. */
+    uint16_t clip_rect : 1;
+    /* One-based stylesheet track lists: the explicit tracks, and those that
+       grid-auto-columns/rows repeat for implicit ones. */
+    uint16_t grid_column_template;
+    uint16_t grid_row_template;
+    uint16_t grid_auto_column_template;
+    uint16_t grid_auto_row_template;
     int z_index;
     uint8_t opacity;
     uint8_t has_transform : 1;
@@ -1078,14 +1010,19 @@ typedef struct {
     uint8_t resize_mode : 2;
     uint8_t touch_action : 2;
     uint8_t content_visibility : 2;
-    /* Declaration-only; the cascade publishes the resolved none/auto bit. */
+    /* In a declaration: pointer-events takes the parent's. In a computed
+       style: the box is inert (computed_style_inert). */
     uint8_t pointer_events_inherit : 1;
     uint8_t has_anchor_name : 1;
     uint8_t has_anchor_positioned : 1;
-    /* The box is mirrored left to right before its quarter turns; the
-       second bit records that a 3D half turn did so and shows its back. */
+    /* The box is mirrored left to right before its quarter turns. The second
+       bit records that its transform shows its back; once resolved, that the
+       boxes of its 3D scene start from there. */
     uint8_t transform_mirrored : 1;
     uint8_t transform_turned_over : 1;
+    /* Nothing of the box or in it shows: a hidden back faces the reader, or
+       the transform leaves no area. */
+    uint8_t transform_hides : 1;
     /* Uniform CSS scale in Q2.14, reusing alignment padding before x/y. */
     uint16_t transform_scale_q14;
     bool transform_x_percent;
@@ -1105,15 +1042,14 @@ typedef struct {
        retain writing-mode, bit 6 marks a layout-time `ch` re-resolution,
        and bit 7 retains overflow-x:hidden. */
     uint8_t filter_code;
-    /* One-based indices into the stylesheet's bounded, optional counter
-       operation pool.  IDs keep the hot per-node style record smaller than
-       three host pointers while preserving independent cascade semantics. */
-    uint8_t counter_reset_id;
-    uint8_t counter_increment_id;
-    uint8_t counter_set_id;
-    uint8_t list_style_type : 4;
+    uint8_t list_style_type;
+    /* One-based id of the box's StyleMark record; see style_mark(). */
+    uint16_t marks_id;
     uint8_t list_style_inside : 1;
     uint8_t generated_expression : 1;
+    /* contain: size, and inline-size: the content gives the box no size. */
+    uint8_t contain_size : 1;
+    uint8_t contain_inline_size : 1;
     uint8_t unicode_bidi : 3;
     /* Element scroll indicators overlay content on Tilefinch, so a stable
        gutter occupies no geometry while the computed keyword is retained. */
@@ -1122,6 +1058,13 @@ typedef struct {
        margins stay inside it. The display value stays the cascade's, which
        retained child styles are keyed by. */
     uint8_t margins_contained : 1;
+    /* `field-sizing: content`: a form control is as large as its value. */
+    uint8_t field_sizing_content : 1;
+    /* Inherited `quotes: none`: <q> and open-quote make no marks. */
+    uint8_t quotes_none : 1;
+    /* `box-decoration-break: clone`: every line of an inline box has its
+       edges on both sides. */
+    uint8_t box_decoration_clone : 1;
     uint16_t object_position_x;
     uint16_t object_position_y;
 } ComputedStyle;
@@ -1157,6 +1100,12 @@ enum {
     STYLE_CONTENT_VISIBILITY_EXPLICIT_VISIBLE
 };
 
+/* Nothing below the element is laid out, painted or fetched for painting. */
+static inline bool computed_style_skips_content(const ComputedStyle *style)
+{
+    return style->content_visibility == STYLE_CONTENT_VISIBILITY_HIDDEN;
+}
+
 static inline bool computed_style_width_min_content(
     const ComputedStyle *style)
 {
@@ -1178,16 +1127,12 @@ static inline bool computed_style_width_fit_content(
         && style->width == STYLE_LENGTH_FIT_CONTENT;
 }
 
-#define COMPUTED_GRID_COLUMN_COUNT_MASK UINT32_C(0x0000007f)
-#define COMPUTED_GRID_AUTO_FILL UINT32_C(0x00000080)
-#define COMPUTED_GRID_TEMPLATE_AREA_SHIFT 8u
-#define COMPUTED_GRID_TEMPLATE_AREA_MASK UINT32_C(0x00003f00)
+/* How often repeat(auto-fill/auto-fit) repeats its tracks, once layout knows
+   the space; zero counts as once. */
+#define COMPUTED_GRID_REPEATS_MASK UINT32_C(0x0000001f)
+#define COMPUTED_GRID_ROW_REPEATS_SHIFT 5u
 #define COMPUTED_GRID_SUBGRID_COLUMNS UINT32_C(0x00004000)
 #define COMPUTED_GRID_SUBGRID_ROWS UINT32_C(0x00008000)
-#define COMPUTED_GRID_COLUMN_TEMPLATE_SHIFT 16u
-#define COMPUTED_GRID_COLUMN_TEMPLATE_MASK UINT32_C(0x001f0000)
-#define COMPUTED_GRID_ROW_TEMPLATE_SHIFT 21u
-#define COMPUTED_GRID_ROW_TEMPLATE_MASK UINT32_C(0x03e00000)
 #define COMPUTED_GRID_ROW_START_NAMED UINT32_C(0x04000000)
 #define COMPUTED_GRID_ROW_END_NAMED UINT32_C(0x08000000)
 #define COMPUTED_GRID_COLUMN_START_NAMED UINT32_C(0x10000000)
@@ -1219,62 +1164,34 @@ enum {
     COMPUTED_GRID_SPAN_LIMIT = 127
 };
 
-static inline unsigned computed_style_grid_column_count(
-    const ComputedStyle *style)
+static inline unsigned computed_style_grid_repeats(
+    const ComputedStyle *style, bool rows)
 {
-    return style == NULL ? 0
-        : (unsigned) style->grid_columns & COMPUTED_GRID_COLUMN_COUNT_MASK;
+    return ((uint32_t) style->grid_columns
+            >> (rows ? COMPUTED_GRID_ROW_REPEATS_SHIFT : 0u))
+        & COMPUTED_GRID_REPEATS_MASK;
 }
 
-static inline bool computed_style_grid_auto_fill(const ComputedStyle *style)
+static inline void computed_style_set_grid_repeats(
+    ComputedStyle *style, bool rows, unsigned count)
 {
-    return ((uint32_t) style->grid_columns & COMPUTED_GRID_AUTO_FILL) != 0;
-}
-
-/* repeat(auto-fill, <length>): as many columns of exactly
-   grid_min_column_width as fit. A repeated minmax() has the same width as
-   its floor and a column count of 0; a counted template has no such width. */
-static inline bool computed_style_grid_repeats_fixed(const ComputedStyle *style)
-{
-    return style->grid_min_column_width > 0
-        && computed_style_grid_column_count(style) == 1;
-}
-
-static inline void computed_style_set_grid_auto_fill(ComputedStyle *style, bool enabled)
-{
-    uint32_t packed = (uint32_t) style->grid_columns;
-    style->grid_columns = (int) (enabled ? packed | COMPUTED_GRID_AUTO_FILL
-                                         : packed & ~COMPUTED_GRID_AUTO_FILL);
-}
-
-static inline void computed_style_set_grid_column_count(
-    ComputedStyle *style, unsigned count)
-{
-    if (style == NULL) return;
-    if (count > GRID_TRACK_REPEAT_LIMIT) count = GRID_TRACK_REPEAT_LIMIT;
+    unsigned shift = rows ? COMPUTED_GRID_ROW_REPEATS_SHIFT : 0u;
     style->grid_columns = (int) (
         ((uint32_t) style->grid_columns
-         & ~COMPUTED_GRID_COLUMN_COUNT_MASK)
-        | count);
+         & ~(COMPUTED_GRID_REPEATS_MASK << shift))
+        | ((count & COMPUTED_GRID_REPEATS_MASK) << shift));
 }
 
 static inline uint8_t computed_style_grid_template_area_id(
     const ComputedStyle *style)
 {
-    return style == NULL ? 0 : (uint8_t) (
-        ((uint32_t) style->grid_columns
-         & COMPUTED_GRID_TEMPLATE_AREA_MASK)
-        >> COMPUTED_GRID_TEMPLATE_AREA_SHIFT);
+    return style == NULL ? 0 : style->grid_template_area;
 }
 
 static inline void computed_style_set_grid_template_area_id(
     ComputedStyle *style, uint8_t id)
 {
-    if (style == NULL) return;
-    style->grid_columns = (int) (
-        ((uint32_t) style->grid_columns
-         & ~COMPUTED_GRID_TEMPLATE_AREA_MASK)
-        | ((uint32_t) id << COMPUTED_GRID_TEMPLATE_AREA_SHIFT));
+    if (style != NULL) style->grid_template_area = id;
 }
 
 static inline bool computed_style_grid_subgrid_columns(
@@ -1349,30 +1266,29 @@ static inline void computed_style_set_grid_row_gap_specified(
     style->grid_columns = (int) packed;
 }
 
-#define COMPUTED_GRID_TEMPLATE_ID_ACCESSORS(axis, SHIFT, MASK)              \
-    static inline uint8_t computed_style_grid_##axis##_template_id(          \
-        const ComputedStyle *style)                                          \
-    {                                                                        \
-        return style == NULL ? 0 : (uint8_t) (                               \
-            ((uint32_t) style->grid_columns & (MASK)) >> (SHIFT));           \
-    }                                                                        \
-    static inline void computed_style_set_grid_##axis##_template_id(         \
-        ComputedStyle *style, uint8_t id)                                     \
-    {                                                                        \
-        if (style == NULL) return;                                            \
-        style->grid_columns = (int) (                                         \
-            ((uint32_t) style->grid_columns & ~(MASK))                        \
-            | ((uint32_t) id << (SHIFT)));                                   \
-    }
+static inline unsigned computed_style_grid_column_template_id(
+    const ComputedStyle *style)
+{
+    return style == NULL ? 0 : style->grid_column_template;
+}
 
-COMPUTED_GRID_TEMPLATE_ID_ACCESSORS(
-    column, COMPUTED_GRID_COLUMN_TEMPLATE_SHIFT,
-    COMPUTED_GRID_COLUMN_TEMPLATE_MASK)
-COMPUTED_GRID_TEMPLATE_ID_ACCESSORS(
-    row, COMPUTED_GRID_ROW_TEMPLATE_SHIFT,
-    COMPUTED_GRID_ROW_TEMPLATE_MASK)
+static inline unsigned computed_style_grid_row_template_id(
+    const ComputedStyle *style)
+{
+    return style == NULL ? 0 : style->grid_row_template;
+}
 
-#undef COMPUTED_GRID_TEMPLATE_ID_ACCESSORS
+static inline void computed_style_set_grid_column_template_id(
+    ComputedStyle *style, unsigned id)
+{
+    if (style != NULL) style->grid_column_template = (uint16_t) id;
+}
+
+static inline void computed_style_set_grid_row_template_id(
+    ComputedStyle *style, unsigned id)
+{
+    if (style != NULL) style->grid_row_template = (uint16_t) id;
+}
 
 static inline uint8_t computed_style_grid_line_name(
     const ComputedStyle *style, unsigned field, uint32_t named_flag)
@@ -1483,21 +1399,25 @@ static inline bool style_filter_op_is_identity(uint16_t op)
         ? amount == STYLE_FILTER_OP_ONE : amount == 0;
 }
 
-#define STYLE_LINE_CLAMP_MASK UINT8_C(0x1f)
-#define STYLE_TAB_SIZE_SHIFT 5
-#define STYLE_TAB_SIZE_MASK UINT8_C(0xe0)
+/* A tab stop is a length in pixels with the flag, else a number of spaces
+   plus one. */
+#define STYLE_TAB_STOP_LENGTH 0x2000u
+#define STYLE_TAB_STOP_MAXIMUM 0x1ffeu
 
 static inline unsigned computed_style_line_clamp(const ComputedStyle *style)
 {
-    return style == NULL ? 0u : style->line_clamp & STYLE_LINE_CLAMP_MASK;
+    return style == NULL ? 0u : style->line_clamp;
 }
 
-static inline unsigned computed_style_tab_size(const ComputedStyle *style)
+/* The value of tab-size, in pixels where *length is set and in spaces
+   otherwise. */
+static inline unsigned computed_style_tab_size(const ComputedStyle *style,
+                                               bool *length)
 {
-    if (style == NULL) return 8u;
-    unsigned code = (style->line_clamp & STYLE_TAB_SIZE_MASK)
-                    >> STYLE_TAB_SIZE_SHIFT;
-    return code == 0u ? 8u : code;
+    unsigned stop = style == NULL ? 0u : style->tab_stop;
+    *length = (stop & STYLE_TAB_STOP_LENGTH) != 0;
+    if (*length) return stop & ~STYLE_TAB_STOP_LENGTH;
+    return stop == 0u ? 8u : stop - 1u;
 }
 
 static inline WordBreakMode computed_style_word_break(
@@ -1511,6 +1431,12 @@ static inline bool computed_style_hyphens_none(const ComputedStyle *style)
 {
     return style != NULL
         && (style->word_break_mode & STYLE_HYPHENS_NONE) != 0;
+}
+
+/* In an inert part of the page: no press, focus or find reaches it. */
+static inline bool computed_style_inert(const ComputedStyle *style)
+{
+    return style->pointer_events_inherit;
 }
 
 static inline bool computed_style_kerning_none(const ComputedStyle *style)
@@ -1538,19 +1464,27 @@ static inline bool computed_style_direction_rtl(const ComputedStyle *style)
     return style != NULL && (style->filter_code & STYLE_DIRECTION_RTL) != 0;
 }
 
-static inline TextAlign computed_style_used_text_align(
-    const ComputedStyle *style)
+/* The side `align` means in the direction of `style`. Justified text stands
+   at the start. */
+static inline TextAlign text_align_side(const ComputedStyle *style,
+                                        TextAlign align)
 {
-    if (style == NULL) return TEXT_ALIGN_LEFT;
-    if (style->text_align == TEXT_ALIGN_START) {
+    if (align == TEXT_ALIGN_START || align == TEXT_ALIGN_JUSTIFY) {
         return computed_style_direction_rtl(style)
             ? TEXT_ALIGN_RIGHT : TEXT_ALIGN_LEFT;
     }
-    if (style->text_align == TEXT_ALIGN_END) {
+    if (align == TEXT_ALIGN_END) {
         return computed_style_direction_rtl(style)
             ? TEXT_ALIGN_LEFT : TEXT_ALIGN_RIGHT;
     }
-    return style->text_align;
+    return align & (TextAlign) ~TEXT_ALIGN_BLOCKS;
+}
+
+static inline TextAlign computed_style_used_text_align(
+    const ComputedStyle *style)
+{
+    return style == NULL ? TEXT_ALIGN_LEFT
+        : text_align_side(style, style->text_align);
 }
 
 typedef enum {
@@ -1565,8 +1499,23 @@ typedef enum {
     STYLE_BORDER_NONE,
     STYLE_BORDER_SOLID,
     STYLE_BORDER_DASHED,
-    STYLE_BORDER_DOTTED
+    STYLE_BORDER_DOTTED,
+    /* These take room as a solid line or, the last one, as none; the word
+       itself is with the side colors (stylesheet_border_line). */
+    STYLE_BORDER_DOUBLE,
+    STYLE_BORDER_GROOVE,
+    STYLE_BORDER_RIDGE,
+    STYLE_BORDER_INSET,
+    STYLE_BORDER_OUTSET,
+    STYLE_BORDER_HIDDEN
 } StyleBorderLine;
+
+/* The four plain lines that a computed style tells apart. */
+static inline unsigned style_border_line_plain(unsigned line)
+{
+    return line == STYLE_BORDER_HIDDEN ? STYLE_BORDER_NONE
+        : line >= STYLE_BORDER_DOUBLE ? STYLE_BORDER_SOLID : line;
+}
 
 static inline unsigned computed_style_border_line(
     const ComputedStyle *style, StyleBorderSide side)
@@ -1615,20 +1564,6 @@ static inline void computed_style_set_paint_stack_id(
     style->filter_code = (uint8_t) (
         (style->filter_code & ~STYLE_PAINT_ID_HIGH_MASK)
         | (one_based >> 8 & STYLE_PAINT_ID_HIGH_MASK));
-}
-
-/* Compatibility names keep the current layout callers small while the
-   stylesheet accessor derives the overlay from the shared representation. */
-static inline uint16_t computed_style_background_overlay_gradient(
-    const ComputedStyle *style)
-{
-    return computed_style_paint_stack_id(style);
-}
-
-static inline void computed_style_set_background_overlay_gradient(
-    ComputedStyle *style, uint16_t one_based)
-{
-    computed_style_set_paint_stack_id(style, one_based);
 }
 
 static inline bool computed_style_overflow_x_hidden(
@@ -2023,6 +1958,12 @@ typedef struct {
 #define STYLE_DECLARATION_VALUES_DEFERRED_IMAGE UINT16_C(2048)
 #define STYLE_DECLARATION_VALUES_HAS_IMAGE_URL UINT16_C(4096)
 #define STYLE_DECLARATION_VALUES_MAY_BOX_SHADOW UINT16_C(8192)
+/* The block declares an animation property: only elements such a rule
+   reaches ask for their animations. */
+#define STYLE_DECLARATION_VALUES_ANIMATION UINT16_C(16384)
+/* The block declares a property that can show, hide, move or size a box
+   (STYLE_PRESCAN_PROP_SHOWS): what a :hover or :active rule is kept for. */
+#define STYLE_DECLARATION_VALUES_SHOWS UINT16_C(32768)
 #define STYLE_DECLARATION_VALUES_PRESCAN_MASK \
     (STYLE_DECLARATION_VALUES_PRESCANNED \
      | STYLE_DECLARATION_VALUES_MAY_DISCOVER \
@@ -2031,11 +1972,15 @@ typedef struct {
      | STYLE_DECLARATION_VALUES_MAY_CONTENT \
      | STYLE_DECLARATION_VALUES_MAY_ATTR \
      | STYLE_DECLARATION_VALUES_MAY_PSEUDO_IMAGE \
-     | STYLE_DECLARATION_VALUES_MAY_BOX_SHADOW)
+     | STYLE_DECLARATION_VALUES_MAY_BOX_SHADOW \
+     | STYLE_DECLARATION_VALUES_ANIMATION \
+     | STYLE_DECLARATION_VALUES_SHOWS)
 
 typedef struct {
     const char *selector;
-    uint32_t declaration_index;
+    uint32_t declaration_index : 24;
+    /* One-based, 0 outside @container. */
+    uint32_t container_query : 8;
     unsigned specificity;
     unsigned order;
     /* One byte each for the rank and layer ID. UINT16_MAX is unlayered. */
@@ -2059,6 +2004,16 @@ typedef struct {
        rebuilt rule order or index rescans only rules added since. */
     uint8_t selector_facts : 6;
 } StyleRule;
+
+/* One @layer: its own name within the layer around it (arena text, NULL for
+   an anonymous one), that layer's index or UINT8_MAX, and its place in the
+   cascade. */
+typedef struct {
+    const char *name;
+    uint16_t name_length;
+    uint8_t parent;
+    uint8_t rank;
+} StyleLayer;
 
 /* A custom property declared on :root, kept for var() lookups that have
    no element (parse-time resolution). Name and value are NUL-terminated
@@ -2088,40 +2043,37 @@ typedef struct {
     bool inherits : 1;
     bool length_syntax : 1;
     bool registered_by_api : 1;
+    /* Registered by the STYLE_SOURCE_TABLES_LAST source. */
+    bool last_source : 1;
 } StyleRegisteredProperty;
 
-/* Unique registrations kept per sheet; excess names are ignored for
-   @property and refused by the API (Tailwind v4 registers about a hundred). */
-#define STYLE_REGISTERED_PROPERTY_LIMIT 256u
+/* Unique registrations kept per sheet, a stop for runaway pages: the table
+   grows in the style budget. */
+#define STYLE_REGISTERED_PROPERTY_LIMIT 8192u
 
 /* Text limits of a StyleCustomRule, each including the terminating NUL. A
    longer selector, name or value is dropped (diagnostic_custom_property_
-   drops). Values live in the stylesheet's text arena, so the value limit
-   costs nothing per rule: it bounds one declaration. Tailwind v4 composes
-   gradient stops and shadow stacks of 100 to 250 bytes; the longest
-   custom-property values in the site census are a 672-byte transition
-   list and data: URL icons up to 2.2 KiB (which no property parser could
-   take in anyway). */
-#define STYLE_CUSTOM_SELECTOR_CAPACITY STYLE_SELECTOR_TEXT_CAPACITY
+   drops). Values live in the stylesheet's text arena; the value limit is
+   what a rule's 16-bit length holds. */
 #define STYLE_CUSTOM_NAME_CAPACITY 128u
 /* Decode an escaped custom-property identifier into caller-owned storage. */
 bool style_decode_custom_name(const char *text, size_t length,
                               char output[STYLE_CUSTOM_NAME_CAPACITY]);
-#define STYLE_CUSTOM_VALUE_CAPACITY 1024u
+#define STYLE_CUSTOM_VALUE_CAPACITY 65536u
 /* Custom-property values at least this long are "long": together with
    long transition values (STYLE_TRANSITION_SHORT_VALUE_CAPACITY) they may
-   take at most STYLE_CUSTOM_LONG_VALUE_BYTES of one sheet's arena (the
-   census maximum is about 14 KiB per page), and a long declaration past
-   that total is dropped like an oversized one. */
+   take at most STYLE_CUSTOM_LONG_VALUE_BYTES of one sheet's arena, a stop
+   for runaway pages: a long declaration past that total is dropped like an
+   oversized one. */
 #define STYLE_CUSTOM_SHORT_VALUE_CAPACITY 96u
 /* The value limit of a retained standard property (fill, cursor, the
    retained box shorthands, ...): only custom properties compose long
    values. A longer declaration is dropped. */
 #define STYLE_RETAINED_VALUE_CAPACITY 96u
-#define STYLE_CUSTOM_LONG_VALUE_BYTES (64u * 1024u)
-/* The longest resolved custom-property value one var() substitutes, which
-   is also the largest buffer a property parser resolves into. A declared
-   value may be longer when its own var() references shorten it. */
+#define STYLE_CUSTOM_LONG_VALUE_BYTES (1024u * 1024u)
+/* The buffer a property parser resolves an ordinary value into. The parsers
+   of list values take longer ones from the style budget
+   (style_resolve_text). */
 #define STYLE_CUSTOM_RESOLVED_CAPACITY 512u
 
 typedef struct {
@@ -2154,19 +2106,34 @@ typedef struct {
     unsigned order;
 } StyleCustomRule;
 
-/* Which transition declaration a StyleTransitionRule retains. */
+/* Which transition or animation declaration a StyleTransitionRule retains;
+   each group is its shorthand followed by its longhands. */
 typedef enum {
     STYLE_TRANSITION_SHORTHAND,
     STYLE_TRANSITION_PROPERTY,
     STYLE_TRANSITION_DURATION,
     STYLE_TRANSITION_DELAY,
     STYLE_TRANSITION_TIMING,
-    STYLE_TRANSITION_KIND_COUNT
+    STYLE_ANIMATION_SHORTHAND,
+    STYLE_ANIMATION_NAME,
+    STYLE_ANIMATION_DURATION,
+    STYLE_ANIMATION_DELAY,
+    STYLE_ANIMATION_TIMING,
+    STYLE_ANIMATION_ITERATIONS,
+    STYLE_ANIMATION_DIRECTION,
+    STYLE_ANIMATION_FILL,
+    STYLE_ANIMATION_PLAY_STATE,
+    STYLE_ANIMATION_TIMELINE,
+    /* A @keyframes rule: the name in the selector's place, and the frames
+       layout can show as its value (add_keyframes_rule). */
+    STYLE_KEYFRAMES
 } StyleTransitionKind;
+#define STYLE_ANIMATION_LONGHANDS \
+    ((unsigned) (STYLE_ANIMATION_TIMELINE - STYLE_ANIMATION_SHORTHAND))
 
-/* One authored transition declaration, shorthand or longhand. Layout never
-   reads these; they are retained only so getComputedStyle and the script
-   transition lifecycle see the cascade. Selector and value text live in the
+/* One authored transition or animation declaration, shorthand or longhand,
+   or one @keyframes rule. The transition ones are retained only so
+   getComputedStyle and the script transition lifecycle see the cascade. Selector and value text live in the
    stylesheet's selector arena, so a declaration costs this record plus its
    text rather than a StyleCustomRule's fixed buffers. */
 typedef struct {
@@ -2182,6 +2149,9 @@ typedef struct {
        UINT8_MAX disables rejection for selectors without a safe key. */
     uint8_t fast_key_suffix_bytes;
     uint8_t fast_key_length;
+    /* How far on the next motion rule is, or a step towards it; 0 for
+       none (motion_rules_link). */
+    uint16_t next_motion;
     unsigned origin;
     unsigned layer;
     unsigned specificity;
@@ -2261,6 +2231,8 @@ typedef struct StylePaintStorage StylePaintStorage;
 typedef struct {
     uint32_t colors[STYLE_BORDER_SIDE_COUNT];
     uint8_t alphas[STYLE_BORDER_SIDE_COUNT];
+    /* StyleBorderLine of a side whose line is not a plain one, else 0. */
+    uint8_t lines[STYLE_BORDER_SIDE_COUNT];
 } StyleBorderColors;
 
 #define STYLE_RELATIVE_SELECTOR_CACHE_CAPACITY 8u
@@ -2298,12 +2270,14 @@ typedef struct {
     uint16_t length;
     uint8_t functional_depth;
     bool matched;
+    /* A radio group's: it must have a checked member and has none. */
+    bool group_missing;
 } StyleRelativeSelectorCacheEntry;
 
 #define STYLE_HAS_ATTRIBUTE_MEMO_NAME 40u
 #define STYLE_HAS_ATTRIBUTE_MEMO_SLOTS 16u
-/* Per-source parse policy. All zero (the default) admits every rule and
-   lets keyframes reach the motion source. Resource ingestion keeps a
+/* Per-source parse policy. All zero (the default) admits every rule.
+   Resource ingestion keeps a
    bounded head and tail from very large sheets, then spends the middle
    allowance on selectors whose simple class/ID tokens occur in the
    current DOM. The Bloom index can only admit false positives; it never
@@ -2321,13 +2295,9 @@ typedef struct {
     size_t rule_dropped_token_bloom_words;
     bool *rule_dropped_by_ceiling;
     const char *rule_tail_begin;
-    /* The source may style the page but must not reach the JS-visible
-       motion source (a no-CORS external response). */
-    bool motion_source_blocked;
 } StyleSourceOptions;
 
-/* True when any admission-window field is set. motion_source_blocked is
-   not part of the window. */
+/* True when any admission-window field is set. */
 static inline bool style_source_options_active(
     const StyleSourceOptions *options)
 {
@@ -2381,6 +2351,8 @@ typedef struct StyleScopes {
     struct StyleShadowScope *shadow_scopes;
     uint16_t shadow_scope_count;
     uint16_t shadow_scope_capacity;
+    /* Some rule was written with ::part(). */
+    bool part_rules;
 } StyleScopes;
 
 /* Stylesheet.head_mark.state. */
@@ -2409,6 +2381,7 @@ typedef struct {
     bool image_variable_overflow;
     bool has_scroll_interaction_rules;
     bool has_cursor_rules;
+    bool has_accent_rules;
     bool has_anchor_rules;
     bool has_intrinsic_size_rules;
     uint8_t image_variable_count;
@@ -2432,7 +2405,6 @@ typedef struct {
     size_t image_url_long_bytes;
     size_t image_source_count;
     size_t image_source_base_bytes;
-    size_t counter_operation_set_count;
     size_t border_color_set_count;
     size_t paint_stack_count;
     size_t custom_value_long_bytes;
@@ -2442,6 +2414,15 @@ typedef struct {
     size_t selector_storage_bytes;
     uint64_t fixed;
 } StyleHeadMark;
+
+/* What a <style> source put in the sheet: more than its rules can take back
+   out; rules alone; or rules with layers and property registrations, which
+   can be undone while no other source has added to those tables. */
+enum {
+    STYLE_SOURCE_BOUND = 0,
+    STYLE_SOURCE_PLAIN = 1,
+    STYLE_SOURCE_TABLES_LAST = 2
+};
 
 typedef struct {
     Budget *budget;
@@ -2491,37 +2472,11 @@ typedef struct {
        This suppresses content-hiding :not(:defined) fallbacks while keeping
        positive :defined rules standards-exact. */
     bool static_custom_element_fallback;
-    /* Monotonic parse summary used to activate the ROM-backed motion module
-       without rescanning the DOM or retaining authored CSS in JavaScript. */
+    /* Whether transition_rules holds a @keyframes rule. */
     bool has_motion_keyframes;
-    /* The part of it no adopted (constructed) sheet set: removing adopted
-       sources recomputes the summary from this and the sheets that stay
-       (stylesheet_remove_sources_tracked's caller). */
-    bool motion_keyframes_outside_adopted;
-    /* Bounded animation-only source for the host motion scheduler. Only
-       script-readable external responses may contribute: the bootstrap
-       runs in the author realm and can pass this text to author methods. */
-    char *motion_css;
-    size_t motion_css_length;
-    size_t motion_css_capacity;
-    uint16_t motion_css_rules;
-    uint16_t motion_css_keyframes;
-    bool motion_css_bounded_out;
-    /* Each piece of motion_css, one rule or keyframes block: its length and
-       the <style> it came from, so that it leaves with it: that source's
-       style_source_plain, or 0 for any other source. */
-#define STYLE_MOTION_CSS_MAXIMUM_KEYFRAMES 16u
-#define STYLE_MOTION_CSS_MAXIMUM_RULES 128u
-    uint8_t motion_css_sources[STYLE_MOTION_CSS_MAXIMUM_KEYFRAMES
-                               + STYLE_MOTION_CSS_MAXIMUM_RULES];
-    uint16_t motion_css_lengths[STYLE_MOTION_CSS_MAXIMUM_KEYFRAMES
-                                + STYLE_MOTION_CSS_MAXIMUM_RULES];
-    /* How many sources have been numbered. */
-    uint8_t motion_source_last;
-    /* The source being parsed is the last of the table, a <style>. */
-    bool motion_source_known;
-    /* Keyframes outside adopted sheets that motion_css may not hold. */
-    bool motion_keyframes_untracked;
+    /* Whether generated_texts holds a @counter-style rule: a byte 1, its
+       name, "{" and its descriptors. */
+    bool has_counter_styles;
     /* At least one declaration can establish a directional boundary. This
        lets layout skip bidi subtree probes on the overwhelmingly common
        sheets that never mention direction or unicode-bidi. */
@@ -2552,7 +2507,16 @@ typedef struct {
     uint32_t *focus_rule_indices;
     size_t focus_rule_count;
     size_t focus_shadow_rule_count;
+    uint32_t *focus_custom_rule_indices;
+    size_t focus_custom_rule_count;
     bool focus_rule_index_ready;
+    /* Some kept rule names :hover or :active: only then does the pointer
+       mark elements. Stays set. */
+    bool has_pointer_rules;
+    /* Those of them that show or hide something, built on first use. */
+    bool pointer_rule_index_ready;
+    uint32_t *pointer_rule_indices;
+    size_t pointer_rule_count;
     /* Rules and custom rules whose selector contains ":has(": an attribute
        change can only affect those relationally. Rebuilt when the rule set
        is reordered or grows. */
@@ -2600,6 +2564,9 @@ typedef struct {
     StyleRevertRuleMask *revert_rule_masks;
     size_t revert_rule_mask_count;
     size_t revert_rule_mask_capacity;
+    /* Once a rule uses `revert-layer`: the style of the element being
+       resolved as the layers below the current one leave it. */
+    struct StyleLayerBase *layer_base;
     uint32_t *declaration_index_slots;
     size_t declaration_index_slot_count;
     StyleTextChunk *selector_chunks;
@@ -2608,6 +2575,9 @@ typedef struct {
     size_t selector_storage_bytes;
     StyleVariable *variables;
     size_t variable_count;
+    /* Resolved values too long for their parser's buffer
+       (style_long_value), newest first. */
+    struct StyleLongValue *long_values;
     size_t variable_capacity;
     StyleCustomRule *custom_rules;
     size_t custom_rule_count;
@@ -2624,21 +2594,25 @@ typedef struct {
     StyleTransitionRule *transition_rules;
     size_t transition_rule_count;
     size_t transition_rule_capacity;
+    /* The first animation rule, once the rules are linked. */
+    size_t first_animation_rule;
+    size_t first_transition_rule;
+    size_t first_keyframes_rule;
+    bool animation_rules_linked;
     size_t deferred_bytes;
     size_t important_rule_count;
-    char layer_names[STYLE_LAYER_CAPACITY][STYLE_LAYER_NAME_CAPACITY];
-    uint8_t layer_parents[STYLE_LAYER_CAPACITY];
-    uint8_t layer_ranks[STYLE_LAYER_CAPACITY];
+    StyleLayer *layers;
     size_t layer_count;
+    size_t layer_capacity;
     unsigned current_layer;
     uint8_t current_container_query;
     char **generated_texts;
     size_t generated_text_count;
     size_t generated_text_capacity;
     size_t generated_text_bytes;
-    StyleCounterOperations *counter_operation_sets;
-    size_t counter_operation_set_count;
-    size_t counter_operation_set_capacity;
+    /* Hash index of the texts, one-based; built again after a rollback. */
+    uint32_t *generated_text_slots;
+    size_t generated_text_slot_count;
     char **image_urls;
     size_t image_url_count;
     size_t image_url_capacity;
@@ -2806,6 +2780,8 @@ typedef struct {
     size_t math_program_count;
     size_t math_program_capacity;
     size_t math_pool_bytes;
+    /* What rlh measures: the root element's line height, 26.6 pixels. */
+    int root_line_height;
     StyleDeferredInstruction *deferred_instructions;
     size_t deferred_instruction_count;
     size_t deferred_instruction_capacity;
@@ -2829,6 +2805,8 @@ typedef struct {
     uint64_t deferred_rule_applications;
     /* Times an lh length read the line height of the element in progress. */
     uint32_t line_height_reads;
+    /* Colors computed from the element's own color or scheme. */
+    uint32_t color_basis_reads;
     uint64_t deferred_rule_us;
     uint64_t deferred_program_executions;
     uint64_t deferred_program_fallbacks;
@@ -2851,7 +2829,6 @@ typedef struct {
     uint64_t selector_relative_cache_hits;
     uint64_t selector_relative_walks;
     uint64_t selector_relative_visits;
-    uint64_t selector_relative_exhaustions;
     uint64_t selector_relative_max_visits;
     uint64_t selector_compiled_rule_calls;
     uint64_t selector_fallback_rule_calls;
@@ -2966,6 +2943,7 @@ typedef struct {
     bool image_variable_closure_overflow;
     bool has_scroll_interaction_rules;
     bool has_cursor_rules;
+    bool has_accent_rules;
     bool has_anchor_rules;
     bool has_intrinsic_size_rules;
     uint8_t image_variable_count;
@@ -2995,7 +2973,7 @@ typedef struct {
        :modal and :popover-open checks, cached like the focus marker's. */
     const void *state_attrs;
     size_t state_attrs_alloc;
-    uintptr_t state_attr_ids[3];
+    uintptr_t state_attr_ids[5];
     size_t image_variable_closure_rules;
     /* One allocation, made when the first image var() hash is recorded:
        STYLE_IMAGE_VARIABLE_HASH_LIMIT hashes, then the closure's
@@ -3047,7 +3025,7 @@ typedef struct {
        sheet per component class on Lit sites: the Internet Archive's
        search page adopts 54) beside the document's own sources. Each
        entry is a pointer and an order, 8 bytes on the PSP. */
-#define STYLE_SOURCE_NODE_LIMIT 96u
+#define STYLE_SOURCE_NODE_LIMIT 240u
     /* NULL: a removable <style> freed since
        (navigation_retire_style_sources); the next append takes it out. */
     const lxb_dom_node_t *style_source_nodes[STYLE_SOURCE_NODE_LIMIT];
@@ -3057,11 +3035,12 @@ typedef struct {
        (stylesheet_constructed_text_plain): what an in-place replacement of
        the text (CSSStyleSheet.replaceSync) needs to take those rules out
        after the text itself is gone. Revision 0: not a constructed source,
-       or unknown. For a <style>, plain is
-       stylesheet_style_source_removable, and more than 1 when
-       motion_css holds text of it (motion_css_sources). */
+       or unknown. For a <style>, one of STYLE_SOURCE_*
+       (stylesheet_style_source_removable). */
     uint32_t style_source_revisions[STYLE_SOURCE_NODE_LIMIT];
     uint8_t style_source_plain[STYLE_SOURCE_NODE_LIMIT];
+    /* The layers there were before the STYLE_SOURCE_TABLES_LAST source. */
+    uint16_t style_source_last_layers;
     uint8_t style_source_count;
     bool style_sources_bounded_out;
     /* Bumped whenever rules or declarations already in the sheet are
@@ -3217,6 +3196,10 @@ bool stylesheet_append_sources_tracked(
    by stylesheet_remove_sources_tracked. */
 bool stylesheet_style_source_removable(const Stylesheet *sheet,
                                        const lxb_dom_node_t *element);
+/* The layer and registration tables hold more than the last source's own:
+   it can no longer be taken back out. */
+void stylesheet_close_source_tables(Stylesheet *sheet);
+void stylesheet_retire_subtree(Stylesheet *sheet, const lxb_dom_node_t *root);
 /* Removes held sources (`nodes`, each one of style_source_nodes; NULL names
    every one whose element was freed) and every
    rule, custom-property, transition and
@@ -3365,13 +3348,24 @@ size_t stylesheet_compiled_fragment_apply(
     Stylesheet *sheet, size_t rule_begin, size_t rule_end,
     const unsigned char *data, size_t length);
 
-/* Bounded generated-content helpers shared with layout.  Returned counter
-   operation storage remains owned by the stylesheet. */
-const StyleCounterOperations *style_counter_operations(
-    const Stylesheet *sheet, uint8_t id);
+/* A box's StyleMark, in text the stylesheet keeps, or NULL. */
+const char *style_mark(const Stylesheet *sheet, unsigned marks_id,
+                       unsigned mark);
+/* What LIST_STYLE_AUTO stands for on `node`: the default of the list that it
+   is or stands in. */
+unsigned style_auto_list_type(const lxb_dom_node_t *node);
+/* The CSS name of a ListStyleType, NULL for one that has none of its own. */
+const char *style_list_type_name(unsigned type);
+/* The length of text that a generated box may hold, at a character's end. */
+size_t style_generated_text_fit(const char *text, size_t length);
 size_t style_decode_generated_text(const char *value, char *output,
                                    size_t capacity);
 bool stylesheet_add_user_css(Stylesheet *sheet, const char *css, size_t length);
+/* Starts an empty sheet with the working state that parsing and matching
+   need. stylesheet_destroy releases it, also after a failure. */
+bool stylesheet_initialize(
+    Stylesheet *sheet, Budget *budget, int viewport_width, int viewport_height,
+    int device_width, int device_height);
 void stylesheet_destroy(Stylesheet *sheet);
 /* Clears document-addressed transient matcher/layout state before a compiled
    sheet is moved into the RAM-only navigation cache. Authored rules and
@@ -3421,6 +3415,43 @@ FontFace *stylesheet_web_font_face(Stylesheet *sheet, unsigned family_slot,
 FontFace *stylesheet_web_font_face_at(Stylesheet *sheet, unsigned family_slot,
                                      unsigned face_slot);
 const WebFontSet *stylesheet_web_font_set(const Stylesheet *sheet);
+/* The family a StylesheetWebFontSource.family_slot names. */
+const char *stylesheet_web_font_family(const Stylesheet *sheet, unsigned slot);
+void stylesheet_web_font_set_tried(Stylesheet *sheet, size_t index,
+                                   bool tried);
+/* Forgets what was tried for the faces that are not loaded. */
+void stylesheet_web_fonts_restart(Stylesheet *sheet);
+/* A page may declare more families, weights and sources than have slots; the
+   others wait. These give a slot to what is asked for: the slot of a family
+   named in canonical spelling, for one that no rule has named (false when
+   there is none); the declared weight closest to `weight`, for a face that
+   nothing in the mask `keep` stands for; and the next sources of faces whose
+   own have all failed. */
+bool stylesheet_web_font_family_slot(Stylesheet *sheet, const char *name,
+                                     unsigned *slot);
+void stylesheet_web_font_want_weight(Stylesheet *sheet, unsigned slot,
+                                     unsigned weight, uint8_t keep);
+bool stylesheet_web_font_refill(Stylesheet *sheet);
+/* Has a face load that no laid out text uses: something measures with it. */
+void stylesheet_use_web_font(Stylesheet *sheet, unsigned slot,
+                             unsigned weight);
+/* The source of a face that script made: this and the face's number. */
+#define STYLE_SCRIPT_FONT_SCHEME "tilefinch-font:"
+/* One @font-face of the page, those of script left out. family_slot is
+   UINT_MAX for one that has no slot. */
+typedef struct {
+    const char *family;
+    unsigned weight, weight_max;
+    unsigned family_slot, face_slot;
+    bool italic;
+} StylesheetWebFontRule;
+typedef bool (*StylesheetWebFontVisitor)(void *opaque,
+                                         const StylesheetWebFontRule *rule);
+/* False when the visitor stopped it. */
+bool stylesheet_visit_web_font_rules(const Stylesheet *sheet,
+                                     StylesheetWebFontVisitor visit,
+                                     void *opaque);
+WebFontSet *stylesheet_owned_web_font_set(Stylesheet *sheet);
 /* Stylesheet rebuilds may retain decoded faces whose declaration and
    response provenance are unchanged. Shared ownership survives rollback. */
 void stylesheet_share_unchanged_web_fonts(Stylesheet *target,
@@ -3438,8 +3469,6 @@ bool stylesheet_image_url_source(const Stylesheet *sheet,
                                  const char *reference,
                                  const char **source_base_url,
                                  const char **source_referrer_policy);
-const StyleGradient *stylesheet_background_overlay_gradient(
-    const Stylesheet *sheet, uint16_t one_based_id);
 const StyleGradient *stylesheet_background_gradient(
     const Stylesheet *sheet, const ComputedStyle *style);
 size_t stylesheet_box_shadow_count(
@@ -3465,21 +3494,33 @@ bool stylesheet_serialize_grid_template_areas(
     char *output, size_t capacity);
 unsigned stylesheet_grid_track_count(
     const Stylesheet *sheet, const ComputedStyle *container, bool rows);
-uint8_t stylesheet_grid_track_type(
-    const Stylesheet *sheet, const ComputedStyle *container,
-    bool rows, unsigned index);
-unsigned stylesheet_grid_track_value(
-    const Stylesheet *sheet, const ComputedStyle *container,
-    bool rows, unsigned index);
-unsigned stylesheet_grid_track_minimum(
-    const Stylesheet *sheet, const ComputedStyle *container,
-    bool rows, unsigned index);
-bool stylesheet_grid_track_automatic_minimum(
-    const Stylesheet *sheet, const ComputedStyle *container,
-    bool rows, unsigned index);
-bool stylesheet_grid_track_bounded(
-    const Stylesheet *sheet, const ComputedStyle *container,
-    bool rows, unsigned index);
+/* A track's sizing function: minmax(minimum, type and value). */
+typedef struct {
+    uint8_t type;
+    /* The minimum is content (auto, min-content, max-content or none). */
+    bool automatic_minimum;
+    /* A track whose ceiling is a length or percentage can be smaller than
+       it, as minmax(0, 640px) or minmax(auto, 50%) can. */
+    bool bounded;
+    uint16_t value;
+    uint32_t minimum;
+} StyleGridTrack;
+/* The track at `index` from the start of the explicit grid. Tracks before it
+   and past its end are those of grid-auto-columns/rows. */
+StyleGridTrack stylesheet_grid_track(
+    const Stylesheet *sheet, const ComputedStyle *container, bool rows,
+    int index);
+/* The tracks repeat(auto-fill/auto-fit) repeats, if the list has one. */
+bool stylesheet_grid_automatic_repeat(
+    const Stylesheet *sheet, const ComputedStyle *container, bool rows,
+    unsigned *start, unsigned *tracks, bool *fits);
+/* The pixels of a percentage track or floor value against `basis`. */
+int stylesheet_grid_track_percent(const Stylesheet *sheet, unsigned value,
+                                  int basis);
+/* An automatic track's value, with the cap of a fit-content() that depends
+   on `basis` resolved to pixels. */
+unsigned stylesheet_grid_track_fit_cap(const Stylesheet *sheet,
+                                       unsigned value, int basis);
 uint8_t stylesheet_grid_track_line_name(
     const Stylesheet *sheet, const ComputedStyle *container,
     bool rows, unsigned line, unsigned slot);
@@ -3494,6 +3535,14 @@ bool stylesheet_serialize_used_grid_columns(
     const Stylesheet *sheet, const ComputedStyle *container,
     const int *widths, unsigned count, unsigned origin,
     char *output, size_t capacity);
+/* The StyleBorderLine a side was declared with. */
+unsigned stylesheet_border_line(const Stylesheet *sheet,
+                                const ComputedStyle *style,
+                                StyleBorderSide side);
+/* Whether a side has the color of the text. */
+bool stylesheet_border_color_current(const Stylesheet *sheet,
+                                     const ComputedStyle *style,
+                                     StyleBorderSide side);
 uint32_t stylesheet_border_color(
     const Stylesheet *sheet, const ComputedStyle *style,
     StyleBorderSide side, uint8_t *alpha);
@@ -3519,6 +3568,16 @@ bool style_focus_change_is_outline_only(
     const Stylesheet *sheet, lxb_dom_node_t *node,
     const ComputedStyle *parent, ComputedStyle *normal,
     ComputedStyle *focused);
+/* Mark the element under the resting or pressing pointer and everything that
+   holds it, for :hover, and the same during a press, for :active
+   (navigation_set_pointer_state). */
+#define STYLE_HOVER_MARKER "data-tilefinch-hover"
+#define STYLE_ACTIVE_MARKER "data-tilefinch-active"
+/* Whether NODE, while it carries the :hover marker (ACTIVE: the :active one),
+   is what a kept rule asks that state of, so that gaining or losing it can
+   show, hide, move or size something. Only then is the page laid out. */
+bool stylesheet_pointer_state_selects(Stylesheet *sheet, lxb_dom_node_t *node,
+                                      bool active);
 /* Conservative attribute-selector prefix query, including retained custom
    rules: true when some selector tests an attribute whose name begins with
    `name` (ASCII case-insensitive). Escaped/namespace-qualified or unparsed
@@ -3528,6 +3587,9 @@ bool style_focus_change_is_outline_only(
    set cached per sheet generation, so each query is a binary search. */
 bool stylesheet_selectors_reference_attribute_prefix(
     const Stylesheet *sheet, const char *name, size_t name_length);
+/* Whether some selector contains `text`, a pseudo-class with its colon: a
+   scan of every rule, for rare events. */
+bool stylesheet_selectors_contain(const Stylesheet *sheet, const char *text);
 /* Whether some declaration may read attribute `name` through attr(): a
    generated-content attr() naming it, or any var()-dependent declaration
    naming attr() (its final name is known only at match time). True without
@@ -3634,6 +3696,9 @@ typedef enum {
     STYLE_FOCUS_CHANGE_INSET_PAINT_ONLY,
     STYLE_FOCUS_CHANGE_OUTSET_PAINT_ONLY,
     STYLE_FOCUS_CHANGE_PSEUDO_TRANSLATION_ONLY,
+    /* Plain link label. An inset/outset change may also toggle the
+       underline: compare the two text_decoration_state fields. */
+    STYLE_FOCUS_CHANGE_UNDERLINE_ONLY,
     /*
      * Only `color` and a solid background colour differ (with the outline),
      * and nothing else consumes the colour (no currentColor border, shadow,
@@ -3724,8 +3789,16 @@ StyleTopLayer style_top_layer(lxb_dom_node_t *node);
 _Static_assert(4u + PSEUDO_AFTER < 7u, "the marker bit is its own");
 /* The generated text of a ::marker rule that sets no content. */
 extern const char style_marker_default_text[];
-/* The z-index such an element is given, a popover's being one more. */
-#define STYLE_TOP_LAYER_Z_INDEX (STYLE_LENGTH_DIRECT_LIMIT - 2)
+/* The lowest z-index such an element is given: modal dialogs follow in the
+   order they were shown, popovers are over them all. */
+#define STYLE_TOP_LAYER_MODALS 64
+#define STYLE_Z_INDEX_RESERVED 128
+#define STYLE_TOP_LAYER_Z_INDEX (INT_MAX - STYLE_Z_INDEX_RESERVED + 1)
+_Static_assert(STYLE_TOP_LAYER_MODALS + 2 < STYLE_Z_INDEX_RESERVED,
+               "the top layer fits above every author's z-index");
+/* An author's z-index. The few above it are kept as much lower, so that
+   2147483647 stays over 2147483646 and under the top layer. */
+#define STYLE_Z_INDEX_LIMIT (STYLE_TOP_LAYER_Z_INDEX - 1)
 
 ComputedStyle style_for_pseudo(const Stylesheet *sheet, lxb_dom_node_t *node,
                                PseudoElement pseudo,
@@ -3775,8 +3848,28 @@ bool style_transition_computed_untimed(
    This includes the sparse scroll-container and pointer properties as well
    as SVG presentation values. Callers must use a property collected by the
    stylesheet parser; unknown properties deterministically return false. */
+/* Drops the long resolved values taken since sheet->long_values was
+   `mark`. */
+void style_long_values_end(const Stylesheet *sheet,
+                           struct StyleLongValue *mark);
+/* An element's retained property or custom property of any length: in
+   `small`, of STYLE_CUSTOM_RESOLVED_CAPACITY bytes, or kept until
+   style_long_values_end. NULL when there is none. */
+char *style_retained_property_text(const Stylesheet *sheet,
+                                   lxb_dom_node_t *node, const char *name,
+                                   size_t name_length, char *small);
+char *style_custom_property_text(const Stylesheet *sheet,
+                                 lxb_dom_node_t *node, PseudoElement pseudo,
+                                 const char *name, size_t name_length,
+                                 char *small);
 bool style_retained_property_value(
     const Stylesheet *sheet, lxb_dom_node_t *node,
+    const char *name, size_t name_length, char *output, size_t output_size);
+/* The content size contain-intrinsic-size names in one axis, or 0. */
+int style_contain_intrinsic_length(const Stylesheet *sheet,
+                                   lxb_dom_node_t *node, bool block_axis);
+bool style_retained_pseudo_property_value(
+    const Stylesheet *sheet, lxb_dom_node_t *node, PseudoElement pseudo,
     const char *name, size_t name_length, char *output, size_t output_size);
 #define STYLE_RETAINED_BOX_VALUE_CAPACITY STYLE_RETAINED_VALUE_CAPACITY
 typedef struct {
@@ -3802,17 +3895,20 @@ bool style_retained_pair_values(
     const Stylesheet *sheet, lxb_dom_node_t *node,
     const char *shorthand, const char *first_longhand,
     const char *second_longhand, StyleRetainedPairValues *output);
-#define STYLE_RETAINED_PRESENTATION_COUNT 12u
+#define STYLE_RETAINED_PRESENTATION_COUNT 23u
+/* The names from this index on are not inherited. */
+#define STYLE_RETAINED_PRESENTATION_INHERITED 14u
 #define STYLE_RETAINED_PRESENTATION_VALUE_CAPACITY STYLE_RETAINED_VALUE_CAPACITY
 typedef struct {
-    uint16_t present_mask;
+    uint32_t present_mask;
     char values[STYLE_RETAINED_PRESENTATION_COUNT]
                [STYLE_RETAINED_PRESENTATION_VALUE_CAPACITY];
 } StyleRetainedPresentationValues;
 const char *style_retained_presentation_name(size_t index);
 /* Resolves the complete retained SVG paint subset in one bounded cascade
-   pass. The inline-SVG consumer uses this to avoid twelve selector and inline
-   declaration scans per element. */
+   pass. The inline-SVG consumer uses this to avoid a selector and inline
+   declaration scan per property. The result is too large for the stack of a
+   recursive caller. */
 bool style_retained_presentation_values(
     const Stylesheet *sheet, lxb_dom_node_t *node,
     StyleRetainedPresentationValues *output);
@@ -3932,9 +4028,12 @@ typedef struct {
 typedef struct {
     StyleQuerySelector items[STYLE_QUERY_SELECTOR_LIMIT];
     size_t count;
+    /* Where the first selector that did not fit starts. */
+    size_t rest;
 } StyleQuerySelectorList;
 /* False when the list has more selectors than the limit; the caller then
-   matches the text directly. `text` must outlive the list. */
+   prepares the text from `rest` on as another list, or matches it
+   directly. `text` must outlive the list. */
 bool style_query_selector_list_prepare(StyleQuerySelectorList *list,
                                        const char *text, size_t length);
 bool style_query_selector_list_matches(const StyleQuerySelectorList *list,
@@ -3961,6 +4060,10 @@ bool stylesheet_retarget_viewport(Stylesheet *sheet, int viewport_width,
 bool stylesheet_media_matches_viewport(int width, int height, double resolution,
                                        int device_width, int device_height,
                                        const char *query, size_t query_length);
+/* CSS.supports(name, value). */
+bool stylesheet_supports_declaration(Stylesheet *sheet, const char *name,
+                                     size_t name_length, const char *value,
+                                     size_t value_length);
 bool stylesheet_supports_matches(Stylesheet *sheet, const char *query,
                                  size_t query_length);
 /* Parses a standalone CSS color without stylesheet variable resolution.
@@ -4035,8 +4138,16 @@ void stylesheet_position_try_apply(const Stylesheet *sheet,
                                    lxb_dom_node_t *node,
                                    ComputedStyle *style);
 /* Translation percentages and bounded calc() lengths use the final border box. */
+/* The rest of a transform (StylePaintStack.turn), or NULL for none. */
+const float *style_transform_turn(const Stylesheet *sheet,
+                                  const ComputedStyle *style);
 void style_transform_resolve_translation(const Stylesheet *sheet,
     const ComputedStyle *style, int width, int height, int *x, int *y);
+/* The whole transform as "matrix(a, b, c, d, x, y)" for a box of that size;
+   returns what snprintf does. */
+int style_transform_matrix_text(const Stylesheet *sheet,
+                                const ComputedStyle *style, int width,
+                                int height, char *value, size_t capacity);
 /* Parses a CSS length into used pixels for sparse, non-cascade consumers.
    Percentages are returned as their numeric percentage and marked through
    percent; callers apply the property-specific reference basis. */

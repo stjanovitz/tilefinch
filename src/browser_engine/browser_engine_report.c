@@ -169,7 +169,7 @@ static size_t memory_report_realms(const BrowserEngine *engine,
     if (page->runtime != NULL && count < capacity)
         realms[count++] = page->runtime;
     for (size_t i = 0; i < page->frame_count && count < capacity; i++) {
-        const ScriptRuntime *runtime = page->frames[i].runtime;
+        const ScriptRuntime *runtime = page->frames[i]->runtime;
         bool repeated = runtime == NULL;
         for (size_t j = 0; !repeated && j < count; j++)
             repeated = realms[j] == runtime;
@@ -281,8 +281,8 @@ static void memory_report_dom(const BrowserEngine *engine, const char *phase,
     size_t frame_documents = 0, frame_bytes = 0;
     for (size_t i = 0; i < page->frame_count; i++) {
         DocumentMemorySplit frame;
-        if (page->frames[i].retired
-            || !document_memory_split(&page->frames[i].document, &frame))
+        if (page->frames[i]->retired
+            || !document_memory_split(&page->frames[i]->document, &frame))
             continue;
         frame_documents++;
         frame_bytes += memory_report_document_bytes(&frame);
@@ -442,8 +442,8 @@ static void memory_report_resource_and_session(const BrowserEngine *engine,
     size_t image_bodies[BUDGET_CATEGORY_COUNT] = {0};
     memory_report_image_table(&page->images, &images, image_bodies);
     for (size_t i = 0; i < page->frame_count; i++)
-        if (!page->frames[i].retired)
-            memory_report_image_table(&page->frames[i].images, &images,
+        if (!page->frames[i]->retired)
+            memory_report_image_table(&page->frames[i]->images, &images,
                                       image_bodies);
 
     /* Decoded images the tile caches keep (charged resource). */
@@ -681,7 +681,7 @@ static void memory_report_frames(const BrowserEngine *engine,
                              page->loaded, page->runtime, false,
                              &page->document);
     for (size_t i = 0; i < page->frame_count; i++) {
-        const NavigationFrame *frame = &page->frames[i];
+        const NavigationFrame *frame = page->frames[i];
         if (frame->retired) continue;
         live++;
         char index[24];

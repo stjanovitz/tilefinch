@@ -13,7 +13,11 @@ globalThis.__tilefinchInstallFrames = (support) => {
      and throws with stays the realm's own when a page replaces the
      global. */
   const { String, Number, Map, Set, Error, TypeError, RangeError, Element,
-    HTMLIFrameElement, URL, TextDecoder, queueMicrotask } = globalThis;
+    HTMLIFrameElement, URL, TextDecoder, queueMicrotask, WeakMap, Document,
+    XMLDocument } = globalThis;
+  let DOMException;
+  __tilefinchRealmGlobal.__tilefinchTrustedEventShare.bindDOMException(
+    (value) => { DOMException = value; });
   const trustedEvent =
       __tilefinchRealmGlobal.__tilefinchTrustedEventShare.trustedEvent,
     newEvent =
@@ -24,6 +28,7 @@ globalThis.__tilefinchInstallFrames = (support) => {
     reflectPrototype = Reflect.getPrototypeOf,
     reflectSetPrototype = Reflect.setPrototypeOf,
     FrameTypeError = TypeError;
+  const documentOrigin = support.domShared.documentOrigin;
   const {
     wrap,
     encodeFrameMessage,
@@ -127,11 +132,7 @@ globalThis.__tilefinchInstallFrames = (support) => {
          (frame_realm_inherit_page_global). */
       scope.document = frameDocument ||
         globalThis.__tilefinchCreateFrameDocument(false);
-      scope.location = frameLocation || {
-        href: "about:blank",
-        protocol: "about:",
-        origin: location.origin,
-      };
+      scope.location = frameLocation || frameParts().locationOf(handle, "about:blank");
       globalThis.__tilefinchBindFrameDocument(
         scope.document, scope.location, proxy);
       scope.crypto = state.crypto = globalThis.__tilefinchCreateWorkerCrypto();
@@ -145,13 +146,14 @@ globalThis.__tilefinchInstallFrames = (support) => {
       scope.parent = globalThis;
       scope.top = globalThis;
       Object.defineProperty(scope, "opener", {
-        configurable: false,
+        configurable: true,
         enumerable: true,
-        writable: false,
+        writable: true,
         value: null,
       });
       scope.frames = proxy;
       scope.length = 0;
+      frameParts().bindViewport(scope, handle);
       /* The browsing context name: the container's name attribute until
          the child assigns its own. */
       Object.defineProperty(scope, "name", {
@@ -184,7 +186,7 @@ globalThis.__tilefinchInstallFrames = (support) => {
       scope.postMessage = { postMessage(data, targetOrigin = "/") {
         const normalizedTarget = normalizePostMessageTarget(
           targetOrigin,
-          location.origin,
+          documentOrigin(),
           arguments.length,
         );
         const current = wrap(handle);
@@ -209,6 +211,223 @@ globalThis.__tilefinchInstallFrames = (support) => {
       globalThis.__tilefinchBindFrameDocument(
         documentValue, locationValue, proxy);
     };
+  /* A frame whose content the page makes itself (srcdoc, a blob:, written
+     or inserted markup) is loaded by the page's owner, which lays it out,
+     draws it and runs its scripts in a realm of its own; this realm keeps a
+     copy of the document for contentDocument. Without an owner (a realm on
+     its own) the copy is all there is and its load event is sent here. */
+  const { __tilefinchNavigateFrame: nativeNavigateFrame } = globalThis,
+    FRAME_BLANK = 0, FRAME_ATTRIBUTES = 1, FRAME_DOCUMENT = 2,
+    FRAME_GET = 3, FRAME_POST = 5, FRAME_SELF = -1,
+    navigateFrame = (handle, kind, url = "", body, type = "", mute = false, again = false) =>
+      nativeNavigateFrame(handle, kind, url, body, type, mute, again) === true,
+    HTML_TYPE = "text/html;charset=utf-8",
+    frameDocuments = new WeakMap(),
+    fireLoad = (element, state) => {
+      const generation = ++state.loadGeneration;
+      queueMicrotask(() => {
+        if (element.isConnected && state.loadGeneration === generation)
+          browserDispatch(element, trustedEvent(newEvent("load")));
+      });
+    },
+    keepFrameDocument = (doc, state, handle) => {
+      frameDocuments.set(doc, { state, handle });
+      state.scripted = false;
+      state.writing = null;
+      domShared.frameMutation ||= frameParts().mutation;
+    },
+    /* The frame whose current document `doc` is, if the page may reach it. */
+    frameOf = (doc) => {
+      const entry = doc === document ? undefined : frameDocuments.get(doc);
+      return entry && entry.state.sameOrigin && entry.state.scope?.document === doc
+        ? entry : undefined;
+    };
+  /* The half only a page with frames uses is the lazy frame-content.js. */
+  const ensureFrameContent = globalThis.__tilefinchEnsureFrameContentBootstrap;
+  let frameContent = null;
+  const frameParts = () => {
+    if (frameContent) return frameContent;
+    ensureFrameContent();
+    const create = globalThis.__tilefinchCreateFrameContent;
+    delete globalThis.__tilefinchCreateFrameContent;
+    return frameContent = create({
+      Proxy, Math, URL, RangeError, DOMException, Symbol,
+      queueMicrotask, parseFloat, wrap, location, frameOf, fireLoad, goFrame,
+      domShared, mayGrow: __tilefinchMayGrow, global: globalThis,
+      reload: (element) => loadLocalFrame(element, true, false),
+      send: (handle, url, markup, mute) => navigateFrame(
+        handle, FRAME_DOCUMENT, url, markup, HTML_TYPE, mute),
+    });
+  };
+  {
+    /* While the parser runs a script of this document, write() feeds the
+       parser at its insertion point (written scripts run, in HTML's order);
+       the native reports false when there is no insertion point. Without
+       one, as in Chromium: an external script's write (an async, deferred
+       or inserted src script; ad loaders) is ignored, and any other write
+       (timer, event, callback) once the document is parsed first opens it,
+       which replaces the page (see open()). A document already opened takes
+       every write until close(). While the main document is still parsing,
+       such a write is added at the end of the body instead: Chromium would
+       abort the parse and blank the page. */
+    const writtenMarkup = globalThis.__tilefinchSetInnerHTML,
+      parserWrite = globalThis.__tilefinchParserWrite;
+    delete globalThis.__tilefinchParserWrite;
+    const documentWriteStates = new WeakMap(),
+      stateFor = (receiver) => {
+        if (!(receiver instanceof Document))
+          throw new TypeError("Illegal invocation");
+        let state = documentWriteStates.get(receiver);
+        if (!state) {
+          state = {
+            buffer: "", pending: false, opened: false, fresh: false,
+          };
+          documentWriteStates.set(receiver, state);
+        }
+        return state;
+      },
+      flush = (receiver, state) => {
+        state.pending = false;
+        if (!state.buffer) return;
+        const source = state.buffer;
+        state.buffer = "";
+        const target = receiver.body || receiver.documentElement;
+        if (!target) return;
+        /* The body element is kept, and takes the written one's attributes. */
+        const tag = state.fresh && /<body\s[^>]*>/i.exec(source);
+        state.fresh = false;
+        if (tag) {
+          const given = domShared.parseHTMLString(tag[0]).body.attributes;
+          for (let at = 0; at < given.length; at++)
+            receiver.body?.setAttribute(given[at].name, given[at].value);
+        }
+        const container = receiver.createDocumentFragment();
+        /* The main document's scripts run as they are inserted, still the
+           parser's to its policy: 'strict-dynamic' does not trust them. */
+        if (receiver === document)
+          writtenMarkup(container.__handle, source, "body", true);
+        else {
+          const holder = receiver.createElement("div");
+          holder.innerHTML = source;
+          while (holder.firstChild) container.appendChild(holder.firstChild);
+        }
+        target.appendChild(container);
+      },
+      reopen = (receiver, state) => {
+        if (receiver === document && receiver.readyState === "loading") return;
+        state.buffer = "";
+        state.opened = true;
+        state.fresh = true;
+        receiver.body?.replaceChildren();
+      };
+    Object.defineProperties(Document.prototype, {
+      write: {
+        configurable: true,
+        writable: true,
+        value: function write(...parts) {
+          const state = stateFor(this),
+            addition = parts.map(String).join("");
+          const frame = frameOf(this);
+          if (frame) return frameParts().write(this, frame, addition);
+          const written = this === document && parserWrite(addition);
+          if (written === true) return domShared.adoptDeclaredShadows();
+          if (!state.opened) {
+            if (written === 0) return;
+            reopen(this, state);
+          }
+          if (state.buffer.length + addition.length > 256 * 1024)
+            throw new RangeError("document.write buffer exceeds bounded size");
+          state.buffer += addition;
+          if (!state.pending) {
+            state.pending = true;
+            queueMicrotask(() => flush(this, state));
+          }
+        },
+      },
+      writeln: {
+        configurable: true,
+        writable: true,
+        value: function writeln(...parts) {
+          this.write(...parts, "\n");
+        },
+      },
+      close: {
+        configurable: true,
+        writable: true,
+        value: function close() {
+          const state = stateFor(this);
+          const frame = frameOf(this);
+          if (frame) return frameParts().close(this, frame);
+          if (state.pending) flush(this, state);
+          state.opened = false;
+        },
+      },
+      /* Outside a parser-run script (no insertion point) Tilefinch's
+         write() appends markup to the body rather than opening a new
+         parser, so open() is shaped to match: the three-argument form is
+         window.open; while the main document is still being parsed HTML
+         ignores open() (its active-parser case) and so does this; an XML
+         document throws; otherwise the reopened document starts empty:
+         queued writes are dropped and the body's children removed, so the
+         write()/close() that follow replace the page as they would in a
+         browser. The head (and its styles) and listeners are kept. A
+         frame's document is written as a whole and handed to the frame. */
+      open: {
+        configurable: true,
+        writable: true,
+        value: function open(...args) {
+          if (args.length >= 3)
+            return globalThis.open(args[0], args[1], args[2]);
+          const state = stateFor(this);
+          if (this instanceof XMLDocument ||
+              (this.contentType && this.contentType !== "text/html"))
+            throw new DOMException(
+              "open() is not supported on XML documents",
+              "InvalidStateError",
+            );
+          const frame = frameOf(this);
+          if (frame) frameParts().open(this, frame);
+          else reopen(this, state);
+          return this;
+        },
+      },
+    });
+  }
+  const goFrame = (element, url, kind = FRAME_GET, body = undefined, type = "",
+    again = false) => {
+      const handle = Number(element.__handle), state = frameWindows.get(handle);
+      if (/^(?:blob:|about:blank$)/i.test(url)) {
+        if (kind !== FRAME_POST) loadLocalFrame(element, true, false, url);
+        return;
+      }
+      if (!navigateFrame(handle, kind, url, body, type, false, again)) {
+        if (kind !== FRAME_POST) element.src = url;
+        return;
+      }
+      if (!state) return;
+      state.sent = true;
+      state.localSource = state.localSrcdoc = null;
+      state.loadGeneration++;
+    },
+    inFrame = domShared.inFrame = () => globalThis.parent !== globalThis;
+  /* The element whose frame a link's or form's target names. */
+  domShared.targetFrame = (name) => {
+    if (!name || name[0] === "_") return null;
+    const frames = document.querySelectorAll("iframe,frame");
+    for (let at = 0; at < frames.length; at++)
+      if (frames[at].getAttribute("name") === name) return frames[at];
+    return null;
+  };
+  /* Follows a link or form into the frame its target names, or a frame's
+     own form in place. False leaves it to the caller. */
+  domShared.navigateTarget = (name, url, kind, body, type) => {
+    const element = domShared.targetFrame(name);
+    if (element) goFrame(element, url, kind, body, type);
+    else if (kind === undefined || !inFrame() ||
+        !/^(?:_self)?$/i.test(name || "")) return false;
+    else navigateFrame(FRAME_SELF, kind, url, body, type);
+    return true;
+  };
   /* Ordinary reparenting disconnects and reconnects in one native move.
      The post-mutation connected bit alone cannot distinguish it from a
      state-preserving moveBefore. */
@@ -239,11 +458,18 @@ globalThis.__tilefinchInstallFrames = (support) => {
         initialAboutBlank: true,
         targetName: null,
         loadGeneration: 0,
+        scripted: false,
+        writing: null,
+        changed: false,
+        syncing: false,
+        pause: 0,
         localSource: null,
         localSrcdoc: null,
         localSandboxScripts: false,
         localSandboxSameOrigin: false,
+        sent: false,
         proxy: null,
+        foreign: null,
         scope: null,
         crypto: null,
       };
@@ -254,6 +480,7 @@ globalThis.__tilefinchInstallFrames = (support) => {
           if (state.sameOrigin) return key in state.scope;
           return (
             key === "closed" ||
+            key === "location" ||
             key === "window" ||
             key === "self" ||
             key === "frames" ||
@@ -273,12 +500,19 @@ globalThis.__tilefinchInstallFrames = (support) => {
               ? current
               : null;
           }
+          if ((key === "document" || key === "location") && !state.managed &&
+              state.initialAboutBlank && state.localSource === null &&
+              !loadingFrame && frameWindows.get(handle) === state) {
+            const current = wrap(handle);
+            if (current?.isConnected) loadLocalFrame(current, false, true);
+          }
           if (key === "document" || key === "location")
             return state.sameOrigin
               ? key in state.scope
                 ? state.scope[key]
                 : globalThis[key]
-              : undefined;
+              : key === "location"
+              ? (state.foreign ??= frameParts().foreignLocation(handle)) : undefined;
           if (key === "eval")
             /* The sandboxed-scripts flag suppresses scripts owned by the
                child document; it does not hide Window.eval from a
@@ -313,6 +547,10 @@ globalThis.__tilefinchInstallFrames = (support) => {
           return state.sameOrigin ? globalThis[key] : undefined;
         },
         set(target, key, value) {
+          if (key === "location") {
+            frameParts().sendFrame(handle, value);
+            return true;
+          }
           if (!state.sameOrigin) return false;
           // The document adapter installs these host bindings without running
           // child script. Neither collides with a deferred ECMAScript global.
@@ -365,6 +603,7 @@ globalThis.__tilefinchInstallFrames = (support) => {
       });
       state.proxy = proxy;
       initializeFrameRealm(state, handle, proxy);
+      keepFrameDocument(state.scope.document, state, handle);
       /* The frame element's slot outlives its wrapper while this names it. */
       __tilefinchKeepNodeHandle(handle);
       frameWindows.set(handle, state);
@@ -378,26 +617,44 @@ globalThis.__tilefinchInstallFrames = (support) => {
     } else if (!state.managed) state.active = !!element?.isConnected;
     return state.proxy;
   };
-  globalThis.__tilefinchLoadLocalFrame = (element, explicitNavigation = false) => {
+  /* `reading`: contentDocument was asked for, which loads nothing. */
+  globalThis.__tilefinchLoadLocalFrame = (
+    element, explicitNavigation = false, reading = false,
+  ) => {
     if (element instanceof HTMLIFrameElement)
-      loadLocalFrame(element, explicitNavigation);
+      loadLocalFrame(element, explicitNavigation, reading);
   };
-  const loadLocalFrame = (element, explicitNavigation) => {
+  /* `to`: an address the frame is sent to instead of its attributes'. */
+  let loadingFrame = false; // Making a window reads its document.
+  const loadLocalFrame = (element, explicitNavigation, reading, to) => {
+    const outer = loadingFrame;
+    loadingFrame = true;
+    try {
+      loadFrameContent(element, explicitNavigation, reading, to);
+    } finally { loadingFrame = outer; }
+  };
+  const loadFrameContent = (element, explicitNavigation, reading, to) => {
     if (!element.isConnected) return;
-    const srcdoc = element.getAttribute("srcdoc"),
-      fallbackSource = String(element.src || ""),
+    const srcdoc = to === undefined ? element.getAttribute("srcdoc") : null,
+      fallbackSource = to ?? (String.prototype.trim.call(
+        element.getAttribute("src") || "") ? String(element.src || "") : ""),
       source = srcdoc === null ? fallbackSource : "",
-      blob = blobForURL(source),
+      blob = blobForURL(source), blobAddress = source.startsWith("blob:"),
       local =
         srcdoc !== null ||
         source === "" ||
         source === "about:blank" ||
-        source.startsWith("blob:");
+        blobAddress;
     const proxy = globalThis.__tilefinchFrameWindow(element.__handle),
       state = frameWindows.get(Number(element.__handle));
-    if (!local || (source.startsWith("blob:") && !blob)) {
-      /* A queued initial about:blank load must not win a race with a
-         synchronous navigation assigned before its microtask runs. */
+    /* What a frame was sent to is no longer what its attributes say. */
+    if (state.sent && !explicitNavigation) return;
+    state.sent = to !== undefined;
+    if (!local || (blobAddress && !blob)) {
+      /* A queued load of the blank document, or of the page's own markup,
+         must not win over the address assigned after it. */
+      if (state.localSource !== null && to === undefined && !blobAddress)
+        navigateFrame(element.__handle, FRAME_ATTRIBUTES);
       state.localSource = null;
       state.localSrcdoc = null;
       state.loadGeneration++;
@@ -412,33 +669,31 @@ globalThis.__tilefinchInstallFrames = (support) => {
       state.localSandboxSameOrigin === sandboxPolicy.sameOrigin
     )
       return;
+    state.managed = false;
+    state.active = true;
     state.localSource = source;
     state.localSrcdoc = normalizedSrcdoc;
     state.localSandboxScripts = sandboxPolicy.scripts;
     state.localSandboxSameOrigin = sandboxPolicy.sameOrigin;
     state.opaqueOrigin = sandboxPolicy.present && !sandboxPolicy.sameOrigin;
     state.sameOrigin = !state.opaqueOrigin;
-    const text =
-        normalizedSrcdoc !== null ? normalizedSrcdoc
+    /* A srcdoc document is never in quirks mode; native loads it so too. */
+    const text = normalizedSrcdoc
+        ? "<!doctype html>" + normalizedSrcdoc
         : blob ? new TextDecoder().decode(blobBytes(blob)) : "",
-      standards = /^\s*<!doctype\s+html(?:\s|>)/i.test(text),
       frameDocument = text
         ? domShared.parseHTMLString(text)
-        : globalThis.__tilefinchCreateFrameDocument(standards),
-      generation = ++state.loadGeneration;
+        : globalThis.__tilefinchCreateFrameDocument(srcdoc !== null),
+      handle = Number(element.__handle);
     const frameHref =
         srcdoc !== null ? "about:srcdoc" : source || "about:blank",
-      protocolMatch = frameHref.match(/^([A-Za-z][A-Za-z0-9+.-]*:)/);
-    const frameLocation = {
-      href: frameHref,
-      protocol: protocolMatch ? protocolMatch[1].toLowerCase() : "",
-      origin: state.opaqueOrigin ? "null" : location.origin,
-    };
+      frameLocation = frameParts().locationOf(handle, frameHref);
     if (state.initialAboutBlank && state.sameOrigin)
       adoptInitialFrameDocument(state, proxy, frameDocument, frameLocation);
     else
-      replaceFrameRealm(state, Number(element.__handle), proxy,
-        frameDocument, frameLocation);
+      replaceFrameRealm(state, handle, proxy, frameDocument, frameLocation);
+    keepFrameDocument(frameDocument, state, handle);
+    state.scripted = frameParts().runsScript(text);
     /* Connecting an iframe without a src merely materializes its initial
      * about:blank Document; it does not consume the first navigation which
      * is required to retain the initial Window global. */
@@ -447,10 +702,19 @@ globalThis.__tilefinchInstallFrames = (support) => {
       (source === "" || source === "about:blank");
     if (!initialMaterialization)
       state.initialAboutBlank = false;
-    queueMicrotask(() => {
-      if (element.isConnected && state.loadGeneration === generation)
-        browserDispatch(element, trustedEvent(newEvent("load")));
-    });
+    /* What the page only reads is loading, or loaded, already, but for a
+       blob:, which only this realm can hand over. A pending load event of
+       its own stays pending. */
+    if (reading && !blob && nativeNavigateFrame(0, FRAME_BLANK) !== null) return;
+    if (blob
+      ? navigateFrame(handle, FRAME_DOCUMENT, source, text,
+          (String(blob.type) || "text/plain") + ";charset=utf-8")
+      : text && navigateFrame(handle, FRAME_ATTRIBUTES)) {
+      state.loadGeneration++;
+      return;
+    }
+    navigateFrame(handle, FRAME_BLANK);
+    fireLoad(element, state);
   };
   globalThis.__tilefinchSetFrameWindowState = (
     handle,
@@ -480,19 +744,8 @@ globalThis.__tilefinchInstallFrames = (support) => {
     }
     if (state.active && documentCommitted && committedURL !== null) {
       try {
-        const parsed = new URL(String(committedURL), location.href);
-        const frameLocation = {
-          href: parsed.href,
-          protocol: parsed.protocol,
-          origin: state.opaqueOrigin ? "null" : parsed.origin,
-          host: parsed.host,
-          hostname: parsed.hostname,
-          port: parsed.port,
-          pathname: parsed.pathname,
-          search: parsed.search,
-          hash: parsed.hash,
-        };
         if (state.sameOrigin) {
+          const frameLocation = frameParts().locationOf(handle, String(committedURL));
           const frameDocument =
             globalThis.__tilefinchCreateFrameDocument(true);
           if (state.initialAboutBlank)
@@ -504,6 +757,15 @@ globalThis.__tilefinchInstallFrames = (support) => {
         } else stopFrameCrypto(state, true);
         state.initialAboutBlank = false;
       } catch (_) {}
+    } else if (committedURL !== null && state.sameOrigin &&
+        !state.initialAboutBlank && state.scope.document) {
+      /* Another fragment of the document that is there. */
+      const past = (url) => url.replace(/#.*/s, "");
+      committedURL = String(committedURL);
+      if (committedURL.includes("#") &&
+          past(committedURL) === past(String(state.scope.location)))
+        adoptInitialFrameDocument(state, proxy, state.scope.document,
+          frameParts().locationOf(handle, committedURL));
     }
     return proxy;
   };
@@ -552,7 +814,7 @@ globalThis.__tilefinchInstallFrames = (support) => {
     return receiveMessage(read, origin, sourceHandle);
   };
   const { postMessage } = { postMessage(data, targetOrigin = "/") {
-    const senderOrigin = location.origin,
+    const senderOrigin = documentOrigin(),
       normalizedTarget = normalizePostMessageTarget(
       targetOrigin,
       senderOrigin,
@@ -581,7 +843,7 @@ globalThis.__tilefinchInstallFrames = (support) => {
       () =>
         __tilefinchReceiveMessage(
           encoded,
-          location.origin,
+          senderOrigin,
           -1,
         ),
       0,
@@ -724,6 +986,125 @@ globalThis.__tilefinchInstallFrames = (support) => {
       });
     },
   }, "length"));
+  domShared.scrollIntoView = (target, options) => {
+    const dictionary = options && typeof options === "object" ? options : {},
+      behavior = dictionary.behavior || "auto",
+      block =
+        options === false ? "end" : dictionary.block || "start",
+      inline = dictionary.inline || "nearest",
+      targetStyle = getComputedStyle(target),
+      targetFont = parseFloat(targetStyle.fontSize) || 16,
+      length = (style, name, font, reference) =>
+        domShared.cssLengthPixels(style.getPropertyValue(name), font, reference) || 0,
+      marginTop = length(targetStyle, "scroll-margin-top", targetFont),
+      marginBottom = length(targetStyle, "scroll-margin-bottom", targetFont),
+      marginLeft = length(targetStyle, "scroll-margin-left", targetFont),
+      marginRight = length(targetStyle, "scroll-margin-right", targetFont);
+    /* Both edges outside means the scrollport is already within a
+       large target. With just one outside edge the target size selects
+       which edge to align. */
+    const nearest = (current, start, end) => {
+      const before = start < current, after = end > current;
+      if (before === after) return current;
+      const large = end > start;
+      return before !== large ? start : end;
+    };
+    /* Nothing outside a box fixed to the screen moves it. */
+    let fixed = targetStyle.position === "fixed";
+    const container = (node) => node.parentElement || node.getRootNode().host;
+    for (const at of fixed ? [] : domShared.boundedAncestorPath(
+      container(target), container)) {
+      if (at === document.scrollingElement) continue;
+      const style = getComputedStyle(at);
+      if (fixed) break;
+      fixed = style.position === "fixed";
+      const scrollsX = ["auto", "scroll", "hidden"].includes(
+          style.overflowX,
+        ),
+        scrollsY = ["auto", "scroll", "hidden"].includes(style.overflowY);
+      if (!scrollsX && !scrollsY)
+        continue;
+      const targetRect = target.getBoundingClientRect(),
+        containerRect = at.getBoundingClientRect(),
+        containerFont = parseFloat(style.fontSize) || 16,
+        paddingTop = length(style, "scroll-padding-top", containerFont,
+                            containerRect.height),
+        paddingBottom = length(style, "scroll-padding-bottom",
+                               containerFont, containerRect.height),
+        paddingLeft = length(style, "scroll-padding-left", containerFont,
+                             containerRect.width),
+        paddingRight = length(style, "scroll-padding-right", containerFont,
+                              containerRect.width),
+        start =
+          at.scrollTop +
+          targetRect.top -
+          containerRect.top -
+          paddingTop -
+          marginTop,
+        end =
+          at.scrollTop +
+          targetRect.bottom -
+          containerRect.bottom +
+          paddingBottom +
+          marginBottom,
+        startX =
+          at.scrollLeft +
+          targetRect.left -
+          containerRect.left -
+          paddingLeft -
+          marginLeft,
+        endX =
+          at.scrollLeft +
+          targetRect.right -
+          containerRect.right +
+          paddingRight +
+          marginRight;
+      let top = at.scrollTop,
+        left = at.scrollLeft;
+      if (block === "end") top = end;
+      else if (block === "center") top = (start + end) / 2;
+      else if (block === "start") top = start;
+      else if (block === "nearest")
+        top = nearest(at.scrollTop, start, end);
+      if (inline === "end") left = endX;
+      else if (inline === "center") left = (startX + endX) / 2;
+      else if (inline === "start") left = startX;
+      else if (inline === "nearest")
+        left = nearest(at.scrollLeft, startX, endX);
+      at.scrollTo({
+        left: scrollsX ? left : at.scrollLeft,
+        top: scrollsY ? top : at.scrollTop,
+        behavior,
+      });
+    }
+    const root = document.scrollingElement;
+    if (!fixed && root && typeof __tilefinchRealmGlobal.scrollTo === "function") {
+      const rootStyle = getComputedStyle(root),
+        rect = target.getBoundingClientRect(),
+        rootFont = parseFloat(rootStyle.fontSize) || 16,
+        paddingTop = length(rootStyle, "scroll-padding-top", rootFont,
+                            Number(__tilefinchRealmGlobal.innerHeight) || 0),
+        paddingBottom = length(rootStyle, "scroll-padding-bottom", rootFont,
+                               Number(__tilefinchRealmGlobal.innerHeight) || 0),
+        viewportHeight =
+          Number(__tilefinchRealmGlobal.innerHeight) ||
+          Number(__tilefinchRealmGlobal.visualViewport?.height) ||
+          0,
+        start = __tilefinchRealmGlobal.scrollY + rect.top - paddingTop - marginTop,
+        end =
+          __tilefinchRealmGlobal.scrollY +
+          rect.bottom -
+          viewportHeight +
+          paddingBottom +
+          marginBottom;
+      let top = start;
+      if (block === "end") top = end;
+      else if (block === "center") top = (start + end) / 2;
+      else if (block === "nearest")
+        top = nearest(__tilefinchRealmGlobal.scrollY, start, end);
+      __tilefinchRealmGlobal.scrollTo({ top, behavior });
+    }
+  };
   syncChildNavigables();
   return Object.freeze({
     frameWindowCount: () => frameWindows.size,

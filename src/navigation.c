@@ -25,6 +25,38 @@ void navigation_note_layout_failure(
 #include "navigation/navigation_probes.h"
 #include "navigation/page_lifecycle.inc"
 #include "navigation/configuration.inc"
+#include "navigation/diagnostics.inc"
+
+uint64_t navigation_begin(NavigationSession *session)
+{
+    if (session == NULL) return 0;
+    session->committed_scroll_reflection_pending = false;
+    navigation_refresh_supersede(session);
+    navigation_keep_history_states(session);
+    session->visit = session->next_visit;
+    session->next_visit = SCRIPT_VISIT_NAVIGATE;
+    session->generation++;
+    if (session->generation == 0) session->generation++;
+    navigation_hand_history_replace(session);
+    session->cancelled = false;
+    session->navigation_started_us = navigation_now_us();
+    navigation_reset_attempt_diagnostics(session);
+    /* Direct navigation_commit_html callers do not pass through the
+       asynchronous load-state metric reset. A prior provisional paint must
+       never suppress the next navigation's preview/image continuation. */
+    session->performance.partial_paints = 0;
+    session->loads_started++;
+    tilefinch_work_begin_document(session);
+    return session->generation;
+}
+
+void navigation_cancel(NavigationSession *session, uint64_t generation)
+{
+    if (session == NULL || generation == 0
+        || !navigation_attempt_current(session, generation)) return;
+    session->cancelled = true;
+    session->loads_cancelled++;
+}
 
 /* A queued target belongs to this page. Validate its weak identity before
    consulting the DOM, both during relayout and on every async resume. */

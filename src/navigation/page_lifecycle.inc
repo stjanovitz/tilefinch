@@ -13,7 +13,7 @@ NavigationFrame *navigation_frame_parent(
         || frame->parent_frame_slot_plus_one == 0) return NULL;
     size_t slot = frame->parent_frame_slot_plus_one - 1u;
     if (slot >= session->page.frame_count) return NULL;
-    NavigationFrame *parent = &session->page.frames[slot];
+    NavigationFrame *parent = session->page.frames[slot];
     return parent->retired ? NULL : parent;
 }
 
@@ -539,10 +539,24 @@ bool navigation_install_usable_stylesheet_fallback(
    to fail. Inline style attributes remain available through ordinary style
    resolution; document rules are skipped so the DOM can still become a
    readable, navigable static page inside the PSP ceiling. */
-bool navigation_install_minimal_stylesheet_fallback(
-    NavigationSession *session)
+/* A synchronous build owns a layout, a resumable one a job (possibly
+   not yet allocated). Only genuine pressure permits sacrificing author
+   styles. The caller retries once and keeps the original failure phase. */
+bool navigation_recover_initial_layout(NavigationSession *session,
+    NavigationLayoutAttempt attempt, LayoutBuildJob **job)
 {
-    if (session == NULL) return false;
+    if (session->budget->failure_count <= attempt.failures
+        || session->budget->injected_failure_count != attempt.injected
+        || session->cancelled || (!job && session->layout_build_cancelled))
+        return false;
+    if (job) {
+        if (*job) layout_build_job_destroy(*job);
+        *job = NULL;
+    } else {
+        layout_destroy(&session->page.layout);
+    }
+    layout_reuse_cache_destroy(session->page.layout_reuse);
+    session->page.layout_reuse = NULL;
 #ifdef TILEFINCH_TEST_FAULTS
     if (tilefinch_test_faults()->refuse_next_minimal_stylesheet) {
         tilefinch_test_faults()->refuse_next_minimal_stylesheet = false;
@@ -735,6 +749,9 @@ bool navigation_build_layout(NavigationSession *session,
     return built;
 }
 
+static const FontFace *navigation_script_font(const void *opaque,
+                                              uint32_t number);
+
 bool navigation_load_web_fonts(NavigationSession *session,
                                       const char *document_url)
 {
@@ -746,9 +763,21 @@ bool navigation_load_web_fonts(NavigationSession *session,
            sizeof(session->page.external_fonts));
     if (!session->web_fonts_enabled || session->web_font_mode == WEB_FONTS_OFF
         || session->page.web_font_pressure_fallback) return true;
-    return fonts_external_loader_begin(
-        &session->page.external_font_loader, &session->page.stylesheet,
-        session->font_timeout_ms, &session->page.external_fonts);
+    ExternalFontLoader *loader = &session->page.external_font_loader;
+    if (!fonts_external_loader_begin(loader, &session->page.stylesheet,
+                                     session->font_timeout_ms,
+                                     &session->page.external_fonts))
+        return false;
+    loader->script_face = navigation_script_font;
+    loader->script_faces = session;
+    /* A layout now has them. Text that could not need one before, since only
+       its weight is new, is laid out again with the other publications. */
+    if (fonts_external_loader_take_script_faces(
+            loader, &session->page.stylesheet, session->budget,
+            session->maximum_font_face_backend_bytes,
+            &session->page.external_fonts))
+        session->page.web_font_publication_pending = true;
+    return true;
 }
 
 ScriptNavigationTiming navigation_timing_from_fetch(
@@ -824,13 +853,55 @@ size_t navigation_script_heap_limit(const NavigationSession *session,
         ? NAVIGATION_MANAGED_CHALLENGE_JS_HEAP_BYTES : limit;
 }
 
-bool navigation_canvas_author_fonts_allowed(const void *opaque)
+bool navigation_author_fonts(void *opaque, ScriptAuthorFonts *fonts)
+{
+    NavigationSession *session = opaque;
+    const NavigationPage *page = &session->page;
+    bool allowed = session->web_fonts_enabled && session->web_font_mode != WEB_FONTS_OFF
+        && (session->web_font_mode != WEB_FONTS_SMART
+            || (!page->web_font_pressure_fallback
+                && budget_remaining(session->budget) >= navigation_web_font_reserve(session)));
+    if (fonts == NULL || !allowed || !fonts->main_document) return allowed;
+    if (fonts->asked && page->loaded) navigation_update_font_usage(session);
+    fonts->known = true;
+    fonts->used = page->external_font_loader.required_faces;
+    fonts->pending = !page->loaded || page->web_font_publication_pending
+        || fonts_external_loader_pending(&page->external_font_loader);
+    return true;
+}
+
+static const FontFace *navigation_script_font(const void *opaque,
+                                              uint32_t number)
 {
     const NavigationSession *session = opaque;
-    return session->web_fonts_enabled && session->web_font_mode != WEB_FONTS_OFF
-        && (session->web_font_mode != WEB_FONTS_SMART
-            || (!session->page.web_font_pressure_fallback
-                && budget_remaining(session->budget) >= navigation_web_font_reserve(session)));
+    return script_runtime_author_font(session->page.runtime, number);
+}
+
+/* A revisited entry's document gets back the state its last realm left, but
+   only at the address that realm had. */
+static void navigation_seed_history(NavigationSession *session,
+                                    ScriptRuntime *runtime, const char *url)
+{
+    const NavigationEntry *entry = navigation_current(session);
+    ScriptVisitKind visit = (ScriptVisitKind) session->visit;
+    size_t length = session->history_count;
+    /* The entry's own address, not a redirect's or an error page's. */
+    bool same = visit != SCRIPT_VISIT_NAVIGATE && entry != NULL
+        && entry->history_document_id != 0 && url != NULL
+        && strcmp(navigation_entry_effective_url(entry), url) == 0;
+    if (entry == NULL) length = 1;
+    else if (visit == SCRIPT_VISIT_NAVIGATE
+             && session->history_replace_generation != session->generation) {
+        /* The entry this navigation adds takes the place of those ahead. */
+        length = session->history_index + 2;
+        if (length > session->history_capacity)
+            length = session->history_capacity;
+    }
+    script_runtime_seed_history(runtime, visit, (unsigned) length,
+                                same ? entry->script_history_position : 0,
+                                same ? entry->script_state : NULL);
+    if (same)
+        script_runtime_bind_history(runtime, NULL, navigation_restored_target, session);
 }
 
 ScriptRuntime *navigation_create_runtime(
@@ -841,7 +912,7 @@ ScriptRuntime *navigation_create_runtime(
     const ViewportContext *viewport, ScriptDocumentScope document_scope,
     FetchSchedulerDomain *fetch_domain,
     const Stylesheet *stylesheet, ImageResources *canvas_images,
-    const FontSet *fonts,
+    const FontSet *fonts, const char *location_href,
     ScriptResult *result)
 {
     if (session == NULL) return NULL;
@@ -867,8 +938,13 @@ ScriptRuntime *navigation_create_runtime(
     ScriptRuntimeOptions options = {
         .session = session->browser_session,
         .fonts = fonts,
-        .canvas_author_fonts_allowed = navigation_canvas_author_fonts_allowed,
-        .canvas_author_fonts_opaque = session,
+        .author_fonts = navigation_author_fonts,
+        .author_fonts_opaque = session,
+        /* A realm made with the page's sheet runs scripts at once, and what
+           they free may be a source of that sheet. */
+        .node_retirement = stylesheet == &session->page.stylesheet
+            ? navigation_retire_subtree : NULL,
+        .node_retirement_opaque = session,
         .top_level_url = document_scope == SCRIPT_DOCUMENT_SCOPE_CHILD_FRAME
             ? session->page.document_url : url,
         .fetch_scheduler_domain = fetch_domain,
@@ -891,11 +967,15 @@ ScriptRuntime *navigation_create_runtime(
             ? session->maximum_script_file_bytes : 0,
         .defer_document_scripts = defer_document_scripts,
         .expect_navigation_layout = true,
+        .frames_owned = session->document_scripts_enabled,
+        .load_owned = session->document_scripts_enabled
+            && document_scope == SCRIPT_DOCUMENT_SCOPE_TOP_LEVEL,
         .game_audio_internal_slots = session->game_audio_internal_slots,
         .dynamic_code_disabled = !tilefinch_csp_allows_dynamic_code(
             &document->content_security_policy),
         .document_scope = document_scope,
         .document_referrer = document_referrer,
+        .location_href = location_href,
         .navigation_started_us = navigation_started_us,
         .referrer_policy = referrer_policy,
         .window_name = document_scope == SCRIPT_DOCUMENT_SCOPE_TOP_LEVEL
@@ -930,6 +1010,8 @@ ScriptRuntime *navigation_create_runtime(
             runtime, session->budget->limit / 4u * 3u,
             session->budget->limit / 8u);
     }
+    if (document_scope == SCRIPT_DOCUMENT_SCOPE_TOP_LEVEL)
+        navigation_seed_history(session, runtime, url);
     return runtime;
 }
 
@@ -1013,11 +1095,17 @@ void navigation_update_font_usage(NavigationSession *session)
         uint64_t preferred = session->page.stylesheet.metric_web_font_primary_faces;
         const WebFontSet *fonts = stylesheet_web_font_set(&session->page.stylesheet);
         for (size_t at = 0; at < session->page.layout.count; at++) {
-            const DrawCommand *command = &session->page.layout.commands[at];
+            const DrawCommand *command = layout_drawn_command(
+                &session->page.layout, &session->page.layout.commands[at]);
             if (command->type != DRAW_TEXT) continue;
             unsigned slot = font_family_web_slot(draw_command_font_family(command));
             if (fonts == NULL || slot >= TILEFINCH_WEB_FONT_FAMILY_LIMIT) continue;
             const WebFontFamilyFaces *family = &fonts->families[slot];
+            stylesheet_web_font_want_weight(
+                &session->page.stylesheet, slot,
+                draw_command_font_weight(command),
+                (uint8_t) (required >> (slot * TILEFINCH_WEB_FONT_WEIGHT_LIMIT)
+                           & ((1u << TILEFINCH_WEB_FONT_WEIGHT_LIMIT) - 1u)));
             /* Keep one normal fallback admissible if the requested face's
                own sources fail. Later layouts reconsider newly used weights. */
             required |= (uint64_t)font_family_face_usage_mask(
@@ -1038,7 +1126,9 @@ void navigation_attach_layout(NavigationSession *session)
     navigation_update_font_usage(session);
     if (session != NULL) {
         session->page.visual_image_publication_pending = false;
-        session->page.web_font_publication_pending = false;
+        /* A layout built without the held faces still owes their relayout. */
+        session->page.web_font_publication_pending = web_font_set_holds_faces(
+            stylesheet_web_font_set(&session->page.stylesheet));
         session->page.web_font_publication_started_us = 0;
         session->page.static_layout_retry_pending = false;
         session->page.layout_provisional =
@@ -1377,6 +1467,43 @@ static bool draw_command_equal(const DrawCommand *left,
         && left->z_index == right->z_index;
 }
 
+/* Bounds can span more than INT_MAX even though every edge fits. */
+static void damage_join(int *left, int *top, int *right, int *bottom,
+                        int l, int t, int r, int b)
+{
+    if (r <= l || b <= t) return;
+    if (*right <= *left) {
+        *left = l; *top = t; *right = r; *bottom = b;
+        return;
+    }
+    if (l < *left) *left = l;
+    if (t < *top) *top = t;
+    if (r > *right) *right = r;
+    if (b > *bottom) *bottom = b;
+}
+
+void navigation_set_damage(NavigationSession *session, int left, int top,
+                           int right, int bottom)
+{
+    session->relayout_damage_valid = right > left && bottom > top;
+    if (!session->relayout_damage_valid) left = top = right = bottom = 0;
+    session->relayout_damage_left = left;
+    session->relayout_damage_top = top;
+    session->relayout_damage_right = right;
+    session->relayout_damage_bottom = bottom;
+}
+
+void navigation_include_damage(NavigationSession *session, const int bounds[4])
+{
+    if (!session->relayout_damage_valid) {
+        navigation_set_damage(session, bounds[0], bounds[1], bounds[2], bounds[3]);
+        return;
+    }
+    damage_join(&session->relayout_damage_left, &session->relayout_damage_top,
+                &session->relayout_damage_right, &session->relayout_damage_bottom,
+                bounds[0], bounds[1], bounds[2], bounds[3]);
+}
+
 void navigation_damage_add(int *left, int *top, int *right, int *bottom,
                        const DrawCommand *command)
 {
@@ -1401,14 +1528,7 @@ void navigation_damage_add(int *left, int *top, int *right, int *bottom,
     int t = y0 < INT_MIN ? INT_MIN : (int) y0;
     int r = x1 > INT_MAX ? INT_MAX : (int) x1;
     int b = y1 > INT_MAX ? INT_MAX : (int) y1;
-    if (*right <= *left) {
-        *left = l; *top = t; *right = r; *bottom = b;
-        return;
-    }
-    if (l < *left) *left = l;
-    if (t < *top) *top = t;
-    if (r > *right) *right = r;
-    if (b > *bottom) *bottom = b;
+    damage_join(left, top, right, bottom, l, t, r, b);
 }
 
 void navigation_damage_add_rect(int *left, int *top, int *right, int *bottom,
@@ -1481,7 +1601,9 @@ static bool navigation_damage_context_equal(const LayoutDocument *old,
         || old->fixed_count != 0 || next->fixed_count != 0
         || old->overflow_order_count != 0 || next->overflow_order_count != 0
         || old->late_positioned_order_count != 0
-        || next->late_positioned_order_count != 0)
+        || next->late_positioned_order_count != 0
+        || memcmp(old->mix_blend_modes, next->mix_blend_modes,
+                  sizeof(old->mix_blend_modes)) != 0)
         return false;
 #define SAME_SIDECAR(field, count_field) \
     if (old->count_field != next->count_field \
@@ -1489,9 +1611,9 @@ static bool navigation_damage_context_equal(const LayoutDocument *old,
             && memcmp(old->field, next->field, \
                       old->count_field * sizeof(*old->field)) != 0)) \
         return false
-    SAME_SIDECAR(gradients, gradient_count);
-    SAME_SIDECAR(gradient_tiles, gradient_count);
+    if (!layout_gradients_equal(old, next)) return false;
     SAME_SIDECAR(color_filters, color_filter_count);
+    SAME_SIDECAR(text_lines, text_line_count);
     SAME_SIDECAR(bidi_glyphs, bidi_glyph_count);
     SAME_SIDECAR(bidi_commands, bidi_command_count);
     SAME_SIDECAR(sticky_ranges, sticky_count);
@@ -1536,6 +1658,7 @@ static bool navigation_damage_context_equal(const LayoutDocument *old,
             if ((layout->command_flags != NULL
                     && (layout->command_flags[i] & (LAYOUT_COMMAND_DYNAMIC_OVERFLOW
                         | LAYOUT_COMMAND_FIXED | LAYOUT_COMMAND_STICKY
+                        | LAYOUT_COMMAND_RAISED
                         | LAYOUT_COMMAND_LATE_POSITIONED)) != 0)
                 || command->type == DRAW_SHADOW_RECT
                 || draw_command_filter_code(command) != 0
@@ -1585,14 +1708,15 @@ bool navigation_fixed_focus_context_equal(
         || old->node_box_count != next->node_box_count
         || old->sticky_count != 0 || next->sticky_count != 0
         || old->bidi_command_count != 0 || next->bidi_command_count != 0
-        || old->gradient_count != next->gradient_count
-        || memcmp(old->gradients, next->gradients,
-                  old->gradient_count * sizeof(*old->gradients)) != 0
-        || memcmp(old->gradient_tiles, next->gradient_tiles,
-                  old->gradient_count * sizeof(*old->gradient_tiles)) != 0
+        || !layout_gradients_equal(old, next)
         || old->color_filter_count != next->color_filter_count
         || memcmp(old->color_filters, next->color_filters,
                   old->color_filter_count * sizeof(*old->color_filters)) != 0
+        || old->text_line_count != next->text_line_count
+        || memcmp(old->text_lines, next->text_lines,
+                  old->text_line_count * sizeof(*old->text_lines)) != 0
+        || memcmp(old->mix_blend_modes, next->mix_blend_modes,
+                  sizeof(old->mix_blend_modes)) != 0
         || memcmp(old->fixed_ranges, next->fixed_ranges,
                   old->fixed_count * sizeof(*old->fixed_ranges)) != 0
         || old->scroll_container_count != next->scroll_container_count
@@ -1650,6 +1774,61 @@ bool navigation_fixed_focus_context_equal(
     return true;
 }
 
+/* Equal, and painted in the same place: into the tiles, or over them. */
+static bool navigation_damage_command_same(const LayoutDocument *old, size_t i,
+                                           const LayoutDocument *next, size_t j)
+{
+    return draw_command_equal(&old->commands[i], &next->commands[j])
+        && layout_command_looks_equal(old, &old->commands[i], next)
+        && (old->command_flags == NULL || next->command_flags == NULL
+            || ((old->command_flags[i] ^ next->command_flags[j])
+                & LAYOUT_COMMAND_RAISED) == 0);
+}
+
+void navigation_display_checkpoint(const NavigationSession *session,
+    NavigationDisplayCheckpoint *state)
+{
+    *state = (NavigationDisplayCheckpoint) {
+        .viewport = session->viewport, .fonts = session->fonts, .images = session->images,
+        .resource_fingerprint = session->resource_fingerprint,
+        .style_rebuild_required = session->style_rebuild_required,
+        .damage_valid = session->relayout_damage_valid,
+        .left = session->relayout_damage_left, .top = session->relayout_damage_top,
+        .right = session->relayout_damage_right, .bottom = session->relayout_damage_bottom
+    };
+}
+
+void navigation_display_restore(NavigationSession *session,
+    const NavigationDisplayCheckpoint *state)
+{
+    session->viewport = state->viewport;
+    session->fonts = state->fonts;
+    session->images = state->images;
+    session->resource_fingerprint = state->resource_fingerprint;
+    session->style_rebuild_required = state->style_rebuild_required;
+    navigation_set_damage(session, state->left, state->top, state->right, state->bottom);
+    session->relayout_damage_valid = state->damage_valid;
+}
+
+/* A renderer applies damage once a turn, and a turn may lay out more than
+   once: what it has not applied yet is kept, joined, beside the last. */
+void navigation_owe_damage(NavigationSession *session)
+{
+    int *owed = session->owed_damage;
+    if (session->relayout_damage_valid)
+        damage_join(&owed[0], &owed[1], &owed[2], &owed[3],
+                    session->relayout_damage_left, session->relayout_damage_top,
+                    session->relayout_damage_right, session->relayout_damage_bottom);
+    if (!session->canvas_paint_damage_pending)
+        session->owed_layout_damage = true;
+}
+
+void navigation_publish_layout(NavigationSession *session)
+{
+    navigation_owe_damage(session);
+    session->incremental_relayouts++;
+}
+
 void navigation_measure_damage(NavigationSession *session,
                                       const LayoutDocument *old_layout,
                                       const LayoutDocument *new_layout,
@@ -1665,15 +1844,15 @@ void navigation_measure_damage(NavigationSession *session,
         size_t shared = old_layout->count < new_layout->count
                         ? old_layout->count : new_layout->count;
         while (prefix < shared
-               && draw_command_equal(&old_layout->commands[prefix],
-                                     &new_layout->commands[prefix])) {
+               && navigation_damage_command_same(old_layout, prefix,
+                                                 new_layout, prefix)) {
             prefix++;
         }
         size_t old_end = old_layout->count;
         size_t new_end = new_layout->count;
         while (old_end > prefix && new_end > prefix
-               && draw_command_equal(&old_layout->commands[old_end - 1],
-                                     &new_layout->commands[new_end - 1])) {
+               && navigation_damage_command_same(old_layout, old_end - 1,
+                                                 new_layout, new_end - 1)) {
             old_end--;
             new_end--;
         }
@@ -1735,7 +1914,8 @@ void navigation_measure_damage(NavigationSession *session,
             if (extended && i < aligned) {
                 const DrawCommand *old = &old_layout->commands[i];
                 const DrawCommand *next = &new_layout->commands[i];
-                if (draw_command_equal(old, next)) continue;
+                if (navigation_damage_command_same(old_layout, i,
+                                                   new_layout, i)) continue;
                 if (draw_command_height_only_change(old, next)) {
                     damage_add_bottom_edges(&left, &top, &right, &bottom,
                                             old, next);
@@ -1747,8 +1927,8 @@ void navigation_measure_damage(NavigationSession *session,
         }
         for (size_t i = prefix; i < new_end; i++) {
             if (extended && i < aligned
-                && (draw_command_equal(&old_layout->commands[i],
-                                       &new_layout->commands[i])
+                && (navigation_damage_command_same(old_layout, i,
+                                                   new_layout, i)
                     || draw_command_height_only_change(
                            &old_layout->commands[i],
                            &new_layout->commands[i]))) continue;
@@ -1783,12 +1963,18 @@ void navigation_measure_damage(NavigationSession *session,
         }
     }
     /* CharacterData may overwrite the exact bytes borrowed by a retained
-       command. Cover the live spans with one conservative address interval,
+       command, and a control its value. Cover the live spans with one conservative address interval,
        never reading the old pointers or comparing every command to every
        write. A journal without a complete set of identities can't narrow it. */
-    if (journal) {
-        uintptr_t lo = UINTPTR_MAX, hi = 0;
-        if (script_mutations_trust(journal) != SCRIPT_MUTATIONS_COMPLETE) {
+    PocDocument *document = &session->page.document;
+    if (journal || document->control_writes_end != 0) {
+        uintptr_t lo = UINTPTR_MAX, hi = document->control_writes_end;
+        if (hi != 0) lo = document->control_writes_start;
+        document->control_writes_start = document->control_writes_end = 0;
+        if (journal == NULL) {
+            /* Only control values. */
+        } else if (script_mutations_trust(journal)
+                   != SCRIPT_MUTATIONS_COMPLETE) {
             lo = 0;
             hi = UINTPTR_MAX;
         } else if (script_mutations_any(journal, SCRIPT_MUTATION_EFFECT_TEXT))
@@ -1806,17 +1992,15 @@ void navigation_measure_damage(NavigationSession *session,
             if ((uintptr_t)(p + len) > hi) hi = (uintptr_t)(p + len);
         }
         if (lo < hi) for (size_t i = 0; i < new_layout->count; i++) {
-            const DrawCommand *cmd = &new_layout->commands[i];
+            const DrawCommand *cmd = layout_drawn_command(
+                new_layout, &new_layout->commands[i]);
             if (cmd->type == DRAW_TEXT && (uintptr_t)cmd->text >= lo
                 && (uintptr_t)cmd->text < hi)
-                navigation_damage_add(&left, &top, &right, &bottom, cmd);
+                navigation_damage_add(&left, &top, &right, &bottom,
+                                      &new_layout->commands[i]);
         }
     }
-    session->relayout_damage_valid = right > left && bottom > top;
-    session->relayout_damage_left = left;
-    session->relayout_damage_top = top;
-    session->relayout_damage_right = right;
-    session->relayout_damage_bottom = bottom;
+    navigation_set_damage(session, left, top, right, bottom);
 }
 
 char *navigation_bounded_copy(Budget *budget, const char *text, size_t limit)
@@ -1907,14 +2091,20 @@ void navigation_record_soft_script_error(
     }
 }
 
+void navigation_position_clear(Budget *budget, NavigationPosition *item)
+{
+    budget_free(budget, item->url);
+    budget_free(budget, item->title);
+    budget_free(budget, item->effective_url);
+    budget_free(budget, item->script_state);
+}
+
 void navigation_positions_clear(Budget *budget, NavigationPosition **stack)
 {
     while (*stack) {
         NavigationPosition *item = *stack;
         *stack = item->next;
-        budget_free(budget, item->url);
-        budget_free(budget, item->title);
-        budget_free(budget, item->effective_url);
+        navigation_position_clear(budget, item);
         budget_free(budget, item);
     }
 }
@@ -1923,6 +2113,7 @@ void navigation_entry_destroy(Budget *budget, NavigationEntry *entry)
 {
     budget_free(budget, entry->detached_view_url);
     budget_free(budget, entry->effective_url);
+    budget_free(budget, entry->script_state);
     budget_free(budget, entry->title);
     budget_free(budget, entry->url);
     memset(entry, 0, sizeof(*entry));
@@ -1983,12 +2174,9 @@ void navigation_frame_cancel_fetch(NavigationSession *session,
                                           const char *reason)
 {
     if (!frame->fetch_pending) return;
-    (void) fetch_scheduler_cancel(session->page.resource_scheduler,
-                                  frame->fetch_request_id, reason);
-    (void) fetch_scheduler_discard(session->page.resource_scheduler,
-                                   frame->fetch_request_id);
     frame->fetch_pending = false;
-    frame->fetch_request_id = 0;
+    fetch_scheduler_release_request(session->page.resource_scheduler,
+                                    &frame->fetch_request_id, reason);
 }
 
 /* Stop scripts without invalidating the readable document or its snapshot. */
@@ -2021,11 +2209,29 @@ void navigation_frame_dispose(NavigationSession *session,
 {
     navigation_frame_drop_heavy_hold(frame);
     navigation_frame_release_document(session, frame);
+    budget_free(session->budget, frame->request);
+    frame->request = NULL;
     frame->fetch_pending = false;
     frame->fetch_request_id = 0;
     frame->parent_runtime = NULL;
     frame->element = NULL;
     frame->retired = true;
+}
+
+/* Targets own the cursor and ranking, not a completed batch's pending
+   pixels. Queue replacement must not silently consume a publication. */
+void navigation_clear_image_targets(Budget *budget, NavigationPage *page)
+{
+    budget_free(budget, page->deferred_image_targets);
+    page->deferred_image_targets = NULL;
+    page->deferred_image_count = 0;
+    page->deferred_image_cursor = 0;
+    page->deferred_image_eligible_end = 0;
+    page->deferred_image_rank_scroll_y = 0;
+    page->deferred_image_rank_valid = false;
+    page->deferred_images_from_viewport = false;
+    page->deferred_images_replan = false;
+    page->image_continuation_pending = false;
 }
 
 void navigation_release_image_job(NavigationPage *page, NavigationImageRelease mode)
@@ -2035,7 +2241,12 @@ void navigation_release_image_job(NavigationPage *page, NavigationImageRelease m
     page->deferred_image_batch_count = 0;
     if (mode == IMAGE_JOB_RETIRE) images_priority_load_retire(job);
     else {
-        if (mode == IMAGE_JOB_REPLAN) images_priority_load_commit_progress(job);
+        if (mode == IMAGE_JOB_REPLAN) {
+            /* The relayout itself publishes committed pixels. Do not roll
+               back other resources added while the job was pending. */
+            images_priority_load_commit_progress(job);
+            page->deferred_image_publication_age = 0;
+        }
         images_priority_load_destroy(job);
     }
 }
@@ -2055,22 +2266,13 @@ void navigation_page_destroy_value(NavigationSession *session,
     navigation_positions_clear(session->budget, &page->earlier);
     navigation_positions_clear(session->budget, &page->later);
     for (size_t i = 0; i < page->frame_count; i++) {
-        navigation_frame_dispose(session, &page->frames[i]);
+        navigation_frame_dispose(session, page->frames[i]);
+        budget_free(session->budget, page->frames[i]);
     }
-    fonts_external_loader_cancel(
-        &page->external_font_loader, page->resource_scheduler,
-        &page->external_fonts);
-    navigation_release_image_job(page, IMAGE_JOB_RETIRE);
-    navigation_destroy_linked_video_preview(session, page);
-    budget_free(session->budget, page->deferred_image_targets);
-    page->deferred_image_targets = NULL;
-    page->deferred_image_count = 0;
-    page->deferred_image_cursor = 0;
-    page->deferred_image_rank_scroll_y = 0;
-    budget_free(session->budget, page->visual_batch_targets);
-    page->visual_batch_targets = NULL;
-    page->visual_batch_count = 0;
-    page->deferred_image_rank_valid = false;
+    for (size_t i = 0; i < page->frame_source_capacity; i++)
+        budget_free(session->budget, page->frame_sources[i].request);
+    budget_free(session->budget, page->frame_sources);
+    navigation_end_page_jobs(session, page, PAGE_JOBS_RETIRE, NULL);
     layout_destroy(&page->layout);
     layout_reuse_cache_destroy(page->layout_reuse);
     page->layout_reuse = NULL;
@@ -2133,8 +2335,8 @@ bool navigation_frame_parent_realm_live(
         return parent_runtime == session->page.runtime;
     size_t slot = parent_frame_slot_plus_one - 1u;
     return slot < session->page.frame_count
-        && !session->page.frames[slot].retired
-        && session->page.frames[slot].runtime == parent_runtime;
+        && !session->page.frames[slot]->retired
+        && session->page.frames[slot]->runtime == parent_runtime;
 }
 
 bool navigation_dispatch_frame_parent_event(
@@ -2150,7 +2352,7 @@ bool navigation_dispatch_frame_parent_event(
     ScriptResult *result = &session->page.script_result;
     NavigationFrame *parent = NULL;
     if (parent_frame_slot_plus_one != 0) {
-        parent = &session->page.frames[parent_frame_slot_plus_one - 1u];
+        parent = session->page.frames[parent_frame_slot_plus_one - 1u];
         result = &parent->script_result;
     }
     bool dispatched = script_runtime_dispatch_node(
@@ -2239,7 +2441,7 @@ void navigation_retire_current_page_scripts(NavigationSession *session)
     /* No pump remains to finish a pending load. Freeze committed children
        and retire everything else, regardless of why the page stopped. */
     for (size_t i = 0; i < page->frame_count; i++) {
-        NavigationFrame *frame = &page->frames[i];
+        NavigationFrame *frame = page->frames[i];
         if (frame->retired) continue;
         navigation_frame_cancel_fetch(session, frame, "page JavaScript stopped");
         if (!frame->loaded) {
@@ -2250,7 +2452,10 @@ void navigation_retire_current_page_scripts(NavigationSession *session)
         navigation_frame_stop_runtime(frame);
         frame->parent_runtime = NULL;
     }
-    memset(page->frame_sources, 0, sizeof(page->frame_sources));
+    for (size_t i = 0; i < page->frame_source_capacity; i++) {
+        budget_free(session->budget, page->frame_sources[i].request);
+        page->frame_sources[i] = (NavigationFrameSource){0};
+    }
     script_runtime_destroy(page->runtime);
     page->runtime = NULL;
 }
@@ -2263,6 +2468,7 @@ void navigation_retire_large_incumbent_realm(NavigationSession *session)
        and pixels for rollback if the replacement fails. */
     if (session != NULL && session->page.runtime != NULL
         && script_runtime_heap_used(session->page.runtime) >= 4u * 1024u * 1024u) {
+        navigation_keep_history_states(session);
         navigation_record_script_stop(session, NAVIGATION_SCRIPT_STOP_INCUMBENT);
         navigation_retire_current_page_scripts(session);
     }
@@ -2463,7 +2669,7 @@ static bool navigation_resolve_stylesheet_link(
     if (resolved_hash != NULL) *resolved_hash = 0;
     size_t href_length = 0;
     const char *href = document_attribute(node, "href", &href_length);
-    if (href == NULL) return false;
+    if (href == NULL || href_length == 0) return false;
     if (!stylesheet_resolve_reference(base_url, href, href_length,
                                       resolved)) {
         if (resolved_hash != NULL) {
@@ -2480,31 +2686,34 @@ static bool navigation_resolve_stylesheet_link(
     return true;
 }
 
-static bool navigation_stylesheet_event_known(
+static const NavigationStylesheetEventRecord *navigation_stylesheet_event_known(
     const NavigationStylesheetEventRecord *records, size_t count,
     lxb_dom_node_t *node, uint64_t resolved_hash, bool preload)
 {
     for (size_t i = 0; i < count; i++) {
         if (records[i].element == node
             && records[i].resolved_url_hash == resolved_hash
-            && records[i].preload == preload) return true;
+            && records[i].preload == preload) return &records[i];
     }
-    return false;
+    return NULL;
 }
 
 static bool navigation_remember_stylesheet_event(
     NavigationStylesheetEventRecord *records, size_t *count,
-    lxb_dom_node_t *node, uint64_t resolved_hash, bool preload)
+    lxb_dom_node_t *node, uint64_t resolved_hash, bool preload,
+    bool retryable)
 {
     for (size_t i = 0; i < *count; i++) {
         if (records[i].element != node) continue;
         records[i].resolved_url_hash = resolved_hash;
         records[i].preload = preload;
+        records[i].retryable = retryable;
         return true;
     }
     if (*count >= NAVIGATION_STYLESHEET_EVENT_LIMIT) return false;
     records[*count] = (NavigationStylesheetEventRecord) {
-        .element = node, .resolved_url_hash = resolved_hash, .preload = preload
+        .element = node, .resolved_url_hash = resolved_hash,
+        .preload = preload, .retryable = retryable
     };
     (*count)++;
     return true;
@@ -2536,7 +2745,7 @@ void navigation_adopt_stylesheet_events(
             node, base_url, resolved, &hash);
         if (hash != 0) {
             (void) navigation_remember_stylesheet_event(
-                records, count, node, hash, false);
+                records, count, node, hash, false, false);
         }
     }
 }
@@ -2574,17 +2783,27 @@ static StylesheetDocumentResourceState navigation_stylesheet_link_state(
 {
     size_t href_length = 0;
     const char *href = document_attribute(node, "href", &href_length);
-    return stylesheet_document_resources_link_state(
-        &session->page.stylesheet_resources, base_url,
-        href, href_length);
+    StylesheetDocumentResourceState state =
+        stylesheet_document_resources_link_state(
+            &session->page.stylesheet_resources, base_url,
+            href, href_length);
+    /* Past the sheets the ledger holds, the cascade knows what it took. */
+    if (state == STYLESHEET_DOCUMENT_RESOURCE_EMPTY
+        && session->page.stylesheet_resources.count
+               == STYLESHEET_DOCUMENT_RESOURCE_LIMIT
+        && stylesheet_style_source_known(&session->page.stylesheet, node))
+        state = STYLESHEET_DOCUMENT_RESOURCE_LOADED;
+    return state;
 }
 
 /* Link stylesheet completion is an author-observable browser event.  Initial
    parser-owned links have already completed before the author runtime starts,
    so they are adopted without a late event, except those whose markup carries
    an onload/onerror handler (see navigation_adopt_stylesheet_events).  Those
-   and links appended by scripts are dispatched only after the bounded
-   stylesheet ledger reaches a terminal state.  Recording the node before calling JavaScript makes re-entrant DOM
+   and links appended by scripts are dispatched once the bounded stylesheet
+   ledger has an outcome: a lost connection is an error at once, since no
+   retry need follow, and a retry that does load it reports that too.
+   Recording the node before calling JavaScript makes re-entrant DOM
    work exactly-once without adding private attributes to the page. */
 static bool navigation_dispatch_stylesheet_events_timed(
     NavigationSession *session, const char *base_url);
@@ -2619,7 +2838,7 @@ static bool navigation_dispatch_stylesheet_events_timed(
         lxb_dom_node_t *selected = NULL;
         const char *event_type = NULL;
         uint64_t selected_hash = 0;
-        bool selected_preload = false;
+        bool selected_preload = false, selected_retryable = false;
         lxb_dom_node_t *root = lxb_dom_interface_node(
             session->page.document.html);
         for (lxb_dom_node_t *node = root; node != NULL;
@@ -2630,12 +2849,12 @@ static bool navigation_dispatch_stylesheet_events_timed(
             uint64_t hash = 0;
             (void) navigation_resolve_stylesheet_link(
                 node, base_url, resolved, &hash);
-            if (hash == 0 || navigation_stylesheet_event_known(
+            const NavigationStylesheetEventRecord *known =
+                navigation_stylesheet_event_known(
                     session->page.stylesheet_events,
                     session->page.stylesheet_event_count, node, hash,
-                    preload)) {
-                continue;
-            }
+                    preload);
+            if (hash == 0 || (known != NULL && !known->retryable)) continue;
             StylesheetDocumentResourceState state =
                 navigation_stylesheet_link_state(
                     session, node, base_url);
@@ -2649,14 +2868,16 @@ static bool navigation_dispatch_stylesheet_events_timed(
                         break;
                     }
             }
-            if (state != STYLESHEET_DOCUMENT_RESOURCE_LOADED
-                && state
-                    != STYLESHEET_DOCUMENT_RESOURCE_TERMINAL_FAILURE) {
+            if (state == STYLESHEET_DOCUMENT_RESOURCE_EMPTY
+                || (known != NULL
+                    && state != STYLESHEET_DOCUMENT_RESOURCE_LOADED)) {
                 continue;
             }
             selected = node;
             selected_hash = hash;
             selected_preload = preload;
+            selected_retryable =
+                state == STYLESHEET_DOCUMENT_RESOURCE_TRANSIENT_FAILURE;
             event_type = state == STYLESHEET_DOCUMENT_RESOURCE_LOADED
                 ? "load" : "error";
             break;
@@ -2668,7 +2889,8 @@ static bool navigation_dispatch_stylesheet_events_timed(
         if (!navigation_remember_stylesheet_event(
                 session->page.stylesheet_events,
                 &session->page.stylesheet_event_count,
-                selected, selected_hash, selected_preload)) return true;
+                selected, selected_hash, selected_preload,
+                selected_retryable)) return true;
         /* Dispatch exactly one callback before rescanning.  Author code and
            its promise jobs may replace the entire head, invalidating every
            other node pointer which existed at selection time. */

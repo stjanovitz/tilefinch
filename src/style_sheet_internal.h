@@ -32,7 +32,9 @@ enum {
     STYLE_MODERN_TRANSFORM_STYLE = 1u << 14,
     STYLE_MODERN_COLOR_SCHEME = 1u << 15,
     STYLE_MODERN_BORDER_IMAGE = 1u << 16,
-    STYLE_MODERN_ANCHOR = 1u << 17
+    STYLE_MODERN_ANCHOR = 1u << 17,
+    STYLE_MODERN_FIELD_SIZING = 1u << 18,
+    STYLE_MODERN_BOX_BREAK = 1u << 19
 };
 
 enum {
@@ -59,8 +61,10 @@ enum {
    element and everything after it see it. A new resolver branch must keep
    that property; the layout test "modern properties set only by style
    attributes" compares such a pass with one whose bits were all preset. */
-void style_sparse_note_inline(const Stylesheet *sheet, const char *text,
+bool style_sparse_note_inline(const Stylesheet *sheet, const char *text,
                               size_t length);
+/* The row of a property kept as its declared text, or -1. */
+int style_sparse_property_index(const char *name, size_t name_length);
 
 struct StyleTextChunk {
     StyleTextChunk *next;
@@ -76,6 +80,9 @@ typedef struct {
                                  [STYLE_WEB_FONT_REFERRER_POLICY_CAPACITY];
     size_t source_count;
     uint8_t text_priority[STYLE_WEB_FONT_SOURCE_LIMIT];
+    /* One bit for each source that the loader has asked for. */
+    uint8_t tried;
+    FontFaceAdjust adjust;
 } StyleWebFontFaceSource;
 
 typedef struct {
@@ -84,7 +91,18 @@ typedef struct {
         struct { StyleWebFontFaceSource regular; StyleWebFontFaceSource bold; };
         StyleWebFontFaceSource faces[TILEFINCH_WEB_FONT_WEIGHT_LIMIT];
     };
+    /* It has italic faces only, which then serve all its text. */
+    bool italic;
 } StyleWebFontFamily;
+
+/* A declared face without a slot. */
+typedef struct StyleWaitingFontFace {
+    struct StyleWaitingFontFace *next;
+    StyleWebFontFaceSource source;
+    uint16_t weight, weight_max;
+    bool italic;
+    char name[];
+} StyleWaitingFontFace;
 
 /* A family declared only as local(): a name for one of the built-in faces. */
 #define STYLE_LOCAL_FONT_LIMIT 8u
@@ -99,9 +117,25 @@ struct StyleWebFonts {
     size_t local_count;
     StyleWebFontFamily families[TILEFINCH_WEB_FONT_FAMILY_LIMIT];
     size_t family_count;
+    /* In the order of their rules. */
+    StyleWaitingFontFace *waiting;
+    /* The slots of families that a rule has named, one bit each. */
+    uint8_t named;
     size_t retained_source_bytes;
     StylesheetWebFontStats stats;
 };
+
+/* The slot a face of these weights has or can take, or
+   TILEFINCH_WEB_FONT_WEIGHT_LIMIT. */
+size_t style_web_font_face_slot(const WebFontFamilyFaces *faces,
+                                unsigned weight, unsigned weight_max);
+void style_web_font_release_sources(Budget *budget, StyleWebFonts *fonts,
+                                    StyleWebFontFaceSource *face);
+/* Adds a face without sources at the end of the waiting ones. */
+StyleWaitingFontFace *style_web_font_wait(Budget *budget,
+                                          StyleWebFonts *fonts,
+                                          const char *name, unsigned weight,
+                                          unsigned weight_max, bool italic);
 
 enum {
     CASCADE_AUTHOR_NORMAL,
@@ -110,7 +144,10 @@ enum {
     CASCADE_USER_IMPORTANT
 };
 
-#define STYLE_VARIABLE_RESOLVING_LIMIT 4u
+/* How deep chains of custom properties and var() fallbacks resolve: each
+   level is a recursion. */
+#define STYLE_VARIABLE_RESOLVING_LIMIT 64u
+#define STYLE_VARIABLE_FALLBACK_DEPTH 32u
 #define STYLE_VARIABLE_SUBSTITUTION_LIMIT 256u
 
 /* An element's retained-property gate mask: the OR of the gate slots of
@@ -120,6 +157,17 @@ typedef struct {
     uint64_t mask;
     uint32_t generation;
 } StyleRetainedGate;
+
+/* A custom-property declaration whose references are being resolved, on
+   the stack of the lookup that resolves it. */
+typedef struct StyleVariableFrame {
+    struct StyleVariableFrame *outer;
+    const lxb_dom_node_t *node;
+    const char *name;
+    size_t name_length;
+    PseudoElement pseudo;
+    bool cyclic;
+} StyleVariableFrame;
 
 struct StyleResolveScratch {
     /* Class-token scopes in progress: class-token sets (on the Stylesheet)
@@ -138,15 +186,9 @@ struct StyleResolveScratch {
        style_retained_gate_begin), or NULL, and the gate build it is for. */
     StyleRetainedGate retained_gate;
     /* Custom-property declarations whose var() references are being
-       resolved (innermost last). A nested lookup of one of them is a
+       resolved, the innermost one. A nested lookup of one of them is a
        reference cycle; see variable_resolve_at_declaration. */
-    struct {
-        const lxb_dom_node_t *node;
-        PseudoElement pseudo;
-        const char *name;
-        size_t name_length;
-        bool cyclic;
-    } variable_resolving[STYLE_VARIABLE_RESOLVING_LIMIT];
+    StyleVariableFrame *variable_resolving;
     unsigned variable_resolving_count;
     /* var() expansion work under the outermost resolution in progress;
        see lookup_variable. */
@@ -154,9 +196,12 @@ struct StyleResolveScratch {
     unsigned variable_substitutions;
     /* A var() named nothing usable and had no fallback. */
     bool variable_missing;
+    /* The value under resolution is valid but longer than its buffer. */
+    bool value_overflow;
     /* A property's handler runs: the var() text it resolves is its value,
-       whose joined signs are set apart (style_separate_signed_numbers). */
+       which style_normalize_value brings to one form. */
     bool resolving_property_value;
+    bool resolving_keeps_case;
     int font_resolution_parent;
     int font_resolution_inherited;
     int font_resolution_root;
@@ -166,10 +211,20 @@ struct StyleResolveScratch {
     /* What 1lh is for the element being resolved, 26.6 pixels: its
        parent's line height until its own is known. */
     int line_height_basis, line_height_parent;
+    /* What currentcolor and light-dark() read, as line_height_basis does
+       for 1lh: ARGB colors and the used color scheme. */
+    uint32_t color_basis, color_parent;
+    bool color_property;
+    bool color_scheme_dark;
+    bool color_basis_final;
     bool font_ch_basis_active;
     bool font_ch_pending;
     bool font_relative_applied;
     bool non_font_relative_applied;
+    /* A rule the element matches, or its style attribute, declares an
+       animation property, and its animations are in step with that. */
+    bool animation_seen, animation_ready;
+    bool inline_modern_present;
     bool logical_applied;
     bool logical_axes_locked;
     bool logical_axes_mismatch;
@@ -188,6 +243,9 @@ struct StyleResolveScratch {
     int container_inline_basis;
     int container_block_basis;
     bool container_basis_active;
+    bool container_basis_resolved;
+    /* style() conditions around the one being answered. */
+    uint8_t style_query_nesting;
     /* Container-query evaluations of one probe layout pass, re-checked
        against the geometry that pass measured (style_queries.c). Held by
        pointer: nested resolutions save and restore this whole struct, and
@@ -347,6 +405,8 @@ static inline bool style_declaration_may_supply_pseudo_image(
 #define STYLE_PRESCAN_PROP_ALL UINT16_C(64)
 #define STYLE_PRESCAN_PROP_IMAGE UINT16_C(128)
 #define STYLE_PRESCAN_PROP_BOX_SHADOW UINT16_C(256)
+/* Can show, hide, move or size a box. */
+#define STYLE_PRESCAN_PROP_SHOWS UINT16_C(512)
 
 uint16_t style_property_prescan_flags(const char *name, size_t name_length);
 bool stylesheet_materialize_declaration(Stylesheet *sheet,
@@ -381,23 +441,31 @@ _Static_assert(sizeof(StyleDeferredInstruction) == 8,
 struct StyleRevertRuleMask {
     uint64_t mask;
     uint64_t mask_high;
+    /* Those that `revert-layer` gives the value of the layers below, in the
+       normal rule, the important one or both (bits 1 and 2). */
+    uint64_t layer_mask;
+    uint64_t layer_mask_high;
     uint32_t order;
+    uint8_t layer_lanes;
+};
+struct StyleLayerBase {
+    ComputedStyle style;
+    const lxb_dom_node_t *node;
+    /* The origin, importance and layer, or 0 before the first rule. */
+    uint32_t key;
 };
 
 _Static_assert(sizeof(StyleCustomRule) <= 3u * sizeof(void *) + 24u,
                "retained sparse-rule metadata must stay compact");
-_Static_assert(STYLE_CUSTOM_SELECTOR_CAPACITY <= UINT16_MAX + 1u
+_Static_assert(STYLE_SELECTOR_CHUNK_MAX_BYTES <= UINT16_MAX + 1u
                && STYLE_CUSTOM_NAME_CAPACITY <= UINT8_MAX + 1u,
                "custom rule text lengths must fit their compact fields");
-_Static_assert(STYLE_CUSTOM_VALUE_CAPACITY <= UINT16_MAX
+_Static_assert(STYLE_CUSTOM_VALUE_CAPACITY <= UINT16_MAX + 1u
                && STYLE_CUSTOM_SHORT_VALUE_CAPACITY
                   < STYLE_CUSTOM_RESOLVED_CAPACITY
                && STYLE_CUSTOM_RESOLVED_CAPACITY
-                  <= STYLE_CUSTOM_VALUE_CAPACITY
-               && STYLE_CUSTOM_SELECTOR_CAPACITY + STYLE_CUSTOM_NAME_CAPACITY
-                  + STYLE_CUSTOM_VALUE_CAPACITY
-                  < STYLE_SELECTOR_CHUNK_MAX_BYTES,
-               "custom-property value limits must nest and fit the arena");
+                  <= STYLE_CUSTOM_VALUE_CAPACITY,
+               "custom-property value limits must nest");
 
 /* Tracing.  Mirrors the layout subsystem: environment is read once per
    stylesheet build; TILEFINCH_NO_TRACE compiles the trace bodies out. */
@@ -414,11 +482,23 @@ _Static_assert(STYLE_CUSTOM_VALUE_CAPACITY <= UINT16_MAX
     (TILEFINCH_TRACE_COMPILED_IN != 0 \
      && ((sheet)->trace_flags & STYLE_TRACE_##FLAG) != 0)
 
+/* A NUL-terminated copy that lives as long as the sheet. */
+const char *stylesheet_store_text(Stylesheet *sheet, const char *text,
+                                  size_t length);
+/* A style() feature: whether custom property `name` of `node` computes to
+   `value`, or, with NULL, to anything but its initial value. */
+bool style_custom_property_test(const Stylesheet *sheet, lxb_dom_node_t *node,
+                                const char *name, size_t name_length,
+                                const char *value, size_t value_length);
+
 /* style_properties.c: minified values that join a signed number to the one
    before it. */
-bool style_value_has_joined_sign(const char *text, size_t length);
-size_t style_separate_signed_numbers(const char *text, size_t length,
-                                     char *output, size_t capacity);
+bool style_property_keeps_case(const char *name, size_t length);
+/* Whether the property, or the prefixed name it answers to, has a handler. */
+bool style_property_known(const char *name, size_t length);
+bool style_value_is_odd(const char *text, size_t length, bool keep_case);
+size_t style_normalize_value(const char *text, size_t length, bool keep_case,
+                             char *output, size_t capacity);
 
 /* style_properties.c */
 bool declaration_is_important(const char *value, size_t length);
@@ -432,6 +512,17 @@ bool style_property_of_line_height(const char *name, size_t name_length,
 size_t skip_css_space_and_comments(const char *text, size_t length,
                                    size_t at);
 size_t find_declaration_end(const char *text, size_t length, size_t at);
+/* What the scanners stop at: 1 a quote, 2 a slash, 3 and 4 parentheses,
+   5 a brace or semicolon, 6 a backslash. */
+extern const uint8_t style_css_special[256];
+/* Where the string that opens at `at` ends: past its closing quote, or at
+   the line end that breaks it off. */
+size_t style_css_string_end(const char *text, size_t length, size_t at);
+/* The closing parenthesis of the unquoted url( token that opens at `open`,
+   or `length`; `open` when what opens there is something else. */
+size_t style_css_url_end(const char *text, size_t length, size_t open);
+/* The `revert_rule` masks have two words each: what `revert-rule` or
+   `revert-layer` removes from the rule, and what the latter names. */
 bool style_parse_declarations(Stylesheet *sheet, const char *text,
                               size_t length, ComputedStyle *style,
                               uint64_t *mask, uint64_t *mask_high,
@@ -467,6 +558,9 @@ bool style_apply_deferred_program_basis(
 bool style_set_variable(Stylesheet *sheet, const char *name,
                         size_t name_length, const char *value,
                         size_t value_length);
+/* The entry of a rule that has one, or NULL. */
+const StyleRevertRuleMask *stylesheet_rule_revert_entry(
+    const Stylesheet *sheet, const StyleRule *rule);
 void stylesheet_rule_revert_mask(const Stylesheet *sheet,
                                  const StyleRule *rule,
                                  uint64_t *mask, uint64_t *mask_high);
@@ -496,8 +590,4 @@ void style_retained_gate_end(const Stylesheet *sheet,
 uint64_t style_retained_gate_name_bit(const char *name, size_t length);
 uint64_t style_retained_gate_absent_bits(const Stylesheet *sheet,
                                          const lxb_dom_node_t *node);
-/* Whether retained-property lookups on `node` read a style attribute. */
-bool style_inline_style_readable(const Stylesheet *sheet,
-                                 lxb_dom_node_t *node);
-
 #endif /* TILEFINCH_STYLE_SHEET_INTERNAL_H */

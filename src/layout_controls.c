@@ -2,6 +2,7 @@
    Text editing and activation remain controller/runtime responsibilities. */
 
 #include "layout_internal.h"
+#include "style_values_internal.h"
 #include "tilefinch_compiler.h"
 #include "tilefinch/media_discovery.h"
 
@@ -31,8 +32,32 @@ bool layout_control_text_style(LayoutContext *context, lxb_dom_node_t *node,
     text->radius |= (int) style->font_size_fraction << LAYOUT_TEXT_FONT_SIZE_FRACTION_SHIFT
         | (computed_style_kerning_none(style) ? LAYOUT_TEXT_KERNING_NONE : 0);
     text->image_fit = text_decoration_bits(style);
+    layout_style_text_lines(context, style, text);
     text->opacity_scale = alpha_opacity_scale((unsigned) style->color_alpha
         * (placeholder ? style->opacity : 255u) / 255u);
+    text->radius |= (int) style->text_transform << LAYOUT_TEXT_TRANSFORM_SHIFT;
+    TextAlign align = computed_style_used_text_align(style);
+    if (align == TEXT_ALIGN_LEFT) return true;
+    /* The field is as wide as its box; aligned text gets a box of its own
+       width. Text too long for the field starts at its left edge. */
+    const FontFace *face = font_context_face_at_weight(
+        context->fonts, context->web_fonts, style->font_family,
+        style->font_italic, style_uses_bold_face(style),
+        computed_style_font_weight(style));
+    int width = measured_flow_text_width(face,
+        font_context_metric_family(context->web_fonts, style->font_family,
+                                   face),
+        text->text, text->text_length, computed_style_font_size_fixed(style),
+        style_uses_synthetic_weight(context->fonts, context->web_fonts, style,
+                                    face),
+        style_uses_bold_face(style), style->font_scale,
+        style->letter_spacing_fixed, style->text_transform,
+        !computed_style_kerning_none(style));
+    int room = text->width - width;
+    if (width > 0 && room > 0) {
+        text->x += align == TEXT_ALIGN_CENTER ? room / 2 : room;
+        text->width = width;
+    }
     return true;
 }
 
@@ -107,6 +132,7 @@ static int control_text_field_width(const ComputedStyle *style,
 }
 
 int layout_control_line_height(LayoutContext *context,
+                               const lxb_dom_node_t *node,
                                const ComputedStyle *style)
 {
     int height = computed_style_font_size_fixed(style) * 115 / 6400;
@@ -115,12 +141,46 @@ int layout_control_line_height(LayoutContext *context,
             layout_inline_style_line_height_fixed(context, style));
         if (authored > height) height = authored;
     }
-    return height < 1 ? 7 * style->font_scale : height;
+    if (height < 1) height = 7 * style->font_scale;
+    /* The button in a file field has its own padding and border. */
+    return attribute_is((lxb_dom_node_t *) node, "type", "file")
+        ? height + 6 : height;
 }
 
-int layout_control_default_width(lxb_dom_node_t *node,
+/* The border-box width of a `field-sizing: content` field: its widest line. */
+static TILEFINCH_OUT_OF_LINE int control_content_field_width(
+    LayoutContext *context, lxb_dom_node_t *node, const ComputedStyle *style)
+{
+    bool input = document_node_is_tag(node, LXB_TAG_INPUT);
+    size_t length = 0;
+    bool placeholder = false;
+    const char *text = layout_control_value_text(
+        node, input, CONTROL_INPUT, &length, &placeholder);
+    if (length > LAYOUT_TEXTAREA_TEXT_LIMIT)
+        length = LAYOUT_TEXTAREA_TEXT_LIMIT;
+    int widest = 1;
+    for (size_t at = 0; at < length;) {
+        const char *newline = input ? NULL
+            : memchr(text + at, '\n', length - at);
+        size_t end = newline == NULL ? length : (size_t) (newline - text);
+        int width = layout_style_text_width(context, style, text + at,
+                                            end - at);
+        if (width > widest) widest = width;
+        at = end + 1u;
+    }
+    return layout_add_coordinate(widest,
+        style->padding.left + style->padding.right
+        + style->border.left + style->border.right);
+}
+
+int layout_control_default_width(LayoutContext *context, lxb_dom_node_t *node,
                                  const ComputedStyle *style)
 {
+    if (style->field_sizing_content
+        && (document_node_is_tag(node, LXB_TAG_TEXTAREA)
+            || (document_node_is_tag(node, LXB_TAG_INPUT)
+                && layout_input_control_type(node) == CONTROL_INPUT)))
+        return control_content_field_width(context, node, style);
     if (document_node_is_tag(node, LXB_TAG_TEXTAREA)) {
         int columns = control_ascii_attribute_integer(node, "cols");
         return control_text_field_width(
@@ -130,7 +190,13 @@ int layout_control_default_width(lxb_dom_node_t *node,
     switch (layout_input_control_type(node)) {
     case CONTROL_TOGGLE: return 18;
     case CONTROL_RANGE: return 160;
-    case CONTROL_BUTTON: return control_button_label_width(node);
+    case CONTROL_BUTTON:
+        /* A file field has room for 34 characters. */
+        return attribute_is(node, "type", "file")
+            ? layout_fixed_ceil(
+                  34 * (style->font_family == FONT_MONOSPACE ? 77 : 71)
+                  * computed_style_font_size_fixed(style) / 128)
+            : control_button_label_width(node);
     default: {
         /* `size` does not apply to numbers and dates (HTML 4.10.5.1). */
         int characters = attribute_is(node, "type", "number")
@@ -146,14 +212,30 @@ int layout_textarea_rows_content_height(
     LayoutContext *context, lxb_dom_node_t *node, const ComputedStyle *style)
 {
     if (context == NULL || style == NULL
-        || !document_node_is_tag(node, LXB_TAG_TEXTAREA)) return 0;
-    int rows = control_ascii_attribute_integer(node, "rows");
-    if (rows <= 0) rows = 2;
+        || node == NULL) return 0;
+    bool list = document_select_list_box(node);
+    if (!list && !document_node_is_tag(node, LXB_TAG_TEXTAREA)) return 0;
+    if (list && style->field_sizing_content) return 0;
+    int rows = style->field_sizing_content ? 1
+        : control_ascii_attribute_integer(node, list ? "size" : "rows");
+    if (rows <= 0) rows = list ? 4 : 2;
     if (rows > 64) rows = 64;
-    int line = layout_fixed_ceil(
-        layout_inline_style_line_height_fixed(context, style));
+    /* An option's least height with its padding (style_default_list_row). */
+    int line = list
+        ? (computed_style_font_size_fixed(style) * 6 / 5 + 32) / 64 + 1
+        : layout_fixed_ceil(
+              layout_inline_style_line_height_fixed(context, style));
     if (line <= 0) return 0;
     return rows * line;
+}
+
+bool layout_image_button_drawn(LayoutContext *context, lxb_dom_node_t *node,
+                               const ComputedStyle *style)
+{
+    if (!style->generated_image) return false;
+    LayoutReplacedInfo info;
+    layout_replaced_info(context, node, style, &info);
+    return info.available;
 }
 
 int layout_control_default_height(lxb_dom_node_t *node)
@@ -190,6 +272,105 @@ static bool input_numeric_attribute(lxb_dom_node_t *node, const char *name,
     return input_numeric_text(text, length, value);
 }
 
+/* The fill of a checked or filled part: the nearest accent-color, or
+   `standard` for none and `auto`. */
+static TILEFINCH_OUT_OF_LINE unsigned control_accent(
+    const LayoutContext *context, lxb_dom_node_t *node,
+    const ComputedStyle *style, unsigned standard)
+{
+    if (!context->sheet->has_accent_rules) return standard;
+    struct StyleLongValue *mark = context->sheet->long_values;
+    uint32_t color = standard;
+    for (lxb_dom_node_t *at = node; at != NULL;
+         at = document_flat_parent(at)) {
+        char small[STYLE_CUSTOM_RESOLVED_CAPACITY];
+        const char *text = style_retained_property_text(
+            context->sheet, at, "accent-color", 12, small);
+        if (text == NULL || strcasecmp(text, "inherit") == 0
+            || strcasecmp(text, "unset") == 0) continue;
+        if (strcasecmp(text, "currentcolor") == 0) color = style->color;
+        else if (!style_parse_color(context->sheet, text, strlen(text),
+                                    &color)) color = standard;
+        break;
+    }
+    style_long_values_end(context->sheet, mark);
+    return color;
+}
+
+/* Whether white stands out too little from the color (a contrast below 3,
+   WCAG 2 1.4.11). */
+static bool control_accent_is_light(unsigned color)
+{
+    unsigned red = (color >> 16) & 255u, green = (color >> 8) & 255u,
+        blue = color & 255u;
+    return red * red * 213u + green * green * 715u + blue * blue * 72u
+        > 300u * 255u * 255u;
+}
+
+/* What a color or a file field holds instead of text: a swatch, or a button
+   and the name of the chosen file. `flags` go to the text commands. */
+TILEFINCH_OUT_OF_LINE bool layout_paint_input_parts(
+    LayoutContext *context, lxb_dom_node_t *node, const ComputedStyle *style,
+    int x, int y, int width, int height, int flags, bool *handled)
+{
+    bool file = attribute_is(node, "type", "file");
+    *handled = file || attribute_is(node, "type", "color");
+    if (!*handled) return true;
+    DrawCommand box = {
+        .type = DRAW_FILL_RECT, .x = x, .y = y, .width = width,
+        .height = height, .color = 0xefefef,
+        .opacity_scale = 256
+    };
+    size_t length = 0;
+    bool placeholder = false;
+    if (!file) {
+        const char *value = document_control_value(node, &length);
+        if (value == NULL) value = document_attribute(node, "value", &length);
+        uint32_t color = 0;
+        if (length != 7 || value[0] != '#'
+            || !style_parse_color(context->sheet, value, length, &color))
+            color = 0;
+        box.color = color;
+        box.y += 4;
+        box.height -= 8;
+        if (box.width <= 0 || box.height <= 0) return true;
+    }
+    DrawCommand texts[2] = {{.type = DRAW_TEXT}, {.type = DRAW_TEXT}};
+    int text_height = computed_style_font_size_fixed(style) * 115 / 6400;
+    if (file) {
+        texts[0].text = layout_control_value_text(
+            node, true, CONTROL_BUTTON, &length, &placeholder);
+        texts[0].text_length = (uint32_t) length;
+        texts[1].text = "No file chosen";
+        texts[1].text_length = 14;
+        box.width = layout_style_text_width(context, style, texts[0].text,
+                                            length) + 16;
+        box.radius = 2;
+    }
+    if (layout_add_command(context->layout, box) == NULL) return false;
+    box.type = DRAW_STROKE_RECT;
+    box.color = 0x767676;
+    box.scale = 1;
+    box.image_fit = LAYOUT_STROKE_SOLID;
+    if (layout_add_command(context->layout, box) == NULL) return false;
+    for (unsigned i = 0; file && i < 2; i++) {
+        DrawCommand *text = &texts[i];
+        text->x = i == 0 ? x + 8 : x + box.width + 4;
+        text->width = i == 0 ? box.width - 16 : x + width - text->x;
+        if (text->width <= 0) break;
+        text->height = text_height;
+        text->y = y + (height - text_height) / 2;
+        text->radius = flags;
+        size_t start = context->layout->count;
+        if (layout_control_text_style(context, node, style, false, text)
+            && layout_add_command(context->layout, *text) == NULL)
+            return false;
+        if (!layout_control_text_fit(context, node, style, start, text->x,
+                                     text->width)) return false;
+    }
+    return true;
+}
+
 bool layout_paint_special_input(
     LayoutContext *context, lxb_dom_node_t *node,
     const ComputedStyle *style, int x, int y, int width, int height,
@@ -211,7 +392,8 @@ bool layout_paint_special_input(
         ? style->border_color : 0x5f6368;
     unsigned surface = style->has_background
         ? style->background : 0xf7f7f8;
-    unsigned accent = 0x1a73e8;
+    unsigned accent = control_accent(context, node, style, 0x1a73e8);
+    unsigned mark_color = control_accent_is_light(accent) ? 0 : 0xffffff;
     if (type == CONTROL_TOGGLE) {
         bool radio = attribute_is(node, "type", "radio");
         bool checked = document_control_checked(node);
@@ -254,7 +436,7 @@ bool layout_paint_special_input(
                         .y = top + check_y[i] * side / 18,
                         .width = side >= 16 ? 2 : 1,
                         .height = side >= 16 ? 2 : 1,
-                        .color = 0xffffff,
+                        .color = mark_color,
                         .radius = 1,
                         .opacity_scale = 256
                     };
@@ -270,7 +452,7 @@ bool layout_paint_special_input(
                 .y = top + (side - (indeterminate ? 2 : inner)) / 2,
                 .width = inner,
                 .height = indeterminate ? 2 : inner,
-                .color = radio ? accent : 0xffffff,
+                .color = radio ? accent : mark_color,
                 .radius = radio ? inner / 2 : 1,
                 .opacity_scale = 256
             };
@@ -289,7 +471,8 @@ bool layout_paint_special_input(
     DrawCommand track = {
         .type = DRAW_FILL_RECT, .x = track_x, .y = track_y,
         .width = track_width, .height = track_height,
-        .color = 0xb6bbc2, .radius = track_height / 2,
+        .color = control_accent_is_light(accent) ? 0x4a4a4a : 0xb6bbc2,
+        .radius = track_height / 2,
         .opacity_scale = 256
     };
     if (layout_add_command(context->layout, track) == NULL) return false;
@@ -348,6 +531,7 @@ bool layout_paint_select_indicator(
 {
     if (context == NULL || node == NULL || style == NULL
         || !document_node_is_tag(node, LXB_TAG_SELECT) || width < 12 || height < 8
+        || document_select_list_box(node)
         || (style->appearance & STYLE_APPEARANCE_MASK) == APPEARANCE_NONE) {
         return context != NULL && node != NULL && style != NULL;
     }
@@ -419,6 +603,24 @@ bool layout_paint_audio_control(
     return true;
 }
 
+/* Whether a press on the box plays it. A video without controls inside a
+   link is that link's picture. */
+bool layout_video_opens_player(lxb_dom_node_t *node)
+{
+    if (!document_node_is_tag(node, LXB_TAG_VIDEO)) return false;
+    if (lxb_dom_element_has_attribute(lxb_dom_interface_element(node),
+            (const lxb_char_t *) "controls", 8)) return true;
+    size_t steps = 0;
+    for (lxb_dom_node_t *at = document_flat_parent(node);
+         at != NULL && steps++ < LAYOUT_TREE_CALL_DEPTH_LIMIT;
+         at = document_flat_parent(at)) {
+        size_t length = 0;
+        if (document_node_is_tag(at, LXB_TAG_A)
+            && document_attribute(at, "href", &length) != NULL) return false;
+    }
+    return true;
+}
+
 bool layout_paint_video_control(
     LayoutContext *context, lxb_dom_node_t *node,
     int x, int y, int width, int height)
@@ -478,7 +680,7 @@ bool layout_paint_video_control(
                 context->declared_video_duration_length = length;
         }
     }
-    if (!engine_card) {
+    if (!engine_card && !media_video_is_decoration(node)) {
         title = context->declared_video_title;
         title_length = context->declared_video_title_length;
         duration = context->declared_video_duration;
@@ -563,16 +765,36 @@ const char *layout_control_value_text(lxb_dom_node_t *node, bool input,
     } else if ((value == NULL || value_length == 0) && !file_input) {
         value = document_attribute(node, "placeholder", &value_length);
         placeholder_value = value != NULL && value_length != 0;
+        if (!placeholder_value && type != NULL) {
+            /* The text these types read, which is what the reader types. */
+            static const char *const forms[] = {
+                "date", "yyyy-mm-dd", "time", "hh:mm", "month", "yyyy-mm",
+                "week", "yyyy-Www", "datetime-local", "yyyy-mm-ddThh:mm"};
+            for (size_t at = 0; at < sizeof(forms) / sizeof(forms[0]); at += 2)
+                if (strlen(forms[at]) == type_length
+                    && strncasecmp(type, forms[at], type_length) == 0) {
+                    value = forms[at + 1u];
+                    value_length = strlen(value);
+                    placeholder_value = true;
+                }
+        }
     }
     if (!authored_value && input_type == CONTROL_BUTTON && type != NULL) {
         if (file_input) {
-            value = "Choose File";
-            value_length = 11;
+            bool many = lxb_dom_element_has_attribute(
+                lxb_dom_interface_element(node),
+                (const lxb_char_t *) "multiple", 8);
+            value = many ? "Choose Files" : "Choose File";
+            value_length = many ? 12u : 11u;
         } else if ((type_length == 6 && strncasecmp(type, "submit", 6) == 0)
                    || (type_length == 5
                        && strncasecmp(type, "image", 5) == 0)) {
-            value = "Submit";
-            value_length = 6;
+            value = type_length == 5
+                ? document_attribute(node, "alt", &value_length) : NULL;
+            if (value == NULL || value_length == 0) {
+                value = "Submit";
+                value_length = 6;
+            }
         } else if (type_length == 5 && strncasecmp(type, "reset", 5) == 0) {
             value = "Reset";
             value_length = 5;
@@ -600,6 +822,82 @@ const char *layout_control_value_text(lxb_dom_node_t *node, bool input,
     return value;
 }
 
+/* Applies a textarea's dragged size, and drops an authored flex or grid
+   display: its content is its value's lines whatever its display type. */
+void layout_textarea_used_style(lxb_dom_node_t *node, ComputedStyle *style)
+{
+    if (style->display == DISPLAY_FLEX || style->display == DISPLAY_GRID)
+        style->display = DISPLAY_BLOCK;
+    else if (style->display == DISPLAY_INLINE_FLEX
+             || style->display == DISPLAY_INLINE_GRID)
+        style->display = DISPLAY_INLINE_BLOCK;
+    int resized_width = 0, resized_height = 0;
+    if (style->resize_mode == STYLE_RESIZE_NONE
+        || !document_control_resize(node, &resized_width, &resized_height))
+        return;
+    if (style->resize_mode != STYLE_RESIZE_VERTICAL) {
+        style->has_width = true;
+        style->width_percent = false;
+        style->width_max_content = false;
+        style->width = resized_width;
+    }
+    if (style->resize_mode != STYLE_RESIZE_HORIZONTAL) {
+        style->has_height = true;
+        style->height_percent = false;
+        style->height = resized_height;
+    }
+    style->box_sizing_border_box = true;
+}
+
+/* Flows a textarea's value, or its placeholder, into LINE as preformatted
+   text, so that it wraps, breaks and scrolls like the text of any block. */
+__attribute__((noinline))
+bool layout_textarea_flow(LayoutContext *context, lxb_dom_node_t *node,
+                          const ComputedStyle *style, LineState *line)
+{
+    size_t length = 0;
+    bool placeholder = false;
+    const char *text = layout_control_value_text(
+        node, false, CONTROL_TEXTAREA, &length, &placeholder);
+    ComputedStyle shown = placeholder
+        ? style_for_pseudo(context->sheet, node, PSEUDO_PLACEHOLDER, style)
+        : *style;
+    if (placeholder && (shown.opacity == 0 || shown.visibility_hidden))
+        length = 0;
+    if (length > LAYOUT_TEXTAREA_TEXT_LIMIT) {
+        length = LAYOUT_TEXTAREA_TEXT_LIMIT;
+        while (length != 0
+               && ((unsigned char) text[length] & 0xc0u) == 0x80u) length--;
+    }
+    size_t start = context->layout->count;
+    if (length != 0 && text_bidi_maybe_needed(text, length)) {
+        bool present = context->document_bidi_text_present;
+        context->document_bidi_text_present = true;
+        line->bidi_flow = layout_bidi_flow_create(
+            context, node, &shown, text, length,
+            &line->bidi_pipeline_expected);
+        context->document_bidi_text_present = present;
+    }
+    bool ok = length == 0
+        || flow_text(context, line, text, length, &shown, NULL, 0, NULL);
+    /* The line a caret after the last break stands on. */
+    if (ok && (length == 0 || text[length - 1u] == '\n'))
+        ok = flow_text(context, line, "\n", 1u, &shown, NULL, 0, NULL);
+    if (ok) layout_flush_line(line);
+    layout_bidi_flow_destroy(line->bidi_flow);
+    line->bidi_flow = NULL;
+    line->bidi_pipeline_expected = false;
+    for (size_t i = start; i < context->layout->count; i++) {
+        DrawCommand *command = &context->layout->commands[i];
+        if (command->type != DRAW_TEXT) continue;
+        command->radius |= (int) LAYOUT_TEXT_CONTROL;
+        if (placeholder && shown.opacity != 255)
+            command->opacity_scale = (uint16_t) (
+                (unsigned) command->opacity_scale * shown.opacity / 255u);
+    }
+    return ok;
+}
+
 bool layout_control_native_frame(const lxb_dom_node_t *node,
                                  const ComputedStyle *style)
 {
@@ -617,6 +915,7 @@ bool layout_control_native_frame(const lxb_dom_node_t *node,
         if (style->border_color == 0) {
             face = 0xefefef;  /* a push button */
             line = 0x000000;
+            if (style->border.top == 1) width = 1;  /* a color field */
         }
         break;
     case LXB_TAG_SELECT: case LXB_TAG_TEXTAREA:
@@ -658,7 +957,8 @@ static TILEFINCH_OUT_OF_LINE bool layout_paint_bar_control(
     double value = control_bar_number(node, "value", low);
     if (value < low) value = low;
     if (value > high) value = high;
-    unsigned fill = 0x0075ff;
+    unsigned fill = meter ? 0
+        : control_accent(context, node, style, 0x0075ff);
     if (meter) {
         double below = control_bar_number(node, "low", low);
         if (below < low) below = low;
@@ -698,7 +998,8 @@ static TILEFINCH_OUT_OF_LINE bool layout_paint_bar_control(
     DrawCommand track = {
         .type = DRAW_FILL_RECT, .x = x, .y = y + (height - thickness) / 2,
         .width = width, .height = thickness,
-        .color = native ? 0xefefef : 0x808080,
+        .color = !native ? 0x808080
+            : !meter && control_accent_is_light(fill) ? 0x4a4a4a : 0xefefef,
         .radius = native ? thickness / 2 : 0,
         .opacity_scale = 256
     };
@@ -734,7 +1035,7 @@ bool layout_control_add_resize_grip(LayoutContext *context,
             y + (height > handle ? height - handle : 0),
             width < handle ? width : handle,
             height < handle ? height : handle,
-            CONTROL_RESIZE, node)) return false;
+            CONTROL_RESIZE, node, style->pointer_events_none)) return false;
     for (int line = 0; line < 3; line++) {
         int size = 2 + line * 3;
         DrawCommand grip = {
@@ -786,19 +1087,29 @@ bool layout_block_control_paint(LayoutContext *context, lxb_dom_node_t *node,
     bool block_select = document_node_is_tag(node, LXB_TAG_SELECT);
     bool block_label = document_node_is_tag(node, LXB_TAG_LABEL);
     bool block_summary = document_node_is_tag(node, LXB_TAG_SUMMARY);
-    bool block_video = document_node_is_tag(node, LXB_TAG_VIDEO);
+    bool block_video = layout_video_opens_player(node);
     bool block_frame = document_node_is_tag(node, LXB_TAG_IFRAME);
     bool block_audio = audio_controls;
     bool block_declared_media_card = document_is_declared_video_card(
         context->document, node);
     ControlType block_input_type = block_input
         ? layout_input_control_type(node) : CONTROL_INPUT;
-    if ((block_input || block_textarea)
+    if (block_input && !layout_image_button_drawn(context, node, style)
         && block_input_type != CONTROL_TOGGLE
         && block_input_type != CONTROL_RANGE) {
         size_t value_length = 0;
         bool placeholder_value = false;
-        const char *value = layout_control_value_text(
+        bool parts = false;
+        if (!layout_paint_input_parts(
+                context, node, style,
+                outer_x + style->border.left + style->padding.left,
+                outer_y + style->border.top + style->padding.top,
+                outer_width - style->border.left - style->border.right
+                    - style->padding.left - style->padding.right,
+                border_height - style->border.top - style->border.bottom
+                    - style->padding.top - style->padding.bottom, 0, &parts))
+            return false;
+        const char *value = parts ? NULL : layout_control_value_text(
             node, block_input, block_input_type, &value_length,
             &placeholder_value);
         if (value != NULL && value_length != 0) {
@@ -806,14 +1117,6 @@ bool layout_block_control_paint(LayoutContext *context, lxb_dom_node_t *node,
             int text_height = computed_style_font_size_fixed(style);
             text_height = text_height > 0
                 ? (text_height + 63) / 64 : 7 * style->font_scale;
-            /* A textarea's first line is a line box: its text is placed in
-               the full line-height like ordinary text, not in a font-height
-               box at the top (which drew it above centre). */
-            if (block_textarea) {
-                int line_height = layout_fixed_ceil(
-                    layout_inline_style_line_height_fixed(context, style));
-                if (line_height > text_height) text_height = line_height;
-            }
             int text_width = outer_width - style->border.left
                              - style->border.right - style->padding.left
                              - style->padding.right;
@@ -829,9 +1132,7 @@ bool layout_block_control_paint(LayoutContext *context, lxb_dom_node_t *node,
                 .x = layout_add_coordinate(
                     outer_x + style->border.left + style->padding.left,
                     text_indent),
-                .y = block_textarea
-                     ? outer_y + style->border.top + style->padding.top
-                     : outer_y + (border_height - text_height) / 2,
+                .y = outer_y + (border_height - text_height) / 2,
                 .width = text_width,
                 .height = text_height,
                 .text = value,
@@ -846,7 +1147,10 @@ bool layout_block_control_paint(LayoutContext *context, lxb_dom_node_t *node,
                            context->layout, text) == NULL)) {
                 return false;
             }
-            layout_bidi_control_text(context, node, style, text_start);
+            if (!layout_control_text_fit(
+                    context, node, style, text_start, outer_x
+                        + style->border.left + style->padding.left,
+                    text_width)) return false;
         }
     }
     if (block_input
@@ -891,7 +1195,8 @@ bool layout_block_control_paint(LayoutContext *context, lxb_dom_node_t *node,
         int control_height = border_height < minimum_control_height
                              ? minimum_control_height : border_height;
         if (!layout_add_control(context->layout, outer_x, outer_y, outer_width,
-                         control_height, type, node)) return false;
+                         control_height, type, node,
+                         style->pointer_events_none)) return false;
         if (block_textarea && style->resize_mode != STYLE_RESIZE_NONE) {
             if (!layout_control_add_resize_grip(
                     context, node, style, outer_x, outer_y,
@@ -902,7 +1207,8 @@ bool layout_block_control_paint(LayoutContext *context, lxb_dom_node_t *node,
         int control_height = content_bottom - outer_y;
         if (control_height < 32) control_height = 32;
         if (!layout_add_control(context->layout, outer_x, outer_y, outer_width,
-                         control_height, CONTROL_EDITABLE, node)) {
+                         control_height, CONTROL_EDITABLE, node,
+                         style->pointer_events_none)) {
             return false;
         }
     }

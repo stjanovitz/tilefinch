@@ -38,7 +38,9 @@ The canonical form lowercases scheme and host, removes a default port, resolves
 dot segments, and supplies `/` for an empty path. A request/cache key also
 removes the fragment because fragments are not sent in an HTTP request.
 User-information is rejected instead of being silently converted into page
-identity or transport credentials.
+identity or transport credentials. Script may read and write it on its own
+`URL` object or on a link, as the URL Standard has it, but no request,
+location, history entry, or referrer takes an address that holds it.
 
 The engine retains the normalized logical request URL, including its fragment,
 separately from that fragmentless wire key. HTTP trace v9 and later record
@@ -47,27 +49,30 @@ requires the exact normalized logical URL, so two navigations that would send
 the same HTTP request but name different fragments cannot alias the same
 replay record ([HTTP trace handling](#http-trace-handling)).
 
-Inputs are bounded to 2,047 serialized bytes. The one exception is an
-intermediate hop of a navigation's redirect chain, which may be up to 8,191
-bytes, because sign-in hand-overs carry one-time tokens of several kilobytes
-in a `Location`:
+Addresses are bounded to 2,047 serialized bytes. The exceptions, up to 8,191
+bytes, are an intermediate hop of a navigation's redirect chain, because
+sign-in hand-overs carry one-time tokens of several kilobytes in a
+`Location`, and the address of a script's own `fetch()` or XHR:
 
-- Only the fetch layer's hop machine holds such an address, in a
-  budget-owned string.
+- Only the fetch layer's hop machine and the record of a script's request
+  hold such an address, in a budget-owned string.
 - Every rule a hop must pass reads it whole: HSTS, mixed content, CSP, the
   blocked-origin list, the content blocker, the local-network rule, the
   request context, cookies, and site identity. The origin, same-origin, site,
   downgrade, and potentially-trustworthy checks accept it too.
-- A chain that would end on such an address fails. No document, history
-  entry, session record, referrer, or script-visible value holds an address
-  over 2,047 bytes, and the URL parser and writers used outside the hop
-  machine refuse one (`internal/include/tilefinch/url.h`).
+- A chain that would end on such an address after a redirect fails. No
+  document, history entry, session record, or referrer holds an address over
+  2,047 bytes, and the plain URL parser and writers refuse one
+  (`internal/include/tilefinch/url.h`).
 
-Inputs must already be ASCII. Raw Unicode hostnames, whitespace, control
-bytes, non-HTTP schemes, and malformed ports/authorities are rejected. A
-caller that accepts internationalized names must perform standards-correct
-Unicode and IDNA processing before calling this layer. The normalizer is
-deliberately smaller than the WHATWG URL algorithm.
+A `URL` object, a link's address, and `URLSearchParams` are script data that
+reach nothing by themselves; only the page's memory bounds them.
+
+One parser (`src/web_url.c`) turns what a page wrote into a serialized
+address: it follows the URL Standard, IDNA included. A result is used for a
+request or a document only when it also passes the stricter reader in
+`src/url.c`, which takes ASCII `http:` and `https:` addresses alone and
+refuses user information, port 0, whitespace, and control bytes.
 
 A host whose last label is a number is an IPv4 address however it is written
 (`134744072`, `0x08080808`, `8.8.2056`, octal parts), because the resolver
@@ -169,17 +174,21 @@ identity change: the browser claims no other browser, device or OS version.
 
 ### Per-site ARIA properties
 
-The ARIA reflection properties, ARIAMixin's string attributes (`role`,
-`ariaLabel` and the rest) and its element-reference attributes
-(`ariaLabelledByElements`, `ariaActiveDescendantElement` and the rest),
-exist only in realms whose document is on `google.com` or one of its
+Every page has the ARIA reflection properties that pages commonly set:
+`role`, `ariaAtomic`, `ariaChecked`, `ariaCurrent`, `ariaDisabled`,
+`ariaExpanded`, `ariaHidden`, `ariaLabel`, `ariaLive`, `ariaPressed` and
+`ariaSelected` (the `RV` rows in `src/js_runtime/reflected_attributes.inc`).
+
+The rest of ARIAMixin, its other string attributes and its element-reference
+attributes (`ariaLabelledByElements`, `ariaActiveDescendantElement` and the
+rest), exists only in realms whose document is on `google.com` or one of its
 subdomains (the list is in `src/site_identity.c`). Google's sign-in check
 compares an element's properties with a Chromium browser's; on other pages
-the members would cost resident bootstrap memory that no known page reads. A
-realm's own document URL decides, so a frame from `accounts.google.com` gets
-them inside any page, and a frame from another site inside a Google page does
-not. The `role` and `aria-*` content attributes work on every page; only the
-properties are absent.
+the members would cost resident bootstrap memory for little use. A realm's
+own document URL decides, so a frame from `accounts.google.com` gets them
+inside any page, and a frame from another site inside a Google page does not.
+The `aria-*` content attributes work on every page; only the properties are
+absent.
 
 ## Mixed content and HTTPS-first navigation
 
@@ -354,7 +363,7 @@ instead of guessing or weakening TLS after association.
 
 ## Cookie policy
 
-The browser session stores a fixed number of budget-owned cookies. Contextual
+The browser session stores a bounded number of budget-owned cookies. Contextual
 read and write APIs apply credential policy, host/domain and path matching,
 expiry, `Secure`, `HttpOnly`, `SameSite` Default/Lax/Strict/None,
 `Partitioned`, and the `__Secure-` and `__Host-` prefix requirements.
@@ -362,19 +371,20 @@ expiry, `Secure`, `HttpOnly`, `SameSite` Default/Lax/Strict/None,
 cannot set Secure cookies. Script access excludes HttpOnly values. Cookie names
 and serialized fields reject control, non-ASCII, and invalid token bytes.
 
-The jar holds 64 cookies overall, at most 32 for one exact domain, and 16 KiB
-of values; insertion over any of these limits evicts the oldest applicable
-entries so one origin cannot permanently deny storage to every other site.
+The jar's table grows from the page budget as cookies arrive. It holds at most
+1,024 cookies overall, 180 for one exact domain, and 128 KiB of values.
+Insertion over the domain limit evicts that domain's oldest cookie; over
+either of the others it evicts the oldest cookie of the domain that holds the
+most, so one origin cannot push out every other site's.
 Eviction keeps the overwrite rules: script cannot retire an HttpOnly cookie
 and an insecure origin cannot retire a Secure one. A cookie is refused only
-when what those rules let it retire would not make room. Paths through 319
-bytes remain inline. Exceptional paths through 2,047 bytes use an on-demand
-session pool capped at 8 KiB, so accepting a long URL does not enlarge every
-fixed PSP cookie entry.
+when what those rules let it retire would not make room. Paths of 320 through
+2,047 bytes share an allowance of 8 KiB beside the value quota.
 
-A request's Cookie field is bounded by `BROWSER_COOKIE_HEADER_CAPACITY`
-(4,096 bytes with its terminator), which every header builder, the fetch hop
-and the PSP transport share. When the matching cookies would not fit, the
+A page request's Cookie field is bounded by `BROWSER_COOKIE_HEADER_LIMIT`
+(16,384 bytes with its terminator) and takes the memory it needs; the YouTube
+provider's own requests use a fixed buffer of
+`BROWSER_COOKIE_HEADER_CAPACITY` (4,096 bytes). When the matching cookies would not fit, the
 lowest-priority ones are left out instead of the request going without
 cookies: a signed-in site's registered credential cookies are kept first
 (the YouTube provider registers Google's account cookies), then cookies
@@ -877,9 +887,18 @@ parser recognizes `allow-scripts`, `allow-same-origin`, `allow-forms`,
 `allow-top-navigation-by-user-activation`, and `allow-modals`; over-limit
 input remains deny-all. Scripts are not given a child runtime without
 `allow-scripts`, and a frame without `allow-same-origin` receives a unique
-opaque origin exposed as `"null"`. Forms, auxiliary windows, and child-driven
-top navigation are not implemented for child contexts, so their allow tokens
-cannot grant an absent capability. Changing a remote frame's URL or sandbox
+opaque origin exposed as `"null"`. A document the page makes itself keeps to
+the same rules: `srcdoc`, `blob:` and written documents have the embedding
+document's origin unless the sandbox takes it, a `data:` document always has
+an opaque one, and all of them run under a copy of the embedding document's
+content security policy with their own `<meta>` policies added. `frame-src`
+decides about `data:` and `blob:` addresses. A frame inside a sandboxed
+document has no permission that document lacks. A frame's own links, forms and
+`location` load in the frame, requested as its document's (with an opaque
+initiator if its origin is opaque); a form needs `allow-forms` and the
+document's `form-action`, and the holder's `frame-src` decides about the
+address. Auxiliary windows and child-driven top navigation are not implemented
+for child contexts, so their allow tokens cannot grant an absent capability. Changing a fetched frame's URL or sandbox
 policy retires its old runtime before constructing the replacement.
 
 Cross-context messages are capped at 16 queued records and 64 KiB of JSON each.
@@ -888,8 +907,11 @@ therefore be addressed only with `*`. Source origin and source/target lifecycle
 generations are captured at enqueue, so redirects, detachment, or DOM-handle
 reuse cannot relabel or redirect an older message. Cross-origin WindowProxy
 objects expose only the small messaging/lifecycle surface rather than falling
-through to page globals. Tilefinch does not create script-linked browsing contexts:
-`window.open()` returns `null` and every top/child `opener` is immutable `null`.
+through to page globals. Tilefinch does not create auxiliary browsing contexts:
+a `window.open()` that asks for a new window returns `null`, and every top/child
+`opener` is immutable `null`. With the name of a frame of the page it loads the
+address in that frame and returns the frame's WindowProxy; with `_self` it
+navigates the document itself.
 An opt-in desktop host can receive an HTTP(S) address requested during a
 top-level user activation. Qt opens it in a separate, transient context
 without sharing the source window's profile. This consumes the activation
@@ -1162,7 +1184,7 @@ signed glyph-component path.
 
 ## Explicitly incomplete areas
 
-The engine does not provide a complete WHATWG URL parser, complete
+The engine does not provide a complete
 Fetch/CORS/CSP or mixed-content policy, all-resource cache partitioning,
 certificate UI, a general permission model (the microphone is the only
 powerful feature a page can ask for; every other registered permission name

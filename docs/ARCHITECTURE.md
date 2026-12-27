@@ -218,27 +218,20 @@ stateDiagram-v2
     Committed --> Incumbent: candidate becomes active
 ```
 
-The incumbent page stays renderable while the candidate receives bytes,
-parses, resolves resources, runs admitted blocking scripts, and builds its
-authoritative layout. Before the old graph is destroyed, the candidate also
-prepares its controller and tile shell. The final adoption only moves state
-that is already owned, so it cannot allocate.
-
-Bind [delayed work](engineering/STREAMING_NAVIGATION.md#delayed-work) to its
+The incumbent stays renderable while the candidate loads, runs admitted
+scripts and prepares layout, controller and tiles. Adoption moves owned
+state without allocating or overwriting live session settings. Bind
+[delayed work](engineering/STREAMING_NAVIGATION.md#delayed-work) to its
 document, not the latest navigation attempt.
 
-Reader presentation rides the same transaction: after admitted scripts
-settle, one bounded content-shape pass classifies the page and installs a
-hidden semantic extraction beside the untouched raw DOM, and Reader CSS
-switches between the two without reparsing, keeping the nearest reading
-position. When Reader is already active, this happens before the candidate's
-first authoritative layout, so the page is not laid out twice
-([Reader mode](READER_MODE.md)).
+Basic, [Reader](READER_MODE.md), normal view, zoom and resize share a
+presentation commit. Only retire scripts after preparing the replacement.
+Reader switches between the original DOM and a hidden extraction without
+reparsing, preserving the nearest reading position. An already active Reader
+prepares the extraction before first layout to avoid laying out twice.
 
-A navigation failure leaves the incumbent usable and opens a bounded recovery
-surface over it (retry, Reader retry, and only the context actions that can
-help); Return simply shows the incumbent again, and no action publishes half
-a candidate with stale controller or render state.
+On failure, keep the incumbent usable. Offer only applicable recovery
+actions; Return shows the incumbent.
 
 ### 4. Work is budgeted in time as well as bytes
 
@@ -428,8 +421,8 @@ mutator. A page can own three kinds of realm; the last row is the
 | Realm | Bound | Isolation | Communicates by |
 |---|---|---|---|
 | same-origin nested frame | 16 contexts per parent runtime | a QuickJS context sharing the parent's heap and `Budget` | direct object access, as the platform requires |
-| dedicated Web Worker | 4 contexts per page runtime | its own context and global; structured clone across the boundary | messages queued as platform tasks |
-| loaded child document (`<iframe>` navigation) | 4 per page | its own document and images; a separate runtime for scripts | a generation-tagged, sequence-numbered message queue pumped by the owner |
+| dedicated Web Worker | 16 contexts per page runtime | its own context and global; structured clone across the boundary | messages queued as platform tasks |
+| loaded child document (`<iframe>` navigation) | up to 32 | its own document and images; a separate runtime for scripts | a generation-tagged, sequence-numbered message queue pumped by the owner |
 | shared worker | none: `SharedWorker` is a constructor shell that creates no realm | — | — (construction throws `NotSupportedError`) |
 
 Worker messages cross a structured-clone boundary and run on the same
@@ -551,14 +544,14 @@ clean `RangeError` a full table reports
 
 ### Computed style is one generated registry
 
-`getComputedStyle()` reports resolved values for the properties the engine
-supports, and only those: a disconnected element has an empty declaration
-block, and an unsupported name is absent rather than answered from a table of
-initial values. A single X-macro list, `COMPUTED_STYLE_PROPERTIES` in
+`getComputedStyle()` reports resolved values for the properties the engine lays
+out and paints with. A single X-macro list, `COMPUTED_STYLE_PROPERTIES` in
 `src/js_computed_style.c`, generates the property table, the identifiers the
-getter dispatches on, and per-row flags, so no value can resolve for an
-unlisted property. Values are serialized from the resolved style, never from
-authored text, so what script reads is what is painted. Resolved styles are
+getter dispatches on, and per-row flags. Those values are serialized from the
+resolved style, never from authored text, so what script reads is what is
+painted. `src/bootstrap/cssom-values.js` derives shorthands and flow-relative
+names, and answers standard properties nothing draws with the declared or
+initial value. A disconnected element has an empty block. Resolved styles are
 retained between reads, and every change that can alter a cascade drops what
 it can reach
 ([retention](engineering/JS_RUNTIME.md#computed-style-retention)).
@@ -761,7 +754,7 @@ author-facing limits are in the [Game Profile](GAME_PROFILE.md) and the
 
 Canvas 2D keeps two copies on purpose: an exact, lazily allocated RGBA backing
 array inside the page's QuickJS budget, and budget-owned native snapshots
-(up to four on PSP, up to sixteen with a large publication allowance).
+(as many as page memory allows).
 The JavaScript array is the exact mutable state that
 `getImageData()`, export, and canvas-to-canvas drawing require; the native
 snapshot is a stable presentation generation the renderer may read while

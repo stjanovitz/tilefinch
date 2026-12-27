@@ -112,7 +112,7 @@ background version checks leave them alone.
 | `tab-hibernation.bin` | `browser_tabs.c` | ≤ 16 KB + 16 B header | removed on rehydrate, on disabling hibernation, and at clean exit | tmp + remove + rename |
 | `http-cache.bin` (+`.bak`) | `session_persistence.c` | ≤ 5 MB per generation (payload further capped by the 1/2/4 MB cache setting) | user setting 0 removes it; "clear cache" removes it | backup rotation; a torn primary is removed after `.bak` recovery |
 | `local-storage.bin` (+`.bak`) | `session_persistence.c` | ≤ 5 MB per generation | disabling the setting removes it; "clear local storage" removes it | backup rotation, as above |
-| `youtube-login.bin` | `youtube_login.c` | ≤ 64 KiB | Sign out, clear cookies/YouTube site data, Never save, or Cookies & storage off | opt-in only; checksum, exclusive `.tmp` write and rename (remove + rename when FAT refuses replacement); no backup or exit write |
+| `youtube-login.bin` | `youtube_login.c` | ≤ 256 KiB | Sign out, clear cookies/YouTube site data, Never save, or Cookies & storage off | opt-in only; checksum, exclusive `.tmp` write and rename (remove + rename when FAT refuses replacement); no backup or exit write |
 | `tls-sessions.bin` (+`.bak`) | `tls_session_store.c` | ≤ 64 KB per generation (≤ 16 hosts × 2 sessions × 4 KB) | "clear HTTP caches" removes it; pruned of expired entries at load and save | backup rotation; a torn primary is removed after `.bak` recovery, and the whole file is a plain miss on any checksum, store-version, or Mbed-TLS-version-pin mismatch |
 | `entropy-seed.bin` | `psp_entropy.c` | 48 B | replaced once per boot, when the TLS entropy pool first seeds | direct overwrite; a torn, damaged or all-zero file is ignored (it is mixed in but never credited, so losing it costs nothing; see [PSP_TRANSPORT.md](engineering/PSP_TRANSPORT.md#entropy)) |
 | `site-storage/p-<hash>` | `session_site_storage.c` | per site, ≤ 4 MB live data; the log is compacted before it passes twice the dead-record threshold plus live data | **Settings → Device & storage → Site data & storage** deletes one; so does the site's **Clear data for this site** | append-only checksummed log; compaction writes `.tmp`, then remove + rename, and a load recovers a lone `.tmp` |
@@ -304,7 +304,8 @@ in RAM:
   When a write would pass it, the allowance doubles in the background, up to
   512 KiB per site and 1 MiB across all sites, but only while at least 3 MiB
   of the browser's budget would stay free. An OPFS file in RAM is at most
-  64 KiB.
+  64 KiB. A site can count on 256 items; past that the byte allowance and the
+  browser's budget decide, up to 16,384 per site and 32,768 in all.
 - A site that cannot grow gets `QuotaExceededError` for that write, and the
   browser offers the Memory Stick once: the prompt names the site, how much
   it has stored and needs, the 4 MiB Memory Stick limit, and the free space.
@@ -357,7 +358,7 @@ is **Ask**, with **Not now** selected. **Always** is an explicit remembered
 choice; **Never** removes the saved file and suppresses future prompts.
 `data/youtube-login.bin` contains only the provider's secure, unpartitioned
 cookies, never a password or the sign-in service's cookies. It is bounded to
-64 KiB and the session cookie-entry limit, checksummed, and replaced through a
+256 KiB and the session cookie-entry limit, checksummed, and replaced through a
 temporary file. There is no backup copy. The checksum detects corruption; it
 does not encrypt or authenticate the file. Anyone holding the card may be able
 to use the saved session.

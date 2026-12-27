@@ -429,7 +429,9 @@ static const LabCommand lab_commands[] = {
     {"dpad-right", LAB_INPUT, NULL},
     {"dpad-left", LAB_INPUT, NULL},
     {"tap", LAB_INPUT | LAB_PRIVATE, "tap X Y"},
-    {"pointer-move", LAB_INPUT, "pointer-move X Y"},
+    {"pointer-move", LAB_INPUT, "pointer-move|pointer-down|pointer-up X Y"},
+    {"pointer-down", LAB_INPUT, NULL},
+    {"pointer-up", LAB_INPUT, NULL},
     {"nub-drag", LAB_INPUT, "nub-drag X Y SAMPLES RAW_X RAW_Y"},
     {"click", LAB_INPUT | LAB_PRIVATE, "click TARGET|X Y"},
     {"focus-up", LAB_INPUT | LAB_PRIVATE,
@@ -458,7 +460,9 @@ static const LabCommand lab_commands[] = {
     {"activate", LAB_INPUT | LAB_PRIVATE, NULL},
     {"type", LAB_INPUT, "type TEXT"},
     {"osk", LAB_INPUT, "osk TEXT"},
-    {"backspace", LAB_INPUT, "backspace"},
+    {"backspace", LAB_INPUT, "backspace|delete"},
+    {"delete", LAB_INPUT, NULL},
+    {"caret", LAB_INPUT, "caret [shift-]left|right|home|end|all | ANCHOR CARET"},
     {"profile", 0u, "profile [LABEL]"},
     {"work", 0u, "work [LABEL]"},
     {"canvas-blit", LAB_PRIVATE, "canvas-blit reference|fast|stats"},
@@ -757,7 +761,7 @@ static size_t loop_fetches_in_flight(const NavigationSession *navigation,
         ? 0 : page->script_result.async_network_pending_logical;
     for (size_t i = 0; i < page->frame_count
                        && i < NAVIGATION_FRAME_LIMIT; i++) {
-        const NavigationFrame *frame = &page->frames[i];
+        const NavigationFrame *frame = page->frames[i];
         if (frame->runtime == NULL) continue;
         *scripts += frame->script_result.async_network_active_native;
         *waiting += frame->script_result.async_network_pending_logical;
@@ -1940,17 +1944,22 @@ bool interactive_run_command_loop(FILE *commands, bool interactive,
                 ok = x >= 0 && y >= 0
                     && browser_engine_focus_at(engine, (int) x, (int) y);
             }
-        } else if (strcmp(line, "pointer-move") == 0 && argument != NULL) {
-            /* Layout reuse study: the nub cursor's pointer-move, which the
-               PSP sends on every frame the cursor moves. */
+        } else if (strncmp(line, "pointer-", 8) == 0 && argument != NULL) {
+            /* One phase of the nub cursor: the move the PSP sends on every
+               frame the cursor moves, or X's press and release, whose click
+               completes as `click` does. */
+            ControllerPointerPhase phase = strcmp(line, "pointer-down") == 0
+                ? CONTROLLER_POINTER_DOWN : strcmp(line, "pointer-up") == 0
+                ? CONTROLLER_POINTER_UP : CONTROLLER_POINTER_MOVE;
             char *end = NULL;
             long x = strtol(argument, &end, 10);
             long y = end == argument ? -1 : strtol(end, NULL, 10);
             bool activate = false, page_changed = false;
             ok = x >= 0 && y >= 0
                 && browser_engine_pointer_event(
-                       engine, CONTROLLER_POINTER_MOVE, (int) x, (int) y,
+                       engine, phase, (int) x, (int) y,
                        &activate, &page_changed);
+            pointer_activation_pending = ok && activate;
         } else if (strcmp(line, "nub-drag") == 0 && argument != NULL) {
             /* Replay raw analog samples and held Cross, through the same UI
                state and browser dispatch as the PSP frontend. */
@@ -2110,6 +2119,19 @@ bool interactive_run_command_loop(FILE *commands, bool interactive,
             }
         } else if (strcmp(line, "backspace") == 0) {
             ok = browser_engine_backspace(engine);
+        } else if (strcmp(line, "delete") == 0) {
+            ok = browser_engine_delete_forward(engine);
+        } else if (strcmp(line, "caret") == 0 && argument != NULL) {
+            static const char *const moves[] = {
+                "left", "right", "home", "end", "all"};
+            bool extend = strncmp(argument, "shift-", 6) == 0;
+            unsigned anchor, caret;
+            if (sscanf(argument, "%u %u", &anchor, &caret) == 2)
+                ok = browser_engine_select_text(engine, anchor, caret);
+            else for (size_t i = 0; i < 5; i++)
+                if (strcmp(argument + (extend ? 6 : 0), moves[i]) == 0)
+                    ok = browser_engine_move_caret(
+                        engine, (ControllerCaretMove) i, extend);
         } else if (strcmp(line, "js") == 0 && argument != NULL) {
             /* Lab diagnostic: evaluate an expression in the page realm and
                print its completion value (or error), so command scripts can

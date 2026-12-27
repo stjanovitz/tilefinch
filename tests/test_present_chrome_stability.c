@@ -32,15 +32,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CHECK(condition) \
-    do { \
-        if (!(condition)) { \
-            fprintf(stderr, "FAILED %s:%d: %s\n", __FILE__, __LINE__, \
-                    #condition); \
-            failures++; \
-        } \
-    } while (0)
-
 enum { SCREEN_WIDTH = 480, SCREEN_HEIGHT = 272 };
 enum { SOURCE_WIDTH = 640, SOURCE_HEIGHT = 360 };
 enum { CONTROL_BAR_HEIGHT = 78, HINT_BAR_HEIGHT = 38 };

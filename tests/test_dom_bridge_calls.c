@@ -652,6 +652,101 @@ static int test_auto_direction_follows_text(void)
     return 0;
 }
 
+/* A control changes the form's match, including rules selecting a sibling
+   outside the form. Read both caches between writes in the same turn. */
+static bool open_cached_form(BridgePage *page, const char *html)
+{
+    /* Small documents do not allocate the retained layout cache. */
+    char body[4096];
+    size_t n = strlen(html);
+    if (n >= sizeof(body) - 260 * 7) return false;
+    memcpy(body, html, n);
+    for (unsigned i = 0; i < 260; i++, n += 7) memcpy(body + n, "<b></b>", 7);
+    body[n] = 0;
+    return bridge_page_open(page, body) && page->session.page.layout_reuse;
+}
+
+static int test_form_style_reach(void)
+{
+    BridgePage page;
+    static const char *cases[][3] = {
+        {"<div id=p><input required></div>", "p.textContent='gone'", "80px:80,40px:40"},
+        {"<select required id=p><option value='' selected>Pick</option>"
+         "<option value=yes>Yes</option></select>", "p.value='yes'", "80px:80,40px:40"},
+        {"<fieldset disabled id=p><legend><input required></legend></fieldset>",
+         "p.insertBefore(document.createElement('legend'),p.firstChild)", "80px:80,40px:40"}
+    };
+    for (size_t i = 0; i < sizeof(cases)/sizeof(cases[0]); i++) {
+        char html[512], script[512];
+        snprintf(html, sizeof(html), "<!doctype html><style>#badge{width:40px}"
+            "form:invalid + #badge{width:80px}</style>"
+            "<form>%s</form><div id=badge></div>", cases[i][0]);
+        snprintf(script, sizeof(script), "(()=>{const p=document.getElementById('p'),"
+            "b=document.getElementById('badge'),"
+            "read=()=>getComputedStyle(b).width+':'+b.offsetWidth;"
+            "const before=read();%s;pocSummary=before+','+read();})()", cases[i][1]);
+        CHECK(open_cached_form(&page, html));
+        CHECK(bridge_page_eval(&page, script, cases[i][2]));
+        CHECK(bridge_page_close(&page));
+    }
+    /* Reclaim the removed control before layout can consume the journal.
+       The radio in the other section still lost its checked peer. */
+    CHECK(open_cached_form(&page,
+        "<!doctype html><style>#badge{width:40px}"
+        "input:indeterminate+#badge{width:80px}</style>"
+        "<section><input type=radio name=q><div id=badge></div></section>"
+        "<aside><input type=radio name=q checked id=gone></aside>"));
+    CHECK(bridge_page_eval(&page,
+        "globalThis.peer=document.getElementById('badge');"
+        "pocSummary=''+peer.offsetWidth;document.getElementById('gone').remove()", "40"));
+    ScriptRuntime *rt = page.session.page.runtime;
+    (void) script_runtime_gc_probe_us(rt);
+    bool retired = false;
+    for (unsigned i = 0; !retired && i < 8; i++) {
+        ScriptResult result = {0};
+        CHECK(script_runtime_evaluate_diagnostic(rt, "void 0", "tick", &result));
+        (void) script_runtime_advance(rt, 16, 4, &result);
+        ScriptMutationJournal *journal = script_runtime_pending_journal(rt);
+        CHECK(journal && !journal->overflowed);
+        for (size_t j = 0; j < journal->count; j++) {
+            ScriptMutationRecord *r = &journal->records[j];
+            retired |= r->kind == SCRIPT_MUTATION_CHILD_LIST && !r->node && r->scope;
+        }
+    }
+    CHECK(retired);
+    CHECK(bridge_page_eval(&page, "pocSummary=''+peer.offsetWidth", "80"));
+    CHECK(bridge_page_close(&page));
+    CHECK(bridge_page_open(&page,
+        "<!doctype html><style>#badge{width:40px}"
+        "form:invalid + #badge{width:80px}</style>"
+        "<form><div><input id=field></div></form><div id=badge></div>"));
+    CHECK(bridge_page_eval(&page,
+        "(()=>{const f=document.getElementById('field'),"
+        "b=document.getElementById('badge'),"
+        "read=()=>getComputedStyle(b).width+':'+b.offsetWidth;"
+        "const out=[read()];f.setAttribute('required','');out.push(read());"
+        "f.removeAttribute('required');out.push(read());"
+        "globalThis.pocSummary=out.join();})()",
+        "40px:40,80px:80,40px:40"));
+    CHECK(bridge_page_close(&page));
+    CHECK(bridge_page_open(&page,
+        "<!doctype html><style>input{width:40px;box-sizing:border-box}"
+        "input:indeterminate{width:80px;color:red}</style>"
+        "<section><div><input type=radio name=q id=a></div></section>"
+        "<aside><div id=target></div></aside>"));
+    CHECK(bridge_page_eval(&page,
+        "(()=>{const a=document.getElementById('a'),"
+        "p=document.getElementById('target'),"
+        "read=()=>+(getComputedStyle(a).color==='rgb(255, 0, 0)');"
+        "const t=document.createElement('input');t.type='radio';"
+        "t.name='q';t.checked=true;const out=[read()];"
+        "p.appendChild(t);out.push(read());t.remove();out.push(read());"
+        "globalThis.pocSummary=out.join();})()",
+        "1,0,1"));
+    CHECK(bridge_page_close(&page));
+    return 0;
+}
+
 /* A shadow root on a detached host (a feature probe) cannot change what
    renders, so it must not hold the page on the shadow-aware slow paths; it
    counts from the change that connects its host, and stops counting when
@@ -1455,6 +1550,7 @@ int main(void)
     CHECK(test_query_all_list_semantics() == 0);
     CHECK(test_stream_dom_fast_paths() == 0);
     CHECK(test_auto_direction_follows_text() == 0);
+    CHECK(test_form_style_reach() == 0);
     CHECK(test_shadow_roots_count_when_connected() == 0);
     CHECK(test_computed_style_variables_follow_changes() == 0);
     CHECK(test_detached_native_interop_and_template_display() == 0);
