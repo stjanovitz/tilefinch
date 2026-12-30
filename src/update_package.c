@@ -1,26 +1,7 @@
 #include "tilefinch/update.h"
+#include "tilefinch/binary_cursor.h"
 
 #include <string.h>
-
-static uint16_t package_u16(const uint8_t *bytes)
-{
-    return (uint16_t) ((uint16_t) bytes[0] << 8 | bytes[1]);
-}
-
-static uint32_t package_u32(const uint8_t *bytes)
-{
-    return (uint32_t) bytes[0] << 24
-        | (uint32_t) bytes[1] << 16
-        | (uint32_t) bytes[2] << 8 | bytes[3];
-}
-
-static uint64_t package_u64(const uint8_t *bytes)
-{
-    uint64_t value = 0;
-    for (size_t index = 0; index < 8; index++)
-        value = value << 8 | bytes[index];
-    return value;
-}
 
 static bool path_component_valid(const char *start, size_t length)
 {
@@ -108,17 +89,23 @@ static TilefinchUpdateStatus parse_package_table(
 {
     if (bytes == NULL || package == NULL)
         return TILEFINCH_UPDATE_INVALID_ARGUMENT;
-    if (length < 16u) return TILEFINCH_UPDATE_TRUNCATED;
-    if (memcmp(bytes, magic, 8u) != 0)
+    TfCursor cursor = tf_cursor_init(bytes, length);
+    if (tf_cursor_remaining(&cursor) < 16u) return TILEFINCH_UPDATE_TRUNCATED;
+    if (!tf_cursor_expect_bytes(&cursor, magic, 8u))
         return TILEFINCH_UPDATE_BAD_MAGIC;
-    uint16_t schema = package_u16(bytes + 8);
-    uint16_t count = package_u16(bytes + 10);
-    uint32_t table_length = package_u32(bytes + 12);
+    uint16_t schema = 0u, count = 0u;
+    uint32_t table_length = 0u;
+    if (!tf_cursor_read_u16_be(&cursor, &schema)
+        || !tf_cursor_read_u16_be(&cursor, &count)
+        || !tf_cursor_read_u32_be(&cursor, &table_length))
+        return TILEFINCH_UPDATE_TRUNCATED;
     if (schema != 1) return TILEFINCH_UPDATE_UNSUPPORTED_SCHEMA;
     if (count == 0 || count > TILEFINCH_UPDATE_MAX_FILES
         || table_length > TILEFINCH_UPDATE_MAX_PACKAGE_TABLE_BYTES - 16u)
         return TILEFINCH_UPDATE_LIMIT;
-    if (table_length > length - 16u) return TILEFINCH_UPDATE_TRUNCATED;
+    TfCursor table = {0};
+    if (!tf_cursor_subcursor(&cursor, table_length, &table))
+        return TILEFINCH_UPDATE_TRUNCATED;
     uint64_t payload_start = UINT64_C(16) + table_length;
     if (payload_start > package_size) return TILEFINCH_UPDATE_TRUNCATED;
     TilefinchUpdatePackage parsed = {
@@ -126,25 +113,23 @@ static TilefinchUpdateStatus parse_package_table(
         .table_length = table_length,
         .payload_start = payload_start
     };
-    size_t at = 16, table_end = 16u + table_length;
     uint64_t expected_offset = payload_start;
     for (size_t index = 0; index < count; index++) {
-        if (at >= table_end) return TILEFINCH_UPDATE_TRUNCATED;
-        uint8_t path_length = bytes[at++];
+        uint8_t path_length = 0u;
+        if (!tf_cursor_read_u8(&table, &path_length))
+            return TILEFINCH_UPDATE_TRUNCATED;
         if (path_length == 0 || path_length > TILEFINCH_UPDATE_MAX_PATH_BYTES
-            || path_length > table_end - at) return TILEFINCH_UPDATE_BAD_PATH;
-        memcpy(parsed.entries[index].path, bytes + at, path_length);
+            || !tf_cursor_read_bytes(&table, parsed.entries[index].path,
+                                     path_length))
+            return TILEFINCH_UPDATE_BAD_PATH;
         parsed.entries[index].path[path_length] = '\0';
-        at += path_length;
         if (!path_allowed(parsed.entries[index].path))
             return TILEFINCH_UPDATE_BAD_PATH;
-        if (table_end - at < 48u) return TILEFINCH_UPDATE_TRUNCATED;
-        parsed.entries[index].size = package_u64(bytes + at);
-        at += 8;
-        memcpy(parsed.entries[index].sha256, bytes + at, 32);
-        at += 32;
-        parsed.entries[index].payload_offset = package_u64(bytes + at);
-        at += 8;
+        if (!tf_cursor_read_u64_be(&table, &parsed.entries[index].size)
+            || !tf_cursor_read_bytes(&table, parsed.entries[index].sha256, 32u)
+            || !tf_cursor_read_u64_be(&table,
+                                      &parsed.entries[index].payload_offset))
+            return TILEFINCH_UPDATE_TRUNCATED;
         if (parsed.entries[index].size == 0
             || parsed.entries[index].payload_offset != expected_offset
             || parsed.entries[index].size > package_size - expected_offset) {
@@ -156,7 +141,7 @@ static TilefinchUpdateStatus parse_package_table(
                               parsed.entries[index].path))
                 return TILEFINCH_UPDATE_DUPLICATE_PATH;
     }
-    if (at != table_end || expected_offset != package_size)
+    if (!tf_cursor_eof(&table) || expected_offset != package_size)
         return TILEFINCH_UPDATE_PACKAGE_MISMATCH;
     *package = parsed;
     return TILEFINCH_UPDATE_OK;

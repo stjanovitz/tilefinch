@@ -63,9 +63,15 @@ void navigation_cancel(NavigationSession *session, uint64_t generation)
 bool navigation_deferred_target_live(
     const NavigationPage *page, const ImagePriorityTarget *target)
 {
-    return target->node != NULL && (target->weak_handle == 0
+    if (page == NULL || target == NULL || target->node == NULL) return false;
+    if (target->source != NULL
+        && page->deferred_image_sheet_generation
+               != page->stylesheet.build_generation) {
+        return false;
+    }
+    return target->weak_handle == 0
         || (page->runtime != NULL && script_runtime_node_handle_resolve_connected(
-                page->runtime, target->weak_handle) == target->node));
+                page->runtime, target->weak_handle) == target->node);
 }
 
 void navigation_destroy(NavigationSession *session)

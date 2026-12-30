@@ -9,7 +9,7 @@ fail. It runs no tests and no emulator.
 
     scripts/check-presets.py                 every preset
     scripts/check-presets.py --host-only     presets that need no PSP SDK
-    scripts/check-presets.py --preset psp-replay --preset sanitize
+    scripts/check-presets.py --preset psp-http1 --preset sanitize
     scripts/check-presets.py --list
 
 A preset with a build preset of the same name builds that build preset's

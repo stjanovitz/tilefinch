@@ -219,7 +219,7 @@ try{
         script = r'''
 const fs=require('fs'),vm=require('vm'),path=require('path');
 const source=fs.readFileSync(path.join(path.dirname(process.argv[1]),'../src/bootstrap/intl.js'),'utf8');
-const engine=vm.createContext({});vm.runInContext('globalThis.__tilefinchEventInterfaces=Object.freeze({__proto__:null,TypeError,RangeError,WeakMap,Array,Date});Intl=undefined;'+source,engine);
+const engine=vm.createContext({});vm.runInContext('globalThis.__tilefinchEventInterfaces=Object.freeze({__proto__:null,TypeError,RangeError,WeakMap,Array,Date});Intl=undefined;',engine);vm.runInContext(source,engine)({});
 const native=Intl.NumberFormat;
 const capture=require(process.argv[1]);
 globalThis.location={href:'https://parts.test/'};globalThis.top=globalThis;
@@ -1660,11 +1660,12 @@ capture.installReplayEnvironment({
 const instant = 1700000000042;
 const fs = require('node:fs'), vm = require('node:vm'), path = require('node:path');
 const engine = vm.createContext({});
-vm.runInContext('globalThis.__tilefinchEventInterfaces=Object.freeze({__proto__:null,TypeError,RangeError,WeakMap,Array,Date});__tilefinchDefaultTimeZone=Intl.DateTimeFormat().resolvedOptions().timeZone; Intl = undefined;' + fs.readFileSync(
-  path.join(path.dirname(process.argv[1]), '../src/bootstrap/intl.js'), 'utf8'), engine);
+vm.runInContext('globalThis.__tilefinchEventInterfaces=Object.freeze({__proto__:null,TypeError,RangeError,WeakMap,Array,Date});var __tz=Intl.DateTimeFormat().resolvedOptions().timeZone; Intl = undefined;', engine);
+vm.runInContext(fs.readFileSync(
+  path.join(path.dirname(process.argv[1]), '../src/bootstrap/intl.js'), 'utf8'), engine)({__proto__:null,defaultTimeZone:engine.__tz});
 function segmentState(Constructor) {
   return ['grapheme', 'word', 'sentence'].flatMap(granularity =>
-    ['Hello 🌏! Next sentence.', 'a\u0301 日本語', "one’s word\n"].map(text => {
+    ['Hello 🌏! Next sentence.', 'a\u0301 日本語', "one’s word\n", "abcあカレー _ 3\u202f500"].map(text => {
       const segmenter = new Constructor('en_US', {granularity});
       const result = segmenter.segment(text);
       return [segmenter.resolvedOptions(), Array.from(result),
@@ -1704,6 +1705,7 @@ process.stdout.write(JSON.stringify({
   locale: String(new Intl.Locale("en_US")),
   collator: new Intl.Collator("en-US", { numeric: true }).compare("a2", "a10"),
   relative: new Intl.RelativeTimeFormat("en-US", { numeric: "auto" }).format(-1, "day"),
+  relativeDe: new Intl.RelativeTimeFormat("de", { numeric: "auto" }).format(-2, "day"),
   list: new Intl.ListFormat("en-US").format(["a", "b", "c"]),
   display: new Intl.DisplayNames("en-US", { type: "region" }).of("US"),
   localeCall, pluralCall,
@@ -1773,6 +1775,7 @@ process.stdout.write(JSON.stringify({
         self.assertEqual(state["locale"], "en-US")
         self.assertEqual(state["collator"], -1)
         self.assertEqual(state["relative"], "yesterday")
+        self.assertEqual(state["relativeDe"], "vorgestern")
         self.assertEqual(state["list"], "a, b, and c")
         self.assertEqual(state["display"], "United States")
         self.assertEqual((state["localeCall"], state["pluralCall"]), ("TypeError", "TypeError"))

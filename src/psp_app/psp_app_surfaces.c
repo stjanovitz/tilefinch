@@ -246,6 +246,11 @@ void psp_home_sync_ui(
 void psp_show_native_home(PspApp *app)
 {
     if (app == NULL) return;
+    if (app->browser != NULL && app->browser->view != NULL
+        && tilefinch_view_in_portal(app->browser->view)) {
+        tilefinch_view_end_portal(app->browser->view);
+    }
+    app->process->presentation.ui.captive_portal_active = false;
     psp_home_sync_ui(&app->process->presentation.ui, &app->process->presentation.home_surface, app->browser->profile, app->browser->view, true);
     psp_ui_show_home(&app->process->presentation.ui);
     psp_tabs_sync_ui(&app->process->presentation.ui, app->browser->view, &app->process->presentation.tab_view);
@@ -344,7 +349,8 @@ void psp_collections_sync_ui(
     const unsigned char *icons[OFFLINE_LIBRARY_ITEM_LIMIT] = {0};
     uint32_t stale = 0;
     for (size_t at = 0; section == PSP_UI_COLLECTION_SAVED
-             && offline_store != NULL && at < offline_store->library->count;
+             && offline_store != NULL && offline_store->library != NULL
+             && at < offline_store->library->count;
          at++) {
         const OfflineLibraryItem *item = &offline_store->library->items[at];
         if (item->type != OFFLINE_ITEM_WEB_APP) continue;

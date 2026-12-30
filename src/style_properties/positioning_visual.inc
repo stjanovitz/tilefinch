@@ -167,7 +167,7 @@ static bool style_property_content(const StylePropertyParse *parse)
             size_t attribute_length = strlen(resolved);
             trim(&attribute, &attribute_length);
             if (style->generated_content && attribute_length > 6
-                && memcmp(attribute, "attr(", 5) == 0
+                && strncasecmp(attribute, "attr(", 5) == 0
                 && attribute[attribute_length - 1] == ')') {
                 attribute += 5;
                 attribute_length -= 6;

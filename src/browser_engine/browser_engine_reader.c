@@ -248,6 +248,31 @@ static bool finish_presentation(BrowserEngine *engine,
     return true;
 }
 
+/* The device adapter owns a fixed-size surface. Swapping its axes neither
+   reallocates it nor changes its tile quota. Candidate admission binds the
+   same backing pixels and never draws into them before commit. */
+bool browser_engine_transpose_view(BrowserEngine *engine)
+{
+    if (!engine || engine->state != BROWSER_ENGINE_ACTIVE || !engine->framebuffer ||
+        !engine->controller_ready || browser_engine_navigation_pending(engine) ||
+        engine->candidate_shell_prepared || engine->candidate_render.budget) return false;
+#ifdef TILEFINCH_LIBRARY_DISPLAY
+    if (engine->frame_held) return false;
+#endif
+    BrowserDeviceProfile *device = &engine->config.device;
+    int width = device->framebuffer_height, height = device->framebuffer_width;
+    if (height > TILEFINCH_MAX_HEIGHT || width > TILEFINCH_MAX_WIDTH) return false;
+    lxb_dom_node_t *focus = controller_focused_node(&engine->controller);
+    NavigationUserCssTransaction *transaction = navigation_resize_begin(
+        &engine->navigation, width, height);
+    if (!transaction || !finish_presentation(engine, transaction,
+            &(PresentationCommit){.intent = PRESENT_RESIZE, .focus = focus})) return false;
+    device->framebuffer_width = device->navigation_viewport_width = width;
+    engine->navigation.device_viewport_height = device->framebuffer_height = height;
+    browser_engine_clear_error(engine);
+    return true;
+}
+
 #ifdef TILEFINCH_HOST_VIEWS
 bool browser_engine_resize_view(BrowserEngine *engine, int width, int height)
 {
@@ -1461,8 +1486,8 @@ static bool browser_engine_commit_media_card(
     bool document_refreshed = document_refresh(document);
     if (document_refreshed && wrapped_image == NULL) {
         lxb_dom_node_t *nodes[] = {card};
-        uintptr_t base = (uintptr_t) page->images.items;
-        size_t count = page->images.count;
+        /* A new poster can move the table even if layout later fails. */
+        navigation_bind_page_images_moved(&engine->navigation);
         /* Poster refusal is soft: the browser-colored card and play glyph
            remain useful. A successful exact-node refresh is still charged to
            the ordinary page image budget and policy pipeline. */
@@ -1478,8 +1503,6 @@ static bool browser_engine_commit_media_card(
                 page->resource_scheduler,
                 engine->navigation.browser_session)) {
             engine->navigation.images = &page->images;
-            /* A new poster can move the table even if layout later fails. */
-            navigation_rebind_appended_images(&engine->navigation, base, count);
             layout_reuse_cache_update_images(
                 page->layout_reuse, &page->images);
         }

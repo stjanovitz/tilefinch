@@ -153,11 +153,10 @@ static void sibling_path(char *output, size_t size, const char *argv0,
 {
     if (output == NULL || size == 0) return;
     const char *slash = argv0 == NULL ? NULL : strrchr(argv0, '/');
-    if (slash == NULL) {
-        snprintf(output, size, "%s", name);
-        return;
-    }
-    snprintf(output, size, "%.*s/%s", (int) (slash - argv0), argv0, name);
+    int written = slash == NULL
+        ? snprintf(output, size, "%s", name)
+        : snprintf(output, size, "%.*s/%s", (int) (slash - argv0), argv0, name);
+    if (written <= 0 || (size_t) written >= size) output[0] = '\0';
 }
 
 static size_t append_literal(char *buffer, size_t capacity, size_t used,

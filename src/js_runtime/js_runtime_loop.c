@@ -152,7 +152,8 @@ bool script_runtime_poll_tasks(ScriptRuntime *runtime, ScriptTaskSchedule *sched
 {
     if (runtime == NULL || runtime->runtime == NULL) return false;
     if (js_rt_runtime_checkpoint_pending(runtime)
-        || js_rt_dynamic_classic_continuation_pending(runtime))
+        || js_rt_dynamic_classic_continuation_pending(runtime)
+        || runtime->host_state[SCRIPT_HOST_STATE_SCROLL_PENDING] != 0)
         return true;
     if (js_rt_image_preloads_pending(runtime) != 0 || runtime->image_load_pending != 0) return true;
     double due = runtime_task_due_in_ms(runtime);
@@ -550,9 +551,14 @@ bool script_runtime_scheduler_snapshot(
     if (runtime == NULL || snapshot == NULL) return false;
     *snapshot = (ScriptSchedulerSnapshot) {0};
     JSValue values = JS_UNDEFINED;
+    bool values_is_array = false;
     if (!js_runtime_call_host(runtime, SCRIPT_HOST_SCHEDULER_SNAPSHOT,
                            0, NULL, &values)
-        || !JS_IsArray(runtime->context, values)) {
+        || !js_rt_is_array(runtime->context, values, &values_is_array)
+        || !values_is_array) {
+        if (JS_HasException(runtime->context)) {
+            JS_FreeValue(runtime->context, JS_GetException(runtime->context));
+        }
         JS_FreeValue(runtime->context, values);
         return false;
     }
@@ -927,9 +933,15 @@ static bool runtime_dispatch_image_load(ScriptRuntime *runtime, bool *dispatched
                 : !js_rt_image_load_remembered(
                       &runtime->bridge, node, &width, &height)))
             continue;
-        state->delivered = true;
         JSValue arguments[2] = {JS_NewInt64(runtime->context, state->handle),
                                 JS_NewString(runtime->context, "load")};
+        if (JS_IsException(arguments[1])) {
+            js_rt_record_exception(runtime->context, &runtime->result);
+            JS_FreeValue(runtime->context, arguments[0]);
+            JS_FreeValue(runtime->context, arguments[1]);
+            return false;
+        }
+        state->delivered = true;
         bool ok = js_runtime_call_captured(
             runtime, runtime->host_callbacks[SCRIPT_HOST_DISPATCH_HANDLE],
             "image load", 2, arguments, NULL);
@@ -1228,25 +1240,6 @@ bool script_runtime_advance(ScriptRuntime *runtime, unsigned elapsed_ms,
 
     bool classic_continuation =
         js_rt_dynamic_classic_continuation_pending(runtime);
-    /* Native input may update the viewport many times between event-loop
-       turns. The captured bridge emits at most one window/visualViewport
-       pair here, after the final position is already observable. A continued
-       classic script must remain the only author task until it completes. */
-    if (!classic_continuation
-        && runtime->host_state[SCRIPT_HOST_STATE_SCROLL_PENDING] != 0
-        && !runtime->scroll_waits_for_jobs
-#ifdef TILEFINCH_LIBRARY
-        && (!tf_turn || (!js_rt_runtime_checkpoint_pending(runtime)
-                         && tf_turn_admit(TILEFINCH_PHASE_RUNTIME)))
-#endif
-        && !js_runtime_call_captured(
-               runtime, runtime->host_callbacks[SCRIPT_HOST_FLUSH_PAGE_SCROLL],
-               "page scroll dispatch", 0, NULL, NULL)) {
-        runtime->result.success = false;
-        js_rt_runtime_update_frame_result(runtime, result);
-        return false;
-    }
-
     /* A task is never followed by another task until its bounded QuickJS job
        checkpoint has run. If the 64-job checkpoint remains non-empty, defer
        all later tasks to the next host turn instead of reordering them. */
@@ -1255,6 +1248,31 @@ bool script_runtime_advance(ScriptRuntime *runtime, unsigned elapsed_ms,
         if (runtime->profile != NULL) runtime->profile->micro_site = 1;
         ok = js_rt_runtime_checkpoint(runtime, true);
         if (runtime->profile != NULL) runtime->profile->micro_site = 0;
+        microtask_elapsed_ns += js_rt_monotonic_time_ns() - phase_started;
+    }
+    /* Native input may update the viewport many times between event-loop
+       turns. The captured bridge emits at most one window/visualViewport
+       pair here, after the final position is already observable. Jobs an
+       earlier turn left over come first, and so before this turn's tasks,
+       which may leave more: a page busy on every turn still gets its scroll
+       events. A continued classic script must remain the only author task
+       until it completes. */
+    if (ok && !classic_continuation
+        && !js_rt_runtime_checkpoint_pending(runtime)
+        && runtime->host_state[SCRIPT_HOST_STATE_SCROLL_PENDING] != 0
+#ifdef TILEFINCH_LIBRARY
+        && (!tf_turn || tf_turn_admit(TILEFINCH_PHASE_RUNTIME))
+#endif
+        ) {
+        if (!js_runtime_call_captured(
+                runtime, runtime->host_callbacks[SCRIPT_HOST_FLUSH_PAGE_SCROLL],
+                "page scroll dispatch", 0, NULL, NULL)) {
+            runtime->result.success = false;
+            js_rt_runtime_update_frame_result(runtime, result);
+            return false;
+        }
+        phase_started = js_rt_monotonic_time_ns();
+        ok = js_rt_runtime_checkpoint(runtime, true);
         microtask_elapsed_ns += js_rt_monotonic_time_ns() - phase_started;
     }
     size_t remaining = callback_budget;

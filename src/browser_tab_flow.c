@@ -1,4 +1,5 @@
 #include "tilefinch/browser_tab_flow.h"
+#include "tilefinch/media_capture.h"
 #include "store_io.h"
 #include <stdio.h>
 #include <string.h>
@@ -113,6 +114,9 @@ BrowserTabRequestResult browser_tabs_request(
         (void) browser_tabs_finish(tabs, engine, transition, false, false, NULL);
         return BROWSER_TAB_REQUEST_CAPTURE_FAILED;
     }
+    /* Never keep hardware microphone capture running across a tab switch or
+       new-tab navigation while the incumbent runtime waits for commit. */
+    tilefinch_media_capture_stop(MEDIA_CAPTURE_END_NAVIGATION);
     return BROWSER_TAB_REQUEST_LOAD;
 }
 

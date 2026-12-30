@@ -422,6 +422,7 @@ typedef struct {
     uint64_t pending_page_input_us[4];
     uint8_t pending_page_input_count;
     bool page_input_yield_boundary;
+    bool page_input_yield_scroll_only;
     uint8_t pending_page_input_dropped;
     /* The media actions the owner derived from media_presses, newest of
        each kind (psp_ui_media_press_queue_settle): the timeline action is

@@ -163,8 +163,39 @@ static int game_audio_thread(SceSize argument_size, void *arguments)
 
 static void game_audio_platform_suspend(TilefinchGameAudio *audio);
 
+/* Cap Web Audio across all realms (top-level + iframes) so untrusted frames
+   cannot exhaust all 8 PSP hardware audio channels and starve native media. */
+#define GAME_AUDIO_MAX_PROCESS_CHANNELS 2u
+static _Atomic unsigned game_audio_active_channels;
+
+static bool game_audio_claim_channel_quota(void)
+{
+    unsigned current = atomic_load_explicit(
+        &game_audio_active_channels, memory_order_relaxed);
+    while (current < GAME_AUDIO_MAX_PROCESS_CHANNELS) {
+        if (atomic_compare_exchange_weak_explicit(
+                &game_audio_active_channels, &current, current + 1u,
+                memory_order_acq_rel, memory_order_relaxed))
+            return true;
+    }
+    return false;
+}
+
+static void game_audio_release_channel_quota(void)
+{
+    unsigned current = atomic_load_explicit(
+        &game_audio_active_channels, memory_order_relaxed);
+    while (current > 0u) {
+        if (atomic_compare_exchange_weak_explicit(
+                &game_audio_active_channels, &current, current - 1u,
+                memory_order_acq_rel, memory_order_relaxed))
+            return;
+    }
+}
+
 static bool game_audio_platform_start(TilefinchGameAudio *audio)
 {
+    if (audio->dma_abandoned) return false;
     /* A device output fault can end the worker without a browser-thread
        command. Reap that completed generation before creating a replacement;
        a nonnegative SceUID alone does not prove that a thread is live. */
@@ -172,12 +203,17 @@ static bool game_audio_platform_start(TilefinchGameAudio *audio)
         && atomic_load_explicit(
                &audio->worker_exited, memory_order_acquire)) {
         game_audio_platform_suspend(audio);
+        if (audio->dma_abandoned) return false;
     }
     if (audio->thread >= 0) return true;
+    if (!game_audio_claim_channel_quota()) return false;
     audio->channel = sceAudioChReserve(
         PSP_AUDIO_NEXT_CHANNEL, TILEFINCH_GAME_AUDIO_OUTPUT_FRAMES,
         PSP_AUDIO_FORMAT_STEREO);
-    if (audio->channel < 0) return false;
+    if (audio->channel < 0) {
+        game_audio_release_channel_quota();
+        return false;
+    }
     audio->event = sceKernelCreateEventFlag(
         "tilefinch_game_audio", 0, 0, NULL);
     if (audio->event < 0) goto fail;
@@ -204,7 +240,9 @@ fail:
         audio->event = -1;
     }
     if (audio->channel >= 0) {
-        sceAudioChRelease(audio->channel);
+        if (sceAudioChRelease(audio->channel) >= 0)
+            game_audio_release_channel_quota();
+        else audio->dma_abandoned = true;
         audio->channel = -1;
     }
     return false;
@@ -248,13 +286,16 @@ static void game_audio_platform_suspend(TilefinchGameAudio *audio)
         for (unsigned attempt = 0; attempt < 20u; attempt++) {
             int rest = sceAudioGetChannelRestLen(audio->channel);
             if (rest <= 0 && sceAudioChRelease(audio->channel) >= 0) {
+                game_audio_release_channel_quota();
                 audio->channel = -1;
                 break;
             }
             sceKernelDelayThread(5000);
         }
         if (audio->channel >= 0) {
-            (void) sceAudioChRelease(audio->channel);
+            if (sceAudioChRelease(audio->channel) >= 0)
+                game_audio_release_channel_quota();
+            else audio->dma_abandoned = true;
             audio->channel = -1;
         }
     }

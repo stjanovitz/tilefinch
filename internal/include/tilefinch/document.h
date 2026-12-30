@@ -183,6 +183,7 @@ typedef struct {
        observe it. Dynamic attribute mutations conservatively reopen the JS
        probe from the bootstrap side. */
     bool pointer_event_attributes_present;
+    bool authored_constraints_present;
     /* Aggregate authored focus intent. The engine carries one bounded
        post-layout autofocus obligation only for documents that need it. */
     bool autofocus_attribute_present;
@@ -1048,6 +1049,7 @@ void document_control_value_refuse(PocDocument *document,
    or a submission has touched it (:user-valid, :user-invalid). */
 #define DOCUMENT_CONTROL_INVALID 1u
 #define DOCUMENT_CONTROL_TOUCHED 2u
+#define DOCUMENT_CONTROL_HAS_FILES 4u
 unsigned document_control_validity(const lxb_dom_node_t *node);
 /* Whether that changed anything. */
 bool document_control_validity_set(PocDocument *document, lxb_dom_node_t *node,

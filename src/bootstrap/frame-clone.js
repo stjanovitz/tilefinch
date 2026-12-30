@@ -403,6 +403,7 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
               if (!trustedArrayIsArray(pair) || pair.length !== 2)
                 throw frameCloneError("message contains an invalid property");
               trustedDefineProperty(target, String(field(pair[0])), {
+                __proto__: null,
                 configurable: true, enumerable: true, writable: true,
                 value: decode(pair[1]),
               });

@@ -91,16 +91,17 @@ of the article. An article is high-confidence only when its extracted root
 looks like one clear article:
 
 - it has a page title (an `h1`), or the root is an authored `<article>` with
-  a heading;
-- it is mostly prose: at least five paragraphs with 120 bytes or more of
-  their own text and at most a quarter of it in links, at least a third of
-  the root's paragraphs, and, with preformatted text, at least half of the
-  root's non-link text;
+  a heading, which then needs only the headline-link rule below;
+- unless it is such an `<article>`, it is mostly prose: at least five
+  paragraphs with 120 bytes or more of their own text and at most a quarter of
+  it in links, at least a third of the root's paragraphs, and, with
+  preformatted text, at least half of the root's non-link text;
 - it has at most two headline links: `h2` to `h4` headings whose text is
   mostly a link to another page. A heading's link to its own fragment, as
   on documentation pages, is not a headline link.
 
-An article made of lists rather than paragraphs stays manual.
+An article made of lists rather than paragraphs stays manual, unless its root
+is an authored `<article>` with a heading.
 
 ## Font and size
 
@@ -124,8 +125,8 @@ profile, so the default behavior adds no Memory Stick writes.
   [Basic view's limits](BASIC_VIEW.md#limits): at least 512
   nodes and 256 KiB of markup, and up to 8,192 nodes and 1 MiB when the page
   has the memory to show them.
-- Remembered sizes are 80, 100, 125, or 150 percent, for at most 16 sites;
-  the least recently changed site is forgotten first.
+- Remembered sizes are 60, 70, 80, 100, 125, or 150 percent, for at most 16
+  sites; the least recently changed site is forgotten first.
 - Built-in `tilefinch.local` pages do not offer Reader mode.
 - Lazy images are promoted only from the conventional one-pixel
   placeholders, and stay subject to the ordinary image count, size,
@@ -153,10 +154,11 @@ compares them side by side.
 ## Engineering notes
 
 - Reader styles the extracted tree with user-origin CSS through the
-  `BrowserEngine` presentation seam. The generated Reader CSS is capped at
-  8 KiB and copied by `BrowserEngine` in one step, so a refused rebuild
-  leaves the previous view intact. The retained author DOM stays page-owned,
-  and the page's author realms are retired only after presentation succeeds.
+  `BrowserEngine` presentation seam. The generated Reader CSS is capped at 9
+  KiB (`SITE_ADAPTER_READER_CSS_LIMIT`) and copied by `BrowserEngine` in one
+  step, so a refused rebuild leaves the previous view intact. The retained
+  author DOM stays page-owned, and the page's author realms are retired only
+  after presentation succeeds.
 - The classification and the DOM markers it produces are cached with the
   loaded page, so scrolling and repainting do not repeat the work. Marker
   installation is journaled: an allocation failure, a collision with an

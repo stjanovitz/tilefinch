@@ -10,27 +10,11 @@ import sys
 import tarfile
 import tempfile
 import unittest
-from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
-import release_host as host
 
 
 class ReleaseTests(unittest.TestCase):
-    def test_first_cmake_list_input_is_fingerprinted(self):
-        (self.root / "CMakeCache.txt").touch()
-        files = [self.root / name for name in ("a.ttf", "b.ttf")]
-        for path in files:
-            path.touch()
-        command = [sys.executable, "-DFONTS:STRING=" + ";".join(map(str, files))]
-        with mock.patch.object(host.platform, "platform", return_value="host"), mock.patch.object(
-                host, "BUILD", self.root), mock.patch.object(
-                host.subprocess, "check_output", side_effect=["commit", b"", b""]), mock.patch.object(
-                host, "digest_files") as digest:
-            host.fingerprint([{"name": "fonts", "command": command}], "commit", 1)
-        self.assertTrue(set(files) <= digest.call_args.args[0])
-
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -150,70 +134,6 @@ esac
         self.assertIn("***Skipped", result.stdout)
         self.assertNotIn("--preset psp", calls.read_text())
         self.assertFalse((self.root / "dist").exists())
-
-    def test_resume_group_boundary_and_complete_reports(self):
-        browser = "tilefinch-reference-query-browser-tests"
-        tests = [dict(name="native", properties=[]),
-                 dict(name=browser, properties=[dict(name="RUN_SERIAL", value=True)]),
-                 dict(name="optional", properties=[dict(name="DISABLED", value=True)])]
-        plan = list(host.groups(tests))
-        self.assertEqual([group for group, _, _ in plan], ["host", browser])
-        self.assertEqual(plan[0][1], {"native": False, "optional": True})
-        tests[0]["properties"].append(dict(name="DEPENDS", value=[browser]))
-        with self.assertRaises(ValueError):
-            list(host.groups(tests))
-        report = self.root / "test.xml"
-        cases = '<testcase name="native" status="run"/><testcase name="optional" status="disabled"/>'
-        for invalid in ("", cases + cases, cases.replace("native", "optional"),
-                        cases.replace("disabled", "run"), cases.replace("run", "notrun"),
-                        cases.replace('run"/>', 'run"><failure/></testcase>'),
-                        cases.replace('run"/>', 'run"><skipped/></testcase>')):
-            report.write_text(f"<testsuite>{invalid}</testsuite>")
-            with self.assertRaises(ValueError):
-                host.verify_report(report, plan[0][1])
-        report.write_text(f"<testsuite>{cases}</testsuite>")
-        host.verify_report(report, plan[0][1])
-
-    def test_resume_only_successful_unchanged_recent_groups(self):
-        source = self.root / "fixture"
-        source.write_bytes(b"old")
-        plan = [(k, {k: False}, ["-R", k]) for k in ("a", "b")]
-        calls = []
-        fail = True
-
-        def execute(cmd):
-            name = cmd[-1]
-            calls.append(name)
-            Path(cmd[cmd.index("--output-junit") + 1]).write_text(
-                f'<testsuite><testcase name="{name}" status="run"/></testsuite>')
-            return subprocess.CompletedProcess(cmd, 5 if fail and name == "b" else 0)
-
-        def attempt(settings="default"):
-            calls.clear()
-            key = lambda: host.digest_files({source}, settings)
-            return host.run(self.root, 2, key, plan)
-
-        with mock.patch.object(host.subprocess, "run", side_effect=execute):
-            self.assertEqual(attempt(), 5)
-            self.assertEqual(calls, ["a", "b"])
-            fail = False
-            self.assertEqual(attempt(), 0)
-            self.assertEqual(calls, ["b"])
-            self.assertEqual(attempt(), 0)
-            self.assertFalse(calls)
-            (self.root / "Testing/release-checkpoints/a").write_bytes(b"bad")
-            self.assertEqual(attempt(), 0)
-            self.assertEqual(calls, ["a"])
-            source.write_bytes(b"new")
-            self.assertEqual(attempt(), 0)
-            self.assertEqual(calls, ["a", "b"])
-            self.assertEqual(attempt("changed"), 0)
-            self.assertEqual(calls, ["a", "b"])
-            with mock.patch.object(host, "LIFETIME", 0):
-                self.assertEqual(attempt("changed"), 0)
-                self.assertEqual(calls, ["a", "b"])
-            with self.assertRaisesRegex(ValueError, "inputs changed"):
-                host.run(self.root, 2, iter(["one", "two"]).__next__, plan)
 
 
 if __name__ == "__main__":

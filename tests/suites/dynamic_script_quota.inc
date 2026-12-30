@@ -352,12 +352,12 @@ cleanup:
     return ok;
 }
 
-typedef struct { unsigned cost, bundle; bool cancel; } ScanCheckpoints;
+typedef struct { unsigned admission, bundle; bool cancel; } ScriptCheckpoints;
 
 static bool script_scan_checkpoint(void *opaque, const char *phase, size_t work)
 {
-    ScanCheckpoints *seen = opaque;
-    if (work && !strcmp(phase, "script-profile")) seen->cost++;
+    ScriptCheckpoints *seen = opaque;
+    if (work && !strcmp(phase, "script-admission")) seen->admission++;
     if (work && !strcmp(phase, "script-bundle")) {
         seen->bundle++;
         if (seen->cancel) return false;
@@ -365,53 +365,74 @@ static bool script_scan_checkpoint(void *opaque, const char *phase, size_t work)
     return true;
 }
 
-static bool test_static_script_cost_profile(Budget *budget)
+static bool test_webpack_plan_cancellation(Budget *budget)
 {
-    ScanCheckpoints seen = {0};
+    ScriptCheckpoints seen = {0};
     TilefinchPlatformServices service = {
         .context = &seen, .cooperate = script_scan_checkpoint
     };
     ScriptLazyWebpackPlan plan = {0};
-    const char *test_name = "static script cost profile";
+    const char *test_name = "webpack plan cancellation";
     bool ok = true;
-    char *heavy = NULL;
-    static const char small[] =
-        "const label='for while eval document.write';"
-        "for(let i=0;i<2;i++){work(i)}";
-    ScriptStaticCostProfile profile = {0};
+    char *source = malloc(100u * 1024u);
+    REQUIRE(source != NULL);
     tilefinch_platform_set_services(&service);
-    script_static_cost_profile(small, sizeof(small) - 1u, &profile);
-    REQUIRE(profile.loops == 1u && profile.flags == 0u && !seen.cost);
-
-    heavy = make_padded_script_source(
-        "while(ready){document.write(value);}", 400u * 1024u);
-    REQUIRE(heavy != NULL);
-    script_static_cost_profile(heavy, 400u * 1024u, &profile);
-    REQUIRE(profile.loops == 1u);
-    REQUIRE((profile.flags & SCRIPT_COST_SIGNAL_DOCUMENT_WRITE) != 0u);
-    REQUIRE(seen.cost > 1);
     /* A single factory can account for essentially the whole script. */
-    size_t used = (size_t)sprintf(heavy,
+    size_t used = (size_t)sprintf(source,
         "(self.webpackChunk_s=self.webpackChunk_s||[]).push([[7],{1:function(){");
     for (size_t i = 0; i < 20000; i++) {
-        memcpy(heavy + used, "a++;", 4);
+        memcpy(source + used, "a++;", 4);
         used += 4;
     }
-    used += (size_t)sprintf(heavy + used, "}}]);");
+    used += (size_t)sprintf(source + used, "}}]);");
     size_t before = budget->current;
     seen.cancel = true;
-    REQUIRE(!script_lazy_webpack_plan_create(budget, heavy, used, &plan)
+    REQUIRE(!script_lazy_webpack_plan_create(budget, source, used, &plan)
             && seen.bundle == 1 && !plan.factory_count && budget->current == before);
     seen.cancel = false;
     seen.bundle = 0;
-    REQUIRE(script_lazy_webpack_plan_create(budget, heavy, used, &plan)
+    REQUIRE(script_lazy_webpack_plan_create(budget, source, used, &plan)
             && plan.factory_count == 1 && seen.bundle > 1);
 
 cleanup:
     tilefinch_platform_set_services(NULL);
     script_lazy_webpack_plan_destroy(&plan);
-    free(heavy);
+    free(source);
     if (!ok) fprintf(stderr, "%s failed\n", test_name);
+    return ok;
+}
+
+/* Input is serviced between a long inline script's admission and compile. */
+static bool test_long_inline_script_services_input(Budget *budget)
+{
+    const char *test_name = "long inline script services input";
+    ScriptCheckpoints seen = {0};
+    TilefinchPlatformServices service = {
+        .context = &seen, .cooperate = script_scan_checkpoint
+    };
+    BrowserSession browser = {0};
+    NavigationSession navigation = {0};
+    bool browser_ready = false, navigation_ready = false, ok = true;
+    char page[20u * 1024u];
+    snprintf(page, sizeof(page),
+             "<!doctype html><script>globalThis.first=1;</script>"
+             "<script>/*%016384d*/globalThis.pocSummary='ran:'+first;</script>",
+             0);
+    REQUIRE(browser_session_init(&browser, budget, 256u * 1024u));
+    browser_ready = true;
+    tilefinch_platform_set_services(&service);
+    REQUIRE(start_custom_runtime_page(
+        &navigation, budget, &browser, "https://long-inline.test/", page,
+        8, 64u * 1024u, 32u * 1024u));
+    navigation_ready = true;
+    REQUIRE(strcmp(navigation.page.script_result.summary, "ran:1") == 0);
+    REQUIRE(seen.admission == 1u);
+
+cleanup:
+    tilefinch_platform_set_services(NULL);
+    if (navigation_ready) navigation_destroy(&navigation);
+    if (browser_ready) browser_session_destroy(&browser);
+    if (budget->current != 0) ok = false;
     return ok;
 }
 
@@ -496,7 +517,6 @@ static bool test_large_parser_bundles_follow_bounded_realm_policy(Budget *budget
             "before,first,second,after:wrote") == 0);
         REQUIRE(navigation.performance.parser_script_stage_work > MIB);
         REQUIRE(navigation.performance.parser_script_stage_breakers == 0u);
-        REQUIRE(navigation.script_cost_class_rejections == 0u);
         REQUIRE(navigation.script_skipped_quota == 0u);
 
 cleanup:

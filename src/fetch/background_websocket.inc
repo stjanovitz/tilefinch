@@ -71,11 +71,14 @@ static void fetch_background_websocket_publish_close_bytes(
     fetch_background_websocket_release_curl(socket, true);
     socket->receive_length = 0;
     socket->close_payload = (FetchWebSocketCloseAccumulator) {0};
-    socket->send_length = 0;
-    socket->send_offset = 0;
-    atomic_store_explicit(
-        &socket->tx_state, FETCH_BACKGROUND_WEBSOCKET_TX_EMPTY,
-        memory_order_release);
+    int tx_ready = FETCH_BACKGROUND_WEBSOCKET_TX_READY;
+    if (atomic_compare_exchange_strong_explicit(
+            &socket->tx_state, &tx_ready,
+            FETCH_BACKGROUND_WEBSOCKET_TX_EMPTY,
+            memory_order_acq_rel, memory_order_acquire)) {
+        socket->send_length = 0;
+        socket->send_offset = 0;
+    }
     socket->drain_pending_bytes = 0;
     atomic_store_explicit(
         &socket->drain_state, FETCH_BACKGROUND_WEBSOCKET_DRAIN_EMPTY,
@@ -602,8 +605,34 @@ static void fetch_background_websocket_service(void)
             && atomic_load_explicit(
                    &socket->close_pending, memory_order_acquire)
             && atomic_load_explicit(
+                   &socket->discard_when_closed, memory_order_acquire)) {
+            /* Browser cancelled this socket while close_pending == 1 (so
+               reap_closed() cannot touch the slot yet): drop any unread event
+               and release close_pending so the browser can safely reclaim it. */
+            int ready = FETCH_BACKGROUND_WEBSOCKET_EVENT_READY;
+            (void) atomic_compare_exchange_strong_explicit(
+                &socket->event_state, &ready,
+                FETCH_BACKGROUND_WEBSOCKET_EVENT_EMPTY,
+                memory_order_acq_rel, memory_order_acquire);
+            atomic_store_explicit(
+                &socket->close_pending, 0, memory_order_release);
+            continue;
+        }
+        if (state == FETCH_BACKGROUND_WEBSOCKET_CLOSED
+            && atomic_load_explicit(
+                   &socket->close_pending, memory_order_acquire)
+            && atomic_load_explicit(
                    &socket->event_state, memory_order_acquire)
                    == FETCH_BACKGROUND_WEBSOCKET_EVENT_EMPTY) {
+            if (atomic_load_explicit(
+                    &socket->discard_when_closed, memory_order_acquire)) {
+                /* Browser cancelled this socket: release close_pending without
+                   publishing an event so browser-thread reap_closed() can
+                   safely reclaim the slot once we are done touching it. */
+                atomic_store_explicit(
+                    &socket->close_pending, 0, memory_order_release);
+                continue;
+            }
             /* Publish the close event (event_state = READY) BEFORE clearing
                close_pending so browser-thread reap_closed() never observes
                CLOSED + EMPTY + !close_pending while event is being written. */
@@ -910,12 +939,18 @@ bool fetch_background_websocket_cancel(uint64_t socket_id)
         &socket->cancel_requested, 1, memory_order_release);
     if (atomic_load_explicit(&socket->state, memory_order_acquire)
             == FETCH_BACKGROUND_WEBSOCKET_CLOSED) {
-        atomic_store_explicit(
-            &socket->close_pending, 0, memory_order_release);
-        atomic_store_explicit(
-            &socket->event_state, FETCH_BACKGROUND_WEBSOCKET_EVENT_EMPTY,
-            memory_order_release);
-        fetch_background_websocket_reap_closed();
+        /* Only reclaim directly once the worker has finished publishing
+           (close_pending == 0); otherwise wake the worker so it sees
+           discard_when_closed and clears close_pending without racing. */
+        if (!atomic_load_explicit(
+                &socket->close_pending, memory_order_acquire)) {
+            atomic_store_explicit(
+                &socket->event_state, FETCH_BACKGROUND_WEBSOCKET_EVENT_EMPTY,
+                memory_order_release);
+            fetch_background_websocket_reap_closed();
+        } else {
+            fetch_background_wake_worker();
+        }
     } else {
         fetch_background_wake_worker();
     }

@@ -163,9 +163,16 @@ static void watchdog_log_interrupt(const Watchdog *watchdog,
         JS_FreeAtom(owner->context, atom);
         if (name == NULL) break;
         const char *base = strrchr(name, '/');
-        length += snprintf(message + length, sizeof(message) - (size_t) length,
-                           "%s<", base == NULL ? name : base + 1);
+        int added = snprintf(message + length,
+                             sizeof(message) - (size_t) length,
+                             "%s<", base == NULL ? name : base + 1);
         JS_FreeCString(owner->context, name);
+        if (added < 0) break;
+        if ((size_t) added >= sizeof(message) - (size_t) length) {
+            length = (int) sizeof(message) - 1;
+            break;
+        }
+        length += added;
     }
     if (length > 0 && (size_t) length < sizeof(message) - 2u)
         snprintf(message + length, sizeof(message) - (size_t) length,
@@ -206,11 +213,18 @@ static void watchdog_log_long_task(Watchdog *watchdog, uint64_t elapsed_ms)
         const char *base = strrchr(name, '/');
         base = base == NULL ? name : base + 1;
         if (strncmp(previous, base, sizeof(previous) - 1u) != 0) {
-            length += snprintf(message + length,
-                               sizeof(message) - (size_t) length,
-                               "%s%.60s", previous[0] == 0 ? "" : "<",
-                               base);
+            int added = snprintf(message + length,
+                                 sizeof(message) - (size_t) length,
+                                 "%s%.60s", previous[0] == 0 ? "" : "<",
+                                 base);
             snprintf(previous, sizeof(previous), "%s", base);
+            if (added < 0) { JS_FreeCString(context, name); break; }
+            if ((size_t) added >= sizeof(message) - (size_t) length) {
+                length = (int) sizeof(message) - 1;
+                JS_FreeCString(context, name);
+                break;
+            }
+            length += added;
         }
         JS_FreeCString(context, name);
     }
@@ -428,9 +442,9 @@ JSValue js_rt_script_profile_native_value(JSContext *context,
     JSValue value = JS_NewCFunctionData(context, script_profile_native_call,
                                         arguments, (int) index, 0, NULL);
     if (JS_IsException(value)) return value;
-    if (JS_DefinePropertyValueStr(context, value, "name",
-                                  JS_NewString(context, name),
-                                  JS_PROP_CONFIGURABLE) < 0) {
+    if (js_rt_define_prop_flags(context, value, "name",
+                                JS_NewString(context, name),
+                                JS_PROP_CONFIGURABLE) < 0) {
         JS_FreeValue(context, value);
         return JS_EXCEPTION;
     }
@@ -627,7 +641,8 @@ static void script_profile_sample(ScriptRuntime *owner, uint64_t now_ns)
                                  ? (now_ns - profile->last_native_end_ns) / 1000u : 0),
                              (unsigned long long) profile->last_native_us,
                              (unsigned long long) profile->last_native_inside_us);
-            for (int level = 0; level < 12 && n < (int) sizeof(line_buf) - 140; level++) {
+            for (int level = 0; level < 12 && n >= 0
+                 && n < (int) sizeof(line_buf) - 140; level++) {
                 JSAtom function = JS_ATOM_NULL, file = JS_ATOM_NULL;
                 int line = 0, column = 0, defline = 0, defcol = 0;
                 if (!JS_GetStackFrameInfo(owner->context, level, &function, &file,
@@ -636,11 +651,17 @@ static void script_profile_sample(ScriptRuntime *owner, uint64_t now_ns)
                 const char *fn = function == JS_ATOM_NULL ? "" : JS_AtomToCString(owner->context, function);
                 const char *base = fs == NULL ? NULL : strrchr(fs, '/');
                 (void) JS_GetStackFrameDefinition(owner->context, level, &defline, &defcol);
-                n += snprintf(line_buf + n, sizeof(line_buf) - (size_t) n, "%s%.40s:%.24s:%d:%d@%d:%d",
-                              level ? "<" : "", base ? base + 1 : (fs ? fs : "?"),
-                              fn == NULL || fn[0] == 0 ? "anon" : fn, line, column, defline, defcol);
+                int added = snprintf(line_buf + n, sizeof(line_buf) - (size_t) n, "%s%.40s:%.24s:%d:%d@%d:%d",
+                                     level ? "<" : "", base ? base + 1 : (fs ? fs : "?"),
+                                     fn == NULL || fn[0] == 0 ? "anon" : fn, line, column, defline, defcol);
                 if (fs != NULL && file != JS_ATOM_NULL) JS_FreeCString(owner->context, fs);
                 if (fn != NULL && function != JS_ATOM_NULL) JS_FreeCString(owner->context, fn);
+                if (added < 0) break;
+                if ((size_t) added >= sizeof(line_buf) - (size_t) n) {
+                    n = (int) sizeof(line_buf) - 1;
+                    break;
+                }
+                n += added;
             }
             script_profile_emit(line_buf);
         }
@@ -2844,8 +2865,10 @@ static bool evaluate_source_type_at(JSContext *context, const char *source,
                                     int evaluation_type,
                                     ScriptCompileSourceKind source_kind,
                                     bool external_module,
-                                    ScriptResult *result)
+                                    ScriptResult *result,
+                                    JSValue *value_out)
 {
+    if (value_out != NULL) *value_out = JS_UNDEFINED;
     DomBridge *bridge = JS_GetContextOpaque(context);
     ScriptRuntime *runtime = bridge == NULL ? NULL : bridge->host;
     bool module = (evaluation_type & JS_EVAL_TYPE_MASK)
@@ -2975,7 +2998,8 @@ static bool evaluate_source_type_at(JSContext *context, const char *source,
         }
         return false;
     }
-    JS_FreeValue(context, value);
+    if (value_out != NULL) *value_out = value;
+    else JS_FreeValue(context, value);
     script_residency_trace_settled(
         JS_GetRuntime(context), name, length, true);
     if (module) {
@@ -2997,7 +3021,7 @@ bool js_rt_evaluate_source_type_at(JSContext *context, const char *source,
     return evaluate_source_type_at(
         context, source, length, name, module_base_url,
         module_referrer_policy, module_credentials, evaluation_type,
-        source_kind, false, result);
+        source_kind, false, result, NULL);
 }
 
 bool js_rt_evaluate_external_module_at(
@@ -3008,7 +3032,7 @@ bool js_rt_evaluate_external_module_at(
     return evaluate_source_type_at(
         context, source, length, name, response_url, module_referrer_policy,
         module_credentials, JS_EVAL_TYPE_MODULE, SCRIPT_COMPILE_SOURCE_MODULE,
-        true, result);
+        true, result, NULL);
 }
 
 bool js_rt_evaluate_source_type(JSContext *context, const char *source,
@@ -3038,6 +3062,19 @@ bool js_rt_evaluate_browser_source(JSContext *context, const char *source,
     return js_rt_evaluate_source_type(context, source, length, name,
                                 JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_TRUSTED,
                                 SCRIPT_COMPILE_SOURCE_INTERNAL, result);
+}
+
+bool js_rt_evaluate_browser_source_value(JSContext *context,
+                                         const char *source, size_t length,
+                                         const char *name,
+                                         ScriptResult *result,
+                                         JSValue *value_out)
+{
+    return evaluate_source_type_at(
+        context, source, length, name, name, NULL,
+        TILEFINCH_CREDENTIALS_SAME_ORIGIN,
+        JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_TRUSTED,
+        SCRIPT_COMPILE_SOURCE_INTERNAL, false, result, value_out);
 }
 
 void js_rt_capture_error_source_context(const char *source, size_t length,

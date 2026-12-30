@@ -1,5 +1,6 @@
 #include "tilefinch/session.h"
 #include "tilefinch/session_persistence.h"
+#include "tilefinch/sha256.h"
 #include "../src/tilefinch_test_faults.h"
 
 #include <stdio.h>
@@ -45,17 +46,28 @@ static long file_size(const char *name)
     return size;
 }
 
-/* The always-kept file for game.test: p-<FNV-1a 64 of its origin>. */
+/* The always-kept file for an origin: p-<first 128 bits of SHA-256>. */
+static bool origin_file_name(const char *origin, char *name, size_t capacity)
+{
+    uint8_t digest[32];
+    if (!tilefinch_sha256_digest((const uint8_t *) origin,
+                                 strlen(origin), digest))
+        return false;
+    static const char hex[] = "0123456789abcdef";
+    char tag[33];
+    for (size_t i = 0; i < 16u; i++) {
+        tag[i * 2u] = hex[digest[i] >> 4];
+        tag[i * 2u + 1u] = hex[digest[i] & 0x0fu];
+    }
+    tag[32] = '\0';
+    snprintf(name, capacity, "p-%s", tag);
+    return true;
+}
+
 static bool always_file(char *name, size_t capacity)
 {
-    unsigned long long hash = 14695981039346656037ull;
-    for (const unsigned char *at = (const unsigned char *) "https://game.test";
-         *at != '\0'; at++) {
-        hash ^= *at;
-        hash *= 1099511628211ull;
-    }
-    snprintf(name, capacity, "p-%016llx", hash);
-    return file_exists(name);
+    return origin_file_name("https://game.test", name, capacity)
+        && file_exists(name);
 }
 
 static int test_per_site_allowances(void)
@@ -1011,6 +1023,53 @@ static void remove_log(const char *name)
     remove(path);
 }
 
+static int test_previous_storage(unsigned action)
+{
+    Budget budget;
+    budget_init(&budget, 2u * MIB);
+    BrowserSession session;
+    CHECK(browser_session_init(&session, &budget, 32768)
+          && browser_session_site_storage_configure(&session, directory)
+          && browser_session_site_storage_set_policy(&session, game, BROWSER_SITE_STORAGE_STICK)
+          && browser_session_storage_set(&session, game, true, "key", "saved", 5));
+    browser_session_destroy(&session);
+    /* Persistent basename shipped for https://game.test. */
+    const char *legacy = "p-1c80e4794d544156";
+    const char *backup = "p-1c80e4794d544156.bak";
+    const char *temp = "p-1c80e4794d544156.tmp";
+    unsigned char bytes[256];
+    size_t length = 0;
+    char name[64], path[256];
+    CHECK(always_file(name, sizeof(name)) && read_log(name, bytes, sizeof(bytes), &length));
+    snprintf(path, sizeof(path), "%s/%s", directory, name);
+    CHECK(unlink(path) == 0);
+    if (action != 0) CHECK(write_log(legacy, bytes, length));
+    if (action != 1) {
+        CHECK(write_log(backup, bytes, length) && write_log(temp, bytes, length - 1));
+    }
+    CHECK(browser_session_init(&session, &budget, 32768)
+          && browser_session_site_storage_configure(&session, directory)
+          && browser_session_site_storage_set_policy(&session, game, BROWSER_SITE_STORAGE_STICK));
+    if (action == 2) {
+        CHECK(browser_session_site_storage_forget(&session, game));
+    } else {
+        if (action == 1) {
+            tilefinch_test_faults()->fail_site_storage_open_at = 1;
+            CHECK(!browser_session_storage_set(&session, game, true, "other", "x", 1));
+            CHECK(file_exists(legacy) && !file_exists(name));
+        }
+        const char *read = NULL;
+        size_t size = 0;
+        CHECK(browser_session_storage_get(&session, game, true, "key", &read, &size)
+              && size == 5 && !memcmp(read, "saved", 5) && file_exists(name));
+        CHECK(browser_session_site_storage_forget(&session, game));
+    }
+    CHECK(!file_exists(legacy) && !file_exists(backup) && !file_exists(temp));
+    browser_session_destroy(&session);
+    CHECK(budget.current == 0);
+    return 0;
+}
+
 /* IS-06 and IS-17: an always-kept log a later release wrote, or one that
    names another origin under the same hashed name, is never removed,
    truncated or replaced on this site's behalf. */
@@ -1061,14 +1120,8 @@ static int test_newer_and_foreign_logs_are_kept(void)
           && browser_session_site_storage_set_policy(
                  &session, news, BROWSER_SITE_STORAGE_STICK));
     browser_session_destroy(&session);
-    unsigned long long hash = 14695981039346656037ull;
-    for (const unsigned char *at = (const unsigned char *) "https://news.test";
-         *at != '\0'; at++) {
-        hash ^= *at;
-        hash *= 1099511628211ull;
-    }
     char news_name[64];
-    snprintf(news_name, sizeof(news_name), "p-%016llx", hash);
+    CHECK(origin_file_name("https://news.test", news_name, sizeof(news_name)));
     CHECK(read_log(news_name, log, sizeof(log), &log_length));
     remove_log(news_name);
     CHECK(write_log(name, log, log_length));
@@ -1562,6 +1615,9 @@ int main(int argc, char **argv)
     if (mkdtemp(directory) == NULL) return 1;
     if (argc == 2) {
         int failed = !strcmp(argv[1], "forget-refusal") ? test_retirement_unlink_refusal(0)
+            : !strcmp(argv[1], "old-recovery") ? test_previous_storage(0)
+            : !strcmp(argv[1], "old-unavailable") ? test_previous_storage(1)
+            : !strcmp(argv[1], "old-forget") ? test_previous_storage(2)
             : !strcmp(argv[1], "clear-site-refusal") ? test_retirement_unlink_refusal(1)
             : !strcmp(argv[1], "clear-local-refusal") ? test_retirement_unlink_refusal(2)
             : !strcmp(argv[1], "cleanup-marker") ? test_session_cleanup_retry_marker()
@@ -1577,6 +1633,9 @@ int main(int argc, char **argv)
         || test_offer_and_session_grant()
         || test_decline_and_policies()
         || test_always_survives_reboot()
+        || test_previous_storage(0)
+        || test_previous_storage(1)
+        || test_previous_storage(2)
         || test_forget_and_clear()
         || test_retirement_unlink_refusal(0)
         || test_retirement_unlink_refusal(1)

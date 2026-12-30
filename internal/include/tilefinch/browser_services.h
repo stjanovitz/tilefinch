@@ -32,6 +32,7 @@ bool browser_engine_clear_session_storage(BrowserEngine *engine);
 bool browser_engine_captive_portal_begin(BrowserEngine *engine, const char *portal_url);
 void browser_engine_captive_portal_end(BrowserEngine *engine);
 bool browser_engine_captive_portal_active(const BrowserEngine *engine);
+bool browser_engine_is_network_document(const BrowserEngine *engine);
 bool browser_engine_portal_accept_target(
     BrowserEngine *engine, const char *from, const char *to);
 

@@ -45,6 +45,15 @@ the network sees only these requests:
   `connectivitycheck.gstatic.com`, only when you ask for it or accept a
   sign-in suggestion. A detected sign-in page opens with temporary cookies
   and storage that are deleted when it closes.
+- **Multiplayer in installed games.** Nothing is sent until you start
+  multiplayer in a game and allow it in the prompt that follows. The PSP then
+  asks a public connection server (`stun.cloudflare.com`) for its Internet
+  address, even when you only look for players nearby. That server sees your
+  IP address. While your game waits for another player, it announces your
+  player name to the local network once a second. An invite code contains your
+  IP address, so share it only with someone you want to play with; the other
+  player also sees your address and player name. Game traffic goes directly
+  between the players and is not encrypted.
 - **Downloads you ask for.** Updates, earlier signed versions, language
   packs, interface translations, and the voice model contact their
   published download hosts. The list of earlier versions comes from the
@@ -125,8 +134,10 @@ storage at exit** on that screen, off by default, writes every site's
 ## Microphone and voice
 
 - A page can use the microphone only after you allow it
-  ([Microphone](USER_GUIDE.md#microphone)). What the microphone hears goes
-  only to the page that asked. Tilefinch keeps no more than the last second
+  ([Microphone](USER_GUIDE.md#microphone)); when an embedded frame asks, the
+  prompt notes that it came from a frame. What the microphone hears goes
+  only to the page that asked. Capture stops automatically if the page is
+  hidden or you switch tabs. Tilefinch keeps no more than the last second
   of it in memory while it listens and never saves any of it to the Memory
   Stick.
 - Voice search runs entirely on the PSP; audio never leaves it.
@@ -149,8 +160,11 @@ provider. **Find in page** searches locally.
 - **Menu → Settings → Device & storage → Save error reports** is Off by
   default. While it is On, a failure writes
   `data/tilefinch-last-error.txt`; a failed start writes it once whatever
-  the setting. A report may include the page address and error text, so
-  read it before you post it.
+  the setting. Recorded URLs automatically strip embedded credentials
+  (`user:pass@`), query strings (`?…`), fragments (`#…`), and control
+  characters, and Diagnostic QR applies the same URL scrubbing when building
+  QR payloads. A report still includes the page origin, path, and error text,
+  so read it before you post it.
 - **Menu → Help & diagnostics → Diagnostic QR** shows reports on screen as
   QR codes for you to photograph; nothing is sent.
 - **Wi-Fi diagnostics** and **YouTube sign-in diagnostics** in **Device &

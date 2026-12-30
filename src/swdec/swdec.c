@@ -216,18 +216,27 @@ struct swdec_audio {
     AVCodecContext *ctx;
     AVFrame *frame;
     AVPacket *pkt;
+    bool owns_arena;
 };
 
 swdec_audio *swdec_audio_open(void *arena, size_t arena_bytes)
 {
-    if (arena != NULL && arena_bytes > 0)
+    bool owns_arena = arena != NULL && arena_bytes > 0;
+    if (owns_arena)
         swdec_arena_bind(arena, arena_bytes);   /* audio-only use; video callers pass bytes = 0 (arena already bound) */
     av_log_set_level(AV_LOG_QUIET);
     const AVCodec *dec = avcodec_find_decoder_by_name("aac_fixed");
-    if (dec == NULL) return NULL;
+    if (dec == NULL) {
+        if (owns_arena) swdec_arena_unbind();
+        return NULL;
+    }
     swdec_audio *a = swdec_malloc(sizeof *a);
-    if (a == NULL) return NULL;
+    if (a == NULL) {
+        if (owns_arena) swdec_arena_unbind();
+        return NULL;
+    }
     memset(a, 0, sizeof *a);
+    a->owns_arena = owns_arena;
     a->ctx = avcodec_alloc_context3(dec);
     a->frame = av_frame_alloc();
     a->pkt = av_packet_alloc();
@@ -280,8 +289,10 @@ void swdec_audio_flush(swdec_audio *a)
 void swdec_audio_close(swdec_audio *a)
 {
     if (a == NULL) return;
+    bool owns_arena = a->owns_arena;
     if (a->ctx) avcodec_free_context(&a->ctx);
     if (a->frame) av_frame_free(&a->frame);
     if (a->pkt) av_packet_free(&a->pkt);
     swdec_free(a);
+    if (owns_arena) swdec_arena_unbind();
 }

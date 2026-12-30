@@ -144,6 +144,10 @@ typedef struct {
     bool fetch_pending;
     bool client_hint_retried;
     bool loaded;
+    /* True when committed from a remote HTTP(S) response rather than an
+       engine-generated local document (offline library, error page, or
+       site adapter view). */
+    bool network_document;
     bool retired;
     /* The document came from the page, not from a server: `url` then only
        gives its origin and base, and the parent's policy applies to it. */
@@ -570,6 +574,7 @@ typedef struct {
     ImagePriorityTarget *deferred_image_targets;
     size_t deferred_image_count;
     size_t deferred_image_cursor;
+    uint64_t deferred_image_sheet_generation;
     ImagePriorityLoadJob *deferred_image_job;
     uint8_t deferred_image_batch_count;
     uint8_t deferred_image_publication_age;
@@ -625,6 +630,10 @@ typedef struct {
         size_t queue_cursor;
     } viewport_look_witness;
     bool loaded;
+    /* True when committed from a remote HTTP(S) response rather than an
+       engine-generated local document (offline library, error page, or
+       site adapter view). */
+    bool network_document;
     /* Monotonic successful-commit boundary. Recovery settle windows begin
        here rather than at request start, so a slow fetch cannot consume the
        page's opportunity to reveal itself after first presentation. */
@@ -713,9 +722,12 @@ typedef struct {
        then load nearest-first through the deferred image queue. */
     bool visual_discovery_pending;
     /* Masks and backgrounds that discovery found: loaded together in the
-       next idle pass and published with one (provisional) relayout. */
+       next idle pass and published with one (provisional) relayout. Stamped
+       with the stylesheet build_generation that interned target->source so a
+       rebuilt stylesheet can never cause a stale-pointer dereference. */
     ImagePriorityTarget *visual_batch_targets;
     size_t visual_batch_count;
+    uint64_t visual_batch_sheet_generation;
     NavigationRefresh refresh;
     /* A stylesheet change a script read applied ahead of its relayout
        (navigation_settle_read_sheets): the relayout that consumes the
@@ -1378,6 +1390,7 @@ struct NavigationSession {
     int focus_paint_damage_bottom;
     /* A ScriptVisitKind: of the next navigation to begin, and of the latest. */
     uint8_t next_visit, visit;
+    uint8_t traversal_source_plus_one;
     bool parser_script_stage_extended;
     bool replacement_failure_overlay_active;
     NavigationIntent intent;
@@ -1392,6 +1405,10 @@ struct NavigationSession {
        deferred like a native local entry's and prepares the transport only
        for a request it admits. Consumed by that commit's setup. */
     bool next_commit_local;
+    /* One-shot: the next synchronous top-level commit is an installed
+       offline app launched from the local library (eligible for bounded
+       direct multiplayer on user activation). Consumed at commit entry. */
+    bool next_commit_installed_app;
     /* Set only while the paint callback runs for a streaming preview that
        navigation keeps for scrolling (navigation_load_retained_preview).
        Any other painted layout is valid only during the callback. */
@@ -1446,11 +1463,6 @@ struct NavigationSession {
     size_t script_inline_data_fast_paths;
     size_t script_inline_data_fast_path_bytes;
     size_t script_inline_data_quota_exemptions;
-    size_t script_cost_class_rejections;
-    size_t script_watchdog_classification_misses;
-    size_t script_watchdog_classification_miss_bytes;
-    size_t script_watchdog_classification_miss_loops;
-    unsigned script_watchdog_classification_miss_flags;
     size_t preloads_discovered;
     size_t preloads_launched;
     size_t preloads_completed;
@@ -1780,9 +1792,9 @@ bool navigation_accept_native_resource_fingerprint(
    caller undoes the edit; the previous layout remains installed. */
 bool navigation_relayout_native_edit(NavigationSession *session,
     bool (*accept)(void *, const LayoutDocument *), void *opaque);
-/* Rebind incumbent display lists after append-only image table growth. */
-void navigation_rebind_appended_images(NavigationSession *session,
-    uintptr_t previous_base, size_t previous_count);
+/* Keep the page's display lists on its image table when that grows
+   elsewhere (ImageResources.items_moved). */
+void navigation_bind_page_images_moved(NavigationSession *session);
 void navigation_enable_frame_capability_trace(NavigationSession *session,
                                               bool enabled);
 void navigation_enable_page_capability_trace(NavigationSession *session,
@@ -1800,6 +1812,10 @@ void navigation_arm_next_top_level_heap(NavigationSession *session,
 /* Mark the next committed document as local content (false disarms); see
    NavigationSession.next_commit_local. */
 void navigation_arm_next_commit_local(NavigationSession *session, bool armed);
+/* Mark the next synchronous top-level commit as an installed offline app
+   (false disarms); see NavigationSession.next_commit_installed_app. */
+void navigation_arm_next_commit_installed_app(NavigationSession *session,
+                                              bool armed);
 void navigation_set_stream_delivery(
     NavigationSession *session, size_t chunk_bytes, uint64_t irregular_seed,
     size_t irregular_max_chunk_bytes, size_t stall_every_chunks,
@@ -2310,6 +2326,7 @@ bool navigation_dispatch_node_pointer(
 /* True when keydown cancelled the navigation default or the page retired. */
 bool navigation_dispatch_page_arrow(NavigationSession *session, int arrow);
 bool navigation_exit_page_fullscreen(NavigationSession *session);
+void navigation_suspend_game_audio(NavigationSession *session);
 bool navigation_update_media_state(
     NavigationSession *session, int64_t node_handle, ScriptMediaState state,
     double current_time, double duration);

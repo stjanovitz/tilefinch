@@ -262,10 +262,20 @@ static uint16_t style_declaration_values_summary(const ComputedStyle *values)
     if (computed_style_paint_stack_id(values) != 0) {
         flags |= STYLE_DECLARATION_VALUES_PAINT_STACK;
     }
-    if ((values->generated_attr_length != STYLE_GENERATED_SCALAR_LENGTH
-         && values->generated_attr != NULL)
-        || (values->generated_expression && values->generated_text != NULL
-            && strstr(values->generated_text, "attr(") != NULL)) {
+    bool has_generated_attr =
+        values->generated_attr_length != STYLE_GENERATED_SCALAR_LENGTH
+        && values->generated_attr != NULL;
+    if (!has_generated_attr && values->generated_expression
+        && values->generated_text != NULL) {
+        for (const char *at = values->generated_text; *at != '\0'; at++) {
+            if ((*at == 'a' || *at == 'A')
+                && strncasecmp(at, "attr(", 5) == 0) {
+                has_generated_attr = true;
+                break;
+            }
+        }
+    }
+    if (has_generated_attr) {
         flags |= STYLE_DECLARATION_VALUES_GENERATED_ATTR;
     }
     if ((values->background_image_kind == STYLE_BACKGROUND_IMAGE_URL
@@ -2042,10 +2052,15 @@ static void style_prescan_declaration_block(
                     }
                     if (value_length >= 4u
                         && memchr(value, '(', value_length) != NULL) {
-                        if (value_length >= 5u
-                            && span_contains_text(value, value_length, "attr(")) {
-                            parsed->prescan_values_flags[slot] |=
-                                STYLE_DECLARATION_VALUES_MAY_ATTR;
+                        if (value_length >= 5u) {
+                            for (size_t k = 0; k + 5u <= value_length; k++) {
+                                if ((value[k] == 'a' || value[k] == 'A')
+                                    && strncasecmp(value + k, "attr(", 5u) == 0) {
+                                    parsed->prescan_values_flags[slot] |=
+                                        STYLE_DECLARATION_VALUES_MAY_ATTR;
+                                    break;
+                                }
+                            }
                         }
                         if (style_find_var(value, value_length)
                                 != value + value_length) {

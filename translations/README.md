@@ -32,48 +32,39 @@ Bengali and Assamese labels use pre-shaped syllable clusters from their
 packs, which cover every current interface label and common syllables, not
 all possible complex-script shaping.
 
-The Hebrew translation, and the rows v18 adds for the other languages (the
-page's bottom bar, the Collections, Themes and Experimental screens, Settings
-descriptions, HOME, tabs, the YouTube login question, the player's titles and
-language names, and a few settings values), and v20's Basic-by-default and
-frame offer rows in every language, have not been reviewed by native
-speakers. The same applies to v21's form draft prompt and storage warnings
-and v22's boot notices and v23's screen and arrow-key settings.
+Native speakers have not reviewed the Hebrew translation, nor these rows in
+the other languages:
+
+- the page's bottom bar, HOME, tabs, and the Collections, Themes and
+  Experimental screens;
+- Settings descriptions, a few settings values, and the **Screen timeout**,
+  **Arrow keys**, voice input and **Custom root CAs** settings;
+- the player's titles and language names, the YouTube login question and the
+  sign-in refusal notices;
+- Basic-by-default, **Try full page** and the frame offer;
+- the form draft prompt, storage warnings, boot notices and the microphone
+  prompt for an embedded frame;
+- link actions, sharing and QR codes, text selection, page outline, reading
+  progress, image viewing, bookmarks, history, feeds and search shortcuts.
 
 ## Editing and publishing
 
-The newest catalog version is **v24**. It adds labels for link actions,
-image viewing, bookmarks, history, feeds and search shortcuts. The new
-labels have not yet been reviewed by native speakers. v23 added the
-**Screen timeout** and **Arrow keys** settings. v22 added boot notices for a
-saved YouTube login that could not be removed and for settings or last tabs
-that could not be read. v21 (pinned by
-0.1.54) added the form draft prompt and warnings for history deletion and
-session-restore failures; v20 (pinned by 0.1.53) added the
-Basic-by-default, **Try full page** and frame offer rows; v19 (pinned by
-0.1.51) added the sign-in refusal notices. Hebrew joined in v18.
-Published downloads remain unchanged for released browsers; v24 must be
-published before distributing a browser that pins it.
+The last entry of `CATALOGS` in `tools/generate_ui_translations.py` is the
+newest catalog version, and its source is `translations/ui/vN/source.tsv`.
 `src/generated/ui_languages.inc` pins each language's file name, SHA-256
-and the signed glyph-pack revision its shaped labels need (Devanagari
-revision 9 for Hindi, Bengali–Assamese revision 5 for Bengali and
-Assamese).
+and the signed glyph-pack revision its shaped labels need.
 
-v17 through v23 are immutable. The next change to any row after v24 is
-published makes v25: copy v24's source into
-`translations/ui/v25/source.tsv`, add
-`CATALOGS.append((25, list(latest_languages.values())))` to the generator,
+For a new version N, copy the last published source into
+`translations/ui/vN/source.tsv`, add
+`CATALOGS.append((N, list(latest_languages.values())))` to the generator,
 then run `python3 tools/generate_ui_translations.py`. A new version keeps
 every key of the one before it, except keys listed under its number in the
 generator's `RETIRED_KEYS` (for a label the browser no longer draws, or one
 whose English text changed).
 
-A browser that pins v24 can install a language only once its
-`translations/ui/v24/<code>.tful` is published to tilefinch-models, so all
-fourteen v24 files are published together. They need no new glyph-pack
-revision: v24's Hindi, Bengali and Assamese labels stay within the
-sequences their current packs were built from, and both published Hebrew
-pack revisions cover every Hebrew label.
+Publish every language's `translations/ui/vN/<code>.tful` file to
+tilefinch-models before distributing a browser that pins version N.
+
 Commit the authored sources, generated Hindi and Bengali–Assamese sequences
 and `src/generated/ui_languages.inc` here, not the `.tful` downloads. Each
 language spec carries a versioned `resource_key` relative to
@@ -89,9 +80,10 @@ tilefinch-models. Sources and generation tools remain in the browser
 repository. Host builds generate test resources in their build directory;
 public-clone tests need no network or optional-download checkout. The
 generated-file test checks their exact identity. The browser accepts only the
-SHA-256-pinned bytes, at most 128 KiB and 2,048 rows per file (64 KiB - 1
-up to v16, which the generator still enforces for those versions). Values are
-display text, not executable code or formatting programs.
+SHA-256-pinned bytes, at most 128 KiB and 2,048 rows per file. The generator
+holds each older version to the limit of the browsers that pin it: 64 KiB - 1
+for v12 to v16, and 32 KiB before v12. Values are display text, not executable
+code or formatting programs.
 
 **Published versions are immutable.** Released browsers download the exact
 bytes they pin, so a file under a published `translations/ui/vN/` directory
@@ -116,10 +108,8 @@ to collide stays English. The generator refuses a version whose keys
 collide.
 
 The file stores no offsets: the reader finds each value by scanning the
-lines once while loading and keeps a 32-bit offset per row. Until v17 that
-offset was 16-bit, which held every file under 64 KiB; the wire layout did
-not change, so v12 to v16 files still load. A loaded catalog costs its
-file's size plus 4 bytes per row; Arabic and Hebrew also keep their display
+lines once while loading and keeps a 32-bit offset per row. A loaded catalog
+costs its file's size plus 4 bytes per row; Arabic and Hebrew also keep their display
 text, with another 4 bytes per row.
 
 ### Files on the Memory Stick

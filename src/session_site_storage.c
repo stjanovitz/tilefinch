@@ -1,4 +1,6 @@
 #include "session_site_storage.h"
+#include "fnv1a.h"
+#include "hex_encode.h"
 #include "store_io.h"
 
 #include <errno.h>
@@ -10,12 +12,15 @@
 
 #include "tilefinch/budget.h"
 #include "tilefinch/platform.h"
+#include "tilefinch/sha256.h"
 #include "tilefinch/url.h"
 #include "tilefinch_test_faults.h"
 
 #define budget_malloc(b, s) budget_malloc_category((b), BUDGET_CATEGORY_SESSION, (s))
 #define budget_calloc(b, n, s) budget_calloc_category((b), BUDGET_CATEGORY_SESSION, (n), (s))
 #define budget_realloc(b, p, s) budget_realloc_category((b), BUDGET_CATEGORY_SESSION, (p), (s))
+#define budget_alloc_array(b, n, s) budget_alloc_array_category((b), BUDGET_CATEGORY_SESSION, (n), (s))
+#define budget_realloc_array(b, p, n, s) budget_realloc_array_category((b), BUDGET_CATEGORY_SESSION, (p), (n), (s))
 
 /*
  * One store holds every origin's localStorage, sessionStorage and OPFS
@@ -47,7 +52,8 @@
 #define STICK_HEADER_FIXED 8u
 #define STICK_RECORD_HEADER 24u
 #define STICK_OPEN_FILES 4u
-#define STICK_PATH_BYTES (BROWSER_SITE_STORAGE_DIRECTORY_LIMIT + 32u)
+#define STICK_PATH_BYTES (BROWSER_SITE_STORAGE_DIRECTORY_LIMIT + 48u)
+#define STICK_FREE_SPACE_RESERVE (1024u * 1024u)
 /* Rewrite a log once its dead records are this large and at least as large
    as the site's live data. (Comparing with half the file never fires for a
    page that rewrites everything once: dead then falls short of half by the
@@ -157,17 +163,6 @@ static uint32_t fnv32(uint32_t hash, const void *data, size_t length)
     for (size_t i = 0; i < length; i++) {
         hash ^= bytes[i];
         hash *= UINT32_C(16777619);
-    }
-    return hash;
-}
-
-static uint64_t fnv64(const char *text)
-{
-    uint64_t hash = UINT64_C(14695981039346656037);
-    for (const unsigned char *at = (const unsigned char *) text;
-         *at != '\0'; at++) {
-        hash ^= *at;
-        hash *= UINT64_C(1099511628211);
     }
     return hash;
 }
@@ -375,16 +370,16 @@ static bool items_reserve(BrowserSession *session,
         && budget_pressure_required(
                session->budget, capacity * sizeof(SiteItem),
                BROWSER_SITE_STORAGE_GROWTH_RESERVE_BYTES)) return false;
-    SiteItem *grown = budget_realloc(
-        session->budget, store->items, capacity * sizeof(*grown));
+    SiteItem *grown = budget_realloc_array(
+        session->budget, store->items, capacity, sizeof(*grown));
     if (grown == NULL) return false;
     store->items = grown;
     store->item_capacity = capacity;
     if (capacity >= SITE_ITEMS_INDEXED) {
         size_t buckets = SITE_ITEMS_INDEXED;
         while (buckets < capacity) buckets *= 2u;
-        uint16_t *table = budget_malloc(session->budget,
-                                        buckets * sizeof(*table));
+        uint16_t *table = budget_alloc_array(session->budget,
+                                             buckets, sizeof(*table));
         budget_free(session->budget, store->buckets);
         store->buckets = table;
         store->bucket_count = table == NULL ? 0 : buckets;
@@ -502,29 +497,56 @@ static char *memory_block(BrowserSession *session, const char *key,
 
 /* ---- Memory Stick files ------------------------------------------------ */
 
+/* Keep a 1 MiB Memory Stick reserve so web site storage cannot exhaust
+   the space needed by profile saves or crash-safe renames. */
+static bool stick_has_free_space(const char *directory, size_t needed)
+{
+    uint64_t available = 0;
+    if (!tilefinch_platform_query_free_space(directory, &available))
+        return true;
+    return available >= (uint64_t) STICK_FREE_SPACE_RESERVE + (uint64_t) needed;
+}
+
+static bool stick_legacy_path(const struct BrowserSiteStore *store,
+                              size_t index, char path[STICK_PATH_BYTES])
+{
+    const char *origin = store->sites[index].origin;
+    uint64_t tag = fnv1a64(FNV1A64_SEED, origin, strlen(origin));
+    int written = snprintf(path, STICK_PATH_BYTES, "%s/p-%016llx",
+                           store->directory, (unsigned long long) tag);
+    return written > 0 && (size_t) written < STICK_PATH_BYTES;
+}
+
 static bool stick_path(const struct BrowserSiteStore *store, size_t index,
                        BrowserSiteStorageTier tier,
                        char path[STICK_PATH_BYTES])
 {
-    int written = tier == BROWSER_SITE_STORAGE_STICK_ALWAYS
-        ? snprintf(path, STICK_PATH_BYTES, "%s/p-%016llx", store->directory,
-                   (unsigned long long) fnv64(store->sites[index].origin))
-        : snprintf(path, STICK_PATH_BYTES, "%s/s-%02u", store->directory,
-                   (unsigned) index);
+    if (tier == BROWSER_SITE_STORAGE_STICK_ALWAYS) {
+        const char *origin = store->sites[index].origin;
+        uint8_t digest[32];
+        if (!tilefinch_sha256_digest((const uint8_t *) origin,
+                                     strlen(origin), digest))
+            return false;
+        char tag[33];
+        tilefinch_hex_encode_lower(tag, digest, 16);
+        int written = snprintf(path, STICK_PATH_BYTES, "%s/p-%s",
+                               store->directory, tag);
+        return written > 0 && (size_t) written < STICK_PATH_BYTES;
+    }
+    int written = snprintf(path, STICK_PATH_BYTES, "%s/s-%02u",
+                           store->directory, (unsigned) index);
     return written > 0 && (size_t) written < STICK_PATH_BYTES;
 }
 
-static bool temporary_path(const char *path, char out[STICK_PATH_BYTES])
+static bool stick_recovery_paths(const char *path, char *temporary, char *backup)
 {
-    int written = snprintf(out, STICK_PATH_BYTES, "%s.tmp", path);
-    return written > 0 && (size_t) written < STICK_PATH_BYTES;
-}
-
-/* The original log while a compacted one is put in its place. */
-static bool backup_path(const char *path, char out[STICK_PATH_BYTES])
-{
-    int written = snprintf(out, STICK_PATH_BYTES, "%s.bak", path);
-    return written > 0 && (size_t) written < STICK_PATH_BYTES;
+    size_t length = strlen(path);
+    if (length > STICK_PATH_BYTES - sizeof(".tmp")) return false;
+    memcpy(temporary, path, length);
+    memcpy(temporary + length, ".tmp", sizeof(".tmp"));
+    memcpy(backup, path, length);
+    memcpy(backup + length, ".bak", sizeof(".bak"));
+    return true;
 }
 
 static void stick_close(SiteRecord *site)
@@ -597,7 +619,9 @@ static bool stick_create(struct BrowserSiteStore *store, size_t index)
     SiteRecord *site = &store->sites[index];
     char path[STICK_PATH_BYTES];
     if (!stick_path(store, index, site->tier, path)
-        || stick_name_protected(site, site->tier, path)) return false;
+        || stick_name_protected(site, site->tier, path)
+        || !stick_has_free_space(store->directory, STICK_HEADER_FIXED + 256u))
+        return false;
     stick_close(site);
     stick_make_room(store, index);
     if (site->tier == BROWSER_SITE_STORAGE_STICK_SESSION
@@ -755,14 +779,13 @@ static bool stick_compact(BrowserSession *session,
     char path[STICK_PATH_BYTES], temporary[STICK_PATH_BYTES];
     char backup[STICK_PATH_BYTES];
     if (!stick_path(store, index, site->tier, path)
-        || !temporary_path(path, temporary)
-        || !backup_path(path, backup)) return false;
+        || !stick_recovery_paths(path, temporary, backup)) return false;
     FILE *source = stick_handle(store, index);
     if (source == NULL) return false;
     size_t *offsets = NULL;
     if (site->item_count != 0) {
-        offsets = budget_malloc(session->budget,
-                                site->item_count * sizeof(*offsets));
+        offsets = budget_alloc_array(session->budget,
+                                     site->item_count, sizeof(*offsets));
         if (offsets == NULL) return false;
     }
     /* Version 2 only marks keys 0.1.52 cannot read. sessionStorage
@@ -903,17 +926,14 @@ static StickLogState stick_open_log(const char *name, const char *site_origin,
     return STICK_LOG_VALID;
 }
 
-/* An always-kept log is named by a 64-bit hash of its origin, so another
+/* An always-kept log is named by a hash of its origin, so another
    origin's log can hold the name, and a later release may have written it
    in a format this one cannot read. Neither may be truncated or
    replaced on this site's behalf, and only the user's own removal of this
    site's data may delete a newer one. Session logs are named by slot and
    die at exit, so whatever holds their names is dead data (MISSING). */
-static StickLogState stick_name_state(const SiteRecord *site,
-                                      BrowserSiteStorageTier tier,
-                                      const char *name)
+static StickLogState stick_probe(const SiteRecord *site, const char *name)
 {
-    if (tier != BROWSER_SITE_STORAGE_STICK_ALWAYS) return STICK_LOG_MISSING;
     FILE *file = NULL;
     long end = -1;
     size_t origin_length = 0;
@@ -921,6 +941,14 @@ static StickLogState stick_name_state(const SiteRecord *site,
                                          &origin_length, NULL);
     if (file != NULL) fclose(file);
     return state;
+}
+
+static StickLogState stick_name_state(const SiteRecord *site,
+                                      BrowserSiteStorageTier tier,
+                                      const char *name)
+{
+    return tier == BROWSER_SITE_STORAGE_STICK_ALWAYS
+        ? stick_probe(site, name) : STICK_LOG_MISSING;
 }
 
 static bool stick_name_protected(const SiteRecord *site,
@@ -988,9 +1016,7 @@ static bool stick_load(BrowserSession *session,
     SiteRecord *site = &store->sites[index];
     char path[STICK_PATH_BYTES], temporary[STICK_PATH_BYTES];
     char backup[STICK_PATH_BYTES];
-    if (!stick_path(store, index, site->tier, path)
-        || !temporary_path(path, temporary)
-        || !backup_path(path, backup)) return false;
+    if (!stick_path(store, index, site->tier, path)) return false;
     stick_make_room(store, index);
     site->bytes = 0;
     site->item_count = 0;
@@ -1006,19 +1032,26 @@ static bool stick_load(BrowserSession *session,
        the choice is made. */
     const char *candidates[3] = { path, temporary, backup };
     StickLogState states[3];
+    bool legacy = false;
+probe_names:
+    if (!stick_recovery_paths(path, temporary, backup)) return false;
     for (size_t i = 0; i < 3; i++) {
-        FILE *probe = NULL;
-        long probe_end = -1;
-        size_t probe_origin = 0;
-        states[i] = stick_open_log(candidates[i], site->origin, &probe,
-                                  &probe_end, &probe_origin, NULL);
-        if (probe != NULL) fclose(probe);
+        states[i] = stick_probe(site, candidates[i]);
         if (states[i] == STICK_LOG_UNAVAILABLE) return false;
         if (states[i] == STICK_LOG_FOREIGN || states[i] == STICK_LOG_NEWER) {
             if (site->tier == BROWSER_SITE_STORAGE_STICK_ALWAYS)
                 return false;   /* not ours: leave every copy alone */
             states[i] = STICK_LOG_INVALID;
         }
+    }
+    /* Recover an interrupted swap under its original names before moving
+       the single surviving log. A failed read or rename is not an empty site. */
+    if (!legacy && site->tier == BROWSER_SITE_STORAGE_STICK_ALWAYS
+        && states[0] == STICK_LOG_MISSING && states[1] == STICK_LOG_MISSING
+        && states[2] == STICK_LOG_MISSING) {
+        if (!stick_legacy_path(store, index, path)) return false;
+        legacy = true;
+        goto probe_names;
     }
     size_t chosen = 3;
     if (states[2] == STICK_LOG_VALID) {
@@ -1041,13 +1074,22 @@ static bool stick_load(BrowserSession *session,
     if (chosen != 3) {
         if (chosen != 0 && ((states[0] != STICK_LOG_MISSING && store_remove(path) != 0)
             || store_rename(candidates[chosen], path) != 0)) return false;
-        if (stick_open_log(path, site->origin, &file, &end,
+        if (legacy) {
+            for (size_t i = 1; i < 3; i++)
+                if (i != chosen && states[i] != STICK_LOG_MISSING
+                    && store_remove(candidates[i]) != 0) return false;
+            if (!stick_path(store, index, site->tier, temporary)
+                || store_rename(path, temporary) != 0) return false;
+        }
+        if (stick_open_log(legacy ? temporary : path, site->origin, &file, &end,
                            &origin_length, &site->disk_version) != STICK_LOG_VALID)
             return false;
         /* With the log in place, a leftover copy is redundant (or a torn
            or damaged rewrite): do not keep it on the stick. */
-        store_remove(temporary);
-        store_remove(backup);
+        if (!legacy) {
+            store_remove(temporary);
+            store_remove(backup);
+        }
     } else {
         /* Nothing usable: drop what is not this site's log, but never a
            file that merely failed to open. */
@@ -1195,10 +1237,10 @@ static bool site_move_to_stick(BrowserSession *session,
     size_t *offsets = NULL;
     uint32_t *checksums = NULL;
     if (site->item_count != 0) {
-        offsets = budget_malloc(session->budget,
-                                site->item_count * sizeof(*offsets));
-        checksums = budget_malloc(session->budget,
-                                  site->item_count * sizeof(*checksums));
+        offsets = budget_alloc_array(session->budget,
+                                     site->item_count, sizeof(*offsets));
+        checksums = budget_alloc_array(session->budget,
+                                       site->item_count, sizeof(*checksums));
         if (offsets == NULL || checksums == NULL) {
             budget_free(session->budget, offsets);
             budget_free(session->budget, checksums);
@@ -1282,26 +1324,35 @@ static int stick_remove(const char *path)
     return store_remove(path);
 }
 
-static bool stick_remove_owned(const SiteRecord *site, const char *path)
+static bool stick_remove_set(const SiteRecord *site, char *path, bool legacy)
 {
-    StickLogState state = stick_name_state(site, site->tier, path);
-    if (state == STICK_LOG_UNAVAILABLE) return false;
-    return state == STICK_LOG_FOREIGN
-        || stick_remove(path) == 0 || errno == ENOENT;
+    size_t length = strlen(path);
+    if (length > STICK_PATH_BYTES - sizeof(".tmp")) return false;
+    /* Retire recovery copies first, leaving the primary usable on refusal.
+       Only a valid origin header establishes ownership of a legacy name. */
+    static const char suffix[][5] = { ".tmp", ".bak", "" };
+    for (size_t i = 0; i < 3; i++) {
+        memcpy(path + length, suffix[i], sizeof(suffix[i]));
+        StickLogState state = stick_name_state(site, site->tier, path);
+        if (state == STICK_LOG_UNAVAILABLE || (legacy && state == STICK_LOG_NEWER))
+            return false;
+        if (state == STICK_LOG_FOREIGN || (legacy && state != STICK_LOG_VALID))
+            continue;
+        if (stick_remove(path) != 0 && errno != ENOENT) return false;
+    }
+    return true;
 }
 
 static bool site_remove_file(struct BrowserSiteStore *store, size_t index)
 {
     SiteRecord *site = &store->sites[index];
-    char path[STICK_PATH_BYTES], other[STICK_PATH_BYTES];
+    char path[STICK_PATH_BYTES];
     stick_close(site);
-    /* Retire recovery copies first. On refusal the primary and its index
-       must remain usable for retry; deleting the primary first could expose
-       an older copy at the next boot. ENOENT is an already-retired file. */
+    if (site->tier == BROWSER_SITE_STORAGE_STICK_ALWAYS
+        && (!stick_legacy_path(store, index, path)
+            || !stick_remove_set(site, path, true))) return false;
     if (!stick_path(store, index, site->tier, path)
-        || !temporary_path(path, other) || !stick_remove_owned(site, other)
-        || !backup_path(path, other) || !stick_remove_owned(site, other)
-        || !stick_remove_owned(site, path)) return false;
+        || !stick_remove_set(site, path, false)) return false;
     site->file_bytes = 0;
     site->dead_bytes = 0;
     return true;
@@ -1441,6 +1492,7 @@ static bool item_set(BrowserSession *session, size_t index, uint8_t kind, uint32
     char *block = NULL;
     if (stick_tier(site)) {
         size_t length = record_bytes(key_length, value_length);
+        if (!stick_has_free_space(store->directory, length)) return false;
         if ((site->file_bytes > STICK_SET_LIMIT
              || length > STICK_SET_LIMIT - site->file_bytes)
             && !stick_try_compact(session, store, index)) return false;
@@ -2430,13 +2482,12 @@ void browser_site_storage_remove_session_files(const char *directory)
     if (marker == NULL) return;
     fclose(marker);
     bool removed = true;
+    static const char *const suffix[] = {"", ".tmp", ".bak"};
     for (unsigned slot = 0; slot < BROWSER_SITE_STORAGE_SITES; slot++) {
-        snprintf(path, sizeof(path), "%s/s-%02u", directory, slot);
-        if (stick_remove(path) != 0 && errno != ENOENT) removed = false;
-        snprintf(path, sizeof(path), "%s/s-%02u.tmp", directory, slot);
-        if (stick_remove(path) != 0 && errno != ENOENT) removed = false;
-        snprintf(path, sizeof(path), "%s/s-%02u.bak", directory, slot);
-        if (stick_remove(path) != 0 && errno != ENOENT) removed = false;
+        for (size_t i = 0; i < 3; i++) {
+            snprintf(path, sizeof(path), "%s/s-%02u%s", directory, slot, suffix[i]);
+            if (stick_remove(path) != 0 && errno != ENOENT) removed = false;
+        }
     }
     /* Keep the boot retry marker while any session file survives. */
     snprintf(path, sizeof(path), "%s/%s", directory, STICK_SESSION_MARKER);

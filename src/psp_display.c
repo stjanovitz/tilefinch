@@ -12,6 +12,12 @@ uint32_t psp_display_edram_content_epoch(void)
     return psp_display_content_epoch;
 }
 
+void psp_display_advance_edram_content_epoch(void)
+{
+    psp_display_content_epoch++;
+    if (psp_display_content_epoch == 0u) psp_display_content_epoch = 1u;
+}
+
 bool psp_display_begin(PspDisplay *display, const PspDisplayBackend *backend)
 {
     if (display == NULL) return false;
@@ -604,8 +610,7 @@ bool psp_display_video_begin(PspDisplay *display)
     if (source == NULL || bridge == NULL) return false;
     expand_page_bridge(bridge, source);
     display->back_buffer = video_bridge;
-    psp_display_content_epoch++;
-    if (psp_display_content_epoch == 0u) psp_display_content_epoch = 1u;
+    psp_display_advance_edram_content_epoch();
     display->surface = PSP_DISPLAY_SURFACE_RGBA8888;
     int result = latch_buffer(display, video_bridge, NULL, NULL);
     display->presents++;

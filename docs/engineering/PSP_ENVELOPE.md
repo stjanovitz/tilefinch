@@ -13,12 +13,11 @@ and supplies platform services. Engine creation validates the final result.
 
 - The PSP app and realistic lab replay use `browser_config_init_psp`.
   The strict preset is for memory-pressure testing.
-- SDL and Qt select `browser_config_init_desktop` through the embedding
-  API's `desktop` option. Both examples default to 800×480 and 384 MiB.
-  This preset enlarges Canvas 2D and scales script and image limits with
-  the selected memory budget. Other embedders use
-  `browser_config_init_embedded` by default, with the original 32 MiB
-  default and configurable viewport.
+- SDL and Qt select `browser_config_init_desktop` through the embedding API's
+  `desktop` option. Both examples default to 800×480 and 384 MiB. This preset
+  enlarges Canvas 2D and scales script and image limits with the selected
+  memory budget. Other embedders use `browser_config_init_embedded` by
+  default, with a 32 MiB default budget and a configurable viewport.
 - A custom device can still pass its own `BrowserDeviceProfile` to
   `browser_config_init`. Applying individual limits in place does not
   reset other settings; use a fresh preset when switching devices.
@@ -255,11 +254,13 @@ PSP-specific fast paths never change results:
 ## Executable and hot-symbol ratchets
 
 HTTP capture/replay is controlled by `PSP_BROWSER_ENABLE_FETCH_TRACE`.
-Its default is OFF for ordinary live-network PSP builds and ON for host,
-PSP validation, and hermetic `psp-replay` builds. Set it explicitly when
-reconfiguring an existing build directory: CMake preserves cached choices.
+Its default is OFF for ordinary PSP builds and ON for host and PSP validation
+builds. Set it explicitly when reconfiguring an existing build directory:
+CMake preserves cached choices.
 Disabling it keeps the shared transport and its security gates, but trace
 entry points refuse without accessing files or changing session state.
+On the PSP it also omits the browser-thread request path
+([PSP_TRANSPORT.md](PSP_TRANSPORT.md)); the worker carries every request.
 
 Ordinary trace-free builds also omit the dormant QuickJS stack sampler and
 its interrupt-path checks; validation keeps them. The post-link hot-symbol
@@ -308,11 +309,7 @@ The PSP link gate reads the final ELF with PSP binutils:
 - browser/media compositors, `layout_block_impl`,
   `render_rasterize_command`, and action dispatch have individual size
   ceilings tied to recurring instruction-cache cost;
-- raw frontend engine-view access is ratcheted at zero;
-- with the hot-function order experiment on (`PSP_BROWSER_PSP_HOT_ORDER`,
-  off by default; [CODE_LAYOUT.md](CODE_LAYOUT.md)), the link must place at
-  least 95% of the order's listed heat in the ordered block at the start of
-  `.text`, and its two way alignments count toward the `.text` limits.
+- raw frontend engine-view access is ratcheted at zero.
 
 Raising a ceiling requires a measured target-side reason. Moving code out of a
 ratcheted function without reducing the recurring call graph is not considered

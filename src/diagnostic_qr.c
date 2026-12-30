@@ -445,6 +445,38 @@ static bool report_build_part(
         set_error(error, error_capacity, "A DIAGNOSTIC LOG CHANGED WHILE READING");
         return false;
     }
+    /* Defense-in-depth: redact any query/fragment/userinfo on url= lines
+       even if a pre-existing tilefinch-last-error.txt predated sanitization. */
+    if (strcmp(report->source[source_index].name,
+               "tilefinch-last-error.txt") == 0) {
+        uint8_t *buf = raw + data_offset;
+        /* Parts may be read out of order. Mask in place so source sizes,
+           offsets and retained lengths still describe the encoded bytes. */
+        for (size_t at = 0u; at < got;) {
+            size_t line_end = at;
+            while (line_end < got && buf[line_end] != '\n') line_end++;
+            size_t line_len = line_end - at;
+            if (line_len >= 4u && memcmp(buf + at, "url=", 4u) == 0) {
+                size_t p = at + 4u;
+                size_t auth_start = 0u, at_pos = 0u;
+                for (size_t k = p; k + 2u < line_end; k++) {
+                    if (buf[k] == ':' && buf[k + 1u] == '/' && buf[k + 2u] == '/') {
+                        auth_start = k + 3u;
+                        for (size_t m = auth_start;
+                             m < line_end && buf[m] != '/' && buf[m] != '?' && buf[m] != '#';
+                             m++) {
+                            if (buf[m] == '@') at_pos = m;
+                        }
+                        break;
+                    }
+                }
+                if (at_pos != 0u) memset(buf + auth_start, '*', at_pos - auth_start + 1u);
+                while (p < line_end && buf[p] != '?' && buf[p] != '#') p++;
+                memset(buf + p, '*', line_end - p);
+            }
+            at = line_end < got ? line_end + 1u : got;
+        }
+    }
     used += got;
     put_u32(raw + crc_offset,
             (uint32_t) crc32(0L, raw + data_offset, (uInt) got));

@@ -3,7 +3,7 @@
   /* Bound before author code runs: what this module converts, collects,
      checks and throws with stays the realm's own when a page replaces the
      global. DOMException is compat.js's, bound when compat.js defines it. */
-  const { String, Number, Map, Set, Error, TypeError, RangeError, Node,
+  const { String, Number, Map, Set, Promise, Error, TypeError, RangeError, Node,
     Document, HTMLDocument, XMLDocument, DocumentType, Element, HTMLElement,
     SVGElement, SVGSVGElement, Text, CDATASection, Comment, ProcessingInstruction,
     ShadowRoot, NodeList, HTMLCollection, HTMLBodyElement,
@@ -350,7 +350,7 @@
         )
           return element.willValidate && !element.validity.valid;
         if (/^(?:fieldset|form)$/.test(String(element.localName || "")))
-          return trustedArrayFrom(element.querySelectorAll("*")).some((control) => {
+          return cachedFormControls(element).some((control) => {
             const custom =
               domShared.elementInternalsFor?.(control);
             if (custom)
@@ -507,7 +507,9 @@
         value: wrappedElementClosest,
       },
     });
-    const nativeMethodSet = new WeakSet([
+    const nativeWeakSetAdd = Function.call.bind(WeakSet.prototype.add),
+      nativeWeakSetHas = Function.call.bind(WeakSet.prototype.has),
+      nativeMethodSet = new WeakSet([
         wrappedDocumentQuery,
         wrappedDocumentQueryAll,
         wrappedElementQuery,
@@ -522,18 +524,18 @@
          native it replaces: no own `prototype` and not a constructor. */
       nativeAwareToString = {
         toString() {
-          return nativeMethodSet.has(this)
+          return nativeWeakSetHas(nativeMethodSet, this)
             ? "function " + (this.name || "") + "() {\n    [native code]\n}"
             : functionToString.call(this);
         },
       }.toString;
-    nativeMethodSet.add(nativeAwareToString);
+    nativeWeakSetAdd(nativeMethodSet, nativeAwareToString);
     __tilefinchRealmGlobal.__tilefinchMarkNativeFunction = (value) => {
-      if (typeof value === "function") nativeMethodSet.add(value);
+      if (typeof value === "function") nativeWeakSetAdd(nativeMethodSet, value);
       return value;
     };
     isNativeFunction = (value) =>
-      typeof value === "function" && nativeMethodSet.has(value);
+      typeof value === "function" && nativeWeakSetHas(nativeMethodSet, value);
     Object.defineProperty(Function.prototype, "toString", {
       configurable: true,
       writable: true,
@@ -553,18 +555,26 @@
      * share the native prototypes and are marked native below, preserving
      * instanceof, subclassing, constructor identity and function reflection.
      */
-    const sanitizePublicStack = (value) => {
+    const stackSplit = Function.call.bind(String.prototype.split),
+      stackIncludes = Function.call.bind(String.prototype.includes),
+      stackExec = Function.call.bind(RegExp.prototype.exec),
+      stackJoin = Function.call.bind(Array.prototype.join),
+      stackConstruct = Reflect.construct,
+      stackApply = Reflect.apply,
+      stackDefineProperty = Object.defineProperty,
+      nativeAdapterFrame = /^\s*at (?:call|apply|construct) \(native\)\s*$/,
+      sanitizePublicStack = (value) => {
         if (typeof value !== "string" || value.length > 65536) return value;
-        const lines = value.split("\n"), kept = [];
+        const lines = stackSplit(value, "\n"), kept = [];
         for (let index = 0; index < lines.length; index++) {
           const line = lines[index];
           if (
-            line.includes("<browser-") ||
-            /^\s*at (?:call|apply|construct) \(native\)\s*$/.test(line)
+            stackIncludes(line, "<browser-") ||
+            stackExec(nativeAdapterFrame, line) !== null
           ) continue;
-          kept.push(line);
+          kept[kept.length] = line;
         }
-        return kept.join("\n");
+        return stackJoin(kept, "\n");
       },
       installPublicError = (name) => {
         const NativeError = __tilefinchRealmGlobal[name];
@@ -573,15 +583,16 @@
         const PublicError = {
           [name]: function (...args) {
             const value = new.target
-              ? Reflect.construct(
+              ? stackConstruct(
                   NativeError,
                   args,
                   new.target === PublicError ? NativeError : new.target,
                 )
-              : Reflect.apply(NativeError, undefined, args);
+              : stackApply(NativeError, undefined, args);
             const stack = value && value.stack;
             if (typeof stack === "string")
-              Object.defineProperty(value, "stack", {
+              stackDefineProperty(value, "stack", {
+                __proto__: null,
                 configurable: true,
                 writable: true,
                 value: sanitizePublicStack(stack),
@@ -1696,6 +1707,7 @@
       const length = trustedTypedArrayLength(bytes);
       let offset = 0;
       return new ReadableStream({
+        type: "bytes",
         pull(controller) {
           if (!bytes || offset >= length) {
             bytes = null;
@@ -1807,6 +1819,7 @@
     if (!control) return false;
     const file = new TilefinchFile([data], name, { type });
     trustedWeakMapSet(inputFileLists, control, new NativeFileList([file]));
+    noteValidity(control, null, true);
     browserDispatch(control, trustedEvent(newEvent("input", { bubbles: true, composed: true })));
     browserDispatch(control, trustedEvent(newEvent("change", { bubbles: true })));
     return true;
@@ -1827,6 +1840,7 @@
         throw new TypeError("files must be a FileList or null");
       if (__tilefinchControlType(this) !== "file") return;
       inputFileLists.set(this, value || new FileList());
+      noteValidity(this, null, !!value?.length);
     },
   });
   const nativeParserFormOwner = __tilefinchRealmGlobal.__tilefinchParserFormOwner,
@@ -1898,13 +1912,14 @@
         : listedControlSelector;
     for (const child of form.querySelectorAll(selector)) append(child);
     let outside = false;
+    const tree = form.getRootNode();
     if (!fieldsetOwner && nativeHasParserFormOwners?.())
-      for (const child of document.querySelectorAll(selector))
+      for (const child of tree.querySelectorAll(selector))
         if (!form.contains(child) && parserFormOwner(child) === form)
           outside = append(child) || outside;
     const formId = fieldsetOwner ? "" : form.getAttribute("id");
     if (formId)
-      for (const child of document.querySelectorAll("[form]"))
+      for (const child of tree.querySelectorAll("[form]"))
         if (!form.contains(child) && child.getAttribute("form") === formId)
           outside = append(child) || outside;
     if (outside)
@@ -2262,6 +2277,12 @@
     for (const peer of options) markOptionSelected(peer, peer === chosen);
     syncSelectedContent(select);
   };
+  /* A list box chooses no option by itself: one that was shown as the
+     drop-down's default stays chosen when the select becomes a list. */
+  domShared.selectKeepsChoice = (select) => {
+    const option = select.multiple ? null : selectedOptionSet(select)[0];
+    if (option && !rawOptionSelected(option)) markOptionSelected(option, true);
+  };
   domShared.selectMultipleRemoved = (select) => {
     const options = selectOptions(select);
     let kept = false;
@@ -2340,6 +2361,17 @@
   domShared.removeSelectOption = (select, index) =>
     formCollections().removeOptionAt(select, index);
   Object.defineProperties(HTMLSelectElement.prototype, {
+    size: {
+      configurable: true,
+      get() {
+        const size = parseInt(this.getAttribute("size"), 10);
+        return size > 0 && size <= 2147483647 ? size : 0;
+      },
+      set(value) {
+        const size = value >>> 0;
+        this.setAttribute("size", String(size > 2147483647 ? 0 : size));
+      },
+    },
     options: {
       configurable: true,
       get() {
@@ -2389,7 +2421,8 @@
     if (!name) return null;
     return (
       selectOptions(this).find(
-        (option) => option.id === name || option.name === name,
+        (option) =>
+          option.id === name || option.getAttribute("name") === name,
       ) ?? null
     );
   };
@@ -2593,18 +2626,25 @@
      of a script's message as one flag, and of the user's touch as another. */
   const inputValues = controlStateTable(), userEditedValues = controlStateTable(),
     setNativeValue = __tilefinchSetControlValue,
+    controlHasAttribute = Function.call.bind(Element.prototype.hasAttribute),
     noteValidity = (control, touched, on) => {
       if (control.__handle !== undefined)
         setNativeValue(control.__handle, "", touched, on);
     },
-    markInvalid = (control) => noteValidity(control, false,
-      !!control.__customValidity ||
-        controlStateGet(userEditedValues, control) === 2 ||
-        (control.hasAttribute("pattern") &&
-          controlValidity(control, "patternMismatch").patternMismatch)),
+    markInvalid = (control) => {
+      const edited = controlStateGet(userEditedValues, control);
+      let invalid = !!control.__customValidity || edited === 2;
+      if (!invalid && (controlHasAttribute(control, "pattern") || (edited &&
+          (controlHasAttribute(control, "minlength") || controlHasAttribute(control, "maxlength"))) ||
+          __tilefinchControlType(control) === "url")) {
+        const flags = controlValidity(control, "script");
+        invalid = flags.patternMismatch || flags.tooShort || flags.tooLong || flags.typeMismatch;
+      }
+      noteValidity(control, false, invalid);
+    },
     clearEdited = (control) => {
-      const remark = controlStateGet(userEditedValues, control) === 2 ||
-        control.hasAttribute("pattern");
+      const remark = controlStateHas(userEditedValues, control) ||
+        controlHasAttribute(control, "pattern") || __tilefinchControlType(control) === "url";
       controlStateDelete(userEditedValues, control);
       if (remark) markInvalid(control);
     };
@@ -2629,6 +2669,7 @@
     if (type === "file") {
       if (value === null || String(value) === "") {
         inputFileLists.delete(input);
+        noteValidity(input, null, false);
         return;
       }
       throw new DOMException(
@@ -2636,21 +2677,28 @@
     }
     const text = sanitizeInputValue(input, type, value === null ? "" : String(value));
     caretToEnd(input, __tilefinchInputValue(input), text);
-    clearEdited(input);
     controlStateSet(inputValues, input, text);
     __tilefinchSetControlValue(input.__handle, text);
+    clearEdited(input);
   };
   const resetInputValue = (input) => {
-    if (__tilefinchControlType(input) === "file") inputFileLists.delete(input);
-    clearEdited(input);
+    if (__tilefinchControlType(input) === "file") {
+      inputFileLists.delete(input);
+      noteValidity(input, null, false);
+    }
     controlStateDelete(inputValues, input);
     /* Native code reads the attribute itself unless the type refuses it. */
     const value = __tilefinchInputValue(input);
     __tilefinchSetControlValue(input.__handle,
       value === (input.getAttribute("value") ?? "") ? null : value);
+    clearEdited(input);
   };
   domShared.inputAttributeChanged = (input, name, oldValue, value) => {
     if (oldValue === value) return;
+    if (input instanceof HTMLTextAreaElement) {
+      if (name === "minlength" || name === "maxlength") markInvalid(input);
+      return;
+    }
     if (name === "type") {
       const oldType = inputType(oldValue), type = inputType(value);
       if (oldType === type) return;
@@ -2666,7 +2714,10 @@
             sanitizeInputValue(input, oldType, input.getAttribute("value") || "");
           if (previous !== "") input.setAttribute("value", previous);
         }
-        if (oldMode === 2 || mode === 2) inputFileLists.delete(input);
+        if (oldMode === 2 || mode === 2) {
+          inputFileLists.delete(input);
+          noteValidity(input, null, false);
+        }
         resetInputValue(input);
       } else if (mode === 0) {
         const dirty = controlStateGet(inputValues, input);
@@ -2675,6 +2726,9 @@
         __tilefinchSetControlValue(input.__handle, __tilefinchInputValue(input));
       }
     }
+    if (name === "type" || name === "pattern" || name === "value" ||
+        name === "multiple" || name === "minlength" || name === "maxlength")
+      markInvalid(input);
     if (name === "type" || name === "name" || name === "form" ||
         (name === "checked" && oldValue === null))
       domShared.radioGroupChanged(input);
@@ -2779,7 +2833,9 @@
 
   const indeterminateState = controlStateTable(),
     detachedCheckedState = new WeakMap(),
-    nativeCheckedState = __tilefinchRealmGlobal.__tilefinchControlChecked;
+    nativeCheckedState = __tilefinchRealmGlobal.__tilefinchControlChecked,
+    nativeConstraints = __tilefinchRealmGlobal.__tilefinchControlConstraints;
+  delete __tilefinchRealmGlobal.__tilefinchControlConstraints;
   delete __tilefinchRealmGlobal.__tilefinchControlChecked;
   __tilefinchRealmGlobal.__tilefinchRegisterNativeNodeStateCleanup?.((handle) => {
     controlStateRetire(textareaValues, handle);
@@ -2937,7 +2993,8 @@
   const apply = Reflect.apply, readAttribute = Element.prototype.getAttribute,
     queryOne = Element.prototype.querySelector,
     queryAll = Element.prototype.querySelectorAll,
-    GROUPED = "input[name][type=radio i],details[open]";
+    GROUPED = "input[name][type=radio i],details[open]",
+    authoredChecks = "input[pattern][value],input[type=url i][value]";
   domShared.radioGroupChanged = (input) => {
     /* Buttons outside both the document and a form have no group. */
     if (inputType(apply(readAttribute, input, ["type"])) === "radio" &&
@@ -2949,15 +3006,24 @@
      handles). It runs between the insertion and its mutation records: the
      bootstrap's own queries, one native match to skip a subtree with
      neither (no list built), and nothing thrown into the insertion. */
+  const fragmentQueryOne = DocumentFragment.prototype.querySelector,
+    fragmentQueryAll = DocumentFragment.prototype.querySelectorAll;
   domShared.groupsInserted = (node, parsed = false) => {
     try {
-      if (node instanceof HTMLInputElement) domShared.radioGroupChanged(node);
-      else if (node instanceof Element && apply(queryOne, node, [GROUPED]) !== null) {
-        const items = apply(queryAll, node, [GROUPED]), radios = [];
+      if (node instanceof HTMLInputElement) {
+        if (parsed) markInvalid(node);
+        domShared.radioGroupChanged(node);
+      } else if (node instanceof Element || node instanceof DocumentFragment) {
+        const selector = parsed ? GROUPED + "," + authoredChecks : GROUPED,
+          one = node instanceof Element ? queryOne : fragmentQueryOne,
+          all = node instanceof Element ? queryAll : fragmentQueryAll;
+        if (!apply(one, node, [selector])) return;
+        const items = apply(all, node, [selector]), radios = [];
         for (let index = 0; index < items.length; index++)
-          if (items[index] instanceof HTMLInputElement)
+          if (items[index] instanceof HTMLInputElement) {
+            if (parsed) markInvalid(items[index]);
             radios[radios.length] = items[index];
-          else {
+          } else {
             if (parsed) domShared.detailsOpenChanged?.(items[index], true);
             domShared.enforceDetailsGroup(items[index], false);
           }
@@ -3032,7 +3098,7 @@
       get() {
         const owner = validityOwner(this);
         return typeof owner === "function" ? owner(key)
-          : controlValidity(owner, key)[key];
+          : !!controlValidity(owner, key)[key];
       },
     });
   }
@@ -3057,7 +3123,14 @@
     return (validation = create({
       String, Number, HTMLTextAreaElement, textValueTypes, numberValueTypes,
       inputNumber, constraintNumber, controlStateGet, userEditedValues,
-      controlWillValidate, isChecked, radioPeers, URL: TilefinchURL,
+      controlWillValidate, nativeConstraints, isChecked, radioPeers, URL: TilefinchURL,
+      selectMissing(select) {
+        const {options, selected} = selectionOf(select);
+        return !selected.length || (selected.length === 1 &&
+          selected[0] === options[0] && selected[0].parentNode === select &&
+          !select.multiple && !(select.size > 1) &&
+          selected[0].value === "");
+      },
       RegExp: ownerWorkerCloneIntrinsics.RegExp,
     }));
   };
@@ -3076,7 +3149,14 @@
       },
     }),
     controlWillValidate = (control) => {
-      if (domShared.isDisabled(control) || control.readOnly) return false;
+      if (control.__handle !== undefined) {
+        const flags = nativeConstraints(control.__handle, true);
+        if (flags !== null) return !(flags & 64);
+      }
+      if (domShared.isDisabled(control) || control.closest?.("datalist") ||
+          (control.readOnly && (control instanceof HTMLTextAreaElement ||
+           textValueTypes.has(control.type) || numberValueTypes.has(control.type) &&
+           control.type !== "range"))) return false;
       return !["hidden", "button", "reset", "image", "fieldset", "output"]
         .includes(String(control.type));
     },
@@ -3153,11 +3233,22 @@
      focus when validity is reported, as for a submission. */
   let unhandledInvalid = null;
   const reportInvalid = domShared.reportInvalid = (check) => {
+    const prior = unhandledInvalid;
     unhandledInvalid = null;
-    const valid = check(), first = unhandledInvalid;
-    unhandledInvalid = null;
-    if (!valid && first) apply(HTMLElement.prototype.focus, first, []);
-    return valid;
+    try {
+      const valid = check();
+      if (!valid && unhandledInvalid?.isConnected)
+        apply(HTMLElement.prototype.focus, unhandledInvalid, []);
+      return valid;
+    } finally {
+      unhandledInvalid = prior;
+    }
+  };
+  const checkControl = (control) => {
+    if (!controlWillValidate(control) || controlValidity(control).valid) return true;
+    if (browserDispatch(control, trustedEvent(newEvent("invalid", { cancelable: true }))))
+      unhandledInvalid ||= control;
+    return false;
   };
   for (const prototype of [
     HTMLInputElement.prototype,
@@ -3178,14 +3269,10 @@
       markInvalid(this);
     };
     prototype.checkValidity = function checkValidity() {
-      if (!this.willValidate || controlValidity(this).valid) return true;
-      if (browserDispatch(this,
-          trustedEvent(newEvent("invalid", { cancelable: true }))))
-        unhandledInvalid ||= this;
-      return false;
+      return checkControl(this);
     };
     prototype.reportValidity = function reportValidity() {
-      return reportInvalid(() => this.checkValidity());
+      return reportInvalid(() => checkControl(this));
     };
   }
   const labelableControl = (element) => {
@@ -3422,29 +3509,28 @@
       });
     }
   })(HTMLFormElement.prototype, true);
-  HTMLFormElement.prototype.checkValidity = function checkValidity() {
-    return withRadioBatch(this, () => {
+  const checkForm = (form) =>
+    withRadioBatch(form, () => {
       let valid = true;
-      for (const control of formControls(this)) {
+      for (const control of formControls(form)) {
         const internals =
           domShared.elementInternalsFor?.(control);
-        if (
-          (typeof control.checkValidity === "function" &&
-            !control.checkValidity()) ||
-          (internals && !internals.checkValidity())
-        )
+        if (internals ? !internals.checkValidity() :
+            control instanceof HTMLElement && !checkControl(control))
           valid = false;
       }
       return valid;
     });
+  HTMLFormElement.prototype.checkValidity = function checkValidity() {
+    return checkForm(this);
   };
   HTMLFormElement.prototype.reportValidity = function reportValidity() {
-    return reportInvalid(() => this.checkValidity());
+    return reportInvalid(() => checkForm(this));
   };
   /* A submission's own check: from here on every field counts as touched. */
   domShared.submissionValid = (form) => {
     for (const control of formControls(form)) domShared.userTouched(control);
-    return reportInvalid(() => form.checkValidity());
+    return reportInvalid(() => checkForm(form));
   };
   const performFormReset = (form, deferCustomCallbacks) => {
     const event = trustedEvent(
@@ -3813,7 +3899,7 @@
       "Map", "Set", "Error", "EvalError", "RangeError", "ReferenceError",
       "SyntaxError", "TypeError", "URIError", "Boolean", "Number", "String",
       "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array",
-      "Uint16Array", "Int32Array", "Uint32Array", "Float32Array",
+      "Uint16Array", "Int32Array", "Uint32Array", "Float16Array", "Float32Array",
       "Float64Array", "BigInt64Array", "BigUint64Array",
     ]),
     captureWorkerCloneIntrinsics = (realm) => {
@@ -3831,6 +3917,20 @@
       capture: captureWorkerCloneIntrinsics,
       owner: ownerWorkerCloneIntrinsics,
       arrayBufferByteLength: trustedArrayBufferByteLength,
+      transferBuffer: typeof ArrayBuffer.prototype.transferToFixedLength === "function"
+        ? Function.call.bind(ArrayBuffer.prototype.transferToFixedLength)
+        : typeof ArrayBuffer.prototype.transfer === "function"
+        ? Function.call.bind(ArrayBuffer.prototype.transfer)
+        : buffer => cloneWorkerValue(buffer, ownerWorkerCloneIntrinsics, [buffer]),
+      viewInfo(view) {
+        if (!trustedArrayBufferIsView(view)) throw new TypeError("Expected a view");
+        const kind = trustedTypedArrayName(view);
+        return kind === undefined
+          ? [trustedDataViewBuffer(view), trustedDataViewByteOffset(view),
+             trustedDataViewByteLength(view), ownerWorkerCloneIntrinsics.DataView]
+          : [trustedTypedArrayBuffer(view), trustedTypedArrayByteOffset(view),
+             trustedTypedArrayByteLength(view), ownerWorkerCloneIntrinsics[kind]];
+      },
       /* IndexedDB's key brands (a worker's keys are its realm's). */
       dateTime: trustedDateTime,
       isView: trustedArrayBufferIsView,
@@ -5637,6 +5737,35 @@
       reflectString("poster"));
   }
   {
+    // Only one native player can be opening at a time. Keep a bounded
+    // group of promises for repeated play() calls during that opening.
+    const promiseResolve = Promise.resolve.bind(Promise),
+      promiseReject = Promise.reject.bind(Promise);
+    let player;
+    function takePlay(state) {
+      const pending = state.pendingPlay;
+      state.pendingPlay = null;
+      return pending;
+    }
+    function abortPlay(state) {
+      state.nativeState = -1;
+      takePlay(state)?.finish("AbortError");
+      if (player === state) player = null;
+    }
+    // A single transport serves the document. Only an accepted replacement
+    // displaces it; a rejected play must leave the current owner alone.
+    function claimPlayer(state, active = true) {
+      if (!active) {
+        if (player === state) player = null;
+        return;
+      }
+      if (player && player !== state) {
+        player.paused = true;
+        player.seeking = false;
+        abortPlay(player);
+      }
+      player = state;
+    }
     const states = new WeakMap(),
       selectedSource = (node) => {
         const own = node.getAttribute("src");
@@ -5673,6 +5802,8 @@
             playbackRate: 1,
             defaultPlaybackRate: 1,
             nativeState: -1,
+            claimPlayer,
+            takePlay,
           };
           states.set(node, state);
         }
@@ -5896,6 +6027,7 @@
     };
     HTMLMediaElement.prototype.load = function load() {
       const state = stateFor(this);
+      abortPlay(state);
       state.paused = true;
       state.ended = false;
       state.seeking = false;
@@ -5903,6 +6035,7 @@
       browserDispatch(this, newEvent("emptied"));
       const source = this.currentSrc;
       if (source && requestMedia(this, 0, source, 0)) {
+        claimPlayer(state);
         state.networkState = HTMLMediaElement.NETWORK_LOADING;
       } else {
         state.networkState = source
@@ -5913,26 +6046,49 @@
     HTMLMediaElement.prototype.play = function play() {
       const state = stateFor(this),
         source = this.currentSrc;
-      if (
-        !source ||
-        !requestMedia(this, 1, source, 0)
-      ) {
-        state.paused = true;
-        return Promise.reject(
-          new DOMException("No supported media source", "NotSupportedError"),
+      const same = !state.paused && source && source === state.playSource;
+      if (same && state.nativeState === 2) return promiseResolve();
+      if (same && state.pendingPlay) return state.pendingPlay.add();
+      const accepted = source ? requestMedia(this, 1, source, 0) : null;
+      if (!accepted) {
+        return promiseReject(
+          new DOMException("Cannot start media", accepted === null ? "NotSupportedError" : "NotAllowedError"),
         );
       }
+      abortPlay(state);
+      claimPlayer(state);
+      state.playSource = source;
+      const waiters = Object.create(null);
+      let waiterCount = 0;
+      const pending = Object.create(null);
+      pending.add = function add() {
+        if (waiterCount >= 32)
+          return promiseReject(new DOMException("Too many pending plays", "QuotaExceededError"));
+        return new Promise((resolve, reject) => {
+          waiters[waiterCount++] = { resolve, reject };
+        });
+      };
+      pending.finish = function finish(error) {
+        for (let i = 0; i < waiterCount; i++) {
+          if (error) waiters[i].reject(new DOMException("Playback interrupted", error));
+          else waiters[i].resolve();
+        }
+      };
+      state.pendingPlay = pending;
+      const started = pending.add();
       if (state.paused) {
         state.paused = false;
         state.ended = false;
         state.networkState = HTMLMediaElement.NETWORK_LOADING;
         browserDispatch(this, newEvent("play"));
-        browserDispatch(this, newEvent("waiting"));
+        if (!state.paused) browserDispatch(this, newEvent("waiting"));
       }
-      return Promise.resolve();
+      return started;
     };
     HTMLMediaElement.prototype.pause = function pause() {
       const state = stateFor(this);
+      if (state.paused && state.nativeState !== 2) return;
+      abortPlay(state);
       requestMedia(this, 2, this.currentSrc, 0);
       if (!state.paused) {
         state.paused = true;
@@ -7123,6 +7279,9 @@
     visitKind = 0, restoration = "auto", current = {__proto__:null,url:location.href, data:null, position:0},
     historyState = null, stateReady = true;
   const snapshots = {__proto__:null, 0:current};
+  // Keep the arriving entry even when script edits history before the
+  // first read of navigation. Entry wrappers are still created lazily.
+  let arrival = current, arrivalFrom = null, arrivalReplace = false;
   const dataOf = item => {
       // What an earlier realm of this entry left is read when it is asked for.
       const wire = item.wire;
@@ -7277,7 +7436,7 @@
   }
   /* The host: with one argument, the state of an entry as text (undefined
      when it has that text already); else how this visit began. */
-  __tilefinchRealmGlobal.__tilefinchEntryState = (position, visit, wire) => {
+  __tilefinchRealmGlobal.__tilefinchEntryState = (position, visit, wire, from, replace) => {
     const item = snapshots[position & 63];
     if (visit === undefined) {
       if (item?.position !== position || item.pendingState || item.wire) return undefined;
@@ -7287,8 +7446,11 @@
         return typeof text === "string" ? text : null;
       } catch (_) { return null; }
     }
+    arrivalFrom = from;
+    arrivalReplace = replace;
+    if (!visit) return;
     snapshots[0] = null;
-    snapshots[position & 63] = current =
+    snapshots[position & 63] = arrival = current =
       {__proto__:null, url:location.href, data:null, wire, position};
     stateReady = false;
     startedBy(visit);
@@ -7311,7 +7473,7 @@
   __tilefinchRealmGlobal.__tilefinchSetNavigationFactory = create => {
     navigationFactory = create;
   };
-  for (const name of ["navigation", "Navigation", "NavigationHistoryEntry",
+  for (const name of ["navigation", "Navigation", "NavigationHistoryEntry", "NavigationActivation",
       "NavigationDestination", "NavigateEvent", "NavigationCurrentEntryChangeEvent"]) {
     Object.defineProperty(__tilefinchRealmGlobal, name, {
       configurable:true, enumerable:name === "navigation",
@@ -7319,6 +7481,8 @@
         if (!navigationHooks) ensureNavigation(() => {
           navigationHooks = navigationFactory({
             current:()=>current, snapshots, historyTarget, copyState, writeHistory, goHistory,
+            arrival, arrivalFrom, arrivalType:visitKind === 1 ? "reload" :
+              visitKind === 2 ? "traverse" : arrivalReplace ? "replace" : "push",
             requestNavigation, settleFragment:domShared.settleFragment, browserDispatch, trustedEvent, newEvent,
             getBaseURL, navAttribute, asciiLower, eventHandlerAttribute:domShared.eventHandlerAttribute,
             indexOf:trustedStringIndexOf, slice:trustedStringSlice,
@@ -9600,6 +9764,13 @@
         if (!loadWaits) finishLoad();
       });
     });
+  };
+  /* Only parsed defaults requiring the realm's RegExp or URL parser need
+     a first pass. Wait until the validation intrinsics are captured. */
+  if (nativeConstraints()) domShared.initConstraints = () => {
+    delete domShared.initConstraints;
+    const fields = document.querySelectorAll(authoredChecks);
+    for (let i = 0; i < fields.length; i++) markInvalid(fields[i]);
   };
   //#if TEST_PROBES
   /* The census exists in test-probe realms only (dom.js). */

@@ -469,6 +469,20 @@ bool script_module_cache_record(
         fetch->content_type, cache_control, vary, now_ns, &provenance);
 }
 
+/* The policy of a module's response: a 304 that names none keeps the cached
+   response's, which was copied before the request (its entry may go while
+   the request runs). */
+static bool script_module_response_referrer_policy(
+    const FetchResult *fetch, bool cached_present, const char *cached_policy,
+    char policy[FETCH_REFERRER_POLICY_LIMIT])
+{
+    bool present = false;
+    if (!fetch_response_referrer_policy(fetch, &present, policy)) return false;
+    if (!present && fetch->status_code == 304 && cached_present)
+        snprintf(policy, FETCH_REFERRER_POLICY_LIMIT, "%s", cached_policy);
+    return true;
+}
+
 static const char *script_module_effective_referrer_policy(
     const char *incoming_policy, const char *response_policy)
 {
@@ -812,147 +826,6 @@ static void script_referrer_policy_for_node(
     snprintf(output, FETCH_REFERRER_POLICY_LIMIT, "%s", selected);
 }
 
-static bool script_cost_identifier_equal(
-    const char *source, size_t begin, size_t end, const char *word)
-{
-    size_t length = end - begin;
-    return strlen(word) == length
-        && memcmp(source + begin, word, length) == 0;
-}
-
-/* One allocation-free lexical pass. It deliberately ignores strings and
-   comments and does not attempt to parse JavaScript; false negatives merely
-   retain today's bounded evaluator, while admission rejection requires a
-   large cross-origin body plus multiple independent risk signals. */
-void script_static_cost_profile(
-    const char *source, size_t length, ScriptStaticCostProfile *profile)
-{
-    if (profile == NULL) return;
-    ScriptStaticCostProfile result = {.bytes = length};
-    if (source == NULL) {
-        *profile = result;
-        return;
-    }
-    bool line_comment = false, block_comment = false;
-    char quote = 0;
-    bool escaped = false;
-    bool saw_document = false;
-    /* This scan precedes compilation, so the VM watchdog cannot service
-       input here. Stop optional diagnostics on a cancellation request. */
-    size_t checkpoint = 0;
-    for (size_t i = 0; i < length;) {
-        if (i - checkpoint >= 16384u) {
-            checkpoint = i;
-            if (!tilefinch_platform_cooperate("script-profile", i)) {
-                *profile = (ScriptStaticCostProfile) {.bytes = length};
-                return;
-            }
-        }
-        char value = source[i];
-        if (line_comment) {
-            if (value == '\n' || value == '\r') line_comment = false;
-            i++;
-            continue;
-        }
-        if (block_comment) {
-            if (value == '*' && i + 1u < length && source[i + 1u] == '/') {
-                block_comment = false;
-                i += 2u;
-            } else i++;
-            continue;
-        }
-        if (quote != 0) {
-            if (escaped) escaped = false;
-            else if (value == '\\') escaped = true;
-            else if (value == quote) quote = 0;
-            i++;
-            continue;
-        }
-        if (value == '/' && i + 1u < length) {
-            if (source[i + 1u] == '/') {
-                line_comment = true;
-                i += 2u;
-                continue;
-            }
-            if (source[i + 1u] == '*') {
-                block_comment = true;
-                i += 2u;
-                continue;
-            }
-        }
-        if (value == '\'' || value == '"' || value == '`') {
-            quote = value;
-            i++;
-            continue;
-        }
-        unsigned char byte = (unsigned char) value;
-        if (!(isalpha(byte) || value == '_' || value == '$')) {
-            if (!isspace(byte) && value != '.') saw_document = false;
-            i++;
-            continue;
-        }
-        size_t begin = i++;
-        while (i < length) {
-            unsigned char next = (unsigned char) source[i];
-            if (!(isalnum(next) || source[i] == '_' || source[i] == '$')) {
-                break;
-            }
-            i++;
-        }
-        if (script_cost_identifier_equal(source, begin, i, "for")
-            || script_cost_identifier_equal(source, begin, i, "while")) {
-            result.loops++;
-        } else if (script_cost_identifier_equal(source, begin, i, "eval")) {
-            result.flags |= SCRIPT_COST_SIGNAL_EVAL;
-        } else if (script_cost_identifier_equal(
-                       source, begin, i, "Function")) {
-            result.flags |= SCRIPT_COST_SIGNAL_FUNCTION_CTOR;
-        } else if (script_cost_identifier_equal(
-                       source, begin, i, "function")) {
-            result.flags |= SCRIPT_COST_SIGNAL_FUNCTION_DECL;
-        } else if (saw_document
-                   && script_cost_identifier_equal(
-                          source, begin, i, "write")) {
-            result.flags |= SCRIPT_COST_SIGNAL_DOCUMENT_WRITE;
-        }
-        saw_document = script_cost_identifier_equal(
-            source, begin, i, "document");
-    }
-    *profile = result;
-}
-
-static void script_record_watchdog_profile(
-    const ScriptStaticCostProfile *signals,
-    ExternalScriptMetrics *metrics)
-{
-    if (signals == NULL || metrics == NULL) return;
-    metrics->watchdog_classification_misses++;
-    if (signals->bytes
-        > SIZE_MAX - metrics->watchdog_classification_miss_bytes) {
-        metrics->watchdog_classification_miss_bytes = SIZE_MAX;
-    } else {
-        metrics->watchdog_classification_miss_bytes += signals->bytes;
-    }
-    if (signals->loops
-        > SIZE_MAX - metrics->watchdog_classification_miss_loops) {
-        metrics->watchdog_classification_miss_loops = SIZE_MAX;
-    } else {
-        metrics->watchdog_classification_miss_loops += signals->loops;
-    }
-    metrics->watchdog_classification_miss_flags |= signals->flags;
-}
-
-static void script_record_watchdog_miss(
-    ScriptRuntime *runtime, const char *source, size_t source_length,
-    ExternalScriptMetrics *metrics)
-{
-    if (runtime == NULL || source == NULL || metrics == NULL
-        || !script_runtime_last_slice_interrupted(runtime)) return;
-    ScriptStaticCostProfile signals;
-    script_static_cost_profile(source, source_length, &signals);
-    script_record_watchdog_profile(&signals, metrics);
-}
-
 /* One script's evaluation failed: count it, and say whether it was the
    script's own exception (author_exceptions) rather than the browser's
    refusal. */
@@ -1123,12 +996,7 @@ static bool script_evaluate_external_node(
               runtime, node, source, source_length, request_url,
               response_url, response_no_store, result);
     script_metrics_record_execution_time(metrics, evaluation_started_ns);
-    if (script_runtime_source_released(runtime)) source = NULL;
-    if (!ok) {
-        script_metrics_record_failure(runtime, metrics);
-        script_record_watchdog_miss(
-            runtime, source, source_length, metrics);
-    }
+    if (!ok) script_metrics_record_failure(runtime, metrics);
     if (!ok && trace_failure) {
         fprintf(stderr,
                 "script-evaluation-failure url=\"%s\" bytes=%zu "
@@ -1156,25 +1024,8 @@ static bool script_quota_claim_executable(ScriptRuntime *runtime)
 
 static bool script_evaluate_inline_node(ScriptRuntime *runtime, Budget *budget,
                                         lxb_dom_node_t *node, bool module,
-                                        bool try_data_fast_path,
                                         ExternalScriptMetrics *metrics)
 {
-    ScriptStaticCostProfile inline_cost = {0};
-    if (!try_data_fast_path) {
-        for (lxb_dom_node_t *child = node == NULL ? NULL : node->first_child;
-             child != NULL; child = child->next) {
-            size_t length = 0;
-            const char *source = document_text_data(child, &length);
-            if (source == NULL || length == 0) continue;
-            ScriptStaticCostProfile part;
-            script_static_cost_profile(source, length, &part);
-            inline_cost.bytes = length > SIZE_MAX - inline_cost.bytes
-                ? SIZE_MAX : inline_cost.bytes + length;
-            inline_cost.loops = part.loops > SIZE_MAX - inline_cost.loops
-                ? SIZE_MAX : inline_cost.loops + part.loops;
-            inline_cost.flags |= part.flags;
-        }
-    }
     bool trace_failure = tilefinch_trace_script_failures();
     char id_copy[128] = {0};
     size_t id_copy_length = 0;
@@ -1190,49 +1041,17 @@ static bool script_evaluate_inline_node(ScriptRuntime *runtime, Budget *budget,
     }
     ScriptResult *result = trace_failure
         ? budget_calloc(budget, 1, sizeof(*result)) : NULL;
-    bool ok = false;
-    bool compiled = false;
-    ScriptInlineDataEvaluation data = SCRIPT_INLINE_DATA_FALLBACK;
-    size_t data_bytes = 0;
     uint64_t evaluation_started_ns = tilefinch_platform_monotonic_time_ns();
-    if (!module && try_data_fast_path) {
-        data = script_runtime_evaluate_inline_data(
-            runtime, node, &data_bytes);
-        if (tilefinch_trace_script_attempts()) {
-            fprintf(stderr,
-                    "inline-data-fast-path status=%d bytes=%zu\n",
-                    (int) data, data_bytes);
-        }
-    }
-    if (data == SCRIPT_INLINE_DATA_APPLIED) {
-        ok = true;
-        if (metrics != NULL) {
-            metrics->inline_data_fast_paths++;
-            if (data_bytes > SIZE_MAX - metrics->inline_data_fast_path_bytes) {
-                metrics->inline_data_fast_path_bytes = SIZE_MAX;
-            } else {
-                metrics->inline_data_fast_path_bytes += data_bytes;
-            }
-        }
-    } else if (data == SCRIPT_INLINE_DATA_FAILED) {
-        ok = false;
-    } else {
-        ok = script_runtime_evaluate_inline(runtime, node, module, result);
-        compiled = true;
-    }
+    bool ok = script_runtime_evaluate_inline(runtime, node, module, result);
     script_metrics_record_execution_time(metrics, evaluation_started_ns);
     /* An author exception terminates this script, not the document.  In
        particular, a realm-local OOM can leave the allocator at its ceiling
        even after QuickJS has released the failed compilation's temporaries;
        collect at this safe top-level boundary so DOMContentLoaded and later
        small scripts still have a chance to run inside the unchanged limit. */
-    if (!ok) (void) script_runtime_collect_and_trim(runtime);
-    /* A data fast path that failed ran no author code: only the compiled
-       script can have thrown. */
-    if (!ok && compiled) script_metrics_record_failure(runtime, metrics);
-    else if (!ok) metrics->execution_failures++;
-    if (!ok && script_runtime_last_slice_interrupted(runtime)) {
-        script_record_watchdog_profile(&inline_cost, metrics);
+    if (!ok) {
+        (void) script_runtime_collect_and_trim(runtime);
+        script_metrics_record_failure(runtime, metrics);
     }
     /* Author code may remove this element (or replace its whole ancestor
        subtree) during evaluation.  Diagnostics therefore use the bounded
@@ -1302,7 +1121,7 @@ static bool script_execute_inline_admitted(
             uint64_t evaluation_started_ns =
                 tilefinch_platform_monotonic_time_ns();
             ScriptInlineDataEvaluation data =
-                script_runtime_evaluate_inline_data(runtime, node, NULL);
+                script_runtime_evaluate_inline_data(runtime, node);
             script_metrics_record_execution_time(
                 metrics, evaluation_started_ns);
             if (data == SCRIPT_INLINE_DATA_APPLIED) {
@@ -1337,7 +1156,7 @@ static bool script_execute_inline_admitted(
         return true;
     }
     if (!script_evaluate_inline_node(
-            runtime, budget, node, module, false, metrics)) {
+            runtime, budget, node, module, metrics)) {
         metrics->failed++;
     }
     return !script_runtime_document_refresh_failed(runtime);
@@ -1492,6 +1311,11 @@ static bool script_admit_inline_node(ScriptRuntime *runtime, Budget *budget,
         script_trace_inline_admission(
             runtime, &working, false, admitted);
     }
+    /* Admission may hash the whole text for the CSP, and the compile copies
+       it before its first token poll. Service input between the two; a
+       cancellation is observed by the compile's own polls. */
+    if (admitted && source_length >= 16384u)
+        (void) tilefinch_platform_cooperate("script-admission", source_length);
     return admitted;
 }
 
@@ -1874,6 +1698,35 @@ static bool execute_external_node(
         cached = NULL;
         cache_status = BROWSER_CACHE_MISS;
     }
+    /* Snapshot cache entry metadata before any admission, GC, network wait, or
+       cache update can evict or mutate the entry in place. */
+    bool cached_present = cached != NULL;
+    bool cached_resource_grant_valid = cached != NULL
+        && cached->resource_grant_valid;
+    TilefinchResourceGrant cached_resource_grant = cached != NULL
+        ? cached->resource_grant : (TilefinchResourceGrant) {0};
+    bool cached_module_cors_redirect_origin_tainted = cached != NULL
+        && cached->module_cors_redirect_origin_tainted;
+    char cached_etag[sizeof(cached->etag)] = {0};
+    char cached_last_modified[sizeof(cached->last_modified)] = {0};
+    char cached_content_type[sizeof(cached->content_type)] = {0};
+    char cached_module_effective_url[NAVIGATION_URL_LIMIT] = {0};
+    char cached_module_referrer_policy[FETCH_REFERRER_POLICY_LIMIT] = {0};
+    if (cached != NULL) {
+        snprintf(cached_etag, sizeof(cached_etag), "%s", cached->etag);
+        snprintf(cached_last_modified, sizeof(cached_last_modified), "%s",
+                 cached->last_modified);
+        snprintf(cached_content_type, sizeof(cached_content_type), "%s",
+                 cached->content_type);
+        if (cached->module_effective_url != NULL) {
+            snprintf(cached_module_effective_url,
+                     sizeof(cached_module_effective_url), "%s",
+                     cached->module_effective_url);
+        }
+        snprintf(cached_module_referrer_policy,
+                 sizeof(cached_module_referrer_policy), "%s",
+                 cached->module_response_referrer_policy);
+    }
     if (cache_status == BROWSER_CACHE_FRESH) {
         size_t fresh_length = deferred ? deferred_length
             : from_preload ? preloaded.length
@@ -1950,7 +1803,7 @@ static bool execute_external_node(
         const char *module_policy = module
             ? script_module_effective_referrer_policy(
                   request_referrer_policy,
-                  cached->module_response_referrer_policy)
+                  cached_module_referrer_policy)
             : NULL;
         ScriptSourceOwner owner = {
             .cached = &cached_source, .source = cached_source.data
@@ -1961,7 +1814,8 @@ static bool execute_external_node(
         bool ok = script_evaluate_external_node(
             runtime, budget, node, cached_source.data, cached_length,
             resolved,
-            module ? cached->module_effective_url
+            module ? (cached_module_effective_url[0] != '\0'
+                          ? cached_module_effective_url : resolved)
                 : preloaded.response_url != NULL
                 ? preloaded.response_url : resolved,
             module, executable_precounted, module_policy, module_credentials,
@@ -2004,12 +1858,11 @@ static bool execute_external_node(
         .allow_http_errors = true,
         .send_low_client_hints = true,
         .accept = "*/*",
-        .if_none_match = cached == NULL ? NULL : cached->etag,
-        .if_modified_since = cached == NULL ? NULL : cached->last_modified,
-        .cors_cached_response_validated = module && cached != NULL
-            && !cached->module_cors_redirect_origin_tainted
-            && (cached->etag[0] != '\0'
-                || cached->last_modified[0] != '\0'),
+        .if_none_match = cached_present ? cached_etag : NULL,
+        .if_modified_since = cached_present ? cached_last_modified : NULL,
+        .cors_cached_response_validated = module && cached_present
+            && !cached_module_cors_redirect_origin_tainted
+            && (cached_etag[0] != '\0' || cached_last_modified[0] != '\0'),
     };
     FetchPreparedPageRequest prepared;
     bool request_ready = fetch_prepare_page_request_context(
@@ -2110,10 +1963,11 @@ static bool execute_external_node(
         ? "" : fetch->data;
     size_t source_length = fetch->length;
     const char *response_url = fetch->effective_url[0] == '\0'
-        ? (module && fetch->status_code == 304 && cached != NULL
-            ? cached->module_effective_url : resolved)
+        ? (module && fetch->status_code == 304 && cached_present
+           && cached_module_effective_url[0] != '\0'
+            ? cached_module_effective_url : resolved)
         : fetch->effective_url;
-    if (fetch->status_code == 304 && cached != NULL) {
+    if (fetch->status_code == 304 && cached_present) {
         if (cached_source_ready) {
             source = cached_source.data;
             source_length = cached_source.length;
@@ -2124,7 +1978,7 @@ static bool execute_external_node(
     bool ok = (fetch->status_code >= 200 && fetch->status_code < 300)
         || (fetch->status_code == 304 && cached_source_ready);
     const char *accepted_content_type = fetch->status_code == 304
-        && cached != NULL ? cached->content_type : fetch->content_type;
+        && cached_present ? cached_content_type : fetch->content_type;
     if (ok && module) {
         ok = fetch->status_code == 304
             ? script_module_revalidated_mime_allowed(
@@ -2137,9 +1991,9 @@ static bool execute_external_node(
             snprintf(fetch->effective_url, sizeof(fetch->effective_url),
                      "%s", response_url);
         }
-        ok = cached != NULL && cached->resource_grant_valid
+        ok = cached_present && cached_resource_grant_valid
             && fetch_resource_grant_revalidate_304(
-                fetch, &request_context, &cached->resource_grant, false,
+                fetch, &request_context, &cached_resource_grant, false,
                 script_module_mime_type_allowed(accepted_content_type),
                 false, &resource_grant, NULL);
     } else if (ok) {
@@ -2162,10 +2016,10 @@ static bool execute_external_node(
                    &resource_grant), true);
     }
     char response_referrer_policy[FETCH_REFERRER_POLICY_LIMIT] = {0};
-    if (ok && module && fetch->status_code != 304) {
-        bool header_present = false;
-        ok = fetch_response_referrer_policy(
-            fetch, &header_present, response_referrer_policy);
+    if (ok && module) {
+        ok = script_module_response_referrer_policy(
+            fetch, cached_present, cached_module_referrer_policy,
+            response_referrer_policy);
     }
     if (ok) {
         script_accept_response_cookies(
@@ -2240,10 +2094,7 @@ static bool execute_external_node(
     if (ok) {
         const char *module_policy = module
             ? script_module_effective_referrer_policy(
-                  request_referrer_policy,
-                  fetch->status_code == 304 && cached != NULL
-                    ? cached->module_response_referrer_policy
-                    : response_referrer_policy)
+                  request_referrer_policy, response_referrer_policy)
             : NULL;
         bool no_store = script_response_no_store(fetch);
         ScriptSourceOwner owner = {
@@ -2651,11 +2502,41 @@ static bool pipeline_module_load(void *opaque,
         context->metrics->skipped_quota++; script_trace_skip(url);
         return false;
     }
+    /* Lease the cached body and snapshot entry metadata before admission or
+       network work can trigger GC/eviction or update the cache entry. */
+    bool cached_present = cached != NULL;
+    bool cached_module_cors_redirect_origin_tainted = cached != NULL
+        && cached->module_cors_redirect_origin_tainted;
+    char cached_etag[sizeof(cached->etag)] = {0};
+    char cached_last_modified[sizeof(cached->last_modified)] = {0};
+    char cached_content_type[sizeof(cached->content_type)] = {0};
+    char cached_module_effective_url[NAVIGATION_URL_LIMIT] = {0};
+    char cached_module_referrer_policy[FETCH_REFERRER_POLICY_LIMIT] = {0};
+    if (cached != NULL) {
+        snprintf(cached_etag, sizeof(cached_etag), "%s", cached->etag);
+        snprintf(cached_last_modified, sizeof(cached_last_modified), "%s",
+                 cached->last_modified);
+        snprintf(cached_content_type, sizeof(cached_content_type), "%s",
+                 cached->content_type);
+        if (cached->module_effective_url != NULL) {
+            snprintf(cached_module_effective_url,
+                     sizeof(cached_module_effective_url), "%s",
+                     cached->module_effective_url);
+        }
+        snprintf(cached_module_referrer_policy,
+                 sizeof(cached_module_referrer_policy), "%s",
+                 cached->module_response_referrer_policy);
+    }
+    ScriptCacheSource cached_source = {0};
+    bool cached_source_ready = cached != NULL
+        && script_cache_source_acquire(
+            context->budget, cached, &cached_source);
     bool pressure_capped = false;
     if (cache_status != BROWSER_CACHE_FRESH
         && !script_bound_network_working_set(
                    context->runtime, context->budget, &response_limit,
                    &pressure_capped, context->metrics)) {
+        script_cache_source_release(&cached_source);
         script_runtime_script_quota_abort(context->runtime, &quota);
         module_load_refused(url, "network-working-set");
         return false;
@@ -2665,10 +2546,6 @@ static bool pipeline_module_load(void *opaque,
     const char *refusal = NULL;
     size_t selected_length = 0;
     BrowserSharedBody *selected_body = NULL;
-    ScriptCacheSource cached_source = {0};
-    bool cached_source_ready = cached != NULL
-        && script_cache_source_acquire(
-            context->budget, cached, &cached_source);
     FetchResult *fetch = NULL;
     if (cache_status == BROWSER_CACHE_FRESH) {
         if (cached_source_ready) {
@@ -2677,7 +2554,7 @@ static bool pipeline_module_load(void *opaque,
             selected_body = cached_source.body;
             snprintf(response_referrer_policy,
                      sizeof(response_referrer_policy), "%s",
-                     cached->module_response_referrer_policy);
+                     cached_module_referrer_policy);
         }
         context->metrics->cache_hits++;
     } else {
@@ -2696,13 +2573,11 @@ static bool pipeline_module_load(void *opaque,
             .send_low_client_hints = true,
             .accept = "*/*",
             .stall_abort_seconds = MODULE_FETCH_STALL_SECONDS,
-            .if_none_match = cached == NULL ? NULL : cached->etag,
-            .if_modified_since = cached == NULL
-                                 ? NULL : cached->last_modified,
-            .cors_cached_response_validated = cached != NULL
-                && !cached->module_cors_redirect_origin_tainted
-                && (cached->etag[0] != '\0'
-                    || cached->last_modified[0] != '\0'),
+            .if_none_match = cached_present ? cached_etag : NULL,
+            .if_modified_since = cached_present ? cached_last_modified : NULL,
+            .cors_cached_response_validated = cached_present
+                && !cached_module_cors_redirect_origin_tainted
+                && (cached_etag[0] != '\0' || cached_last_modified[0] != '\0'),
         };
         FetchPreparedPageRequest prepared;
         bool request_ready = fetch_prepare_page_request_context(
@@ -2822,15 +2697,16 @@ static bool pipeline_module_load(void *opaque,
             return false;
         }
         const char *fetch_response_url = fetch->effective_url[0] == '\0'
-            ? (fetch->status_code == 304 && cached != NULL
-                ? cached->module_effective_url : url)
+            ? (fetch->status_code == 304 && cached_present
+               && cached_module_effective_url[0] != '\0'
+                ? cached_module_effective_url : url)
             : fetch->effective_url;
         bool response_ok = (fetch->status_code >= 200
                             && fetch->status_code < 300)
             || (fetch->status_code == 304 && cached_source_ready);
         if (!response_ok) refusal = "status";
         const char *accepted_content_type = fetch->status_code == 304
-            && cached != NULL ? cached->content_type : fetch->content_type;
+            && cached_present ? cached_content_type : fetch->content_type;
         if (response_ok) {
             response_ok = fetch->status_code == 304
                 ? script_module_revalidated_mime_allowed(
@@ -2856,14 +2732,10 @@ static bool pipeline_module_load(void *opaque,
                 initiator_opaque, credentials, fetch,
                 true, tilefinch_platform_monotonic_time_ns());
         }
-        if (response_ok && fetch->status_code == 304 && cached != NULL) {
-            snprintf(response_referrer_policy,
-                     sizeof(response_referrer_policy), "%s",
-                     cached->module_response_referrer_policy);
-        } else if (response_ok) {
-            bool header_present = false;
-            response_ok = fetch_response_referrer_policy(
-                fetch, &header_present, response_referrer_policy);
+        if (response_ok) {
+            response_ok = script_module_response_referrer_policy(
+                fetch, cached_present, cached_module_referrer_policy,
+                response_referrer_policy);
             if (!response_ok) refusal = "referrer-policy";
         }
         if (response_ok) {
@@ -2871,7 +2743,7 @@ static bool pipeline_module_load(void *opaque,
                 context->session, &request_context, fetch,
                 fetch_response_url);
         }
-        if (response_ok && fetch->status_code == 304 && cached != NULL) {
+        if (response_ok && fetch->status_code == 304 && cached_present) {
             if (cached_source_ready) {
                 selected = (const unsigned char *) cached_source.data;
                 selected_length = cached_source.length;
@@ -2917,8 +2789,8 @@ static bool pipeline_module_load(void *opaque,
         const char *module_url = fetch != NULL
             && fetch->effective_url[0] != '\0'
             ? fetch->effective_url
-            : (cached != NULL && cached->module_effective_url != NULL
-                   ? cached->module_effective_url : url);
+            : (cached_present && cached_module_effective_url[0] != '\0'
+                   ? cached_module_effective_url : url);
         module_prefetch_dependencies(
             context, scheduler, module_url, response_referrer_policy,
             document_url, credentials, initiator_opaque, initiator_origin,
@@ -2955,9 +2827,9 @@ static bool pipeline_module_load(void *opaque,
         script_cache_source_release(&cached_source);
         return false;
     }
-    const char *effective_url = cached != NULL
-        && cached->module_effective_url != NULL
-            ? cached->module_effective_url : url;
+    const char *effective_url = cached_present
+        && cached_module_effective_url[0] != '\0'
+            ? cached_module_effective_url : url;
     if (fetch != NULL && fetch->effective_url[0] != '\0') {
         effective_url = fetch->effective_url;
     }

@@ -22,6 +22,7 @@ controller's device-pixel input convert through its scale.
 | `width=device-width` | the device width (480) |
 | `width=N` | N, when it is 240 to 1024 |
 | `initial-scale=S` with no usable width | device width / S, when that is 240 to 1024 |
+| none, with an XHTML Mobile Profile or XHTML Basic doctype | the device width (480) |
 | none | the 980 px legacy layout viewport |
 
 Root horizontal overflow is retained, and a neutral fixture covers it. When

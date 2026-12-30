@@ -4795,7 +4795,8 @@ static int test_computed_style_resolved_values(void)
         "['-webkit-backdrop-filter','blur(2px)'],['mix-blend-mode','multiply'],"
         "['mix-blend-mode','overlay'],['mix-blend-mode','difference'],"
         "['hyphens','auto'],['tab-size','4'],['tab-size','4px'],"
-        "['font-kerning','none'],"
+        "['font-kerning','none'],['font-variant-numeric','tabular-nums'],"
+        "['font-variant-numeric','proportional-nums'],"
         "['text-rendering','optimizeLegibility'],['color-scheme','light dark'],"
         "['backface-visibility','hidden'],['transform-style','preserve-3d'],"
         "['border-image-source','linear-gradient(red, rgb(0,0,0))'],"
@@ -8049,8 +8050,10 @@ static int test_staged_optional_fonts_relayout_before_repaint(void)
                      engine, FONT_SERIF, false, true)));
     ControllerAction action = {0};
     CHECK(browser_engine_activate(engine, &action));
+    /* Untrusted commit_html pages cannot forge data-tilefinch-provider-media,
+       while focus still lands on the exact link after staged font relayout. */
     CHECK(action.type == CONTROLLER_ACTION_NAVIGATE
-          && action.prefer_native_media
+          && !action.prefer_native_media
           && strcmp(action.url,
                     "https://www.youtube.com/watch?v=TFTEST00001") == 0);
     CHECK(browser_engine_shutdown(engine));
@@ -8716,13 +8719,13 @@ static int test_same_document_and_script_free_defaults_on_clock(void)
         "'data-getter-ran','yes');while(true){}});"
         "const getterForm=document.getElementById('getter-form');"
         "getterForm.addEventListener('tilefinch-keepalive',()=>{});"
-        "__tilefinchTestBrowserPatch(getterForm,'checkValidity',function(){"
+        "__tilefinchTestBrowserPatch(getterForm,'querySelectorAll',function(){"
         "this.setAttribute('data-check-ran','yes');"
-        "throw new Error('hostile checkValidity');});</script>"
+        "throw new Error('hostile control enumeration');});</script>"
         "<main id=native-reader data-tilefinch-reader-root=article>"
         "<a name=tilefinch-extracted-legacy>Legacy anchor</a></main>";
     /* The page makes one input's hasAttribute and one form's
-       checkValidity hostile through the test seam
+       control enumeration hostile through the test seam
        (__tilefinchTestBrowserPatch): a page's own function on an element
        does not stand in for the member the browser reads. */
     bool fragment_committed = browser_engine_commit_html(
@@ -8933,7 +8936,7 @@ static int test_same_document_and_script_free_defaults_on_clock(void)
                     "https://actions.test/mutated/") == 0);
 
     /* Entering the trusted dispatcher is an authoritative native fact. A
-       hostile property getter/checkValidity callback can run before the JS
+       hostile property getter/control enumeration can run before the JS
        event and handler counters advance; neither path may be mistaken for
        a pre-dispatch refusal and replay its native default. Run these before
        the deliberate watchdog failures below so each hostile boundary is
@@ -8955,7 +8958,7 @@ static int test_same_document_and_script_free_defaults_on_clock(void)
         || navigation->page.script_result.events_dispatched <= events_before
         || !actionable_has_attribute(getter_form, "data-check-ran")) {
         fprintf(stderr,
-                "checkValidity activation=%d type=%d outcome=%d url=%s "
+                "control enumeration activation=%d type=%d outcome=%d url=%s "
                 "entered=%zu/%zu event-entered=%d events=%zu/%zu ran=%d "
                 "error=%s\n",
                 check_activated, (int) action.type,
@@ -10259,10 +10262,8 @@ static int test_native_history_after_cooperative_completion(unsigned mode)
             && browser_engine_begin_navigation_history(engine, false, 65536, 1000)
             && browser_engine_navigation_status(engine) == BROWSER_NAVIGATION_JOB_SUCCEEDED);
     } else {
-        if (mode == 0u)
-            CHECK(browser_engine_commit_html(engine, latest, html, sizeof(html) - 1u, true));
-        CHECK(write_document_replay(fixture, mode == 0u ? web : native,
-            html, sizeof(html) - 1u, 200, "")
+        CHECK(browser_engine_commit_html(engine, latest, html, sizeof(html) - 1u, true));
+        CHECK(write_document_replay(fixture, web, html, sizeof(html) - 1u, 200, "")
             && fetch_trace_replay_begin(fixture, error, sizeof(error))
             && browser_engine_begin_navigation_history(engine, false, 65536, 1000));
         if (mode == 1u) browser_engine_cancel_navigation(engine, "fixture cancelled");
@@ -10273,16 +10274,16 @@ static int test_native_history_after_cooperative_completion(unsigned mode)
         CHECK(browser_engine_navigation_status(engine) == (mode == 0u
             ? BROWSER_NAVIGATION_JOB_SUCCEEDED : BROWSER_NAVIGATION_JOB_CANCELLED));
     }
-    CHECK(strcmp(nav->page.document_url, web) == 0);
+    CHECK(strcmp(nav->page.document_url, mode == 1u ? latest : web) == 0);
     CHECK(browser_engine_last_navigation_return_target(engine) == (mode == 1u
         ? BROWSER_NAVIGATION_RETURN_NONE : BROWSER_NAVIGATION_RETURN_FORWARD));
     BrowserHistoryEntryText entry;
     int scroll = -1;
     CHECK(browser_engine_history_step(engine, false, &entry, &scroll)
-        && strcmp(entry.url, native) == 0);
+        && strcmp(entry.url, mode == 1u ? web : native) == 0);
     navigation_arm_next_commit_local(nav, true);
     CHECK(browser_engine_commit_history_html(engine, entry.url, html, sizeof(html) - 1u)
-        && strcmp(nav->page.document_url, native) == 0
+        && strcmp(nav->page.document_url, mode == 1u ? web : native) == 0
         && navigation_current(nav)->scroll_y == scroll);
     Budget *budget = browser_engine_budget(engine);
     CHECK(browser_engine_shutdown(engine) && budget->current == 0u);

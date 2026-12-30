@@ -171,7 +171,10 @@ static bool retarget_scan(const ImageResources *images,
     const ImageResource *end = images->items + images->count;
     for (size_t c = 0; c < layout->count; c++) {
         const DrawCommand *command = &layout->commands[c];
-        if (command->type != DRAW_IMAGE || command->image == NULL) continue;
+        /* The shadow's padded box doesn't set the decode resolution; the
+           adjacent picture owns the surface and its lifetime. */
+        if (command->type != DRAW_IMAGE || command->image == NULL
+            || (command->image_fit & LAYOUT_IMAGE_DROP_SHADOW)) continue;
         if (command->image < first || command->image >= end) return false;
         size_t index = (size_t) (command->image - first);
         const ImageResource *item = &images->items[index];
@@ -321,9 +324,10 @@ static unsigned char *retarget_sample(const ImageResources *images,
                                       const ImageResource *owner,
                                       int width, int height)
 {
-    unsigned char *target = budget_malloc_category(
-        images->budget, BUDGET_CATEGORY_RESOURCE,
-        (size_t) width * (size_t) height * 4u);
+    unsigned char *target = (width <= 0 || height <= 0) ? NULL
+        : budget_alloc_bytes_mul3_category(
+              images->budget, BUDGET_CATEGORY_RESOURCE,
+              (size_t) width, (size_t) height, 4u);
     if (target == NULL) return NULL;
     unsigned char *out = target;
     for (int y = 0; y < height; y++) {

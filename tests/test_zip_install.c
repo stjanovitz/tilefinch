@@ -21,7 +21,7 @@ typedef struct {
     const unsigned char *data;
     size_t length;
     unsigned method, flags, mode;
-    bool bad_crc, descriptor;
+    bool bad_crc, descriptor, dos;
     uint32_t declared_size;
 } Input;
 
@@ -72,7 +72,7 @@ static bool archive_write(const char *path, const Input *input, size_t count)
     uint32_t central = (uint32_t) ftell(file);
     for (size_t i = 0; i < count; i++) {
         const Input *in = input + i;
-        put32(file, 0x02014b50); put16(file, 3u << 8 | 20u); put16(file, 20);
+        put32(file, 0x02014b50); put16(file, in->dos ? 20u : (3u << 8 | 20u)); put16(file, 20);
         put16(file, in->flags | (in->descriptor ? 8u : 0u)); put16(file, in->method);
         put32(file, 0); put32(file, crcs[i]); put32(file, sizes[i]);
         put32(file, in->declared_size ? in->declared_size : (uint32_t) in->length);
@@ -479,6 +479,29 @@ static bool tests(const char *root)
     }
     files[0].name = "Test/EBOOT.PBP";
     const Input boot = files[0];
+    Input dos[] = {
+        {.name="Test\\EBOOT.PBP", .data=pbp, .length=sizeof(pbp), .dos=true},
+        {.name="Test\\data\\level.txt", .data=data, .length=sizeof(data)-1, .dos=true}
+    };
+    CHECK(archive_write(archive, dos, 2));
+    install = zip_install_prepare(&budget, archive, games, "Test.zip", 1, error, sizeof(error));
+    CHECK(install && zip_install_begin(install) && finish(install) == ZIP_INSTALL_DONE);
+    zip_install_destroy(install);
+    snprintf(path, sizeof(path), "%s/data/level.txt", final);
+    CHECK(!access(path, F_OK) && erase(final, 0) && !budget.current);
+    /* A slash mismatch between headers must not disappear in normalization. */
+    file = fopen(archive, "r+b");
+    CHECK(file && !fseek(file, 30 + 4, SEEK_SET) && fputc('/', file) == '/' && !fclose(file));
+    CHECK(!zip_install_prepare(&budget, archive, games, "Test.zip", 1, error, sizeof(error)));
+    CHECK(!budget.current);
+    const char *bad_dos[] = {"Test\\..\\bad", "\\Test\\bad", "Test\\C:\\boot",
+                             "Test/eboot.pbp", "Test\\.tilefinch-homebrew"};
+    for (size_t i = 0; i < sizeof(bad_dos)/sizeof(*bad_dos); i++) {
+        dos[1].name = bad_dos[i];
+        CHECK(archive_write(archive, dos, 2));
+        CHECK(!zip_install_prepare(&budget, archive, games, "Test.zip", 1, error, sizeof(error)));
+        CHECK(!budget.current);
+    }
     files[0].flags = 1; CHECK(archive_write(archive, files, 1));
     CHECK(!zip_install_prepare(&budget, archive, games, "Test.zip", 1, error, sizeof(error)));
     files[0] = boot; files[0].mode = 0120777; CHECK(archive_write(archive, files, 1));

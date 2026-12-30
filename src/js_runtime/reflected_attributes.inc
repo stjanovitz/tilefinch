@@ -564,9 +564,12 @@ static JSValue js_reflect_set(JSContext *context, JSValueConst this_value,
                 JS_NewString(context, "The value must be positive"),
                 JS_NewString(context, "IndexSizeError")
             };
-            JSValue error = JS_CallConstructor(
-                context, host->reflect_hooks[REFLECT_HOOK_DOM_EXCEPTION], 2,
-                arguments);
+            JSValue error = (JS_IsException(arguments[0])
+                             || JS_IsException(arguments[1]))
+                ? JS_EXCEPTION
+                : JS_CallConstructor(
+                      context, host->reflect_hooks[REFLECT_HOOK_DOM_EXCEPTION], 2,
+                      arguments);
             JS_FreeValue(context, arguments[0]);
             JS_FreeValue(context, arguments[1]);
             return JS_IsException(error) ? error : JS_Throw(context, error);

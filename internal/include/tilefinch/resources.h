@@ -579,6 +579,9 @@ typedef struct ImageResources {
     ImageResource *items;
     size_t count;
     size_t capacity;
+    void (*items_moved)(void *opaque, uintptr_t previous_base,
+                        size_t previous_count);
+    void *items_moved_opaque;
     struct {
         lxb_dom_node_t *node;
         void *values;

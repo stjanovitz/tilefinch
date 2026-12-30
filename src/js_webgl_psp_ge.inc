@@ -264,14 +264,32 @@ _Static_assert(WEBGL_GE_LIST_STEP_BYTES < WEBGL_GE_LIST_BYTES / 4u,
    from the same buffer. GE registers and libgu's state persist across
    lists, so the frame's output is unchanged; sceGuStart only re-sends the
    draw buffer, which this frame already set. */
+#define WEBGL_GE_SYNC_TIMEOUT_US UINT64_C(50000)
+static bool webgl_ge_stalled;
+
+static bool webgl_ge_sync_bounded(void)
+{
+    uint64_t deadline = (uint64_t) sceKernelGetSystemTimeWide()
+                        + WEBGL_GE_SYNC_TIMEOUT_US;
+    while (sceGuSync(GU_SYNC_FINISH, GU_SYNC_NOWAIT) != 0) {
+        if ((uint64_t) sceKernelGetSystemTimeWide() >= deadline) {
+            webgl_ge_stalled = true;
+            return false;
+        }
+        sceKernelDelayThread(500);
+    }
+    return true;
+}
+
 static void webgl_ge_list_make_room(void)
 {
+    if (webgl_ge_stalled) return;
     int used = sceGuCheckList();
     if (used >= 0 && (size_t) used <= WEBGL_GE_LIST_BYTES
         && WEBGL_GE_LIST_BYTES - (size_t) used >= WEBGL_GE_LIST_STEP_BYTES)
         return;
     sceGuFinish();
-    sceGuSync(0, 0);
+    if (!webgl_ge_sync_bounded()) return;
     sceGuStart(GU_DIRECT, (void *) ((uintptr_t) webgl_ge_list
                                     | WEBGL_GE_UNCACHED));
 }
@@ -1149,7 +1167,10 @@ static bool webgl_ge_material_lit(
         }
         if (!webgl_ge_lit_build(draw, material, mode, count, base,
                                 vertex_count, index_count, storage,
-                                capacity, &block)) return false;
+                                capacity, &block)) {
+            if (cacheable) webgl_ge_geometry_cache_abandon(bridge, slot);
+            return false;
+        }
         *used = (block.bytes + sizeof(WebglGeVertex) - 1u)
             / sizeof(WebglGeVertex);
         if (block.drawable)
@@ -1270,6 +1291,7 @@ static bool webgl_render_ge(DomBridge *bridge,
     uint16_t *instance_slices = edge_indices + edge_index_capacity;
     uint8_t *vertex_validity = (uint8_t *) (
         instance_slices + instance_capacity);
+    if (webgl_ge_stalled) { budget_free(budget, scratch); return false; }
     void *edram = sceGeEdramGetAddr();
     if (edram == NULL) { budget_free(budget, scratch); return false; }
     uint8_t *color_target = (uint8_t *) edram + WEBGL_GE_COLOR_OFFSET;
@@ -1300,6 +1322,11 @@ static bool webgl_render_ge(DomBridge *bridge,
             if (prior != NULL) (void) images_materialize_canvas_native_surface(
                 bridge->images, prior);
         }
+        /* Invalidate every other realm's retained EDRAM surface reference
+           before overwriting the shared EDRAM color buffer so cross-origin
+           realms can never read this frame via readPixels()/toDataURL(). */
+        psp_display_advance_edram_content_epoch();
+        display_content_epoch = psp_display_edram_content_epoch();
         memset(&webgl_ge_surface_owner, 0,
                sizeof(webgl_ge_surface_owner));
     }
@@ -1479,13 +1506,13 @@ static bool webgl_render_ge(DomBridge *bridge,
             + ci * WEBGL_COMMAND_WORDS * sizeof(uint32_t);
         int kind = 0;
         if (!webgl_integer_in_range(webgl_wire_i32(command, 0u), 0, 1, &kind)) {
-            sceGuFinish(); sceGuSync(0, 0); budget_free(budget, scratch);
+            sceGuFinish(); (void) webgl_ge_sync_bounded(); budget_free(budget, scratch);
             return false;
         }
         int scissor_enabled = 0;
         if (!webgl_integer_in_range(webgl_wire_i32(command, 39u), 0, 1,
                                   &scissor_enabled)) {
-            sceGuFinish(); sceGuSync(0, 0); budget_free(budget, scratch);
+            sceGuFinish(); (void) webgl_ge_sync_bounded(); budget_free(budget, scratch);
             return false;
         }
         if (scissor_enabled) {
@@ -1498,7 +1525,7 @@ static bool webgl_render_ge(DomBridge *bridge,
                                          INT_MAX, &scissor_width)
                 || !webgl_integer_in_range(webgl_wire_i32(command, 43u), 0,
                                          INT_MAX, &scissor_height)) {
-                sceGuFinish(); sceGuSync(0, 0); budget_free(budget, scratch);
+                sceGuFinish(); (void) webgl_ge_sync_bounded(); budget_free(budget, scratch);
                 return false;
             }
             int64_t right = (int64_t) left + scissor_width;
@@ -1571,7 +1598,7 @@ static bool webgl_render_ge(DomBridge *bridge,
                                       sources, source_count, &material,
                                       &material_present)
             || (material_present && draw.instance_count != 1u)) {
-            sceGuFinish(); sceGuSync(0, 0); budget_free(budget, scratch);
+            sceGuFinish(); (void) webgl_ge_sync_bounded(); budget_free(budget, scratch);
             return false;
         }
         if (material_present
@@ -1586,13 +1613,13 @@ static bool webgl_render_ge(DomBridge *bridge,
             ? draw.instance_count : 1u;
         if (command_vertices != 0u
             && vertex_copies > SIZE_MAX / command_vertices) {
-            sceGuFinish(); sceGuSync(0, 0); budget_free(budget, scratch);
+            sceGuFinish(); (void) webgl_ge_sync_bounded(); budget_free(budget, scratch);
             return false;
         }
         size_t stored_vertices = command_vertices * vertex_copies;
         if (vertex_cursor > ge_vertex_capacity
             || stored_vertices > ge_vertex_capacity - vertex_cursor) {
-            sceGuFinish(); sceGuSync(0, 0); budget_free(budget, scratch);
+            sceGuFinish(); (void) webgl_ge_sync_bounded(); budget_free(budget, scratch);
             return false;
         }
         WebglGeVertex *draw_vertices = scratch + vertex_cursor;
@@ -1682,7 +1709,9 @@ static bool webgl_render_ge(DomBridge *bridge,
                 if (!webgl_ge_vertex(
                         &draw, (uint32_t) i, fast,
                         &draw_vertices[i], &valid)) {
-                    sceGuFinish(); sceGuSync(0, 0);
+                    if (cacheable)
+                        webgl_ge_geometry_cache_abandon(bridge, cache_slot);
+                    sceGuFinish(); (void) webgl_ge_sync_bounded();
                     budget_free(budget, scratch);
                     return false;
                 }
@@ -1819,7 +1848,7 @@ static bool webgl_render_ge(DomBridge *bridge,
                                     WEBGL_BLEND_OFF,
                                     WEBGL_BLEND_REVERSE_SUBTRACT,
                                     &blend_word)) {
-            sceGuFinish(); sceGuSync(0, 0); budget_free(budget, scratch);
+            sceGuFinish(); (void) webgl_ge_sync_bounded(); budget_free(budget, scratch);
             return false;
         }
         int source_factor = WEBGL_ONE, destination_factor = WEBGL_ZERO;
@@ -1845,7 +1874,7 @@ static bool webgl_render_ge(DomBridge *bridge,
                     destination_factor, false, &destination_fix);
             }
             if (source_ge < 0 || destination_ge < 0) {
-                sceGuFinish(); sceGuSync(0, 0); budget_free(budget, scratch);
+                sceGuFinish(); (void) webgl_ge_sync_bounded(); budget_free(budget, scratch);
                 return false;
             }
             /* GU_SUBTRACT is Cs*Bs - Cd*Bd and GU_REVERSE_SUBTRACT
@@ -1863,7 +1892,7 @@ static bool webgl_render_ge(DomBridge *bridge,
             int depth_function = 0;
             if (!webgl_integer_in_range(webgl_wire_i32(command, 30u),
                                       0x0200, 0x0207, &depth_function)) {
-                sceGuFinish(); sceGuSync(0, 0); budget_free(budget, scratch);
+                sceGuFinish(); (void) webgl_ge_sync_bounded(); budget_free(budget, scratch);
                 return false;
             }
             static const int ge_depth_functions[8] = {
@@ -1880,7 +1909,7 @@ static bool webgl_render_ge(DomBridge *bridge,
                                      INT_MAX, &cull_face)
             || !webgl_integer_in_range(webgl_wire_i32(command, 34u), 0,
                                      INT_MAX, &front_face)) {
-            sceGuFinish(); sceGuSync(0, 0); budget_free(budget, scratch);
+            sceGuFinish(); (void) webgl_ge_sync_bounded(); budget_free(budget, scratch);
             return false;
         }
         if (cull && cull_face == 0x0408) {
@@ -1905,7 +1934,7 @@ static bool webgl_render_ge(DomBridge *bridge,
                 if (!webgl_ge_material_points(&draw, &material, count,
                         texture_index >= 0 ? &textures[texture_index] : NULL,
                         height, draw_vertices, slots, &used)) {
-                    sceGuFinish(); sceGuSync(0, 0);
+                    sceGuFinish(); (void) webgl_ge_sync_bounded();
                     budget_free(budget, scratch);
                     return false;
                 }
@@ -1916,7 +1945,7 @@ static bool webgl_render_ge(DomBridge *bridge,
                            &draw, &material, mode, count, draw_vertices,
                            slots, previous_cache_bytes, &direct_slots,
                            &direct_draws, &used)) {
-                sceGuFinish(); sceGuSync(0, 0); budget_free(budget, scratch);
+                sceGuFinish(); (void) webgl_ge_sync_bounded(); budget_free(budget, scratch);
                 return false;
             }
             vertex_cursor += used;
@@ -1939,7 +1968,7 @@ static bool webgl_render_ge(DomBridge *bridge,
            re-reading attributes and rebuilding 16 floats in both loops was
            the dominant command-emission spike in particle-heavy scenes. */
         if (draw.instance_count > instance_capacity) {
-            sceGuFinish(); sceGuSync(0, 0); budget_free(budget, scratch);
+            sceGuFinish(); (void) webgl_ge_sync_bounded(); budget_free(budget, scratch);
             return false;
         }
 #if defined(TILEFINCH_PSP_VALIDATION_LOG)
@@ -1951,7 +1980,7 @@ static bool webgl_render_ge(DomBridge *bridge,
             if (!webgl_instance_matrix(
                     &draw, instance,
                     instance_matrices + (size_t) instance * 16u)) {
-                sceGuFinish(); sceGuSync(0, 0); budget_free(budget, scratch);
+                sceGuFinish(); (void) webgl_ge_sync_bounded(); budget_free(budget, scratch);
                 return false;
             }
         }
@@ -1978,7 +2007,7 @@ static bool webgl_render_ge(DomBridge *bridge,
                  instance++) {
                 float tint[4];
                 if (!webgl_instance_color(&draw, instance, tint)) {
-                    sceGuFinish(); sceGuSync(0, 0);
+                    sceGuFinish(); (void) webgl_ge_sync_bounded();
                     budget_free(budget, scratch); return false;
                 }
                 uint32_t slice = distinct;
@@ -2249,7 +2278,12 @@ static bool webgl_render_ge(DomBridge *bridge,
     uint64_t emitted = (uint64_t) sceKernelGetSystemTimeWide();
     frame_finalize_us += emitted - finalize_started;
 #endif
-    sceGuSync(0, 0);
+    if (!webgl_ge_sync_bounded()) {
+        memset(&webgl_ge_surface_owner, 0, sizeof(webgl_ge_surface_owner));
+        psp_display_advance_edram_content_epoch();
+        budget_free(budget, scratch);
+        return false;
+    }
 #if defined(TILEFINCH_PSP_VALIDATION_LOG)
     uint64_t synchronized = (uint64_t) sceKernelGetSystemTimeWide();
 #endif

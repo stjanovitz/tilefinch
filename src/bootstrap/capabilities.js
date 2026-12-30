@@ -1,13 +1,13 @@
-(() => {
+((caps) => {
   /* Loaded after the page may have replaced these globals: build
      errors, promises and platform objects with the constructors
      hardening.js captured. */
   const { defineProperty, Error, TypeError, Promise, promiseThen, Set, URL,
     ArrayBuffer, Uint8Array, Date, fetch: fontFetch, setTimeout, dispatch,
-    setFontRules, claimHooks } = globalThis.__tilefinchEventInterfaces;
+    claimHooks } = globalThis.__tilefinchEventInterfaces;
   const publish = claimHooks?.();
-  const authorFont = globalThis.__tilefinchCanvasAuthorFont;
-  delete globalThis.__tilefinchCanvasAuthorFont;
+  const setFontRules = publish?.setFontRules;
+  const { __tilefinchCanvasAuthorFont: authorFont } = caps;
   const createPrivateWeakMap = globalThis.__tilefinchCreatePrivateWeakMap;
   if (typeof createPrivateWeakMap !== "function")
     throw new Error("Private runtime storage is unavailable");
@@ -742,4 +742,4 @@
   globalThis.FontFaceSet = FontFaceSet;
   globalThis.FontFaceSetLoadEvent = FontFaceSetLoadEvent;
   globalThis.PerformanceEventTiming = PerformanceEventTiming;
-})();
+});

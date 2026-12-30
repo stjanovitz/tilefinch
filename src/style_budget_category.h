@@ -12,8 +12,12 @@
 #undef budget_malloc
 #undef budget_calloc
 #undef budget_realloc
+#undef budget_alloc_array
+#undef budget_realloc_array
 #define budget_malloc(b, s) budget_malloc_category((b), BUDGET_CATEGORY_STYLE, (s))
 #define budget_calloc(b, n, s) budget_calloc_category((b), BUDGET_CATEGORY_STYLE, (n), (s))
 #define budget_realloc(b, p, s) budget_realloc_category((b), BUDGET_CATEGORY_STYLE, (p), (s))
+#define budget_alloc_array(b, n, s) budget_alloc_array_category((b), BUDGET_CATEGORY_STYLE, (n), (s))
+#define budget_realloc_array(b, p, n, s) budget_realloc_array_category((b), BUDGET_CATEGORY_STYLE, (p), (n), (s))
 
 #endif

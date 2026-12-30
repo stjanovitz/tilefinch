@@ -1,9 +1,11 @@
 #include "tilefinch/ui_language.h"
 #include "tilefinch/ui_language_download.h"
+#include "tilefinch/integer_math.h"
 #include "tilefinch/sha256.h"
 #include "tilefinch/text_bidi.h"
 #include "tilefinch/platform.h"
 #include <stdio.h>
+#include "hex_encode.h"
 #include <string.h>
 #include <sys/stat.h>
 #include <errno.h>
@@ -171,6 +173,14 @@ static TilefinchUiTranslation *translation_parse(
     Budget *budget, unsigned language, const char *code,
     const unsigned char *bytes, size_t length);
 
+static bool translation_digest_matches(const TilefinchUiLanguageSpec *spec,
+                                       const uint8_t digest[32])
+{
+    char hex[65];
+    tilefinch_hex_encode_lower(hex, digest, 32);
+    return !strcmp(hex, spec->sha256);
+}
+
 TilefinchUiTranslation *tilefinch_ui_translation_create(
     Budget *budget, unsigned language, const void *bytes, size_t length)
 {
@@ -178,15 +188,8 @@ TilefinchUiTranslation *tilefinch_ui_translation_create(
     if (!budget || !bytes || !spec || !spec->sha256 || !length
         || length > TILEFINCH_UI_TRANSLATION_BYTES) return NULL;
     uint8_t digest[32];
-    char hex[65];
-    if (!tilefinch_sha256_digest(bytes, length, digest)) return NULL;
-    static const char digits[] = "0123456789abcdef";
-    for (size_t i = 0; i < 32; i++) {
-        hex[2*i] = digits[digest[i] >> 4];
-        hex[2*i+1] = digits[digest[i] & 15];
-    }
-    hex[64] = 0;
-    if (strcmp(hex, spec->sha256)) return NULL;
+    if (!tilefinch_sha256_digest(bytes, length, digest)
+        || !translation_digest_matches(spec, digest)) return NULL;
     return translation_parse(budget, language, spec->code, bytes, length);
 }
 
@@ -212,8 +215,15 @@ static TilefinchUiTranslation *translation_parse(
     size_t value_bytes = remaining - count * (sizeof(uint32_t) + 1u);
     if (values[value_bytes - 1] != '\n') return NULL;
     size_t header_bytes = sizeof(TilefinchUiTranslation);
-    TilefinchUiTranslation *t = budget_malloc(budget, header_bytes
-        + count * (sizeof(uint32_t) + sizeof(uint32_t) + 1u) + value_bytes);
+    size_t table_bytes = 0;
+    size_t total_bytes = 0;
+    if (!tilefinch_checked_mul_add_size(
+            count, sizeof(uint32_t) + sizeof(uint32_t) + 1u,
+            header_bytes, &table_bytes)
+        || !tilefinch_checked_add_size(table_bytes, value_bytes, &total_bytes)) {
+        return NULL;
+    }
+    TilefinchUiTranslation *t = budget_malloc(budget, total_bytes);
     if (!t) return NULL;
     uint32_t *hashes = (uint32_t *)((char *)t + header_bytes);
     uint32_t *offsets = hashes + count;
@@ -349,13 +359,8 @@ bool tilefinch_ui_translation_installed(
     if (ferror(file)) okay = false;
     if (fclose(file) != 0) okay = false;
     uint8_t digest[32];
-    if (!okay || !tilefinch_sha256_final(&sha, digest)) return false;
-    static const char digits[] = "0123456789abcdef";
-    for (size_t i = 0; i < 32; i++) {
-        if (spec->sha256[2*i] != digits[digest[i] >> 4]
-            || spec->sha256[2*i+1] != digits[digest[i] & 15]) return false;
-    }
-    return true;
+    return okay && tilefinch_sha256_final(&sha, digest)
+        && translation_digest_matches(spec, digest);
 }
 
 /* After a verified install, remove this language's catalogs of older

@@ -4306,9 +4306,9 @@ static bool reader_document_prepare_internal(
         if (marker_capacity > READER_MARKER_LIMIT)
             marker_capacity = READER_MARKER_LIMIT;
         ReaderMarkerUndo *undo = marker_capacity == 0 ? NULL
-            : budget_malloc_category(
+            : budget_alloc_array_category(
                   document->budget, BUDGET_CATEGORY_DOM,
-                  marker_capacity * sizeof(*undo));
+                  marker_capacity, sizeof(*undo));
         ReaderMutationJournal journal = {
             .items = undo,
             .capacity = marker_capacity,

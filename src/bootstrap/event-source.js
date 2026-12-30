@@ -4,7 +4,7 @@
    reconnect tasks are cancelled with the cancel that reaches every timer, and
    network-delivered events are trusted. Native code delivers a stream's open,
    chunks and end through the hook this publishes. */
-(() => {
+((caps) => {
   /* Loaded after the page may have replaced these globals: build errors,
      events and platform objects with what hardening.js captured. URL is
      the platform's: its _origin field is not a page-replaceable getter. */
@@ -12,12 +12,9 @@
     URL, Map, Set, TextDecoder, Uint8Array, ArrayBuffer, Error, TypeError,
     claimHooks } = globalThis.__tilefinchEventInterfaces;
   const publish = claimHooks?.(),
-    domShared = globalThis.__tilefinchDomShared,
-    trustedEvent = globalThis.__tilefinchTrustedEvent,
+    { domShared, trustedEvent } = caps,
     createEvent = globalThis.__tilefinchCreateEvent,
     createPrivateWeakMap = globalThis.__tilefinchCreatePrivateWeakMap;
-  delete globalThis.__tilefinchDomShared;
-  delete globalThis.__tilefinchTrustedEvent;
   const eventSources = new Map(),
     eventSourceLimit = 2,
     sourceStates = createPrivateWeakMap();
@@ -316,4 +313,4 @@
     }
     return true;
   });
-})();
+});

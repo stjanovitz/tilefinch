@@ -8,6 +8,7 @@
 #include "tilefinch/budget.h"
 #include "tilefinch/budget_quickjs.h"
 #include "../third_party/quickjs/cutils.h"
+#include "../third_party/quickjs/libregexp.h"
 #include "quickjs_test_limits.h"
 
 typedef struct {
@@ -2683,6 +2684,42 @@ static int run_capture_spare_pressure(void)
     return 0;
 }
 
+static int run_regexp_name_refusals(void)
+{
+    /* The name is longer than the instructions, forcing a final growth
+       after the compiler has already emitted the match. */
+    static const char pattern[] =
+        "(?<abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789>a)";
+    RegexpGuardState state = { .refuse_from = (size_t)-1 };
+    JSRuntime *rt = JS_NewRuntime2(&regexp_guard_functions, &state);
+    if (!rt) return 1;
+    JS_SetMaxStackSize(rt, test_stack_limit());
+    JSContext *ctx = JS_NewContext(rt);
+    if (!ctx) { JS_FreeRuntime(rt); return 1; }
+    bool done = false;
+    int failed = 0;
+    for (unsigned i = 1; i <= 64 && !done; i++) {
+        char error[128] = {0};
+        int length = -1;
+        JS_TestRefuseAllocation(i);
+        uint8_t *code = lre_compile(&length, error, sizeof(error), pattern,
+                                    sizeof(pattern) - 1, 0, ctx);
+        bool refused = !JS_TestRefusalPending();
+        JS_TestRefuseAllocation(0);
+        done = !refused;
+        if (refused ? (code || length || !error[0])
+                    : (!code || length <= 0 || !(lre_get_flags(code) & LRE_FLAG_NAMED_GROUPS))) {
+            fprintf(stderr, "regexp name allocation %u: refused=%d length=%d error=%s\n",
+                    i, refused, length, error);
+            failed = 1;
+        }
+        lre_realloc(ctx, code, 0);
+    }
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    return failed || !done || state.live || state.corrupted;
+}
+
 /* One RegExp construction with growth refused from host allocation number
    `refuse_after` on (counted from the call).  Returns 0 when the compile
    either succeeds or raises cleanly with every guard intact; *completed
@@ -3812,6 +3849,10 @@ static int run_compact_array_queue(void)
 
 int main(int argc, char **argv)
 {
+    if (argc == 1 || (argc == 2 && !strcmp(argv[1], "--regexp-names-only"))) {
+        int result = run_regexp_name_refusals();
+        if (result || argc == 2) return result;
+    }
     if (argc == 1 || (argc == 2 && !strcmp(argv[1], "--engine-bounds-only"))) {
         int bounds = run_engine_bounds();
         if (bounds || argc == 2) return bounds;

@@ -20,6 +20,7 @@ size_t tilefinch_view_cancel_network(TilefinchView *, const char *reason);
 bool tilefinch_view_open_portal(TilefinchView *, const char *url);
 void tilefinch_view_end_portal(TilefinchView *);
 bool tilefinch_view_in_portal(const TilefinchView *);
+bool tilefinch_view_is_network_document(const TilefinchView *);
 bool tilefinch_view_portal_redirect(TilefinchView *, const char *from, const char *to);
 
 /* Call once on an opened profile with an exclusive, writable directory.

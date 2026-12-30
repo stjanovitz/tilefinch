@@ -70,7 +70,7 @@ CURLcode curl_easy_perform(CURL *handle)
 const char *curl_easy_strerror(CURLcode code)
 {
     (void) code;
-    return "libcurl stubbed out for hermetic replay";
+    return "this build has no HTTP client";
 }
 
 /* fetch_scheduler_create builds a multi handle even when every request is
@@ -104,27 +104,19 @@ CURLMcode curl_multi_perform(CURLM *multi, int *running_handles)
     return CURLM_BAD_HANDLE;
 }
 
-CURLMcode curl_multi_wait(CURLM *multi, struct curl_waitfd *extra_fds,
-                          unsigned int extra_nfds, int timeout_ms,
-                          int *numfds)
-{
-    (void) multi; (void) extra_fds; (void) extra_nfds; (void) timeout_ms;
-    if (numfds != NULL) *numfds = 0;
-    return CURLM_BAD_HANDLE;
-}
-
-#ifdef TILEFINCH_NO_BUILTIN_HTTP
 CURLcode curl_easy_pause(CURL *handle, int flags)
 {
     (void) handle; (void) flags;
     return CURLE_FAILED_INIT;
 }
+
 CURLMcode curl_multi_poll(CURLM *multi, struct curl_waitfd *extra_fds,
                           unsigned count, int timeout, int *numfds)
 {
-    return curl_multi_wait(multi, extra_fds, count, timeout, numfds);
+    (void) multi; (void) extra_fds; (void) count; (void) timeout;
+    if (numfds != NULL) *numfds = 0;
+    return CURLM_BAD_HANDLE;
 }
-#endif
 
 CURLMsg *curl_multi_info_read(CURLM *multi, int *msgs_in_queue)
 {

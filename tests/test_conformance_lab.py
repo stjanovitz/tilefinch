@@ -428,7 +428,9 @@ class ConformanceLabTest(unittest.TestCase):
                   'log=JSON.parse(S.log||"[]");S.n=n+1;'
                   'function note(){var s=history.state;log.push([n,'
                   'location.search,s&&s.d instanceof Date?"d"+s.d.getTime()'
-                  ':s,performance.getEntriesByType("navigation")[0].type]'
+                  ':s,performance.getEntriesByType("navigation")[0].type,'
+                  'navigation.activation.navigationType,'
+                  'navigation.activation.entry===navigation.currentEntry]'
                   '.join("|"));S.log=JSON.stringify(log)}note();'
                   'function go(f){setTimeout(f,60)}</script>')
         first = ('<!doctype html><body><p>one</p>' + script + '<script>'
@@ -445,8 +447,9 @@ class ConformanceLabTest(unittest.TestCase):
              '/b': (second, HTML)}, '/a',
             'tick 60 33\njs sessionStorage.log\n')
         self.assertEqual(json.loads(values[0]), [
-            '0|||navigate', '1|||navigate', '2|?2|two|back_forward',
-            '3|?2|two|reload', '3||d5|reload'])
+            '0|||navigate|push|true', '1|||navigate|push|true',
+            '2|?2|two|back_forward|traverse|true',
+            '3|?2|two|reload|reload|true', '3||d5|reload|reload|false'])
 
     def test_pictures_at_blob_addresses(self):
         # The address answers while it stands and the picture stays after

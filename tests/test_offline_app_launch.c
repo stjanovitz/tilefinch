@@ -10,6 +10,7 @@
 #include "tilefinch/browser_profile.h"
 #include "tilefinch/fetch.h"
 #include "tilefinch/js_runtime.h"
+#include "tilefinch/multiplayer.h"
 #include "tilefinch/offline_library.h"
 #include "tilefinch/platform.h"
 #include "offline_store_fixture.h"
@@ -444,6 +445,200 @@ static bool installed_app_heap_scope(const char *directory)
     browser_profile_destroy(profile);
     CHECK(offline_library_remove(&library, id));
     browser_engine_destroy(engine);
+    return true;
+}
+
+typedef struct {
+    unsigned opens;
+    unsigned closes;
+    unsigned cancels;
+    bool open_pending;
+    bool close_pending;
+} InstalledAppMultiplayerProbe;
+
+static uint64_t installed_mp_open(
+    void *context, Budget *budget,
+    const TilefinchMultiplayerRequest *request)
+{
+    (void) budget;
+    InstalledAppMultiplayerProbe *probe = context;
+    if (probe == NULL || request == NULL
+        || request->mode != TILEFINCH_MULTIPLAYER_MODE_HOST
+        || strcmp(request->game_id, "arena-mp") != 0) return 0u;
+    probe->opens++;
+    probe->open_pending = true;
+    probe->close_pending = false;
+    return (uint64_t) probe->opens;
+}
+
+static bool installed_mp_close(
+    void *context, uint64_t session_id, uint16_t code, const char *reason)
+{
+    (void) session_id; (void) code; (void) reason;
+    InstalledAppMultiplayerProbe *probe = context;
+    probe->closes++;
+    probe->close_pending = true;
+    return true;
+}
+
+static bool installed_mp_cancel(void *context, uint64_t session_id)
+{
+    (void) session_id;
+    InstalledAppMultiplayerProbe *probe = context;
+    probe->cancels++;
+    probe->open_pending = false;
+    probe->close_pending = false;
+    return true;
+}
+
+static bool installed_mp_take_event(
+    void *context, uint64_t session_id, unsigned char *data, size_t capacity,
+    TilefinchMultiplayerEvent *event)
+{
+    (void) session_id; (void) data; (void) capacity;
+    InstalledAppMultiplayerProbe *probe = context;
+    if (probe->open_pending) {
+        probe->open_pending = false;
+        *event = (TilefinchMultiplayerEvent) {
+            .kind = TILEFINCH_MULTIPLAYER_EVENT_OPEN
+        };
+        return true;
+    }
+    if (probe->close_pending) {
+        probe->close_pending = false;
+        *event = (TilefinchMultiplayerEvent) {
+            .kind = TILEFINCH_MULTIPLAYER_EVENT_CLOSE,
+            .close_code = 1000u,
+            .clean = true
+        };
+        return true;
+    }
+    return false;
+}
+
+/* Installed offline apps retain multiplayer eligibility after document commit
+   (even while page.network_document stays true to keep browser chrome locked),
+   while child frames, ordinary HTML commits, and post-navigation pages do not. */
+static bool installed_app_multiplayer_scope(const char *directory)
+{
+    InstalledAppMultiplayerProbe probe = {0};
+    TilefinchMultiplayerBackend backend = {
+        .open = installed_mp_open,
+        .close = installed_mp_close,
+        .cancel = installed_mp_cancel,
+        .take_event = installed_mp_take_event
+    };
+    CHECK(tilefinch_multiplayer_install_backend(&backend, &probe));
+    BrowserEngine *engine = make_engine();
+    CHECK(engine != NULL);
+    Budget *budget = browser_engine_budget(engine);
+    NavigationSession *navigation = browser_engine_navigation(engine);
+    OfflineLibrary library;
+    offline_library_init(&library, budget, directory);
+    static const char page_url[] = "https://games.test/mp-app/index.html";
+    static const char manifest_json[] =
+        "{\"name\":\"MP App\",\"start_url\":\"https://games.test/mp-app/index.html\"}";
+    static const char app_html[] =
+        "<!doctype html><title>MP</title>"
+        "<iframe srcdoc=\"<!doctype html><script>globalThis.childReady=1;</script>\"></iframe>"
+        "<script>globalThis.tryHost=()=>{"
+        "const c=navigator.tilefinchMultiplayer.host({gameId:'arena-mp',name:'P1'});"
+        "globalThis.lastChan=c;return c.readyState;};</script>";
+    PocDocument document;
+    TilefinchWebAppManifest manifest = {0};
+    char error[256] = {0};
+    uint32_t id = 0;
+    CHECK(document_parse(&document, budget, app_html, sizeof(app_html) - 1u, 128)
+          && tilefinch_web_app_manifest_parse(
+              manifest_json, sizeof(manifest_json) - 1u,
+              "https://games.test/mp-app/manifest.webmanifest",
+              page_url, &manifest, error, sizeof(error))
+          && offline_library_save_web_app(
+              &library, &document, browser_engine_session(engine), page_url,
+              &manifest, NULL, 0, &id, error, sizeof(error)));
+    document_destroy(&document);
+
+    PspOfflineStore store;
+    psp_offline_store_init(&store, engine, budget, browser_engine_session(engine),
+                           directory);
+    TilefinchSettings *profile = browser_profile_create(budget);
+    CHECK(profile != NULL && launch(&store, profile, id));
+    CHECK(navigation->page.runtime != NULL
+          && !navigation->next_commit_installed_app
+          && navigation->page.network_document);
+
+    /* Without user activation, post-commit host() must be refused. */
+    ScriptResult result;
+    CHECK(script_runtime_evaluate_diagnostic(
+              navigation->page.runtime,
+              "globalThis.pocSummary=tryHost();", "<mp-no-gesture>", &result)
+          && probe.opens == 0u);
+    bool changed = false;
+    CHECK(browser_engine_advance_runtime(engine, 16, 8, &changed)
+          && probe.opens == 0u);
+
+    /* With user activation after commit, the installed app can open and close
+       a multiplayer channel even though it commits at its https source URL. */
+    script_runtime_notify_user_activation(navigation->page.runtime);
+    CHECK(script_runtime_evaluate_diagnostic(
+              navigation->page.runtime,
+              "globalThis.pocSummary=tryHost();", "<mp-activated>", &result)
+          && strcmp(result.summary, "connecting") == 0
+          && probe.opens == 1u);
+    CHECK(browser_engine_advance_runtime(engine, 16, 8, &changed));
+    CHECK(script_runtime_evaluate_diagnostic(
+              navigation->page.runtime,
+              "globalThis.pocSummary=lastChan.readyState;lastChan.close(1000,'done');",
+              "<mp-close>", &result)
+          && strcmp(result.summary, "open") == 0
+          && probe.closes == 1u);
+    CHECK(browser_engine_advance_runtime(engine, 16, 8, &changed));
+
+    /* A child frame inside the installed app never receives multiplayer
+       admission, even during a user activation. */
+    CHECK(navigation->page.frame_count == 1u
+          && navigation->page.frames[0] != NULL
+          && navigation->page.frames[0]->runtime != NULL);
+    script_runtime_notify_user_activation(navigation->page.frames[0]->runtime);
+    CHECK(script_runtime_evaluate_diagnostic(
+              navigation->page.frames[0]->runtime,
+              "const c=navigator.tilefinchMultiplayer.host({gameId:'arena-mp',name:'P1'});"
+              "globalThis.pocSummary=c.readyState;", "<mp-child>", &result)
+          && probe.opens == 1u);
+
+    /* An ordinary commit to the same source URL or even the internal route
+       URL directly is not a library launch and must be refused. */
+    static const char ordinary[] =
+        "<!doctype html><script>globalThis.tryHost=()=>"
+        "navigator.tilefinchMultiplayer.host({gameId:'arena-mp',name:'P1'}).readyState;</script>";
+    const char *denied_urls[] = {
+        page_url,
+        "https://tilefinch.local/offline/app?id=1"
+    };
+    for (size_t at = 0; at < sizeof(denied_urls) / sizeof(denied_urls[0]); at++) {
+        CHECK(browser_engine_commit_html(
+                  engine, denied_urls[at], ordinary, sizeof(ordinary) - 1u, true)
+              && navigation->page.runtime != NULL
+              && !navigation->next_commit_installed_app);
+        script_runtime_notify_user_activation(navigation->page.runtime);
+        CHECK(script_runtime_evaluate_diagnostic(
+                  navigation->page.runtime,
+                  "globalThis.pocSummary=tryHost();", "<mp-denied>", &result)
+              && probe.opens == 1u);
+    }
+
+    /* Failed launch leaves nothing armed. */
+    CHECK(psp_offline_store_handle_url(
+              &store, profile,
+              "https://tilefinch.local/offline/app?id=4040", NULL, true)
+          == PSP_OFFLINE_ROUTE_ERROR
+          && !navigation->next_commit_installed_app);
+
+    psp_offline_store_destroy(&store);
+    browser_profile_destroy(profile);
+    CHECK(offline_library_remove(&library, id));
+    browser_engine_destroy(engine);
+    CHECK(tilefinch_multiplayer_install_backend(NULL, NULL));
     return true;
 }
 
@@ -1260,6 +1455,7 @@ int main(void)
         && install_svg_icon(directory)
         && opens_without_secure_random(directory)
         && installed_app_heap_scope(directory)
+        && installed_app_multiplayer_scope(directory)
         && on_demand_triggers(directory)
         && stale_library_flow(directory)
         && reinstall_from_library(directory);

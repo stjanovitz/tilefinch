@@ -1,11 +1,13 @@
-(() => {
+((caps) => {
   /* Loaded after the page may have replaced these globals: build
      errors, promises and platform objects with the constructors
      hardening.js captured. */
   const { defineProperty, freeze, TypeError, RangeError,
-    DOMException, Promise, Map, WeakMap, Array, ArrayBuffer, Uint8Array,
+    DOMException, Promise, Array, ArrayBuffer, Uint8Array,
     Uint8ClampedArray, Float32Array, Float64Array, Blob, TextEncoder,
-    claimHooks } = globalThis.__tilefinchEventInterfaces;
+    String: NativeString, isFinite: nativeIsFinite, regExpTest, push,
+    typedArrayTag, primordials, claimHooks } = globalThis.__tilefinchEventInterfaces;
+  const { SafeMap: Map, SafeWeakMap: WeakMap } = primordials;
   /* Private hooks other modules call, reserved by hardening.js: this
      module's publisher, claimed before any page code can run (a realm
      without reserved hooks takes plain globals). */
@@ -14,27 +16,18 @@
   const { FinalizationRegistry, registerFinalizer, unregisterFinalizer } =
     publish.bitmapFinalization ?? { __proto__: null };
   /* Origin-clean authority, and every pixel that is not origin-clean, is
-     native (DomBridge.canvas_taints). The host installs these bridges only
-     while this module is evaluated: capture them before anything else runs,
-     so page script can never call them. Without them (an unexpected
-     evaluation path) nothing can be tainted, so unclean sources are not
-     drawn. */
-  const canvasLimit = globalThis.__tilefinchCanvasConfiguredLimit,
-    nativeSurface = globalThis.__tilefinchCanvasNativeSurface,
-    bitmapSurface = globalThis.__tilefinchCanvasBitmapSurface,
-    bitmapImage = globalThis.__tilefinchCanvasBitmapImage,
-    rasterBitmap = globalThis.__tilefinchCanvasRasterBitmap,
-    originCleanNative = globalThis.__tilefinchCanvasOriginClean,
-    parseFont = globalThis.__tilefinchCanvasFont,
-    pngChecksum = globalThis.__tilefinchCanvasPngChecksum;
-  delete globalThis.__tilefinchCanvasConfiguredLimit;
-  delete globalThis.__tilefinchCanvasNativeSurface;
-  delete globalThis.__tilefinchCanvasBitmapSurface;
-  delete globalThis.__tilefinchCanvasBitmapImage;
-  delete globalThis.__tilefinchCanvasRasterBitmap;
-  delete globalThis.__tilefinchCanvasOriginClean;
-  delete globalThis.__tilefinchCanvasFont;
-  delete globalThis.__tilefinchCanvasPngChecksum;
+     native (DomBridge.canvas_taints). The host passes these bridges directly
+     as private capabilities without ever exposing them on globalThis. */
+  const {
+    __tilefinchCanvasConfiguredLimit: canvasLimit,
+    __tilefinchCanvasNativeSurface: nativeSurface,
+    __tilefinchCanvasBitmapSurface: bitmapSurface,
+    __tilefinchCanvasBitmapImage: bitmapImage,
+    __tilefinchCanvasRasterBitmap: rasterBitmap,
+    __tilefinchCanvasOriginClean: originCleanNative,
+    __tilefinchCanvasFont: parseFont,
+    __tilefinchCanvasPngChecksum: pngChecksum,
+  } = caps;
   /* Loaded after the page may have replaced the global: add members to,
      and recognise canvases by, the interface hardening.js captured. */
   const { HTMLCanvasElement, EventTarget, apply } =
@@ -162,7 +155,42 @@
       surfaceCommits: 0,
     },
     //#endif
+    /* Canvases with a queued draw of another canvas's live pixels. Every
+       writer of a canvas's pixels flushes its commands first, and that
+       flushes these before the pixels change; the commit microtask empties
+       the list, so none is held past its task. */
+    pixelReaders = [],
+    settlePixelReaders = (state) => {
+      if (!state.pixelsQueued) return true;
+      const snapshot = [];
+      for (let i = 0; i < pixelReaders.length; i++) snapshot[i] = pixelReaders[i];
+      let ok = true;
+      for (let i = 0; i < snapshot.length; i++) {
+        const reader = snapshot[i];
+        if (reader === state) continue;
+        let usesSource = false;
+        for (let j = 0; j < reader.imageCommands.length; j++) {
+          if (reader.imageCommands[j].source === state.pixels) {
+            usesSource = true;
+            break;
+          }
+        }
+        if (usesSource && !flushImageCommands(reader)) ok = false;
+      }
+      if (ok) state.pixelsQueued = false;
+      dropSettledReaders();
+      return ok;
+    },
+    /* A flush can settle further canvases and so change the list: loops
+       that flush walk a copy. */
+    dropSettledReaders = () => {
+      let write = 0;
+      for (let i = 0; i < pixelReaders.length; i++)
+        if (pixelReaders[i].imageCommands.length) pixelReaders[write++] = pixelReaders[i];
+      pixelReaders.length = write;
+    },
     flushPaintCommands = (state) => {
+      if (!settlePixelReaders(state)) return false;
       const target = state.paintCommands.length ? surfaceTarget(state) : null;
       if (!target) return true;
       const payloads = state.paintCommands.map((command) => command.args),
@@ -274,8 +302,10 @@
       if (!target) return true;
       const serialized = new Float64Array(state.rectCommands.length * 10);
       let at = 0;
-      for (const command of state.rectCommands)
-        for (const value of command) serialized[at++] = value;
+      for (let i = 0; i < state.rectCommands.length; i++) {
+        const command = state.rectCommands[i];
+        for (let j = 0; j < command.length; j++) serialized[at++] = command[j];
+      }
       const outcome = Number(__tilefinchCanvasRasterRectBatch(
         target, state.width, state.height, serialized,
       ));
@@ -318,6 +348,10 @@
       return !committed;
     },
     flushCanvasSurfaces = (deferredState = null) => {
+      const snapshot = [];
+      for (let i = 0; i < pixelReaders.length; i++) snapshot[i] = pixelReaders[i];
+      for (let i = 0; i < snapshot.length; i++) flushImageCommands(snapshot[i]);
+      dropSettledReaders();
       let write = 0;
       for (let index = 0; index < pendingCommits.length; index++) {
         const state = pendingCommits[index];
@@ -328,13 +362,12 @@
          eight-entry queue. Its own microtask gets one bounded publication
          attempt after the queued batch drains; on success it can never be
          stranded merely because it was omitted during scheduling. */
-      if (
-        deferredState &&
-        deferredState.dirty &&
-        !pendingCommits.includes(deferredState)
-      ) {
-        if (flushCanvasState(deferredState) && pendingCommits.length < 8)
-          pendingCommits.push(deferredState);
+      if (deferredState && deferredState.dirty) {
+        let seen = false;
+        for (let i = 0; i < pendingCommits.length; i++)
+          if (pendingCommits[i] === deferredState) { seen = true; break; }
+        if (!seen && flushCanvasState(deferredState) && pendingCommits.length < 8)
+          push(pendingCommits, deferredState);
       }
     },
     scheduleCanvasCommit = (state, rect) => {
@@ -346,12 +379,16 @@
         state.dirty.right = Math.max(state.dirty.right, rect.right);
         state.dirty.bottom = Math.max(state.dirty.bottom, rect.bottom);
       }
-      if (!pendingCommits.includes(state)) {
-        if (pendingCommits.length < 8) pendingCommits.push(state);
+      let seen = false;
+      for (let i = 0; i < pendingCommits.length; i++)
+        if (pendingCommits[i] === state) { seen = true; break; }
+      if (!seen) {
+        if (pendingCommits.length < 8) push(pendingCommits, state);
         else if (state.canvas.isConnected) {
-          const displaced = pendingCommits.findIndex(
-            (pending) => !pending.canvas.isConnected,
-          );
+          let displaced = -1;
+          for (let i = 0; i < pendingCommits.length; i++) {
+            if (!pendingCommits[i].canvas.isConnected) { displaced = i; break; }
+          }
           if (displaced >= 0) pendingCommits[displaced] = state;
         }
       }
@@ -481,6 +518,7 @@
           opaque: false,
           stack: [],
           commitQueued: false,
+          pixelsQueued: false,
           rectCommands: [],
           imageCommands: [],
           paintCommands: [],
@@ -933,7 +971,9 @@
     parseSpacing = (value) => {
       const match = /^\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)([a-z]*)\s*$/i.exec(value);
       if (!match) return null;
-      const number = Number(match[1]), unit = match[2].toLowerCase() || (number ? "" : "px");
+      const number = Number(match[1]);
+      if (!nativeIsFinite(number)) return null;
+      const unit = match[2].toLowerCase() || (number ? "" : "px");
       return unit === "em" || spacingUnits[unit] ? [number, unit] : null;
     },
     spacingPixels = (state, name) => {
@@ -944,14 +984,19 @@
        the page asked for. */
     textExtent = (state, text, font, size, scale) => {
       const native = __tilefinchCanvasMeasureText(
-          text, size, font.family, font.bold, font.italic),
+          text, size, font.family, font.bold, font.italic, false, state.fontKerning !== "none"),
         letter = spacingPixels(state, "letterSpacing") * scale,
         word = spacingPixels(state, "wordSpacing") * scale;
-      const natural = native?.width ?? text.length * size * 0.6;
-      let width = natural;
-      if (letter) width += letter * [...text].length;
-      if (word) width += word * (text.match(/[ \xa0]/g)?.length ?? 0);
-      return { width, natural, letter, word, ascent: native?.ascent ?? size * 0.8,
+      let width = native?.width ?? text.length * size * 0.6;
+      if (letter || word) {
+        let count = 0, spaces = 0;
+        for (const c of text) {
+          count++;
+          if (c === " " || c === "\xa0") spaces++;
+        }
+        width += letter * count + word * spaces;
+      }
+      return { width, letter, word, ascent: native?.ascent ?? size * 0.8,
         descent: native?.descent ?? size * 0.2 };
     },
     rasterFontSize = (size) => Math.max(1, Math.min(256, Math.round(size))),
@@ -965,7 +1010,19 @@
           : line === "middle" ? (extent.ascent - extent.descent) / 2
             : line === "alphabetic" ? 0 : -extent.descent];
     },
+    canvasText = (value) => {
+      const text = NativeString(value);
+      if (text.length > 16384) throw new RangeError("Canvas text limit exceeded");
+      if (!regExpTest(/[\t\n\f\r]/, text)) return text;
+      let out = "";
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        out += ch === "\t" || ch === "\n" || ch === "\f" || ch === "\r" ? " " : ch;
+      }
+      return out;
+    },
     drawText = (state, text, x, y, maximumWidth, stroke) => {
+      text = canvasText(text);
       x = Number(x);
       y = Number(y);
       let limit = maximumWidth === undefined ? Infinity : Number(maximumWidth);
@@ -976,7 +1033,6 @@
       const paint = stroke ? state.strokePaint : state.fillPaint,
         pattern = patternStates.get(paint);
       if (paint && !paintAllowed(state, paint)) return;
-      text = String(text).slice(0, 256).replace(/[\t\n\f\r]/g, " ");
       /* Glyphs are rasterized at the size the transform draws them at. */
       const font = usedFont(state);
       let scale = transformedLineScale(state), matrix = state.transform;
@@ -1202,15 +1258,21 @@
     imageSnapshots.set(source, { key, snapshot });
     newestImageSource = source;
     let extra = -snapshot.pixels.byteLength;
-    for (const entry of imageSnapshots.values())
+    imageSnapshots.forEach((entry) => {
       extra += entry.snapshot.pixels.byteLength;
-    for (const [older, entry] of imageSnapshots) {
-      if (older === source) break;
-      if (imageSnapshots.size <= imageSnapshotLimit
-          && extra <= imageSnapshotExtraBytes) break;
+    });
+    let done = false;
+    imageSnapshots.forEach((entry, older) => {
+      if (done) return;
+      if (older === source
+          || (imageSnapshots.size <= imageSnapshotLimit
+              && extra <= imageSnapshotExtraBytes)) {
+        done = true;
+        return;
+      }
       extra -= entry.snapshot.pixels.byteLength;
       imageSnapshots.delete(older);
-    }
+    });
   };
 
   class CanvasGradient {
@@ -2009,10 +2071,7 @@
     }
   }
 
-  const imageDataArrayName = Function.call.bind(
-    Object.getOwnPropertyDescriptor(
-      Object.getPrototypeOf(Uint8ClampedArray.prototype),
-      Symbol.toStringTag).get);
+  const imageDataArrayName = typedArrayTag;
   class ImageData {
     constructor(dataOrWidth, widthOrHeight, heightOrSettings) {
       let data, width, height;
@@ -2242,17 +2301,18 @@
     #ink; #box; #extent; #left; #down;
     constructor(state, text) {
       const font = usedFont(state), size = rasterFontSize(font.size),
-        extent = this.#extent = textExtent(state, text, font, size, 1);
+        extent = this.#extent = textExtent(state, text, font, size, 1),
+        kerning = state.fontKerning !== "none";
       [this.#left, this.#down] = textAnchor(state, extent, extent.width);
       /* Few pages read the ink box, and it draws every glyph. */
       this.#ink = () => this.#box ??= __tilefinchCanvasMeasureText(
-        text, size, font.family, font.bold, font.italic, true) ?? [0, 0, 0, 0];
+        text, size, font.family, font.bold, font.italic, true,
+        kerning, extent.letter, extent.word) ?? [0, 0, 0, 0];
     }
     get width() { return this.#extent.width; }
     get actualBoundingBoxLeft() { return this.#left - this.#ink()[0]; }
     get actualBoundingBoxRight() {
-      return this.#ink()[2] - this.#left + this.#extent.width -
-        this.#extent.natural;
+      return this.#ink()[2] - this.#left;
     }
     get actualBoundingBoxAscent() { return -this.#down - this.#ink()[1]; }
     get actualBoundingBoxDescent() { return this.#down + this.#ink()[3]; }
@@ -3035,8 +3095,7 @@
       ];
     }
     measureText(text) {
-      return new TextMetrics(stateFor(this.canvas), String(text)
-        .slice(0, 1024).replace(/[\t\n\f\r]/g, " "));
+      return new TextMetrics(stateFor(this.canvas), canvasText(text));
     }
     fillText(text, x, y, maximumWidth = undefined) {
       drawText(stateFor(this.canvas), text, x, y, maximumWidth, false);
@@ -3231,12 +3290,8 @@
       /* Tainting the target can move the source's own pixels (a canvas
          drawn onto itself) into its store: name them as they are now. A
          native copies a store that is also the target. */
-      const currentSourcePixels = sourceCanvas
+      const retainedSourcePixels = sourceCanvas
           ? surfaceTarget(sourceCanvas) : sourcePixels,
-        retainedSourcePixels = typeof currentSourcePixels === "number" ||
-          !currentSourcePixels ? currentSourcePixels
-          : sourceCanvas === target
-            ? currentSourcePixels.slice() : currentSourcePixels,
         targetPixels = ensureSurface(target),
         dirty = imageDamage(target, dx, dy, dw, dh),
         stored = storedRect(target, dx, dy, dw, dh),
@@ -3251,11 +3306,18 @@
       const operation = rasterOperation(target),
         retainedBytes = typeof retainedSourcePixels === "number"
           ? 0 : retainedSourcePixels.byteLength;
-      /* An opted-in image source can be larger than the destination and
-         the batch retention cap. Draw it immediately after older commands,
-         just like a draw with a path clip. So is an unclean bitmap, whose
-         store close() gives back before a queued draw would read it. */
-      if (!target.clipPaths.length && retainedBytes <= pixelByteLimit &&
+      /* A canvas source named by handle, and a canvas drawn onto itself,
+         rasterize at once: a queued draw would read later pixels. Another
+         canvas's script pixels are queued live, and flushed before they
+         change (settlePixelReaders).
+         An opted-in image source can be larger than the destination and the
+         batch retention cap. Draw it immediately after older commands, just
+         like a draw with a path clip. So is an unclean bitmap, whose store
+         close() gives back before a queued draw would read it. */
+      if (!(sourceCanvas && (sourceCanvas === target ||
+            typeof retainedSourcePixels === "number")) &&
+          !target.clipPaths.length &&
+          retainedBytes <= pixelByteLimit &&
           (sourceClean || !(source instanceof ImageBitmap))) {
         if (target.imageCommands.length >= imageBatchLimit &&
             !flushImageCommands(target))
@@ -3279,6 +3341,14 @@
           clip: [...target.clipRect],
         });
         target.imageCommandBytes += sourceBytes;
+        if (sourceCanvas) {
+          sourceCanvas.pixelsQueued = true;
+          let seen = false;
+          for (let i = 0; i < pixelReaders.length; i++) {
+            if (pixelReaders[i] === target) { seen = true; break; }
+          }
+          if (!seen) push(pixelReaders, target);
+        }
         //#if TEST_PROBES
         canvasDiagnostics.imageCommands++;
         //#endif
@@ -3581,8 +3651,10 @@
       if (!state || state.originClean === false ||
           !canvasElementOriginClean(canvas)) return new Uint8Array();
       if (state.width === 0 || state.height === 0) return new Uint8Array();
-      const { width, height, pixels } = readbackPixels(state),
-        raw = new Uint8Array(height * (width * 4 + 1));
+      return encodePixelsPNG(readbackPixels(state));
+    },
+    encodePixelsPNG = ({width, height, pixels}) => {
+      const raw = new Uint8Array(height * (width * 4 + 1));
       if (pixels) for (let row = 0; row < height; row++)
         raw.set(
           pixels.subarray(row * width * 4, (row + 1) * width * 4),
@@ -3703,26 +3775,28 @@
     if (typeof callback !== "function")
       throw new TypeError("toBlob requires a callback");
     const state = canvasReadbackState(this);
-    if (!state) {
-      queueMicrotask(() => callback(null));
-      return;
-    }
-    if (state.originClean === false || !canvasElementOriginClean(this))
+    if (state && (state.originClean === false || !canvasElementOriginClean(this)))
       throw new DOMException("Canvas is not origin-clean", "SecurityError");
+    // Freeze only the bitmap here. Resampling already made a private copy.
+    let bitmap = null;
+    if (state && state.width && state.height && !state.surfaceUnavailable &&
+        typeof pngChecksum === "function") {
+      try {
+        const image = readbackPixels(state);
+        if (image !== state) bitmap = image;
+        else if (!state.pixels || state.pixels.byteLength <= canvasLimit(5)) bitmap = {
+          width:state.width, height:state.height,
+          pixels:state.pixels && new Uint8ClampedArray(state.pixels),
+        };
+      } catch (_) { /* A refused snapshot reports null in the same task. */ }
+    }
     __tilefinchRealmGlobal.__tilefinchScheduleTask(() => {
-      /* The canvas can be tainted before the task runs. */
-      if (
-        state.width === 0 ||
-        state.height === 0 ||
-        state.surfaceUnavailable ||
-        state.originClean === false ||
-        !canvasElementOriginClean(this)
-      ) {
-        callback(null);
-        return;
-      }
-      const encoded = encodeCanvasPNG(this);
-      callback(encoded.byteLength ? new Blob([encoded], { type: "image/png" }) : null);
+      let blob = null;
+      try {
+        if (bitmap) blob = new Blob([encodePixelsPNG(bitmap)], { type: "image/png" });
+      } catch (_) { /* Encoding failed. */ }
+      bitmap = null;
+      callback(blob);
     }, 0);
   };
   // Reuse a detached canvas's single backing store, including native taint
@@ -3786,6 +3860,8 @@
           if (!ensureSurface(state))
             throw new DOMException("Canvas limit reached", "QuotaExceededError");
           const bitmap = createBitmap(backing, []);
+          if (!settlePixelReaders(state))
+            throw new DOMException("Canvas limit reached", "QuotaExceededError");
           // Replace pixels only after the snapshot succeeded. Drawing styles
           // and transforms belong to the context, not the transferred image.
           if (state.originClean) state.pixels.fill(0);
@@ -3904,4 +3980,4 @@
   globalThis.ImageData = ImageData;
   globalThis.ImageBitmap = ImageBitmap;
   globalThis.Path2D = Path2D;
-})();
+});

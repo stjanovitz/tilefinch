@@ -348,6 +348,22 @@ static void stop(void *user, uint64_t player)
     p->stops++;
 }
 
+static int request_audio(TilefinchView *v, const char *url, TilefinchEvent *e)
+{
+    const char audio[] = "<button id=play>Play</button>"
+        "<audio src='https://local.test/song.mp3'></audio>"
+        "<script>const a=document.querySelector('audio');"
+        "a.addEventListener('playing',()=>a.pause());"
+        "document.getElementById('play').onclick=()=>a.play();"
+        "a.play().catch(()=>{})</script>";
+    CHECK(tilefinch_view_load_html(v, url, audio, sizeof(audio)-1));
+    CHECK(!tilefinch_view_poll_event(v, e));
+    CHECK(tilefinch_view_focus(v, true) && tilefinch_view_activate(v));
+    CHECK(tilefinch_view_poll_event(v, e) && e->kind == TILEFINCH_EVENT_AUDIO);
+    CHECK(e->command == TILEFINCH_MEDIA_PLAY && !strcmp(e->url, "https://local.test/song.mp3"));
+    return 0;
+}
+
 int main(void)
 {
     TilefinchViewConfig cfg;
@@ -445,11 +461,7 @@ int main(void)
     CHECK(p.stops == 1 && p.stopped == player);
     CHECK(!tilefinch_view_player_state(v, player, TILEFINCH_PLAYER_ENDED, 2, 3));
 
-    const char audio[] = "<audio src='https://local.test/song.mp3'></audio>"
-        "<script>const a=document.querySelector('audio');"
-        "a.addEventListener('playing',()=>a.pause()); a.play()</script>";
-    CHECK(tilefinch_view_load_html(v, url, audio, sizeof(audio)-1));
-    CHECK(tilefinch_view_poll_event(v, &e) && e.kind == TILEFINCH_EVENT_AUDIO);
+    CHECK(!request_audio(v, url, &e));
     player = e.request_id;
     CHECK(tilefinch_view_dispatch_media(v, player, &backend) && !p.previous);
     CHECK(tilefinch_view_player_state(v, player, TILEFINCH_PLAYER_PLAYING, 0, 3));
@@ -459,13 +471,11 @@ int main(void)
     CHECK(!tilefinch_view_player_state(v, player, TILEFINCH_PLAYER_FAILED, 0, 0));
     CHECK(tilefinch_view_player_state(v, e.request_id, TILEFINCH_PLAYER_ENDED, 3, 3));
     CHECK(p.stops == 2 && p.stopped == e.request_id);
-    CHECK(tilefinch_view_load_html(v, url, audio, sizeof(audio)-1));
-    CHECK(tilefinch_view_poll_event(v, &e));
+    CHECK(!request_audio(v, url, &e));
     p.refuse = true;
     CHECK(!tilefinch_view_dispatch_media(v, e.request_id, &backend));
     CHECK(!tilefinch_view_pending_request(v) && p.calls == 4 && p.stops == 2);
-    CHECK(tilefinch_view_load_html(v, url, audio, sizeof(audio)-1));
-    CHECK(tilefinch_view_poll_event(v, &e));
+    CHECK(!request_audio(v, url, &e));
     p.refuse = false;
     CHECK(tilefinch_view_dispatch_media(v, e.request_id, &backend));
     CHECK(tilefinch_view_destroy(v));

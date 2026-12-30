@@ -179,44 +179,69 @@ char *image_svg_markup_for_box(Budget *budget, const char *data,
                                size_t *copied)
 {
     enum { MORE = 96 };
+    size_t capacity = length + MORE;
     size_t used = 0, from = 0;
     *copied = length;
     char *copy = budget_malloc_category(
-        budget, BUDGET_CATEGORY_RESOURCE, length + MORE);
+        budget, BUDGET_CATEGORY_RESOURCE, capacity);
     if (copy == NULL) return NULL;
-    bool quoted = false;
+    char quote = 0;
     unsigned found = 0;
+    bool overflow = false;
     for (size_t at = 0; at < length && found != 3u; at++) {
-        if (data[at] == '"') quoted = !quoted;
-        if (quoted) continue;
+        if (quote != 0) {
+            if (data[at] == quote) quote = 0;
+            continue;
+        }
+        if (data[at] == '"' || data[at] == '\'') {
+            quote = data[at];
+            continue;
+        }
         if (data[at] == '>') break;
         bool across = length - at > 8u
             && memcmp(data + at, " width=\"", 8) == 0;
         size_t name = across ? 8u : 9u;
         if (!across && (length - at <= 9u
                 || memcmp(data + at, " height=\"", 9) != 0)) continue;
+        unsigned bit = across ? 1u : 2u;
+        if ((found & bit) != 0) continue;
         const char *end = memchr(data + at + name, '"', length - at - name);
         if (end == NULL) break;
-        memcpy(copy + used, data + from, at - from);
-        used += at - from;
-        if (placed && found == 0)
-            used += (size_t) snprintf(copy + used, 64,
+        size_t prefix = at - from;
+        if (prefix >= capacity - used) { overflow = true; break; }
+        memcpy(copy + used, data + from, prefix);
+        used += prefix;
+        if (placed && found == 0) {
+            int written = snprintf(copy + used, capacity - used,
                 " viewBox=\"%d %d %d %d\"", box[0], box[1], box[2], box[3]);
+            if (written < 0 || (size_t) written >= capacity - used) {
+                overflow = true;
+                break;
+            }
+            used += (size_t) written;
+        }
+        if (name >= capacity - used) { overflow = true; break; }
         memcpy(copy + used, data + at, name);
         used += name;
-        used += (size_t) snprintf(copy + used, 12, "%d",
-                                  across ? box[2] : box[3]);
+        int dim_written = snprintf(copy + used, capacity - used, "%d",
+                                   across ? box[2] : box[3]);
+        if (dim_written < 0 || (size_t) dim_written >= capacity - used) {
+            overflow = true;
+            break;
+        }
+        used += (size_t) dim_written;
         from = (size_t) (end - data);
-        found |= across ? 1u : 2u;
+        found |= bit;
         at = from;
     }
-    if (found != 3u) {
+    size_t tail = length - from;
+    if (overflow || found != 3u || tail >= capacity - used) {
         budget_free(budget, copy);
         *copied = 0;
         return NULL;
     }
-    memcpy(copy + used, data + from, length - from);
-    used += length - from;
+    memcpy(copy + used, data + from, tail);
+    used += tail;
     copy[used] = '\0';
     *copied = used;
     return copy;
@@ -658,7 +683,8 @@ size_t image_svg_shapes_at(const char *data, size_t length, Budget *budget,
                            unsigned *ids, size_t capacity)
 {
     BudgetAllocationOwner scratch = BUDGET_ALLOCATION_OWNER_NONE;
-    if (svg_budget != NULL
+    if (svg_budget != NULL || ids == NULL || capacity == 0
+        || width <= 0 || height <= 0
         || !budget_allocation_owner_create(budget, &scratch)) return 0;
     svg_begin(budget);
     BudgetAllocationOwner previous =
@@ -678,7 +704,8 @@ size_t image_svg_shapes_at(const char *data, size_t length, Budget *budget,
         float across = (float) width / svg->width;
         float down = (float) height / svg->height;
         float scale = across < down ? across : down;
-        for (const NSVGshape *shape = svg->shapes; shape != NULL;
+        for (const NSVGshape *shape = svg->shapes;
+             shape != NULL && scale > 0.0f && isfinite(scale);
              shape = shape->next) {
             char *end = NULL;
             unsigned id = (unsigned) strtoul(shape->id, &end, 10);

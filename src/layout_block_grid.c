@@ -843,8 +843,9 @@ static bool grid_size_flexible_rows(LayoutContext *context,
         if (space == natural) return true;
     }
     if (space < 0) return true;
-    int *shares = budget_malloc(context->layout->budget,
-        (size_t) rows->count * (2u * sizeof(int) + sizeof(uint16_t)));
+    int *shares = budget_alloc_array(
+        context->layout->budget, (size_t) rows->count,
+        2u * sizeof(int) + sizeof(uint16_t));
     if (shares == NULL) return false;
     int *floors = shares + rows->count;
     uint16_t *weights = (uint16_t *) (void *) (floors + rows->count);
@@ -1015,8 +1016,8 @@ static LayoutGridRows *grid_keep_rows(LayoutContext *context,
     if (context->grid_rows_count == context->grid_rows_capacity) {
         size_t capacity = context->grid_rows_capacity == 0
             ? 16u : context->grid_rows_capacity * 2u;
-        LayoutGridRows *grown = budget_realloc(budget, context->grid_rows,
-                                               capacity * sizeof(*grown));
+        LayoutGridRows *grown = budget_realloc_array(
+            budget, context->grid_rows, capacity, sizeof(*grown));
         if (grown == NULL) return NULL;
         context->grid_rows = grown;
         context->grid_rows_capacity = capacity;
@@ -1243,6 +1244,9 @@ bool layout_block_grid_section(LayoutContext *context,
     if (!inherited_grid_columns)
         grid_count_repeats(context->sheet, style, false, grid_column_gap,
                            content_width, false);
+    else computed_style_set_grid_repeats(style, false, inherited_grid->column_count);
+    if (inherited_grid_rows)
+        computed_style_set_grid_repeats(style, true, inherited_grid->row_count);
     if (!inherited_grid_rows && flex_track_space_definite)
         grid_count_repeats(context->sheet, style, true, grid_row_gap_base,
                            declared_content_height, !definite_height);

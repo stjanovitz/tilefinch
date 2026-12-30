@@ -892,10 +892,12 @@ static TILEFINCH_OUT_OF_LINE void draw_microphone_prompt(
                    view->host != NULL && view->host[0] != '\0'
                        ? view->host : "?",
                    right, accent, 2, false);
-    /* A delegated frame asks in the top-level site's name: the decision
-       and the host shown are that site's. */
+    /* A delegated frame asks in the top-level site's name, while explicitly
+       disclosing that an embedded frame initiated the request. */
     psp_ui_draw_fitted_ui_text(pixels, width, height, stride, left, box.y + 72,
-        tilefinch_ui_text("This site wants to hear you."),
+        tilefinch_ui_text(view->from_frame
+            ? "An embedded frame on this site wants to hear you."
+            : "This site wants to hear you."),
         right, PSP_THEME_TEXT_BODY, 1, false);
     psp_ui_draw_fitted_ui_text(pixels, width, height, stride, left, box.y + 88,
         tilefinch_ui_text("A red microphone shows while it listens."),
@@ -3673,13 +3675,14 @@ static TILEFINCH_OUT_OF_LINE void psp_ui_composite_browser(
 #if defined(TILEFINCH_PSP_UI_TIMING) && defined(__PSP__)
     timing_focus_us = (uint64_t) sceKernelGetSystemTimeWide();
 #endif
-    if (ui->chrome_visible) {
+    bool reading = ui->portrait && ui->screen == PSP_UI_SCREEN_PAGE;
+    if (!reading && ui->chrome_visible) {
         psp_ui_draw_cached_top_bar(ui, pixels, width, height, stride, panel, accent,
                             text, muted);
         if (ui->screen == PSP_UI_SCREEN_PAGE)
             psp_ui_draw_cached_bottom_bar(
                 ui, pixels, width, height, stride, panel, accent, text);
-    } else if (psp_ui_focus_hint_shown(ui)) {
+    } else if (!reading && psp_ui_focus_hint_shown(ui)) {
         /* The same retained rows the full bars use: no new raster work. */
         psp_ui_draw_cached_bottom_bar(
             ui, pixels, width, height, stride, panel, accent, text);

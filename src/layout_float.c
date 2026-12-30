@@ -418,7 +418,8 @@ bool layout_place_float(LayoutContext *context, lxb_dom_node_t *node,
     if (continue_line) {
         int moved = line->start_x - saved_start;
         line->x = layout_add_coordinate(saved_cursor, moved);
-        line->x_fixed = layout_add_coordinate(saved_cursor_fixed, moved * 64);
+        line->x_fixed = layout_fixed_add(
+            saved_cursor_fixed, layout_fixed_from_integer(moved));
         line->x_fixed_valid = saved_cursor_valid;
     } else {
         layout_line_leave_painted(line);

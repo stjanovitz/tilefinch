@@ -748,6 +748,51 @@ static int test_parity_current_color_background(void)
     return 0;
 }
 
+static int test_image_alpha_shadow(void)
+{
+    ParityPage page;
+    CHECK(parity_page_load(&page, "<!doctype html><style>"
+        "body{margin:0;background:white}img{display:block;width:20px;"
+        "height:10px;filter:drop-shadow(0 12px 0 blue)}"
+        "#soft,#clip{margin-top:14px;width:128px;filter:drop-shadow(0 16px 2px blue)}"
+        "div{position:absolute;left:160px;top:10px;width:128px;height:40px;"
+        "overflow:hidden;border-radius:18px}</style>"
+        "<img id=art src='art.png'><img id=soft src='soft.png'>"
+        "<div><img id=clip src='clip.png'></div>"));
+    unsigned char pixels[] = {255,0,0,255, 0,0,0,0};
+    lxb_dom_node_t *root = lxb_dom_interface_node(page.document.html);
+    ImageResource image[] = {
+        {.node = find_id(root, "art"), .pixels = pixels, .width = 2, .height = 1},
+        {.node = find_id(root, "soft"), .pixels = pixels, .width = 2, .height = 1},
+        {.node = find_id(root, "clip"), .pixels = pixels, .width = 2, .height = 1}
+    };
+    ImageResources images = {.items = image, .count = 3};
+    layout_destroy(&page.layout);
+    CHECK(layout_build(&page.layout, &page.budget, &page.document, &page.sheet,
+                       NULL, &images, 480));
+    TileCache cache;
+    uint16_t frame[56][304];
+    CHECK(tile_cache_init(&cache, &page.budget, &page.layout, 6)
+          && tile_cache_set_frame(&cache, &frame[0][0], 304 * 56)
+          && tile_cache_render_frame(&cache, 0, 304, 56, NULL));
+    CHECK(frame[4][2] == tilefinch_rgb565_pack_u8(255, 0, 0));
+    CHECK(frame[16][2] == tilefinch_rgb565_pack_u8(0, 0, 255));
+    CHECK(frame[16][17] == tilefinch_rgb565_pack_u8(255, 255, 255));
+    /* Soft alpha must continue across the strip boundary, without a seam
+       or a shadow behind the transparent half of the image. */
+    CHECK(frame[44][20] == frame[16][2] && frame[44][100] == frame[16][17]);
+    CHECK(frame[44][20] < frame[44][63] && frame[44][63] < frame[44][64]
+          && frame[44][64] < frame[44][100]);
+    /* Compare the direct rectangular run and rounded-clip fallback in
+       different tiles. Only the latter must omit the bottom corner. */
+    for (int x = 20; x < 100; ++x)
+        CHECK(frame[44][160 + x] == frame[44][x]);
+    CHECK(frame[47][161] == frame[16][17] && frame[47][1] != frame[16][17]);
+    tile_cache_destroy(&cache);
+    CHECK(parity_page_destroy(&page));
+    return 0;
+}
+
 static int test_parity_transformed_intrinsic_widths(void)
 {
     static const char html[] =
@@ -758,13 +803,17 @@ static int test_parity_transformed_intrinsic_widths(void)
         ".atomic{display:inline-block;padding:4px;font-kerning:none}"
         ".minimum{display:inline-block;width:min-content;overflow-wrap:anywhere}"
         "#capital{text-transform:capitalize}"
+        ".digits{font:24px system-ui;font-variant-numeric:tabular-nums}"
+        ".digits div{display:inline-block}#normal{font-variant-numeric:normal}"
         "</style><body><div class=row><div id=upper class='label upper'>"
         "Widely available</div><div id=upper-literal class=label>"
         "WIDELY AVAILABLE</div></div>"
         "<div class=atomic id=lower><span class=lower>WIDE LABEL</span></div>"
         "<div class=atomic id=lower-literal>wide label</div>"
         "<div class=minimum id=capital>immmmm</div>"
-        "<div class=minimum id=capital-literal>Immmmm</div></body>";
+        "<div class=minimum id=capital-literal>Immmmm</div>"
+        "<div class=digits><div id=ones>1111</div><div id=zeros>0000</div>"
+        "<div id=normal>1111</div></div></body>";
     ParityPage page;
     CHECK(parity_page_load(&page, html));
     FontSet fonts;
@@ -793,6 +842,11 @@ static int test_parity_transformed_intrinsic_widths(void)
     CHECK(upper->width == literal->width && upper->height == literal->height);
     CHECK(lower->width == lower_literal->width);
     CHECK(capital->width == capital_literal->width);
+    const LayoutNodeBox *ones = parity_box(&page, "ones");
+    const LayoutNodeBox *zeros = parity_box(&page, "zeros");
+    const LayoutNodeBox *normal = parity_box(&page, "normal");
+    CHECK(ones && zeros && normal && ones->width == zeros->width
+          && normal->width != zeros->width);
     /* Wrapping one word over several lines must not turn immmmm into
        IMMMMM. Measurement and the emitted pieces use the same transform. */
     unsigned continuations = 0;
@@ -2637,6 +2691,29 @@ static int test_parity_inherited_box_sizing(void)
     return 0;
 }
 
+static int test_appended_generated_layers(void)
+{
+    ParityPage page;
+    CHECK(parity_page_load(&page,
+        "<style>body{margin:0}section{background:#123456;height:250px}"
+        "div{position:relative;height:20px}div::after{content:'';"
+        "position:absolute;inset:0;background:linear-gradient(red,blue),"
+        "linear-gradient(blue,red)}</style><p>Before</p><section><div></div></section>"));
+    const DrawCommand *before = text_command(&page.layout, "Before");
+    CHECK(before && before->height < 40);
+    unsigned layers = 0;
+    for (size_t i = 0; i < page.layout.count; ++i) {
+        const DrawCommand *cmd = &page.layout.commands[i];
+        if (cmd->type == DRAW_FILL_RECT && draw_command_fill_gradient(cmd, NULL)) {
+            CHECK(cmd > before && cmd->height == 20);
+            ++layers;
+        }
+    }
+    CHECK(layers == 2);
+    CHECK(parity_page_destroy(&page));
+    return 0;
+}
+
 static int test_link_defaults_and_generated_gradient(void)
 {
     static const char html[] =
@@ -3743,10 +3820,12 @@ static int test_site_parity(void)
     CHECK(test_parity_current_color_background() == 0);
     puts("test: intrinsic sizing measures transformed text");
     CHECK(test_parity_transformed_intrinsic_widths() == 0);
+    CHECK(test_image_alpha_shadow() == 0);
     puts("test: inline-block sibling margins collapse inside the container");
     CHECK(test_parity_inline_block_child_margins() == 0);
     puts("test: positioned empty pseudos retain margins at their static position");
     CHECK(test_parity_positioned_pseudo_static_margins() == 0);
+    CHECK(test_appended_generated_layers() == 0);
     CHECK(test_link_defaults_and_generated_gradient() == 0);
     CHECK(test_compact_controls_and_generated_intrinsics(15) == 0);
     CHECK(test_inline_badge_baseline_and_mask_size(3) == 0);

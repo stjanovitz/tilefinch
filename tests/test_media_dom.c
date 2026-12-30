@@ -988,6 +988,58 @@ static bool kept_run(ScriptRuntime *runtime, const char *source,
    keeps no value for one), "" and an invalid value are Anonymous,
    use-credentials in any case includes credentials, and no attribute is a
    no-cors request. */
+static int test_media_pause_retirement(ScriptRuntime *runtime)
+{
+    ScriptResult result;
+    ScriptMediaRequest request;
+    /* Native feedback can cross a queued pause. A detached player must
+       keep its command but not its node once playback has terminated. */
+    const ScriptMediaState reports[] = {
+        SCRIPT_MEDIA_STATE_ENDED, SCRIPT_MEDIA_STATE_ERROR, SCRIPT_MEDIA_STATE_PAUSED
+    };
+    for (unsigned i = 0; i < sizeof(reports)/sizeof(reports[0]); ++i) {
+        script_runtime_notify_user_activation(runtime);
+        CHECK(script_runtime_evaluate_diagnostic(runtime,
+            "globalThis.clip=new Audio('/clip.mp3');clip.play()", "<clip>", &result));
+        CHECK(script_runtime_consume_media_request(runtime, &request)
+              && request.command == SCRIPT_MEDIA_COMMAND_PLAY);
+        long handle = (long)request.node_handle;
+        CHECK(script_runtime_update_media_state(runtime, handle, SCRIPT_MEDIA_STATE_PLAYING, 0, 5));
+        CHECK(script_runtime_evaluate_diagnostic(runtime,
+            reports[i] == SCRIPT_MEDIA_STATE_ERROR
+                ? "clip.pause();clip.currentTime=0;clip=null"
+                : "clip.pause();clip=null", "<stop>", &result));
+        if (reports[i] != SCRIPT_MEDIA_STATE_PAUSED)
+            CHECK(script_runtime_update_media_state(runtime, handle, reports[i], 5, 5));
+        CHECK(script_runtime_consume_media_request(runtime, &request)
+              && request.command == SCRIPT_MEDIA_COMMAND_PAUSE && request.node_handle == handle);
+        if (reports[i] == SCRIPT_MEDIA_STATE_ERROR) {
+            (void)script_runtime_collect_and_trim(runtime);
+            CHECK(script_runtime_advance(runtime, 16, 16, &result));
+            CHECK(script_runtime_node_handle_resolve(runtime, handle));
+            CHECK(script_runtime_consume_media_request(runtime, &request)
+                  && request.command == SCRIPT_MEDIA_COMMAND_SEEK && request.node_handle == handle);
+        }
+        if (reports[i] == SCRIPT_MEDIA_STATE_PAUSED) {
+            /* A paused player can still resume until another one replaces it. */
+            CHECK(script_runtime_update_media_state(runtime, handle, reports[i], 1, 5));
+            CHECK(script_runtime_evaluate_diagnostic(runtime,
+                "new Audio('/next.mp3').play().catch(()=>{})", "<replace>", &result));
+            CHECK(script_runtime_consume_media_request(runtime, &request)
+                  && request.command == SCRIPT_MEDIA_COMMAND_PLAY);
+            CHECK(script_runtime_update_media_state(runtime, request.node_handle,
+                SCRIPT_MEDIA_STATE_ERROR, 0, 0));
+        }
+        /* Wrapper finalizers run as tasks after collection. */
+        (void)script_runtime_collect_and_trim(runtime);
+        CHECK(script_runtime_advance(runtime, 16, 16, &result));
+        if (script_runtime_node_handle_resolve(runtime, handle))
+            fprintf(stderr, "Player still pinned after state %d\n", (int)reports[i]);
+        CHECK(!script_runtime_node_handle_resolve(runtime, handle));
+    }
+    return 0;
+}
+
 static int test_media_play_cors_settings(Budget *budget)
 {
     static const struct {
@@ -1026,6 +1078,7 @@ static int test_media_play_cors_settings(Budget *budget)
                 &document, budget, 12u * MIB, 4000,
                 "https://example.test/watch", &result);
             CHECK(runtime != NULL && result.success);
+            script_runtime_notify_user_activation(runtime);
             CHECK(script_runtime_evaluate_diagnostic(
                       runtime,
                       "const m=document.querySelector('#media');m.play();"
@@ -1330,6 +1383,17 @@ int main(void)
         &document, &budget, 12u * MIB, 4000,
         "https://example.test/watch", &result);
     CHECK(runtime != NULL && result.success);
+    /* Zero-gesture autoplay must not trigger native media takeover. */
+    CHECK(script_runtime_evaluate_diagnostic(
+              runtime,
+              "const u=document.querySelector('#media');"
+              "u.src='https://media.example.test/movie.mp4';"
+              "u.play();globalThis.pocSummary=u.paused?'BLOCKED':'ALLOWED'",
+              "<media-dom-no-gesture>", &result)
+          && strcmp(result.summary, "BLOCKED") == 0);
+    ScriptMediaRequest unused_request;
+    CHECK(!script_runtime_consume_media_request(runtime, &unused_request));
+    script_runtime_notify_user_activation(runtime);
     static const char start[] =
         "const media=document.querySelector('#media'),events=[];"
         "for(const event of ['play','playing','pause','waiting',"
@@ -1340,7 +1404,9 @@ int main(void)
         "media.src='https://media.example.test/movie.mp4';"
         "media.setAttribute('title','Night radio \\u00e9');"
         "globalThis.mediaProbe=media;globalThis.mediaEvents=events;"
-        "media.play();globalThis.pocSummary=media.paused"
+        "globalThis.started=0;"
+        "media.play().then(()=>started++);media.play().then(()=>started++);"
+        "globalThis.pocSummary=media.paused"
         "?'MEDIA-DOM-FAILED':'MEDIA-DOM-QUEUED'";
     CHECK(script_runtime_evaluate_diagnostic(
               runtime, start, "<media-dom-start>", &result)
@@ -1366,7 +1432,7 @@ int main(void)
     CHECK(script_runtime_evaluate_diagnostic(
               runtime,
               "globalThis.pocSummary=!mediaProbe.paused"
-              "&&mediaEvents.filter(x=>x==='pause').length===0"
+              "&&started===0&&mediaEvents.filter(x=>x==='pause').length===0"
               "?'MEDIA-LOADING-OK':'MEDIA-LOADING-FAILED'",
               "<media-dom-loading-verify>", &result)
           && strcmp(result.summary, "MEDIA-LOADING-OK") == 0);
@@ -1378,7 +1444,7 @@ int main(void)
         2.75, 30.0));
     static const char verify[] =
         "globalThis.pocSummary=mediaProbe.readyState===2"
-        "&&mediaProbe.networkState===1&&!mediaProbe.paused"
+        "&&mediaProbe.networkState===1&&!mediaProbe.paused&&started===2"
         "&&mediaProbe.currentTime===2.75&&mediaProbe.duration===30"
         "&&!globalThis.mediaHijacked"
         "&&mediaEvents.includes('loadedmetadata')"
@@ -1437,6 +1503,8 @@ int main(void)
         &audio_document, &budget, 12u * MIB, 4000,
         "https://example.test/listen", &result);
     CHECK(audio_runtime != NULL && result.success);
+    CHECK(test_media_pause_retirement(audio_runtime) == 0);
+    script_runtime_notify_user_activation(audio_runtime);
     CHECK(script_runtime_evaluate_diagnostic(
               audio_runtime,
               "const a=document.querySelector('#audio');a.play();"
@@ -1461,6 +1529,147 @@ int main(void)
               "?'AUDIO-PLAYING-OK':'AUDIO-PLAYING-FAILED'",
               "<audio-dom-playing>", &result)
           && strcmp(result.summary, "AUDIO-PLAYING-OK") == 0);
+    /* A loop continues the same authorized resource, even when the original
+       gesture has expired. It cannot authorize a replacement source. */
+    CHECK(script_runtime_advance(audio_runtime, 30000, 8, &result));
+    CHECK(script_runtime_evaluate_diagnostic(audio_runtime,
+        "globalThis.finishes=0;a.loop=true;"
+        "a.addEventListener('ended',()=>finishes++);a.currentTime=29", "<loop>", &result));
+    CHECK(script_runtime_consume_media_request(audio_runtime, &request)
+          && request.command == SCRIPT_MEDIA_COMMAND_SEEK);
+    int64_t audio_handle = request.node_handle;
+    CHECK(script_runtime_update_media_state(audio_runtime, audio_handle,
+        SCRIPT_MEDIA_STATE_PLAYING, 29, 30));
+    CHECK(script_runtime_update_media_state(audio_runtime, audio_handle,
+        SCRIPT_MEDIA_STATE_ENDED, 30, 30));
+    CHECK(script_runtime_consume_media_request(audio_runtime, &request)
+          && request.command == SCRIPT_MEDIA_COMMAND_PLAY
+          && request.node_handle == audio_handle && request.audio_only
+          && strcmp(request.source, "https://example.test/episode.m4a") == 0);
+    CHECK(script_runtime_evaluate_diagnostic(audio_runtime,
+        "globalThis.pocSummary=!a.ended&&!a.paused&&a.currentTime===0"
+        "&&finishes===0?'REPEATING':'STOPPED'", "<repeat>", &result)
+        && !strcmp(result.summary, "REPEATING"));
+    CHECK(script_runtime_update_media_state(audio_runtime, audio_handle,
+        SCRIPT_MEDIA_STATE_PLAYING, 1, 30));
+    CHECK(script_runtime_evaluate_diagnostic(audio_runtime,
+        "a.src='/replacement.mp3'", "<replace>", &result));
+    CHECK(script_runtime_update_media_state(audio_runtime, audio_handle,
+        SCRIPT_MEDIA_STATE_ENDED, 30, 30));
+    CHECK(!script_runtime_consume_media_request(audio_runtime, &request));
+    script_runtime_notify_user_activation(audio_runtime);
+    CHECK(script_runtime_evaluate_diagnostic(audio_runtime,
+        "globalThis.errs=[];a.play().catch(e=>errs.push(e.name));a.pause();"
+        "a.play().catch(e=>errs.push(e.name));", "<cancel>", &result));
+    CHECK(script_runtime_consume_media_request(audio_runtime, &request));
+    CHECK(script_runtime_update_media_state(audio_runtime, audio_handle,
+        SCRIPT_MEDIA_STATE_ERROR, 0, 0));
+    CHECK(script_runtime_evaluate_diagnostic(audio_runtime,
+        "globalThis.pocSummary=errs.join(',')", "<reject>", &result)
+        && !strcmp(result.summary, "AbortError,NotSupportedError"));
+    CHECK(script_runtime_evaluate_diagnostic(audio_runtime,
+        "globalThis.resumes=[];a.loop=false;"
+        "a.addEventListener('playing',()=>resumes.push('playing'));"
+        "a.play().then(()=>resumes.push('started'))", "<restart>", &result));
+    CHECK(script_runtime_consume_media_request(audio_runtime, &request));
+    CHECK(script_runtime_update_media_state(audio_runtime, audio_handle,
+        SCRIPT_MEDIA_STATE_PLAYING, 0, 30));
+    CHECK(script_runtime_evaluate_diagnostic(audio_runtime,
+        "a.pause();a.play().then(()=>resumes.push('resumed'))", "<resume>", &result));
+    CHECK(script_runtime_consume_media_request(audio_runtime, &request));
+    CHECK(script_runtime_update_media_state(audio_runtime, audio_handle,
+        SCRIPT_MEDIA_STATE_PLAYING, 1, 30));
+    CHECK(script_runtime_evaluate_diagnostic(audio_runtime,
+        "globalThis.pocSummary=resumes.join(',')", "<resume-order>", &result)
+        && !strcmp(result.summary, "playing,started,playing,resumed"));
+    /* A reset in the same click must not replace the pause. Coalesce
+       repeated time assignments, not the preceding transport command. */
+    CHECK(script_runtime_evaluate_diagnostic(audio_runtime,
+        "a.pause();a.currentTime=1;a.currentTime=0", "<rewind>", &result));
+    CHECK(script_runtime_consume_media_request(audio_runtime, &request)
+          && request.command == SCRIPT_MEDIA_COMMAND_PAUSE);
+    CHECK(script_runtime_consume_media_request(audio_runtime, &request)
+          && request.command == SCRIPT_MEDIA_COMMAND_SEEK && request.value == 0);
+    CHECK(!script_runtime_has_pending_media_request(audio_runtime));
+    CHECK(script_runtime_evaluate_diagnostic(audio_runtime,
+        "a.play();a.currentTime=7", "<play-and-seek>", &result));
+    CHECK(script_runtime_consume_media_request(audio_runtime, &request)
+          && request.command == SCRIPT_MEDIA_COMMAND_PLAY && request.value == 0);
+    CHECK(script_runtime_consume_media_request(audio_runtime, &request)
+          && request.command == SCRIPT_MEDIA_COMMAND_SEEK && request.value == 7);
+    CHECK(!script_runtime_has_pending_media_request(audio_runtime));
+    CHECK(script_runtime_update_media_state(audio_runtime, audio_handle,
+        SCRIPT_MEDIA_STATE_PLAYING, 7, 30));
+    /* Replacing the native player must also retire its old DOM owner. */
+    script_runtime_notify_user_activation(audio_runtime);
+    CHECK(script_runtime_evaluate_diagnostic(audio_runtime,
+        "const b=new Audio('/second.mp3');b.play()", "<switch>", &result));
+    CHECK(script_runtime_consume_media_request(audio_runtime, &request)
+          && request.command == SCRIPT_MEDIA_COMMAND_PLAY);
+    CHECK(script_runtime_update_media_state(audio_runtime, request.node_handle,
+        SCRIPT_MEDIA_STATE_PLAYING, 1, 10));
+    CHECK(script_runtime_evaluate_diagnostic(audio_runtime,
+        "globalThis.pocSummary=a.paused?'paused':'stale';a.play()", "<switch-back>", &result));
+    bool restarted = !strcmp(result.summary, "paused")
+        && script_runtime_consume_media_request(audio_runtime, &request)
+        && request.command == SCRIPT_MEDIA_COMMAND_PLAY && request.node_handle == audio_handle;
+    /* An idle element's pause must not overwrite another element's play. */
+    CHECK(script_runtime_evaluate_diagnostic(audio_runtime,
+        "const c=new Audio('/third.mp3'),idle=new Audio('/idle.mp3');"
+        "c.play();idle.pause()", "<unrelated-pause>", &result));
+    bool kept_play = script_runtime_consume_media_request(audio_runtime, &request)
+        && request.command == SCRIPT_MEDIA_COMMAND_PLAY && strstr(request.source, "/third.mp3");
+    /* A listener can synchronously change the transport during a report. */
+    CHECK(script_runtime_evaluate_diagnostic(audio_runtime,
+        "const d=new Audio('/fourth.mp3');let played=0,reason='';"
+        "d.addEventListener('loadedmetadata',()=>d.pause());"
+        "d.addEventListener('playing',()=>played++);d.play().catch(e=>reason=e.name)",
+        "<pause-during-start>", &result));
+    CHECK(script_runtime_consume_media_request(audio_runtime, &request)
+          && request.command == SCRIPT_MEDIA_COMMAND_PLAY);
+    CHECK(script_runtime_update_media_state(audio_runtime, request.node_handle,
+        SCRIPT_MEDIA_STATE_PLAYING, 0, 10));
+    CHECK(script_runtime_evaluate_diagnostic(audio_runtime,
+        "globalThis.pocSummary=[d.paused,played,reason].join('/')", "<paused>", &result));
+    if (!restarted || !kept_play || strcmp(result.summary, "true/0/AbortError"))
+        fprintf(stderr, "media restart=%d kept play=%d callback=%s\n",
+                restarted, kept_play, result.summary);
+    CHECK(restarted && kept_play && !strcmp(result.summary, "true/0/AbortError"));
+    /* Tampering with global Promise and Array/Object prototypes must not
+       break play() promise creation or synchronous native settlement. */
+    CHECK(script_runtime_evaluate_diagnostic(audio_runtime,
+        "a.pause();"
+        "const RealPromise=Promise,thenFn=RealPromise.prototype.then;"
+        "RealPromise.resolve=()=>{throw Error('tampered-resolve')};"
+        "RealPromise.reject=()=>{throw Error('tampered-reject')};"
+        "globalThis.Promise=function(){throw Error('tampered-ctor')};"
+        "Array.prototype.push=()=>{throw Error('tampered-push')};"
+        "Array.prototype[Symbol.iterator]=()=>{throw Error('tampered-iter')};"
+        "Object.defineProperty(Object.prototype,'0',{configurable:true,"
+        "set(){throw Error('tampered-index0')},get(){return undefined}});"
+        "globalThis.hardenedLog='';"
+        "const p1=a.play(),p2=a.play();"
+        "thenFn.call(p1,()=>{hardenedLog+='ok1,'});"
+        "thenFn.call(p2,()=>{hardenedLog+='ok2,'});"
+        "globalThis.pocSummary='ARMED';", "<play-hardened>", &result)
+          && !strcmp(result.summary, "ARMED"));
+    CHECK(script_runtime_consume_media_request(audio_runtime, &request)
+          && request.command == SCRIPT_MEDIA_COMMAND_PLAY);
+    CHECK(script_runtime_update_media_state(audio_runtime, audio_handle,
+        SCRIPT_MEDIA_STATE_PLAYING, 2, 30));
+    CHECK(script_runtime_evaluate_diagnostic(audio_runtime,
+        "const p3=a.play();thenFn.call(p3,()=>{hardenedLog+='ok3,'});"
+        "a.pause();const p4=a.play();"
+        "thenFn.call(p4,null,e=>{hardenedLog+=e.name});"
+        "globalThis.pocSummary='ARMED2';", "<play-hardened-2>", &result)
+          && !strcmp(result.summary, "ARMED2"));
+    CHECK(script_runtime_consume_media_request(audio_runtime, &request)
+          && request.command == SCRIPT_MEDIA_COMMAND_PLAY);
+    CHECK(script_runtime_update_media_state(audio_runtime, audio_handle,
+        SCRIPT_MEDIA_STATE_ERROR, 0, 0));
+    CHECK(script_runtime_evaluate_diagnostic(audio_runtime,
+        "globalThis.pocSummary=hardenedLog;", "<play-hardened-verify>", &result)
+          && !strcmp(result.summary, "ok1,ok2,ok3,NotSupportedError"));
     script_runtime_destroy(audio_runtime);
     document_destroy(&audio_document);
     CHECK(test_media_play_cors_settings(&budget) == 0);

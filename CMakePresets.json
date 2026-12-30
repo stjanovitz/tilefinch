@@ -107,7 +107,6 @@
         "PSP_BROWSER_ENABLE_WEB_FONTS": "ON",
         "PSP_BROWSER_ENABLE_GIF": "ON",
         "PSP_BROWSER_TRANSPORT_SOURCE": "${sourceDir}/src/fetch.c",
-        "PSP_BROWSER_CURL_STUB": "OFF",
         "TILEFINCH_PSP_HTTP2": "ON",
         "TILEFINCH_UPDATE_ROOT_V1": "${sourceDir}/trust/root-v1.tfur"
       }
@@ -131,15 +130,6 @@
       }
     },
     {
-      "name": "psp-replay",
-      "displayName": "PSP hermetic replay cross-compile (export PSPDEV first)",
-      "inherits": "psp",
-      "binaryDir": "${sourceDir}/build-preset-psp-replay",
-      "cacheVariables": {
-        "PSP_BROWSER_CURL_STUB": "ON"
-      }
-    },
-    {
       "name": "release-lto",
       "displayName": "Tilefinch optimized host release with LTO",
       "inherits": "release",
@@ -155,8 +145,8 @@
       "binaryDir": "${sourceDir}/build-preset-sanitize",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
-        "CMAKE_C_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer",
-        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined",
+        "CMAKE_C_FLAGS": "-fsanitize=address,undefined -fsanitize=signed-integer-overflow,integer-divide-by-zero -fno-sanitize=function -fno-sanitize-recover=all -fno-omit-frame-pointer",
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined -fsanitize=signed-integer-overflow,integer-divide-by-zero -fno-sanitize=function -fno-sanitize-recover=all",
         "PSP_BROWSER_QUICKJS_OPT_FLAGS": "-O1",
         "PSP_BROWSER_BUILD_HOST_MEDIA_LAB": "ON",
         "PSP_BROWSER_ENABLE_HOST_MEDIA_AUDIO": "OFF"
@@ -232,12 +222,6 @@
     {
       "name": "psp",
       "configurePreset": "psp",
-      "targets": ["psp-browser-script"],
-      "jobs": 0
-    },
-    {
-      "name": "psp-replay",
-      "configurePreset": "psp-replay",
       "targets": ["psp-browser-script"],
       "jobs": 0
     },

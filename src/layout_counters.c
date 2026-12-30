@@ -313,6 +313,10 @@ static void counter_index_build(LayoutContext *context, lxb_dom_node_t *root)
 {
     Budget *budget = context->layout->budget;
     bool pseudos = style_pseudo_counts(context->sheet);
+    /* The style cache is keyed by node alone. A slotted element's style here
+       comes from its host, but in layout from its slot: below this depth the
+       two are kept apart. */
+    unsigned uncached_depth = UINT_MAX;
     ComputedStyle initial_root = layout_initial_root_style();
     ComputedStyle *styles = NULL;
     unsigned depth = 0, capacity = 0;
@@ -335,9 +339,16 @@ static void counter_index_build(LayoutContext *context, lxb_dom_node_t *root)
                 capacity += 16u;
             }
             ComputedStyle *style = &styles[depth];
-            layout_style_for_node_into(context, node,
-                                       depth == 0 ? &initial_root : style - 1,
-                                       style);
+            if (depth <= uncached_depth)
+                uncached_depth = depth != 0 && styles[depth - 1u].shadow_host
+                        && !document_node_is_shadow_carrier(node)
+                    ? depth : UINT_MAX;
+            if (uncached_depth == UINT_MAX)
+                layout_style_for_node_into(
+                    context, node, depth == 0 ? &initial_root : style - 1,
+                    style);
+            else
+                *style = style_for_node(context->sheet, node, style - 1);
             /* display:none creates no counters, nor does what is in it. */
             open = style->display != DISPLAY_NONE;
             if (open

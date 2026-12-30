@@ -102,6 +102,8 @@ using libtilefinch, contributors and maintainers. Tilefinch's documentation has 
 - [Secure in-app updates](SECURE_UPDATES.md): signed Stable/Beta records,
   the explicit unsigned Developer path, producer workflows, A/B installation,
   stable launcher, rollback, and remaining production-enablement gates.
+- [Rebuilding with replacement PSP libraries](PSP_RELINK.md): relinking a
+  release with a changed LGPL library.
 - [Release process](RELEASE_PROCESS.md): how a binary release is cut, what
   `scripts/cut-release.sh` automates, and the manual credentialed steps.
 - [Diagnostic switches](DIAGNOSTIC_SWITCHES.md): every `TILEFINCH_*`

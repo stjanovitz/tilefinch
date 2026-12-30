@@ -15,7 +15,8 @@ in page** means press Select, choose **Page tools**, then **Find in page**.
   [viewing pictures](#viewing-pictures), [typing](#typing),
   [finding text](#finding-text), [scrolling](#scrolling), and
   [reading while a page loads](#while-a-page-loads).
-- [Reading](#reading): [text size and page zoom](#text-size-and-page-zoom),
+- [Reading](#reading): [portrait reading](#portrait-reading),
+  [text size and page zoom](#text-size-and-page-zoom),
   [website fonts](#website-fonts), [Reader mode](#reader-mode), and
   [Reader mode vs Basic view](#reader-mode-vs-basic-view), [RSS / Atom](#rss--atom).
 - [Saving and downloads](#saving-and-downloads): articles, offline apps,
@@ -303,6 +304,23 @@ away once the screen shows text or a picture, when you press R or Circle,
 and when the page finishes loading or you go to another page.
 
 ## Reading
+
+### Portrait reading
+
+On a loaded page, press **Up + Triangle** together, then turn the PSP so
+the **D-pad is at the bottom**. The page reflows to 272 × 480 pixels and
+tries to keep the same text in view. This also works in Reader mode and
+Basic view. A fixed-width site may still look small.
+
+- **Up/Down** scroll. **L/R** move a page at a time.
+- **Left/Right** select the previous or next link or control. **Cross**
+  activates it. The analog stick follows the rotated screen.
+- Tap **Triangle** to return to landscape. Tap it again to show the bars.
+
+Directions here are as you hold the turned PSP. Menus, keyboards and system
+dialogs stay in landscape. The player has its own rotation control. If a
+page is still loading or the new layout won't fit in memory, the current
+view stays in place.
 
 ### Text size and page zoom
 

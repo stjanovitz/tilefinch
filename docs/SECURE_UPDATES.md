@@ -135,21 +135,24 @@ download it, and explicitly restart into it.
 The page begins with:
 
 ```text
-CURRENT       1.2.2 (46)
-CHECK FOR UPDATE
+Current version  1.2.2
+STABLE CHANNEL - SIGNED
+CHECK NOW
 ```
 
-The number in parentheses is the signed release sequence, a monotonic integer
-that release tooling assigns separately from the version (see
-[Signed metadata](#signed-metadata)). No request happens until
-`CHECK FOR UPDATE` is activated. A valid newer release changes the page to:
+No request happens until `CHECK NOW` is activated. A valid newer release
+changes the page to:
 
 ```text
-AVAILABLE     1.2.3 (47)
-DOWNLOAD      15.8 MB
-SIGNED NOTES  Safer, faster updates.
+Current version  1.2.2
+1.2.3 AVAILABLE  15.8 MB
+Safer, faster updates.
 DOWNLOAD UPDATE
 ```
+
+The page does not show the signed release sequence, a monotonic integer that
+release tooling assigns separately from the version (see [Signed
+metadata](#signed-metadata)).
 
 The PSP screen shows a bounded inert summary of the signed notes; the complete
 512-byte field remains available to release tooling. Download progress is
@@ -887,7 +890,7 @@ python3 tools/tilefinch_update_tool.py pack \
 python3 tools/tilefinch_update_tool.py manifest \
   --package tilefinch-psp.tfup --root-version 1 --sequence 47 \
   --expires 2000000000 --version 1.2.3 --tag v1.2.3 \
-  --asset tilefinch-psp.tfup --decoder-abi 3 --target stable \
+    --asset tilefinch-psp.tfup --decoder-abi 5 --target stable \
   --notes release-notes.txt \
   --output manifest.tfum-body
 python3 tools/tilefinch_update_tool.py envelope \

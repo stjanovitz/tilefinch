@@ -127,6 +127,7 @@ static void layout_reuse_drop_style(LayoutReuseCache *cache,
     if (entry->node != NULL) {
         layout_reuse_proof_note_drop(cache, entry);
         layout_reuse_release_payload(cache, entry->payload);
+        cache->style_unkept = true;
     }
     memset(entry, 0, sizeof(*entry));
 }
@@ -206,8 +207,13 @@ static void layout_reuse_clear_styles(LayoutReuseCache *cache)
     cache->style_payload_count = 0;
     cache->style_payload_free = 0;
     cache->style_payload_refused = false;
-    /* Held rows' payloads are gone with the rest. */
+    cache->style_unkept = true;
+    /* The rows' payloads are gone with the rest, and so is what an open
+       geometry proof or the covered layout could be checked against. */
     cache->proof_held_count = 0;
+    cache->proof_row_count = 0;
+    cache->proof_overflow = true;
+    cache->proof_coverage = 0;
 }
 
 static void layout_reuse_clear_entries(LayoutReuseCache *cache)
@@ -244,6 +250,7 @@ static void layout_reuse_clear_entries(LayoutReuseCache *cache)
     }
     cache->clock = 0;
     cache->style_build_clock = 0;
+    cache->style_unkept = false;
 }
 
 static void layout_reuse_clear_intrinsic_entries(LayoutReuseCache *cache)
@@ -271,6 +278,7 @@ static void layout_reuse_clear_sizing_entries(LayoutReuseCache *cache)
                sizeof(*cache->table_rows)
                    * LAYOUT_REUSE_TABLE_ROW_CAPACITY);
     }
+    cache->style_unkept = false;
 }
 
 bool layout_reuse_intrinsic_ensure(LayoutReuseCache *cache)
@@ -415,6 +423,16 @@ static void layout_reuse_discard_matches(LayoutReuseCache *cache)
     cache->matches = NULL;
 }
 
+/* Adjacent homes must not compete for the same short run of slots on
+   every document-order walk. An odd step from independent hash bits
+   visits distinct slots in each power-of-two table. */
+enum { STYLE_PROBES = 8 };
+static inline size_t style_slot(const LayoutReuseCache *cache, size_t hash,
+                                size_t probe)
+{
+    return (hash + probe * ((hash >> 16) | 1u)) & cache->style_mask;
+}
+
 /* The builds since the last fit evicted live entries: a walk of more
    styled elements than the table holds. Each document-order walk then
    evicts what the next one needs first (an LRU over a cycle longer than
@@ -464,11 +482,11 @@ static void layout_reuse_fit_styles(LayoutReuseCache *cache)
     cache->style_mask = grown - 1u;
     for (size_t i = 0; i < capacity; i++) {
         if (old[i].node == NULL) continue;
-        size_t home = layout_pointer_hash(old[i].node) & cache->style_mask;
+        size_t hash = layout_pointer_hash(old[i].node);
         bool moved = false;
-        for (size_t probe = 0; probe < 8; probe++) {
+        for (size_t probe = 0; probe < STYLE_PROBES; probe++) {
             LayoutReuseStyleEntry *slot =
-                &styles[(home + probe) & cache->style_mask];
+                &styles[style_slot(cache, hash, probe)];
             if (slot->node == NULL) {
                 *slot = old[i];
                 moved = true;
@@ -976,17 +994,26 @@ uint64_t layout_reuse_cache_epoch(const LayoutReuseCache *cache)
     return cache == NULL ? 0 : cache->epoch;
 }
 
+static LayoutReuseStyleEntry *layout_reuse_entry_for(
+    const LayoutReuseCache *cache, const lxb_dom_node_t *node)
+{
+    size_t hash = layout_pointer_hash(node);
+    for (size_t probe = 0; probe < STYLE_PROBES; probe++) {
+        LayoutReuseStyleEntry *entry = &cache->styles[style_slot(cache, hash, probe)];
+        if (entry->node == node) return entry;
+    }
+    return NULL;
+}
+
 /* One element's own cached styles and lists; its descendants re-key off
    its style if that changes. */
 static void layout_reuse_drop_element(LayoutReuseCache *cache,
                                       const lxb_dom_node_t *node,
                                       bool include_matches)
 {
-    size_t home = layout_pointer_hash((lxb_dom_node_t *) node)
-                  & cache->style_mask;
-    for (size_t probe = 0; probe < 8; probe++) {
-        LayoutReuseStyleEntry *entry = &cache->styles[
-            (home + probe) & cache->style_mask];
+    size_t hash = layout_pointer_hash(node);
+    for (size_t probe = 0; probe < STYLE_PROBES; probe++) {
+        LayoutReuseStyleEntry *entry = &cache->styles[style_slot(cache, hash, probe)];
         if (entry->node == node) layout_reuse_drop_style(cache, entry);
     }
     if (include_matches) style_retained_matches_forget_node(cache->matches, node);
@@ -1433,14 +1460,7 @@ void layout_reuse_cache_invalidate_node_scoped(
 static void layout_reuse_has_drop(void *opaque, lxb_dom_node_t *node)
 {
     LayoutReuseCache *cache = opaque;
-    style_retained_matches_forget_node(cache->matches, node);
-    size_t home = layout_pointer_hash(node)
-                  & cache->style_mask;
-    for (size_t probe = 0; probe < 8; probe++) {
-        LayoutReuseStyleEntry *entry = &cache->styles[
-            (home + probe) & cache->style_mask];
-        if (entry->node == node) layout_reuse_drop_style(cache, entry);
-    }
+    layout_reuse_drop_element(cache, node, true);
     layout_reuse_cache_invalidate_measurements(cache, node);
     cache->stats.has_dropped++;
 }
@@ -1523,6 +1543,37 @@ static bool layout_reuse_has_reaches_reader(LayoutReuseCache *cache,
     return false;
 }
 
+#define LAYOUT_REUSE_UNKEPT_WALK 8192u
+
+/* Whether an element whose style the table did not keep may still have a
+   kept size that a mark which dropped nothing makes stale: any selected
+   element of the document, or any reader of a marked custom property. */
+static bool layout_reuse_has_unkept_selected(LayoutReuseCache *cache,
+                                             LayoutHasSelectMemo *memo)
+{
+    if (!cache->style_unkept) return false;
+    if (cache->has_pending.custom_names != 0) return true;
+    lxb_dom_node_t *root = NULL;
+    for (size_t i = 0; root == NULL && i <= cache->style_mask; i++)
+        if (cache->styles[i].node != NULL)
+            root = lxb_dom_interface_node(
+                cache->styles[i].node->owner_document);
+    if (root == NULL) return true;
+    lxb_dom_node_t *at = root;
+    for (size_t walked = 0; walked < LAYOUT_REUSE_UNKEPT_WALK; walked++) {
+        if (at->type == LXB_DOM_NODE_TYPE_ELEMENT
+            && layout_reuse_has_selects_memo(cache, memo, at)) return true;
+        if (at->first_child != NULL) {
+            at = at->first_child;
+            continue;
+        }
+        while (at != root && at->next == NULL) at = at->parent;
+        if (at == root) return false;
+        at = at->next;
+    }
+    return true;
+}
+
 /* The keyed half of the journal's :has() changes: one pass over each
    table, however many records marked it. */
 static void layout_reuse_has_flush(LayoutReuseCache *cache)
@@ -1562,7 +1613,9 @@ static void layout_reuse_has_flush(LayoutReuseCache *cache)
         dropped += style_retained_matches_drop_selected(
             cache->matches, layout_reuse_has_selects, cache);
     }
-    if (dropped != 0) {
+    if (dropped != 0 || pending->styles_all
+        || pending->unplaced_rule_count != 0
+        || layout_reuse_has_unkept_selected(cache, &memo)) {
         layout_reuse_counters_moved(cache);
         bool anywhere_set = false;
         for (size_t w = 0; w < sizeof(pending->anywhere) / sizeof(pending->anywhere[0]);
@@ -2376,14 +2429,7 @@ void layout_reuse_cache_invalidate_inline_style(
     } else if (scoped) {
         /* The whole attribute: the names it declared when last resolved
            and the names it declares now. */
-        const LayoutReuseStyleEntry *previous = NULL;
-        size_t home = layout_pointer_hash(node)
-                      & cache->style_mask;
-        for (size_t probe = 0; probe < 8 && previous == NULL; probe++) {
-            const LayoutReuseStyleEntry *entry = &cache->styles[
-                (home + probe) & cache->style_mask];
-            if (entry->node == node) previous = entry;
-        }
+        const LayoutReuseStyleEntry *previous = layout_reuse_entry_for(cache, node);
         size_t length = 0;
         const char *text = document_attribute(node, "style", &length);
         if (previous == NULL) scoped = false;
@@ -3309,14 +3355,12 @@ static bool layout_reuse_style_get_hashed(LayoutReuseCache *cache,
                                           ComputedStyle *style)
 {
     if (cache == NULL || node == NULL || style == NULL) return false;
-    size_t home = layout_pointer_hash(node)
-                  & cache->style_mask;
+    size_t hash = layout_pointer_hash(node);
 #ifndef TILEFINCH_NO_TRACE
     bool parent_miss = false;
 #endif
-    for (size_t probe = 0; probe < 8; probe++) {
-        LayoutReuseStyleEntry *entry = &cache->styles[
-            (home + probe) & cache->style_mask];
+    for (size_t probe = 0; probe < STYLE_PROBES; probe++) {
+        LayoutReuseStyleEntry *entry = &cache->styles[style_slot(cache, hash, probe)];
         if (entry->node == node && entry->parent_hash == parent_hash) {
             if ((entry->dependent & LAYOUT_REUSE_CONTAINER_DEPENDENT) != 0
                 && style_container_log_active(cache->sheet)) break;
@@ -3347,12 +3391,11 @@ static void layout_reuse_style_put_hashed(LayoutReuseCache *cache,
     /* An open geometry proof keeps the entries as the proof found them. */
     if (cache == NULL || node == NULL || style == NULL || cache->proof_active)
         return;
-    size_t home = layout_pointer_hash(node)
-                  & cache->style_mask;
-    size_t replacement = home;
+    size_t hash = layout_pointer_hash(node);
+    size_t replacement = hash & cache->style_mask;
     uint64_t oldest = UINT64_MAX;
-    for (size_t probe = 0; probe < 8; probe++) {
-        size_t slot = (home + probe) & cache->style_mask;
+    for (size_t probe = 0; probe < STYLE_PROBES; probe++) {
+        size_t slot = style_slot(cache, hash, probe);
         LayoutReuseStyleEntry *entry = &cache->styles[slot];
         if (entry->node == NULL || entry->node == node) {
             replacement = slot;
@@ -3367,6 +3410,7 @@ static void layout_reuse_style_put_hashed(LayoutReuseCache *cache,
     /* Whether the build under way (or the last one) resolved it. */
     bool used = old->stamp > cache->style_build_clock;
     if (old->node != NULL && old->node != node) {
+        cache->style_unkept = true;
         if (cache->font_publication_active) {
             cache->proof_build_lost = true;
             cache->proof_coverage = 0;
@@ -3423,6 +3467,7 @@ static void layout_reuse_style_put_hashed(LayoutReuseCache *cache,
         cache->proof_quiet = false;
     }
     if (!shared) {
+        cache->style_unkept = true;
         cache->proof_build_lost = true;
         cache->proof_coverage = 0;
         return;
@@ -3502,19 +3547,6 @@ static void layout_resolve_canonical_style(
             result->outline_alpha = normal.outline_alpha;
         }
     }
-}
-
-static LayoutReuseStyleEntry *layout_reuse_entry_for(
-    const LayoutReuseCache *cache, const lxb_dom_node_t *node)
-{
-    size_t home = layout_pointer_hash((lxb_dom_node_t *) node)
-                  & cache->style_mask;
-    for (size_t probe = 0; probe < 8; probe++) {
-        const LayoutReuseStyleEntry *entry = &cache->styles[
-            (home + probe) & cache->style_mask];
-        if (entry->node == node) return (LayoutReuseStyleEntry *) entry;
-    }
-    return NULL;
 }
 
 /* Whether a ::before/::after generates anything does not depend on the
@@ -3866,10 +3898,10 @@ static LayoutReuseProofOutcome layout_reuse_proof_row(
 static bool layout_reuse_proof_restore(LayoutReuseCache *cache,
                                        const LayoutReuseStyleEntry *row)
 {
-    size_t home = layout_pointer_hash(row->node) & cache->style_mask;
-    for (size_t probe = 0; probe < 8; probe++) {
+    size_t hash = layout_pointer_hash(row->node);
+    for (size_t probe = 0; probe < STYLE_PROBES; probe++) {
         LayoutReuseStyleEntry *slot =
-            &cache->styles[(home + probe) & cache->style_mask];
+            &cache->styles[style_slot(cache, hash, probe)];
         if (slot->node != NULL) continue;
         *slot = *row;
         size_t length = 0;

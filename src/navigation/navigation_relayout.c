@@ -5,11 +5,26 @@
 
 #include "navigation/navigation_internal.h"
 #include "navigation/navigation_probes.h"
+#include "style_mutation.h"
 
 static NavigationUserCssTransaction *navigation_apply_presentation_css_begin(
     NavigationSession *session, const char *css, size_t length,
     bool allow_author_fallback, const ViewportContext *viewport,
     unsigned zoom_percent, NavigationPresentationMode mode);
+
+/* Re-sample the retained CSS against the current DOM. A refused replacement
+   must leave the published layout and its applied sources intact. */
+static bool navigation_resample_author_styles(NavigationSession *session)
+{
+    NavigationUserCssTransaction *transaction =
+        navigation_apply_presentation_css_begin(
+            session, session->user_css, session->user_css_length,
+            false, NULL, session->page_zoom_percent,
+            NAVIGATION_PRESENTATION_AUTHOR);
+    if (transaction == NULL) return false;
+    navigation_apply_user_css_commit(session, transaction);
+    return true;
+}
 
 /* Relayout: image refresh after mutations, provisional layout and layout
    completion, hidden-content classification, navigation_relayout and its
@@ -1286,14 +1301,26 @@ void navigation_queue_discovered_visuals(NavigationSession *session)
             size_t at = 0;
             for (size_t i = 0; i < layout->visual_priority_count; i++) {
                 if (layout->visual_priority_targets[i].kind
-                    == IMAGE_PRIORITY_KIND_DOCUMENT)
-                    targets[at++] = layout->visual_priority_targets[i];
+                    != IMAGE_PRIORITY_KIND_DOCUMENT) continue;
+                ImagePriorityTarget target = layout->visual_priority_targets[i];
+                if (page->runtime != NULL) {
+                    target.weak_handle = script_runtime_node_weak_handle(
+                        page->runtime, target.node);
+                    if (target.weak_handle == 0) continue;
+                }
+                targets[at++] = target;
             }
-            page->deferred_image_targets = targets;
-            page->deferred_image_count = documents;
-            page->deferred_image_cursor = 0;
-            page->deferred_image_rank_valid = false;
-            page->image_continuation_pending = true;
+            if (at == 0) {
+                budget_free(session->budget, targets);
+            } else {
+                page->deferred_image_targets = targets;
+                page->deferred_image_count = at;
+                page->deferred_image_cursor = 0;
+                page->deferred_image_sheet_generation =
+                    page->stylesheet.build_generation;
+                page->deferred_image_rank_valid = false;
+                page->image_continuation_pending = true;
+            }
         }
     }
     if (visuals != 0 && page->visual_batch_targets == NULL) {
@@ -1308,6 +1335,8 @@ void navigation_queue_discovered_visuals(NavigationSession *session)
             }
             page->visual_batch_targets = targets;
             page->visual_batch_count = visuals;
+            page->visual_batch_sheet_generation =
+                page->stylesheet.build_generation;
         }
     }
 }
@@ -1954,6 +1983,13 @@ NavigationHiddenRefusal navigation_hidden_record_refusal(
     const Stylesheet *sheet = &session->page.stylesheet;
     uint32_t serial = mutations->has_serial_mixed ? 0 : mutations->has_serial;
     lxb_dom_node_t *node = record->node;
+    /* A hidden control still counts in its form and its radio group. */
+    if ((record->kind == SCRIPT_MUTATION_CHILD_LIST
+            || record->kind == SCRIPT_MUTATION_TEXT
+            || record->kind == SCRIPT_MUTATION_INNER_HTML)
+        && record->touches_controls
+        && layout_reuse_reads_controls(session->page.layout_reuse))
+        return NAVIGATION_HIDDEN_REFUSED("controls");
     switch (record->kind) {
     case SCRIPT_MUTATION_HEAD_SCRIPT:
         /* A relational record is checked for its own node. */
@@ -2220,7 +2256,12 @@ bool navigation_relayout(NavigationSession *session)
     unsigned ledger = work_ledger_enter(WORK_LEDGER_LAYOUT);
     /* A jump's target moves with this change as with any other: it is no
        provisional difference for the completion to correct. */
-    if (session != NULL) session->page.layout_jump_node = NULL;
+    if (session != NULL) {
+        session->page.layout_jump_node = NULL;
+        /* Only a build sets this; a relayout that fails before its own
+           must not answer for an earlier one. */
+        session->layout_build_cancelled = false;
+    }
 #ifndef TILEFINCH_NO_TRACE
     /* One line per relayout (TILEFINCH_TRACE_RELAYOUT_CENSUS): which path
        it took, how long, and how many element styles its build resolved. */
@@ -2731,18 +2772,7 @@ static TILEFINCH_OUT_OF_LINE bool navigation_relayout_incremental(
             resample |= stylesheet_document_resources_note_dynamic_tokens(
                 &session->page.stylesheet_resources, record->node, subtree);
         }
-        if (resample) {
-            /* Use the existing presentation transaction: retained CSS
-               is re-sampled against the hydrated DOM, while refusal
-               leaves this already-published layout and sheet intact. */
-            NavigationUserCssTransaction *transaction =
-                navigation_apply_presentation_css_begin(
-                    session, session->user_css, session->user_css_length,
-                    false, NULL, session->page_zoom_percent,
-                    NAVIGATION_PRESENTATION_AUTHOR);
-            if (transaction != NULL)
-                navigation_apply_user_css_commit(session, transaction);
-        }
+        if (resample) (void) navigation_resample_author_styles(session);
     }
     return true;
 }
@@ -2845,6 +2875,7 @@ static TILEFINCH_OUT_OF_LINE bool navigation_relayout_full(
                 session->page.stylesheet.web_fonts);
         session->page.stylesheet.web_fonts = NULL;
     }
+    navigation_clear_visual_batch_targets(session->budget, &session->page);
     stylesheet_destroy(&session->page.stylesheet);
     FULL_RELAYOUT_STEP();
     if (!navigation_build_stylesheet(session)) {
@@ -3766,6 +3797,12 @@ static bool navigation_relayout_retaining_incumbent(
 
 bool navigation_relayout_static_fallback(NavigationSession *session)
 {
+    /* The retired realm freed the space that constrained the first pass.
+       Retry only when that pass actually omitted rules for lack of room. */
+    if (session && session->page.script_memory_limited
+        && !session->page.basic_presentation
+        && session->page.stylesheet_resources.dropped_large_source_by_ceiling
+        && navigation_resample_author_styles(session)) return true;
     return navigation_relayout_retaining_incumbent(session, NULL, NULL);
 }
 
@@ -4012,6 +4049,8 @@ static NavigationUserCssTransaction *navigation_apply_presentation_css_begin(
             if (okay) session->performance.stylesheet_pressure_fallbacks++;
         }
     }
+    if (okay && !basic && session->page.stylesheet.static_custom_element_fallback)
+        stylesheet_enable_static_custom_element_fallback(&next.stylesheet);
     if (okay && length != 0)
         okay = stylesheet_add_user_css(&next.stylesheet, next.user_css, length);
     if (okay && session->web_fonts_enabled
@@ -4143,19 +4182,18 @@ static NavigationUserCssTransaction *navigation_apply_zoomed_presentation_begin(
         mode);
 }
 
-#ifdef TILEFINCH_HOST_VIEWS
 NavigationUserCssTransaction *navigation_resize_begin(
     NavigationSession *session, int width, int height)
 {
     ViewportContext next;
-    if (!session->page.loaded || session->page.basic_presentation ||
+    if (!session->page.loaded ||
         !navigation_resolve_page_viewport(session, &session->page.document,
             width, height, navigation_page_zoom(session), &next)) return NULL;
     return navigation_apply_presentation_css_begin(session, session->user_css,
         session->user_css_length, false, &next, navigation_page_zoom(session),
-        NAVIGATION_PRESENTATION_AUTHOR);
+        session->page.basic_presentation ? NAVIGATION_PRESENTATION_BASIC
+                                         : NAVIGATION_PRESENTATION_AUTHOR);
 }
-#endif
 
 NavigationUserCssTransaction *navigation_apply_presentation_begin(
     NavigationSession *session, const char *css, size_t length,
@@ -4242,6 +4280,10 @@ void navigation_commit_presentation(NavigationSession *session,
         session->page.compiled_stylesheet_cacheable = false;
         session->page.compiled_stylesheet_head_valid = false;
     }
+    if (session->page.visual_batch_targets != NULL) {
+        navigation_clear_visual_batch_targets(session->budget, &session->page);
+        navigation_look_again(&session->page);
+    }
     presentation_destroy(session->budget, &transaction->previous);
     presentation_finish(session, transaction);
 }
@@ -4252,6 +4294,10 @@ bool navigation_apply_user_css_rollback(
     if (session == NULL || transaction == NULL || !session->presentation_pending
         || transaction->session != session) return false;
     layout_destroy(&session->page.layout);
+    if (session->page.visual_batch_targets != NULL) {
+        navigation_clear_visual_batch_targets(session->budget, &session->page);
+        navigation_look_again(&session->page);
+    }
     stylesheet_destroy(&session->page.stylesheet);
     if (!transaction->retains_author_resources)
         stylesheet_document_resources_destroy(&session->page.stylesheet_resources);

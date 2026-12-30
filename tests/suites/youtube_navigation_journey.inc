@@ -1488,6 +1488,8 @@ static int test_youtube_filters_and_chapters(void)
         CHECK(browser_engine_scroll_by(engine,
             results_scroll_y - navigation_current(nav)->scroll_y));
     CHECK(browser_engine_commit_html(engine, watch_url, chapters.html, chapters.html_length, true));
+    /* Simulate trusted static provider commit (production uses navigation_commit_static_html). */
+    nav->page.network_document = false;
     root = lxb_dom_interface_node(nav->page.document.html);
     panel = test_reader_find_id(root, "yt-chapters");
     CHECK(panel && browser_engine_focus_node(engine, panel->first_child)

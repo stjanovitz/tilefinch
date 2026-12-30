@@ -154,8 +154,8 @@ static int test_linear_gradient_parse(Budget *budget)
           && down_gradient->stops[1].argb == 0xffff7d4du);
 
     CHECK(GRADIENT_OF("right")->angle == 90);
-    /* Corners are approximated at the 45-degree diagonals. */
-    CHECK(GRADIENT_OF("corner")->angle == 45);
+    /* Only a keyword takes its direction from the final tile size. */
+    CHECK(GRADIENT_OF("corner")->angle == (45 | STYLE_GRADIENT_CORNER));
     CHECK(GRADIENT_OF("angled")->angle == 45);
     CHECK(GRADIENT_OF("wrapped")->angle == 70);
 
@@ -1223,8 +1223,46 @@ static int test_nested_selector_bounded_batching(Budget *budget)
     return 0;
 }
 
+static int test_corner_gradient_raster(Budget *budget)
+{
+    enum { WIDTH = 64, HEIGHT = 16 };
+    static const char page[] =
+        "<!doctype html><style>html,body{margin:0;padding:0}"
+        "div{width:64px;height:8px}"
+        "#keyword{background:linear-gradient(to top right,#000,#fff)}"
+        "#angle{background:linear-gradient(45deg,#000,#fff)}"
+        "</style><body><div id=keyword></div><div id=angle></div></body>";
+    PocDocument document = {0};
+    Stylesheet sheet = {0};
+    LayoutDocument layout = {0};
+    TileCache cache = {0};
+    uint16_t *frame = budget_malloc(budget, WIDTH * HEIGHT * sizeof(*frame));
+    CHECK(frame && document_parse(&document, budget, page, strlen(page), 10)
+          && stylesheet_build(&sheet, budget, &document, WIDTH)
+          && layout_build(&layout, budget, &document, &sheet, NULL, NULL, WIDTH)
+          && tile_cache_init(&cache, budget, &layout, 4)
+          && tile_cache_set_frame(&cache, frame, WIDTH * HEIGHT)
+          && tile_cache_render_frame(&cache, 0, WIDTH, HEIGHT, NULL));
+    /* Top left and bottom right project near the midpoint for the
+       keyword, but are far apart on an explicit diagonal. */
+    int top_left = frame[0] & 31;
+    int bottom_right = frame[8 * WIDTH - 1] & 31;
+    CHECK(top_left >= 12 && top_left <= 18 &&
+          bottom_right >= 12 && bottom_right <= 18);
+    CHECK((frame[8 * WIDTH] & 31) < 6 &&
+          (frame[16 * WIDTH - 1] & 31) > 25);
+    tile_cache_destroy(&cache);
+    budget_free(budget, frame);
+    layout_destroy(&layout);
+    stylesheet_destroy(&sheet);
+    document_destroy(&document);
+    CHECK(budget->current == 0);
+    return 0;
+}
+
 static int test_linear_gradient_raster(Budget *budget)
 {
+    CHECK(test_corner_gradient_raster(budget) == 0);
     enum { FRAME_WIDTH = 64, FRAME_HEIGHT = 32 };
     static const char page[] =
         "<!doctype html><style>html,body{margin:0;padding:0;background:#fff}"

@@ -40,9 +40,6 @@ with a JavaScript engine built from a profile of the current engine
 Optional update-channel overrides (defaults come from CMakeLists.txt):
   --update-owner NAME  GitHub owner the device fetches releases from
   --update-repo NAME   GitHub repository the device fetches releases from
-
-  --resume             record and reuse recent matching host test groups
-                       (does not resume packaging, PSP builds or fidelity)
 EOF
     exit 2
 }
@@ -71,13 +68,8 @@ update_owner=
 update_repo=
 pgo_dir=
 pgo_choice=
-resume=no
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --resume)
-            resume=yes
-            shift
-            ;;
         --update-root)
             [ "$#" -ge 2 ] || usage
             update_root=$2
@@ -213,12 +205,7 @@ stage preflight python3 "$root/tools/psp_relink.py" --version "$version" \
 step "Host release gate: configure, build, and test build-preset-release"
 (cd "$root" && stage host-config cmake --preset release)
 (cd "$root" && stage host-build cmake --build --preset release -j "$jobs")
-if [ "$resume" = yes ]; then
-    (cd "$root" && stage host-tests python3 -B scripts/release_host.py \
-        --commit "$commit" --jobs "$jobs")
-else
-    stage host-tests ctest --test-dir "$root/build-preset-release" -j "$jobs" --output-on-failure
-fi
+stage host-tests ctest --test-dir "$root/build-preset-release" -j "$jobs" --output-on-failure
 printf '%s\n' "Host suite passed. Note: the localhost redirect test reports \
 Skipped in sandboxes that forbid loopback sockets; a release cut must run \
 in an ordinary host environment where it actually runs."

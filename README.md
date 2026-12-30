@@ -106,6 +106,7 @@ required to start browsing.
 | Circle | Back, or cancel the current load |
 | Square | Reload (starts voice input on a text field when Experimental Voice is on) |
 | Triangle | Show or hide the browser chrome |
+| Up + Triangle | [Read in portrait](docs/USER_GUIDE.md#portrait-reading) with the D-pad at the bottom; tap Triangle to return |
 | Start | Address and search bar |
 | Select | Menu: Home, Tabs, Page tools, Library, Settings, Help & diagnostics, Exit to XMB |
 | Start + Select (hold together) | Give the controls to the page's JavaScript; hold again to take them back |

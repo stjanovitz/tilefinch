@@ -30,6 +30,28 @@ static JSValue reserve_test_socket(JSContext *context, JSValueConst receiver,
     return JS_NewInt32(context, 0);
 }
 
+static ScriptRuntime *socket_runtime;
+/* A 48 KiB message arrives while the heap has room for a small part of it. */
+static JSValue refuse_test_socket_message(JSContext *context,
+                                          JSValueConst receiver,
+                                          int argc, JSValueConst *argv)
+{
+    (void) receiver; (void) argc; (void) argv;
+    DomBridge *bridge = JS_GetContextOpaque(context);
+    FetchWebSocketEvent event = {
+        .kind = FETCH_WEBSOCKET_EVENT_MESSAGE_BINARY, .length = 48u * 1024u
+    };
+    if (!bridge->websockets[0].active) return JS_FALSE;
+    memset(bridge->websocket_event_scratch, 'x', event.length);
+    JSMemoryUsage usage;
+    JS_ComputeMemoryUsage(JS_GetRuntime(context), &usage);
+    JS_SetMemoryLimit(JS_GetRuntime(context),
+                      (size_t) usage.malloc_size + 24u * 1024u);
+    bool delivered = js_rt_websocket_deliver_event(socket_runtime, 0, &event);
+    JS_SetMemoryLimit(JS_GetRuntime(context), 8u * 1024u * 1024u);
+    return JS_NewBool(context, !delivered);
+}
+
 static unsigned native_event_calls;
 static JSValue observe_native_event(JSContext *context, JSValueConst receiver,
                                    int argc, JSValueConst *argv)
@@ -71,6 +93,7 @@ typedef enum {
     NETWORK_PRIMITIVES,
     NETWORK_FRAGMENTED_SOURCE,
     NETWORK_NATIVE_WEBSOCKET,
+    NETWORK_REFUSED_MESSAGE,
     NETWORK_REFUSED_STRING,
     NETWORK_REFUSED_BUFFER,
     NETWORK_NATIVE_MULTIPLAYER
@@ -118,14 +141,21 @@ static int run_case_impl(const char *name, const char *source, NetworkCase netwo
         "for(const key of ['__tilefinchEventSourceStart','__tilefinchEventSourceClose'])"
         "if(!Object.getOwnPropertyDescriptor(globalThis,key).writable)"
         "throw Error('network test seam was not enabled')", "<async-network-seam>", &result);
-    if (ran && network_seam == NETWORK_NATIVE_WEBSOCKET) {
+    if (ran && (network_seam == NETWORK_NATIVE_WEBSOCKET
+                || network_seam == NETWORK_REFUSED_MESSAGE)) {
         JSValue global = JS_GetGlobalObject(runtime->context);
         ran = JS_SetPropertyStr(runtime->context, global, "__testSocketReserve",
-            JS_NewCFunction(runtime->context, reserve_test_socket, "__testSocketReserve", 1)) >= 0;
+            JS_NewCFunction(runtime->context, reserve_test_socket, "__testSocketReserve", 1)) >= 0
+            && JS_SetPropertyStr(runtime->context, global, "__testSocketRefuse",
+            JS_NewCFunction(runtime->context, refuse_test_socket_message,
+                            "__testSocketRefuse", 0)) >= 0;
+        socket_runtime = runtime;
         JS_FreeValue(runtime->context, global);
     }
-    if (ran && network_seam == NETWORK_NATIVE_MULTIPLAYER)
+    if (ran && network_seam == NETWORK_NATIVE_MULTIPLAYER) {
+        script_runtime_allow_multiplayer(runtime);
         script_runtime_notify_user_activation(runtime);
+    }
     uint64_t before[JS_WORK_COUNT], after[JS_WORK_COUNT];
     if (ran && network_seam == NETWORK_FRAGMENTED_SOURCE)
         JS_GetWorkCounters(runtime->runtime, before);
@@ -609,6 +639,32 @@ static const char websocket_closing_messages[] =
     "socket.onopen=()=>socket.close();socket.onmessage=()=>messages++;"
     "socket.onclose=()=>{pocSummary=messages===0?'OK':'SOCKET-LATE-MESSAGE'};";
 
+/* The peer closed and its event has not arrived: a send in between is
+   refused by the transport, and the close still reports as the peer's. */
+static const char websocket_send_during_close[] =
+    "pocSummary='SOCKET-SEND-CLOSE-PENDING';let sends=0,errors=0;"
+    "__tilefinchWebSocketStart=()=>{queueMicrotask(()=>__tilefinchDeliverWebSocket("
+    "1,'open',undefined,'',0,false));return 1};"
+    "__tilefinchWebSocketSend=()=>{sends++;queueMicrotask(()=>__tilefinchDeliverWebSocket("
+    "1,'close',undefined,'bye',1000,true));return false};"
+    "const socket=new WebSocket('wss://lifecycle.test/feed');"
+    "socket.onopen=()=>socket.send('late');socket.onerror=()=>errors++;"
+    "socket.onclose=e=>{pocSummary=sends>0&&errors===0&&e.code===1000&&e.wasClean&&"
+    "e.reason==='bye'&&socket.bufferedAmount===0?'OK':"
+    "'SOCKET-SEND-CLOSE-BAD '+[sends,errors,e.code,e.wasClean]};";
+
+/* A message the heap cannot hold ends the socket, and the page is told. */
+static const char websocket_refused_message[] =
+    "pocSummary='SOCKET-REFUSED-PENDING';let errors=0,refused=false;"
+    "__tilefinchWebSocketStart=()=>__testSocketReserve(1);"
+    "const socket=new WebSocket('wss://lifecycle.test/feed');"
+    "socket.onerror=()=>errors++;"
+    "socket.onclose=e=>{pocSummary=errors===1&&e.code===1006&&!e.wasClean&&"
+    "socket.readyState===3?'OK':'SOCKET-REFUSED-BAD '+[errors,e.code,e.wasClean]};"
+    "queueMicrotask(()=>{__tilefinchDeliverWebSocket(1,'open',undefined,'',0,false);"
+    "refused=__testSocketRefuse();"
+    "if(!refused)pocSummary='the message was not refused'});";
+
 static const char websocket_close_conversion[] =
     "pocSummary='SOCKET-CONVERSION-PENDING';let conversions=0,valid=false;"
     "__tilefinchWebSocketStart=()=>{queueMicrotask(()=>__tilefinchDeliverWebSocket("
@@ -779,6 +835,7 @@ int main(int argc, char **argv)
         {"event-source-deferred-close", event_source_deferred_close},
         {"websocket-error-close", websocket_error_close},
         {"websocket-closing-messages", websocket_closing_messages},
+        {"websocket-send-during-close", websocket_send_during_close},
         {"websocket-close-conversion", websocket_close_conversion},
         {"websocket-failure-admission", websocket_failure_admission},
         {"websocket-failure-order", websocket_failure_order},
@@ -798,6 +855,10 @@ int main(int argc, char **argv)
     if (argc == 1 || (argc == 2 && !strcmp(argv[1], "websocket-native-retirement"))) {
         selected = true;
         failures += run_case_impl("websocket-native-retirement", websocket_native_retirement, NETWORK_NATIVE_WEBSOCKET);
+    }
+    if (argc == 1 || (argc == 2 && !strcmp(argv[1], "websocket-refused-message"))) {
+        selected = true;
+        failures += run_case_impl("websocket-refused-message", websocket_refused_message, NETWORK_REFUSED_MESSAGE);
     }
     if (argc == 1 || (argc == 2 && !strcmp(argv[1], "network-event-argument-refusal"))) {
         selected = true;

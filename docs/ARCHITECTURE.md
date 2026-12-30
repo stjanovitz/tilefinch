@@ -813,12 +813,16 @@ translator, publication paths, and probes.
 ### Game audio
 
 Game audio is another lazy, bounded module, not a second media player. One
-`AudioContext` decodes a few PCM WAV buffers into a fixed native pool and
-mixes a few voices, including generated oscillators, on a PSP audio worker.
-Parameter changes publish packed atomic coefficients that the worker samples
-once per mixer block, start and stop times use a wrapping 32-bit
-output-frame clock, and no synthesis path allocates or does floating-point
-work on the audio thread.
+`AudioContext` keeps a few buffers, decoded from PCM WAV or filled by the
+page, in a fixed native pool and mixes a few voices, including generated
+oscillators and a microphone stream, on a PSP audio worker. A simple voice
+mixes in integers from packed atomic coefficients that the worker samples
+once per mixer block. A voice with parameter automation, a float buffer or a
+filter is mixed in single precision: the browser thread compiles each
+timeline into a bounded list of segments, and the worker evaluates them per
+sample without waiting for JavaScript. Start and stop times use a wrapping
+32-bit output-frame clock, and no synthesis path allocates on the audio
+thread.
 
 The context starts suspended and resumes only on trusted activation. Suspend
 and native page media release the scarce PSP audio channel while keeping
@@ -826,7 +830,7 @@ decoded effects, so game sounds cannot take the video player's channel. A
 finished voice keeps its generation-bearing slot until the browser thread
 takes its completion notice and dispatches `ended`, so worker code never
 enters JavaScript and a late completion cannot target a newer sound.
-Compressed formats, custom graphs, long-horizon scheduling, and PCM readback
+Compressed formats, custom processing graphs, and long-horizon scheduling
 fail explicitly.
 
 ## Request authority, transport, and cache provenance

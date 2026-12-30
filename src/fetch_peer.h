@@ -59,8 +59,7 @@ static bool fetch_private_ipv6(const unsigned char address[16])
 }
 #endif
 
-#if LIBCURL_VERSION_NUM >= 0x075000 /* 7.80.0 */
-static int fetch_private_network_prerequisite(
+static inline int fetch_private_network_prerequisite(
     void *opaque, char *primary_ip, char *local_ip,
     int primary_port, int local_port)
 {
@@ -84,6 +83,5 @@ static int fetch_private_network_prerequisite(
     guard->blocked = true;
     return CURL_PREREQFUNC_ABORT;
 }
-#endif
 
 #endif

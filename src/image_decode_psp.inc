@@ -14,14 +14,12 @@ static int image_decode_worker_main(SceSize argument_size, void *arguments)
         if (waited < 0) {
             atomic_store_explicit(
                 &worker->failed, true, memory_order_release);
-            if (atomic_load_explicit(
-                    &worker->state, memory_order_acquire)
-                == IMAGE_DECODE_WORKER_QUEUED) {
-                worker->result_status = IMAGE_DECODE_TRANSIENT_FAILURE;
-                atomic_store_explicit(
-                    &worker->state, IMAGE_DECODE_WORKER_READY,
-                    memory_order_release);
-            }
+            /* result_status was initialized to IMAGE_DECODE_TRANSIENT_FAILURE
+               before QUEUED was published; CAS prevents racing with FREE. */
+            int expected = IMAGE_DECODE_WORKER_QUEUED;
+            (void) atomic_compare_exchange_strong_explicit(
+                &worker->state, &expected, IMAGE_DECODE_WORKER_READY,
+                memory_order_acq_rel, memory_order_acquire);
             break;
         }
         if (atomic_load_explicit(

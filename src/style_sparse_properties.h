@@ -149,6 +149,8 @@
           NULL, STYLE_MODERN_TYPOGRAPHY, STYLE_MODERN_TYPOGRAPHY_KERNING, NONE, font_kerning) \
     X(FONT_SIZE, "font-size", true, CSP_STYLE_ONLY) \
     X(FONT_STYLE, "font-style", true, CSP_STYLE_ONLY) \
+    BOTH(OUT, FONT_VARIANT_NUMERIC, "font-variant-numeric", true, CSP_SPARSE_MODERN | CSP_STYLE_ONLY, \
+          NULL, STYLE_MODERN_TYPOGRAPHY, STYLE_MODERN_TYPOGRAPHY_NUMERIC, NONE, font_variant_numeric) \
     X(FONT_WEIGHT, "font-weight", true, CSP_STYLE_ONLY) \
     X(GAP, "gap", false, CSP_STYLE_ONLY) \
     X(GRID_AREA, "grid-area", false, CSP_STYLE_ONLY) \

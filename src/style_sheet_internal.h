@@ -41,7 +41,8 @@ enum {
     STYLE_MODERN_TYPOGRAPHY_HYPHENS = 1u << 0,
     STYLE_MODERN_TYPOGRAPHY_TAB_SIZE = 1u << 1,
     STYLE_MODERN_TYPOGRAPHY_KERNING = 1u << 2,
-    STYLE_MODERN_TYPOGRAPHY_TEXT_RENDERING = 1u << 3
+    STYLE_MODERN_TYPOGRAPHY_TEXT_RENDERING = 1u << 3,
+    STYLE_MODERN_TYPOGRAPHY_NUMERIC = 1u << 4
 };
 
 /* Records the sparse declarations of one style attribute in the sheet's

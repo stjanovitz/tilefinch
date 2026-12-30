@@ -822,6 +822,9 @@ bool style_node_effectively_disabled(lxb_dom_node_t *node);
 typedef struct {
     const char *attribute;
     const char *pseudo;
+    /* Read from a form control alone: the same name on a <script> or an
+       <iframe> means something else. */
+    bool controls;
 } StylePseudoAttribute;
 extern const StylePseudoAttribute style_pseudo_attributes[];
 extern const size_t style_pseudo_attribute_count;

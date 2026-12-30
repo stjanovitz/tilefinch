@@ -19,6 +19,7 @@ typedef struct {
 
 typedef struct {
     struct BrowserEngine *engine;
+    unsigned media_preferences;
     Budget *parser;
     size_t parser_allocations;
     Budget *transport;

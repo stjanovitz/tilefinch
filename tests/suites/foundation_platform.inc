@@ -363,6 +363,12 @@ static bool test_psp_network_reinitialization_policy(void)
 
 static bool test_youtube_player_response_parser(void)
 {
+    if (!youtube_watch_url_matches_id("https://youtu.be/TFTEST00001?t=3", "TFTEST00001")
+        || !youtube_watch_url_matches_id("https://youtube.com/shorts/TFTEST00001", "TFTEST00001")
+        || !youtube_watch_url_matches_id("https://youtube.com/watch?prev=no&v=TFTEST00001", "TFTEST00001")
+        || youtube_watch_url_matches_id("https://youtube.com/watch?v=TFTEST00001", "TFTEST00002")
+        || youtube_watch_url_matches_id("https://youtube.com/watch?v=TFTEST00001&tilefinch_view=comments", "TFTEST00001"))
+        return false;
     if (!youtube_watch_url_supported(
             "https://www.youtube.com/watch?v=TFTEST00001")
         || !youtube_watch_url_supported(

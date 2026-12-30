@@ -182,6 +182,7 @@ typedef struct {
    2 Block. */
 typedef struct {
     const char *host;
+    bool from_frame;
     bool can_remember;
     uint8_t selection;
 } PspUiMicrophonePromptView;
@@ -384,6 +385,8 @@ typedef struct {
     PspUiToolbarGesture gesture;
     uint64_t sample_ms;
     bool reader_pending;
+    bool portrait_pending;
+    bool consume_up;
 } PspUiToolbarInputState;
 
 typedef enum {
@@ -682,6 +685,8 @@ typedef enum {
 
 typedef struct {
     bool chrome_visible;
+    bool portrait : 1;
+    bool portrait_scrolling : 1;
     PspUiScreen screen;
     bool history_enabled;
     bool restore_last_page;
@@ -1391,6 +1396,9 @@ bool psp_ui_update_priority(PspUiState *ui, const PspUiInput *input);
    overlay supersedes old page presses; they must not activate its rows. */
 bool psp_ui_update_priority_with_page_queue(PspUiState *ui,
     const PspUiInput *input, uint8_t *queued_page_inputs);
+bool psp_ui_page_toolbar(PspUiToolbarInputState *state, PspUiInput *input,
+                         const PspUiState *ui, uint64_t now_ms);
+void psp_ui_copy_portrait(const uint16_t *frame, uint16_t *panel, int stride);
 bool psp_ui_filter_toolbar_input(PspUiToolbarInputState *state, PspUiInput *input,
                                 bool page_eligible, uint64_t now_ms);
 /* Merge only native interaction state after the worker/presentation fence. */

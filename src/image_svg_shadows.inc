@@ -371,10 +371,14 @@ static void svg_shadow_paint(SvgViewportParser *context, const NSVGimage *svg,
             || fabsf(layer->dx*sx) > 256 || fabsf(layer->dy*sy) > 256) return;
     }
     size_t count = (size_t)width * height, span = width > height ? width : height;
-    if (count > SVG_SHADOW_PIXELS || 2u * count + span > budget_remaining(svg_budget) / 2u)
+    size_t mask_bytes = 0;
+    if (count > SVG_SHADOW_PIXELS
+        || !budget_checked_mul_size(count, 2u, &mask_bytes)
+        || mask_bytes > SIZE_MAX - span
+        || mask_bytes + span > budget_remaining(svg_budget) / 2u)
         return;
     unsigned char *mask = budget_malloc_category(
-        svg_budget, BUDGET_CATEGORY_RESOURCE, 2u*count + span);
+        svg_budget, BUDGET_CATEGORY_RESOURCE, mask_bytes + span);
     if (!mask) return;
     unsigned char *blurred = mask + count, *line = blurred + count;
     float hard = f->shorthand ? 1.0f : f->hard_alpha;

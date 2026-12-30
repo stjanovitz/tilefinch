@@ -214,8 +214,14 @@ function createGame({music = true, gameFile, gameText, musicText, audio} = {}) {
     " Promise, Map, WeakMap, Array, ArrayBuffer, Float32Array," +
     " defineProperty: Object.defineProperty});", realm);
   if (audio) realm.AudioContext = audio(clock);
-  else vm.runInContext(read("src/bootstrap/game-audio.js"), realm,
-    {filename: "game-audio.js"});
+  else {
+    // The lazy bootstrap returns an installer. The host owns its callbacks.
+    const install = vm.runInContext(read("src/bootstrap/game-audio.js"), realm,
+      {filename: "game-audio.js"});
+    const hooks = install();
+    assert.equal(typeof hooks.suspend, "function");
+    assert.equal(typeof hooks.complete, "function");
+  }
   vm.runInContext(gameSource(gameFile, gameText) + "\nthis.SoundBank = SoundBank;", realm,
     {filename: "game.js#SoundBank"});
   if (music)

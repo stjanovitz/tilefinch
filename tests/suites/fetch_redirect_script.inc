@@ -129,7 +129,7 @@ static bool test_javascript_binary_responses(Budget *budget, unsigned port)
         "AAAAAAAAAAA='}).then(()=>checks.push(false),e=>checks.push("
         "e instanceof TypeError)),"
         "fetch('/final',{cache:'only-if-cached',mode:'same-origin'}).then("
-        "r=>checks.push(r.status===504,r.type==='basic',r.body===null)),"
+        "()=>checks.push(false),e=>checks.push(e instanceof TypeError)),"
         "fetch('/final?cache=no-store',{cache:'no-store'}).then(r=>r.text())."
         "then(t=>checks.push(t.includes('cache-control=no-cache')&&"
         "t.includes('pragma=no-cache'))),"

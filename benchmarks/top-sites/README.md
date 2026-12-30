@@ -59,7 +59,7 @@ python3 benchmarks/top-sites/compose-mobile-comparisons.py \
   --output /tmp/tilefinch-mobile-comparisons
 ```
 
-Those commands preserve the original quick, top-of-page comparison. For a
+Those commands make a quick, top-of-page comparison. For a
 deliberate full audit, add `--full-audit` to all three commands:
 
 ```sh

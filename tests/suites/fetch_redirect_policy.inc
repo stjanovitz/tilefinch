@@ -255,10 +255,8 @@ static bool test_long_hop_local_network(Budget *budget, unsigned port)
        captive portal, redirects through a 7,000-byte address on
        192.168.1.1: a second address on the user's network, which the
        portal's grant does not cover. The first hop is made and the long
-       one refused before any connection: the browser-thread transport as
-       a private-network request, the scheduler (whose hops no longer see
-       the portal navigation's own session) as a target outside the
-       portal. */
+       one refused before any connection, as a private-network request on
+       the browser-thread transport and on the scheduler. */
     char portal[96];
     snprintf(portal, sizeof(portal), "http://127.0.0.1:%u/", port);
     snprintf(start, sizeof(start),
@@ -290,11 +288,7 @@ static bool test_long_hop_local_network(Budget *budget, unsigned port)
         bool followed = scheduled == 0u
             ? fetch_redirect(budget, start, request, &result)
             : fetch_scheduled(budget, start, request, &result);
-        bool refused = scheduled == 0u
-            ? strstr(result.error, "private network") != NULL
-            : result.chain.limit == FETCH_CHAIN_LIMIT_TARGET
-                  && result.chain.failed_hop == 0u
-                  && result.status_code == 302;
+        bool refused = strstr(result.error, "private network") != NULL;
         unsigned after = lan_long_hits(budget, port);
         if (followed || !refused || after != before + 1u)
             fprintf(stderr, "long LAN hop from a public page (%s): "

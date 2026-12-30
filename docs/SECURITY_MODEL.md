@@ -81,6 +81,21 @@ Standard does, so origins, site keys, and cookie scopes are per address
 (`127.1` is `127.0.0.1`), and it is classified only by the address it denotes
 ([Local network protection](#local-network-protection)).
 
+### Reserved internal origin and frontend route gating
+
+`tilefinch.local` and `*.tilefinch.local` are reserved internal origins and
+are unconditionally blocked by the shared fetch and navigation policy
+(`src/fetch/fetch_policy.c`, `src/navigation/navigation_load.c`); they can
+never be fetched over the network or reached through an HTTP redirect.
+
+The engine tracks an authoritative `network_document` flag on each committed
+document (`NavigationPage` / `DomBridge`), independent of page DOM attributes
+or URL text. Untrusted network documents and captive-portal sessions cannot
+invoke internal `tilefinch://` routes, `/offline*` management routes (and
+`/offline/youtube?id=<id>` additionally binds the requested ID to the active
+watch page's `v=` parameter), screenshot capture, or native media provider
+handoff (`data-tilefinch-provider-media`).
+
 ## Request context
 
 `TilefinchRequestContext` is the immutable input to request-policy decisions. It
@@ -298,9 +313,14 @@ The taint and the unclean pixels are native state, never page state:
   leaves that canvas clean.
 
 The PSP GE texture cache is additionally keyed by a native process-issued
-realm epoch and canvas handle. A fresh realm cannot reuse EDRAM pixels merely
+realm epoch and canvas handle, and switching the shared WebGL EDRAM surface to
+a different canvas advances the global EDRAM content epoch
+(`psp_display_advance_edram_content_epoch()`), invalidating all other realms'
+cached EDRAM surfaces in O(1). A fresh realm cannot reuse EDRAM pixels merely
 by repeating page-controlled texture identifiers, generations, or dimensions;
-entering the aliased video EDRAM layout invalidates the cache as well.
+entering the aliased video EDRAM layout invalidates the cache as well. WebGL
+GE sync points are bounded to 50 ms with a stall latch so malformed or heavy
+command lists cannot wedge the main thread indefinitely.
 
 ## Client hints and user activation
 
@@ -311,11 +331,17 @@ well-formed `Accept-CH` list accepting every requested, supported token. The
 retry remains same-origin, is bounded to one attempt, and cannot inherit a
 request from an untrustworthy redirect hop.
 
-Page fullscreen and game-audio resume are admitted only while the native input
+Page fullscreen, native media autoplay (`play()` for network or non-local
+sources), and game-audio resume are admitted only while the native input
 dispatcher is executing a trusted top-level activation. JavaScript cannot
-manufacture that transient fact, and navigation, suspend, native-media entry,
-or node retirement returns the affected native presentation resource to the
-browser.
+manufacture that transient fact, and navigation, suspend, page hide,
+native-media entry, or node retirement returns the affected native
+presentation resource to the browser. Entering gamepad capture requires an
+explicit `navigator.tilefinch.requestPageControls()` call rather than plain
+`requestFullscreen()`. PSP Web Audio (`AudioContext`) caps process-wide
+hardware channels at two, quarantines abandoned DMA slots if firmware channel
+release fails, and suspends main and child-frame audio together on hide,
+suspend, or native-media handoff.
 
 ## Captive-portal sign-in
 
@@ -351,7 +377,9 @@ After a submitted portal navigation, Tilefinch repeats the cookie-free probe.
 Success first retires the portal document and script runtime, then destroys
 the temporary authority and retries the previous page; the portal can never
 run against the restored ordinary cookie and storage tables. Failure leaves
-the portal open for correction. Circle cancels and returns to the prior tab.
+the portal open for correction. Circle cancels and returns to the prior tab,
+and navigating to the native Home screen tears down any active captive-portal
+session before switching views.
 HTTPS is never disabled to make a portal work. Networks that require
 unsupported identity providers, WebAuthn, modern CAPTCHA, or an oversized
 application bundle may still be unusable.
@@ -374,12 +402,13 @@ and serialized fields reject control, non-ASCII, and invalid token bytes.
 The jar's table grows from the page budget as cookies arrive. It holds at most
 1,024 cookies overall, 180 for one exact domain, and 128 KiB of values.
 Insertion over the domain limit evicts that domain's oldest cookie; over
-either of the others it evicts the oldest cookie of the domain that holds the
-most, so one origin cannot push out every other site's.
-Eviction keeps the overwrite rules: script cannot retire an HttpOnly cookie
-and an insecure origin cannot retire a Secure one. A cookie is refused only
-when what those rules let it retire would not make room. Paths of 320 through
-2,047 bytes share an allowance of 8 KiB beside the value quota.
+either of the others it evicts the oldest cookie of the site (registrable
+domain) that holds the most, so one site cannot push out every other site's
+cookies, even by spreading them over subdomains. Eviction keeps the overwrite
+rules: script cannot retire an HttpOnly cookie and an insecure origin cannot
+retire a Secure one. A cookie is refused only when what those rules let it
+retire would not make room. Paths of 320 through 2,047 bytes share an
+allowance of 8 KiB beside the value quota.
 
 A page request's Cookie field is bounded by `BROWSER_COOKIE_HEADER_LIMIT`
 (16,384 bytes with its terminator) and takes the memory it needs; the YouTube
@@ -505,8 +534,11 @@ storage.
 
 Site storage reaches the Memory Stick only after the user accepts the offer
 for that site (or chooses **Memory Stick** for it); until then it is RAM-only.
-Its files in `data/site-storage/` carry damage-detecting checksums plus the
-origin in the header, so a file is never loaded for a different site. A
+Its files in `data/site-storage/` are keyed by a 128-bit SHA-256 origin digest
+(`p-<32hex>`, with one-time migration from legacy 64-bit FNV filenames) and
+carry damage-detecting checksums plus the origin in the header, so a file is
+never loaded for a different site. Both site storage and compiled script packs
+enforce a 1 MiB Memory Stick free-space reserve before writing. A
 stick site's `sessionStorage` values are in its file too, and stay readable on
 the card until the site's next load compacts them away, but are never
 reloaded at a later boot. A this-session file is deleted at exit, or at the
@@ -742,11 +774,19 @@ bootstrap.
 
 Native scheduler/document callbacks are captured in a fixed retained registry
 after bootstrap hardening and before author script runs. Native code calls
-those retained functions directly; it does not repeatedly resolve writable
-or enumerable page-global names. Author code may shadow a compatibility name
-without replacing the browser's delivery, mutation, frame-lifecycle, timing,
-or document-state callback. This reduces both lookup work and the authority of
-the shared JavaScript realm, but it is not process isolation.
+those retained functions directly; it does not repeatedly resolve writable or
+enumerable page-global names. Browser bootstrap modules capture primordial
+methods and constructors (`Safe*` helpers) before author script runs so
+prototype-pollution attacks on `Object.prototype`, `Array.prototype`,
+`Map.prototype`, `Set.prototype`, `Promise.prototype`, `RegExp.prototype`, or
+`Symbol` cannot hijack internal state or bridge calls. Two source checks
+(`tilefinch-bootstrap-hardening-contracts`, `tilefinch-js-bridge-contracts`)
+and a test that replaces most of these built-ins with hostile versions
+(`tilefinch-poisoned-primordials-tests`) hold this boundary. Author code may
+shadow a compatibility name without replacing the browser's delivery,
+mutation, frame-lifecycle, timing, or document-state callback. This reduces
+both lookup work and the authority of the shared JavaScript realm, but it is
+not process isolation.
 
 Users can also disable author JavaScript globally or for the current site.
 The per-site deny list is bounded to 16 sites and is consulted before a page
@@ -856,11 +896,15 @@ page-controlled buffer. Detachment discards pending delivery only after the
 transport has been canceled, so a late worker event cannot enter a newer
 document realm.
 
-Direct game multiplayer is narrower than a page socket. Only an installed
-offline-app document may open the single process-wide channel, and only during
-a trusted user activation. Pages never receive a UDP descriptor or choose an
-arbitrary hostname: native code owns one fixed game-scoped protocol, validates
-every header and exact payload length, and caps messages at 512 bytes. LAN
+Direct game multiplayer is narrower than a page socket. Only a top-level
+installed offline app launched from the library may open the single process-wide
+channel, only during a trusted user activation, and only after an explicit
+native user confirmation dialog approves waking Wi-Fi/STUN/UDP. Pages never
+receive a UDP descriptor or choose an arbitrary hostname: native code owns one
+fixed game-scoped protocol, rejects private, loopback, link-local, multicast,
+and broadcast IPv4 addresses in remote invite codes (`fetch_private_ipv4`),
+validates every header and exact payload length through a bounds-checked
+binary reader (`TfCursor`), and caps messages at 512 bytes. LAN
 advertisements are only candidates; a host must approve the reported peer
 before a nonce-, endpoint-, and cookie-bound session can deliver page data.
 Navigation cancels the channel before the old realm is retired.
@@ -877,9 +921,10 @@ escape hatch; see [Direct multiplayer](MULTIPLAYER.md).
 
 Framed responses are checked before their DOM or JavaScript runtime is created.
 `frame-ancestors` takes precedence over `X-Frame-Options`; otherwise `DENY` and
-`SAMEORIGIN` are enforced. Top-level documents ignore ancestor policy. The
-engine has only bounded direct child frames, so this is not a claim of full
-nested browsing-context isolation.
+`SAMEORIGIN` are enforced, and an empty or any other value (`ALLOW-FROM`
+included) refuses the frame. A nested frame is checked against every ancestor
+up to the top-level page. Top-level documents ignore ancestor policy. This is
+not a claim of full nested browsing-context isolation.
 
 An iframe `sandbox` attribute starts from the deny-all state. The bounded token
 parser recognizes `allow-scripts`, `allow-same-origin`, `allow-forms`,
@@ -1026,10 +1071,12 @@ a page calling its bridge directly meets the same checks.
   its parent's `allow` attribute (default allowlist `'self'`; `*`, `'src'`,
   `'self'` and exact origins admit, anything else, `'none'` included,
   refuses), at most eight deep; anything else gets `NotAllowedError` without
-  a prompt. The prompt names the top-level host, so a frame cannot ask under
-  its own name. Workers have no access.
-- **Hidden pages.** A page that is not visible never prompts and never
-  starts capture.
+  a prompt. The prompt names the top-level host and indicates when a frame
+  requested access (`from_frame`), so a frame cannot impersonate the top-level
+  document silently. Workers have no access.
+- **Hidden pages and tab switches.** A page that is not visible never prompts
+  and never starts capture; hiding the page or switching, opening, or closing
+  a tab stops any active capture immediately.
 - **The prompt** is drawn by the browser below its own address bar, which
   stays on screen, names the requesting host as page dialogs do, and cannot
   be styled or covered by the page. It runs as a modal inside the page's
@@ -1065,7 +1112,8 @@ a page calling its bridge directly meets the same checks.
   otherwise it reports the microphone busy and does not listen.
 - **Audio data.** One bounded capture worker fills a fixed ring of about
   0.84 s of 16-bit mono samples, allocated under the browser budget while
-  capture is live and zeroed when it stops. The firmware cannot cancel a
+  capture is live and zeroed when it stops, with seqlock wrap-around re-read
+  validation on consumption. The firmware cannot cancel a
   transfer, so the two blocks the input writes are freed only once a poll
   shows its last transfer ended; otherwise they stay allocated and the next
   capture reuses them once the input is idle. Samples reach only the page
@@ -1141,23 +1189,24 @@ See [OFFLINE_LIBRARY.md](OFFLINE_LIBRARY.md).
 
 ## TLS transport and trust store
 
-The default PSP release cross-builds hash-pinned curl, Mbed TLS LTS and, for
+Every PSP build cross-builds hash-pinned curl, Mbed TLS LTS and, for
 HTTP/2 builds, nghttp2. Runtime startup checks that linked provenance and
 fails closed on drift. Tilefinch narrows curl to HTTP(S), disables automatic
 redirects and curl cookie state, applies peer and host verification on every
 easy handle, and runs curl/nghttp2 allocations inside a fixed one-MiB budget
-pool. The SDK's older transport remains only as an explicit, non-release
-`LEGACY` escape hatch. Pinned versions, sources, and offline-build details
-are in [PSP_TRANSPORT.md](engineering/PSP_TRANSPORT.md).
+pool. Pinned versions, sources, and offline-build details are in
+[PSP_TRANSPORT.md](engineering/PSP_TRANSPORT.md).
 
-The PSP trust store is a small, reviewed set of public roots rather than the
-firmware's certificate database. It includes current GTS R1-R4 and the
-GlobalSign R4 compatibility anchor; expired compatibility roots are excluded.
-Certificate verification remains fail-closed. The recovery hint shown to the
-user is selected from Mbed TLS's verification bits: clock validity for
-expired/not-yet-valid certificates, network redirection for hostname mismatch,
-another network or an update for an untrusted issuer, and an update for an
-unsupported signature or key.
+By default the PSP trust store is a small, reviewed set of public roots rather
+than the firmware's certificate database. **Settings → Privacy & security →
+Custom root CAs** (off by default) replaces the whole set with the user's own
+`data/custom-roots.pem` ([trust bundle](../certs/README.md)). It includes
+current GTS R1-R4 and the GlobalSign R4 compatibility anchor; expired
+compatibility roots are excluded. Certificate verification remains
+fail-closed. The recovery hint shown to the user is selected from Mbed TLS's
+verification bits: clock validity for expired/not-yet-valid certificates,
+network redirection for hostname mismatch, another network or an update for an
+untrusted issuer, and an update for an unsupported signature or key.
 
 The bounded last-error snapshot records the raw verification mask, negotiated
 TLS version, peer-certificate issuer when Mbed TLS still exposes it, and the
@@ -1181,6 +1230,44 @@ script; the offer's wording comes from the compiled-in pack catalog, never
 from the page, the size it asks about comes from the verified signed
 manifest, and installing takes two separate presses of Cross and then the
 signed glyph-component path.
+
+## Memory safety and build hardening
+
+The PSP has no hardware process sandbox, so the policies above are paired
+with defenses in the build and the parsers:
+
+- **Compiler hardening.** The launcher and a chosen list of source files that
+  parse untrusted input (network policy, URLs, CSP, cookies, storage, updates,
+  ZIP, multiplayer packets, MP4, MP3 and HLS media, and images) are built with
+  stack protection, zeroed stack variables and checked libc calls. The HTML,
+  CSS, page-script and web-font code is not on that list. The PSP's stack
+  guard is one fixed value an attacker can learn, so the protector detects
+  corruption and slows an exploit but does not stop one.
+- **Checked sizes and reads.** The parsers and decoders listed in
+  `tests/test_memory_math_contracts.py` may not multiply inside an allocation
+  call; they use helpers that refuse an overflowing size. Update package
+  tables, multiplayer packets and ZIP local headers are read through a
+  bounds-checked cursor (`TfCursor`), which also avoids the PSP's
+  unaligned-load faults. The ZIP central directory is read a fixed-size
+  record at a time, with each offset and length checked.
+- **Checked paths.** File names inside ZIP files and update packages must be
+  plain relative paths: no control characters, backslash, device name, leading
+  slash, `..` or overlong name. Paths in the boot file may also start with
+  `ms0:/`, `ef0:/` or `host0:/`, but may not hold a second device name, `..`
+  or control characters.
+- **Host media.** On the desktop host, a media address must pass the
+  local-network rule and may not name the reserved internal origin. The probe
+  that finds its type is an ordinary fetch and checks each redirect; FFmpeg
+  then opens the address with TLS verification on and follows no redirects.
+- **Optional decoder add-on.** The separately built software decoder installs
+  a small kernel-mode helper (`swdec-meload.prx`) that starts the PSP's second
+  processor. It refuses a start, stack or argument address that is misaligned
+  or outside user RAM. Official releases do not contain it.
+
+Static checks, allocation-failure tests and fuzzers hold these rules.
+[Development](DEVELOPMENT.md#psp-compiler-hardening) lists the hardened
+files' build options, [Tests](DEVELOPMENT.md#sanitizers-threadsanitizer-and-the-hostile-harness)
+the checks, and [the fuzzing page](../tests/fuzz/README.md) the fuzz targets.
 
 ## Explicitly incomplete areas
 

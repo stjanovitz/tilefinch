@@ -1169,7 +1169,6 @@ int main(void) {
 #include <stdio.h>
 #include <string.h>
 #include "tilefinch/sha256.h"
-#define TILEFINCH_FETCH_CA_BLOB 1
 #define __PSP__ 1
 #define PSP_O_RDONLY 1
 #define TILEFINCH_CA_BUNDLE_SHA256_BYTES 32
@@ -1750,8 +1749,13 @@ int main(void) {
         transport = without_comments((ROOT / "src/fetch/psp_background_transport.inc").read_text())
         worker = transport[transport.index("static int fetch_background_worker_main("):
                            transport.index("bool fetch_background_transport_available(")]
-        self.assertLess(worker.index("&fetch_background.setup_active, true"),
-                        worker.index("sceKernelChangeThreadPriority("))
+        # Busy for the whole pass: any step can wait on firmware network
+        # service (a resumed HTTP/2 stream's send held one for 4.3 seconds).
+        self.assertLess(worker.index("&fetch_background.worker_busy, true"),
+                        worker.index("fetch_background_service_preconnect("))
+        self.assertEqual(worker.count("&fetch_background.worker_busy, false"), 1)
+        self.assertRegex(worker, r"worker_busy, false,\s*memory_order_release\);\s*"
+                                 r"\(void\) sceKernelWaitEventFlag\(")
         cooperate = transport[transport.index("void fetch_background_transport_cooperate("):
                               transport.index("bool fetch_background_transport_initialize(")]
         self.assertIn("sceKernelGetThreadId() != fetch_background.owner_thread", cooperate)
@@ -1762,12 +1766,7 @@ int main(void) {
         # service starved below a spinning navigation pump: one worker
         # perform in sixty seconds on hardware, and a zero-byte page load.
         self.assertNotIn("PSP_THREAD_READY", cooperate)
-        self.assertIn("&fetch_background.poll_active", cooperate)
-        poll_begin = worker.index("&fetch_background.poll_active, true")
-        poll_call = worker.index("CURLMcode poll_code = curl_multi_poll(")
-        poll_end = worker.index("&fetch_background.poll_active, false")
-        self.assertLess(poll_begin, poll_call)
-        self.assertLess(poll_call, poll_end)
+        self.assertIn("&fetch_background.worker_busy", cooperate)
         self.assertLess(cooperate.index("fetch_background_setup_yield_due"),
                         cooperate.index("sceKernelDelayThread("))
         self.assertIn("sceKernelDelayThread(FETCH_BACKGROUND_SETUP_YIELD_US)", cooperate)
@@ -1782,7 +1781,7 @@ int main(void) {
     def test_transport_attribution_is_validation_only_and_read_only(self):
         targets = (ROOT / "cmake/TilefinchTargets.cmake").read_text()
         source = (ROOT / "src/psp_transport_probe.c").read_text()
-        start = targets.index("if(TILEFINCH_PSP_VALIDATION_LOG AND NOT PSP_BROWSER_CURL_STUB)")
+        start = targets.index("if(TILEFINCH_PSP_VALIDATION_LOG)\n            target_sources(")
         end = targets.index("endif()", start)
         self.assertIn("src/psp_transport_probe.c", targets[start:end])
         self.assertIn("LINKER:--wrap=${_symbol}", targets[start:end])
@@ -2475,7 +2474,7 @@ int main(void) {
             (ROOT / "src/js_webgl_bridge.c").read_text(encoding="utf-8") + "\n"
             + (ROOT / "src/js_webgl_psp_ge.inc").read_text(encoding="utf-8"))
         self.assertNotIn("tilefinch_platform_cooperate(", webgl)
-        self.assertIn("sceGuSync(0, 0)", webgl)
+        self.assertIn("while (sceGuSync(GU_SYNC_FINISH, GU_SYNC_NOWAIT) != 0)", webgl)
 
     def test_webgl_ge_target_semantics_match_webgl(self):
         # Both found only on a PSP-3000: PPSSPP and the host software path
@@ -3958,7 +3957,7 @@ int main(void) {
         self.assertIn(
             ".write_failure_report = psp_media_platform_write_failure_report",
             main)
-        self.assertIn('strnlen(detail, 1023u)', main)
+        self.assertIn('detail_length + 1u < sizeof(safe_detail)', main)
 
     def test_manual_media_retry_remembers_failure_position(self):
         source = without_comments(
@@ -10117,7 +10116,8 @@ int main(void) {
         runtime = without_comments((ROOT / "src/psp_app/psp_app_runtime.c").read_text())
         queue = runtime[runtime.index("case PSP_INPUT_ROUTE_QUEUE_PAGE:"):
                         runtime.index("case PSP_INPUT_ROUTE_BUSY:")]
-        self.assertIn("owner_thread && !cooperate->page_input_yield_boundary", queue)
+        self.assertIn("bool will_yield = cooperate->page_input_yield_boundary", queue)
+        self.assertIn("owner_thread && !will_yield", queue)
         self.assertIn("cooperate->page_input_yield_boundary = false;", runtime)
         main = without_comments((ROOT / "src/psp_script_main.c").read_text())
         self.assertIn("bool queued_page_input = psp_navigation_cooperate_page_input_pending();", main)
@@ -10561,7 +10561,7 @@ int main(void) {
     def test_psp_ca_blob_loader_does_not_seek_device_files(self):
         fetch = (ROOT / "src/fetch.c").read_text(encoding="utf-8")
         loader = fetch[fetch.index("/* Reads the configured trust bundle"):]
-        loader = loader[:loader.index("#endif /* TILEFINCH_FETCH_CA_BLOB */")]
+        loader = loader[:loader.index("const char *fetch_transport_version(")]
         psp_branch = loader[loader.index("#if defined(__PSP__)"):
                             loader.index("#else")]
         self.assertIn("fetch_prepare_ca_bundle_step(", psp_branch)
@@ -10715,8 +10715,6 @@ int main(void) {
             r'"\$\{_transport_prefix\}/lib/libmbedcrypto\.a"\s+'
             r"tilefinch_psp_entropy_mbedtls\s+tilefinch_psp_entropy\s")
         self.assertEqual(len(order.findall(build)), 2)
-        self.assertLess(build.index("add_library(tilefinch_psp_entropy STATIC"),
-                        build.index("if(NOT PSP OR PSP_BROWSER_CURL_STUB"))
 
         # Credit accounting: 256 bits, at most a quarter bit per sample.
         pool = (ROOT / "src/psp_entropy_pool.h").read_text(encoding="utf-8")

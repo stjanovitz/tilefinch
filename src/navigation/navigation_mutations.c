@@ -102,6 +102,9 @@ void navigation_retire_subtree(void *opaque, const lxb_dom_node_t *root)
     NavigationSession *session = opaque;
     if (session == NULL) return;
     stylesheet_retire_subtree(&session->page.stylesheet, root);
+    if (session->page.visual_batch_count != 0)
+        navigation_retire_visual_batch_targets(
+            session->budget, &session->page, root);
     /* The read-time scope may name a host inside: walk the whole document. */
     if (session->page.read_sheet_settle.host_count != 0) {
         session->page.read_sheet_settle.whole_document = true;

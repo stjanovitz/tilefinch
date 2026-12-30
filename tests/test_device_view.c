@@ -104,6 +104,12 @@ static int page_services(void)
     CHECK(!tilefinch_view_commit_field(v, &second, "twice", 5, true, &submit) && !submit);
     CHECK(tilefinch_view_field(v, TILEFINCH_FIELD_CURRENT, &second));
     CHECK(tilefinch_view_field_value(v, &second, value, sizeof(value)) && !strcmp(value, "edited"));
+    CHECK(tilefinch_view_resize(v, 272, 480));
+    CHECK(tilefinch_view_visible_focus(v, &focus));
+    CHECK(tilefinch_view_field(v, TILEFINCH_FIELD_CURRENT, &second));
+    CHECK(tilefinch_view_field_value(v, &second, value, sizeof(value)) && !strcmp(value, "edited"));
+    CHECK(tilefinch_view_resize(v, 480, 272));
+    CHECK(tilefinch_view_visible_focus(v, &focus));
     bool changed;
     CHECK(tilefinch_view_request_scroll(v, TILEFINCH_SCROLL_EDGE, 1, &changed) && changed);
     CHECK(tilefinch_view_page_snapshot(v, &page, NULL) && page.scroll_y == page.maximum_scroll_y);
@@ -237,6 +243,7 @@ static int journey(BrowserPspMemoryProfile profile)
         .timeout_ms = 10000, .record_history = true}) == TILEFINCH_NAV_LOADING);
     CHECK(!tilefinch_view_selection(v, NULL));
     CHECK(tilefinch_view_work(v, TILEFINCH_WORK_LOADING));
+    CHECK(!tilefinch_view_resize(v, 272, 480));
     CHECK(!tilefinch_view_retry_address(v, previous, 5) && !previous[0]);
     CHECK(tilefinch_view_retry_address(v, previous, sizeof(previous))
           && !strcmp(previous, "https://example.test/cancel"));
@@ -307,7 +314,54 @@ static int journey(BrowserPspMemoryProfile profile)
     TilefinchDisplayBuffer surface;
     CHECK(tilefinch_view_surface(v, &surface) && surface.frame && surface.width == 480 &&
           surface.height == 272 && surface.stride == 480 && surface.frame_pixels >= 480 * 272);
+    CHECK(tilefinch_view_set_mode(v, TILEFINCH_PAGE_BASIC));
+    const uint16_t *base = surface.frame;
+    CHECK(!tilefinch_view_resize(v, 272, 481));
+    browser_engine_test_refuse_next_render_shell_init();
+    CHECK(!tilefinch_view_resize(v, 272, 480));
+    CHECK(tilefinch_view_surface(v, &surface) && surface.width == 480 &&
+          surface.height == 272 && surface.frame == base);
+    CHECK(tilefinch_view_resize(v, 272, 480));
+    CHECK(tilefinch_view_surface(v, &surface) && surface.width == 272 &&
+          surface.height == 480 && surface.stride == 272 && surface.frame == base);
+    CHECK(tilefinch_view_render_initial(v));
+    CHECK(tilefinch_view_mode(v) == TILEFINCH_PAGE_BASIC);
+    CHECK(tilefinch_view_resize(v, 480, 272) && tilefinch_view_render_initial(v));
+    CHECK(tilefinch_view_surface(v, &surface) && surface.frame == base && surface.stride == 480);
     CHECK(tilefinch_view_restore_begin(v, missing, TILEFINCH_SNAPSHOT_LOCAL, 0));
+    CHECK(tilefinch_view_destroy(v));
+    return 0;
+}
+
+static int portrait_article(void)
+{
+    BrowserConfig config;
+    CHECK(browser_config_init_psp(&config, BROWSER_PSP_MEMORY_STRICT));
+    config.resources.enabled = false;
+    TilefinchView *v = tilefinch_device_create(&config, NULL, 0);
+    CHECK(v);
+    const char *url = "https://example.test/walk";
+    char html[8192] = "<meta name=viewport content='width=device-width'>"
+        "<title>A walk along the river</title><main><article><h1>A walk along the river</h1>";
+    for (int i = 0; i < 32; ++i)
+        snprintf(html + strlen(html), sizeof(html) - strlen(html),
+            "<p>At crossing %d, follow the footpath past the small bridge. "
+            "Take the narrow trail on the other side, keeping the river on your left.</p>", i);
+    strcat(html, "</article></main>");
+    CHECK(tilefinch_view_load_html(v, url, html, strlen(html)));
+    NavigationSession *nav = browser_engine_navigation(tilefinch_view_engine(v));
+    for (int reader = 0; reader <= 1; ++reader) {
+        if (reader) CHECK(tilefinch_view_set_mode(v, TILEFINCH_PAGE_READER));
+        int original = nav->page.layout.height;
+        CHECK(navigation_set_scroll(nav, original / 2));
+        CHECK(tilefinch_view_resize(v, 272, 480));
+        CHECK(nav->viewport.css_width == 272 && nav->viewport.css_height == 480);
+        CHECK(nav->page.layout.height > original && navigation_current(nav)->scroll_y > original / 2);
+        CHECK(tilefinch_view_render_initial(v));
+        CHECK(tilefinch_view_resize(v, 480, 272));
+        CHECK(tilefinch_view_mode(v) == (reader ? TILEFINCH_PAGE_READER : TILEFINCH_PAGE_NORMAL));
+        CHECK(abs(navigation_current(nav)->scroll_y - original / 2) < 60);
+    }
     CHECK(tilefinch_view_destroy(v));
     return 0;
 }
@@ -373,6 +427,7 @@ int main(int argc, char **argv)
     CHECK(!page_services());
     CHECK(!journey(BROWSER_PSP_MEMORY_STRICT));
     CHECK(!journey(BROWSER_PSP_MEMORY_REALISTIC));
+    CHECK(!portrait_article());
     CHECK(argc == 2 && !streaming(argv[1]));
     return 0;
 }

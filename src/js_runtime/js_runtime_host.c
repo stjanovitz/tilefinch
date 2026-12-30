@@ -252,6 +252,18 @@ double js_rt_scheduler_sample(const DomBridge *bridge)
         : 0.0;
 }
 
+static size_t js_rt_base_heap_obtainable(const ScriptRuntime *runtime)
+{
+    if (runtime == NULL || runtime->quickjs_pool == NULL
+        || runtime->budget == NULL) return 0;
+    size_t reserved = budget_quickjs_pool_reserved_current(
+        runtime->quickjs_pool);
+    size_t base_room = runtime->base_memory_limit > reserved
+        ? runtime->base_memory_limit - reserved : 0;
+    size_t free_bytes = budget_remaining(runtime->budget);
+    return base_room < free_bytes ? base_room : free_bytes;
+}
+
 /* Whether a page may add one more to `count` things of a kind that no
    standard limits (timers, observers, queued messages). The tables ask
    only past the count any page may have, and then the memory the page has
@@ -266,9 +278,30 @@ static JSValue js_may_grow(JSContext *context, JSValueConst this_value,
     DomBridge *bridge = JS_GetContextOpaque(context);
     ScriptRuntime *runtime = bridge == NULL ? NULL : bridge->host;
     int64_t count = 0;
-    if (runtime == NULL || argc < 1
-        || JS_ToInt64(context, &count, argv[0]) < 0 || count < 0
-        || count >= JS_GROWN_ENTRY_LIMIT)
+    /* With no count, bootstrap asks once for the realm's capacity tier.
+       Use both configured ceilings, not temporary startup headroom. */
+    if (argc < 1) {
+        size_t page = runtime && runtime->budget ? runtime->budget->limit : 0;
+        size_t heap = runtime ? runtime->base_memory_limit : 0;
+        return JS_NewInt32(context,
+            page >= (128u << 20) && heap >= (64u << 20) ? 4 :
+            page >= (64u << 20) && heap >= (32u << 20) ? 2 : 1);
+    }
+    if (runtime == NULL) return JS_FALSE;
+    if (argc >= 2) {
+        double bytes = 0.0;
+        if (JS_ToFloat64(context, &bytes, argv[1]) < 0) return JS_EXCEPTION;
+        if (!(bytes >= 0.0) || bytes > (double) SIZE_MAX) return JS_FALSE;
+        size_t needed = (size_t) bytes;
+        size_t room = js_rt_base_heap_obtainable(runtime);
+        if (room < needed) {
+            (void) script_runtime_collect_and_trim(runtime);
+            room = js_rt_base_heap_obtainable(runtime);
+        }
+        return JS_NewBool(context, room >= needed);
+    }
+    if (JS_ToInt64(context, &count, argv[0]) < 0) return JS_EXCEPTION;
+    if (count < 0 || count >= JS_GROWN_ENTRY_LIMIT)
         return JS_FALSE;
     size_t needed = (size_t) count * JS_GROWN_ENTRY_BYTES;
     if (needed > SCRIPT_ADMISSION_MEMORY_STOP_HEADROOM_BYTES)
@@ -446,6 +479,7 @@ static JSValue js_script_force_async(JSContext *context,
     DomBridge *bridge = JS_GetContextOpaque(context);
     lxb_dom_node_t *node = argc > 0
         ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
+    if (JS_HasException(context)) return JS_EXCEPTION;
     ScriptElementState *state = js_rt_script_element_state_find(bridge, node);
     return JS_NewBool(context, state != NULL && state->programmatic
                                && state->html && state->force_async);
@@ -459,6 +493,7 @@ static JSValue js_script_async_assigned(JSContext *context,
     DomBridge *bridge = JS_GetContextOpaque(context);
     lxb_dom_node_t *node = argc > 0
         ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
+    if (JS_HasException(context)) return JS_EXCEPTION;
     ScriptElementState *state = js_rt_script_element_state_find(bridge, node);
     if (state != NULL && state->programmatic && state->html) {
         state->force_async = false;
@@ -477,6 +512,7 @@ JS_RT_GUARDED_NATIVE(static, js_element_nonce)(JSContext *context, JSValueConst 
     DomBridge *bridge = JS_GetContextOpaque(context);
     lxb_dom_node_t *node = argc > 0
         ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
+    if (JS_HasException(context)) return JS_EXCEPTION;
     size_t length = 0;
     if (argc < 2) {
         const char *nonce = document_element_nonce(node, &length);
@@ -784,9 +820,11 @@ static JSValue js_navigate_frame(JSContext *context, JSValueConst this_value,
     int64_t handle = 0;
     int32_t kind = 0;
     if (bridge == NULL || !bridge->frames_owned) return JS_NULL;
-    if (argc < 2 || JS_ToInt64(context, &handle, argv[0]) < 0
-        || JS_ToInt32(context, &kind, argv[1]) < 0
-        || (handle <= 0 && handle != SCRIPT_FRAME_SELF)
+    if (argc < 2) return JS_FALSE;
+    if (JS_ToInt64(context, &handle, argv[0]) < 0
+        || JS_ToInt32(context, &kind, argv[1]) < 0)
+        return JS_EXCEPTION;
+    if ((handle <= 0 && handle != SCRIPT_FRAME_SELF)
         /* A frame sends itself to addresses. Markup in memory would take the
            origin of the page around it. */
         || (handle == SCRIPT_FRAME_SELF && kind != SCRIPT_FRAME_GET
@@ -794,23 +832,40 @@ static JSValue js_navigate_frame(JSContext *context, JSValueConst this_value,
         return JS_FALSE;
     size_t length = 0;
     const char *url = argc > 2 ? JS_ToCString(context, argv[2]) : "";
+    if (url == NULL) return JS_EXCEPTION;
+    /* Coerce all string arguments before borrowing any ArrayBuffer pointer so
+       a throwing or mutating toString() cannot detach the buffer underneath. */
+    const char *type = argc > 4 ? JS_ToCString(context, argv[4]) : "";
+    if (type == NULL) {
+        if (argc > 2) JS_FreeCString(context, url);
+        return JS_EXCEPTION;
+    }
     /* A form with a file in it is bytes. */
     bool binary = argc > 3 && JS_IsObject(argv[3]);
-    const char *body = argc <= 3 || JS_IsUndefined(argv[3]) ? NULL : binary
-        ? (const char *) JS_GetArrayBuffer(context, &length, argv[3])
-        : JS_ToCStringLen(context, &length, argv[3]);
-    const char *type = argc > 4 ? JS_ToCString(context, argv[4]) : "";
-    bool readable = url != NULL && type != NULL
-        && (body != NULL || argc <= 3 || JS_IsUndefined(argv[3]));
+    const char *body = NULL;
+    bool readable = true;
+    if (argc > 3 && !JS_IsUndefined(argv[3])) {
+        if (binary) {
+            body = (const char *) JS_GetArrayBuffer(context, &length, argv[3]);
+            if (body == NULL && (length != 0 || JS_HasException(context)))
+                readable = false;
+        } else {
+            body = JS_ToCStringLen(context, &length, argv[3]);
+            if (body == NULL) readable = false;
+        }
+    }
     ScriptFrameNavigation *navigation = !readable ? NULL
         : script_frame_navigation_create(
               bridge->budget, (ScriptFrameNavigationKind) kind, url,
               handle == SCRIPT_FRAME_SELF ? bridge->document_url : NULL,
               type, body, length);
-    if (argc > 2 && url != NULL) JS_FreeCString(context, url);
+    if (argc > 2) JS_FreeCString(context, url);
     if (body != NULL && !binary) JS_FreeCString(context, body);
-    if (argc > 4 && type != NULL) JS_FreeCString(context, type);
-    if (!readable) return JS_EXCEPTION;
+    if (argc > 4) JS_FreeCString(context, type);
+    if (!readable)
+        return JS_HasException(context)
+            ? JS_EXCEPTION
+            : JS_ThrowTypeError(context, "invalid frame navigation body");
     if (navigation == NULL) return JS_ThrowOutOfMemory(context);
     navigation->mute = argc > 5 && JS_ToBool(context, argv[5]) > 0;
     navigation->reload = argc > 6 && JS_ToBool(context, argv[6]) > 0;
@@ -865,9 +920,9 @@ static JSValue js_local_file(JSContext *ctx, JSValueConst self, int argc, JSValu
     int64_t handle;
     size_t slot;
     if (!b || !b->host || b->host->document_scope != SCRIPT_DOCUMENT_SCOPE_TOP_LEVEL ||
-        b->local_file || argc < 1 || !js_rt_bridge_user_activation_is_active(b) ||
-        JS_ToInt64(ctx, &handle, argv[0]) < 0 ||
-        !js_rt_bridge_node_slot_for_handle(b, handle, &slot)) return JS_FALSE;
+        b->local_file || argc < 1 || !js_rt_bridge_user_activation_is_active(b)) return JS_FALSE;
+    if (JS_ToInt64(ctx, &handle, argv[0]) < 0) return JS_EXCEPTION;
+    if (!js_rt_bridge_node_slot_for_handle(b, handle, &slot)) return JS_FALSE;
     lxb_dom_node_t *node = b->nodes[slot];
     ScriptLocalPayload *p = NULL;
     if (argc == 1 && node && node->local_name == LXB_TAG_INPUT &&
@@ -903,6 +958,9 @@ JS_RT_GUARDED_NATIVE(static, js_request_media)(JSContext *context,
     int32_t command = -1;
     size_t slot = 0;
     if (bridge == NULL || argc < 2) return JS_FALSE;
+#ifdef TILEFINCH_HOST_VIEWS
+    if (bridge->execution_policy.media_disabled) return JS_NULL;
+#endif
     if (JS_ToInt64(context, &handle, argv[0]) < 0
         || JS_ToInt32(context, &command, argv[1]) < 0) {
         return JS_EXCEPTION;
@@ -961,12 +1019,24 @@ JS_RT_GUARDED_NATIVE(static, js_request_media)(JSContext *context,
                     ));
         if (valid) memcpy(request.source, source, length + 1u);
         JS_FreeCString(context, source);
-        if (!valid) return JS_FALSE;
+        /* null denotes an unsupported source; false below is a policy refusal. */
+        if (!valid) return JS_NULL;
     }
     if ((command == SCRIPT_MEDIA_COMMAND_LOAD
          || command == SCRIPT_MEDIA_COMMAND_PLAY
          || command == SCRIPT_MEDIA_COMMAND_SEEK)
         && request.source[0] == '\0') return JS_FALSE;
+    /* Native PSP network media takeover (Media Engine + fullscreen video/audio
+       + stopping Web Audio and microphone capture) requires user activation;
+       trusted local-app blob: audio payloads remain allowed. */
+    if (command == SCRIPT_MEDIA_COMMAND_PLAY
+#ifdef TILEFINCH_LOCAL_PAYLOADS
+        && (!bridge->allow_blob_audio
+            || strncmp(request.source, "blob:", 5) != 0)
+#endif
+        && !js_rt_bridge_user_activation_is_active(bridge)) {
+        return JS_FALSE;
+    }
     if (command == SCRIPT_MEDIA_COMMAND_SEEK) {
         if (argc < 4) return JS_FALSE;
         if (JS_ToFloat64(context, &request.value, argv[3]) < 0)
@@ -980,6 +1050,22 @@ JS_RT_GUARDED_NATIVE(static, js_request_media)(JSContext *context,
         || (bridge->nodes[slot]->local_name != LXB_TAG_VIDEO
             && bridge->nodes[slot]->local_name != LXB_TAG_AUDIO)) {
         return JS_FALSE;
+    }
+    /* A seek on the same resource can follow a play/pause/load in the
+       same event. Keep only the last position, sharing the request URL. */
+    bool same_seek = command == SCRIPT_MEDIA_COMMAND_SEEK
+        && bridge->media_node_handle == handle && bridge->media_source
+        && bridge->media_mode == request.mode
+        && bridge->media_credentials == request.credentials
+        && strcmp(bridge->media_source, request.source) == 0;
+    if (bridge->media_requested && command == SCRIPT_MEDIA_COMMAND_SEEK && !same_seek)
+        return JS_FALSE;
+    if (same_seek && bridge->media_requested) {
+        /* Local payloads are transferred once, along with the first command. */
+        if (!strncmp(request.source, "blob:", 5)) return JS_FALSE;
+        bridge->media_value = request.value;
+        bridge->media_followup_seek = bridge->media_command != SCRIPT_MEDIA_COMMAND_SEEK;
+        return JS_TRUE;
     }
     char *source_copy = NULL;
     if (request.source[0] != '\0') {
@@ -1002,6 +1088,14 @@ JS_RT_GUARDED_NATIVE(static, js_request_media)(JSContext *context,
     budget_free(bridge->budget, bridge->local_sound);
     bridge->local_sound = sound;
 #endif
+    /* A seek continues playback only on the same authorized resource.
+       Seeking an idle player must never grant playback permission. */
+    int64_t displaced = bridge->media_node_handle;
+    bridge->media_repeatable = command == SCRIPT_MEDIA_COMMAND_PLAY
+        ? strncmp(request.source, "blob:", 5) != 0
+        : same_seek && bridge->media_repeatable;
+    bridge->media_followup_seek = false;
+    bridge->media_release_after_request = false;
     budget_free(bridge->budget, bridge->media_source);
     bridge->media_command = request.command;
     bridge->media_audio_only = request.audio_only;
@@ -1015,6 +1109,7 @@ JS_RT_GUARDED_NATIVE(static, js_request_media)(JSContext *context,
     if (js_rt_bridge_node_slot_for_handle(bridge, handle, &slot)) {
         bridge_pin_node_slot(bridge, slot);
     }
+    if (displaced && displaced != handle) bridge_release_native_node_pin(bridge, displaced);
     return JS_TRUE;
 }
 
@@ -1100,7 +1195,7 @@ size_t js_rt_text_boundary(const char *text, size_t length,
 
 static JSValue range_text_rects(JSContext *ctx, const LayoutDocument *layout,
                                 lxb_dom_node_t *node, uint32_t from, uint32_t to,
-                                int dx, int dy, int scroll)
+                                int dx, int dy, int scroll, uint32_t resume)
 {
     if (!layout || !node || node->type != LXB_DOM_NODE_TYPE_TEXT || from > to)
         return JS_NULL;
@@ -1116,8 +1211,18 @@ static JSValue range_text_rects(JSContext *ctx, const LayoutDocument *layout,
     JSValue result = JS_NewArray(ctx);
     if (JS_IsException(result)) return result;
     uint32_t at = 0;
-    for (size_t i = owner->command_start;
-         i < owner->command_end && i < layout->count && at < 4 * 256; i++) {
+    size_t first = owner->command_start;
+    if (resume > first) first = resume;
+    for (size_t i = first; i < owner->command_end && i < layout->count; i++) {
+        /* One trailing command index, not a partial rectangle. Resume the
+           same text node without growing the native result or rescanning. */
+        if (at == 4 * 256) {
+            if (js_rt_define_index(ctx, result, at, JS_NewUint32(ctx, (uint32_t)i)) < 0) {
+                JS_FreeValue(ctx, result);
+                return JS_EXCEPTION;
+            }
+            break;
+        }
         const DrawCommand *cmd = &layout->commands[i];
         if (cmd->type != DRAW_TEXT || !cmd->text_length ||
             draw_command_is_text_shadow(cmd) || cmd->width < 0) continue;
@@ -1168,8 +1273,11 @@ JS_RT_GUARDED_NATIVE(static, js_shape_at)(JSContext *context,
     DomBridge *bridge = JS_GetContextOpaque(context);
     int32_t x = 0, y = 0;
     if (argc < 3 || JS_ToInt32(context, &x, argv[1]) < 0
-        || JS_ToInt32(context, &y, argv[2]) < 0) return JS_EXCEPTION;
+        || JS_ToInt32(context, &y, argv[2]) < 0) {
+        return js_rt_throw_type_error_if_clear(context, "missing scroll arguments");
+    }
     lxb_dom_node_t *node = js_rt_bridge_node_arg(context, bridge, argv[0]);
+    if (JS_HasException(context)) return JS_EXCEPTION;
     const LayoutDocument *layout = js_rt_bridge_layout(bridge);
     if (layout == NULL || bridge->stylesheet == NULL
         || !layout_node_has_shapes(node)) return JS_NewInt32(context, 0);
@@ -1254,6 +1362,7 @@ JS_RT_GUARDED_NATIVE(static, js_element_geometry)(JSContext *context,
                Re-resolve the handle after that JavaScript boundary. */
             node = argc < 1 ? NULL
                 : js_rt_bridge_node_arg(context, bridge, argv[0]);
+            if (JS_HasException(context)) return JS_EXCEPTION;
         }
     }
     const LayoutDocument *layout = js_rt_bridge_layout(bridge);
@@ -1345,6 +1454,7 @@ JS_RT_GUARDED_NATIVE(static, js_element_geometry)(JSContext *context,
     if (observe && node != NULL && layout != NULL) {
         lxb_dom_node_t *root = mode == 0 ? NULL
             : js_rt_bridge_node_arg(context, bridge, argv[2]);
+        if (JS_HasException(context)) return JS_EXCEPTION;
         bool found = layout_node_observer_placement(layout, node, root,
                                                     has_margins ? &margins : NULL,
                                                     &placement);
@@ -1392,13 +1502,17 @@ JS_RT_GUARDED_NATIVE(static, js_element_geometry)(JSContext *context,
     y += viewport_dy;
     if (undisplayed) x = y = 0;
     if (mode == -5 && argc >= 5 && bridge) {
-        uint32_t from, to;
+        uint32_t from, to, resume = 0;
+        if (argc > 5) {
+            if (!JS_IsNumber(argv[5])) return JS_NULL;
+            if (JS_ToUint32(context, &resume, argv[5]) < 0) return JS_EXCEPTION;
+        }
         if (!JS_IsNumber(argv[3]) || !JS_IsNumber(argv[4])) return JS_NULL;
         if (JS_ToUint32(context, &from, argv[3]) < 0 ||
             JS_ToUint32(context, &to, argv[4]) < 0) return JS_EXCEPTION;
         return range_text_rects(context, layout, node, from, to,
                                 x - (box ? box->x : 0), y - (box ? box->y : 0),
-                                bridge->page_scroll_y);
+                                bridge->page_scroll_y, resume);
     }
     LayoutNodeBox layout_box;
     if (untransformed && box != NULL && box != &inline_box) {
@@ -1503,9 +1617,7 @@ JS_RT_GUARDED_NATIVE(static, js_element_geometry)(JSContext *context,
        call; every other caller takes the object. */
     bool refill = false;
     if (!fragments_requested && argc > 1) {
-        int is_array = JS_IsArray(context, argv[1]);
-        if (is_array < 0) return JS_EXCEPTION;
-        refill = is_array > 0;
+        if (!js_rt_is_array(context, argv[1], &refill)) return JS_EXCEPTION;
     }
     /* Fragment publication walks retained layout storage. Use a fresh
        native array, not a script-supplied proxy that can replace layout. */
@@ -1555,12 +1667,13 @@ JS_RT_GUARDED_NATIVE(static, js_set_element_scroll)(JSContext *context,
     DomBridge *bridge = JS_GetContextOpaque(context);
     lxb_dom_node_t *node = bridge == NULL || argc < 3 ? NULL
                            : js_rt_bridge_node_arg(context, bridge, argv[0]);
+    if (JS_HasException(context)) return JS_EXCEPTION;
     int32_t x = 0, y = 0;
-    if (node == NULL
-        || JS_ToInt32(context, &x, argv[1]) < 0
-        || JS_ToInt32(context, &y, argv[2]) < 0) {
+    if (node == NULL)
         return JS_ThrowTypeError(context, "invalid element scroll");
-    }
+    if (JS_ToInt32(context, &x, argv[1]) < 0
+        || JS_ToInt32(context, &y, argv[2]) < 0)
+        return JS_EXCEPTION;
     js_rt_bridge_scroll_element(bridge, node, x, y,
                                 argc > 3 && JS_ToBool(context, argv[3]) > 0);
     return JS_TRUE;
@@ -1710,37 +1823,49 @@ static int frame_scope_inherits(ScriptRuntime *host, JSContext *realm,
 static JSValue frame_scope_keys(JSContext *context, ScriptRuntime *host,
                                 size_t slot, JSValueConst query)
 {
-    JSContext *realm = host->frame_realms[slot].context;
-    JSValueConst realm_global = host->frame_realms[slot].global;
+    JSAtom query_atom = JS_ATOM_NULL;
+    if (!JS_IsBool(query)) {
+        query_atom = JS_ValueToAtom(context, query);
+        if (query_atom == JS_ATOM_NULL) return JS_EXCEPTION;
+    }
+    if (host->frame_realms[slot].context == NULL) {
+        if (query_atom != JS_ATOM_NULL) JS_FreeAtom(context, query_atom);
+        return JS_IsBool(query) ? JS_NewArray(context) : JS_FALSE;
+    }
+    JSContext *realm = JS_DupContext(host->frame_realms[slot].context);
+    JSValue realm_global = JS_DupValue(realm, host->frame_realms[slot].global);
     JSValue page_global = JS_GetGlobalObject(host->context);
     JSValue result = JS_UNDEFINED;
     if (!JS_IsBool(query)) {
-        JSAtom atom = JS_ValueToAtom(context, query);
         int found = 0;
-        if (atom == JS_ATOM_NULL) found = -1;
         for (uint32_t i = 0; found == 0 && i < host->frame_page_name_count;
              i++) {
-            if (host->frame_page_names[i].atom != atom) continue;
+            if (host->frame_page_names[i].atom != query_atom) continue;
             found = frame_scope_inherits(host, realm, realm_global,
                                          page_global, i);
             if (found == 0) break;
         }
-        if (atom != JS_ATOM_NULL) JS_FreeAtom(context, atom);
+        JS_FreeAtom(context, query_atom);
         JS_FreeValue(host->context, page_global);
+        JS_FreeValue(realm, realm_global);
+        JS_FreeContext(realm);
         return found < 0 ? JS_EXCEPTION : JS_NewBool(context, found > 0);
     }
     JSPropertyEnum *own = NULL;
     uint32_t own_count = 0;
     if (JS_GetOwnPropertyNames(realm, &own, &own_count, realm_global,
                                JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK) < 0) {
+        JSValue exception = JS_GetException(realm);
         JS_FreeValue(host->context, page_global);
-        return JS_Throw(context, JS_GetException(realm));
+        JS_FreeValue(realm, realm_global);
+        JS_FreeContext(realm);
+        return JS_Throw(context, exception);
     }
     result = JS_NewArray(context);
     uint32_t length = 0;
     for (uint32_t i = 0; !JS_IsException(result) && i < own_count; i++) {
-        if (JS_SetPropertyUint32(context, result, length++,
-                                 JS_AtomToValue(context, own[i].atom)) < 0) {
+        if (js_rt_define_index(context, result, length++,
+                               JS_AtomToValue(context, own[i].atom)) < 0) {
             JS_FreeValue(context, result);
             result = JS_EXCEPTION;
         }
@@ -1752,7 +1877,7 @@ static JSValue frame_scope_keys(JSContext *context, ScriptRuntime *host,
                                              page_global, i);
         if (inherited < 0
             || (inherited > 0
-                && JS_SetPropertyUint32(
+                && js_rt_define_index(
                        context, result, length++,
                        JS_AtomToValue(context,
                                       host->frame_page_names[i].atom)) < 0)) {
@@ -1761,6 +1886,8 @@ static JSValue frame_scope_keys(JSContext *context, ScriptRuntime *host,
         }
     }
     JS_FreeValue(host->context, page_global);
+    JS_FreeValue(realm, realm_global);
+    JS_FreeContext(realm);
     return result;
 }
 
@@ -2013,7 +2140,8 @@ JSValue js_rt_blob_fits(JSContext *context, JSValueConst this_value,
 {
     (void) this_value;
     double size = 0.0;
-    if (argc < 1 || JS_ToFloat64(context, &size, argv[0]) < 0)
+    if (argc < 1) return JS_ThrowTypeError(context, "size required");
+    if (JS_ToFloat64(context, &size, argv[0]) < 0)
         return JS_EXCEPTION;
     DomBridge *bridge = JS_GetContextOpaque(context);
     ScriptRuntime *runtime = bridge == NULL ? NULL : bridge->host;
@@ -2058,11 +2186,11 @@ static JSValue js_storage_set(JSContext *context, JSValueConst this_value,
     }
     size_t key_length = 0;
     const char *key = JS_ToCStringLen(context, &key_length, argv[1]);
+    if (key == NULL) return JS_EXCEPTION;
     size_t value_length = 0;
     const char *value = JS_ToCStringLen(context, &value_length, argv[2]);
-    if (key == NULL || value == NULL) {
-        if (key != NULL) JS_FreeCString(context, key);
-        if (value != NULL) JS_FreeCString(context, value);
+    if (value == NULL) {
+        JS_FreeCString(context, key);
         return JS_EXCEPTION;
     }
     bool stored = browser_session_storage_set_scoped(
@@ -2254,21 +2382,28 @@ static JSValue js_console_log(JSContext *context, JSValueConst this_value,
     const char *level = argc > 0 ? JS_ToCString(context, argv[0]) : NULL;
     fprintf(stderr, "page-console[%s]", level == NULL ? "log" : level);
     if (level != NULL) JS_FreeCString(context, level);
+    else if (argc > 0 && JS_HasException(context))
+        JS_FreeValue(context, JS_GetException(context));
     for (int i = 1; i < argc; i++) {
         const char *value = JS_ToCString(context, argv[i]);
         fprintf(stderr, " %s", value == NULL ? "<unprintable>" : value);
         if (value != NULL) JS_FreeCString(context, value);
+        else if (JS_HasException(context))
+            JS_FreeValue(context, JS_GetException(context));
         if (JS_IsObject(argv[i])) {
             JSValue stack = JS_GetPropertyStr(context, argv[i], "stack");
             if (JS_IsString(stack)) {
                 const char *trace = JS_ToCString(context, stack);
-                if (trace != NULL && trace[0] != '\0') {
-                    fprintf(stderr, "\n%s", trace);
+                if (trace != NULL) {
+                    if (trace[0] != '\0') fprintf(stderr, "\n%s", trace);
                     JS_FreeCString(context, trace);
                 }
             }
             JS_FreeValue(context, stack);
         }
+        /* What could not be printed is not the page's error. */
+        if (JS_HasException(context))
+            JS_FreeValue(context, JS_GetException(context));
     }
     fputc('\n', stderr);
     return JS_UNDEFINED;
@@ -2286,9 +2421,11 @@ static JSValue js_parse_url(JSContext *context, JSValueConst this_value,
     if (bridge == NULL || argc < 1) return JS_NULL;
     size_t input_length = 0, other_length = 0;
     int32_t part = -1;
-    if (argc > 2 && !JS_IsUndefined(argv[2])
-        && (JS_ToInt32(context, &part, argv[2]) < 0 || part < 0
-            || part >= WEB_URL_PART_COUNT)) return JS_EXCEPTION;
+    if (argc > 2 && !JS_IsUndefined(argv[2])) {
+        if (JS_ToInt32(context, &part, argv[2]) < 0) return JS_EXCEPTION;
+        if (part < 0 || part >= WEB_URL_PART_COUNT)
+            return JS_ThrowRangeError(context, "invalid URL part");
+    }
     const char *input = JS_ToCStringLen(context, &input_length, argv[0]);
     if (input == NULL) return JS_EXCEPTION;
     const char *other = NULL;
@@ -2327,16 +2464,14 @@ static JSValue js_parse_url(JSContext *context, JSValueConst this_value,
         };
         result = JS_NewArray(context);
         bool made = !JS_IsException(result)
-            && JS_DefinePropertyValueUint32(
+            && js_rt_define_index(
                    context, result, 0,
-                   JS_NewStringLen(context, url.data, url.length),
-                   JS_PROP_C_W_E) >= 0;
+                   JS_NewStringLen(context, url.data, url.length)) >= 0;
         for (uint32_t i = 0;
              made && i < sizeof(offsets) / sizeof(offsets[0]); i++)
-            made = JS_DefinePropertyValueUint32(
+            made = js_rt_define_index(
                 context, result, i + 1u,
-                JS_NewInt64(context, (int64_t) offsets[i]),
-                JS_PROP_C_W_E) >= 0;
+                JS_NewInt64(context, (int64_t) offsets[i])) >= 0;
         if (!made) {
             JS_FreeValue(context, result);
             result = JS_EXCEPTION;
@@ -2519,10 +2654,7 @@ static JSValue js_secure_context(JSContext *context,
     /* Bind the answer to the native document identity.  Page script can
        replace or poison Location accessors, but it cannot promote an
        untrustworthy transport into a secure context. */
-    return JS_NewBool(context,
-                      bridge != NULL && bridge->document_url != NULL
-                      && tilefinch_url_potentially_trustworthy(
-                             bridge->document_url));
+    return JS_NewBool(context, js_rt_bridge_is_secure_context(bridge));
 }
 
 /* Lower-case an ASCII DNS name into output; false for anything a host
@@ -3195,6 +3327,10 @@ static JSValue js_validation_phase(JSContext *context,
         if (JS_IsException(buffer)) return buffer;
         size_t capacity = 0;
         uint8_t *bytes = JS_GetArrayBuffer(context, &capacity, buffer);
+        if (bytes == NULL && JS_HasException(context)) {
+            JS_FreeValue(context, buffer);
+            return JS_EXCEPTION;
+        }
         if (bytes && element == sizeof(uint32_t) && offset % sizeof(uint32_t) == 0u
             && offset <= capacity && length <= capacity - offset
             && length % sizeof(uint32_t) == 0u
@@ -3231,7 +3367,17 @@ static JSValue js_validation_hash_bytes(JSContext *context,
     if (JS_IsException(output)) {JS_FreeValue(context, input); return output;}
     size_t in_capacity = 0, out_capacity = 0;
     uint8_t *in = JS_GetArrayBuffer(context, &in_capacity, input);
+    if (in == NULL && JS_HasException(context)) {
+        JS_FreeValue(context, output);
+        JS_FreeValue(context, input);
+        return JS_EXCEPTION;
+    }
     uint8_t *out = JS_GetArrayBuffer(context, &out_capacity, output);
+    if (out == NULL && JS_HasException(context)) {
+        JS_FreeValue(context, output);
+        JS_FreeValue(context, input);
+        return JS_EXCEPTION;
+    }
     bool okay = in && out && in_offset <= in_capacity
         && in_length <= in_capacity - in_offset && count <= in_length
         && out_offset <= out_capacity && out_length <= out_capacity - out_offset
@@ -3612,6 +3758,7 @@ static const JsRtNative runtime_natives_second[] = {
     { "__tilefinchMediaCapturePermission", js_media_capture_permission, 0,
       JS_RT_NATIVE_TRANSIENT },
     { "__tilefinchSetControlValue", js_dom_set_control_value, 2, 0 },
+    { "__tilefinchControlConstraints", js_dom_constraints, 1, JS_RT_NATIVE_TRANSIENT },
     { "__tilefinchControlChecked", js_dom_control_checked, 1,
       JS_RT_NATIVE_TRANSIENT },
     { "__tilefinchFormDirection", js_dom_form_direction, 1,
@@ -3717,8 +3864,9 @@ static const JsRtNative runtime_natives_third[] = {
     { "__tilefinchGeometry", js_element_geometry, 1, 0 },
     { "__tilefinchShapeAt", js_shape_at, 3, 0 },
     { "__tilefinchSetElementScroll", js_set_element_scroll, 4, 0 },
-    { "__tilefinchBindFrameRealm", js_bind_frame_realm, 3, 0 },
-    { "__tilefinchFrameScope", js_frame_scope, 1, 0 },
+    { "__tilefinchBindFrameRealm", js_bind_frame_realm, 3,
+      JS_RT_NATIVE_TRANSIENT },
+    { "__tilefinchFrameScope", js_frame_scope, 1, JS_RT_NATIVE_TRANSIENT },
     { "__tilefinchParserWrite",
       js_dom_parser_write, 1, JS_RT_NATIVE_TRANSIENT },
 };
@@ -3824,7 +3972,7 @@ bool js_runtime_install_globals(ScriptRuntime *host, JSValue global,
         JS_FreeValue(host->context, math);
     }
     if (setup_ok) {
-        setup_ok = JS_SetPropertyStr(
+        setup_ok = js_rt_define_field(
             host->context, global, "__tilefinchLocationHref",
             JS_NewString(host->context, options->location_href == NULL
                                             ? host->document_url
@@ -3836,13 +3984,13 @@ bool js_runtime_install_globals(ScriptRuntime *host, JSValue global,
         if (strlen(document_referrer) >= TILEFINCH_URL_SERIALIZED_LIMIT) {
             setup_ok = false;
         } else {
-            setup_ok = JS_SetPropertyStr(
+            setup_ok = js_rt_define_field(
                 host->context, global, "__tilefinchDocumentReferrer",
                 JS_NewString(host->context, document_referrer)) >= 0;
         }
     }
     if (setup_ok) {
-        setup_ok = JS_SetPropertyStr(
+        setup_ok = js_rt_define_field(
             host->context, global, "__tilefinchPerformanceTimeOrigin",
             JS_NewFloat64(
                 host->context, (double) performance_time_origin_ms)) >= 0;
@@ -3853,20 +4001,20 @@ bool js_runtime_install_globals(ScriptRuntime *host, JSValue global,
            Worker navigators mirror this value. */
         const char *site_user_agent =
             site_identity_user_agent_override(host->top_level_url);
-        setup_ok = JS_SetPropertyStr(
+        setup_ok = js_rt_define_field(
             host->context, global, "__tilefinchBrowserUserAgent",
             JS_NewString(host->context, site_user_agent != NULL
                 ? site_user_agent : TILEFINCH_BROWSER_USER_AGENT)) >= 0;
     }
     if (setup_ok) {
-        setup_ok = JS_SetPropertyStr(
+        setup_ok = js_rt_define_field(
             host->context, global, "__tilefinchBrowserBrand",
             JS_NewString(host->context, TILEFINCH_BROWSER_BRAND)) >= 0
-            && JS_SetPropertyStr(
+            && js_rt_define_field(
                 host->context, global, "__tilefinchBrowserBrandVersion",
                 JS_NewString(host->context,
                              TILEFINCH_BROWSER_BRAND_VERSION)) >= 0
-            && JS_SetPropertyStr(
+            && js_rt_define_field(
                 host->context, global, "__tilefinchBrowserFullVersion",
                 JS_NewString(host->context,
                              TILEFINCH_BROWSER_FULL_VERSION)) >= 0;
@@ -3875,38 +4023,38 @@ bool js_runtime_install_globals(ScriptRuntime *host, JSValue global,
     if (setup_ok) {
         JSValue profile = JS_NewObjectProto(host->context, JS_NULL);
         setup_ok = !JS_IsException(profile)
-            && JS_SetPropertyStr(host->context, profile, "platform",
+            && js_rt_define_field(host->context, profile, "platform",
                 JS_NewString(host->context, TILEFINCH_PLATFORM_JS_NAME)) >= 0
-            && JS_SetPropertyStr(host->context, profile, "uaPlatform",
+            && js_rt_define_field(host->context, profile, "uaPlatform",
                 JS_NewString(host->context, TILEFINCH_PLATFORM_NAME)) >= 0
-            && JS_SetPropertyStr(host->context, profile, "arch",
+            && js_rt_define_field(host->context, profile, "arch",
                 JS_NewString(host->context, TILEFINCH_PLATFORM_ARCH)) >= 0
-            && JS_SetPropertyStr(host->context, profile, "bits",
+            && js_rt_define_field(host->context, profile, "bits",
                 JS_NewString(host->context, TILEFINCH_PLATFORM_BITNESS)) >= 0
-            && JS_SetPropertyStr(host->context, profile, "formFactor",
+            && js_rt_define_field(host->context, profile, "formFactor",
                 JS_NewString(host->context, TILEFINCH_PLATFORM_FORM_FACTOR)) >= 0
-            && JS_SetPropertyStr(host->context, profile, "model",
+            && js_rt_define_field(host->context, profile, "model",
                 JS_NewString(host->context, TILEFINCH_PLATFORM_MODEL)) >= 0
-            && JS_SetPropertyStr(host->context, profile, "ver",
+            && js_rt_define_field(host->context, profile, "ver",
                 JS_NewString(host->context, TILEFINCH_PLATFORM_VERSION)) >= 0
-            && JS_SetPropertyStr(host->context, profile, "mobile",
+            && js_rt_define_field(host->context, profile, "mobile",
                 JS_NewBool(host->context, TILEFINCH_PLATFORM_MOBILE_JS)) >= 0
-            && JS_SetPropertyStr(host->context, profile, "cores",
+            && js_rt_define_field(host->context, profile, "cores",
                 JS_NewInt32(host->context, 4)) >= 0
-            && JS_SetPropertyStr(host->context, profile, "mem",
+            && js_rt_define_field(host->context, profile, "mem",
                 JS_NewFloat64(host->context, 4.0)) >= 0
-            && JS_SetPropertyStr(host->context, profile, "connectionType",
+            && js_rt_define_field(host->context, profile, "connectionType",
                 JS_NewString(host->context, "unknown")) >= 0
-            && JS_SetPropertyStr(host->context, profile, "downlinkMax",
+            && js_rt_define_field(host->context, profile, "downlinkMax",
                 JS_NewFloat64(host->context, INFINITY)) >= 0
-            && JS_SetPropertyStr(host->context, profile, "effectiveType",
+            && js_rt_define_field(host->context, profile, "effectiveType",
                 JS_NewString(host->context, "4g")) >= 0
-            && JS_SetPropertyStr(host->context, profile, "rtt",
+            && js_rt_define_field(host->context, profile, "rtt",
                 JS_NewInt32(host->context, 50)) >= 0
-            && JS_SetPropertyStr(host->context, profile, "downlink",
+            && js_rt_define_field(host->context, profile, "downlink",
                 JS_NewFloat64(host->context, 10.0)) >= 0;
         if (setup_ok) {
-            setup_ok = JS_SetPropertyStr(
+            setup_ok = js_rt_define_field(
                 host->context, global, "__tilefinchPlatformProfile", profile) >= 0;
         } else {
             JS_FreeValue(host->context, profile);
@@ -3999,7 +4147,7 @@ bool js_runtime_install_globals(ScriptRuntime *host, JSValue global,
                    && runtime_install_named_methods(host->context, global);
     }
     if (setup_ok) {
-        setup_ok = JS_SetPropertyStr(host->context, js_document, "title",
+        setup_ok = js_rt_define_field(host->context, js_document, "title",
             JS_NewString(host->context, document->title == NULL ? "" : document->title)) >= 0;
         if (setup_ok) {
             JSAtom current_script_atom = JS_NewAtom(

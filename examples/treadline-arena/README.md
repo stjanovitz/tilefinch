@@ -270,11 +270,10 @@ save starts fresh.
 - Medals unlock theater ribbons, Quick Match paints, Quick Mines (10 medals)
   and Fast Command (20 medals); the sidegrades apply inside the campaign only.
 
-Campaign runs record and replay like other modes: mission, faults,
-difficulty and every save-derived input travel in the replay code.
-Menus are laid out for 480x272 with text about 25% larger than the first
-campaign build: the briefing radio pages two lines at a time (L/R pages back),
-a focused Range Fault explains itself in the message line, and the legend names
+Campaign runs record and replay like other modes: mission, faults, difficulty
+and every save-derived input travel in the replay code. Menus are laid out for
+480x272: the briefing radio pages two lines at a time (L/R pages back), a
+focused Range Fault explains itself in the message line, and the legend names
 what L/R does on each screen.
 
 How the campaign is built and checked: see
@@ -282,9 +281,9 @@ How the campaign is built and checked: see
 
 ## Practice Range
 
-**Practice Range** on the main menu (or on Quick Match; Daily moved to Quick
-Match's MODE choice to make room) opens a calm range: nothing shoots back, your
-tank takes no damage, and there is no timer or game over.
+**Practice Range** on the main menu (or on Quick Match) opens a calm range:
+nothing shoots back, your tank takes no damage, and there is no timer or game
+over.
 
 - **Layout.** A target lane straight ahead with targets at about 5, 9 and 12
   units (gold); a bank yard to its side whose deflector walls hide two cyan
@@ -335,8 +334,7 @@ flap. Each theater has its own motif: the Proving Yard's is Marshal's warm
 bugle-call theme, which the victory fanfare quotes. Vesper's yearning minor
 sixth turns major when she fights beside you. Sunset descends evenly and
 coldly. The Practice Range and the last match stay calm, and Whiteout and
-Lights Out never announce a hidden foe. The title theme keeps the old menu
-melody's contour.
+Lights Out never announce a hidden foe.
 
 Settings > Audio has **Music** (Full, Off, or Menus for the title and result
 screens only; Full is the default) and **Music volume** (Low, Mid, High).
@@ -594,20 +592,19 @@ retired Classic look under `lk` loads normally and the value is ignored.
 
 ### Aim guide and tracer drawing
 
-Guide lines and tracers are optional geometry: each leg is one thin ribbon,
-so Sight draws three boxes (like the reticle it replaced), Full at most five,
-and the tracer one or two; each set is admitted whole or dropped when a
-crowded frame has no room. Every extra box costs frame time on a PSP, which
-is why the legs are not dashed. They are visual only; no
-simulation, bot, control or replay state reads them. Replays record the
-guide level.
+Guide lines and tracers are optional geometry: each leg is one thin ribbon, so
+Sight draws three boxes, Full at most five, and the tracer one or two; each
+set is admitted whole or dropped when a crowded frame has no room. Every extra
+box costs frame time on a PSP, which is why the legs are not dashed. They are
+visual only; no simulation, bot, control or replay state reads them. Replays
+record the guide level.
 
 ### Campaign internals
 
 Progress is saved locally after every mission under `treadline-campaign-v1`.
 `campaign.js` attaches to `game.js` through nine bounded hooks (`attach`,
 `arena`, `tick`, `damage`, `owns`, `hidesHits`, `concealed`, `objective` and
-`menu`) and adds no draw call, texture or steady-state allocation.
+`showMenu`) and adds no draw call, texture or steady-state allocation.
 
 `python3 scripts/check-treadline-menu-layout.py [--shots DIR]` lays every
 menu screen out in the host lab and fails on clipped labels, panel scrolling
@@ -622,8 +619,10 @@ damage hooks while the range runs and lends it the menu. The range borrows
 the generated-arena slot with the slot's fixed shape (eight walls, two
 ramps), so it adds no geometry upload, texture or draw call; targets are the
 existing bot tanks with their AI switched off (`tank.inert`) and no cannon.
-`game.js` reads the inert flag, `practice.on` and the Range's aim guide level
-(`practice.aimLevel`), and exposes four bridge entries.
+`game.js` reads the inert flag, `practice.on`, the Range's aim guide level
+(`practice.aimLevel`, stepped by `practice.cycleAim`) and its slalom marker
+(`practice.markerX`, `practice.markerZ`); `practice.js` reaches the game
+through the bridge that `campaign.js` passes to its `attach`.
 
 Best times and totals are saved in the campaign save under `pr` with their
 own version. The range never records because live class, gadget and target

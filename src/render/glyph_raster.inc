@@ -93,7 +93,7 @@ static bool glyph_prefilter(TileCache *cache, const FontFace *face,
     size_t height = (size_t) glyph->height + 2u;
     if (height > SIZE_MAX / width
         || width * height > TILEFINCH_GLYPH_CACHE_BYTES) return false;
-    unsigned char *pixels = budget_malloc(cache->budget, width * height);
+    unsigned char *pixels = budget_alloc_array(cache->budget, width, height);
     if (pixels == NULL) return false;
     for (int row = -1; row <= glyph->height; row++) {
         for (int column = -1; column <= glyph->width; column++) {
@@ -411,7 +411,7 @@ static bool glyph_text_face(const LayoutDocument *layout,
             draw_command_font_family(command), false, out->text.bold_face,
             out->text.weight);
     out->humanist_profile = glyph_humanist_profile(
-        layout->fonts, out->text.face, out->text.metric_family,
+        layout->fonts, out->text.face, out->text.metric_family & ~FONT_METRIC_TABULAR,
         out->text.bold_face, draw_command_font_italic(command),
         out->text.synthetic_bold, out->synthetic_italic);
     return true;
@@ -476,6 +476,7 @@ static void rasterize_truetype_text(TileCache *cache, RasterTarget *target,
     bool synthetic_bold = state.text.synthetic_bold;
     bool metric_bold = state.text.bold_face;
     FontFamily metric_family = state.text.metric_family;
+    int digit_cell = -1;
     unsigned humanist_profile = state.humanist_profile;
     int pixel_height_fixed = draw_command_text_font_size_fixed(command);
     if (pixel_height_fixed > TILEFINCH_FONT_RASTER_PIXEL_LIMIT * 64) {
@@ -635,6 +636,11 @@ static void rasterize_truetype_text(TileCache *cache, RasterTarget *target,
         FontGlyph temporary;
         memset(&temporary, 0, sizeof(temporary));
         bool smoothed = false;
+        bool tabular = (metric_family & FONT_METRIC_TABULAR) && codepoint - '0' < 10u;
+        if (tabular && digit_cell < 0)
+            digit_cell = font_text_width_for_family_at_size_fixed(face,
+                metric_family & ~FONT_METRIC_TABULAR, "0", 1, pixel_height_fixed,
+                synthetic_bold, metric_bold);
         int pen_x;
         unsigned x_phase = 0;
         /* At very small sizes, rounding each glyph to a whole pixel distorts
@@ -652,6 +658,13 @@ static void rasterize_truetype_text(TileCache *cache, RasterTarget *target,
             humanist_profile, x_phase,
             &temporary, &smoothed);
         if (glyph == NULL) break;
+        int advance = font_glyph_advance_for_family_at_size_fixed(
+            metric_family & ~FONT_METRIC_TABULAR, codepoint, pixel_height_fixed,
+            synthetic_bold, metric_bold, glyph->advance_fixed);
+        if (tabular && digit_cell >= 0) {
+            pen_x += (digit_cell - advance) / 128;
+            advance = digit_cell;
+        }
         int first_row = smoothed ? 0 : -1;
         int last_row = smoothed ? glyph->height - 1 : glyph->height;
         int first_column = smoothed ? 0 : -1;
@@ -812,9 +825,7 @@ static void rasterize_truetype_text(TileCache *cache, RasterTarget *target,
             }
         }
         if (bidi_command == NULL) {
-            pen_x_fixed += font_glyph_advance_for_family_at_size_fixed(
-                metric_family, codepoint, pixel_height_fixed,
-                synthetic_bold, metric_bold, glyph->advance_fixed);
+            pen_x_fixed += advance;
         }
         previous = provider_sequence ? 0 : codepoint;
         font_glyph_destroy(face, &temporary);
@@ -896,22 +907,48 @@ static void rasterize_text_line(TileCache *cache, RasterTarget *target,
     int64_t command_right = (int64_t) command->x + source_width;
     if (rotation != 0) {
         unsigned alpha = 255u * command->opacity_scale / 256u;
-        for (int source_y = offset;
-             alpha != 0 && source_y < offset + thickness; source_y++) {
-            for (int source_x = 0; source_x < source_width; source_x++) {
-                int draw_x = source_x, draw_y = source_y;
+        if (alpha == 0 || thickness <= 0 || source_width <= 0) return;
+        /* Clip source_x to the target viewport along the rotated axis so
+           wide rotated runs never spin over offscreen pixels. */
+        int sx_begin = 0, sx_end = source_width;
+        if (rotation == 1u) {
+            int64_t lo = (int64_t) target->top - command->y;
+            int64_t hi = (int64_t) target->bottom - command->y;
+            if (lo > sx_begin) sx_begin = lo > INT_MAX ? INT_MAX : (int) lo;
+            if (hi < sx_end) sx_end = hi < INT_MIN ? INT_MIN : (int) hi;
+        } else if (rotation == 2u) {
+            int64_t lo = (int64_t) command->x + source_width - target->right;
+            int64_t hi = (int64_t) command->x + source_width - target->left;
+            if (lo > sx_begin) sx_begin = lo > INT_MAX ? INT_MAX : (int) lo;
+            if (hi < sx_end) sx_end = hi < INT_MIN ? INT_MIN : (int) hi;
+        } else {
+            int64_t lo = (int64_t) command->y + source_width - target->bottom;
+            int64_t hi = (int64_t) command->y + source_width - target->top;
+            if (lo > sx_begin) sx_begin = lo > INT_MAX ? INT_MAX : (int) lo;
+            if (hi < sx_end) sx_end = hi < INT_MIN ? INT_MIN : (int) hi;
+        }
+        if (sx_begin >= sx_end) return;
+        for (int step = 0; step < thickness; step++) {
+            int64_t sy = (int64_t) offset + step;
+            for (int source_x = sx_begin; source_x < sx_end; source_x++) {
+                int64_t draw_x = source_x, draw_y = sy;
                 if (rotation == 1u) {
-                    draw_x = source_height - 1 - source_y;
+                    draw_x = (int64_t) source_height - 1 - sy;
                     draw_y = source_x;
                 } else if (rotation == 2u) {
-                    draw_x = source_width - 1 - source_x;
-                    draw_y = source_height - 1 - source_y;
+                    draw_x = (int64_t) source_width - 1 - source_x;
+                    draw_y = (int64_t) source_height - 1 - sy;
                 } else {
-                    draw_x = source_y;
-                    draw_y = source_width - 1 - source_x;
+                    draw_x = sy;
+                    draw_y = (int64_t) source_width - 1 - source_x;
                 }
-                blend_pixel(target, command->x + draw_x,
-                            command->y + draw_y, command->color, alpha);
+                int64_t wx = (int64_t) command->x + draw_x;
+                int64_t wy = (int64_t) command->y + draw_y;
+                if (wx >= target->left && wx < target->right
+                    && wy >= target->top && wy < target->bottom) {
+                    blend_pixel(target, (int) wx, (int) wy,
+                                command->color, alpha);
+                }
             }
         }
         return;

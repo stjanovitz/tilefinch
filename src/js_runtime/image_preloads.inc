@@ -414,11 +414,20 @@ static const uint8_t *picture_blob_bytes(JSContext *context,
     size_t offset = 0, element = 0, whole = 0;
     *size = 0;
     JSValue view = JS_GetPropertyStr(context, state, "bytes");
-    JSValue buffer = JS_GetTypedArrayBuffer(context, view, &offset, size,
-                                            &element);
+    JSValue buffer = JS_IsException(view)
+        ? JS_EXCEPTION
+        : JS_GetTypedArrayBuffer(context, view, &offset, size, &element);
     const uint8_t *data = JS_IsException(buffer) ? NULL
         : JS_GetArrayBuffer(context, &whole, buffer);
-    if (data == NULL) JS_FreeValue(context, JS_GetException(context));
+    if (JS_HasException(context)) {
+        JS_FreeValue(context, JS_GetException(context));
+        data = NULL;
+        *size = 0;
+    } else if (element != 1u || offset > whole || *size > whole - offset
+               || (data == NULL && *size != 0u)) {
+        data = NULL;
+        *size = 0;
+    }
     JS_FreeValue(context, buffer);
     JS_FreeValue(context, view);
     return data == NULL ? NULL : data + offset;
@@ -444,18 +453,13 @@ static JSValueConst picture_blob_claim(ScriptRuntime *runtime, uint64_t hash,
     if (blobs->added > blobs->kept + 8u
         || (blobs->added != 0 && blobs->added_bytes > blobs->kept_bytes))
         js_rt_picture_blobs_sweep(runtime);
-    if (blobs->count == blobs->capacity) {
-        size_t capacity = blobs->capacity == 0 ? 8u : blobs->capacity * 2u;
-        void *items = budget_realloc_category(
-            runtime->budget, BUDGET_CATEGORY_JAVASCRIPT, blobs->items,
-            capacity * sizeof(*blobs->items));
-        if (items == NULL) return JS_UNDEFINED;
-        blobs->items = items;
-        blobs->capacity = capacity;
-    }
     const char *fragment = memchr(source, '#', length);
     JSValue url = JS_NewStringLen(
         context, source, fragment == NULL ? length : (size_t) (fragment - source));
+    if (JS_IsException(url)) {
+        JS_FreeValue(context, JS_GetException(context));
+        return JS_UNDEFINED;
+    }
     JSValue state = JS_UNDEFINED;
     bool found = js_runtime_call_host(runtime, SCRIPT_HOST_PICTURE_BLOB, 1,
                                       &url, &state) && JS_IsObject(state);
@@ -466,6 +470,31 @@ static JSValueConst picture_blob_claim(ScriptRuntime *runtime, uint64_t hash,
     }
     size_t size = 0;
     (void) picture_blob_bytes(context, state, &size);
+    /* Re-read runtime->picture_blobs and grow capacity AFTER JS reentrancy so
+       reentrant claims cannot overflow blobs->items. */
+    blobs = runtime->picture_blobs;
+    if (blobs == NULL) {
+        JS_FreeValue(context, state);
+        return JS_UNDEFINED;
+    }
+    for (size_t i = 0; i < blobs->count; i++) {
+        if (blobs->items[i].source_hash != hash) continue;
+        blobs->items[i].fresh = true;
+        JS_FreeValue(context, state);
+        return blobs->items[i].state;
+    }
+    if (blobs->count == blobs->capacity) {
+        size_t capacity = blobs->capacity == 0 ? 8u : blobs->capacity * 2u;
+        void *items = budget_realloc_category(
+            runtime->budget, BUDGET_CATEGORY_JAVASCRIPT, blobs->items,
+            capacity * sizeof(*blobs->items));
+        if (items == NULL) {
+            JS_FreeValue(context, state);
+            return JS_UNDEFINED;
+        }
+        blobs->items = items;
+        blobs->capacity = capacity;
+    }
     blobs->items[blobs->count].source_hash = hash;
     blobs->items[blobs->count].state = state;
     blobs->items[blobs->count].bytes = size;
@@ -487,17 +516,23 @@ int js_rt_picture_blob_read(void *opaque, Budget *budget, uint64_t source_hash,
     int result = DATA_URL_INVALID;
     size_t size = 0;
     const uint8_t *data = picture_blob_bytes(context, state, &size);
-    if (size > maximum) {
+    if (data == NULL && size != 0) {
+        result = DATA_URL_INVALID;
+    } else if (size > maximum) {
         result = DATA_URL_TOO_LARGE;
     } else if ((*body = budget_malloc(budget, size + 1u)) == NULL) {
         result = DATA_URL_NO_MEMORY;
     } else {
-        if (data != NULL) memcpy(*body, data, size);
+        if (size != 0) memcpy(*body, data, size);
         (*body)[size] = '\0';
         *body_length = size;
         result = DATA_URL_DECODED;
         JSValue value = JS_GetPropertyStr(context, state, "type");
-        const char *text = JS_ToCString(context, value);
+        const char *text = JS_IsException(value)
+            ? NULL : JS_ToCString(context, value);
+        if (text == NULL && JS_HasException(context)) {
+            JS_FreeValue(context, JS_GetException(context));
+        }
         snprintf(type, capacity, "%s", text == NULL ? "" : text);
         JS_FreeCString(context, text);
         JS_FreeValue(context, value);

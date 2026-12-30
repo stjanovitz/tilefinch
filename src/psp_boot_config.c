@@ -11,6 +11,7 @@
 #include "tilefinch/install_paths.h"
 #include "tilefinch/frame_lite.h"
 #include "tilefinch/platform.h"
+#include "tilefinch/security_gate.h"
 #include "tilefinch/site_adapter.h"
 #include "tilefinch/update.h"
 
@@ -206,6 +207,8 @@ void psp_boot_config_disable_automation(PspBootConfig *config)
     config->validation_media_full_audio_window = 1;
     config->validation_update_auto = 0;
     config->validation_update_url[0] = '\0';
+    config->module_cache_dir[0] = '\0';
+    config->module_cache_write = 0;
     config->input_script[0] = '\0';
     config->exit_to[0] = '\0';
 #if !defined(__PSP__) || defined(TILEFINCH_PSP_VALIDATION_LOG)
@@ -488,6 +491,8 @@ static BootConfigLoad psp_boot_config_load_one(
             loaded_slice_parser_progress = atol(value);
         } else if (strcmp(line, "validation_input_reference") == 0) {
             if (strcmp(value, "0") && strcmp(value, "1")) {
+                if (warning != NULL)
+                    warning(warning_context, path, line_number, line);
                 complete = false;
                 break;
             }
@@ -638,6 +643,9 @@ static bool boot_config_write_key(FILE *file, const PspBootConfig *config,
     case 3: value = config->developer_package_url; break;
     case 4: value = config->experimental_wide_video; break;
     default: value = config->exit_to; break;
+    }
+    for (const unsigned char *p = (const unsigned char *) value; *p != '\0'; p++) {
+        if (*p < 0x20u || *p == 0x7fu) return false;
     }
     return fputs(name, file) >= 0 && fputc('=', file) != EOF
         && fputs(value, file) >= 0 && fputs(eol, file) >= 0;
@@ -797,10 +805,13 @@ bool psp_boot_config_validate(
         } \
     } while (0)
     REQUIRE_CONFIG(config != NULL, "config");
-    REQUIRE_CONFIG(
-        strncmp(config->url, "https://", 8) == 0
-            || strncmp(config->url, "http://", 7) == 0,
-        "url");
+    bool url_clean = strncmp(config->url, "https://", 8) == 0
+        || strncmp(config->url, "http://", 7) == 0;
+    for (const unsigned char *p = (const unsigned char *) config->url;
+         url_clean && *p != '\0'; p++) {
+        if (*p < 0x20u || *p == 0x7fu) url_clean = false;
+    }
+    REQUIRE_CONFIG(url_clean, "url");
     REQUIRE_CONFIG(config->ticks >= 0 && config->ticks <= 600000, "ticks");
     REQUIRE_CONFIG(
         config->tick_ms >= 1 && config->tick_ms <= 1000, "tick_ms");
@@ -1046,10 +1057,21 @@ bool psp_boot_config_validate(
     /* A leaf name beside the EBOOT. Rejecting separators keeps a boot file
        from naming an arbitrary path on the Memory Stick. */
     REQUIRE_CONFIG(
-        strchr(config->input_script, '/') == NULL
-            && strchr(config->input_script, '\\') == NULL
-            && strstr(config->input_script, "..") == NULL,
+        tilefinch_security_gate_safe_path(
+            config->input_script, TILEFINCH_SAFE_PATH_LEAF),
         "input_script");
+    REQUIRE_CONFIG(
+        tilefinch_security_gate_safe_path(
+            config->module_cache_dir, TILEFINCH_SAFE_PATH_CONFIG),
+        "module_cache_dir");
+    REQUIRE_CONFIG(
+        tilefinch_security_gate_safe_path(
+            config->js_bench_dir, TILEFINCH_SAFE_PATH_CONFIG),
+        "js_bench_dir");
+    REQUIRE_CONFIG(
+        tilefinch_security_gate_safe_path(
+            config->trace, TILEFINCH_SAFE_PATH_CONFIG),
+        "trace");
 #undef REQUIRE_CONFIG
     return true;
 }

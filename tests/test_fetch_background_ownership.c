@@ -115,6 +115,16 @@ static void test_redirect_cookie_overflow_policy(void)
     CHECK(!fetch_background_redirect_cookie_overflow_fatal(
         false, 200, true));
 
+    /* A redirect's body is left out whoever follows it, and a long one
+       ends the hop instead of failing it. */
+    CHECK(fetch_background_redirect_body_unread(302, true));
+    CHECK(fetch_background_redirect_body_unread(308, true));
+    CHECK(!fetch_background_redirect_body_unread(302, false));
+    CHECK(!fetch_background_redirect_body_unread(300, true));
+    CHECK(!fetch_background_redirect_body_unread(200, true));
+    CHECK(!fetch_background_redirect_drain_ended(64u * 1024u));
+    CHECK(fetch_background_redirect_drain_ended(64u * 1024u + 1u));
+
     /* A followed redirect's Location must arrive whole in the buffer the
        worker keeps it in, whatever the header snapshot held. */
     CHECK(!fetch_background_redirect_location_lost(302, 20u, 64u));

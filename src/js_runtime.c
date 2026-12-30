@@ -585,6 +585,16 @@ static bool runtime_capture_trusted_hooks(ScriptRuntime *host,
             && JS_IsFunction(host->context, host->host_trusted_event)
             && JS_IsObject(host->dom_share)
             && js_runtime_capture_host_callbacks(host, global);
+        /* A query of parsed defaults needs the trusted node wrapper above.
+           No author script runs until the CSS validity bits are ready. */
+        if (evaluated && host->document && host->document->authored_constraints_present) {
+            JSValue init = JS_GetPropertyStr(host->context, host->dom_share, "initConstraints");
+            JSValue done = JS_IsException(init) ? JS_EXCEPTION
+                : JS_Call(host->context, init, JS_UNDEFINED, 0, NULL);
+            evaluated = !JS_IsException(done);
+            JS_FreeValue(host->context, done);
+            JS_FreeValue(host->context, init);
+        }
         /* The marker sets an event's isTrusted. compat.js leaves it for
            this capture only; a page that could call it could forge
            trusted events. dom.js's share is left for it too: a page that
@@ -715,6 +725,14 @@ static void runtime_document_policy_changed(void *opaque)
 #if defined(TILEFINCH_QUICKJS_DYNAMIC_CODE_POLICY)
     JS_SetDynamicCodeEnabled(host->context, 0);
 #endif
+    for (size_t i = 0; i < SCRIPT_FRAME_REALM_LIMIT; i++) {
+        if (host->frame_realms[i].context == NULL
+            || host->frame_realms[i].dynamic_code_overridden) continue;
+        host->frame_realms[i].dynamic_code_allowed = false;
+#if defined(TILEFINCH_QUICKJS_DYNAMIC_CODE_POLICY)
+        JS_SetDynamicCodeEnabled(host->frame_realms[i].context, 0);
+#endif
+    }
 }
 
 /* The last steps before author code: the lab's census probe, the
@@ -861,7 +879,7 @@ static ScriptRuntime *script_runtime_create_internal(
             evaluated = runtime_capture_trusted_hooks(host, global);
 #ifdef JS_RT_TEST_INSTRUMENTS
         if (evaluated && host->test_probes)
-            evaluated = JS_DefinePropertyValueStr(
+            evaluated = js_rt_define_prop_flags(
                 host->context, global, "__tilefinchTestBrowserPatch",
                 JS_NewCFunction(host->context, js_runtime_test_browser_patch,
                                 "__tilefinchTestBrowserPatch", 3),

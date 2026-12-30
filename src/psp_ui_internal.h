@@ -143,6 +143,7 @@
 #define UI_FOCUS_REPEAT_INTERVAL_MS 120u
 #define UI_CURSOR_MAX_X 479000
 #define UI_CURSOR_MAX_Y 271000
+PspUiInput psp_ui_portrait_input(PspUiInput input);
 /*
  * HOME geometry. Fixed at build time so hit-testing, focus traversal, and
  * drawing all read the same numbers and no frame has to measure anything.

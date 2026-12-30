@@ -1,4 +1,5 @@
 #include "tilefinch/zip_install.h"
+#include "tilefinch/binary_cursor.h"
 #include "tilefinch/file_download.h"
 #include "tilefinch/platform.h"
 #include "tilefinch/update.h"
@@ -7,6 +8,7 @@
 #include <errno.h>
 #include <dirent.h>
 #include <stdio.h>
+#include "hex_encode.h"
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
@@ -124,9 +126,11 @@ static bool receipt(const char *directory, const char *name, uint32_t *id,
         bool titled = title && strcmp(title, name);
         if (titled && !title_valid(title)) return false;
         size = titled ? ZIP_RECEIPT_V2 : ZIP_RECEIPT_V1;
-        memcpy(record, titled ? "TFHB002" : "TFHB001", 8); strcpy((char *) record + 8, name);
+        memcpy(record, titled ? "TFHB002" : "TFHB001", 8);
+        snprintf((char *) record + 8, ZIP_INSTALL_FOLDER_NAME_LIMIT, "%s", name);
         for (unsigned i = 0; i < 4; i++) record[72+i] = (uint8_t)(*id >> (i*8));
-        if (titled) strcpy((char *) record + 76, title);
+        if (titled)
+            snprintf((char *) record + 76, ZIP_INSTALL_TITLE_LIMIT, "%s", title);
         uint32_t crc = (uint32_t) crc32(0, record, (uInt) (size - 4));
         for (unsigned i = 0; i < 4; i++) record[size-4+i] = (uint8_t)(crc >> (i*8));
     } else {
@@ -152,7 +156,9 @@ static bool receipt(const char *directory, const char *name, uint32_t *id,
     if (titled && (!memchr(record+76, 0, ZIP_INSTALL_TITLE_LIMIT)
         || !strcmp((char *)record+76, name) || !title_valid((char *)record+76))) return false;
     *id = u32(record+72);
-    if (title) strcpy(title, titled ? (char *)record+76 : name);
+    if (title)
+        snprintf(title, ZIP_INSTALL_TITLE_LIMIT, "%s",
+                 titled ? (char *) record + 76 : name);
     return true;
 }
 
@@ -172,8 +178,10 @@ bool zip_install_list(const char *root, char names[][ZIP_INSTALL_FOLDER_NAME_LIM
         if (length < 0 || (size_t)length >= sizeof(path)) { okay = false; break; }
         if (!lstat(path, &info) && S_ISDIR(info.st_mode) && receipt(path, entry->d_name, &id, title, false)) {
             if (*count == capacity) { okay = false; break; }
-            if (names) strcpy(names[*count], entry->d_name);
-            if (names && titles) strcpy(titles[*count], title);
+            if (names)
+                snprintf(names[*count], ZIP_INSTALL_FOLDER_NAME_LIMIT, "%s", entry->d_name);
+            if (names && titles)
+                snprintf(titles[*count], ZIP_INSTALL_TITLE_LIMIT, "%s", title);
             ++*count;
         }
         if (!tilefinch_platform_cooperate("homebrew-list", visited)) { okay = false; break; }
@@ -185,13 +193,8 @@ bool zip_install_list(const char *root, char names[][ZIP_INSTALL_FOLDER_NAME_LIM
 void zip_install_encode_folder_name(const char *name,
     char output[ZIP_INSTALL_FOLDER_HEX_LIMIT])
 {
-    static const char digits[] = "0123456789abcdef";
-    size_t used = 0;
-    for (; *name && used + 2 < ZIP_INSTALL_FOLDER_HEX_LIMIT; name++) {
-        output[used++] = digits[(unsigned char) *name >> 4];
-        output[used++] = digits[(unsigned char) *name & 15u];
-    }
-    output[used] = 0;
+    tilefinch_hex_encode_lower(output, (const uint8_t *) name,
+                     strnlen(name, (ZIP_INSTALL_FOLDER_HEX_LIMIT - 1u) / 2u));
 }
 
 bool zip_install_decode_folder_name(const char *hex,
@@ -237,7 +240,7 @@ static bool removal_inventory(ZipInstall *job, const char *relative, unsigned de
         if (job->count == ZIP_REMOVAL_LIMIT || (!directory && (info.st_size < 0
             || (uint64_t)info.st_size > ZIP_INSTALL_UNPACKED_LIMIT - job->view.unpacked_bytes))) { okay = false; break; }
         ZipEntry *out = &job->entries[job->count++];
-        strcpy(out->name, name); out->directory = directory;
+        snprintf(out->name, sizeof(out->name), "%s", name); out->directory = directory;
         if (!directory) { job->view.files++; job->view.unpacked_bytes += (uint32_t)info.st_size; }
         if (!tilefinch_platform_cooperate("homebrew-check", job->count)) okay = false;
     }
@@ -253,7 +256,9 @@ ZipInstall *zip_install_prepare_removal(Budget *budget, const char *root,
         || name[0] == '.' || strchr(name, '/') || !path_valid(name)) goto refused;
     job = budget_calloc_category(budget, BUDGET_CATEGORY_SESSION, 1, sizeof(*job));
     if (!job) goto refused;
-    job->budget = budget; strcpy(job->view.name, name); strcpy(job->root, root);
+    job->budget = budget;
+    snprintf(job->view.name, sizeof(job->view.name), "%s", name);
+    snprintf(job->root, sizeof(job->root), "%s", root);
     snprintf(job->view.destination, sizeof(job->view.destination), "%s/%s", root, name);
     job->view.removing = true;
     if (lstat(job->view.destination, &info) || !S_ISDIR(info.st_mode)
@@ -273,8 +278,11 @@ static bool extras(FILE *file, uint32_t offset, uint16_t length)
     for (uint32_t used = 0; used < length;) {
         uint8_t header[4];
         if (length - used < 4 || !read_at(file, offset + used, header, 4)) return false;
-        uint16_t size = u16(header + 2);
-        if (u16(header) == 1 || size > length - used - 4) return false; /* No ZIP64. */
+        TfCursor c = tf_cursor_init(header, sizeof(header));
+        uint16_t tag = 0u, size = 0u;
+        if (!tf_cursor_read_u16_le(&c, &tag)
+            || !tf_cursor_read_u16_le(&c, &size)
+            || tag == 1 || size > length - used - 4) return false; /* No ZIP64. */
         used += 4u + size;
     }
     return true;
@@ -284,20 +292,32 @@ static bool local_header(ZipInstall *install, ZipEntry *entry, uint32_t central)
 {
     uint8_t h[30]; char name[ZIP_INSTALL_NAME_LIMIT];
     if (entry->local > central || central - entry->local < sizeof(h)
-        || !read_at(install->archive, entry->local, h, sizeof(h))
-        || u32(h) != UINT32_C(0x04034b50) || u16(h+4) > 20 || u16(h+6) != entry->flags
-        || u16(h+8) != entry->method || u16(h+26) != strlen(entry->name)) return false;
+        || !read_at(install->archive, entry->local, h, sizeof(h))) return false;
+    TfCursor c = tf_cursor_init(h, sizeof(h));
+    uint32_t sig = 0u, crc = 0u, comp = 0u, unp = 0u;
+    uint16_t ver = 0u, flags = 0u, method = 0u, names = 0u, extra = 0u;
+    if (!tf_cursor_read_u32_le(&c, &sig)
+        || !tf_cursor_read_u16_le(&c, &ver)
+        || !tf_cursor_read_u16_le(&c, &flags)
+        || !tf_cursor_read_u16_le(&c, &method)
+        || !tf_cursor_skip(&c, 4u)
+        || !tf_cursor_read_u32_le(&c, &crc)
+        || !tf_cursor_read_u32_le(&c, &comp)
+        || !tf_cursor_read_u32_le(&c, &unp)
+        || !tf_cursor_read_u16_le(&c, &names)
+        || !tf_cursor_read_u16_le(&c, &extra)) return false;
+    if (sig != UINT32_C(0x04034b50) || ver > 20 || flags != entry->flags
+        || method != entry->method || names != strlen(entry->name)) return false;
     uint32_t after = entry->local + 30u;
-    uint16_t names = u16(h+26), extra = u16(h+28);
     if (names > central - after || extra > central - after - names
         || !read_at(install->archive, after, name, names)
         || memcmp(name, entry->name, names)
         || !extras(install->archive, after + names, extra)) return false;
-    if (!(entry->flags & 8u) && (u32(h+14) != entry->crc
-        || u32(h+18) != entry->compressed || u32(h+22) != entry->unpacked)) return false;
-    if ((entry->flags & 8u) && ((u32(h+14) && u32(h+14) != entry->crc)
-        || (u32(h+18) && u32(h+18) != entry->compressed)
-        || (u32(h+22) && u32(h+22) != entry->unpacked))) return false;
+    if (!(entry->flags & 8u) && (crc != entry->crc
+        || comp != entry->compressed || unp != entry->unpacked)) return false;
+    if ((entry->flags & 8u) && ((crc && crc != entry->crc)
+        || (comp && comp != entry->compressed)
+        || (unp && unp != entry->unpacked))) return false;
     entry->data = after + names + extra;
     if (entry->compressed > central - entry->data) return false;
     entry->end = entry->data + entry->compressed;
@@ -308,8 +328,13 @@ static bool local_header(ZipInstall *install, ZipEntry *entry, uint32_t central)
         size_t start = u32(descriptor) == UINT32_C(0x08074b50) ? 4 : 0;
         if (start && (central - entry->end < 16
             || !read_at(install->archive, entry->end, descriptor, 16))) return false;
-        if (u32(descriptor+start) != entry->crc || u32(descriptor+start+4) != entry->compressed
-            || u32(descriptor+start+8) != entry->unpacked) return false;
+        TfCursor dc = tf_cursor_init(descriptor + start, 12u);
+        uint32_t dcrc = 0u, dcomp = 0u, dunp = 0u;
+        if (!tf_cursor_read_u32_le(&dc, &dcrc)
+            || !tf_cursor_read_u32_le(&dc, &dcomp)
+            || !tf_cursor_read_u32_le(&dc, &dunp)
+            || dcrc != entry->crc || dcomp != entry->compressed
+            || dunp != entry->unpacked) return false;
         entry->end += (uint32_t) start + 12;
     }
     return true;
@@ -346,7 +371,7 @@ static void root_folder(ZipInstall *install, const char *title)
     snprintf(install->view.title, sizeof(install->view.title), "%s",
              title_valid(stem) ? stem : title);
     if (length < sizeof(install->view.name) && stem[0] != '.' && path_valid(stem)) {
-        strcpy(install->view.name, stem);
+        snprintf(install->view.name, sizeof(install->view.name), "%s", stem);
         return;
     }
     snprintf(install->view.name, sizeof(install->view.name), "APP-%08X",
@@ -372,8 +397,8 @@ static bool choose_root(ZipInstall *install, const char *suggested)
         prefix[install->prefix - 1] = 0;
         char *base = strrchr(prefix, '/'); base = base ? base+1 : prefix;
         if (strlen(base) >= sizeof(install->view.name)) return false;
-        strcpy(install->view.name, base);
-        strcpy(install->view.title, base);
+        snprintf(install->view.name, sizeof(install->view.name), "%s", base);
+        snprintf(install->view.title, sizeof(install->view.title), "%s", base);
     } else root_folder(install, suggested);
     if (install->view.name[0] == '.' || !path_valid(install->view.name)
         || strchr(install->view.name, '/')) return false;
@@ -436,15 +461,22 @@ static bool directory_read(ZipInstall *install, uint32_t size, const char *sugge
             || (size_t) name + (size_t) extra + (size_t) comment
                 > central + bytes - at - sizeof(h)) return false;
         if (!read_at(install->archive, at+46, entry->name, name)
-            || memchr(entry->name, 0, name) || !path_valid(entry->name)
-            || !extras(install->archive, at+46+name, extra)) return false;
+            || memchr(entry->name, 0, name)
+            || !extras(install->archive, at+46+name, extra)
+            || !local_header(install, entry, central)) return false;
+        /* Compare both headers byte-for-byte first. Some DOS/FAT writers use
+           native separators; validate and extract only the canonical path. */
+        if (h[5] == 0) {
+            for (size_t k = 0; k < name; k++)
+                if (entry->name[k] == '\\') entry->name[k] = '/';
+        }
+        if (!path_valid(entry->name)) return false;
         entry->directory = entry->name[name-1] == '/';
         uint32_t attributes = u32(h+38), type = (attributes >> 16) & 0170000u;
         if ((attributes & 8u) || ((attributes & 16u) && !entry->directory)
             || (((u16(h+4) >> 8) == 3) && type
             && type != (entry->directory ? 0040000u : 0100000u))
             || (entry->directory && (entry->compressed || entry->unpacked))) return false;
-        if (!local_header(install, entry, central)) return false;
         for (size_t j = 0; j < i; j++) {
             ZipEntry *prior = &install->entries[j];
             size_t a = strlen(entry->name), b = strlen(prior->name);
@@ -479,7 +511,7 @@ ZipInstall *zip_install_prepare(Budget *budget, const char *archive,
     if (!install) goto refused;
     install->budget = budget;
     install->id = id;
-    strcpy(install->root, game_directory);
+    snprintf(install->root, sizeof(install->root), "%s", game_directory);
     snprintf(install->stage, sizeof(install->stage), "%s/.tilefinch-unpack-%08x", game_directory, (unsigned)id);
     install->archive = fopen(archive, "rb");
     struct stat status;
@@ -530,14 +562,17 @@ static bool parents(ZipInstall *install, const char *name)
             if (install->directory_count == ZIP_DIRECTORY_LIMIT) return false;
             if (install->directory_count == install->directory_capacity) {
                 size_t capacity = install->directory_capacity ? install->directory_capacity * 2 : 8;
-                void *grown = budget_realloc_category(install->budget, BUDGET_CATEGORY_SESSION,
-                    install->directories, capacity * sizeof(*install->directories));
+                void *grown = budget_realloc_array_category(
+                    install->budget, BUDGET_CATEGORY_SESSION,
+                    install->directories, capacity,
+                    sizeof(*install->directories));
                 if (!grown) return false;
                 install->directories = grown; install->directory_capacity = capacity;
             }
             char path[ZIP_PATH]; snprintf(path, sizeof(path), "%s/%s", install->stage, relative);
             if (mkdir(path, 0700)) return false;
-            strcpy(install->directories[install->directory_count++], relative);
+            snprintf(install->directories[install->directory_count++],
+                     sizeof(*install->directories), "%s", relative);
         }
         relative[i] = '/';
     }

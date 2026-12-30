@@ -304,8 +304,8 @@ static ScaledImageCacheEntry *scaled_image_insert(
                 }
             }
             if (opaque) {
-                uint16_t *packed = budget_malloc(
-                    cache->budget, pixel_count * sizeof(uint16_t));
+                uint16_t *packed = budget_alloc_array(
+                    cache->budget, pixel_count, sizeof(uint16_t));
                 if (packed != NULL) {
                     size_t packed_bytes = budget_usable_size(packed);
                     if (packed_bytes <= TILEFINCH_SCALED_IMAGE_CACHE_BYTES) {
@@ -1608,7 +1608,7 @@ bool tile_cache_render_frame(TileCache *cache, int scroll_y,
     size_t pixels = (size_t) viewport_width * (size_t) viewport_height;
     bool temporary_frame = cache->frame == NULL;
     uint16_t *frame = temporary_frame
-                      ? budget_malloc(cache->budget, pixels * sizeof(*frame))
+                      ? budget_alloc_array(cache->budget, pixels, sizeof(*frame))
                       : cache->frame;
     if (!temporary_frame && cache->frame_pixels < pixels) return false;
     if (frame == NULL) return false;
@@ -1903,6 +1903,7 @@ static bool prefetch_command_image(TileCache *cache,
                                    bool overflow)
 {
     if (cache == NULL || command == NULL || command->type != DRAW_IMAGE || command->image == NULL
+        || (command->image_fit & LAYOUT_IMAGE_DROP_SHADOW)
         || !image_resource_available(command->image)
         || !idle_image_admitted(cache, command->image, command)) return false;
     size_t builds_before = cache->decoded_image_builds

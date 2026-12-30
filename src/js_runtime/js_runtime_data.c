@@ -112,6 +112,7 @@ JSValue js_rt_encoding_name(JSContext *context, JSValueConst this_value,
     (void) this_value;
     if (argc < 1) return JS_NULL;
     TilefinchEncoding encoding = js_text_decoder_encoding(context, argv[0]);
+    if (JS_HasException(context)) return JS_EXCEPTION;
     if (encoding != TILEFINCH_ENCODING_UTF8
         && !js_text_decoder_single_byte(encoding)
         && !js_text_decoder_utf16(encoding)) return JS_NULL;
@@ -130,9 +131,11 @@ JSValue js_rt_decode_bytes(JSContext *context,
     (void) this_value;
     if (argc < 3) return JS_ThrowTypeError(context, "byte array required");
     TilefinchEncoding encoding = js_text_decoder_encoding(context, argv[0]);
+    if (JS_HasException(context)) return JS_EXCEPTION;
     int fatal = JS_ToBool(context, argv[2]);
+    if (fatal < 0) return JS_EXCEPTION;
     bool utf16 = js_text_decoder_utf16(encoding);
-    if ((!utf16 && !js_text_decoder_single_byte(encoding)) || fatal < 0)
+    if (!utf16 && !js_text_decoder_single_byte(encoding))
         return JS_ThrowRangeError(context, "unsupported encoding");
     size_t offset = 0u, length = 0u, bytes_per_element = 0u;
     JSValue buffer = JS_GetTypedArrayBuffer(
@@ -140,6 +143,10 @@ JSValue js_rt_decode_bytes(JSContext *context,
     if (JS_IsException(buffer)) return buffer;
     size_t buffer_length = 0u;
     uint8_t *bytes = JS_GetArrayBuffer(context, &buffer_length, buffer);
+    if (bytes == NULL && JS_HasException(context)) {
+        JS_FreeValue(context, buffer);
+        return JS_EXCEPTION;
+    }
     if ((bytes == NULL && buffer_length != 0u) || bytes_per_element != 1u
         || offset > buffer_length || length > buffer_length - offset
         || length > 1024u * 1024u) {
@@ -274,9 +281,11 @@ JSValue js_rt_blob_utf8_chunk(JSContext *context, JSValueConst this_value,
             result = JS_EXCEPTION;
         } else {
             uint8_t *out = JS_GetArrayBuffer(context, &capacity, argv[1]);
-            if (out == NULL)
-                result = JS_EXCEPTION;
-            else if (offset > capacity || length > capacity - offset)
+            if (out == NULL) {
+                result = JS_HasException(context)
+                    ? JS_EXCEPTION
+                    : JS_ThrowRangeError(context, "Blob text exceeds allocation");
+            } else if (offset > capacity || length > capacity - offset)
                 result = JS_ThrowRangeError(context, "Blob text exceeds allocation");
             else
                 memcpy(out + offset, text, length);
@@ -320,14 +329,13 @@ JSValue js_rt_data_url_read(JSContext *context, JSValueConst this_value,
         JS_FreeValue(context, bytes);
         return result;
     }
-    if (JS_DefinePropertyValueUint32(context, result, 0,
-            JS_NewString(context, type), JS_PROP_C_W_E) < 0) {
+    if (js_rt_define_index(context, result, 0,
+            JS_NewString(context, type)) < 0) {
         JS_FreeValue(context, bytes);
         JS_FreeValue(context, result);
         return JS_EXCEPTION;
     }
-    if (JS_DefinePropertyValueUint32(context, result, 1, bytes,
-                                     JS_PROP_C_W_E) < 0) {
+    if (js_rt_define_index(context, result, 1, bytes) < 0) {
         JS_FreeValue(context, result);
         return JS_EXCEPTION;
     }
@@ -377,7 +385,11 @@ JSValue js_rt_crypto_random_fill(JSContext *context,
     if (JS_IsException(buffer)) return buffer;
     size_t buffer_length = 0;
     uint8_t *bytes = JS_GetArrayBuffer(context, &buffer_length, buffer);
-    if (bytes == NULL || offset > buffer_length
+    if (bytes == NULL && JS_HasException(context)) {
+        JS_FreeValue(context, buffer);
+        return JS_EXCEPTION;
+    }
+    if ((bytes == NULL && length != 0) || offset > buffer_length
         || length > buffer_length - offset || length > 65536) {
         JS_FreeValue(context, buffer);
         return JS_ThrowRangeError(context, "random request exceeds quota");
@@ -481,8 +493,12 @@ JSValue js_rt_crypto_digest(JSContext *context,
 {
     (void) this_value;
     int32_t algorithm = -1;
-    if (argc < 2 || JS_ToInt32(context, &algorithm, argv[1]) != 0
-        || algorithm < (int32_t) TILEFINCH_WEB_DIGEST_SHA1
+    if (argc < 2) {
+        return JS_ThrowTypeError(context,
+                                 "digest requires a byte view and algorithm");
+    }
+    if (JS_ToInt32(context, &algorithm, argv[1]) != 0) return JS_EXCEPTION;
+    if (algorithm < (int32_t) TILEFINCH_WEB_DIGEST_SHA1
         || algorithm > (int32_t) TILEFINCH_WEB_DIGEST_SHA512) {
         return JS_ThrowTypeError(context,
                                  "digest requires a byte view and algorithm");
@@ -811,8 +827,10 @@ JSValue js_rt_crypto_run(JSContext *context, JSValueConst this_value,
     int32_t operation = -1;
     uint32_t numbers[3] = {0, 0, 0};
     /* The native row declares six arguments, so QuickJS pads argv. */
-    if (argc < 2 || JS_ToInt32(context, &operation, argv[0]) < 0
-        || operation < JS_CRYPTO_HMAC || operation > JS_CRYPTO_STEP
+    if (argc < 2)
+        return JS_ThrowTypeError(context, "invalid crypto operation");
+    if (JS_ToInt32(context, &operation, argv[0]) < 0) return JS_EXCEPTION;
+    if (operation < JS_CRYPTO_HMAC || operation > JS_CRYPTO_STEP
         || operation == JS_CRYPTO_DIGEST)
         return JS_ThrowTypeError(context, "invalid crypto operation");
     if (operation == JS_CRYPTO_STEP) {
@@ -832,27 +850,33 @@ JSValue js_rt_crypto_run(JSContext *context, JSValueConst this_value,
         0x2, 0x7, 0x7, 0x3, 0x3, 0x5, 0xa, 0x6
     };
     size_t view = 0, number = 0;
+    /* Coerce all numeric slots before borrowing any byte-view pointers so an
+       author valueOf() cannot detach an ArrayBuffer already captured here. */
     for (int slot = 0; slot < 4; slot++) {
+        if (views[operation] & (1u << slot)) continue;
         JSValueConst value = argv[2 + slot];
-        if (views[operation] & (1u << slot)) {
-            if (view < 3 && !js_crypto_bytes(context, value, &bytes[view],
-                                             &lengths[view]))
-                return JS_EXCEPTION;
-            size_t overhead = 0u;
-            if (operation == JS_CRYPTO_PBKDF2 && view == 1)
-                overhead = TILEFINCH_WEB_PBKDF2_STATE_BYTES;
-            if ((operation == JS_CRYPTO_GCM_DECRYPT && view == 2)
-                || (operation == JS_CRYPTO_CBC_DECRYPT && view == 1))
-                overhead = 16u;
-            if (view < 3 && lengths[view] >
-                    TILEFINCH_WEB_CRYPTO_INPUT_LIMIT + overhead)
-                return JS_NULL;
-            view++;
-        } else if (number < 3 && !JS_IsUndefined(value)) {
+        if (number < 3 && !JS_IsUndefined(value)) {
             if (JS_ToUint32(context, &numbers[number], value) < 0)
                 return JS_EXCEPTION;
-            number++;
-        } else number++;
+        }
+        number++;
+    }
+    for (int slot = 0; slot < 4; slot++) {
+        if (!(views[operation] & (1u << slot))) continue;
+        JSValueConst value = argv[2 + slot];
+        if (view < 3 && !js_crypto_bytes(context, value, &bytes[view],
+                                         &lengths[view]))
+            return JS_EXCEPTION;
+        size_t overhead = 0u;
+        if (operation == JS_CRYPTO_PBKDF2 && view == 1)
+            overhead = TILEFINCH_WEB_PBKDF2_STATE_BYTES;
+        if ((operation == JS_CRYPTO_GCM_DECRYPT && view == 2)
+            || (operation == JS_CRYPTO_CBC_DECRYPT && view == 1))
+            overhead = 16u;
+        if (view < 3 && lengths[view] >
+                TILEFINCH_WEB_CRYPTO_INPUT_LIMIT + overhead)
+            return JS_NULL;
+        view++;
     }
     TilefinchWebDigest hash = (TilefinchWebDigest) numbers[0];
     if (operation == JS_CRYPTO_PBKDF2) {
@@ -977,8 +1001,7 @@ JSValue js_rt_opfs_command(JSContext *context, JSValueConst this_value,
     const char *path = JS_ToCString(context, argv[1]);
     if (path == NULL) return JS_EXCEPTION;
     bool authorized = bridge != NULL && bridge->session != NULL
-        && !bridge->opaque_origin && bridge->document_url != NULL
-        && tilefinch_url_potentially_trustworthy(bridge->document_url)
+        && js_rt_bridge_is_secure_context(bridge)
         && browser_session_site_data_allowed(bridge->session)
         && !browser_session_captive_portal_active(bridge->session);
     if (!authorized) {
@@ -1071,7 +1094,9 @@ JSValue js_rt_opfs_command(JSContext *context, JSValueConst this_value,
         if (!js_compression_buffer_source(
                 context, argv[2], &bytes, &length, &owner)) {
             JS_FreeCString(context, path);
-            return JS_ThrowTypeError(context, "OPFS write requires bytes");
+            return JS_HasException(context)
+                ? JS_EXCEPTION
+                : JS_ThrowTypeError(context, "OPFS write requires bytes");
         }
         if (shared_lease > 0) {
             status = browser_session_opfs_commit_shared(bridge->session,
@@ -1147,13 +1172,12 @@ JSValue js_rt_opfs_command(JSContext *context, JSValueConst this_value,
                     status = child;
                     break;
                 }
-                if (JS_DefinePropertyValueUint32(
+                if (js_rt_define_index(
                         context, result, output++,
-                        JS_NewString(context, name), JS_PROP_C_W_E) < 0
-                    || JS_DefinePropertyValueUint32(
+                        JS_NewString(context, name)) < 0
+                    || js_rt_define_index(
                            context, result, output++,
-                           JS_NewInt32(context, (int32_t) view.kind),
-                           JS_PROP_C_W_E) < 0) {
+                           JS_NewInt32(context, (int32_t) view.kind)) < 0) {
                     if (JS_HasException(context)) {
                         JS_FreeValue(context, result);
                         JS_FreeCString(context, path);
@@ -1233,8 +1257,9 @@ JSValue js_rt_compression_run(JSContext *context,
 {
     (void) this_value;
     int32_t decompress = 0;
-    if (argc < 3 || JS_ToInt32(context, &decompress, argv[0]) < 0)
+    if (argc < 3)
         return JS_ThrowTypeError(context, "compression operation is required");
+    if (JS_ToInt32(context, &decompress, argv[0]) < 0) return JS_EXCEPTION;
     size_t format_length = 0;
     const char *format = JS_ToCStringLen(
         context, &format_length, argv[1]);
@@ -1249,8 +1274,10 @@ JSValue js_rt_compression_run(JSContext *context,
     JSValue input_owner = JS_UNDEFINED;
     if (!js_compression_buffer_source(
             context, argv[2], &input, &input_length, &input_owner)) {
-        return JS_ThrowTypeError(context,
-                                 "compression input must be a BufferSource");
+        return JS_HasException(context)
+            ? JS_EXCEPTION
+            : JS_ThrowTypeError(context,
+                                "compression input must be a BufferSource");
     }
     if (input_length > SCRIPT_COMPRESSION_LIMIT) {
         JS_FreeValue(context, input_owner);

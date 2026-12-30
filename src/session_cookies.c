@@ -489,9 +489,9 @@ static bool cookie_candidates_room(const BrowserCookieStore *store,
 {
     if (list->count < list->capacity) return true;
     /* Every remaining match fits: there are no more slots than this. */
-    uint16_t *items = budget_malloc_category(
+    uint16_t *items = budget_alloc_array_category(
         store->budget, store->category,
-        store->cookie_capacity * sizeof(*items));
+        store->cookie_capacity, sizeof(*items));
     if (items == NULL) return false;
     memcpy(items, list->items, list->count * sizeof(*items));
     list->items = items;
@@ -606,8 +606,8 @@ static unsigned cookie_header_rank(const BrowserCookieStore *store,
                 return 0;
         }
     }
-    if (entry->http_only || strncmp(entry->name, "__Host-", 7) == 0
-        || strncmp(entry->name, "__Secure-", 9) == 0) return 1;
+    if (entry->http_only || strncasecmp(entry->name, "__Host-", 7) == 0
+        || strncasecmp(entry->name, "__Secure-", 9) == 0) return 1;
     return 2;
 }
 
@@ -1032,8 +1032,24 @@ static bool cookie_evictable(const BrowserCookieEntry *entry, bool from_http,
 
 typedef struct {
     BrowserCookieEntry *entry;
+    const char *site;
     size_t weight;
 } CookieVictim;
+
+static const char *cookie_eviction_site_suffix(const char *domain)
+{
+    if (domain == NULL || domain[0] == '\0') return "";
+    char site[BROWSER_ORIGIN_LIMIT];
+    if (!tilefinch_registrable_domain(domain, site, sizeof(site)))
+        return domain;
+    size_t domain_len = strlen(domain);
+    size_t site_len = strlen(site);
+    if (site_len <= domain_len
+        && strcmp(domain + (domain_len - site_len), site) == 0) {
+        return domain + (domain_len - site_len);
+    }
+    return domain;
+}
 
 static int cookie_age_order(const CookieVictim *a, const CookieVictim *b)
 {
@@ -1044,8 +1060,8 @@ static int cookie_age_order(const CookieVictim *a, const CookieVictim *b)
 static int cookie_domain_order(const void *left, const void *right)
 {
     const CookieVictim *a = left, *b = right;
-    int domain = strcmp(a->entry->domain, b->entry->domain);
-    return domain ? domain : cookie_age_order(a, b);
+    int site = strcmp(a->site, b->site);
+    return site ? site : cookie_age_order(a, b);
 }
 
 static int cookie_weight_order(const void *left, const void *right)
@@ -1055,16 +1071,19 @@ static int cookie_weight_order(const void *left, const void *right)
     return cookie_age_order(a, b);
 }
 
-/* A domain's oldest eligible cookie goes first. The weight at which its
-   next one becomes eligible is known up front: subtract the first one's
-   weight, not the protected cookies'. Sorting by those decreasing weights
-   gives the whole eviction sequence without rescanning the jar per victim. */
+/* A registrable site's oldest eligible cookie goes first, preventing
+   subdomain splitting from keeping each subdomain below another site's
+   weight. The weight at which its next one becomes eligible is known up
+   front: subtract the first one's weight, not the protected cookies'.
+   Sorting by those decreasing weights gives the whole eviction sequence
+   without rescanning the jar per victim. */
 static CookieVictim *cookie_eviction_order(BrowserCookieStore *store,
     bool from_http, bool secure, bool bytes, BrowserCookieEntry *exclude,
     size_t *count)
 {
-    CookieVictim *order = budget_malloc_category(store->budget, store->category,
-        store->cookie_capacity * sizeof(*order));
+    CookieVictim *order = budget_alloc_array_category(
+        store->budget, store->category,
+        store->cookie_capacity, sizeof(*order));
     if (!order) {
         cookie_diagnostic_add(store, COOKIE_DIAGNOSTIC_ALLOCATION);
         return NULL;
@@ -1072,15 +1091,19 @@ static CookieVictim *cookie_eviction_order(BrowserCookieStore *store,
     size_t n = 0;
     for (size_t i = 0; i < store->cookie_capacity; i++) {
         BrowserCookieEntry *entry = &store->cookies[i];
-        if (entry != exclude && entry->value)
-            order[n++].entry = entry;
+        if (entry != exclude && entry->value) {
+            order[n].entry = entry;
+            order[n].site = cookie_eviction_site_suffix(entry->domain);
+            order[n].weight = 0u;
+            n++;
+        }
     }
     qsort(order, n, sizeof(*order), cookie_domain_order);
     size_t used = 0;
     for (size_t i = 0; i < n;) {
         size_t end = i, weight = 0;
-        const char *domain = order[i].entry->domain;
-        while (end < n && !strcmp(domain, order[end].entry->domain)) {
+        const char *site = order[i].site;
+        while (end < n && !strcmp(site, order[end].site)) {
             weight += bytes ? order[end].entry->value_length + 1u : 1u;
             end++;
         }
@@ -1088,7 +1111,7 @@ static CookieVictim *cookie_eviction_order(BrowserCookieStore *store,
             BrowserCookieEntry *entry = order[i].entry;
             if (!cookie_evictable(entry, from_http, secure)
                 || (bytes && !entry->value_length)) continue;
-            order[used++] = (CookieVictim){entry, weight};
+            order[used++] = (CookieVictim){entry, site, weight};
             weight -= bytes ? entry->value_length + 1u : 1u;
         }
     }
@@ -1148,6 +1171,7 @@ static bool cookie_set_raw(BrowserCookieStore *store,
         }
     }
     bool host_only = true, domain_attribute_present = false;
+    bool path_attribute_present = false;
     bool secure = false, http_only = false;
     BrowserCookieSameSite same_site = BROWSER_COOKIE_SAME_SITE_DEFAULT;
     bool partitioned = false, remove = false;
@@ -1215,6 +1239,7 @@ static bool cookie_set_raw(BrowserCookieStore *store,
                    && attribute_value[0] == '/') {
             path = attribute_value;
             path_length = attribute_value_length;
+            path_attribute_present = true;
         } else if (key_length == 6
                    && strncasecmp(attribute, "Secure", 6) == 0) {
             secure = true;
@@ -1286,10 +1311,11 @@ static bool cookie_set_raw(BrowserCookieStore *store,
     if (path_length == 0 || path_length >= BROWSER_COOKIE_LONG_PATH_LIMIT) {
         return false;
     }
-    if (strncmp(name, "__Secure-", 9) == 0 && (!secure || !parsed.secure))
+    if (strncasecmp(name, "__Secure-", 9) == 0 && (!secure || !parsed.secure))
         return false;
-    if (strncmp(name, "__Host-", 7) == 0
+    if (strncasecmp(name, "__Host-", 7) == 0
         && (!secure || !parsed.secure || domain_attribute_present
+            || !path_attribute_present
             || path_length != 1 || path[0] != '/')) return false;
     char partition_key[BROWSER_ORIGIN_LIMIT] = {0};
     if (partitioned) {
@@ -1560,9 +1586,9 @@ static bool cookie_seed_entry_valid(const BrowserCookieSeedEntry *entry)
         || (entry->partitioned
             && (!entry->secure || entry->partition_key[0] == '\0'))
         || (!entry->partitioned && entry->partition_key[0] != '\0')
-        || (strncmp(entry->name, "__Secure-", 9) == 0
+        || (strncasecmp(entry->name, "__Secure-", 9) == 0
             && !entry->secure)
-        || (strncmp(entry->name, "__Host-", 7) == 0
+        || (strncasecmp(entry->name, "__Host-", 7) == 0
             && (!entry->secure || !entry->host_only
                 || strcmp(entry->path, "/") != 0))) return false;
     static const char separators[] = "()<>@,;:\\\"/[]?={} \t";
@@ -1745,9 +1771,9 @@ BrowserCookieOverlay *browser_session_cookie_overlay_create(
     size_t sites = source->third_party_cookie_allowed_site_count;
     if (sites > BROWSER_SECURITY_SITE_LIMIT) sites = BROWSER_SECURITY_SITE_LIMIT;
     if (sites != 0) {
-        overlay->third_party_cookie_allowed_sites = budget_malloc_category(
+        overlay->third_party_cookie_allowed_sites = budget_alloc_array_category(
             budget, BUDGET_CATEGORY_RESOURCE,
-            sites * sizeof(overlay->third_party_cookie_allowed_sites[0]));
+            sites, sizeof(overlay->third_party_cookie_allowed_sites[0]));
         if (overlay->third_party_cookie_allowed_sites == NULL) {
             browser_cookie_overlay_destroy(overlay);
             return NULL;

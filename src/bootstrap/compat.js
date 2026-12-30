@@ -718,14 +718,17 @@
          the default (null is the string "null", which does not parse). */
       const source = String(text === undefined ? "0px" : text).trim() || "0px",
         parts = source.split(/\s+/);
-      if (parts.length > 4) throw new SyntaxError("Invalid rootMargin");
+      const invalid = () => new DOMException("Invalid observer margin", "SyntaxError");
+      if (parts.length > 4) throw invalid();
       const tokens = parts.map((part) => {
-        const match = /^([+-]?(?:\d+(?:\.\d*)?|\.\d+))(px|%)$/.exec(part);
-        if (!match) throw new SyntaxError("Invalid rootMargin");
-        const value = Number(match[1]);
-        if (!Number.isFinite(value))
-          throw new SyntaxError("Invalid rootMargin");
-        return { value, unit: match[2] };
+        const match = /^([+-]?(?:\d*\.\d+|\d+)(?:e[+-]?\d+)?)(px|in|cm|mm|q|pt|pc|%)$/i.exec(part);
+        if (!match) throw invalid();
+        const unit = match[2].toLowerCase();
+        let value = Number(match[1]);
+        if (unit !== "px" && unit !== "%")
+          value = value / ({in:1, cm:2.54, mm:25.4, q:101.6, pt:72, pc:6})[unit] * 96;
+        if (!Number.isFinite(value)) throw invalid();
+        return { value, unit: unit === "%" ? "%" : "px" };
       });
       if (tokens.length === 1) tokens.push(tokens[0], tokens[0], tokens[0]);
       else if (tokens.length === 2) tokens.push(tokens[0], tokens[1]);
@@ -1120,7 +1123,7 @@
         registrations -= this.targets.size;
         this.targets.clear();
         this.lastState.clear();
-        this.records = [];
+        // Already sampled entries still belong to takeRecords or delivery.
         active.delete(this);
       }
       takeRecords() {
@@ -1790,31 +1793,44 @@
   defineInitEvent(PromiseRejectionEvent, promiseRejectionEventFields);
   Object.defineProperty(globalThis, "__tilefinchQueuePromiseRejection", {
     value(promise, reason, handled) {
-      let record = pendingRejections.get(promise);
+      let record = trustedMapGet(pendingRejections, promise);
       if (handled) {
         if (!record) return;
-        pendingRejections.delete(promise);
+        trustedMapDelete(pendingRejections, promise);
         if (!record.reported)
           return domShared.cancelTimer(record.timer);
-        reportedRejections.splice(reportedRejections.indexOf(promise), 1);
+        let at = -1;
+        for (let i = 0; i < reportedRejections.length; i++) {
+          if (reportedRejections[i] === promise) { at = i; break; }
+        }
+        if (at >= 0) {
+          for (let i = at + 1; i < reportedRejections.length; i++)
+            reportedRejections[i - 1] = reportedRejections[i];
+          reportedRejections.length--;
+        }
         globalThis.__tilefinchScheduleTask(
           () => fireRejection("rejectionhandled", promise, reason));
         return;
       }
-      while (!record && pendingRejections.size >= 256
-             && reportedRejections.length)
-        pendingRejections.delete(reportedRejections.shift());
-      if (record || pendingRejections.size >= 256) return;
+      while (!record && trustedMapSize(pendingRejections) >= 256
+             && reportedRejections.length) {
+        const oldest = reportedRejections[0];
+        for (let i = 1; i < reportedRejections.length; i++)
+          reportedRejections[i - 1] = reportedRejections[i];
+        reportedRejections.length--;
+        trustedMapDelete(pendingRejections, oldest);
+      }
+      if (record || trustedMapSize(pendingRejections) >= 256) return;
       record = { reported: false, timer: 0 };
       /* Tracked only once its task is queued: a full queue (0) or a throw
          leaves no record to hold the promise and fill the tracker. */
       record.timer = globalThis.__tilefinchScheduleTask(() => {
-        if (pendingRejections.get(promise) !== record) return;
+        if (trustedMapGet(pendingRejections, promise) !== record) return;
         record.reported = true;
-        reportedRejections.push(promise);
+        reportedRejections[reportedRejections.length] = promise;
         fireRejection("unhandledrejection", promise, reason);
       });
-      if (record.timer) pendingRejections.set(promise, record);
+      if (record.timer) trustedMapSet(pendingRejections, promise, record);
     },
   });
   const messageEventStateSet = (event, state) => {
@@ -3225,7 +3241,7 @@
       ? options.force : options;
     const open =
       force === undefined
-        ? !this.hasAttribute("data-tilefinch-popover-open")
+        ? !popoverShown(this)
         : !!force;
     return setPopoverState(this, open, options?.source ?? null);
   };
@@ -3545,11 +3561,19 @@
         if (!selected ||
             node.getRootNode() !== selected.startContainer.getRootNode())
           return false;
-        if (allowPartial) return selected.intersectsNode(node);
-        const length = node instanceof CharacterData
-          ? node.length : node.childNodes.length;
-        return selected.comparePoint(node, 0) === 0 &&
-          selected.comparePoint(node, length) === 0;
+        /* Browsers count a text node the selection only partly covers. */
+        if (allowPartial || node.nodeType === 3)
+          return selected.intersectsNode(node);
+        const parent = node.parentNode;
+        if (!parent) return false;
+        const siblings = parent.childNodes;
+        let index = -1;
+        for (let i = 0; i < siblings.length; i++) {
+          if (siblings[i] === node) { index = i; break; }
+        }
+        if (index < 0) return false;
+        return selected.comparePoint(parent, index) === 0 &&
+          selected.comparePoint(parent, index + 1) === 0;
       }
       toString() {
         return selectionText();
@@ -4484,7 +4508,8 @@
           throw new DOMException("The element's parent is a document",
             "NoModificationAllowedError");
         if (!parent) return;
-        const fragment = contextFragment(parent, String(value), this),
+        const fragment = contextFragment(
+            parent, value === null ? "" : String(value), this),
           added = [...fragment.childNodes];
         const previousSibling = this.previousSibling,
           nextSibling = this.nextSibling;
@@ -5099,13 +5124,8 @@
         for (const [key, value] of trustedMapEntries(headerMap(init)))
           trustedMapSet(map, key,
             key === "set-cookie" ? copyHeaderValues(value) : value);
-      } else if (typeof init === "string") {
-        for (const line of init.split("\n")) {
-          if (!line) continue;
-          const at = line.indexOf(":");
-          if (at <= 0) throw new TypeError("Invalid HTTP header block");
-          appendHeader(this, line.slice(0, at), line.slice(at + 1));
-        }
+      } else if (init === null || (typeof init !== "object" && typeof init !== "function")) {
+        throw new TypeError("Headers require a record or a sequence of pairs");
       } else if (init !== null
                  && typeof init?.[Symbol.iterator] === "function") {
         let count = 0;
@@ -5125,7 +5145,7 @@
             throw new TypeError("Header pair must contain two values");
           appendHeader(this, values[0], values[1]);
         }
-      } else if (init && typeof init === "object") {
+      } else {
         const keys = Object.keys(init);
         if (keys.length > headerEntryLimit)
           throw new RangeError("Header entry limit exceeded");
@@ -5248,8 +5268,9 @@
       return trustedWeakMapGet(requestBodyStorage, request);
     },
     bufferedRequestStream = (bytes) => new ReadableStream({
+      type: "bytes",
       start(controller) {
-        controller.enqueue(bytes);
+        if (bytes.byteLength) controller.enqueue(bytes);
         /* The queue is the sole owner until it is drained or cancelled. */
         bytes = null;
         controller.close();
@@ -5419,6 +5440,10 @@
         `Request cannot be constructed from a URL that includes credentials: ${text}`);
     return url.href;
   };
+  const isReadableStreamValue = (value) =>
+    value !== null && typeof value === "object" &&
+    typeof globalThis.__tilefinchReadableStreamDisturbed === "function" &&
+    globalThis.__tilefinchReadableStreamDisturbed(value, true);
   class Request {
     constructor(input, init = {}) {
       init ??= {};
@@ -5505,7 +5530,7 @@
       if (signal !== null && !(signal instanceof AbortSignal))
         throw new TypeError("Request signal must be an AbortSignal");
       const bodySource = initBody === undefined ? null : initBody,
-        streamSource = bodySource instanceof ReadableStream
+        streamSource = isReadableStreamValue(bodySource)
           ? bodySource : null;
       if (
         streamSource &&
@@ -5834,7 +5859,7 @@
     domShared.stopCryptoScope = (crypto, observable) =>
       domShared.stopCryptoJobs?.(cryptoSubtleInstances.get(crypto),
         observable);
-    globalThis.__tilefinchSetCryptoBufferNormalizer = (
+    domShared.setCryptoBufferNormalizer = (
       crypto, input, output,
     ) => {
       const subtle = cryptoSubtleInstances.get(crypto);
@@ -5934,8 +5959,14 @@
     return lines.join("\n");
   };
   const headersFromTransport = (raw) => {
-    const headers = new Headers(raw.headers ||
-      "content-type: " + raw.contentType + "\n");
+    const headers = new Headers();
+    const block = raw.headers || "content-type: " + raw.contentType + "\n";
+    for (const line of block.split("\n")) {
+      if (!line) continue;
+      const at = line.indexOf(":");
+      if (at <= 0) throw new TypeError("Invalid HTTP header block");
+      appendHeader(headers, line.slice(0, at), line.slice(at + 1));
+    }
     /* Native strips these fields before publishing a response header block.
        Keep that boundary for every transport result, including replay. */
     const map = headerMap(headers);
@@ -6374,11 +6405,13 @@
       const step = (run) => {
         const pulled = wake;
         wake = null;
-        try { run(); } catch (_) {}
+        try { run(); } catch (error) { controller.error(error); }
         pulled?.();
       };
       entry.arrived = (buffer) =>
-        step(() => controller.enqueue(new Uint8ArrayCtor(buffer)));
+        step(() => {
+          if (buffer.byteLength) controller.enqueue(new Uint8ArrayCtor(buffer));
+        });
       entry.resolve = (raw) => {
         removeAbortAlgorithm(signal, abort);
         // An idle body can finish without a pending read. Keep the
@@ -6407,6 +6440,7 @@
           !aborted && error instanceof TypeError ? new TypeError("network error") : error);
       });
       return new ReadableStream({
+        type: "bytes",
         start(value) { controller = value; },
         pull() {
           if (tail !== null) {
@@ -6439,6 +6473,7 @@
       });
     },
     responseByteStream = (holder) => new ReadableStream({
+      type: "bytes",
       start(controller) { holder.controller = controller; },
       pull(controller) {
         const bytes = holder.bytes;
@@ -6448,8 +6483,15 @@
           return;
         }
         const end = Math.min(bytes.length, holder.at + 4096);
-        controller.enqueue(bytes.slice(holder.at, end));
+        const chunk = bytes.slice(holder.at, end);
         holder.at = end;
+        controller.enqueue(chunk);
+        /* Nothing pulls again unless the page reads again: a reader that
+           waits for `closed` after the last bytes must not wait forever. */
+        if (holder.at >= bytes.length) {
+          holder.bytes = null;
+          controller.close();
+        }
       },
       cancel() { holder.bytes = null; },
     }),
@@ -6475,7 +6517,7 @@
       if (statusText && /[^\t\x20-\x7e\x80-\xff]/.test(statusText))
         throw new TypeError("Invalid response status text");
       const headers = new Headers(init.headers);
-      const streamBody = body instanceof ReadableStream ? body : null;
+      const streamBody = isReadableStreamValue(body) ? body : null;
       if (
         streamBody &&
         (streamBody.locked || __tilefinchReadableStreamDisturbed(streamBody))
@@ -6715,23 +6757,16 @@
                 statusText: local.statusText,
                 type: "basic",
                 url: local.url,
-                headers: new Headers(local.headers),
+                headers: headersFromTransport(local),
                 bodyBytes: method === "HEAD" ? undefined : local.bodyBytes,
               }),
             );
           });
         });
       }
-      /* Tilefinch intentionally has no page-owned HTTP cache. Fetch requires
-         only-if-cached to avoid the network and return a 504 on a cache miss;
-         every request is therefore a deterministic miss. */
+      /* No page-owned HTTP cache: fail without issuing a network request. */
       if (request.cache === "only-if-cached")
-        return Promise.resolve(immutableResponse(null, {
-          status: 504,
-          statusText: "Gateway Timeout",
-          url,
-          type: "basic",
-        }));
+        return Promise.reject(new TypeError("Failed to fetch"));
       return new Promise((resolve, reject) => {
         let id = 0;
         const abort = () =>
@@ -6859,10 +6894,10 @@
     value: function sendBeacon(url, data = null) {
       if (!navigatorBrand(this))
         throw new TypeError("Illegal invocation");
+      const target = new URL(String(url), document.baseURI);
+      if (target.protocol !== "http:" && target.protocol !== "https:")
+        throw new TypeError("Beacon requires an HTTP(S) URL");
       try {
-        const target = new URL(String(url), document.baseURI);
-        if (target.protocol !== "http:" && target.protocol !== "https:")
-          return false;
         /* Extract the body once, before any Request exists: measuring a
            Request's body consumes it, and the fetch() of that Request then
            rejected, so no beacon carrying data was ever sent. The same

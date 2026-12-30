@@ -528,20 +528,20 @@ small games:
 
 One JavaScript RGBA backing is limited to 512 KiB: at most 131,072 pixels
 within 480×272. A larger canvas keeps its authored `width`, `height` and
-coordinates, and its drawing is stored scaled down to fit. A canvas that drew a
-cross-origin image keeps the same backing in native memory instead, under
+coordinates, and its drawing is stored scaled down to fit. A canvas that drew
+a cross-origin image keeps the same backing in native memory instead, under
 the same limits and QuickJS budget (see
-[SECURITY_MODEL.md](SECURITY_MODEL.md)); it draws identically. The renderer retains
-1 MiB of native presentation snapshots, and more of them while the page keeps
-a memory reserve free. The profile
-guarantees 8 live `ImageBitmap` objects and 1 MiB across them, and no bitmap
-may exceed 2 MiB; the current build allows more (see
-[canvas, WebGL and input additions](#canvas-webgl-and-input-additions-after-the-v12-baseline)).
-Bitmap pixels preserve the canvas origin-clean state; closing
-or collecting a bitmap returns its allowance. Explicit resize requests are
-honored, but bitmaps are never silently shrunk. The ordinary canvas size
-limits are unchanged. `HTMLImageElement.decode()` exposes bounded decode readiness. Paths retain at
-most 8,192 commands. Native batches admit 64 rectangles, 16 images, or 16
+[SECURITY_MODEL.md](SECURITY_MODEL.md)); it draws identically. The renderer
+retains 1 MiB of native presentation snapshots, and more of them while the
+page keeps a memory reserve free. The profile guarantees 8 live `ImageBitmap`
+objects and 1 MiB across them, and no bitmap may exceed 2 MiB; the current
+build allows more (see [canvas, WebGL and input
+additions](#canvas-webgl-and-input-additions-after-the-v12-baseline)). Bitmap
+pixels preserve the canvas origin-clean state; closing or collecting a bitmap
+returns its allowance. Explicit resize requests are honored, but bitmaps are
+never silently shrunk. The ordinary canvas size limits are unchanged.
+`HTMLImageElement.decode()` exposes bounded decode readiness. Paths retain at
+most 8,192 commands. Native batches admit 32 rectangles, 16 images, or 16
 path/text paint operations at once; excess work is flushed or refused without
 unbounded growth.
 

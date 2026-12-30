@@ -2430,21 +2430,13 @@ static void bellard_pool_capture_prefix(const void *pointer, size_t old_size,
             unsigned char *out =
                 bellard_pool_fragments[bellard_pool_string_sample_count];
             for (size_t at = 0; at < 64; at++) {
-                uint32_t value = words[(origin + at) * 2];
                 uint32_t tag = words[(origin + at) * 2 + 1];
-                unsigned char c = '?';
-                if (tag == 0xfffffff9u && (value & 3u) == 0u
-                    && value >= 0x08800000u && value <= 0x0bfffff0u) {
-                    const uint32_t *str = (const uint32_t *) (uintptr_t) value;
-                    uint32_t len = str[0] & 0x7fffffffu;
-                    int wide = (int) (str[0] >> 31);
-                    const unsigned char *data =
-                        (const unsigned char *) (str + 3);
-                    c = len == 0 ? '~' : data[0];
-                    if (wide && len != 0 && data[1] != 0) c = '#';
-                } else if (tag == 0u) {
-                    c = '0';
-                }
+                /* Never dereference arbitrary allocator payload bytes as
+                   pointers: an ArrayBuffer/string buffer can contain any
+                   bit pattern, and chasing a forged address on PSP faults
+                   with a hardware Data Bus Error. */
+                unsigned char c = tag == 0xfffffff9u ? 'S'
+                    : (tag == 0u ? '0' : '?');
                 out[at] = c;
             }
             bellard_pool_fragment_origins[bellard_pool_string_sample_count] =

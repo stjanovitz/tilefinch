@@ -1150,7 +1150,7 @@ static TILEFINCH_OUT_OF_LINE bool navigation_stream_script_closed(
         if (processed) {
             navigation_stream_launch_preloads(stream);
             if (!navigation_stream_has_active_style_speculation(stream)) {
-                navigation_stream_progress_preloads(stream, false);
+                navigation_stream_progress_preloads(stream, 0);
             }
             preview_policy_reopen_checks(&stream->preview_policy);
             navigation_stream_try_pre_eof_preview(stream);
@@ -1176,7 +1176,7 @@ static TILEFINCH_OUT_OF_LINE bool navigation_stream_script_closed(
     if (!parser_blocking) {
         navigation_stream_launch_preloads(stream);
         if (!navigation_stream_has_active_style_speculation(stream)) {
-            navigation_stream_progress_preloads(stream, false);
+            navigation_stream_progress_preloads(stream, 0);
         }
         uint64_t callback_finished = navigation_now_us();
         stream->session->performance.parser_callback_us +=
@@ -1336,7 +1336,7 @@ static TILEFINCH_OUT_OF_LINE bool navigation_stream_script_closed(
     if (processed) {
         navigation_stream_launch_preloads(stream);
         if (!navigation_stream_has_active_style_speculation(stream)) {
-            navigation_stream_progress_preloads(stream, false);
+            navigation_stream_progress_preloads(stream, 0);
         }
     }
     uint64_t callback_finished = navigation_now_us();

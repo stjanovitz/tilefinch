@@ -64,6 +64,8 @@ typedef struct TilefinchContentSecurityPolicy {
     size_t policy_count;
     /* A header field delivered a policy (nonce hiding follows only this). */
     bool header_present;
+    /* True when a policy or security-header parse explicitly failed closed. */
+    bool failed;
     /* False is fail-closed: every check refuses. */
     bool valid;
 } TilefinchContentSecurityPolicy;
@@ -173,6 +175,10 @@ bool tilefinch_csp_allows_worker(
 /* Dynamic compilation (eval/Function and their aliases) is allowed only
    when every enforced script policy explicitly contains 'unsafe-eval'. */
 bool tilefinch_csp_allows_dynamic_code(
+    const TilefinchContentSecurityPolicy *policy);
+/* WebAssembly compilation/instantiation requires 'unsafe-eval' or
+   'wasm-unsafe-eval' in every enforced script-src / default-src policy. */
+bool tilefinch_csp_allows_wasm_eval(
     const TilefinchContentSecurityPolicy *policy);
 bool tilefinch_csp_has_frame_ancestors(
     const TilefinchContentSecurityPolicy *policy);

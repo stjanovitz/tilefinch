@@ -322,9 +322,14 @@ void psp_app_route_controller_action(
            action always takes that path directly. */
         action->prefer_native_media = false;
     }
+    bool in_portal = psp_captive_portal_active(app->interactive)
+        || tilefinch_view_in_portal(app->browser->view);
+    bool network_doc = tilefinch_view_is_network_document(app->browser->view);
+    bool internal_source = !in_portal && !network_doc;
     if (navigates
         && psp_internal_action_url(
                action->url, "address")) {
+        if (!internal_source) return;
         char entry_buffer[TILEFINCH_URL_CAPACITY];
         const char *entry_url = tilefinch_view_current_url(
             app->browser->view, entry_buffer, sizeof(entry_buffer));
@@ -357,6 +362,7 @@ void psp_app_route_controller_action(
             || psp_local_route_open(
                    &action_route, PSP_ROUTE_ORIGIN_ACTIVATION)
                 == PSP_LOCAL_OPEN_NATIVE_HOME)) {
+        if (!internal_source) return;
         psp_text_input_before_navigation(&app->process->text_input);
         psp_show_native_home(app);
         return;
@@ -364,6 +370,7 @@ void psp_app_route_controller_action(
     if (navigates
         && psp_internal_action_url(
                action->url, "retry")) {
+        if (!internal_source) return;
         char entry_buffer[TILEFINCH_URL_CAPACITY];
         const char *entry_url = tilefinch_view_current_url(
             app->browser->view, entry_buffer, sizeof(entry_buffer));
@@ -388,14 +395,15 @@ void psp_app_route_controller_action(
         && psp_local_route_open(
                &action_route, PSP_ROUTE_ORIGIN_ACTIVATION)
             == PSP_LOCAL_OPEN_OFFLINE) {
+        if (!internal_source) return;
         TilefinchEntryText source_entry;
         const char *source_entry_url =
             tilefinch_view_entry_text(app->browser->view, &source_entry)
             ? source_entry.url : NULL;
+        static const char yt_save_prefix[] =
+            "https://tilefinch.local/offline/youtube?id=";
         bool youtube_save = strncmp(
-                action->url,
-                "https://tilefinch.local/offline/youtube?id=",
-                strlen("https://tilefinch.local/offline/youtube?id="))
+                action->url, yt_save_prefix, sizeof(yt_save_prefix) - 1u)
             == 0;
         bool library_root = strcmp(
                 action->url,
@@ -404,9 +412,8 @@ void psp_app_route_controller_action(
             && psp_offline_url(source_entry_url);
         bool trusted_source = library_root
             || offline_source
-            || (youtube_save && source_entry_url != NULL
-                && youtube_watch_url_supported(
-                       source_entry_url));
+            || (youtube_save && youtube_watch_url_matches_id(
+                source_entry_url, action->url + sizeof(yt_save_prefix) - 1u));
         const char *stopping = trusted_source
             ? psp_offline_store_route_cancel_status(action->url) : NULL;
         bool zip_preview = stopping != NULL;

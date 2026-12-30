@@ -35,6 +35,7 @@
 #ifdef TILEFINCH_HAVE_PSP_VOICE
 #include "stt_component_loader.h"
 #endif
+#include "hex_encode.h"
 #include "tilefinch_compiler.h"
 #ifdef TILEFINCH_PSP_LIVE_NETWORK
 #include "psp_multiplayer.h"
@@ -138,19 +139,46 @@ static bool psp_write_failure_report_data(
         &ca_bundle_version, &ca_bundle_bytes, ca_bundle_digest);
     char ca_bundle_sha256[TILEFINCH_CA_BUNDLE_SHA256_BYTES * 2u + 1u];
     if (ca_bundle_present) {
-        for (size_t at = 0; at < TILEFINCH_CA_BUNDLE_SHA256_BYTES; at++) {
-            (void) snprintf(
-                ca_bundle_sha256 + at * 2u, 3u, "%02x",
-                (unsigned) ca_bundle_digest[at]);
-        }
+        tilefinch_hex_encode_lower(ca_bundle_sha256, ca_bundle_digest, sizeof(ca_bundle_digest));
     } else {
         snprintf(ca_bundle_sha256, sizeof(ca_bundle_sha256), "absent");
     }
     /* Written in bounded pieces (tilefinch_platform_file_printf holds 1 KiB
-       at a time); the URL and the detail go out unformatted, at most 2047
-       and 1023 bytes as before. */
-    size_t url_length = url == NULL ? 0 : strnlen(url, 2047u);
-    size_t detail_length = detail == NULL ? 0 : strnlen(detail, 1023u);
+       at a time). Strip userinfo, query strings, fragments, and control/CR/LF
+       characters from URL and detail so OAuth tokens, signed URLs, and
+       spoofed key=value lines never reach disk or Diagnostic QRs. */
+    char safe_url[512];
+    size_t url_length = 0;
+    if (url != NULL) {
+        const char *scheme_end = strstr(url, "://");
+        const char *authority = scheme_end != NULL ? scheme_end + 3 : NULL;
+        const char *at = NULL;
+        if (authority != NULL) {
+            for (const char *p = authority;
+                 *p != '\0' && *p != '/' && *p != '?' && *p != '#'; p++) {
+                if (*p == '@') at = p;
+            }
+        }
+        for (const char *p = url;
+             *p != '\0' && *p != '?' && *p != '#'
+             && url_length + 1u < sizeof(safe_url); p++) {
+            if (at != NULL && p >= authority && p <= at) continue;
+            unsigned char c = (unsigned char) *p;
+            safe_url[url_length++] = (c < 0x20u || c == 0x7fu) ? ' ' : (char) c;
+        }
+    }
+    safe_url[url_length] = '\0';
+    char safe_detail[1024];
+    size_t detail_length = 0;
+    if (detail != NULL) {
+        for (const char *p = detail;
+             *p != '\0' && detail_length + 1u < sizeof(safe_detail); p++) {
+            unsigned char c = (unsigned char) *p;
+            safe_detail[detail_length++] =
+                (c < 0x20u || c == 0x7fu) ? ' ' : (char) c;
+        }
+    }
+    safe_detail[detail_length] = '\0';
     bool okay = tilefinch_platform_file_printf(
         file,
         "tilefinch-device-error-v3\n"
@@ -228,9 +256,11 @@ static bool psp_write_failure_report_data(
         (unsigned long long) diagnostics->network_maximum_pump_us,
         diagnostics->network_maximum_pump_phase) > 0
         && fputs("url=", file) >= 0
-        && fwrite(url, 1, url_length, file) == url_length
+        && (url_length == 0
+            || fwrite(safe_url, 1, url_length, file) == url_length)
         && fputs("\ndetail=", file) >= 0
-        && fwrite(detail, 1, detail_length, file) == detail_length
+        && (detail_length == 0
+            || fwrite(safe_detail, 1, detail_length, file) == detail_length)
         && fputc('\n', file) != EOF;
     /* The decoder is already destroyed when its failed-open report arrives.
        Its bounded numeric snapshot preserves the original refusal, not the
@@ -1647,6 +1677,7 @@ static TILEFINCH_OUT_OF_LINE bool psp_advance_page_runtime(
     bool page_visible = app->process->presentation.ui.base_screen
                             == PSP_UI_SCREEN_PAGE
         && !app->browser->media.ui.visible;
+    if (!page_visible) tilefinch_media_capture_stop(MEDIA_CAPTURE_END_SYSTEM_SCREEN);
     (void) tilefinch_view_visibility(app->browser->view,
         page_visible ? TILEFINCH_PAGE_VISIBLE : TILEFINCH_PAGE_HIDDEN);
     /* Native menus own the input turn. Keep page state retained, but do not
@@ -1909,6 +1940,7 @@ static TILEFINCH_OUT_OF_LINE void psp_wait_before_interactive_input(
 
 static TILEFINCH_OUT_OF_LINE bool psp_update_page_fullscreen(
     PspApp *app, PspUiInput *input);
+static TILEFINCH_OUT_OF_LINE bool psp_turn_page(PspApp *app, bool exit_portrait_only);
 
 /* The page gets controls only after an explicit sustained chord. Input is
    sampled once here, before author callbacks, and published as one fixed
@@ -1928,7 +1960,8 @@ static TILEFINCH_OUT_OF_LINE bool psp_update_page_gamepad(
         PSP_UI_BUTTON_ADDRESS | PSP_UI_BUTTON_MENU;
     bool chord = (input->held & chord_buttons) == chord_buttons;
     bool page_requested = visual_changed && ui->page_fullscreen
-        && !capture->active;
+        && !capture->active
+        && tilefinch_view_page_controls_requested(app->browser->view);
     if (!capture->active && !capture->chord_held && !chord
         && !page_requested)
         return visual_changed;
@@ -1945,6 +1978,13 @@ static TILEFINCH_OUT_OF_LINE bool psp_update_page_gamepad(
               capture, page_available, generation, chord, elapsed_ms);
     visual_changed |= event != TILEFINCH_GAMEPAD_CAPTURE_NO_CHANGE;
     if (event == TILEFINCH_GAMEPAD_CAPTURE_ENTERED) {
+        if (ui->portrait && !psp_turn_page(app, true)) {
+            capture->active = false;
+            capture->suppress_input_until_release = false;
+            ui->page_gamepad_capture = false;
+            psp_ui_show_status(ui, "PAGE CONTROLS UNAVAILABLE", 180);
+            return true;
+        }
         /* The exit chord is always announced on a document's first entry
            and on manual chord entry; a page may only quiet its repeated
            claims (requestPageControls {notice: "once"}). Five seconds of
@@ -2988,6 +3028,42 @@ static TILEFINCH_OUT_OF_LINE bool psp_loop_update_power(
 #endif
 }
 
+static TILEFINCH_OUT_OF_LINE bool psp_turn_page(PspApp *app, bool exit_portrait_only)
+{
+    PspUiState *ui = &app->process->presentation.ui;
+    TilefinchView *view = app->browser->view;
+    if (exit_portrait_only && !ui->portrait) return true;
+    if (ui->screen != PSP_UI_SCREEN_PAGE || app->browser->media.ui.visible
+        || (!exit_portrait_only && (ui->page_gamepad_capture || ui->page_fullscreen)))
+        return false;
+    if (ui->cursor_pointer_down || app->interactive->page_press.target.identity
+        || psp_navigation_cooperate_active() || !tilefinch_view_has_page(view)) {
+        if (!exit_portrait_only) psp_ui_show_status(ui, "NOT AVAILABLE ON THIS PAGE", 120);
+        return false;
+    }
+    psp_runtime_cooperate_begin(ui, app->views->frame, &app->interactive->toolbar_input);
+    bool turned = tilefinch_view_resize(view, app->views->height, app->views->width);
+    uint32_t observed = 0;
+    if (psp_runtime_cooperate_end(&observed))
+        app->interactive->previous_buttons = psp_ui_buttons(observed);
+    if (!turned) {
+        if (!exit_portrait_only) psp_ui_show_status(ui, "NOT AVAILABLE ON THIS PAGE", 120);
+        return false;
+    }
+    (void) psp_engine_views_refresh(app->views, view);
+    ui->portrait = app->views->height > app->views->width;
+    ui->chrome_visible = !ui->page_fullscreen && ui->screen != PSP_UI_SCREEN_PAGE;
+    ui->focus_hint_visible = ui->cursor_visible = false;
+    ui->cursor_fade = ui->focus_repeat_direction = 0;
+    ui->cursor_x_milli = app->views->width * 500;
+    ui->cursor_y_milli = app->views->height * 500;
+    /* An immediate menu, pointer or progress present must never interpret
+       the old rows using the new stride. Keep the last scanout until ready. */
+    if (!tilefinch_view_render_initial(view))
+        (void) tilefinch_view_clear_display(view, 0);
+    return true;
+}
+
 static TILEFINCH_HOT_BOUNDARY void psp_loop_frame(PspLoop *loop)
 {
     PspApp *const app = &loop->app;
@@ -3211,10 +3287,12 @@ static TILEFINCH_HOT_BOUNDARY void psp_loop_frame(PspLoop *loop)
     if (psp_input_script_running())
         toolbar_sample_ms = interactive->toolbar_input.sample_ms + ui_elapsed_ms;
 #endif
-    bool reader_shortcut = psp_ui_filter_toolbar_input(
+    bool reader_shortcut = psp_ui_page_toolbar(
         &interactive->toolbar_input, &input,
-        process->presentation.ui.screen == PSP_UI_SCREEN_PAGE
-            && !browser->media.ui.visible, toolbar_sample_ms);
+        browser->media.ui.visible ? NULL : &process->presentation.ui, toolbar_sample_ms);
+    bool turn_page = interactive->toolbar_input.portrait_pending;
+    interactive->toolbar_input.portrait_pending = false;
+    if (turn_page) (void) psp_turn_page(app, false);
     reader_shortcut |= interactive->toolbar_input.reader_pending;
     interactive->toolbar_input.reader_pending = false;
     bool power_auto_started_visual = false;
@@ -3255,7 +3333,7 @@ static TILEFINCH_HOT_BOUNDARY void psp_loop_frame(PspLoop *loop)
     PspUiIntent intent = {0};
     bool media_visual_changed = false;
     bool navigation_visual_changed =
-        color_mode_visual_changed || power_auto_visual_changed;
+        color_mode_visual_changed || power_auto_visual_changed || turn_page;
     bool navigation_pending =
         tilefinch_view_work(browser->view, TILEFINCH_WORK_LOADING);
     unsigned load_input = navigation_pending
@@ -4283,8 +4361,8 @@ static TILEFINCH_OUT_OF_LINE void psp_loop_capture_tab_thumbnail(PspLoop *loop)
     (void) tilefinch_view_capture_tab(browser->view);
     psp_tabs_capture_thumbnail(
         &process->presentation.tab_view, tilefinch_view_tab_list(browser->view).selected,
-        engine_views->frame, PSP_SCREEN_WIDTH,
-        PSP_SCREEN_HEIGHT, PSP_SCREEN_WIDTH);
+        engine_views->frame, engine_views->width,
+        engine_views->height, engine_views->stride);
     psp_tabs_sync_ui(&process->presentation.ui, browser->view, &process->presentation.tab_view);
 }
 

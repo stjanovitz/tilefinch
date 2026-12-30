@@ -1,22 +1,22 @@
-(() => {
+((caps) => {
   /* Loaded after the page may have replaced these globals: build
      errors, promises and platform objects with the constructors
      hardening.js captured. */
-  const { Map, Set, Array, Event, Element, claimHooks } =
-    globalThis.__tilefinchEventInterfaces;
+  const { defineProperty, getOwnPropertyDescriptor, Map, Set, Array, Event,
+    Element, claimHooks } = globalThis.__tilefinchEventInterfaces;
   /* Private hooks other modules call, reserved by hardening.js: this
      module's publisher, claimed before any page code can run (a realm
      without reserved hooks takes plain globals). */
   const publish = claimHooks?.()
     || ((name, value) => { globalThis[name] = value; });
-  /* The loader lends both for this evaluation only: the animation clock,
-     and dom.js's private share for the reserved timer slots. */
-  const nativeAdvance = globalThis.__tilefinchMotionAdvance,
-    hostChannel = globalThis.__tilefinchHostChannel,
-    domShared = globalThis.__tilefinchDomShared,
+  /* The loader passes private capabilities directly into this closure without
+     touching globalThis. */
+  const {
+    __tilefinchMotionAdvance: nativeAdvance,
+    hostChannel,
+    domShared,
+  } = caps,
     { scheduleReservedTask, cancelTimer, listen } = domShared;
-  delete globalThis.__tilefinchMotionAdvance;
-  delete globalThis.__tilefinchDomShared;
   //#if TEST_PROBES
   /* The test census's counters. */
   let transitionSnapshots = 0,
@@ -39,8 +39,14 @@
       this.pseudoElement = String(init.pseudoElement || "");
     }
   }
-  if (globalThis.AnimationEvent === undefined)
-    globalThis.AnimationEvent = AnimationEvent;
+  if (!getOwnPropertyDescriptor(globalThis, "AnimationEvent"))
+    defineProperty(globalThis, "AnimationEvent", {
+      __proto__: null,
+      configurable: true,
+      enumerable: false,
+      writable: true,
+      value: AnimationEvent,
+    });
 
   /*
    * CSS animations. The engine finds and applies them in the cascade
@@ -586,4 +592,4 @@
     advanceAnimations(false);
     if (transitionCheckQueued) checkTransitions();
   };
-})();
+});

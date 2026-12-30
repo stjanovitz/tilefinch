@@ -308,6 +308,38 @@ static MediaTruth media_feature(MediaEvaluation *evaluation, const char *text,
             return MEDIA_UNKNOWN;
         }
         const char *expected = features[feature].expected;
+#ifdef TILEFINCH_HOST_VIEWS
+        unsigned prefs = tilefinch_host_scope->media_preferences;
+        if (prefs) {
+            const char *key = features[feature].name;
+            if (!strcmp(key, "pointer")) {
+                expected = prefs & TILEFINCH_MEDIA_POINTER_FINE ? "fine" :
+                    prefs & TILEFINCH_MEDIA_POINTER_NONE ? "none" : "coarse";
+                if (name_length == sizeof("any-pointer") - 1) {
+                    bool fine = (prefs & TILEFINCH_MEDIA_ADDITIONAL_FINE) != 0;
+                    bool coarse = (prefs & TILEFINCH_MEDIA_ADDITIONAL_COARSE) != 0;
+                    if (fine && colon && span_case_equal(value, value_length, "fine")) return MEDIA_TRUE;
+                    if (coarse && colon && span_case_equal(value, value_length, "coarse")) return MEDIA_TRUE;
+                    if ((fine || coarse) && (prefs & TILEFINCH_MEDIA_POINTER_NONE))
+                        expected = fine ? "fine" : "coarse";
+                }
+            } else if (!strcmp(key, "hover")) {
+                if (prefs & TILEFINCH_MEDIA_HOVER) expected = "hover";
+                else if (name_length == sizeof("any-hover") - 1
+                         && (prefs & TILEFINCH_MEDIA_ADDITIONAL_HOVER)) {
+                    if (!colon || span_case_equal(value, value_length, "hover"))
+                        return MEDIA_TRUE;
+                    if (prefs & TILEFINCH_MEDIA_POINTER_NONE) expected = "hover";
+                }
+            } else if (!strcmp(key, "prefers-reduced-motion") && (prefs & TILEFINCH_MEDIA_ALLOW_MOTION))
+                expected = "no-preference";
+            else if (!strcmp(key, "prefers-contrast")) {
+                if (prefs & TILEFINCH_MEDIA_CONTRAST_MORE) expected = "more";
+                if (prefs & TILEFINCH_MEDIA_CONTRAST_LESS) expected = "less";
+            } else if (!strcmp(key, "inverted-colors") && (prefs & TILEFINCH_MEDIA_INVERTED_COLORS))
+                expected = "inverted";
+        }
+#endif
         if (features[feature].value_kind == MEDIA_VALUE_ORIENTATION) {
             if (!evaluation->container) evaluation->viewport_dependent = true;
             expected = evaluation->width > evaluation->height ? "landscape" : "portrait";

@@ -13,6 +13,8 @@
 #define budget_malloc(b, s) budget_malloc_category((b), BUDGET_CATEGORY_RESOURCE, (s))
 #define budget_calloc(b, n, s) budget_calloc_category((b), BUDGET_CATEGORY_RESOURCE, (n), (s))
 #define budget_realloc(b, p, s) budget_realloc_category((b), BUDGET_CATEGORY_RESOURCE, (p), (s))
+#define budget_alloc_array(b, n, s) budget_alloc_array_category((b), BUDGET_CATEGORY_RESOURCE, (n), (s))
+#define budget_realloc_array(b, p, n, s) budget_realloc_array_category((b), BUDGET_CATEGORY_RESOURCE, (p), (n), (s))
 
 #define STBTT_malloc(size, user) budget_malloc((Budget *) (user), (size))
 #define STBTT_free(pointer, user) budget_free((Budget *) (user), (pointer))
@@ -2262,7 +2264,7 @@ static bool optional_fallback_glyph(
     unsigned char *coverage = budget_calloc(face->budget, pixels_count, 1);
     if (coverage == NULL) return false;
     uint16_t *colors = source.kind == TILEFINCH_GLYPH_COMPONENT_COLOR
-        ? budget_malloc(face->budget, pixels_count * sizeof(*colors)) : NULL;
+        ? budget_alloc_array(face->budget, pixels_count, sizeof(*colors)) : NULL;
     if (source.kind == TILEFINCH_GLYPH_COMPONENT_COLOR && colors == NULL) {
         budget_free(face->budget, coverage);
         return false;
@@ -2975,6 +2977,10 @@ static bool family_compatible_kerning(FontFamily family, unsigned left,
 int font_kerning_for_family_at_size_fixed(const FontFace *face,
     FontFamily family, unsigned left, unsigned right, int size_fixed, bool bold)
 {
+    if (family & FONT_METRIC_TABULAR) {
+        if (left - '0' < 10u || right - '0' < 10u) return 0;
+        family &= ~FONT_METRIC_TABULAR;
+    }
     if (size_fixed <= 0) return 0;
     size_fixed = bounded_pixel_height_fixed(size_fixed);
     int units = 0;
@@ -3009,6 +3015,35 @@ int font_text_width_for_family_at_size_fixed_mode(
     const char *text, size_t length, int pixel_height_fixed,
     bool synthetic_bold, bool metric_bold, bool kerning)
 {
+    /* Use the selected face's 1ch as the digit cell. Keep non-digit spans
+       together so e.g. kerning and joined glyphs elsewhere are unchanged. */
+    if (metric_family & FONT_METRIC_TABULAR) {
+        if (!text || pixel_height_fixed < 0) return -1;
+        metric_family &= ~FONT_METRIC_TABULAR;
+        int cell = -1;
+        int64_t total = 0;
+        for (size_t i = 0; i < length;) {
+            size_t start = i;
+            while (i < length && (text[i] < '0' || text[i] > '9')) i++;
+            if (i != start) {
+                int span = font_text_width_for_family_at_size_fixed_mode(
+                    face, metric_family, text + start, i - start,
+                    pixel_height_fixed, synthetic_bold, metric_bold, kerning);
+                if (span < 0) return -1;
+                total += span;
+            }
+            if (i < length) {
+                if (cell < 0) cell = font_text_width_for_family_at_size_fixed(
+                    face, metric_family, "0", 1, pixel_height_fixed,
+                    synthetic_bold, metric_bold);
+                if (cell < 0) return -1;
+                total += cell;
+                i++;
+            }
+            if (total > INT_MAX) return INT_MAX;
+        }
+        return (int)total;
+    }
     unsigned fit = stb_units_per_em(font_info(face)) == 2048
         ? font_family_fit(metric_family, metric_bold) : 0;
     if (metric_family != FONT_HUMANIST_SANS
@@ -3318,6 +3353,31 @@ int font_ascent_at_size(const FontFace *face, int pixel_height_fixed)
     return (int) ceil(ascent * css_font_scale_fixed(info, pixel_height_fixed));
 }
 
+int font_x_height_fixed(const FontFace *face, int pixel_height_fixed)
+{
+    if (!face || pixel_height_fixed <= 0) return 0;
+    pixel_height_fixed = bounded_pixel_height_fixed(pixel_height_fixed);
+    double height = 0;
+#ifdef TILEFINCH_HAVE_FREETYPE
+    FreeTypeWebFace *web = freetype_info(face);
+    if (web) {
+        const TT_OS2 *os = FT_Get_Sfnt_Table(web->face, FT_SFNT_OS2);
+        if (os && os->version >= 2 && os->version != 0xffff &&
+            os->sxHeight > 0 && web->face->units_per_EM)
+            height = (double)os->sxHeight * font_adjusted_height(face, pixel_height_fixed)
+                / web->face->units_per_EM;
+    } else
+#endif
+    {
+        const stbtt_fontinfo *info = font_info(face);
+        int glyph = info ? stbtt_FindGlyphIndex(info, 'x') : 0;
+        int top = 0;
+        if (glyph && stbtt_GetGlyphBox(info, glyph, NULL, NULL, NULL, &top))
+            height = top * css_font_scale_fixed(info, pixel_height_fixed) * 64.0;
+    }
+    return height > 0 && height <= 2.0 * pixel_height_fixed ? (int)(height + 0.5) : 0;
+}
+
 bool font_content_area_at_size(const FontFace *face, int pixel_height_fixed,
                                int *ascent, int *height)
 {
@@ -3550,7 +3610,7 @@ bool font_glyph_load_at_size_phase(const FontFace *face, unsigned codepoint,
         }
         unsigned char *pixels = NULL;
         if (width != 0 && height != 0) {
-            pixels = budget_malloc(face->budget, width * height);
+            pixels = budget_alloc_array(face->budget, width, height);
             if (pixels == NULL) return false;
             int pitch = slot->bitmap.pitch;
             size_t source_pitch = (size_t) (pitch < 0 ? -pitch : pitch);

@@ -288,6 +288,104 @@ static int test_page_corner_answers(void)
          "+','+document.activeElement.id)", "true,false,b"},
         {"<div popover id=d>d</div><div id=to></div>",
          "(d.showPopover(),to.append(d),d.matches(':popover-open'))", "false"},
+        /* New content is no removal; content that goes, or a move that
+           keeps its state, is told apart. */
+        {"<div popover id=d>d</div><dialog id=m><p id=p>p</dialog>",
+         "(o=e=>+e.matches(':popover-open'),d.showPopover(),"
+         "d.innerHTML='x',r=[o(d)],d.textContent='y',r.push(o(d)),"
+         "m.showModal(),m.innerHTML='z',r.push(+m.matches(':modal')),r+'')",
+         "1,1,1"},
+        {"<div id=w><div popover id=d>d</div></div>"
+         "<div id=v><div popover id=e>e</div></div><div id=to></div>",
+         "(o=e=>+e.matches(':popover-open'),k=d,k.showPopover(),"
+         "w.textContent='',to.append(k),r=[o(k)],k.togglePopover(),r.push(o(k)),"
+         "e.showPopover(),to.moveBefore(e,null),r.push(o(e)),r+'')",
+         "0,1,1"},
+        /* A disabled fieldset spares its first legend only: a new one moves
+           the answers of what the other holds. (Read a color first: a width
+           lays out.) */
+        {"<style>input{color:rgb(0,0,1);width:20px;padding:0;border:0}"
+         "input:disabled{color:rgb(0,0,2);width:80px}</style><fieldset "
+         "disabled id=f><legend id=l><div><p><input id=i></p></div></legend>"
+         "</fieldset>",
+         "(w=()=>getComputedStyle(i).color.slice(-2,-1)+i.offsetWidth,r=[w()],"
+         "n=f.insertBefore(document.createElement('legend'),l),r.push(w()),"
+         "n.remove(),r.push(w()),r+'')",
+         "120,280,120"},
+        /* A select whose chosen option goes, comes back or moves away. */
+        {"<style>option{color:rgb(0,0,1)}option:checked{color:rgb(0,0,2)}<"
+         "/style><select id=s><option id=a selected>a<option id=b>b<option"
+         " id=c>c</select><select id=t></select>",
+         "(x=a,k=e=>getComputedStyle(e).color.slice(-2,-1),r=[k(b)],x.remo"
+         "ve(),r.push(k(b)),s.insertBefore(x,b),r.push(k(b)),t.append(x),r"
+         ".push(k(b)),r+'')",
+         "1,2,1,2"},
+        /* Peer option:checked updates through textContent, disabled/selected
+           attributes, and non-optgroup wrappers inside <select>. Chromium
+           keeps a default choice that is disabled later: its fourth is 1. */
+        {"<style>option{color:rgb(0,0,1)}"
+         "option:checked{color:rgb(0,0,2)}</style>"
+         "<select id=s1><optgroup id=g><option id=a1 selected>a</option>"
+         "</optgroup><option id=b1>b</option></select>"
+         "<select id=s2><option id=a2>a</option><option id=b2>b</option></select>"
+         "<select id=s3><div id=w><option id=a3 selected>a</option></div>"
+         "<option id=b3>b</option></select>",
+         "(k=e=>getComputedStyle(e).color.slice(-2,-1),"
+         "r=[k(b1)],g.textContent='',r.push(k(b1)),"
+         "r.push(k(b2)),a2.setAttribute('disabled',''),r.push(k(b2)),"
+         "r.push(k(b3)),a3.remove(),r.push(k(b3)),r+'')",
+         "1,2,1,2,1,2"},
+        /* :has() with :checked across optgroups and :read-only inside a
+           disabled fieldset's legend. */
+        {"<style>.box{width:20px}.box:has(#b:checked),.box:has(#i:read-only)"
+         "{width:80px}</style>"
+         "<div id=d1 class=box><select><optgroup id=g1><option id=a selected>"
+         "a</option></optgroup><optgroup id=g2><option id=b>b</option>"
+         "</optgroup></select></div>"
+         "<div id=d2 class=box><fieldset disabled id=f><legend id=l>"
+         "<input id=i></legend></fieldset></div>",
+         "(r=[d1.offsetWidth],a.remove(),r.push(d1.offsetWidth),"
+         "r.push(d2.offsetWidth),f.insertBefore(document.createElement('legend'),l),"
+         "r.push(d2.offsetWidth),r+'')",
+         "20,80,20,80"},
+        /* Slotted light-DOM elements keep shadow-wrapper inheritance after
+           focus moves (must not bypass the flat tree). */
+        {"<button id=btn>go</button><div id=host><span id=slotted>hi</span></div>"
+         "<script>host.attachShadow({mode:'open'}).innerHTML="
+         "'<div style=\"color:rgb(0,0,7)\"><slot></slot></div>';</script>",
+         "(r=[getComputedStyle(slotted).color.slice(-2,-1)],btn.focus(),"
+         "r.push(getComputedStyle(slotted).color.slice(-2,-1)),r+'')",
+         "7,7"},
+        /* A drop-down's default choice stays when it becomes a list. */
+        {"<select id=s><option>a<option>b</select><select id=t><option>a<o"
+         "ption>b</select><select id=u><option>a<option>b</select>",
+         "(q=e=>[...e.options].map(o=>+o.selected).join('')+e.selectedInde"
+         "x,s.multiple=true,t.size=4,u.selectedIndex=-1,u.multiple=true,r="
+         "[q(s),q(t),q(u)],s.multiple=false,r.push(q(s)),r+'')",
+         "100,100,00-1,100"},
+        /* Transforms an animation ends on, whatever else the sheet sets. */
+        {"<style>@keyframes k{to{scale:2}}#a{width:10px;height:10px;"
+         "animation:k 0s forwards}</style><div id=a></div>",
+         "a.getBoundingClientRect().width", "20"},
+        {"<style>@keyframes k{to{scale:2}}#a{width:10px;height:10px;"
+         "animation:k 0s forwards}u{rotate:3deg}</style><div id=a></div>",
+         "a.getBoundingClientRect().width", "20"},
+        /* Counting reads a slotted element's style before layout does. */
+        {"<style>#c{counter-increment:n}#c::before{content:counter(n)}"
+         "</style><p id=c></p><div id=h><p id=t style='margin:0'>x</p></div>",
+         "(h.attachShadow({mode:'open'}).innerHTML='<div style=\"font-size:"
+         "40px;line-height:1\"><slot></slot></div>',t.offsetHeight)", "40"},
+        /* What a control's own attributes say about it, read from above. */
+        {"<style>i{color:lime}i:has(:indeterminate){color:red}"
+         "b{color:lime}b:has(:invalid){color:red}"
+         "u{color:lime}u:has(:out-of-range){color:red}</style>"
+         "<i id=i><progress id=p></progress></i>"
+         "<b id=b><input id=n type=number value=5></b>"
+         "<u id=u><input id=q type=number value=5></u>",
+         "(c=e=>+(getComputedStyle(e).color==='rgb(255, 0, 0)'),"
+         "r=[c(i)+c(b)+c(u)],p.setAttribute('value','.5'),r.push(c(i)),"
+         "n.setAttribute('max','3'),r.push(c(b)),n.type='text',r.push(c(b)),"
+         "q.setAttribute('min','7'),r.push(c(u)),r+'')", "1,0,1,0,1"},
         /* Ids are window properties once in the document's own tree. */
         {"<div id=a></div>",
          "(t=document.createElement('div'),t.innerHTML='<i id=late></i>',"

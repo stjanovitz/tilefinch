@@ -9,8 +9,7 @@ psp-browser-script-dev.elf with --prx-base when the samples came from a PRX).
 For every window it prints the functions by share of samples, the text bytes
 needed to cover 50/80/90/95/99% of samples (the hot set against the 16 KiB,
 2-way, 8 KiB-per-way Allegrex I-cache), and the hot functions' address
-spread modulo 8 KiB. `--json-out` feeds tools/code_layout_order.py, which
-writes the link order for PSP_BROWSER_PSP_SECTION_ORDERING_FILE.
+spread modulo 8 KiB. `--json-out` writes the samples per function as JSON.
 
 Sample hygiene: PPSSPP services a debugger break at the next JIT block
 boundary, so a break requested while the emulator runs an HLE system call
@@ -272,7 +271,6 @@ def main():
     for path, row in read_samples(args.samples):
         try:
             rows.append((path, int(row["pc"], 16),
-                         int(row.get("ra", "0") or "0", 16),
                          int(row.get("ticks", "0") or "0")))
         except ValueError:
             continue
@@ -281,7 +279,7 @@ def main():
     weights = []
     base_ticks = {}
     prev = {}
-    for path, pc, ra, ticks in rows:
+    for path, pc, ticks in rows:
         if path not in base_ticks and ticks:
             base_ticks[path] = ticks
         d = ticks - prev.get(path, ticks) if ticks else 0
@@ -290,7 +288,6 @@ def main():
     positive = sorted(w for w in weights if w > 0)
     cap = 3 * positive[len(positive) // 2] if positive else 1
     counts = collections.defaultdict(collections.Counter)
-    edges = collections.Counter()
     outside = collections.Counter()
     hle = collections.Counter()
     code = Code(args.elf, args.objdump)
@@ -298,7 +295,7 @@ def main():
     line_pcs = collections.defaultdict(collections.Counter)
     drop = {int(x, 16) for x in args.drop_pc.split(",") if x}
     drop_fn = {x for x in args.drop_fn.split(",") if x}
-    for (path, pc, ra, ticks), w in zip(rows, weights):
+    for (path, pc, ticks), w in zip(rows, weights):
         weight = min(w, cap) if (args.weight == "ticks" and positive) else 1
         seconds = (ticks - base_ticks.get(path, 0)) / (args.mhz * 1e6)
         win = window_of(seconds)
@@ -316,9 +313,6 @@ def main():
         for target in line_fns:
             if fn == target or fn.startswith(target + "."):
                 line_pcs[target][pc - args.prx_base] += weight
-        caller = sym.lookup(ra)
-        if caller and caller != fn:
-            edges[(caller, fn)] += weight
 
     report = {}
     windows = [w for w in counts if w != "all"] + ["all"]
@@ -400,9 +394,7 @@ def main():
 
     if args.json_out:
         with open(args.json_out, "w") as fh:
-            json.dump({"windows": report,
-                       "edges": [[a, b, n] for (a, b), n in edges.most_common(2000)]},
-                      fh)
+            json.dump({"windows": report}, fh)
 
 
 if __name__ == "__main__":

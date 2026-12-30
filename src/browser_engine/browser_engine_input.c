@@ -1,4 +1,5 @@
 #include "browser_engine_internal.h"
+#include "tilefinch/browser_services.h"
 #include "browser_engine_probes.h"
 
 static bool browser_engine_complete_layout(
@@ -1169,7 +1170,9 @@ bool browser_engine_focused_provider_media_url(
 {
     if (url != NULL && capacity != 0) url[0] = '\0';
     if (engine == NULL || url == NULL || capacity == 0
-        || !browser_engine_input_ready(engine)) {
+        || !browser_engine_input_ready(engine)
+        || engine->navigation.page.network_document
+        || browser_engine_captive_portal_active(engine)) {
         return false;
     }
     const LinkRegion *link = NULL;
@@ -1202,7 +1205,9 @@ bool browser_engine_focused_provider_media_url(
 static lxb_dom_node_t *browser_engine_provider_media_thumbnail(
     const BrowserEngine *engine)
 {
-    if (engine == NULL || !browser_engine_input_ready(engine)) return NULL;
+    if (engine == NULL || !browser_engine_input_ready(engine)
+        || engine->navigation.page.network_document
+        || browser_engine_captive_portal_active(engine)) return NULL;
     const LinkRegion *link = NULL;
     if (!controller_focused_link_region(&engine->controller, &link)) {
         return NULL;
@@ -1299,9 +1304,9 @@ bool browser_engine_consume_media_request(
         || !script_runtime_consume_media_request(
                engine->navigation.page.runtime, request)) return false;
     /* Native page media owns the scarce PSP audio hardware. Keep decoded
-       game sounds resident but suspend their channel until the page
-       explicitly resumes its AudioContext after returning. */
-    script_runtime_suspend_game_audio(engine->navigation.page.runtime);
+       game sounds resident but suspend their channel across the top-level
+       page and all live child frames until explicitly resumed. */
+    navigation_suspend_game_audio(&engine->navigation);
     bool allowed = request->source[0] != '\0'
         && tilefinch_csp_allows_request(
             &engine->navigation.page.document.content_security_policy,
@@ -1400,6 +1405,7 @@ bool browser_engine_set_page_visibility(BrowserEngine *engine, bool visible)
     if (engine == NULL || engine->state != BROWSER_ENGINE_ACTIVE
         || !engine->navigation_ready || !engine->navigation.page.loaded)
         return false;
+    if (!visible) navigation_suspend_game_audio(&engine->navigation);
     ScriptRuntime *runtime = engine->navigation.page.runtime;
     return runtime == NULL
         || script_runtime_set_page_visibility(runtime, visible);
@@ -1421,6 +1427,21 @@ bool browser_engine_take_page_controls_notice(BrowserEngine *engine)
                engine->navigation.page.runtime);
 }
 
+bool browser_engine_page_controls_requested(const BrowserEngine *engine)
+{
+    return engine != NULL && engine->state == BROWSER_ENGINE_ACTIVE
+        && engine->navigation_ready && engine->navigation.page.loaded
+        && script_runtime_page_controls_requested(
+               engine->navigation.page.runtime);
+}
+
+bool browser_engine_is_network_document(const BrowserEngine *engine)
+{
+    return engine != NULL && engine->navigation_ready
+        && engine->navigation.page.loaded
+        && engine->navigation.page.network_document;
+}
+
 bool browser_engine_exit_page_fullscreen(BrowserEngine *engine)
 {
     return engine != NULL && engine->state == BROWSER_ENGINE_ACTIVE
@@ -1433,9 +1454,8 @@ void browser_engine_suspend_page_presentations(BrowserEngine *engine)
     if (engine == NULL || engine->state != BROWSER_ENGINE_ACTIVE
         || !engine->navigation_ready || !engine->navigation.page.loaded)
         return;
-    ScriptRuntime *runtime = engine->navigation.page.runtime;
-    script_runtime_suspend_game_audio(runtime);
-    script_runtime_defer_page_fullscreen_exit(runtime);
+    navigation_suspend_game_audio(&engine->navigation);
+    script_runtime_defer_page_fullscreen_exit(engine->navigation.page.runtime);
 }
 
 /* Inspection lives on the browser owner. A frontend may keep a token

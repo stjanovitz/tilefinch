@@ -674,7 +674,27 @@ static int test_form_style_reach(void)
         {"<select required id=p><option value='' selected>Pick</option>"
          "<option value=yes>Yes</option></select>", "p.value='yes'", "80px:80,40px:40"},
         {"<fieldset disabled id=p><legend><input required></legend></fieldset>",
-         "p.insertBefore(document.createElement('legend'),p.firstChild)", "80px:80,40px:40"}
+         "p.insertBefore(document.createElement('legend'),p.firstChild)", "80px:80,40px:40"},
+        {"<div id=p><p><input required></p></div>", "p.innerHTML='<b>x</b>'", "80px:80,40px:40"},
+        {"<div id=p>x</div>", "p.innerHTML='<p><input required></p>'", "40px:40,80px:80"},
+        {"<textarea required id=p></textarea>", "p.textContent='text'", "80px:80,40px:40"},
+        /* Text moved out of a control, within the page. */
+        {"<textarea required id=p>x</textarea>",
+         "b.nextElementSibling.append(p.firstChild)", "40px:40,80px:80"},
+        /* A list box chooses no first option. */
+        {"<select required multiple id=p><option value=yes>Yes</option></select>",
+         "p.removeAttribute('multiple')", "80px:80,40px:40"},
+        {"<select required id=p><option value=''>pick</option><option value=''>real</option></select>",
+         "p.selectedIndex=1", "80px:80,40px:40"},
+        {"<input required id=p>",
+         "p.setAttribute('form','absent')", "80px:80,40px:40"},
+        {"<input required id=p>",
+         "p.form.id='owner';p.setAttribute('form','owner');document.body.appendChild(p)",
+         "80px:80,80px:80"},
+        /* One script turn: a control comes, is laid out, and goes. */
+        {"<div id=p></div>", "const c=document.createElement('input');"
+         "c.required=true;p.append(c);const seen=read();c.remove();"
+         "if(seen!=='80px:80')throw Error(seen)", "40px:40,40px:40"}
     };
     for (size_t i = 0; i < sizeof(cases)/sizeof(cases[0]); i++) {
         char html[512], script[512];
@@ -689,6 +709,32 @@ static int test_form_style_reach(void)
         CHECK(bridge_page_eval(&page, script, cases[i][2]));
         CHECK(bridge_page_close(&page));
     }
+    /* Content without a control moves no control's state: the styles the
+       page keeps stay. */
+    CHECK(open_cached_form(&page,
+        "<!doctype html><style>form:invalid + #badge{width:80px}</style>"
+        "<form><input required></form><div id=badge></div>"
+        "<div><div id=p><i>x</i></div></div>"));
+    CHECK(bridge_page_eval(&page, "pocSummary=''+badge.offsetWidth", "80"));
+    static const char *plain[] = {
+        "p.textContent='a'", "p.innerHTML='<i>b</i><i>c</i>'",
+        "p.firstChild.remove()"
+    };
+    for (size_t i = 0; i < sizeof(plain) / sizeof(plain[0]); i++) {
+        char script[128];
+        LayoutReuseStats before, after;
+        layout_reuse_cache_stats(page.session.page.layout_reuse, &before);
+        snprintf(script, sizeof(script),
+                 "%s;pocSummary=''+badge.offsetWidth", plain[i]);
+        CHECK(bridge_page_eval(&page, script, "80"));
+        layout_reuse_cache_stats(page.session.page.layout_reuse, &after);
+        if (after.style_misses - before.style_misses > 40)
+            fprintf(stderr, "plain change %zu restyled %zu\n", i,
+                    after.style_misses - before.style_misses);
+        CHECK(after.full_resets == before.full_resets
+              && after.style_misses - before.style_misses <= 40);
+    }
+    CHECK(bridge_page_close(&page));
     /* Reclaim the removed control before layout can consume the journal.
        The radio in the other section still lost its checked peer. */
     CHECK(open_cached_form(&page,

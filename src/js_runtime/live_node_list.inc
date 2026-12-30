@@ -235,6 +235,7 @@ static int live_node_list_get_own_property(JSContext *context,
         value = JS_NewInt64(context, length);
     } else {
         int64_t index = live_node_list_atom_index(context, atom);
+        if (index == -3) return -1;
         if (index < 0) return 0;
         value = live_node_list_item(context, list, (uint32_t) index);
         if (JS_IsException(value)) return -1;
@@ -286,10 +287,14 @@ static int live_node_list_define_own_property(JSContext *context,
                                               JSValueConst setter, int flags)
 {
     LiveNodeList *list = JS_GetOpaque(object, live_node_list_class_id);
-    if (list != NULL && atom != list->length_atom
-        && live_node_list_atom_index(context, atom) < 0)
-        return JS_DefineProperty(context, object, atom, value, getter, setter,
-                                 flags | JS_PROP_NO_EXOTIC);
+    if (list != NULL && atom != list->length_atom) {
+        int64_t index = live_node_list_atom_index(context, atom);
+        if (index == -3) return -1;
+        if (index < 0) {
+            return JS_DefineProperty(context, object, atom, value, getter,
+                                     setter, flags | JS_PROP_NO_EXOTIC);
+        }
+    }
     if (flags & JS_PROP_THROW) {
         JS_ThrowTypeError(context, "A NodeList cannot be written to");
         return -1;

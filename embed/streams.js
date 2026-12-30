@@ -1,16 +1,16 @@
 // Inside the trusted bridge factory. Start lazily, and allow just one
 // outstanding pull per iterator. Calling next() returns the previous credit.
 if (native(6, 0)) api.stream = (name, {signal, timeoutMs = 0} = {}) => {
-    if (!Number.isInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 60000)
-        throw new RangeError('timeoutMs');
-    if (signal != null) aborted.call(signal); // validate before reserving anything
+    if (!isIntegerNumber(timeoutMs) || timeoutMs < 0 || timeoutMs > 60000)
+        throw new NativeRangeError('timeoutMs');
+    if (signal != null) apply(aborted, signal, []); // validate before reserving anything
     let id = 0, closed = false, pending, failure;
     const done = () => ({done:true, value:undefined});
     function stop(reason) {
         if (closed) return;
         closed = true;
         if (id) native(9, id);
-        if (signal) remove.call(signal, 'abort', abort);
+        if (signal) apply(remove, signal, ['abort', abort]);
         if (pending) {
             if (reason) pending.reject(reason);
             else pending.resolve(done());
@@ -31,15 +31,15 @@ if (native(6, 0)) api.stream = (name, {signal, timeoutMs = 0} = {}) => {
     return {
         [Symbol.asyncIterator]() { return this; },
         next() {
-            return new Promise((resolve, reject) => {
+            return new NativePromise((resolve, reject) => {
                 if (failure) { const e = failure; failure = undefined; return reject(e); }
                 if (closed) return resolve(done());
                 if (pending) return reject(error('InvalidStateError'));
                 pending = {resolve, reject};
                 try {
                     if (!id && signal) {
-                        if (aborted.call(signal)) return abort();
-                        add.call(signal, 'abort', abort, {once:true});
+                        if (apply(aborted, signal, [])) return abort();
+                        apply(add, signal, ['abort', abort, {__proto__: null, once: true}]);
                     }
                     const result = native(id ? 8 : 7, id || name, receive, timeoutMs);
                     if (typeof result !== 'number') stop(error(result));

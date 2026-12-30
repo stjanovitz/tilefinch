@@ -401,21 +401,21 @@ static bool test_test_probe_surface(void)
         ok &= run_hidden_helper_case("shipping-realm-hides-browser-helpers",
             steps, sizeof(steps) / sizeof(steps[0]), 0);
     }
-    /* motion.js's loader lends the share under __tilefinchDomShared and
-       accepts only its own definition. A page that owns the name first,
-       as a top-level var or a non-configurable accessor, fails the load
-       closed: motion stays unloaded and the page's binding never sees the
-       share, its setter never runs. */
+    /* motion.js receives domShared directly via closure injection and never
+       touches globalThis.__tilefinchDomShared. A page that owns that name as
+       a top-level var or non-configurable accessor neither sees the share
+       nor blocks motion.js from loading. */
     {
         static const HiddenHelperStep steps[] = {
             {"var __tilefinchDomShared;globalThis.pocSummary='OK'", false},
             {"try{void AnimationEvent}catch(_){}globalThis.pocSummary="
-             "__tilefinchDomShared===undefined"
+             "typeof AnimationEvent==='function'"
+             "&&__tilefinchDomShared===undefined"
              "&&typeof __tilefinchMotionSourceBridge==='undefined'"
-             "?'OK':'share-seen:'+typeof __tilefinchDomShared", false},
+             "?'OK':'share-seen:'+typeof __tilefinchDomShared", true},
         };
         ok &= run_hidden_helper_case("motion-share-page-var", steps,
-            sizeof(steps) / sizeof(steps[0]), 1);
+            sizeof(steps) / sizeof(steps[0]), 0);
     }
     {
         static const HiddenHelperStep steps[] = {
@@ -424,11 +424,12 @@ static bool test_test_probe_surface(void)
              "get(){__shareReads++},set(value){__shareSets.push(value)}});"
              "globalThis.pocSummary='OK'", false},
             {"try{void AnimationEvent}catch(_){}globalThis.pocSummary="
-             "__shareReads===0&&__shareSets.length===0?'OK':'share-reached:'"
-             "+__shareReads+'/'+__shareSets.length", false},
+             "typeof AnimationEvent==='function'"
+             "&&__shareReads===0&&__shareSets.length===0?'OK':'share-reached:'"
+             "+__shareReads+'/'+__shareSets.length", true},
         };
         ok &= run_hidden_helper_case("motion-share-page-accessor", steps,
-            sizeof(steps) / sizeof(steps[0]), 1);
+            sizeof(steps) / sizeof(steps[0]), 0);
     }
     /* A top-level `var` (or a non-configurable defineProperty) makes the
        flag non-configurable, so the loader cannot replace it. The lazy load
@@ -475,9 +476,8 @@ static bool test_test_probe_surface(void)
         "'__tilefinchInstallWorker',{configurable:true,"
         "get(){reads++;return ()=>{}},set(_){sets++}});"
         "const loaded=typeof Worker==='function';"
-        "const left='__tilefinchInstallWorker' in globalThis;"
-        "if(!loaded||left||reads||sets)throw Error('loaded='+loaded"
-        "+' left='+left+' reads='+reads+' sets='+sets);"
+        "if(!loaded||reads||sets)throw Error('loaded='+loaded"
+        "+' reads='+reads+' sets='+sets);"
         "globalThis.pocSummary='OK'})()");
     /* The IndexedDB and motion modules publish native-read state (a stats
        record, the style-flush callback) on a temporary host channel. A

@@ -400,6 +400,19 @@ class ResourceTests(unittest.TestCase):
                                         .read_bytes()).hexdigest(),
                          "0542fced79e9dea1a49f2fad52f9cee3222bfc3dcd897aabdc9af84d87404aa5")
 
+    def test_v26_frame_microphone_disclosure_preserves_v25(self):
+        versions = dict(generator.CATALOGS)
+        self.assertEqual(versions[26], versions[25])
+        previous = generator.read_rows(25, versions[25])
+        current = {r[0]: r for r in generator.read_rows(26, versions[26])}
+        disclosure = current.pop("An embedded frame on this site wants to hear you.")
+        self.assertEqual(current, {r[0]: r for r in previous})
+        for translated, site in zip(disclosure[1:], current["This site wants to hear you."][1:]):
+            self.assertNotEqual(translated, site)
+        self.assertEqual(hashlib.sha256((ROOT / "translations/ui/v25/source.tsv")
+                                        .read_bytes()).hexdigest(),
+                         "fb4962284c590a9dcfadd5cd1f25a80bc008e9a1dee32083554d5c049bed8217")
+
     def test_active_clusters_are_in_the_required_glyph_revision(self):
         # A pack revision is built from the sequences of the catalog that
         # introduced it (MINIMUM_GLYPH_SEQUENCES). A later catalog that keeps

@@ -563,6 +563,17 @@ bool stylesheet_add_motion_rule(Stylesheet *sheet, const char *selector,
     uint8_t fast_key_length = 0;
     uint8_t fast_key_suffix = selector_fast_key_suffix(
         stored_selector, selector_length, &fast_key_length);
+    uint32_t gate_key = 0;
+    const StyleCustomRule keyed = {
+        .selector = stored_selector,
+        .selector_length = (uint16_t) selector_length,
+        .fast_key_suffix_bytes = fast_key_suffix,
+        .fast_key_length = fast_key_length
+    };
+    uint16_t gate_slot =
+        !frames && stylesheet_custom_rule_gate_key(&keyed, &gate_key)
+        ? (uint16_t) (gate_key & (STYLE_RETAINED_GATE_SLOTS - 1u))
+        : STYLE_MOTION_KEYLESS;
     sheet->animation_rules_linked = false;
     sheet->transition_rules[sheet->transition_rule_count++] =
         (StyleTransitionRule) {
@@ -576,6 +587,7 @@ bool stylesheet_add_motion_rule(Stylesheet *sheet, const char *selector,
             .important = important,
             .fast_key_suffix_bytes = fast_key_suffix,
             .fast_key_length = fast_key_length,
+            .gate_slot = gate_slot,
             .origin = sheet->current_origin,
             .layer = sheet->current_layer,
             .specificity = specificity,
@@ -687,13 +699,29 @@ void style_motion_winners(const Stylesheet *sheet, lxb_dom_node_t *node,
         style_relative_selector_cache_begin(mutable_sheet);
         StyleMatchSubject subject = {0};
         style_match_subject_prepare(node, &subject);
+        uint32_t slots[STYLE_RETAINED_GATE_SLOTS / 32u];
+        bool gated = false;
         for (size_t i = first, step = 1u;
              step != 0 && i < sheet->transition_rule_count; i += step) {
             const StyleTransitionRule *rule = &sheet->transition_rules[i];
             if (linked) step = rule->next_motion;
             if (rule->kind < base || rule->kind > base + longhands
-                || rule->pseudo != (uint8_t) pseudo
-                || !transition_can_win(rule, base, longhands, winners)
+                || rule->pseudo != (uint8_t) pseudo) continue;
+            /* A rule with a stored fast key is cheap to refuse by it: the
+               set is built for the first one without. */
+            if (rule->gate_slot != STYLE_MOTION_KEYLESS
+                && (gated || rule->fast_key_suffix_bytes == UINT8_MAX)) {
+                if (!gated) {
+                    memset(slots, 0, sizeof(slots));
+                    (void) style_gate_element_slots(node, &subject, NULL,
+                                                    slots);
+                    gated = true;
+                }
+                if ((slots[rule->gate_slot / 32u]
+                     & (UINT32_C(1) << (rule->gate_slot % 32u))) == 0)
+                    continue;
+            }
+            if (!transition_can_win(rule, base, longhands, winners)
                 || !style_selector_fast_key_matches(
                        sheet, rule->selector, rule->selector_length,
                        rule->fast_key_suffix_bytes, rule->fast_key_length,

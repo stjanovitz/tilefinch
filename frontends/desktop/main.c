@@ -1241,6 +1241,7 @@ int main(int argc, char **argv)
     config.handle_file_inputs = true;
     config.defer_draft_loss = true;
     config.desktop = true;
+    config.media_preferences = TILEFINCH_MEDIA_POINTER_FINE | TILEFINCH_MEDIA_HOVER;
     if (tilefinch_features() & TILEFINCH_FEATURE_MULTITOUCH) {
         int count = 0;
         SDL_TouchID *devices = SDL_GetTouchDevices(&count);
@@ -1248,6 +1249,7 @@ int main(int argc, char **argv)
             if (SDL_GetTouchDeviceType(devices[i]) == SDL_TOUCH_DEVICE_DIRECT) {
                 app.screen = devices[i];
                 config.multitouch = true;
+                config.media_preferences |= TILEFINCH_MEDIA_ADDITIONAL_COARSE;
                 break;
             }
         SDL_free(devices);

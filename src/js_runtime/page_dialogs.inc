@@ -259,9 +259,9 @@ bool js_runtime_install_page_dialogs(ScriptRuntime *host,
             ok = false;
             break;
         }
-        if (JS_DefinePropertyValueStr(context, function, "name",
-                                      JS_NewString(context, names[kind]),
-                                      JS_PROP_CONFIGURABLE) < 0) {
+        if (js_rt_define_prop_flags(context, function, "name",
+                                    JS_NewString(context, names[kind]),
+                                    JS_PROP_CONFIGURABLE) < 0) {
             JS_FreeValue(context, function);
             ok = false;
             break;

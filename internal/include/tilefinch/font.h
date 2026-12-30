@@ -39,6 +39,9 @@ typedef enum {
    byte; keep the semantic type explicit instead of relying on the compiler's
    four-byte enum representation. */
 typedef uint8_t FontFamily;
+/* Metric keys only, never face selection. The width cache already keys on
+   this byte, so proportional and tabular runs cannot share advances. */
+#define FONT_METRIC_TABULAR UINT8_C(0x80)
 enum {
     FONT_SANS,
     FONT_SERIF,
@@ -330,6 +333,8 @@ int font_normal_line_height_fixed(const FontFace *face, FontFamily family,
                                   int pixel_height_fixed);
 int font_ascent(const FontFace *face, int pixel_height);
 int font_ascent_at_size(const FontFace *face, int pixel_height_fixed);
+/* 26.6 pixels, or zero when no x-height is available. */
+int font_x_height_fixed(const FontFace *face, int pixel_height_fixed);
 /* An inline box's content area: ascent and descent, each rounded to a
    pixel. False without scalable metrics. */
 bool font_content_area_at_size(const FontFace *face, int pixel_height_fixed,

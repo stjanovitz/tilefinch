@@ -189,13 +189,11 @@ bool js_rt_module_set_import_meta(JSContext *context, JSValueConst module,
     if (response_url == NULL || response_url[0] == '\0') return false;
     JSValue meta = JS_GetImportMeta(context, definition);
     bool ok = !JS_IsException(meta)
-              && JS_DefinePropertyValueStr(
+              && js_rt_define_field(
                      context, meta, "url",
-                     JS_NewString(context, response_url),
-                     JS_PROP_C_W_E) >= 0
-              && JS_DefinePropertyValueStr(
-                     context, meta, "main", JS_NewBool(context, is_main),
-                     JS_PROP_C_W_E) >= 0;
+                     JS_NewString(context, response_url)) >= 0
+              && js_rt_define_field(
+                     context, meta, "main", JS_NewBool(context, is_main)) >= 0;
     JS_FreeValue(context, meta);
     return ok;
 }
@@ -685,9 +683,10 @@ JSValue js_rt_module_compile_external(
     bool response_no_store, ScriptResult *result, bool *admitted)
 {
     if (admitted != NULL) *admitted = false;
-    if (runtime == NULL || context == NULL || source == NULL
+    if (context == NULL) return JS_UNDEFINED;
+    if (runtime == NULL || source == NULL
         || module_name == NULL || result == NULL || admitted == NULL) {
-        return JS_EXCEPTION;
+        return JS_ThrowInternalError(context, "invalid module compilation state");
     }
     uint64_t lazy_started_ns = js_rt_monotonic_time_ns();
     JSValue lazy_compiled = js_rt_lazy_webpack_compile_module(
@@ -834,7 +833,13 @@ static JSValue import_map_own(JSContext *context, JSValueConst object,
 
 static bool import_map_object(JSContext *context, JSValueConst value)
 {
-    return JS_IsObject(value) && !JS_IsArray(context, value);
+    if (!JS_IsObject(value)) return false;
+    bool is_array = false;
+    if (!js_rt_is_array(context, value, &is_array)) {
+        JS_FreeValue(context, JS_GetException(context));
+        return false;
+    }
+    return !is_array;
 }
 
 static void import_map_names_free(JSContext *context,
@@ -1321,9 +1326,15 @@ static int runtime_module_check_attributes(JSContext *context, void *opaque,
     bool known = true;
     for (uint32_t i = 0; known && i < count; i++) {
         const char *name = JS_AtomToCString(context, names[i].atom);
+        if (name == NULL) { known = false; break; }
         JSValue value = JS_GetProperty(context, attributes, names[i].atom);
+        if (JS_IsException(value)) {
+            JS_FreeCString(context, name);
+            known = false;
+            break;
+        }
         const char *text = JS_ToCString(context, value);
-        known = name != NULL && text != NULL && strcmp(name, "type") == 0
+        known = text != NULL && strcmp(name, "type") == 0
             && strcmp(text, "json") == 0;
         JS_FreeCString(context, text);
         JS_FreeCString(context, name);
@@ -1331,7 +1342,9 @@ static int runtime_module_check_attributes(JSContext *context, void *opaque,
     }
     JS_FreePropertyEnum(context, names, count);
     if (known) return 0;
-    JS_ThrowTypeError(context, "unsupported import attribute");
+    if (!JS_HasException(context)) {
+        JS_ThrowTypeError(context, "unsupported import attribute");
+    }
     return -1;
 }
 
@@ -1341,9 +1354,16 @@ static int module_attributes_json(JSContext *context, JSValueConst attributes)
     if (!JS_IsObject(attributes)) return 0;
     JSValue type = JS_GetPropertyStr(context, attributes, "type");
     if (JS_IsException(type)) return -1;
-    const char *text = JS_IsString(type) ? JS_ToCString(context, type) : NULL;
-    int json = text != NULL && strcmp(text, "json") == 0;
-    if (text != NULL) JS_FreeCString(context, text);
+    int json = 0;
+    if (JS_IsString(type)) {
+        const char *text = JS_ToCString(context, type);
+        if (text == NULL) {
+            JS_FreeValue(context, type);
+            return -1;
+        }
+        json = strcmp(text, "json") == 0;
+        JS_FreeCString(context, text);
+    }
     JS_FreeValue(context, type);
     return json;
 }
@@ -1484,20 +1504,23 @@ static JSModuleDef *runtime_module_load_record(JSContext *context,
             return NULL;
         }
         JSValue global = JS_GetGlobalObject(context);
-        JSValue lookup = JS_GetPropertyStr(context, global,
-                                           "__tilefinchBlobForURL");
-        JSValue to_text = JS_GetPropertyStr(context, global,
-                                            "__tilefinchBlobText");
+        JSValue lookup = JS_IsException(global)
+            ? JS_EXCEPTION : JS_GetPropertyStr(context, global,
+                                               "__tilefinchBlobForURL");
+        JSValue to_text = JS_IsException(lookup)
+            ? JS_EXCEPTION : JS_GetPropertyStr(context, global,
+                                               "__tilefinchBlobText");
         JS_FreeValue(context, global);
-        JSValue url_arg = JS_NewString(context, request_url);
-        JSValue blob = JS_IsFunction(context, lookup)
+        JSValue url_arg = JS_IsException(to_text)
+            ? JS_EXCEPTION : JS_NewString(context, request_url);
+        JSValue blob = !JS_IsException(url_arg) && JS_IsFunction(context, lookup)
             ? JS_Call(context, lookup, JS_UNDEFINED, 1, &url_arg)
-            : JS_NULL;
+            : JS_IsException(url_arg) ? JS_EXCEPTION : JS_NULL;
         JS_FreeValue(context, url_arg);
         JS_FreeValue(context, lookup);
         if (JS_IsException(blob) || JS_IsNull(blob) || JS_IsUndefined(blob)
             || !JS_IsFunction(context, to_text)) {
-            if (JS_IsException(blob))
+            if (JS_HasException(context))
                 JS_FreeValue(context, JS_GetException(context));
             JS_FreeValue(context, blob);
             JS_FreeValue(context, to_text);
@@ -1507,17 +1530,31 @@ static JSModuleDef *runtime_module_load_record(JSContext *context,
             return NULL;
         }
         JSValue type_val = JS_GetPropertyStr(context, blob, "type");
+        if (JS_IsException(type_val)) {
+            JS_FreeValue(context, blob);
+            JS_FreeValue(context, to_text);
+            runtime->module_host_failures++;
+            return NULL;
+        }
         JSValue size_val = JS_GetPropertyStr(context, blob, "size");
+        if (JS_IsException(size_val)) {
+            JS_FreeValue(context, type_val);
+            JS_FreeValue(context, blob);
+            JS_FreeValue(context, to_text);
+            runtime->module_host_failures++;
+            return NULL;
+        }
         const char *mime = JS_IsString(type_val)
             ? JS_ToCString(context, type_val) : NULL;
+        bool mime_threw = JS_IsString(type_val) && mime == NULL;
         int64_t blob_size = -1;
         size_t max_blob_bytes = runtime->bridge.maximum_script_file_bytes != 0
             ? runtime->bridge.maximum_script_file_bytes : (4u * 1024u * 1024u);
-        bool size_ok = !JS_IsException(size_val)
+        bool size_ok = !mime_threw
             && JS_ToInt64(context, &blob_size, size_val) == 0
             && blob_size >= 0
             && (size_t) blob_size <= max_blob_bytes;
-        bool mime_ok = module_blob_mime_allowed(mime);
+        bool mime_ok = !mime_threw && module_blob_mime_allowed(mime);
         JS_FreeCString(context, mime);
         JS_FreeValue(context, type_val);
         JS_FreeValue(context, size_val);
@@ -1525,13 +1562,17 @@ static JSModuleDef *runtime_module_load_record(JSContext *context,
             JS_FreeValue(context, blob);
             JS_FreeValue(context, to_text);
             runtime->module_host_failures++;
-            JS_ThrowTypeError(context, "could not load module '%s'",
-                              module_name);
+            if (!JS_HasException(context)) {
+                JS_ThrowTypeError(context, "could not load module '%s'",
+                                  module_name);
+            }
             return NULL;
         }
         JSValue enc = JS_NewString(context, "utf-8");
         JSValue args[2] = { blob, enc };
-        JSValue text_val = JS_Call(context, to_text, JS_UNDEFINED, 2, args);
+        JSValue text_val = JS_IsException(enc)
+            ? JS_EXCEPTION
+            : JS_Call(context, to_text, JS_UNDEFINED, 2, args);
         JS_FreeValue(context, enc);
         JS_FreeValue(context, blob);
         JS_FreeValue(context, to_text);
@@ -2566,12 +2607,36 @@ static bool script_runtime_evaluate_external_typed_run(
     const char *evaluated_source = source;
     size_t evaluated_length = source_length;
     char *instrumented = NULL;
-    JSValue trace_global = JS_GetGlobalObject(runtime->context);
-    JSValue page_trace = JS_GetPropertyStr(runtime->context, trace_global,
-                                           "__tilefinchPageTrace");
-    bool page_diagnostic = JS_ToBool(runtime->context, page_trace) == 1;
-    JS_FreeValue(runtime->context, page_trace);
-    JS_FreeValue(runtime->context, trace_global);
+    bool page_diagnostic = false;
+    {
+        JSValue trace_global = JS_GetGlobalObject(runtime->context);
+        JSAtom trace_atom = JS_IsException(trace_global) ? JS_ATOM_NULL
+            : JS_NewAtom(runtime->context, "__tilefinchPageTrace");
+        if (trace_atom != JS_ATOM_NULL) {
+            JSPropertyDescriptor desc;
+            int own = JS_GetOwnProperty(
+                runtime->context, &desc, trace_global, trace_atom);
+            if (own > 0) {
+                if ((desc.flags & JS_PROP_GETSET) == 0) {
+                    int truthy = JS_ToBool(runtime->context, desc.value);
+                    if (truthy < 0)
+                        JS_FreeValue(runtime->context,
+                                     JS_GetException(runtime->context));
+                    page_diagnostic = truthy == 1;
+                }
+                JS_FreeValue(runtime->context, desc.value);
+                JS_FreeValue(runtime->context, desc.getter);
+                JS_FreeValue(runtime->context, desc.setter);
+            } else if (own < 0) {
+                JS_FreeValue(runtime->context,
+                             JS_GetException(runtime->context));
+            }
+            JS_FreeAtom(runtime->context, trace_atom);
+        } else {
+            JS_FreeValue(runtime->context, JS_GetException(runtime->context));
+        }
+        JS_FreeValue(runtime->context, trace_global);
+    }
     /* Its source stays in the app pack and is read only when something
        needs the bytes: the page-trace wrapper or a failed restore. */
     BrowserSharedBody *source_lease = NULL;

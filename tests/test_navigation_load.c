@@ -1347,6 +1347,9 @@ static bool test_full_rebuild_style_pressure_case(bool static_fits)
         navigation.style_rebuild_required = true;
         layout_reuse_cache_destroy(navigation.page.layout_reuse);
         navigation.page.layout_reuse = NULL;
+        /* An optional relayout stopped by input earlier says nothing
+           about this one. */
+        navigation.layout_build_cancelled = true;
         /* Below what the page holds without its old layout and sheet, but
            (static_fits) above it once the realm's heap is returned. */
         budget.limit = static_fits ? budget.current - 256u * 1024u : 1u;

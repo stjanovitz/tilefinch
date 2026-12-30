@@ -666,31 +666,43 @@ static void svg_text_paint_turned(const SvgTextList *list,
                 bounds[axis + 2u] = fmaxf(bounds[axis + 2u], at[axis]);
             }
         }
-        int left = (int) fmaxf(0.0f, floorf(bounds[0]));
-        int top = (int) fmaxf(0.0f, floorf(bounds[1]));
-        int right = (int) fminf((float) list->raster_width, ceilf(bounds[2]));
-        int bottom = (int) fminf((float) list->raster_height, ceilf(bounds[3]));
-        for (int y = top; glyph.pixels != NULL && y < bottom; y++)
-            for (int x = left; x < right; x++) {
-                float at_x, at_y;
-                nsvg__xformPoint(&at_x, &at_y, (float) x + 0.5f,
-                                 (float) y + 0.5f, inverse);
-                at_x -= (float) glyph.x_offset + 0.5f;
-                at_y -= (float) glyph.y_offset + 0.5f;
-                unsigned char *pixel = list->raster_pixels
-                    + ((size_t) y * (size_t) list->raster_width
-                       + (size_t) x) * 4u;
-                if (run->opacity != 0)
-                    svg_text_blend(pixel, run->color, (unsigned) (
-                        svg_glyph_sample(&ink, at_x, at_y)
-                        * (float) run->opacity / 255.0f + 0.5f),
-                        list->straight_alpha);
-                if (radius > 0.0f)
-                    svg_text_blend(pixel, run->stroke, (unsigned) (
-                        svg_glyph_edge(&ink, at_x, at_y, radius)
-                        * (float) run->stroke_opacity / 255.0f + 0.5f),
-                        list->straight_alpha);
-            }
+        if (isfinite(bounds[0]) && isfinite(bounds[1])
+            && isfinite(bounds[2]) && isfinite(bounds[3])
+            && bounds[0] < (float) list->raster_width
+            && bounds[1] < (float) list->raster_height
+            && bounds[2] > 0.0f && bounds[3] > 0.0f) {
+            int left = (int) fminf((float) list->raster_width,
+                                   fmaxf(0.0f, floorf(bounds[0])));
+            int top = (int) fminf((float) list->raster_height,
+                                  fmaxf(0.0f, floorf(bounds[1])));
+            int right = (int) fmaxf(0.0f,
+                                    fminf((float) list->raster_width,
+                                          ceilf(bounds[2])));
+            int bottom = (int) fmaxf(0.0f,
+                                     fminf((float) list->raster_height,
+                                           ceilf(bounds[3])));
+            for (int y = top; glyph.pixels != NULL && y < bottom; y++)
+                for (int x = left; x < right; x++) {
+                    float at_x, at_y;
+                    nsvg__xformPoint(&at_x, &at_y, (float) x + 0.5f,
+                                     (float) y + 0.5f, inverse);
+                    at_x -= (float) glyph.x_offset + 0.5f;
+                    at_y -= (float) glyph.y_offset + 0.5f;
+                    unsigned char *pixel = list->raster_pixels
+                        + ((size_t) y * (size_t) list->raster_width
+                           + (size_t) x) * 4u;
+                    if (run->opacity != 0)
+                        svg_text_blend(pixel, run->color, (unsigned) (
+                            svg_glyph_sample(&ink, at_x, at_y)
+                            * (float) run->opacity / 255.0f + 0.5f),
+                            list->straight_alpha);
+                    if (radius > 0.0f)
+                        svg_text_blend(pixel, run->stroke, (unsigned) (
+                            svg_glyph_edge(&ink, at_x, at_y, radius)
+                            * (float) run->stroke_opacity / 255.0f + 0.5f),
+                            list->straight_alpha);
+                }
+        }
         font_glyph_destroy(face->face, &glyph);
     }
     budget_allocation_owner_leave(svg_budget, scratch);
@@ -800,6 +812,8 @@ static void svg_text_paint_run(const SvgViewportParser *context,
     }
     float radius = scalable && run->stroke_opacity != 0
         ? run->stroke_width * unit * 0.5f : 0.0f;
+    if (!isfinite(radius) || radius < 0.0f) radius = 0.0f;
+    else if (radius > 64.0f) radius = 64.0f;
     bool slanted = scalable && face.synthetic_italic;
     bool upright = !slanted
         && run->path == NULL && radius == 0.0f && matrix[0] > 0.0f

@@ -1,27 +1,27 @@
-(() => {
+((caps) => {
   /* Loaded after the page may have replaced these globals: build
      errors, promises and platform objects with the constructors
      hardening.js captured, and publish private hooks with its
      defineProperty. */
+  const {
+    hostChannel,
+    __tilefinchQueueCheckpointContinuation: trustedQueueCheckpointContinuation,
+  } = caps;
   const { defineProperty, getOwnPropertyDescriptor, freeze, Event, Error,
     TypeError, DOMException, Promise, Map, Set, Array, ArrayBuffer, Uint8Array,
-    Date, RegExp, Blob, claimHooks, apply: intrinsicApply,
-    queueMicrotask: nativeQueueMicrotask } =
+    Date, RegExp, Blob, claimHooks, apply: intrinsicApply, setForEach,
+    queueMicrotask: nativeQueueMicrotask, regExpTest, stringSplit, String } =
     globalThis.__tilefinchEventInterfaces;
-  const arrayIncludes = (list, item) => {
-      for (let i = 0; i < list.length; i++) if (list[i] === item) return true;
-      return false;
-    };
-  const hostChannel = globalThis.__tilefinchHostChannel,
-    trustedQueueCheckpointContinuation =
-      globalThis.__tilefinchQueueCheckpointContinuation,
-    cancelBubbleGet = getOwnPropertyDescriptor(Event.prototype, "cancelBubble").get,
-    eventStopped = (event) => !!intrinsicApply(cancelBubbleGet, event, []);
-  delete globalThis.__tilefinchQueueCheckpointContinuation;
   /* This module's hook publisher, claimed first (hardening.js); a realm
      without reserved hooks takes plain globals. */
   const privatePublish = claimHooks?.(),
     publish = privatePublish || ((name, value) => { globalThis[name] = value; });
+  const arrayIncludes = (list, item) => {
+      for (let i = 0; i < list.length; i++) if (list[i] === item) return true;
+      return false;
+    };
+  const cancelBubbleGet = getOwnPropertyDescriptor(Event.prototype, "cancelBubble").get,
+    eventStopped = (event) => !!intrinsicApply(cancelBubbleGet, event, []);
   let cryptoKeySize, cloneForStorage, workerFactory, scheduleReservedTask;
   /* platform.js keeps what this returns in its private share, where the
      Worker module finds a worker's factory (IDBFactory's workerFactory). */
@@ -32,7 +32,7 @@
       scheduleReservedTask = scheduleReserved;
       return (reader, release) => workerFactory(reader, release);
     });
-  if (globalThis.indexedDB !== undefined) return;
+  if (getOwnPropertyDescriptor(globalThis, "indexedDB")) return;
   /* Dispatch passes Event's phase numbers (1 capturing, 2 at target,
      3 bubbling) as literals instead of reading them from the global Event,
      which a page can replace. */
@@ -44,7 +44,7 @@
 
   /* A runaway stop: BYTE_LIMIT bounds what the databases hold. */
   const DATABASE_LIMIT = 64;
-  const STORE_LIMIT = 64;
+  const STORE_LIMIT = 64 * __tilefinchResourceScale;
   const INDEX_LIMIT = 16;
   const RECORD_LIMIT = 8192;
   const RECORD_BYTE_LIMIT = 4 * 1024 * 1024;
@@ -333,17 +333,28 @@
       );
     return value;
   };
-  const boundedKeyPath = (value) => {
-    if (value === null) return null;
-    if (Array.isArray(value)) {
-      if (value.length > 16)
-        throw fail(
-          "Key path is outside the supported bound",
-          "QuotaExceededError",
-        );
-      return value.map((item) => boundedName(item, 256, "Key path"));
+  const pathComponent = /^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*$/u;
+  const pathString = (value) => {
+    const path = String(value);
+    if (path.length > 256)
+      throw fail("Key path is outside the supported bound", "QuotaExceededError");
+    if (path !== "") {
+      const parts = stringSplit(path, ".");
+      for (let i = 0; i < parts.length; i++) {
+        if (!regExpTest(pathComponent, parts[i]))
+          throw fail("Invalid key path", "SyntaxError");
+      }
     }
-    return boundedName(value, 256, "Key path");
+    return path;
+  };
+  const boundedKeyPath = (value) => {
+    if (!Array.isArray(value)) return pathString(value);
+    if (!value.length) throw fail("Empty key path list", "SyntaxError");
+    if (value.length > 16)
+      throw fail("Key path is outside the supported bound", "QuotaExceededError");
+    const paths = [];
+    for (let i = 0, n = value.length; i < n; i++) paths[i] = pathString(value[i]);
+    return paths;
   };
   /* Key types by rank: 0 number, 1 date, 2 string, 3 binary, 4 array, -1
      none. A worker's keys are objects of its own realm, so the checks are
@@ -475,6 +486,7 @@
     return left < right ? -1 : 1;
   };
   const keyAtPath = (value, path) => {
+    if (path === "") return value;
     if (Array.isArray(path)) return path.map((item) => keyAtPath(value, item));
     let current = value;
     for (const part of String(path).split(".")) {
@@ -965,25 +977,73 @@
     }
     return false;
   };
-  const transactionsConflict = (left, right) =>
-    (left.mode === "readwrite" || right.mode === "readwrite") &&
-    transactionScopesOverlap(left, right);
-  const runTransactionQueue = (state) => {
-    while (!state.upgrading && state.transactionQueue.length) {
-      const transaction = state.transactionQueue[0];
-      if (transaction._state === "finished") {
-        state.transactionQueue.shift();
+  const activeConflicts = (state, transaction) => {
+    if (transaction.mode === "readonly") {
+      for (const name of transaction._scope) {
+        if (state.writeLocks.has(name)) return true;
+      }
+      return false;
+    }
+    for (const active of state.activeTransactions) {
+      if (transactionScopesOverlap(transaction, active)) return true;
+    }
+    return false;
+  };
+  const queuedConflicts = (transaction, waitingAll, waitingWrite) => {
+    const blockedSet = transaction.mode === "readwrite" ? waitingAll : waitingWrite;
+    for (const name of transaction._scope) {
+      if (blockedSet.has(name)) return true;
+    }
+    return false;
+  };
+  const recordQueuedScope = (transaction, waitingAll, waitingWrite) => {
+    const isWrite = transaction.mode === "readwrite";
+    for (const name of transaction._scope) {
+      waitingAll.add(name);
+      if (isWrite) waitingWrite.add(name);
+    }
+  };
+  // Tail admission sees the entire queue, even when a lock release only
+  // visited its prefix. Retain counts per store, never transactions.
+  const countScope = (counts, name, delta) => {
+    const count = (counts.get(name) || 0) + delta;
+    if (count) counts.set(name, count);
+    else counts.delete(name);
+  };
+  const changeQueuedScope = (state, transaction, delta) => {
+    for (const name of transaction._scope) {
+      countScope(state.queuedAll, name, delta);
+      if (transaction.mode === "readwrite") countScope(state.queuedWrite, name, delta);
+    }
+  };
+  const runTransactionQueue = (state, releasedScope, releasedMode) => {
+    const queue = state.transactionQueue;
+    if (state.upgrading || !queue.length) return;
+    const waitingAll = new Set(), waitingWrite = new Set();
+    let at = 0;
+    while (!state.upgrading && at < queue.length) {
+      if (releasedScope) {
+        let anyFree = false;
+        for (const name of releasedScope) {
+          if (!state.writeLocks.has(name)
+              && !(releasedMode === "readwrite" ? waitingWrite.has(name) : waitingAll.has(name))) {
+            anyFree = true;
+            break;
+          }
+        }
+        if (!anyFree) break;
+      }
+      const transaction = queue[at];
+      // Pass a waiting transaction only for independent scopes. In
+      // particular a new reader must not overtake a waiting writer.
+      if (activeConflicts(state, transaction)
+          || queuedConflicts(transaction, waitingAll, waitingWrite)) {
+        recordQueuedScope(transaction, waitingAll, waitingWrite);
+        at++;
         continue;
       }
-      let blocked = false;
-      for (const active of state.activeTransactions) {
-        if (transactionsConflict(transaction, active)) {
-          blocked = true;
-          break;
-        }
-      }
-      if (blocked) return;
-      state.transactionQueue.shift();
+      queue.splice(at, 1);
+      changeQueuedScope(state, transaction, -1);
       transaction._activate();
     }
   };
@@ -1051,7 +1111,6 @@
       } else {
         if (state.transactionQueue.length >= TRANSACTION_QUEUE_LIMIT)
           throw fail("Transaction queue quota exceeded", "QuotaExceededError");
-        state.transactionQueue.push(this);
       }
       stats.transactions++;
       /* The creation task remains active through its microtask checkpoint.
@@ -1060,14 +1119,14 @@
       if (!scheduleActivityClose(this)) {
         stats.transactions--;
         if (upgrade && state.upgrading === this) state.upgrading = null;
-        else {
-          const at = state.transactionQueue.indexOf(this);
-          if (at >= 0) state.transactionQueue.splice(at, 1);
-        }
         throw fail("Database task quota exceeded", "QuotaExceededError");
       }
       if (upgrade) nativeQueueMicrotask(() => this._maybeComplete());
-      else runTransactionQueue(state);
+      else if (state.upgrading || activeConflicts(state, this)
+               || queuedConflicts(this, state.queuedAll, state.queuedWrite)) {
+        state.transactionQueue.push(this);
+        changeQueuedScope(state, this, 1);
+      } else this._activate();
     }
     get objectStoreNames() {
       return this._objectStoreNames ??= nameList(this._upgrade
@@ -1392,6 +1451,14 @@
       if (this._state === "finished") return;
       const wasPending = this._state === "pending";
       this._state = "finished";
+      if (wasPending) {
+        const dbState = databaseState(this.db);
+        const at = dbState.transactionQueue.indexOf(this);
+        if (at >= 0) {
+          dbState.transactionQueue.splice(at, 1);
+          changeQueuedScope(dbState, this, -1);
+        }
+      }
       this.error =
         error === null || error instanceof DOMException
           ? error
@@ -1444,14 +1511,17 @@
     }
     _releaseLocks() {
       const state = databaseState(this.db);
-      if (state.upgrading === this) state.upgrading = null;
+      const wasUpgrade = state.upgrading === this;
+      if (wasUpgrade) state.upgrading = null;
       state.activeTransactions.delete(this);
       for (const name of this._lockedStores) {
         if (state.writeLocks.get(name) === this) state.writeLocks.delete(name);
       }
       this._lockedStores = [];
       finishIDBClose(this.db);
-      nativeQueueMicrotask(() => runTransactionQueue(state));
+      const releasedScope = wasUpgrade ? null : this._scope;
+      const releasedMode = this.mode;
+      nativeQueueMicrotask(() => runTransactionQueue(state, releasedScope, releasedMode));
     }
   }
 
@@ -1550,7 +1620,7 @@
       noteStoreMutation(this._store, key);
       if (
         this.autoIncrement && typeof key === "number" &&
-        Number.isFinite(key) && key >= this._store.nextKey
+        key >= this._store.nextKey
       ) {
         this._store.nextKey = key >= 9007199254740992
           ? Infinity
@@ -1732,8 +1802,11 @@
         );
       name = boundedName(name, 128, "Index name");
       keyPath = boundedKeyPath(keyPath);
+      const multiEntry = !!options?.multiEntry, unique = !!options?.unique;
       if (this._store.indexes.has(name))
         throw fail("Index already exists", "ConstraintError");
+      if (multiEntry && Array.isArray(keyPath))
+        throw fail("A compound index cannot be multiEntry", "InvalidAccessError");
       if (this._store.indexes.size >= INDEX_LIMIT)
         throw fail("Index quota exceeded", "QuotaExceededError");
       const tx = this.transaction, store = this._store;
@@ -1742,8 +1815,8 @@
       const schema = {
         name,
         keyPath,
-        multiEntry: !!options.multiEntry,
-        unique: !!options.unique,
+        multiEntry,
+        unique,
       };
       if (schema.unique) {
         /* Index population follows previously queued writes. On failure the
@@ -2139,18 +2212,20 @@
     }
     createObjectStore(name, options = {}) {
       assertUpgradeActive(this._upgradeTransaction, "Object stores can only be created during upgrade");
+      const autoIncrement = !!options?.autoIncrement, path = options?.keyPath,
+        keyPath = path == null ? null : boundedKeyPath(path);
       name = boundedName(name, 128, "Object store name");
       if (this.#state.stores.has(name))
         throw fail("Object store already exists", "ConstraintError");
-      if (this.#state.stores.size >= STORE_LIMIT)
+      if (autoIncrement && (keyPath === "" || Array.isArray(keyPath)))
+        throw fail("Invalid generated key path", "InvalidAccessError");
+      if (this.#state.stores.size >= STORE_LIMIT ||
+          (this.#state.stores.size >= 64 && !__tilefinchMayGrow(this.#state.stores.size)))
         throw fail("Object store quota exceeded", "QuotaExceededError");
       const store = {
         name,
-        keyPath:
-          options.keyPath === undefined
-            ? null
-            : boundedKeyPath(options.keyPath),
-        autoIncrement: !!options.autoIncrement,
+        keyPath,
+        autoIncrement,
         nextKey: 1,
         indexes: new Map(),
         records: new Map(),
@@ -2313,6 +2388,8 @@
             upgrading: null,
             activeTransactions: new Set(),
             transactionQueue: [],
+            queuedAll: new Map(),
+            queuedWrite: new Map(),
             pendingRequests: 0,
             blockedConnection: null,
           };
@@ -2430,32 +2507,54 @@
     }
   }
 
-  globalThis.DOMStringList = DOMStringList;
-  globalThis.IDBRequest = IDBRequest;
-  globalThis.IDBOpenDBRequest = IDBOpenDBRequest;
-  globalThis.IDBKeyRange = IDBKeyRange;
-  globalThis.IDBTransaction = IDBTransaction;
-  globalThis.IDBObjectStore = IDBObjectStore;
-  globalThis.IDBIndex = IDBIndex;
-  globalThis.IDBCursor = IDBCursor;
-  globalThis.IDBCursorWithValue = IDBCursorWithValue;
-  globalThis.IDBDatabase = IDBDatabase;
-  globalThis.IDBFactory = IDBFactory;
-  globalThis.indexedDB = new IDBFactory();
+  const closeDatabase = IDBDatabase.prototype.close;
+  for (const [name, value, enumerable] of [
+    ["DOMStringList", DOMStringList, false],
+    ["IDBRequest", IDBRequest, false],
+    ["IDBOpenDBRequest", IDBOpenDBRequest, false],
+    ["IDBKeyRange", IDBKeyRange, false],
+    ["IDBTransaction", IDBTransaction, false],
+    ["IDBObjectStore", IDBObjectStore, false],
+    ["IDBIndex", IDBIndex, false],
+    ["IDBCursor", IDBCursor, false],
+    ["IDBCursorWithValue", IDBCursorWithValue, false],
+    ["IDBDatabase", IDBDatabase, false],
+    ["IDBFactory", IDBFactory, false],
+    ["indexedDB", new IDBFactory(), true],
+  ]) {
+    defineProperty(globalThis, name, {
+      __proto__: null,
+      configurable: true,
+      enumerable,
+      writable: true,
+      value,
+    });
+  }
   publish("__tilefinchAbortIndexedDBForWorker", (database) => {
     if (!(database instanceof IDBDatabase)
         || !databaseState(database).connections.has(database)) return false;
     const state = databaseState(database),
       cancellation = fail("Worker is terminated", "AbortError");
     if (state.upgrading && state.upgrading.db === database)
-      state.upgrading._abort(cancellation);
-    for (const transaction of [...state.activeTransactions]) {
-      if (transaction.db === database) transaction._abort(cancellation);
+      try { state.upgrading._abort(cancellation); } catch (_) {}
+    const active = [];
+    setForEach(state.activeTransactions, (transaction) => {
+      active[active.length] = transaction;
+    });
+    for (let i = 0; i < active.length; i++) {
+      const transaction = active[i];
+      if (transaction.db === database)
+        try { transaction._abort(cancellation); } catch (_) {}
     }
-    for (const transaction of [...state.transactionQueue]) {
-      if (transaction.db === database) transaction._abort(cancellation);
+    const queued = [];
+    for (let i = 0; i < state.transactionQueue.length; i++)
+      queued[i] = state.transactionQueue[i];
+    for (let i = 0; i < queued.length; i++) {
+      const transaction = queued[i];
+      if (transaction.db === database)
+        try { transaction._abort(cancellation); } catch (_) {}
     }
-    database.close();
+    intrinsicApply(closeDatabase, database, []);
     return true;
   });
-})();
+});

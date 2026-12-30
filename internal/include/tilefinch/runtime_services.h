@@ -122,6 +122,7 @@ typedef enum {
 bool tilefinch_view_visibility(TilefinchView *, TilefinchPageVisibility);
 bool tilefinch_view_gamepad_available(TilefinchView *);
 bool tilefinch_view_take_controls_notice(TilefinchView *);
+bool tilefinch_view_page_controls_requested(const TilefinchView *);
 bool tilefinch_view_publish_gamepad(TilefinchView *, const TilefinchGamepadState *);
 bool tilefinch_view_fullscreen(TilefinchView *);
 bool tilefinch_view_leave_fullscreen(TilefinchView *);

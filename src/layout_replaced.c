@@ -44,9 +44,16 @@ static TILEFINCH_OUT_OF_LINE bool layout_svg_view_box_size(
     if (sscanf(text, "%f %f %f %f", &x, &y, &across, &down) != 4
         || !(across > 0.0f && down > 0.0f)
         || !isfinite(across) || !isfinite(down)) return false;
-    float scale = (float) LONGER_SIDE / fmaxf(across, down);
-    *width = (int) fmaxf(1.0f, roundf(across * scale));
-    *height = (int) fmaxf(1.0f, roundf(down * scale));
+    /* Keep small integer ratios exact: rounding 3:2 to 4096:2731
+       loses a pixel when a definite height determines the width. */
+    float longer = fmaxf(across, down);
+    if (longer <= LONGER_SIDE && across == (int)across && down == (int)down) {
+        *width = (int)across;
+        *height = (int)down;
+    } else {
+        *width = (int) fmaxf(1.0f, roundf(across / longer * LONGER_SIDE));
+        *height = (int) fmaxf(1.0f, roundf(down / longer * LONGER_SIDE));
+    }
     return true;
 }
 
@@ -117,12 +124,24 @@ void layout_replaced_info(LayoutContext *context, lxb_dom_node_t *node,
         height = down > 0 ? down : 150;
     }
     enum { PAST_ANY_CONTAINER = 8192 };
-    bool ratio_only = !nothing && (available
-            || (tag == LXB_TAG_SVG
-                && layout_svg_view_box_size(node, &width, &height)))
+    bool from_view_box = !nothing && !available && tag == LXB_TAG_SVG
+        && layout_svg_view_box_size(node, &width, &height);
+    bool ratio_only = !nothing && (available || from_view_box)
         && !(style->aspect_width > 0 && style->aspect_height > 0)
         && layout_replaced_ratio_only(node, image);
-    if (ratio_only && width < PAST_ANY_CONTAINER) {
+    /* An <svg> with a small integer viewBox and auto CSS width/height is
+       ratio-only even when CSS aspect-ratio, preserveAspectRatio="none", or
+       an overridden HTML width/height attribute is present, so it fills its
+       container rather than collapsing to raw viewBox units or overflowing. */
+    if (tag == LXB_TAG_SVG && !nothing && !sides
+        && !style->has_width && !style->has_height
+        && (from_view_box
+            || (available
+                && (image->svg_box == IMAGE_SVG_BOX_RATIO
+                    || (image->svg_box == IMAGE_SVG_BOX_STRETCHED
+                        && document_attribute(node, "viewBox", &length) != NULL)))))
+        ratio_only = true;
+    if (ratio_only && width > 0 && width < PAST_ANY_CONTAINER) {
         int factor = PAST_ANY_CONTAINER / width + 1;
         if (height <= LAYOUT_COORDINATE_LIMIT / factor) {
             width *= factor;

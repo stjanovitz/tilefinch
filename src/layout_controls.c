@@ -28,6 +28,7 @@ bool layout_control_text_style(LayoutContext *context, lxb_dom_node_t *node,
     draw_command_set_text_font_family(text, style->font_family);
     text->font_weight = draw_font_weight_code_for_style(style);
     text->font_italic = style->font_italic;
+    if (style->word_break_mode & STYLE_TABULAR_NUMS) text->scale |= LAYOUT_TEXT_TABULAR;
     draw_command_set_text_letter_spacing_fixed(text, style->letter_spacing_fixed);
     text->radius |= (int) style->font_size_fraction << LAYOUT_TEXT_FONT_SIZE_FRACTION_SHIFT
         | (computed_style_kerning_none(style) ? LAYOUT_TEXT_KERNING_NONE : 0);
@@ -46,7 +47,8 @@ bool layout_control_text_style(LayoutContext *context, lxb_dom_node_t *node,
         computed_style_font_weight(style));
     int width = measured_flow_text_width(face,
         font_context_metric_family(context->web_fonts, style->font_family,
-                                   face),
+                                   face) | ((style->word_break_mode & STYLE_TABULAR_NUMS)
+                                            ? FONT_METRIC_TABULAR : 0),
         text->text, text->text_length, computed_style_font_size_fixed(style),
         style_uses_synthetic_weight(context->fonts, context->web_fonts, style,
                                     face),

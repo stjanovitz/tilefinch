@@ -838,6 +838,33 @@ DrawCommand *layout_add_command(LayoutDocument *layout, DrawCommand command)
     return &layout->commands[layout->count++];
 }
 
+bool layout_image_shadow(LayoutContext *context, const ComputedStyle *style,
+                         const DrawCommand *image)
+{
+    if (!computed_style_paint_stack_id(style)
+        || (style->has_background && style->background_alpha == 255)
+        || image->image_fit > LAYOUT_IMAGE_FIT_SCALE_DOWN) return true;
+    const StylePaintStack *paint = stylesheet_paint_stack(
+        context->sheet, computed_style_paint_stack_id(style));
+    if (!paint || !paint->drop_shadow.argb) return true;
+    const StyleBoxShadow *effect = &paint->drop_shadow;
+    int pad = style_box_shadow_blur(effect);
+    DrawCommand shadow = *image;
+    if (image->width > INT_MAX - 2 * pad || image->height > INT_MAX - 2 * pad)
+        return true;
+    shadow.x = layout_add_coordinate(image->x, effect->offset_x - pad);
+    shadow.y = layout_add_coordinate(image->y, effect->offset_y - pad);
+    shadow.width += 2 * pad;
+    shadow.height += 2 * pad;
+    shadow.image_fit |= LAYOUT_IMAGE_DROP_SHADOW;
+    shadow.font_weight = (uint8_t) pad;
+    bool current = style_box_shadow_uses_current_color(effect);
+    shadow.color = current ? style->color : effect->argb & 0xffffffu;
+    shadow.opacity_scale = alpha_opacity_scale(
+        current ? style->color_alpha : (uint8_t)(effect->argb >> 24));
+    return layout_add_command(context->layout, shadow) != NULL;
+}
+
 /* Copies of the text that paint below it: its shadows, the first listed on
    top, then its stroke. */
 #define TEXT_STROKE_COPIES 8u
@@ -2690,6 +2717,44 @@ bool build_spatial_index(LayoutDocument *layout,
             return false;
         }
         size_t index = layout->paint_order[order];
+        /* A card label can be positioned over its missing photo. Give the
+           author's visible text priority over colliding fallback ink. Look
+           only at nearby foreground commands in the same scrolling layer;
+           keep the alt's identity and geometry for deferred image arrival. */
+        DrawCommand *alt = &layout->commands[index];
+        if (context && alt->type == DRAW_TEXT && alt->opacity_scale
+            && (alt->radius & LAYOUT_TEXT_IMAGE_ALT)) {
+            for (size_t j = order + 1; j < layout->paint_order_count
+                 && j - order <= 32; j++) {
+                size_t k = layout->paint_order[j];
+                const DrawCommand *label = &layout->commands[k];
+                if (label->type != DRAW_TEXT || !label->opacity_scale
+                    || (label->radius & LAYOUT_TEXT_IMAGE_ALT)
+                    || draw_command_is_text_shadow(label)
+                    || ((layout->command_flags[index] ^ layout->command_flags[k])
+                        & (LAYOUT_COMMAND_UNTILED | LAYOUT_COMMAND_DYNAMIC_OVERFLOW)))
+                    continue;
+                if (draw_commands_intersect(layout, alt, alt->y,
+                        (int64_t) alt->y + alt->height, label)) {
+                    /* Do not leave a fragment of a wrapped description.
+                       Each retired run is visited only once. */
+                    size_t first = index;
+                    while (first && layout->commands[first - 1].image == alt->image
+                           && layout->commands[first - 1].type == DRAW_TEXT
+                           && (layout->commands[first - 1].radius
+                               & LAYOUT_TEXT_IMAGE_ALT))
+                        first--;
+                    for (; first < layout->count; first++) {
+                        DrawCommand *word = &layout->commands[first];
+                        if (word->type != DRAW_TEXT || word->image != alt->image
+                            || !(word->radius & LAYOUT_TEXT_IMAGE_ALT)) break;
+                        word->opacity_scale = 0;
+                        word->radius |= LAYOUT_TEXT_FIND_EXCLUDED;
+                    }
+                    break;
+                }
+            }
+        }
         if (layout->command_flags[index] & LAYOUT_COMMAND_OVERFLOW) {
             has_overflow = true;
             all_overflow_count++;
@@ -3661,6 +3726,7 @@ static void layout_turn_command(LayoutDocument *layout, size_t index,
         held->drawn = plain;
         /* A fraction of a pixel stays with the pen. */
         held->drawn.x = held->drawn.y = 0;
+        draw_command_set_backdrop_blur(&held->drawn, 0);
         draw_command_set_filter_code(command, 0);
         draw_command_set_backdrop_blur(command, 0);
         draw_command_set_rotation_quadrants(command, 0);

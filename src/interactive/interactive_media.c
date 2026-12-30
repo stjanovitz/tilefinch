@@ -151,7 +151,14 @@ bool interactive_media_sync_route(InteractiveMediaSession *media,
                                   Budget *budget,
                                   NavigationSession *navigation)
 {
-    if (media == NULL || !media->route_enabled) return true;
+    if (media == NULL) return true;
+    if (!media->route_enabled) {
+        if (media->player != NULL && navigation != NULL
+            && media->generation != navigation->page.instance_id) {
+            interactive_media_destroy(media);
+        }
+        return true;
+    }
     media->budget = budget;
     const NavigationEntry *entry = navigation_current(navigation);
     const char *url = entry == NULL ? NULL : entry->url;
@@ -307,7 +314,7 @@ static bool interactive_media_preview_seek(
         error, sizeof(error));
     bool ok = sought_target
         && host_media_copy_current_frame_rgb565(
-            media->player, media->seek_preview_pixels,
+            media->player, navigation, media->seek_preview_pixels,
             INTERACTIVE_MEDIA_PREVIEW_WIDTH,
             INTERACTIVE_MEDIA_PREVIEW_HEIGHT,
             INTERACTIVE_MEDIA_PREVIEW_WIDTH);
@@ -483,6 +490,13 @@ bool interactive_media_advance(InteractiveMediaSession *media,
                    || dom_request.command == SCRIPT_MEDIA_COMMAND_LOAD) {
             host_media_set_playing(media->player, false);
         } else if (dom_request.command == SCRIPT_MEDIA_COMMAND_PLAY) {
+            HostMediaStats stats;
+            if (host_media_get_stats(media->player, &stats) && stats.ended
+                && !interactive_media_seek(media, navigation, cache, 0)) {
+                (void) navigation_update_media_state(navigation, dom_request.node_handle,
+                    SCRIPT_MEDIA_STATE_ERROR, 0, 0);
+                return true;
+            }
             host_media_set_playing(media->player, true);
         }
         (void) interactive_media_sync_ui(media);
@@ -517,6 +531,9 @@ bool interactive_media_advance(InteractiveMediaSession *media,
             media->player, navigation, elapsed_ms, &changed,
             error, sizeof(error))) {
         fprintf(stderr, "media advance failed: %s\n", error);
+        if (media->dom_node_handle != 0 && navigation->page.runtime != NULL)
+            (void) navigation_update_media_state(
+                navigation, media->dom_node_handle, SCRIPT_MEDIA_STATE_ERROR, 0, 0);
         psp_ui_media_set_error(
             &media->ui, error[0] == '\0' ? "PLAYBACK FAILED" : error);
         return true;
@@ -573,12 +590,14 @@ bool interactive_media_advance(InteractiveMediaSession *media,
 }
 
 void interactive_media_composite(const InteractiveMediaSession *media,
+                                 const NavigationSession *navigation,
                                  uint16_t *frame,
                                  int width, int height, int stride)
 {
     if (media == NULL) return;
 #ifdef TILEFINCH_HAVE_HOST_MEDIA
     if (media->native_player && media->ui.visible && media->player != NULL
+        && host_media_is_attached(media->player, navigation)
         && frame != NULL && stride >= width) {
         HostMediaStats stats;
         PspMediaPresentPlan plan;
@@ -592,6 +611,7 @@ void interactive_media_composite(const InteractiveMediaSession *media,
                 memset(frame + (size_t) y * stride, 0,
                        (size_t) width * sizeof(*frame));
             (void) host_media_copy_current_frame_rgb565(media->player,
+                navigation,
                 frame + (size_t) plan.video.y * stride + plan.video.x,
                 plan.video.width, plan.video.height, stride);
         }

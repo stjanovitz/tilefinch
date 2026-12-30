@@ -52,9 +52,9 @@ and its CTest can run stale binaries, so use it only after a fresh
 `cmake --preset dev`. Compare test counts only within one tree; they
 legitimately differ between configurations.
 
-Sanitizers (`sanitize`), the hostile-input parser harness (`hostile`),
-link-time optimization (`release-lto`), and hermetic PSP replay
-(`psp-replay`) are explicit presets, not part of the edit loop.
+Sanitizers (`sanitize`), the hostile-input parser harness (`hostile`), and
+link-time optimization (`release-lto`) are explicit presets, not part of the
+edit loop.
 [Presets and build trees](docs/DEVELOPMENT.md#presets-and-build-trees) lists
 every preset and tree.
 
@@ -161,6 +161,15 @@ virtual memory. In engine code:
   `if (charge > limit - current)`, never `if (current + charge > limit)`: on a
   32-bit target the addition wraps and the check silently passes. `src/budget.c`
   is the reference for the idiom.
+- **Zero-cost-when-unused and scoped invalidation.** Every new CSS, DOM, or
+  layout feature must record a parser/stylesheet presence bit so plain pages
+  skip it in O(1), declare the narrowest invalidation scope (self, subtree,
+  siblings, or document) instead of clearing whole-page caches, and avoid
+  unindexed global scans inside per-element, per-tick, or per-pixel loops.
+  Keep `tilefinch-perf-work-budgets` (deterministic operation-count and
+  N to 10N scaling gates) and `tilefinch-perf-contracts` (static hot-path
+  linter) green, and use `scripts/compare-work-vector.py` to diff
+  `tilefinch-work:` records across host lab replays.
 - Use `TilefinchView` for frontend work. Start with the
   [installed C API](docs/LIBTILEFINCH.md) for new hosts. The PSP uses
   [static device services](docs/ARCHITECTURE.md#psp-frontend-ownership).
@@ -194,9 +203,9 @@ These rules keep verification evidence trustworthy:
   truncated log looks the same whether the compiler ran or the tree was up to
   date. Read enough output to see the compile and link steps.
 - **To compare against another commit, check out sources and rebuild fully.**
-  Use `git checkout <sha> -- src/ include/` and a complete rebuild. Do **not**
-  use `git stash`: it moves unrelated files, is easy to leave half-applied,
-  and has silently poisoned comparisons here before.
+  Use `git checkout <sha> -- src/ include/ internal/ embed/` and a complete
+  rebuild. Do **not** use `git stash`: it moves unrelated files, is easy to
+  leave half-applied, and has silently poisoned comparisons here before.
 - **Confirm a new regression test fails against the pre-fix code.** Build the
   old sources, watch the test fail, then restore the fix and watch it pass.
 - **Distrust a surprising result from a shared tree.** A patch applied in one

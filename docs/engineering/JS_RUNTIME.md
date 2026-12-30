@@ -186,6 +186,25 @@ storage alive but cannot run, pending jobs are discarded during normal bounded
 draining, settled fetches remove their abort listeners, and microtasks and
 delayed import retries check that the worker is still active.
 
+### Resource tiers
+
+At realm creation, the browser chooses a capacity tier from the page Budget
+and the initial script heap, excluding temporary bootstrap headroom. Both
+thresholds must be met. A larger page with a small script heap keeps the
+smaller tier. The tier sets ceilings, not reservations.
+
+| Page / heap minimum | Targets per ResizeObserver | Pending reads per stream | Automatic read buffer | Stores per database |
+|---|---:|---:|---:|---:|
+| Default, including PSP | 128 | 64 | 256 KiB | 64 |
+| 64 MiB / 32 MiB | 256 | 128 | 512 KiB | 128 |
+| 128 MiB / 64 MiB | 512 | 256 | 1 MiB | 256 |
+
+The total resize registration limit stays at 1,024 per realm. Growing a
+store or observation list beyond its default count checks available heap.
+Larger tiers also check headroom before allocating an automatic read buffer.
+The IndexedDB byte limits and the amount of work per observer update do
+not scale with the tier.
+
 ## Scheduler and page clock
 
 *Timers* (`setTimeout` and `setInterval`, in pages and workers alike) run the
@@ -195,8 +214,10 @@ chains too. *Platform tasks* (promise-returning platform operations,
 performance-observer delivery, worker and `MessagePort` messages) share the
 bounded queue and quota but never enter the timer algorithm, so a page's
 timer chain can neither delay browser bookkeeping nor be reset by it.
-IndexedDB keeps its steps in a FIFO of its own, each still its own task,
-and holds one reserved timer, which a full table never refuses, so neither
+IndexedDB admits independent transactions without waiting for a blocked
+scope. A reader cannot pass an older writer on the same store. Admitted
+steps run in a FIFO of their own, each still its own task,
+using one reserved timer, which a full table never refuses, so neither
 the number of requests in flight nor a page that fills the table refuses a
 request. When neither that timer nor a checkpoint continuation can be
 armed, the queued steps run at once, in order, and a new request is
@@ -455,27 +476,26 @@ most 16 derivations at once; further requests wait in order and start as
 its derivations end.
 
 The other operations (`digest`, AES, HMAC, HKDF) estimate their work before
-starting (`tilefinch_web_job_plan`), in units of about 0.14 us in PPSSPP at
-333 MHz (`TILEFINCH_WEB_CRYPTO_SLICE_WORK`; an instruction-count proxy, not
-device timing). Work up to one slice, 57,344 units, runs in the call. More
-runs as a job
-(`tilefinch_web_job_run`): a native object holding copies of its inputs and
-its output, which runs chunks of 4 KiB (1 KiB for AES-GCM, and one output
-block for HKDF) until the slice's time is up, and hands its output to an
-`ArrayBuffer` without a copy. A slice always runs one chunk, so a job always
-advances. A job's output is byte for byte what the call gives. These
-operations of a scope settle in the order they were asked for, failures
-included: while one is pending, a later one, short or long, waits behind
-it, and one job of the scope runs at a time; results already known when the
-job ahead ends settle in that task. PBKDF2 derivations keep their own order.
-A job sets up its cipher, hash or MAC contexts, which Mbed TLS takes from
-the C heap outside the script budget, in its first slice and frees them as
-it ends, so only running jobs, one per scope, hold any; a waiting job holds
-only its record and input copies in the script heap, so the page's heap
-limit bounds how many can wait. A 1 MiB AES-GCM message takes about 175
-slices; a 1 MiB digest or HMAC 8 to 40. A GCM IV other than 12 bytes is
-hashed in the job's first slice, in one call, as Mbed TLS takes the IV
-whole: about 1.3 s in PPSSPP for a 1 MiB IV.
+starting (`tilefinch_web_job_plan`), in units of one SHA-256 byte: SHA-384,
+SHA-512, AES-CBC and AES-CTR bytes count twice and AES-GCM bytes 11 times. The
+weights come from emulated instruction counts, not device time. Work up to one
+slice, 57,344 units (`TILEFINCH_WEB_CRYPTO_SLICE_WORK`), runs in the call.
+More runs as a job (`tilefinch_web_job_run`): a native object holding copies
+of its inputs and its output, which runs chunks of 4 KiB (1 KiB for AES-GCM,
+and one output block for HKDF) until the slice's time is up, and hands its
+output to an `ArrayBuffer` without a copy. A slice always runs one chunk, so a
+job always advances. A job's output is byte for byte what the call gives.
+These operations of a scope settle in the order they were asked for, failures
+included: while one is pending, a later one, short or long, waits behind it,
+and one job of the scope runs at a time; results already known when the job
+ahead ends settle in that task. PBKDF2 derivations keep their own order. A job
+sets up its cipher, hash or MAC contexts, which Mbed TLS takes from the C heap
+outside the script budget, in its first slice and frees them as it ends, so
+only running jobs, one per scope, hold any; a waiting job holds only its
+record and input copies in the script heap, so the page's heap limit bounds
+how many can wait. A GCM IV other than 12 bytes is hashed in the job's first
+slice, in one call, as Mbed TLS takes the IV whole, so a very long IV overruns
+the slice.
 
 Messages, salts,
 IVs and derived output are bounded at 1 MiB
@@ -484,8 +504,7 @@ blocks at ten million (`TILEFINCH_WEB_CRYPTO_PBKDF2_WORK_LIMIT`). PBKDF2
 checks both before allocating its output. The derivations of a page and all
 its frames and workers, running and waiting, share one ceiling, as they
 share one heap: each is charged its key, copied salt, output and progress
-and 2 KiB for its promise, closures and records (a waiting derivation
-measures about 2.2 KB on the 64-bit host), against 3 MiB plus one 136-byte
+and 2 KiB for its promise, closures and records, against 3 MiB plus one 136-byte
 state record and those 2 KiB, so the largest single request fits when
 nothing else is pending, and at most about 1,400 derivations can be
 pending. A request that would pass the ceiling
@@ -493,8 +512,8 @@ rejects with `OperationError` without displacing an admitted job; a
 waiting derivation allocates nothing beyond its charge until it starts.
 Each block of HKDF's output hashes `info` again (RFC 5869 section 2.3), so
 255 blocks of a 1 MiB `info` would hash about 255 MiB. Its work is bounded
-at 32 Mi units (`TILEFINCH_WEB_CRYPTO_HKDF_WORK_LIMIT`), about 4.7 s in
-PPSSPP, checked before any hashing: the bytes its hashes compress, counted
+at 32 Mi units (`TILEFINCH_WEB_CRYPTO_HKDF_WORK_LIMIT`), checked before any
+hashing: the bytes its hashes compress, counted
 in whole blocks with padding and HMAC's key pads, SHA-384 and SHA-512 bytes
 counting twice. That admits a full 255-block output for every hash with an
 `info` of up to 65,454 bytes (SHA-512) and one block with an `info` of up
@@ -512,6 +531,12 @@ CLDR root order for Latin, Greek, Cyrillic, kana and common punctuation; other
 scripts sort by code point, and no language has its own tailoring.
 `numeric`, `sensitivity`, `caseFirst` and `ignorePunctuation` are honoured, as
 are the `kn` and `kf` keys of a locale's `-u-` extension.
+
+Relative-time formatting uses the number formatter for the numeric parts
+and selects the unit and tense from compact locale patterns. Word
+segmentation walks grapheme clusters and preserves UTF-16 offsets. It
+recognizes mixed scripts, punctuation and numeric joins, but does not
+use a dictionary to identify words in continuous text.
 
 ## Platform object identity
 
@@ -810,34 +835,31 @@ What the snapshot does not cover:
 
 A change browser code makes to a marked object is normally the browser's
 own. One kind is not: a bootstrap function that writes a property the page
-named on an object the page led it to. The bootstrap was read for every
-define, assignment, deletion and prototype change (about 700 sites):
+named on an object the page led it to. Bootstrap code therefore follows
+these rules:
 
-- nearly all run while a module is set up, on objects and names the
-  bootstrap chose;
-- the ones that take the page's names write on an object the browser just
-  made or owns per instance (a structured clone, an event, a
+- module set-up writes on objects and names the bootstrap chose;
+- a function that takes the page's names writes only on an object the
+  browser just made or owns per instance (a structured clone, an event, a
   `ValidityState`, the storage, dataset and form proxies), or on a frame's
   scope or a worker's global through their proxies, never on an interface;
-- one walked out of its object: IndexedDB injected a generated key along
-  the store's key path with inherited reads, so the path
-  `__proto__.name` defined `name` on `Object.prototype`. It takes own
-  properties only, as the specification does.
+- IndexedDB injects a generated key along the store's key path through own
+  properties only, as the specification does, so a path such as
+  `__proto__.name` cannot reach `Object.prototype`.
 
-To hold that class as a whole, a change browser code makes to an
-ECMAScript prototype (`Object.prototype`, `Array.prototype`, an iterator
-prototype) counts as the browser's own only while a module loads, made by
-the module's own code, or when the host makes it outside any script.
-Browser code that page code called during the load (a page accessor or
-patched method the module reached) does not count: author frames between
-it and the load's bracket make its change a steered one
-(`js_snap_author_in_view`). Any other is copied on like a page's
-and stays out of the browser's view: the bootstrap has no late changes of
-its own to make there. Platform interfaces are not held to this, because
-the bootstrap completes some of them late (an event interface's prototype
-on its first event, the shared layer prototypes, a shadow root's), so a
-bootstrap function steered into writing a page's name on one of those
-would still change the browser's view; none was found.
+To hold that class as a whole, a change browser code makes to an ECMAScript
+prototype (`Object.prototype`, `Array.prototype`, an iterator prototype)
+counts as the browser's own only while a module loads, made by the module's
+own code, or when the host makes it outside any script. Browser code that page
+code called during the load (a page accessor or patched method the module
+reached) does not count: author frames between it and the load's bracket make
+its change a steered one (`js_snap_author_in_view`). Any other is copied on
+like a page's and stays out of the browser's view: the bootstrap has no late
+changes of its own to make there. Platform interfaces are not held to this,
+because the bootstrap completes some of them late (an event interface's
+prototype on its first event, the shared layer prototypes, a shadow root's),
+so a bootstrap function steered into writing a page's name on one of those
+would still change the browser's view, so none may do that.
 
 Two rules follow from the console and EventTarget being interfaces:
 
@@ -921,9 +943,11 @@ native SVG path still uses the rendering DOM.
 
 ## DOM handle table
 
-A live connected node keeps its slot even without a wrapper, because
-bootstrap state (listeners, observers) is keyed by handle. Such a wrapper can
-die and be remade, unless it carries an expando or is a WeakMap key: each
+A connected node keeps its slot while its wrapper lives or while something
+else names its handle: a listener or other event state, a native pin or
+record, or a handle-keyed bootstrap table. Once nothing does, an owner turn
+releases the slot, and the node's next access takes a new one. A dead wrapper
+can be remade, unless it carries an expando or is a WeakMap key: each
 collection holds those of connected nodes, so script reaches that state
 through the element. Nothing is held between collections.
 
@@ -1052,8 +1076,8 @@ cache (`cmake/TilefinchDependencies.cmake`). The engine code pages seldom run
 lists it. Release builds add
 profile-guided optimization with loop unrolling turned off
 (`-fno-unroll-loops`): `-fprofile-use` unrolls every loop, including those in
-functions the training never ran, which cost about 86 KB of `.text` for 2–3%
-of the gain under PPSSPP. Peeling and the other profile-driven passes stay on.
+functions the training never ran, which costs far more `.text` than its
+small gain is worth. Peeling and the other profile-driven passes stay on.
 Training, the fingerprint that refuses a stale profile, the check that
 refuses a profile trained from another checkout path, and the release choice
 are in

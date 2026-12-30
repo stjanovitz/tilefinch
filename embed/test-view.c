@@ -187,6 +187,14 @@ int main(int argc, char **argv)
           && defaults->maximum_document_bytes == 2u * 1024u * 1024u
           && defaults->navigation_timeout_ms == 10000);
     if (argc == 3) {
+        const char no_player[] = "<title>Pending</title><button onclick=\""
+            "const a=new Audio('/clip.mp3');a.play().catch(e=>"
+            "document.title=a.paused?e.name:'Active')\">Play</button>";
+        CHECK(!info.media && tilefinch_view_load_html(view, old_url, no_player, sizeof(no_player)-1));
+        CHECK(tilefinch_view_focus(view, true) && tilefinch_view_activate(view));
+        (void)tilefinch_view_step(view, 0);
+        char outcome[64];
+        CHECK(tilefinch_view_title(view, outcome, sizeof(outcome)) && !strcmp(outcome, "NotSupportedError"));
         const char timers[] = "<iframe srcdoc='<p>Child</p><script>window.fired=false</script>'></iframe>"
             "<script>window.fired=false</script>";
         CHECK(tilefinch_view_load_html(view, old_url, timers, sizeof(timers)-1));
@@ -194,6 +202,9 @@ int main(int argc, char **argv)
         for (unsigned i = 0; i < 10; i++) (void)tilefinch_view_step(view, 0);
         CHECK(page->frame_count && page->runtime);
         ScriptResult probe = {0};
+        CHECK(script_runtime_evaluate_probe(page->runtime,
+            "if(!matchMedia('(pointer: coarse) and (hover: none) and (prefers-reduced-motion: reduce)').matches)"
+            " throw Error('media defaults changed')", old_url, &probe));
         CHECK(script_runtime_evaluate_probe(page->runtime,
             "setTimeout(()=>window.fired=true,5)", old_url, &probe));
         unsigned wake = tilefinch_view_step(view, 0).next_wakeup_ms;
@@ -213,6 +224,9 @@ int main(int argc, char **argv)
               offsetof(TilefinchHostServices, storage) + 1, sizeof(TilefinchStep),
               sizeof(TilefinchEvent)));
         CHECK(tilefinch_view_destroy(view));
+        config.media_preferences = TILEFINCH_MEDIA_POINTER_FINE | TILEFINCH_MEDIA_HOVER |
+            TILEFINCH_MEDIA_ADDITIONAL_COARSE | TILEFINCH_MEDIA_ALLOW_MOTION |
+            TILEFINCH_MEDIA_CONTRAST_MORE;
         config.handle_file_inputs = config.handle_media = config.handle_downloads = true;
         config.defer_draft_loss = true;
         config.handle_new_windows = (tilefinch_features() & TILEFINCH_FEATURE_WINDOW_ACTIONS) != 0;
@@ -223,6 +237,36 @@ int main(int argc, char **argv)
         CHECK(view);
         TilefinchEvent e;
         char title[64];
+        const char prefs[] =
+            "<style>@media (pointer:fine) and (hover:hover) and (prefers-contrast:more)"
+            "{#probe{width:37px}}</style><div id=probe></div>"
+            "<script>document.title=document.getElementById('probe').offsetWidth+':'"
+            "+matchMedia('(any-pointer:fine) and (any-pointer:coarse) and (prefers-reduced-motion:no-preference)').matches"
+            "+':'+matchMedia('(pointer:coarse)').matches</script>";
+        CHECK(tilefinch_view_load_html(view, old_url, prefs, sizeof(prefs)-1));
+        CHECK(tilefinch_view_title(view, title, sizeof(title)) && !strcmp(title,"37:true:false"));
+        config.media_preferences = 0;
+        /* Mixed coarse primary + hovering fine secondary: any-hover matches both hover and none. */
+        CHECK(tilefinch_view_destroy(view));
+        config.media_preferences = TILEFINCH_MEDIA_POINTER_NONE | TILEFINCH_MEDIA_ADDITIONAL_HOVER;
+        CHECK(!tilefinch_view_create(&config, error, sizeof(error)));
+        config.media_preferences = TILEFINCH_MEDIA_ADDITIONAL_FINE | TILEFINCH_MEDIA_ADDITIONAL_HOVER;
+        view = tilefinch_view_create(&config, error, sizeof(error));
+        CHECK(view);
+        const char mixed_hover[] =
+            "<script>document.title=[matchMedia('(hover:none)').matches,"
+            "matchMedia('(hover:hover)').matches,matchMedia('(any-hover)').matches,"
+            "matchMedia('(any-hover:hover)').matches,matchMedia('(any-hover:none)').matches].join(':')</script>";
+        CHECK(tilefinch_view_load_html(view, old_url, mixed_hover, sizeof(mixed_hover)-1));
+        CHECK(tilefinch_view_title(view, title, sizeof(title)) && !strcmp(title, "true:false:true:true:true"));
+        CHECK(tilefinch_view_destroy(view));
+        config.media_preferences = 0;
+        view = tilefinch_view_create(&config, error, sizeof(error));
+        CHECK(view);
+        const char cleared_prefs[] =
+            "<script>document.title=matchMedia('(hover:none)').matches+':'+matchMedia('(any-hover:hover)').matches</script>";
+        CHECK(tilefinch_view_load_html(view, old_url, cleared_prefs, sizeof(cleared_prefs)-1));
+        CHECK(tilefinch_view_title(view, title, sizeof(title)) && !strcmp(title, "true:false"));
         const char external[] =
             "<button onclick=\"window.open('/first','plugin');window.open('/second')\">Open</button>"
             "<script>open('/early');let asked=0;window.onbeforeunload=e=>{"
@@ -287,6 +331,17 @@ int main(int argc, char **argv)
         CHECK(length == 3 && !memcmp(data, "a\0b", 3));
         CHECK(tilefinch_view_answer_request(view, e.request_id, true));
         CHECK(!tilefinch_view_request_bytes(view, e.request_id, &data, &length));
+        /* Distinguish unusable sources from a valid request without a gesture. */
+        const char rejected[] = "<title>Pending</title><script>"
+            "const url=URL.createObjectURL(new Blob(['tone']));URL.revokeObjectURL(url);"
+            "Promise.all([url,'file:///invalid.mp3','/clip.mp3'].map(src=>"
+            "new Audio(src).play().catch(e=>e.name))).then(v=>document.title=v.join('/'))"
+            "</script>";
+        CHECK(tilefinch_view_load_html(view, old_url, rejected, sizeof(rejected)-1));
+        (void)tilefinch_view_step(view, 0);
+        CHECK(tilefinch_view_title(view, title, sizeof(title))
+              && !strcmp(title, "NotSupportedError/NotSupportedError/NotAllowedError"));
+        CHECK(!tilefinch_view_poll_event(view, &e));
         const char sound[] = "<audio id=s></audio><script>s.onended=()=>s.play();"
             "s.src=URL.createObjectURL(new Blob(['sound']));s.play().catch(()=>{});"
             "URL.revokeObjectURL(s.src)</script>";
@@ -296,7 +351,10 @@ int main(int argc, char **argv)
         CHECK(length == 5 && !memcmp(data,"sound",5));
         CHECK(tilefinch_view_answer_request(view, e.request_id, true));
         CHECK(tilefinch_view_player_state(view, e.request_id, TILEFINCH_PLAYER_ENDED, 1, 1));
-        CHECK(tilefinch_view_poll_event(view, &e) && e.kind == TILEFINCH_EVENT_AUDIO);
+        CHECK(tilefinch_view_poll_event(view, &e));
+        CHECK(e.kind == TILEFINCH_EVENT_AUDIO && e.command == TILEFINCH_MEDIA_PLAY);
+        CHECK(tilefinch_view_request_bytes(view, e.request_id, &data, &length));
+        CHECK(length == 5 && !memcmp(data,"sound",5));
         CHECK(tilefinch_view_answer_request(view, e.request_id, false));
         const char looping[] = "<title>Playing</title><script>const a=new Audio();"
             "a.loop=true;a.onended=()=>document.title='Ended';"

@@ -265,10 +265,11 @@ bool psp_display_video_active(const PspDisplay *display);
 bool psp_display_take_pacing_credit(const PspDisplay *display, bool playing,
                                    unsigned *previous);
 
-/* Changes whenever video mode claims the EDRAM layout which aliases page
-   WebGL's retained texture cache.  Cache users compare this generation before
-   trusting metadata retained across routes. */
+/* Changes whenever video mode or a different WebGL realm/canvas claims the
+   EDRAM layout which aliases retained canvas/texture surfaces.  Cache users
+   compare this generation before trusting metadata retained across routes. */
 uint32_t psp_display_edram_content_epoch(void);
+void psp_display_advance_edram_content_epoch(void);
 
 /*
  * True when `address` lies inside the 2 MiB of EDRAM this front end owns.

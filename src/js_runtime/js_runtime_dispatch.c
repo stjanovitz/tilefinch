@@ -428,6 +428,11 @@ bool script_runtime_take_page_controls_notice(ScriptRuntime *runtime)
     return !quiet;
 }
 
+bool script_runtime_page_controls_requested(const ScriptRuntime *runtime)
+{
+    return runtime != NULL && runtime->bridge.page_controls_requested;
+}
+
 bool script_runtime_exit_page_fullscreen(ScriptRuntime *runtime)
 {
     if (runtime == NULL) return false;
@@ -672,27 +677,33 @@ int script_runtime_navigation_delta(const ScriptRuntime *runtime)
 
 void script_runtime_seed_history(ScriptRuntime *runtime, ScriptVisitKind visit,
                                  unsigned length, uint32_t position,
-                                 const char *state)
+                                 const char *state, const char *from, bool replace)
 {
     if (runtime == NULL) return;
     runtime->bridge.history_length = length;
-    if (visit == SCRIPT_VISIT_NAVIGATE) return;
+    if (visit == SCRIPT_VISIT_NAVIGATE && !from && !replace) return;
     JSContext *context = runtime->context;
-    JSValue arguments[3] = {
+    JSValue arguments[5] = {
         JS_NewUint32(context, position), JS_NewUint32(context, visit),
-        state == NULL ? JS_NULL : JS_NewString(context, state)
+        JS_NULL, JS_NULL, JS_NewBool(context, replace)
     };
     /* A visit whose state finds no memory goes on without it. */
-    if (JS_IsException(arguments[2])) {
-        JS_FreeValue(context, JS_GetException(context));
-        arguments[2] = JS_NULL;
+    for (int i = 2; i <= 3; i++) {
+        const char *text = i == 2 ? state : from;
+        if (!text) continue;
+        arguments[i] = JS_NewString(context, text);
+        if (JS_IsException(arguments[i])) {
+            JS_FreeValue(context, JS_GetException(context));
+            arguments[i] = JS_NULL;
+        }
     }
     JSValue ignored = JS_UNDEFINED;
-    if (!js_runtime_call_host(runtime, SCRIPT_HOST_ENTRY_STATE, 3, arguments,
+    if (!js_runtime_call_host(runtime, SCRIPT_HOST_ENTRY_STATE, 5, arguments,
                               &ignored))
         JS_FreeValue(context, JS_GetException(context));
     JS_FreeValue(context, ignored);
     JS_FreeValue(context, arguments[2]);
+    JS_FreeValue(context, arguments[3]);
 }
 
 bool script_runtime_history_state(ScriptRuntime *runtime, uint32_t position,
@@ -758,13 +769,25 @@ bool script_runtime_consume_media_request(ScriptRuntime *runtime,
     }
     memcpy(request->title, runtime->bridge.media_title,
            sizeof(request->title));
-    runtime->bridge.media_title[0] = '\0';
-    budget_free(runtime->bridge.budget, runtime->bridge.media_source);
-    runtime->bridge.media_source = NULL;
+    if (runtime->bridge.media_followup_seek) {
+        runtime->bridge.media_followup_seek = false;
+        runtime->bridge.media_command = SCRIPT_MEDIA_COMMAND_SEEK;
+        request->value = 0;
+        return true;
+    }
     runtime->bridge.media_requested = false;
-    runtime->bridge.media_audio_only = false;
-    runtime->bridge.media_node_handle = 0;
+    /* Only an authorized PLAY keeps its URL for looping. Keep the handle
+       independently so replacement also unpins a paused or local player. */
+    if (!runtime->bridge.media_repeatable) {
+        budget_free(runtime->bridge.budget, runtime->bridge.media_source);
+        runtime->bridge.media_source = NULL;
+    }
     runtime->bridge.media_value = 0;
+    if (runtime->bridge.media_release_after_request) {
+        runtime->bridge.media_release_after_request = false;
+        runtime->bridge.media_node_handle = 0;
+        bridge_release_native_node_pin(&runtime->bridge, request->node_handle);
+    }
     return true;
 }
 
@@ -775,12 +798,13 @@ bool script_runtime_has_pending_media_request(const ScriptRuntime *runtime)
 
 static const char media_update_bootstrap[] =
     "(function(stateFor,wrap){return function(handle,nativeState,currentTime,"
-    "duration){const node=wrap(handle),state=stateFor(node);"
+    "duration,replay){const node=wrap(handle),state=stateFor(node);"
     "if(!(node instanceof HTMLMediaElement)||!state)"
     "return false;const previousPaused=state.paused,"
     "previousReady=state.readyState,previousSeeking=state.seeking,"
     "previousEnded=state.ended,previousNative=state.nativeState,"
     "previousNetwork=state.networkState;"
+    "state.claimPlayer(state,nativeState===0||nativeState===2);"
     "state.nativeState=nativeState;"
     "state.currentTime=Number(currentTime)||0;"
     "state.duration=Number.isFinite(Number(duration))?Number(duration):NaN;"
@@ -790,26 +814,37 @@ static const char media_update_bootstrap[] =
     "'waiting'));return true}state.seeking=false;if(nativeState===4){"
     "state.networkState=HTMLMediaElement.NETWORK_NO_SOURCE;state.readyState="
     "HTMLMediaElement.HAVE_NOTHING;state.paused=true;"
+    "state.takePlay(state)?.finish('NotSupportedError');"
     "if(previousNative!==4)node.dispatchEvent(new Event('error'));"
     "return true}else{"
     "state.networkState=HTMLMediaElement.NETWORK_IDLE;state.readyState="
     "HTMLMediaElement.HAVE_CURRENT_DATA}if(previousReady==="
     "HTMLMediaElement.HAVE_NOTHING&&state.readyState>="
     "HTMLMediaElement.HAVE_METADATA){node.dispatchEvent(new Event("
-    "'loadedmetadata'));node.dispatchEvent(new Event('loadeddata'));"
-    "node.dispatchEvent(new Event('canplay'))}if(nativeState===2){"
+    "'loadedmetadata'));if(state.nativeState!==nativeState)return true;"
+    "node.dispatchEvent(new Event('loadeddata'));if(state.nativeState!==nativeState)return true;"
+    "node.dispatchEvent(new Event('canplay'));if(state.nativeState!==nativeState)return true}"
+    "if(nativeState===2){"
     "state.paused=false;state.ended=false;if(previousPaused)"
-    "node.dispatchEvent(new Event('play'));if(previousPaused||previousReady==="
+    "node.dispatchEvent(new Event('play'));if(state.nativeState!==nativeState)return true;"
+    "const plays=state.takePlay(state);if(plays||previousPaused||previousReady==="
     "HTMLMediaElement.HAVE_NOTHING||previousNative===0)"
     "node.dispatchEvent(new Event('playing'));"
+    "plays?.finish();"
     "node.dispatchEvent(new Event('timeupdate'))}else if("
-    "nativeState===3){state.paused=true;state.ended=true;"
+    "nativeState===3){"
+    "if(replay&&!previousPaused&&node.loop&&node.playbackRate>=0"
+    "&&node.currentSrc===state.playSource){state.currentTime=0;state.ended=false;"
+    "state.nativeState=0;return 2}"
+    "state.paused=true;state.ended=true;"
+    "state.takePlay(state)?.finish('AbortError');"
 #ifdef TILEFINCH_LOCAL_PAYLOADS
     "if(!previousEnded&&state.blob&&node.loop){state.currentTime=0;"
     "node.play().catch(()=>{});return true}"
 #endif
     "if(!previousEnded){node.dispatchEvent(new Event('timeupdate'));"
     "node.dispatchEvent(new Event('ended'))}}else{state.paused=true;"
+    "state.takePlay(state)?.finish('AbortError');"
     "state.ended=false;if(!previousPaused)"
     "node.dispatchEvent(new Event('pause'))}if(previousSeeking)"
     "node.dispatchEvent(new Event('seeked'));"
@@ -850,16 +885,28 @@ static bool runtime_call_media_update(
         }
         runtime->media_update = installed;
     }
-    JSValue arguments[4] = {
+    DomBridge *bridge = &runtime->bridge;
+    bool replay = state == SCRIPT_MEDIA_STATE_ENDED && !bridge->media_requested
+        && bridge->media_node_handle == node_handle && bridge->media_repeatable;
+    JSValue arguments[5] = {
         JS_NewInt64(context, node_handle),
         JS_NewInt32(context, (int32_t) state),
         JS_NewFloat64(context, current_time),
-        JS_NewFloat64(context, duration)
+        JS_NewFloat64(context, duration),
+        JS_NewBool(context, replay)
     };
+    JSValue result = JS_UNDEFINED;
     bool ok = js_runtime_call_captured(
         runtime, runtime->media_update, "media state dispatch",
-        4, arguments, NULL);
-    for (size_t i = 0; i < 4; i++) JS_FreeValue(context, arguments[i]);
+        5, arguments, &result);
+    if (replay && ok && JS_VALUE_GET_TAG(result) == JS_TAG_INT
+        && JS_VALUE_GET_INT(result) == 2 && !bridge->media_requested
+        && bridge->media_node_handle == node_handle) {
+        bridge->media_command = SCRIPT_MEDIA_COMMAND_PLAY;
+        bridge->media_requested = true;
+    }
+    JS_FreeValue(context, result);
+    for (size_t i = 0; i < 5; i++) JS_FreeValue(context, arguments[i]);
     return ok;
 }
 
@@ -872,14 +919,32 @@ bool script_runtime_update_media_state(
     size_t slot = 0;
     if (!js_rt_bridge_node_slot_for_handle(
             &runtime->bridge, node_handle, &slot)) return false;
+    /* The player may report its last sample before the main loop has
+       consumed a replacement command issued by a page event. */
+    bool terminal = state == SCRIPT_MEDIA_STATE_ENDED || state == SCRIPT_MEDIA_STATE_ERROR;
+    if (runtime->bridge.media_requested &&
+        runtime->bridge.media_command != SCRIPT_MEDIA_COMMAND_SEEK) {
+        /* A pause doesn't open another player. Let the queued command
+           finish using the handle, then retire it without a second report. */
+        if (terminal && runtime->bridge.media_command == SCRIPT_MEDIA_COMMAND_PAUSE
+            && runtime->bridge.media_node_handle == node_handle)
+            runtime->bridge.media_release_after_request = true;
+        return true;
+    }
     js_rt_runtime_arm_watchdog(runtime);
     bool called = runtime_call_media_update(
         runtime, node_handle, state, current_time, duration);
     /* An ended/error handler can already have replayed the same detached
        element. Its new request still needs the native pin. */
-    if ((state == SCRIPT_MEDIA_STATE_ENDED || state == SCRIPT_MEDIA_STATE_ERROR)
+    if (terminal
         && !(runtime->bridge.media_requested &&
              runtime->bridge.media_node_handle == node_handle)) {
+        if (runtime->bridge.media_node_handle == node_handle) {
+            budget_free(runtime->bridge.budget, runtime->bridge.media_source);
+            runtime->bridge.media_source = NULL;
+            runtime->bridge.media_node_handle = 0;
+            runtime->bridge.media_repeatable = false;
+        }
         bridge_release_native_node_pin(
             &runtime->bridge, node_handle);
     }
@@ -1656,6 +1721,18 @@ void script_runtime_notify_viewport_changed(ScriptRuntime *runtime)
     if (runtime != NULL) runtime->viewport_resize_phase = 1u;
 }
 
+static void js_rt_set_viewport_property(JSContext *context,
+                                        JSValueConst target,
+                                        const char *name, JSValue value)
+{
+    if (JS_IsException(value)
+        || JS_SetPropertyStr(context, target, name, value) < 0) {
+        if (JS_HasException(context)) {
+            JS_FreeValue(context, JS_GetException(context));
+        }
+    }
+}
+
 void script_runtime_set_viewport(ScriptRuntime *runtime, int css_width,
                                  int css_height, int device_width,
                                  int device_height)
@@ -1667,38 +1744,48 @@ void script_runtime_set_viewport(ScriptRuntime *runtime, int css_width,
        before <meta name=viewport> was scanned therefore keeps the legacy
        layout width unless the resolved viewport is republished here. */
     JSValue global = JS_GetGlobalObject(runtime->context);
-    (void) JS_SetPropertyStr(runtime->context, global,
-                             "__tilefinchViewportWidth",
-                             JS_NewInt32(runtime->context, css_width));
-    (void) JS_SetPropertyStr(runtime->context, global,
-                             "__tilefinchViewportHeight",
-                             JS_NewInt32(runtime->context, css_height));
-    (void) JS_SetPropertyStr(runtime->context, global,
-                             "__tilefinchDeviceWidth",
-                             JS_NewInt32(runtime->context, device_width));
-    (void) JS_SetPropertyStr(runtime->context, global,
-                             "__tilefinchDeviceHeight",
-                             JS_NewInt32(runtime->context, device_height));
-    (void) JS_SetPropertyStr(runtime->context, global,
-                             "__tilefinchViewportScale",
-                             JS_NewFloat64(runtime->context,
-                                           (double) device_width
-                                           / (double) css_width));
-    (void) JS_SetPropertyStr(runtime->context, global, "innerWidth",
-                             JS_NewInt32(runtime->context, css_width));
-    (void) JS_SetPropertyStr(runtime->context, global, "innerHeight",
-                             JS_NewInt32(runtime->context, css_height));
+    if (JS_IsException(global)) {
+        JS_FreeValue(runtime->context, JS_GetException(runtime->context));
+        return;
+    }
+    js_rt_set_viewport_property(runtime->context, global,
+                                "__tilefinchViewportWidth",
+                                JS_NewInt32(runtime->context, css_width));
+    js_rt_set_viewport_property(runtime->context, global,
+                                "__tilefinchViewportHeight",
+                                JS_NewInt32(runtime->context, css_height));
+    js_rt_set_viewport_property(runtime->context, global,
+                                "__tilefinchDeviceWidth",
+                                JS_NewInt32(runtime->context, device_width));
+    js_rt_set_viewport_property(runtime->context, global,
+                                "__tilefinchDeviceHeight",
+                                JS_NewInt32(runtime->context, device_height));
+    js_rt_set_viewport_property(runtime->context, global,
+                                "__tilefinchViewportScale",
+                                JS_NewFloat64(runtime->context,
+                                              (double) device_width
+                                              / (double) css_width));
+    js_rt_set_viewport_property(runtime->context, global, "innerWidth",
+                                JS_NewInt32(runtime->context, css_width));
+    js_rt_set_viewport_property(runtime->context, global, "innerHeight",
+                                JS_NewInt32(runtime->context, css_height));
     /* Keep the captured object, not an author replacement of Window's
        visualViewport. No author event is delivered until commit. */
     if (JS_IsObject(runtime->host_visual_viewport)) {
-        (void) JS_SetPropertyStr(runtime->context, runtime->host_visual_viewport,
-                                 "width", JS_NewInt32(runtime->context, css_width));
-        (void) JS_SetPropertyStr(runtime->context, runtime->host_visual_viewport,
-                                 "height", JS_NewInt32(runtime->context, css_height));
-        (void) JS_SetPropertyStr(runtime->context, runtime->host_visual_viewport,
-                                 "scale", JS_NewFloat64(runtime->context,
-                                     runtime->diagnostic_mobile_safari ? 1.0
-                                         : (double) device_width / (double) css_width));
+        js_rt_set_viewport_property(runtime->context,
+                                    runtime->host_visual_viewport,
+                                    "width",
+                                    JS_NewInt32(runtime->context, css_width));
+        js_rt_set_viewport_property(runtime->context,
+                                    runtime->host_visual_viewport,
+                                    "height",
+                                    JS_NewInt32(runtime->context, css_height));
+        js_rt_set_viewport_property(runtime->context,
+                                    runtime->host_visual_viewport,
+                                    "scale",
+                                    JS_NewFloat64(runtime->context,
+                                        runtime->diagnostic_mobile_safari ? 1.0
+                                            : (double) device_width / (double) css_width));
     }
     JS_FreeValue(runtime->context, global);
 }
@@ -1855,9 +1942,43 @@ static void runtime_queue_image_loads(ScriptRuntime *runtime, ImageResources *im
 void script_runtime_inherit_storage_scope(ScriptRuntime *child,
                                          const ScriptRuntime *parent)
 {
-    if (child != NULL && parent != NULL)
+    if (child != NULL && parent != NULL) {
         child->bridge.session_storage_scope = parent->bridge.session_storage_scope;
+        if (!js_rt_bridge_is_secure_context(&parent->bridge))
+            child->bridge.ancestors_untrustworthy = true;
+    }
 }
+
+void script_runtime_set_ancestors_untrustworthy(ScriptRuntime *runtime,
+                                                bool untrustworthy)
+{
+    if (runtime != NULL)
+        runtime->bridge.ancestors_untrustworthy = untrustworthy;
+}
+
+void script_runtime_set_network_document(ScriptRuntime *runtime,
+                                         bool network_document)
+{
+    if (runtime != NULL)
+        runtime->bridge.network_document = network_document;
+}
+
+#ifndef TILEFINCH_LIBRARY
+void script_runtime_allow_multiplayer(ScriptRuntime *runtime)
+{
+    if (runtime != NULL
+        && runtime->document_scope == SCRIPT_DOCUMENT_SCOPE_TOP_LEVEL)
+        runtime->bridge.allow_multiplayer = true;
+}
+#endif
+
+#ifdef TILEFINCH_LOCAL_PAYLOADS
+void script_runtime_allow_blob_audio(ScriptRuntime *runtime)
+{
+    if (runtime != NULL && runtime->document_scope == SCRIPT_DOCUMENT_SCOPE_TOP_LEVEL)
+        runtime->bridge.allow_blob_audio = true;
+}
+#endif
 
 void script_runtime_set_images(ScriptRuntime *runtime,
                                ImageResources *images)

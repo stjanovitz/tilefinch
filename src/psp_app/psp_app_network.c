@@ -1,6 +1,5 @@
 /* Live-network association, supervision, reporting, and shutdown for the PSP
- * browser. The whole file is inside TILEFINCH_PSP_LIVE_NETWORK: replay builds
- * compile it away and link an empty object.
+ * browser. The whole file is inside TILEFINCH_PSP_LIVE_NETWORK.
  */
 #include "psp_app_internal.h"
 #include "../psp_multiplayer.h"

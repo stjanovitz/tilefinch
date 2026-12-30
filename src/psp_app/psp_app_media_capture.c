@@ -565,6 +565,7 @@ static bool psp_mic_prompt(void *context,
     psp_mic_prompt_ui.page_fullscreen = false;
     PspUiMicrophonePromptView view = {
         .host = request->host != NULL ? request->host : "",
+        .from_frame = request->from_frame,
         .can_remember = request->can_remember
     };
     MediaCapturePromptModal modal;

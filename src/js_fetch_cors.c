@@ -1283,6 +1283,33 @@ TilefinchCredentialsMode credentials)
     }
     if (destination == TILEFINCH_DESTINATION_FETCH
         && mode == TILEFINCH_REQUEST_MODE_NO_CORS) {
+        /* Fetch §4.9: route cross-origin no-cors CORP evaluation through the
+           single security policy gate. */
+        bool has_structured = fetched->security.version
+            == FETCH_RESPONSE_SECURITY_METADATA_VERSION;
+        bool structured_invalid = has_structured
+            && (fetched->security.snapshot_truncated
+                || (fetched->security.corp_state
+                        != FETCH_SECURITY_FIELD_ABSENT
+                    && fetched->security.corp_state
+                           != FETCH_SECURITY_FIELD_VALID));
+        TilefinchSecurityCorpCheck corp_check = {
+            .initiator_url = bridge->document_url,
+            .response_url = response_url,
+            .initiator_opaque = bridge->opaque_origin,
+            .credentials = credentials,
+            .use_structured_corp = has_structured,
+            .structured_corp_invalid = structured_invalid,
+            .structured_corp = has_structured
+                    && fetched->security.corp_state
+                           == FETCH_SECURITY_FIELD_VALID
+                ? fetched->security.corp : TILEFINCH_CORP_UNSPECIFIED,
+            .response_headers = fetched->response_headers,
+            .response_headers_length = fetched->response_headers_length,
+            .response_headers_truncated =
+                fetched->response_security_headers_truncated
+        };
+        if (!tilefinch_security_gate_corp_allows(&corp_check)) return false;
         /* Fetch exposes this completion only through an opaque filtered
            response.  The native delivery path below removes status, URL,
            headers, and body before author JavaScript can observe it. */
@@ -1566,6 +1593,12 @@ static JSValue js_fetch_sync_with(JSContext *context, DomBridge *bridge,
     TilefinchCredentialsMode credentials;
     bool valid_policy = script_parse_request_policy(
         context, argc, argv, 5, 6, &request_mode, &credentials);
+    if (!valid_policy && JS_HasException(context)) {
+        script_fetch_strings_free(
+            context, method, reference, body, body_is_cstring,
+            content_type, extra_headers);
+        return JS_EXCEPTION;
+    }
     int32_t special_destination = 0;
     bool destination_valid = argc <= 7
         || JS_IsUndefined(argv[7])
@@ -1633,6 +1666,14 @@ static JSValue js_fetch_sync_with(JSContext *context, DomBridge *bridge,
     bool referrer_valid = script_request_policy_read_referrer(
         context, bridge, argc, argv, 9, 10, &policy,
         &author_referrer, &author_referrer_policy);
+    if (!referrer_valid && JS_HasException(context)) {
+        script_request_policy_free_referrer(
+            context, author_referrer, author_referrer_policy);
+        script_fetch_strings_free(
+            context, method, reference, body, body_is_cstring,
+            content_type, extra_headers);
+        return JS_EXCEPTION;
+    }
     if (!script_fetch_body_still_borrowed(
             context, argc, argv, body, body_is_cstring, body_length)) {
         script_request_policy_free_referrer(
@@ -1723,22 +1764,22 @@ static JSValue js_fetch_sync_with(JSContext *context, DomBridge *bridge,
         sizeof(visible_headers));
     JSValue response = JS_NewObject(context);
     if (!JS_IsException(response)) {
-        (void) js_rt_define_field(context, response, "status",
-                                JS_NewInt64(context, fetched->status_code));
-        (void) js_rt_define_field(context, response, "statusText",
-                                JS_NewString(context, fetched->status_text));
-        (void) js_rt_define_field(context, response, "url",
-                                JS_NewString(context,
-                                  fetched->effective_url[0] == '\0'
-                                  ? url : fetched->effective_url));
-        (void) js_rt_define_field(context, response, "contentType",
-                                JS_NewString(context, fetched->content_type));
-        (void) js_rt_define_field(context, response, "headers",
-                                JS_NewStringLen(
-                                    context, visible_headers,
-                                    visible_headers_length));
-        if (!js_rt_script_set_response_body(
-                context, response, fetched, false)) {
+        if (js_rt_define_field(context, response, "status",
+                               JS_NewInt64(context, fetched->status_code)) < 0
+            || js_rt_define_field(context, response, "statusText",
+                                  JS_NewString(context, fetched->status_text)) < 0
+            || js_rt_define_field(context, response, "url",
+                                  JS_NewString(context,
+                                    fetched->effective_url[0] == '\0'
+                                    ? url : fetched->effective_url)) < 0
+            || js_rt_define_field(context, response, "contentType",
+                                  JS_NewString(context, fetched->content_type)) < 0
+            || js_rt_define_field(context, response, "headers",
+                                  JS_NewStringLen(
+                                      context, visible_headers,
+                                      visible_headers_length)) < 0
+            || !js_rt_script_set_response_body(
+                    context, response, fetched, false)) {
             JS_FreeValue(context, response);
             response = JS_EXCEPTION;
         }
@@ -1779,12 +1820,13 @@ static JSValue js_fetch_async_setup(JSContext *context, DomBridge *bridge,
     size_t method_length = 0, reference_length = 0;
     const char *method = JS_ToCStringLen(
         context, &method_length, argv[0]);
-    const char *reference = JS_ToCStringLen(
-        context, &reference_length, argv[1]);
+    const char *reference = method != NULL
+        ? JS_ToCStringLen(context, &reference_length, argv[1]) : NULL;
     const char *body = NULL;
     size_t body_length = 0;
     bool body_is_cstring = false;
-    if (argc > 2 && !JS_IsUndefined(argv[2])) {
+    if (method != NULL && reference != NULL
+        && argc > 2 && !JS_IsUndefined(argv[2])) {
         if (JS_IsString(argv[2])) {
             body = JS_ToCStringLen(context, &body_length, argv[2]);
             body_is_cstring = true;
@@ -1793,29 +1835,42 @@ static JSValue js_fetch_async_setup(JSContext *context, DomBridge *bridge,
                                                     argv[2]);
         }
     }
+    bool body_ok = argc <= 2 || JS_IsUndefined(argv[2]) || body != NULL;
     size_t content_type_length = 0, extra_headers_length = 0;
-    const char *content_type = argc > 3 && !JS_IsUndefined(argv[3])
+    const char *content_type = method != NULL && reference != NULL && body_ok
+        && argc > 3 && !JS_IsUndefined(argv[3])
         ? JS_ToCStringLen(context, &content_type_length, argv[3]) : NULL;
-    const char *extra_headers = argc > 4 && !JS_IsUndefined(argv[4])
+    bool content_type_ok = argc <= 3 || JS_IsUndefined(argv[3])
+        || content_type != NULL;
+    const char *extra_headers = method != NULL && reference != NULL && body_ok
+        && content_type_ok && argc > 4 && !JS_IsUndefined(argv[4])
         ? JS_ToCStringLen(context, &extra_headers_length, argv[4]) : NULL;
-    bool legacy_timeout = argc == 6 && !JS_IsUndefined(argv[5])
+    bool extra_headers_ok = argc <= 4 || JS_IsUndefined(argv[4])
+        || extra_headers != NULL;
+    bool args_ok = method != NULL && reference != NULL && body_ok
+        && content_type_ok && extra_headers_ok;
+    bool legacy_timeout = args_ok && argc == 6 && !JS_IsUndefined(argv[5])
         && JS_IsNumber(argv[5]);
     TilefinchRequestMode request_mode = TILEFINCH_REQUEST_MODE_CORS;
     TilefinchCredentialsMode credentials = TILEFINCH_CREDENTIALS_SAME_ORIGIN;
-    bool valid_policy = legacy_timeout || script_parse_request_policy(
+    bool valid_policy = !args_ok || legacy_timeout || script_parse_request_policy(
         context, argc, argv, 5, 6, &request_mode, &credentials);
+    args_ok = args_ok && valid_policy;
     int timeout_index = legacy_timeout ? 5 : 7;
     int64_t requested_timeout_ms = 0;
-    bool valid_timeout = argc <= timeout_index
+    bool valid_timeout = !args_ok || argc <= timeout_index
         || JS_IsUndefined(argv[timeout_index])
         || JS_ToInt64(context, &requested_timeout_ms,
                       argv[timeout_index]) == 0;
-    int worker_destination_value = argc > 8 ? JS_ToBool(context, argv[8]) : 0;
+    args_ok = args_ok && valid_timeout;
+    int worker_destination_value = args_ok && argc > 8
+        ? JS_ToBool(context, argv[8]) : 0;
     bool worker_destination = worker_destination_value > 0;
+    args_ok = args_ok && worker_destination_value >= 0;
     FetchPageRedirectMode page_redirect_mode = FETCH_PAGE_REDIRECT_FOLLOW;
     bool redirect_mode_valid = true;
     bool redirect_conversion_failed = false;
-    if (argc > 11 && !JS_IsUndefined(argv[11])) {
+    if (args_ok && argc > 11 && !JS_IsUndefined(argv[11])) {
         size_t length = 0;
         const char *value = JS_ToCStringLen(context, &length, argv[11]);
         if (value == NULL) {
@@ -1832,25 +1887,30 @@ static JSValue js_fetch_async_setup(JSContext *context, DomBridge *bridge,
         }
         JS_FreeCString(context, value);
     }
+    args_ok = args_ok && redirect_mode_valid;
     size_t integrity_length = 0;
-    const char *integrity = argc > 12 && !JS_IsUndefined(argv[12])
+    const char *integrity = args_ok && argc > 12 && !JS_IsUndefined(argv[12])
         ? JS_ToCStringLen(context, &integrity_length, argv[12]) : NULL;
-    bool integrity_valid = argc <= 12 || JS_IsUndefined(argv[12])
+    bool integrity_valid = !args_ok || argc <= 12 || JS_IsUndefined(argv[12])
         || (integrity != NULL
             && strlen(integrity) == integrity_length
             && integrity_length <= TILEFINCH_INTEGRITY_METADATA_LIMIT);
+    args_ok = args_ok && integrity_valid;
     size_t accept_length = 3u;
-    const char *accept = argc > 13 && !JS_IsUndefined(argv[13])
+    bool accept_allocated = args_ok && argc > 13 && !JS_IsUndefined(argv[13]);
+    const char *accept = accept_allocated
         ? JS_ToCStringLen(context, &accept_length, argv[13]) : "*/*";
-    bool accept_valid = accept != NULL && strlen(accept) == accept_length
-        && accept_length <= JS_FETCH_MAXIMUM_ACCEPT_BYTES;
-    int prefer_text_value = argc > 15 && !JS_IsUndefined(argv[15])
+    bool accept_valid = !args_ok || (accept != NULL && strlen(accept) == accept_length
+        && accept_length <= JS_FETCH_MAXIMUM_ACCEPT_BYTES);
+    args_ok = args_ok && accept_valid;
+    int prefer_text_value = args_ok && argc > 15 && !JS_IsUndefined(argv[15])
         ? JS_ToBool(context, argv[15]) : 0;
     bool prefer_text_response = prefer_text_value > 0;
+    args_ok = args_ok && prefer_text_value >= 0;
     FetchCacheMode cache_mode = FETCH_CACHE_DEFAULT;
     bool cache_mode_valid = true;
     bool cache_mode_conversion_failed = false;
-    if (argc > 14 && !JS_IsUndefined(argv[14])) {
+    if (args_ok && argc > 14 && !JS_IsUndefined(argv[14])) {
         size_t length = 0;
         const char *value = JS_ToCStringLen(context, &length, argv[14]);
         if (value == NULL) {
@@ -1885,7 +1945,7 @@ static JSValue js_fetch_async_setup(JSContext *context, DomBridge *bridge,
             context, method, reference, body, body_is_cstring,
             content_type, extra_headers);
         if (integrity != NULL) JS_FreeCString(context, integrity);
-        if (argc > 13 && !JS_IsUndefined(argv[13]) && accept != NULL) {
+        if (accept_allocated && accept != NULL) {
             JS_FreeCString(context, accept);
         }
         if (!redirect_mode_valid && !redirect_conversion_failed) {
@@ -2019,7 +2079,7 @@ static JSValue js_fetch_async_setup(JSContext *context, DomBridge *bridge,
                 context, method, reference, body, body_is_cstring,
                 content_type, extra_headers);
             if (integrity != NULL) JS_FreeCString(context, integrity);
-            if (argc > 13 && !JS_IsUndefined(argv[13])) {
+            if (accept_allocated && accept != NULL) {
                 JS_FreeCString(context, accept);
             }
             return JS_ThrowTypeError(context, "CORS preflight failed");
@@ -2139,11 +2199,12 @@ static JSValue js_fetch_async_setup(JSContext *context, DomBridge *bridge,
         context, method, reference, body, body_is_cstring,
         content_type, extra_headers);
     if (integrity != NULL) JS_FreeCString(context, integrity);
-    if (argc > 13 && !JS_IsUndefined(argv[13])) {
+    if (accept_allocated && accept != NULL) {
         JS_FreeCString(context, accept);
     }
     if (id == 0) {
         budget_free(bridge->budget, integrity_copy);
+        if (JS_HasException(context)) return JS_EXCEPTION;
         /* -2: waiting for a preflight decision. The FIFO parks this
            request and starts the ones behind it (see
            __tilefinchCorsPreflightDecisions). */
@@ -2285,15 +2346,26 @@ static JSValue js_event_source_start(JSContext *context,
     size_t reference_length = 0, last_id_length = 0;
     const char *reference = JS_ToCStringLen(
         context, &reference_length, argv[0]);
-    bool with_credentials = argc > 1 && JS_ToBool(context, argv[1]) > 0;
-    const char *last_id = argc > 2 && !JS_IsUndefined(argv[2])
-        ? JS_ToCStringLen(context, &last_id_length, argv[2]) : NULL;
-    if (reference == NULL
-        || (last_id != NULL && (last_id_length > 1024
+    if (reference == NULL) return JS_EXCEPTION;
+    int with_credentials_value = argc > 1 ? JS_ToBool(context, argv[1]) : 0;
+    if (with_credentials_value < 0) {
+        JS_FreeCString(context, reference);
+        return JS_EXCEPTION;
+    }
+    bool with_credentials = with_credentials_value > 0;
+    const char *last_id = NULL;
+    if (argc > 2 && !JS_IsUndefined(argv[2])) {
+        last_id = JS_ToCStringLen(context, &last_id_length, argv[2]);
+        if (last_id == NULL) {
+            JS_FreeCString(context, reference);
+            return JS_EXCEPTION;
+        }
+    }
+    if (last_id != NULL && (last_id_length > 1024
             || memchr(last_id, '\r', last_id_length) != NULL
-            || memchr(last_id, '\n', last_id_length) != NULL))) {
-        if (reference != NULL) JS_FreeCString(context, reference);
-        if (last_id != NULL) JS_FreeCString(context, last_id);
+            || memchr(last_id, '\n', last_id_length) != NULL)) {
+        JS_FreeCString(context, reference);
+        JS_FreeCString(context, last_id);
         return JS_ThrowTypeError(context, "Invalid EventSource request");
     }
     char url[TILEFINCH_URL_SERIALIZED_LIMIT],
@@ -2355,6 +2427,7 @@ static JSValue js_event_source_start(JSContext *context,
     if (valid) {
         memset(source, 0, sizeof(*source));
         source->active = true;
+        bridge->event_source_count++;
         source->bridge = bridge;
         source->credentials = credentials;
         source->pending = pending;
@@ -2372,7 +2445,6 @@ static JSValue js_event_source_start(JSContext *context,
                 ? 30000 : (long) bridge->fetch_timeout_ms,
             &source->stream);
         valid = source->id != 0;
-        if (valid) bridge->event_source_count++;
     }
     if (!valid) {
         if (source != NULL && source->active) {
@@ -2401,8 +2473,9 @@ static JSValue js_event_source_close(JSContext *context,
     (void) this_value;
     DomBridge *bridge = JS_GetContextOpaque(context);
     int64_t id = 0;
-    if (bridge == NULL || argc < 1
-        || JS_ToInt64(context, &id, argv[0]) < 0) {
+    if (bridge == NULL || argc < 1)
+        return JS_ThrowTypeError(context, "EventSource close requires id");
+    if (JS_ToInt64(context, &id, argv[0]) < 0) {
         return JS_EXCEPTION;
     }
     for (size_t i = 0; i < SCRIPT_EVENT_SOURCE_LIMIT; i++) {
@@ -2547,16 +2620,19 @@ bool js_rt_event_sources_deliver(ScriptRuntime *runtime,
             JS_NewString(runtime->context, success ? "" : error),
             JS_NewString(runtime->context, source->response_origin)
         };
-        bool delivered = js_rt_network_call_global(
-            runtime, "__tilefinchDeliverEventSource", 4, arguments);
-        for (size_t value = 0; value < 4; value++) {
-            JS_FreeValue(runtime->context, arguments[value]);
-        }
+        /* Release slot and fetched buffer BEFORE invoking author JS so an
+           onerror/close handler that opens a replacement EventSource in this
+           slot is not clobbered when js_rt_network_call_global returns. */
         fetch_result_free(fetched);
         script_event_source_clear(bridge, source, false);
         if (bridge->result != NULL) {
             bridge->result->async_network_completed++;
             if (!success) bridge->result->network_failures++;
+        }
+        bool delivered = js_rt_network_call_global(
+            runtime, "__tilefinchDeliverEventSource", 4, arguments);
+        for (size_t value = 0; value < 4; value++) {
+            JS_FreeValue(runtime->context, arguments[value]);
         }
         if (!delivered) return false;
         if (author_tasks != NULL) (*author_tasks)++;
@@ -2575,8 +2651,15 @@ static JSValue js_websocket_start(JSContext *context,
         return JS_ThrowTypeError(context, "WebSocket requires a URL");
     size_t url_length = 0, protocols_length = 0;
     const char *url = JS_ToCStringLen(context, &url_length, argv[0]);
-    const char *protocols = argc > 1 && !JS_IsUndefined(argv[1])
-        ? JS_ToCStringLen(context, &protocols_length, argv[1]) : NULL;
+    if (url == NULL) return JS_EXCEPTION;
+    const char *protocols = NULL;
+    if (argc > 1 && !JS_IsUndefined(argv[1])) {
+        protocols = JS_ToCStringLen(context, &protocols_length, argv[1]);
+        if (protocols == NULL) {
+            JS_FreeCString(context, url);
+            return JS_EXCEPTION;
+        }
+    }
     bool valid = url != NULL && strlen(url) == url_length
         && url_length < TILEFINCH_URL_SERIALIZED_LIMIT
         && bridge->websocket_count < SCRIPT_WEBSOCKET_LIMIT
@@ -2671,12 +2754,13 @@ static JSValue js_websocket_send(JSContext *context,
     size_t length = 0;
     uint8_t *bytes = NULL;
     bool binary = false;
-    if (bridge == NULL || argc < 3
-        || JS_ToInt64(context, &id, argv[0]) < 0)
-        return JS_EXCEPTION;
+    if (bridge == NULL || argc < 3)
+        return JS_ThrowTypeError(context, "WebSocket send requires id, data and binary flag");
+    if (JS_ToInt64(context, &id, argv[0]) < 0) return JS_EXCEPTION;
     bytes = JS_GetArrayBuffer(context, &length, argv[1]);
+    if (bytes == NULL) return JS_EXCEPTION;
     int binary_value = JS_ToBool(context, argv[2]);
-    if (bytes == NULL || binary_value < 0) return JS_EXCEPTION;
+    if (binary_value < 0) return JS_EXCEPTION;
     binary = binary_value > 0;
     ScriptWebSocket *socket = script_websocket_find(
         bridge, (uint64_t) id);
@@ -2694,8 +2778,9 @@ static JSValue js_websocket_close(JSContext *context,
     int64_t id = 0;
     int32_t code = 1000;
     size_t reason_length = 0;
-    if (bridge == NULL || argc < 1
-        || JS_ToInt64(context, &id, argv[0]) < 0
+    if (bridge == NULL || argc < 1)
+        return JS_ThrowTypeError(context, "WebSocket close requires id");
+    if (JS_ToInt64(context, &id, argv[0]) < 0
         || (argc > 1 && JS_ToInt32(context, &code, argv[1]) < 0))
         return JS_EXCEPTION;
     const char *reason = argc > 2
@@ -2763,18 +2848,62 @@ bool js_rt_websocket_deliver_event(
         payload = JS_NewInt64(runtime->context, (int64_t) event->sent_bytes);
     }
     if (JS_IsException(payload)) {
-        (void) fetch_background_websocket_cancel(socket->id);
+        js_rt_record_exception(runtime->context, &runtime->result);
+        uint64_t id = socket->id;
+        (void) fetch_background_websocket_cancel(id);
         *socket = (ScriptWebSocket) {0};
         if (bridge->websocket_count != 0) bridge->websocket_count--;
+        if (bridge->result != NULL) {
+            bridge->result->async_network_completed++;
+            bridge->result->network_failures++;
+        }
+        /* A cancelled transport reports nothing more: tell the page here.
+           If string allocation also OOMs, pass integer 0 as a zero-allocation
+           close sentinel so JS still transitions the socket to CLOSED. */
+        JSValue close_kind = JS_NewString(runtime->context, "close");
+        if (JS_IsException(close_kind)) {
+            JS_FreeValue(runtime->context, JS_GetException(runtime->context));
+            close_kind = JS_NewInt32(runtime->context, 0);
+        }
+        JSValue empty_reason = JS_NewString(runtime->context, "");
+        if (JS_IsException(empty_reason)) {
+            JS_FreeValue(runtime->context, JS_GetException(runtime->context));
+            empty_reason = JS_UNDEFINED;
+        }
+        JSValue closed[6] = {
+            JS_NewInt64(runtime->context, (int64_t) id),
+            close_kind, JS_UNDEFINED, empty_reason,
+            JS_NewInt32(runtime->context, 1006), JS_FALSE
+        };
+        (void) js_rt_network_call_global(
+            runtime, "__tilefinchDeliverWebSocket", 6, closed);
+        for (size_t value = 0; value < 6; value++)
+            JS_FreeValue(runtime->context, closed[value]);
+        if (bridge->websocket_count == 0) {
+            budget_free(bridge->budget, bridge->websocket_event_scratch);
+            bridge->websocket_event_scratch = NULL;
+        }
         return false;
+    }
+    JSValue kind_value = JS_NewString(runtime->context, kind);
+    if (JS_IsException(kind_value)) {
+        JS_FreeValue(runtime->context, JS_GetException(runtime->context));
+        if (event->kind == FETCH_WEBSOCKET_EVENT_CLOSE)
+            kind_value = JS_NewInt32(runtime->context, 0);
+        else kind_value = JS_UNDEFINED;
+    }
+    JSValue detail_value = event->kind == FETCH_WEBSOCKET_EVENT_OPEN
+        ? JS_NewString(runtime->context, event->protocol)
+        : JS_NewStringLen(runtime->context, event->reason, event->reason_length);
+    if (JS_IsException(detail_value)) {
+        JS_FreeValue(runtime->context, JS_GetException(runtime->context));
+        detail_value = JS_UNDEFINED;
     }
     JSValue arguments[6] = {
         JS_NewInt64(runtime->context, (int64_t) socket->id),
-        JS_NewString(runtime->context, kind),
+        kind_value,
         payload,
-        event->kind == FETCH_WEBSOCKET_EVENT_OPEN
-            ? JS_NewString(runtime->context, event->protocol)
-            : JS_NewStringLen(runtime->context, event->reason, event->reason_length),
+        detail_value,
         JS_NewInt32(runtime->context, (int32_t) event->close_code),
         JS_NewBool(runtime->context, event->was_clean)
     };
@@ -2828,10 +2957,10 @@ bool js_rt_websockets_deliver(ScriptRuntime *runtime,
 #ifndef TILEFINCH_LIBRARY
 static bool multiplayer_document_allowed(const DomBridge *bridge)
 {
-    static const char prefix[] = "https://tilefinch.local/offline/app?";
     return bridge != NULL && bridge->document != NULL
-        && bridge->document_url != NULL
-        && strncmp(bridge->document_url, prefix, sizeof(prefix) - 1u) == 0;
+        && bridge->allow_multiplayer
+        && (bridge->host == NULL
+            || bridge->host->document_scope == SCRIPT_DOCUMENT_SCOPE_TOP_LEVEL);
 }
 
 static JSValue js_multiplayer_start(JSContext *context,
@@ -2845,17 +2974,27 @@ static JSValue js_multiplayer_start(JSContext *context,
     size_t mode_length = 0, game_length = 0, peer_length = 0;
     size_t code_length = 0;
     const char *mode = JS_ToCStringLen(context, &mode_length, argv[0]);
+    if (mode == NULL) return JS_EXCEPTION;
     const char *game = JS_ToCStringLen(context, &game_length, argv[1]);
-    const char *peer = JS_ToCStringLen(context, &peer_length, argv[2]);
-    const char *code = argc > 3 && !JS_IsUndefined(argv[3])
-        ? JS_ToCStringLen(context, &code_length, argv[3]) : NULL;
-    if (mode == NULL || game == NULL || peer == NULL
-        || (argc > 3 && !JS_IsUndefined(argv[3]) && code == NULL)) {
-        if (mode != NULL) JS_FreeCString(context, mode);
-        if (game != NULL) JS_FreeCString(context, game);
-        if (peer != NULL) JS_FreeCString(context, peer);
-        if (code != NULL) JS_FreeCString(context, code);
+    if (game == NULL) {
+        JS_FreeCString(context, mode);
         return JS_EXCEPTION;
+    }
+    const char *peer = JS_ToCStringLen(context, &peer_length, argv[2]);
+    if (peer == NULL) {
+        JS_FreeCString(context, game);
+        JS_FreeCString(context, mode);
+        return JS_EXCEPTION;
+    }
+    const char *code = NULL;
+    if (argc > 3 && !JS_IsUndefined(argv[3])) {
+        code = JS_ToCStringLen(context, &code_length, argv[3]);
+        if (code == NULL) {
+            JS_FreeCString(context, peer);
+            JS_FreeCString(context, game);
+            JS_FreeCString(context, mode);
+            return JS_EXCEPTION;
+        }
     }
     TilefinchMultiplayerMode parsed_mode = 0;
     if (mode_length == 4u && memcmp(mode, "host", 4u) == 0)
@@ -2921,11 +3060,13 @@ static JSValue js_multiplayer_send(JSContext *context,
     DomBridge *bridge = JS_GetContextOpaque(context);
     int64_t id = 0;
     size_t length = 0;
-    if (bridge == NULL || argc < 3
-        || JS_ToInt64(context, &id, argv[0]) < 0) return JS_EXCEPTION;
+    if (bridge == NULL || argc < 3)
+        return JS_ThrowTypeError(context, "multiplayer send requires id, data and binary flag");
+    if (JS_ToInt64(context, &id, argv[0]) < 0) return JS_EXCEPTION;
     uint8_t *bytes = JS_GetArrayBuffer(context, &length, argv[1]);
+    if (bytes == NULL) return JS_EXCEPTION;
     int binary = JS_ToBool(context, argv[2]);
-    if (bytes == NULL || binary < 0) return JS_EXCEPTION;
+    if (binary < 0) return JS_EXCEPTION;
     return bridge->multiplayer.active
         && bridge->multiplayer.id == (uint64_t) id
         && tilefinch_multiplayer_send(
@@ -2941,8 +3082,9 @@ static JSValue js_multiplayer_accept(JSContext *context,
     DomBridge *bridge = JS_GetContextOpaque(context);
     int64_t id = 0;
     uint32_t peer = 0;
-    if (bridge == NULL || argc < 3
-        || JS_ToInt64(context, &id, argv[0]) < 0
+    if (bridge == NULL || argc < 3)
+        return JS_ThrowTypeError(context, "multiplayer accept requires id, peer and accepted flag");
+    if (JS_ToInt64(context, &id, argv[0]) < 0
         || JS_ToUint32(context, &peer, argv[1]) < 0) return JS_EXCEPTION;
     int accepted = JS_ToBool(context, argv[2]);
     if (accepted < 0) return JS_EXCEPTION;
@@ -2961,8 +3103,9 @@ static JSValue js_multiplayer_add_remote_code(
     DomBridge *bridge = JS_GetContextOpaque(context);
     int64_t id = 0;
     size_t length = 0;
-    if (bridge == NULL || argc < 2
-        || JS_ToInt64(context, &id, argv[0]) < 0) return JS_EXCEPTION;
+    if (bridge == NULL || argc < 2)
+        return JS_ThrowTypeError(context, "multiplayer addRemoteCode requires id and code");
+    if (JS_ToInt64(context, &id, argv[0]) < 0) return JS_EXCEPTION;
     const char *code = JS_ToCStringLen(context, &length, argv[1]);
     if (code == NULL) return JS_EXCEPTION;
     bool added = bridge->multiplayer.active
@@ -2983,8 +3126,9 @@ static JSValue js_multiplayer_close(JSContext *context,
     int64_t id = 0;
     int32_t code = 1000;
     size_t length = 0;
-    if (bridge == NULL || argc < 1
-        || JS_ToInt64(context, &id, argv[0]) < 0
+    if (bridge == NULL || argc < 1)
+        return JS_ThrowTypeError(context, "multiplayer close requires id");
+    if (JS_ToInt64(context, &id, argv[0]) < 0
         || (argc > 1 && JS_ToInt32(context, &code, argv[1]) < 0))
         return JS_EXCEPTION;
     const char *reason = argc > 2
@@ -3049,7 +3193,10 @@ bool js_rt_multiplayer_deliver(ScriptRuntime *runtime,
     } else if (event.kind == TILEFINCH_MULTIPLAYER_EVENT_DRAIN) {
         payload = JS_NewInt64(runtime->context, (int64_t) event.sent_bytes);
     }
-    if (JS_IsException(payload)) return false;
+    if (JS_IsException(payload)) {
+        js_rt_record_exception(runtime->context, &runtime->result);
+        return false;
+    }
     JSValue arguments[9] = {
         JS_NewInt64(runtime->context, (int64_t) bridge->multiplayer.id),
         JS_NewString(runtime->context, kind), payload,
@@ -3104,13 +3251,14 @@ static JSValue js_fetch_cancel(JSContext *context, JSValueConst this_value,
 {
     (void) this_value;
     DomBridge *bridge = JS_GetContextOpaque(context);
+    if (bridge == NULL || argc < 1)
+        return JS_ThrowTypeError(context, "fetch cancel requires request id");
     int64_t request_id = 0;
-    const char *reason = argc > 1 && !JS_IsUndefined(argv[1])
-                         ? JS_ToCString(context, argv[1]) : NULL;
-    if (bridge == NULL || argc < 1
-        || JS_ToInt64(context, &request_id, argv[0]) < 0) {
-        if (reason != NULL) JS_FreeCString(context, reason);
-        return JS_EXCEPTION;
+    if (JS_ToInt64(context, &request_id, argv[0]) < 0) return JS_EXCEPTION;
+    const char *reason = NULL;
+    if (argc > 1 && !JS_IsUndefined(argv[1])) {
+        reason = JS_ToCString(context, argv[1]);
+        if (reason == NULL) return JS_EXCEPTION;
     }
     size_t tracked_index = bridge->async_fetch_count;
     for (size_t i = 0; request_id > 0
@@ -3156,9 +3304,10 @@ static JSValue js_fetch_pull(JSContext *context, JSValueConst this_value,
 {
     (void) this_value;
     DomBridge *bridge = JS_GetContextOpaque(context);
+    if (bridge == NULL || argc < 1)
+        return JS_ThrowTypeError(context, "fetch pull requires request id");
     int64_t id = 0;
-    if (bridge == NULL || argc < 1 || JS_ToInt64(context, &id, argv[0]) < 0)
-        return JS_EXCEPTION;
+    if (JS_ToInt64(context, &id, argv[0]) < 0) return JS_EXCEPTION;
     for (size_t i = 0; i < bridge->async_fetch_count; i++)
         if (bridge->async_fetches[i].id == (uint64_t) id)
             bridge->async_fetches[i].body_wanted = true;

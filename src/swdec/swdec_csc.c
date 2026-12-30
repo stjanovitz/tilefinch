@@ -44,6 +44,8 @@ static void csc_pair_c(const SwdecCscPlanes *p, int j, int x0)
 
 void swdec_csc_rows_c(const SwdecCscPlanes *p, int row0, int row1)
 {
+    if (p == NULL || p->width <= 0 || (p->width & 1) != 0
+        || p->dst_stride < p->width) return;
     for (int j = row0; j + 1 < row1; j += 2)
         csc_pair_c(p, j, 0);
 }

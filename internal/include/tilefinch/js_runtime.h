@@ -55,6 +55,10 @@ typedef struct {
        SCRIPT_DOM_HANDLE_SLOT_CAPACITY; larger values (at most
        SCRIPT_DOM_HANDLE_SLOT_CAPACITY_MAX) let the table grow on demand. */
     size_t dom_handle_slot_capacity;
+#ifdef TILEFINCH_HOST_VIEWS
+    /* A host without a media consumer cannot settle asynchronous play. */
+    bool media_disabled;
+#endif
 } ScriptExecutionPolicy;
 
 typedef enum {
@@ -1026,6 +1030,10 @@ typedef struct {
     /* This record is exactly one empty focus-marker insertion or removal,
        not a value change or a series of coalesced writes. */
     bool focus_edge : 1;
+    /* A tree or text write coalesced here took, brought or filled a form
+       control: :checked, :invalid and the like may answer differently for
+       elements outside it. Kept once the node itself is gone. */
+    bool touches_controls : 1;
 } ScriptMutationRecord;
 
 typedef struct {
@@ -2134,7 +2142,6 @@ typedef void (*ScriptSourceReleaseFn)(void *opaque);
 void script_runtime_offer_source_release(ScriptRuntime *runtime,
                                          ScriptSourceReleaseFn release,
                                          void *opaque);
-bool script_runtime_source_released(const ScriptRuntime *runtime);
 bool script_runtime_withdraw_source_release(ScriptRuntime *runtime);
 
 /* A safe point between tasks: queued stores give their compiles' function
@@ -2344,9 +2351,6 @@ size_t script_runtime_boot_window_checks(const ScriptRuntime *runtime);
    deferred without bytecode, and compiled since on their first call. */
 void script_runtime_lazy_function_counts(const ScriptRuntime *runtime,
                                          size_t *deferred, size_t *compiled);
-/* Result of the most recently completed top-level evaluation slice. This is
-   an O(1), allocation-free telemetry read used by admission tuning. */
-bool script_runtime_last_slice_interrupted(const ScriptRuntime *runtime);
 /* Whether the last script evaluation to return (an inline script, an
    external classic or module script, a lazy webpack registration) failed
    at the script's own exception: a throw, or a SyntaxError, that the window
@@ -2390,7 +2394,7 @@ typedef enum {
    history will have once it commits, and the state of a revisited entry. */
 void script_runtime_seed_history(ScriptRuntime *runtime, ScriptVisitKind visit,
                                  unsigned length, uint32_t position,
-                                 const char *state);
+                                 const char *state, const char *from, bool replace);
 /* The encoded state of the entry at `position`, owned by the runtime's
    Budget; *state is NULL for none. False when the realm has nothing newer
    than what it was given. */
@@ -2442,8 +2446,7 @@ bool script_runtime_inline_data_candidate(
    Ambiguous syntax returns FALLBACK without author-visible effects; APPLIED
    and FAILED are terminal. */
 ScriptInlineDataEvaluation script_runtime_evaluate_inline_data(
-    ScriptRuntime *runtime, lxb_dom_node_t *script_node,
-    size_t *source_bytes);
+    ScriptRuntime *runtime, lxb_dom_node_t *script_node);
 /* Refreshes Window named properties from the currently parsed DOM without
    retaining wrappers for unrelated descendants. Parser-driven loaders call
    this immediately before each author script so earlier markup is visible. */
@@ -2836,6 +2839,7 @@ void script_runtime_defer_page_fullscreen_exit(ScriptRuntime *runtime);
    must be shown: always the first time in a document, and on later entries
    unless the claim asked for {notice: "once"}. Consumes that request. */
 bool script_runtime_take_page_controls_notice(ScriptRuntime *runtime);
+bool script_runtime_page_controls_requested(const ScriptRuntime *runtime);
 void script_runtime_suspend_game_audio(ScriptRuntime *runtime);
 bool script_runtime_dispatch(ScriptRuntime *runtime, const char *selector,
                              const char *event_type, ScriptResult *result);
@@ -2871,6 +2875,10 @@ void script_runtime_set_dialog_parent(ScriptRuntime *child,
                                       ScriptRuntime *parent);
 void script_runtime_inherit_storage_scope(ScriptRuntime *child,
                                          const ScriptRuntime *parent);
+void script_runtime_set_ancestors_untrustworthy(ScriptRuntime *runtime,
+                                                bool untrustworthy);
+void script_runtime_set_network_document(ScriptRuntime *runtime,
+                                         bool network_document);
 /* True for a top-level document realm, or a frame realm whose parent chain
    reaches one. */
 bool script_runtime_dialogs_allowed(ScriptRuntime *runtime);
@@ -3251,7 +3259,15 @@ size_t script_runtime_cancel_network(
    admits requests again. Run before script_runtime_cancel_network, which
    would otherwise settle those requests as failures. */
 size_t script_runtime_requeue_dynamic_scripts(ScriptRuntime *runtime);
+#ifndef TILEFINCH_LIBRARY
+/* A top-level installed offline app launched from the local library may open
+   the bounded direct multiplayer channel during a trusted user activation. */
+void script_runtime_allow_multiplayer(ScriptRuntime *runtime);
+#endif
 #ifdef TILEFINCH_LOCAL_PAYLOADS
+/* Host-supplied HTML may play its own in-memory sounds, including repeats
+   from an ended handler. This does not grant network media activation. */
+void script_runtime_allow_blob_audio(ScriptRuntime *runtime);
 /* One outstanding local offer per kind. Ownership passes to the view;
    free with the originating page's Budget, including on stale answers. */
 typedef struct {

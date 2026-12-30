@@ -133,6 +133,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.answer(200, 'application/octet-stream', media_playlist(port))
         elif path == '/segment/0':
             self.answer(200, 'application/octet-stream', clip)
+        elif path == '/loop':
+            self.answer(200, 'text/html', (
+                '<!doctype html><button id=start>Play</button>'
+                '<video loop src="/media/chanmovie"></video>'
+                '<script>document.querySelector("button").onclick=()=>'
+                'document.querySelector("video").play()</script>').encode())
         elif path == '/media/chanmovie':
             self.answer_ranged('video/mp4', clip)
         elif path == '/live/chanm3u8/index.m3u8':
@@ -154,7 +160,8 @@ def run_lab(work, url, commands, javascript=False, succeeds=True):
     else:
         arguments.append('--no-javascript')
     result = subprocess.run(arguments, env=dict(os.environ,
-                                                SDL_AUDIODRIVER='dummy'),
+                                                SDL_AUDIODRIVER='dummy',
+                                                TILEFINCH_TEST_MEDIA_PORT=str(server.server_port)),
                             capture_output=True, text=True, timeout=60)
     output = result.stdout + result.stderr
     # A failed open fails its command; ownership must still unwind.
@@ -169,6 +176,14 @@ base = 'http://127.0.0.1:%d' % server.server_port
 try:
     with tempfile.TemporaryDirectory(prefix='tilefinch-media-routing-') as d:
         work = Path(d)
+        # Advance past the end of the two-second file. It must be decoding
+        # from the start again, not just reporting an unpaused DOM element.
+        output = run_lab(work, base + '/loop',
+                         'focus-id start\ncross\npump 50 50\nmedia-status\nquit\n',
+                         javascript=True)
+        playing = re.search(r'media status=playing .*? time-us=(\d+) ', output)
+        assert playing and 0 < int(playing.group(1)) < 1500000, output
+
         def hop(name, commands='pump 120 30\nstatus\nquit\n'):
             return run_lab(work, base + '/watch/' + name,
                            'play-page-media\n' + commands, javascript=True)

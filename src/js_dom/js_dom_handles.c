@@ -440,9 +440,9 @@ JSValue js_dom_register_shadow_root(JSContext *context,
     DomBridge *bridge = JS_GetContextOpaque(context);
     int64_t handle = 0;
     size_t slot = 0;
-    if (bridge == NULL || argc < 1
-        || JS_ToInt64(context, &handle, argv[0]) < 0
-        || !js_rt_bridge_node_slot_for_handle(bridge, handle, &slot)
+    if (bridge == NULL || argc < 1) return JS_FALSE;
+    if (JS_ToInt64(context, &handle, argv[0]) < 0) return JS_EXCEPTION;
+    if (!js_rt_bridge_node_slot_for_handle(bridge, handle, &slot)
         || bridge->nodes[slot]->type != LXB_DOM_NODE_TYPE_ELEMENT) {
         return JS_FALSE;
     }
@@ -881,9 +881,9 @@ JSValue js_dom_node_wrapper(JSContext *context, JSValueConst this_value,
         }
         return JS_NewUint32(context, live);
     }
-    if (bridge == NULL || bridge->wrapper_refs == NULL
-        || JS_ToInt64(context, &handle, argv[0]) < 0
-        || !js_rt_bridge_node_slot_for_handle(bridge, handle, &slot))
+    if (bridge == NULL || bridge->wrapper_refs == NULL) return JS_NULL;
+    if (JS_ToInt64(context, &handle, argv[0]) < 0) return JS_EXCEPTION;
+    if (!js_rt_bridge_node_slot_for_handle(bridge, handle, &slot))
         return JS_NULL;
     if (argc > 1 && JS_ToBool(context, argv[1]))
         return JS_NewUint32(context, bridge->node_wrapper_leases[slot]);
@@ -903,9 +903,10 @@ JSValue js_dom_keep_node_handle(JSContext *context, JSValueConst this_value,
     (void) this_value;
     DomBridge *bridge = JS_GetContextOpaque(context);
     int64_t handle = 0;
-    if (bridge != NULL && argc > 0
-        && JS_ToInt64(context, &handle, argv[0]) == 0)
+    if (bridge != NULL && argc > 0) {
+        if (JS_ToInt64(context, &handle, argv[0]) < 0) return JS_EXCEPTION;
         js_rt_bridge_keep_node_handle(bridge, handle);
+    }
     return JS_UNDEFINED;
 }
 
@@ -967,8 +968,9 @@ JSValue js_dom_retain_node_wrapper(JSContext *context,
     DomBridge *bridge = JS_GetContextOpaque(context);
     int64_t handle = 0;
     size_t slot = 0;
-    if (argc < 1 || JS_ToInt64(context, &handle, argv[0]) < 0
-        || !js_rt_bridge_node_slot_for_handle(bridge, handle, &slot)) {
+    if (argc < 1) return JS_NewInt32(context, 0);
+    if (JS_ToInt64(context, &handle, argv[0]) < 0) return JS_EXCEPTION;
+    if (!js_rt_bridge_node_slot_for_handle(bridge, handle, &slot)) {
         return JS_NewInt32(context, 0);
     }
     return bridge_retain_wrapper(context, bridge, slot,
@@ -1037,9 +1039,9 @@ JSValue js_dom_cache_fast_proto(JSContext *context, JSValueConst this_value,
     (void) this_value;
     DomBridge *bridge = JS_GetContextOpaque(context);
     int32_t index = -1;
-    if (bridge == NULL || argc < 2
-        || JS_ToInt32(context, &index, argv[0]) < 0
-        || index < 0 || (uint32_t) index >= DOM_FAST_PROTO_COUNT
+    if (bridge == NULL || argc < 2) return JS_UNDEFINED;
+    if (JS_ToInt32(context, &index, argv[0]) < 0) return JS_EXCEPTION;
+    if (index < 0 || (uint32_t) index >= DOM_FAST_PROTO_COUNT
         || !JS_IsObject(argv[1]))
         return JS_UNDEFINED;
     uint32_t bit = UINT32_C(1) << (uint32_t) index;
@@ -1133,8 +1135,9 @@ JSValue js_dom_wrap_fast(JSContext *context, JSValueConst this_value,
     DomBridge *bridge = JS_GetContextOpaque(context);
     int64_t handle = 0;
     size_t slot = 0;
-    if (bridge == NULL || argc < 2
-        || JS_ToInt64(context, &handle, argv[0]) < 0 || handle <= 0
+    if (bridge == NULL || argc < 2) return JS_UNDEFINED;
+    if (JS_ToInt64(context, &handle, argv[0]) < 0) return JS_EXCEPTION;
+    if (handle <= 0
         || !js_rt_bridge_node_slot_for_handle(bridge, handle, &slot))
         return JS_UNDEFINED;
     int proto_index = bridge_fast_proto_index(bridge->nodes[slot]);
@@ -1159,7 +1162,9 @@ JSValue js_dom_make_wrapper(JSContext *context, JSValueConst this_value,
     (void) this_value;
     DomBridge *bridge = JS_GetContextOpaque(context);
     int64_t handle = 0;
-    if (argc < 6 || JS_ToInt64(context, &handle, argv[1]) < 0)
+    if (argc < 6)
+        return JS_ThrowTypeError(context, "makeWrapper requires 6 arguments");
+    if (JS_ToInt64(context, &handle, argv[1]) < 0)
         return JS_EXCEPTION;
     if (bridge != NULL && bridge->wrapper_plain_key_count >= 3) {
         return bridge_build_plain_wrapper(

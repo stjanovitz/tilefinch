@@ -84,7 +84,7 @@ suites. `quickjs-oom` stands for `tilefinch-quickjs-oom-tests`, whose
 | `shared-source-spans` | Nested functions share one refcounted immutable source backing; bytecode stores offsets into the enclosing function's source. | `quickjs-oom` |
 | `bound-function-refusal` | Marking and finalizing a bound function tolerate its not-yet-allocated arguments. | `quickjs-oom --bind-refusal-only` |
 | `context-refusal` | A context reaches the runtime lists only after its tables exist; a refused global variable table returns cleanly. | `quickjs-oom --context-refusal-only` |
-| `regexp-refusal` | The regexp compiler stops at a refused bytecode growth instead of patching a jump past the buffer. | `quickjs-oom` |
+| `regexp-refusal` | The regexp compiler reports allocation failures before patching jumps or returning bytecode with missing capture names. | `quickjs-oom`, `quickjs-oom --regexp-names-only` |
 | `parse-oom-reporting` | A parse whose bytecode buffer lost an allocation, or that has thrown out-of-memory, reports "out of memory" rather than a SyntaxError. | `quickjs-oom` |
 | `compile-refusal` | Function creation, label resolution, scopes, constant pools and the atom table stop cleanly at the first refused allocation. | `quickjs-oom` |
 | `near-limit-gc-rearm` | Automatic GC re-arms at half the remaining headroom near a finite limit; large `toString()` snapshots check it before copying. | `quickjs-oom` |

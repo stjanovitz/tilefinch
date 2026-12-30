@@ -371,21 +371,24 @@ bool stylesheet_add_keyframes(Stylesheet *sheet, const char *name,
     sheet->has_motion_keyframes = true;
     /* A frame may name both ends; a third copy is the visible one. */
     if (body_length > UINT16_MAX) return true;
-    char *text = budget_malloc(sheet->budget, body_length * 3u + 8u);
+    char *text = budget_alloc_mul_add(sheet->budget, body_length, 3u, 8u);
     if (text == NULL) return false;
     size_t used = 1;
     size_t from = used;
     used += keyframes_collect(body, body_length, 0.0, text + used);
     unsigned hidden = keyframes_hidden(text + from, used - from) ? 1u : 0u;
+    style_sparse_note_inline(sheet, text + from, used - from);
     text[used++] = '\x01';
     size_t to = used;
     used += keyframes_collect(body, body_length, 1.0, text + used);
     if (keyframes_hidden(text + to, used - to)) hidden |= 2u;
+    style_sparse_note_inline(sheet, text + to, used - to);
     text[used++] = '\x01';
+    size_t seen = used;
     if (hidden != 0)
         used += keyframes_collect(body, body_length, -1.0, text + used);
+    style_sparse_note_inline(sheet, text + seen, used - seen);
     text[0] = (char) ('0' + hidden);
-    style_sparse_note_inline(sheet, text + 1, used - 1);
     bool kept = stylesheet_add_motion_rule(
         sheet, parts.name, parts.name_length, STYLE_KEYFRAMES, text, used, 0,
         order <= (UINT_MAX >> 8) ? order << 8 : UINT_MAX, false, PSEUDO_NONE);

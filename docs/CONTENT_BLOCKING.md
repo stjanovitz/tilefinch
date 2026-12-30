@@ -16,11 +16,12 @@ domain), and at most 16 Show exceptions are kept.
 ## Modes
 
 - **Off** performs no request matching and disables cosmetic hiding.
-- **Basic** matches 52 host suffixes, only for third-party subresources:
-  37 advertising, auction and ad-verification hosts and 15 hosts of tag
-  managers and A/B testing clients. **Menu → Settings → Privacy & security →
-  Paywall scripts → Block** adds 5 paywall and subscription SDK hosts (57 in
-  all); it is **Allow** by default. The table is compiled into the browser;
+- **Basic** matches the host suffixes [listed below](#built-in-basic-rules),
+  only for third-party subresources: advertising, auction and ad-verification
+  hosts, and hosts of tag managers, A/B testing clients, and analytics,
+  session-replay and error-reporting scripts. **Menu → Settings → Privacy &
+  security → Paywall scripts → Block** adds the paywall and subscription SDK
+  hosts; it is **Allow** by default. The table is compiled into the browser;
   it performs no boot-time file I/O.
 - **Custom** reads `data/adblock.txt`. Switching to Custom fails without
   changing the active mode if the file cannot be read or validated.
@@ -52,33 +53,43 @@ history.
 
 ## Built-in Basic rules
 
-Basic blocks third-party subresources on these 37 dedicated advertising,
+Basic blocks third-party subresources on these dedicated advertising,
 auction and ad-verification host suffixes (including their subdomains), and
 on the SDK hosts listed after them:
 
 ```text
-33across.com               adform.net                 adnxs.com
-adsrvr.org                 amazon-adsystem.com        bidswitch.net
-btloader.com               casalemedia.com            confiant-integrations.net
-contextweb.com             criteo.com                 criteo.net
-demdex.net                 doubleclick.net            googleadservices.com
-googlesyndication.com      imasdk.googleapis.com      indexww.com
+33across.com               3lift.com                  adform.net
+adlightning.com            adnxs.com                  ads-static.conde.digital
+ads-twitter.com            adsafeprotected.com        adsrvr.org
+adsymptotic.com            amazon-adsystem.com        aniview.com
+ay.delivery                bidpapers.com              bidswitch.net
+bmtrcs.com                 brandmetrics.com           btloader.com
+casalemedia.com            confiant-integrations.net  contextweb.com
+criteo.com                 criteo.net                 demdex.net
+doubleclick.net            doubleverify.com           flashtalking.com
+fwmrm.net                  geoedge.be                 googleadservices.com
+googlesyndication.com      googletagservices.com      gumgum.com
+imasdk.googleapis.com      indexww.com                kargo.com
 lijit.com                  mathtag.com                media.net
-moatads.com                openx.net                  outbrain.com
-pubmatic.com               quantserve.com             rlcdn.com
-rubiconproject.com         serving-sys.com            sharethrough.com
-smartadserver.com          smaato.net                 taboola.com
-teads.tv                   triplelift.com             yieldmo.com
+ml314.com                  moatads.com                nativo.com
+openx.net                  outbrain.com               permutive.app
+permutive.com              primis.tech                pubmatic.com
+quantserve.com             rlcdn.com                  rubiconproject.com
+servenobid.com             serving-sys.com            sharethrough.com
+smaato.net                 smartadserver.com          sonobi.com
+sovrn.com                  spotxchange.com            springserve.com
+taboola.com                teads.tv                   triplelift.com
+webcontentassessor.com     yieldmo.com                zdbb.net
 zedo.com
 ```
 
 `imasdk.googleapis.com` serves only Google's IMA video-ad SDK (`ima3.js`);
 the rest of `googleapis.com` (libraries, fonts, APIs) is not matched.
 
-Basic also refuses third-party requests to these 15 tag-manager and A/B
-testing host suffixes, and, when **Paywall scripts** is set to **Block**, to
-the 5 paywall/subscription SDK host suffixes listed with them (including their
-subdomains):
+Basic also refuses third-party requests to these tag-manager, A/B testing
+and tracking host suffixes, and, when **Paywall scripts** is set to **Block**,
+to the paywall/subscription SDK host suffixes listed with them (including
+their subdomains):
 
 ```text
 Tag managers   googletagmanager.com (Google Tag Manager, gtag.js)
@@ -88,6 +99,15 @@ Tag managers   googletagmanager.com (Google Tag Manager, gtag.js)
 A/B testing    optimizely.com  visualwebsiteoptimizer.com (VWO)
                abtasty.com  googleoptimize.com  kameleoon.eu  kameleoon.io
                convertexperiments.com (Convert)  tt.omtrdc.net (Adobe Target)
+Tracking and   analytics.tiktok.com  bat.bing.com
+error reports  browser-intake-datadoghq.com  bugsnag.com  chartbeat.com
+               chartbeat.net  clarity.ms  cloudflareinsights.com
+               connect.facebook.net  ct.pinterest.com
+               datadoghq-browser-agent.com  fullstory.com  hotjar.com
+               martech.condenastdigital.com  newrelic.com  nr-data.net
+               parse.ly  parsely.com  privacy.condenastdigital.com
+               sc-static.net  scorecardresearch.com  sentry-cdn.com
+               snap.licdn.com
 Paywall SDKs   piano.io  tinypass.com (Piano)  poool.fr  pelcro.com
 (opt-in)       laterpay.net
 ```
@@ -95,9 +115,8 @@ Paywall SDKs   piano.io  tinypass.com (Piano)  poool.fr  pelcro.com
 These scripts are large, run while the page loads and hold script memory for
 the life of the page, and the page is sent without needing them. Each entry is
 a vendor's own delivery or collection host, not a shared CDN. Feature-flag
-services, recommendation and personalisation engines, and analytics-only hosts
-are not listed, because pages read their answers to work or to fill in
-content.
+services and recommendation and personalisation engines are not listed,
+because pages read their answers to work or to fill in content.
 
 A page that waits on one of these scripts keeps working when it is refused:
 
@@ -127,6 +146,13 @@ blocking**; **Off** loads them everywhere.
 
 Top-level navigation is never blocked, and a matching site exception bypasses
 both Basic/Custom request rules and cosmetic hiding.
+
+When Tilefinch opens a site's own player page to play its video, Basic and
+Custom also refuse that page's third-party requests to a built-in list of
+hosts not needed for playback: advertising, analytics, tag managers, error
+reporting, social pixels, consent managers, captcha, payment and support chat
+services (`player_page_hosts` in `src/content_blocker.c`). Site exceptions and
+Custom allow rules still win.
 
 Basic and Custom also skip a few narrowly identified inline telemetry
 scripts, unless blocking is Off or the site is an exception. See
@@ -251,15 +277,14 @@ malware-protection boundary.
   skipped before its first effect. Reference captures use the same rule
   definitions and record the blocking separately; unrelated script errors
   and crypto refusals remain failures.
-- **Refused-script answers.** When a script element gets its `error` event
-  and the blocker refuses its URL, the page realm runs a small private
-  function for that script's kind (Google tag, Adobe Target, VWO) before the
-  event, once per realm and kind; a Google tag is answered once per data
-  layer, since a second container may name its own (`l=`). It is compiled
-  on first use, so pages
-  without such a script pay nothing; page functions it calls are guarded, and
-  the page's callbacks run as ordinary timers. The kinds are keyed by host in
-  `src/content_blocker.c` (`refused_script_shims`).
+- **Refused-script answers.** When a script element gets its `error` event and
+  the blocker refuses its URL, the page realm runs a small private function
+  for that script's kind (Google tag, Google Analytics, Adobe Target, VWO)
+  before the event, once per realm and kind; a Google tag is answered once per
+  data layer, since a second container may name its own (`l=`). It is compiled
+  on first use, so pages without such a script pay nothing; page functions it
+  calls are guarded, and the page's callbacks run as ordinary timers. The
+  kinds are keyed by host in `src/content_blocker.c` (`refused_script_shims`).
 - **Cosmetic hiding.** The rules are a fixed set of CSS selectors applied in
   the normal style pass, without another DOM traversal or script. The prefix
   families compile to native scans: the first two bytes reject unrelated

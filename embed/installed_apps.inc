@@ -31,9 +31,9 @@ static void app_status(char *out, size_t capacity, const char *text)
     if (out && capacity) snprintf(out, capacity, "%s", text);
 }
 
-bool offline_library_commit(
+static bool commit_library_document(
     TilefinchView *v, const char *url, char *html, size_t length,
-    bool record_history)
+    bool record_history, bool installed_app)
 {
     if (!active(v) || !v->library.downloads || !html) return false;
     BrowserEngine *engine = v->engine;
@@ -55,7 +55,9 @@ bool offline_library_commit(
        starts the transport (which needs secure random first). One-shot. */
     NavigationSession *navigation = browser_engine_navigation(engine);
     navigation_arm_next_commit_local(navigation, true);
-    bool loaded = record_history
+    bool loaded = !installed_app
+        ? browser_engine_commit_generated_html(engine, url, html, length, record_history)
+        : record_history
         ? browser_engine_commit_html(engine, url, html, length, true)
         : browser_engine_commit_history_html(engine, url, html, length);
     navigation_arm_next_commit_local(navigation, false);
@@ -70,6 +72,12 @@ bool offline_library_commit(
         (void) browser_engine_restore_autofocus(engine);
     }
     return browser_engine_render_frame(engine, NULL);
+}
+
+bool offline_library_commit(TilefinchView *v, const char *url, char *html,
+                            size_t length, bool record_history)
+{
+    return commit_library_document(v, url, html, length, record_history, false);
 }
 
 void tilefinch_view_discard_app(TilefinchView *v)
@@ -595,11 +603,15 @@ bool tilefinch_view_open_app(TilefinchView *store, const TilefinchSettings *prof
         return false;
     }
     /* A full-screen game page has little DOM, style or layout, so its realm
-       gets the installed-app heap floor (carved from the same page Budget).
-       It is one-shot: leaving the app returns to the ordinary heap. */
+       gets the installed-app heap floor (carved from the same page Budget)
+       and installed-app multiplayer eligibility. Both are one-shot: leaving
+       the app returns to ordinary page policy. */
+    NavigationSession *navigation = browser_engine_navigation(engine);
     browser_engine_arm_installed_app_heap(engine, true);
-    bool opened = offline_library_commit(
-        store, item->source_url, html, length, record_history);
+    navigation_arm_next_commit_installed_app(navigation, true);
+    bool opened = commit_library_document(
+        store, item->source_url, html, length, record_history, true);
+    navigation_arm_next_commit_installed_app(navigation, false);
     browser_engine_arm_installed_app_heap(engine, false);
     if (opened) {
         store->library.opened_app_id = id;

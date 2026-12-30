@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(psp_browser_tilefinch VERSION 0.1.69 LANGUAGES C)
+project(psp_browser_tilefinch VERSION 0.1.70 LANGUAGES C)
 
 # Build directories inside the source tree must be named in CMakePresets.json
 # or in the short allowlist below. Sixty-one ad hoc trees (12 GB) accumulated
@@ -178,6 +178,7 @@ if(TARGET psp-browser-script AND NOT TILEFINCH_PSP_VALIDATION_LOG AND
 endif()
 include(cmake/PspSwdec.cmake)
 include(cmake/TilefinchTests.cmake)
+include(cmake/TilefinchFuzzers.cmake)
 
 option(TILEFINCH_BUILD_CORE_EMBEDDER
     "Build the experimental headless core embedding example" OFF)

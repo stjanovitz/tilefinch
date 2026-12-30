@@ -1607,6 +1607,61 @@ bool stylesheet_custom_rule_gate_key(const StyleCustomRule *rule,
     return true;
 }
 
+/* Visits the gate slots of an element's tag, id, classes and attribute
+   names: ORs their `gate` entries into the result or, without a gate, sets
+   their bits in `slots`. */
+static uint64_t style_gate_note(const uint64_t *gate, uint32_t *slots,
+                                uint32_t hash)
+{
+    hash &= STYLE_RETAINED_GATE_SLOTS - 1u;
+    if (gate != NULL) return gate[hash];
+    slots[hash / 32u] |= UINT32_C(1) << (hash % 32u);
+    return 0;
+}
+
+uint64_t style_gate_element_slots(lxb_dom_node_t *node,
+                                  const StyleMatchSubject *subject,
+                                  const uint64_t *gate, uint32_t *slots)
+{
+    if (node->type != LXB_DOM_NODE_TYPE_ELEMENT) return 0;
+    uint64_t mask = 0;
+    if (subject->tag != NULL && subject->tag_length != 0)
+        mask |= style_gate_note(gate, slots, style_rule_key_hash(
+            SELECTOR_TAG, subject->tag, subject->tag_length));
+    if (subject->id != NULL && subject->id_length != 0)
+        mask |= style_gate_note(gate, slots, style_rule_key_hash(
+            SELECTOR_ID, subject->id, subject->id_length));
+    /* Split as class_contains_length splits. */
+    size_t at = 0;
+    while (subject->classes != NULL && at < subject->classes_length) {
+        while (at < subject->classes_length
+               && isspace((unsigned char) subject->classes[at])) at++;
+        size_t begin = at;
+        while (at < subject->classes_length
+               && !isspace((unsigned char) subject->classes[at])) at++;
+        if (at != begin)
+            mask |= style_gate_note(gate, slots, style_rule_key_hash(
+                SELECTOR_CLASS, subject->classes + begin, at - begin));
+    }
+    for (const lxb_dom_attr_t *attr =
+             lxb_dom_interface_element(node)->first_attr;
+         attr != NULL; attr = attr->next) {
+        size_t name_length = 0;
+        const char *name = (const char *) lxb_dom_attr_qualified_name(
+            (lxb_dom_attr_t *) attr, &name_length);
+        if (name == NULL || name_length == 0) continue;
+        mask |= style_gate_note(gate, slots,
+            style_retained_gate_attribute_hash(name, name_length));
+        /* A prefixed name (xlink:href) also answers for its local part. */
+        const char *colon = memchr(name, ':', name_length);
+        if (colon != NULL && (size_t) (colon - name) + 1u < name_length)
+            mask |= style_gate_note(gate, slots,
+                style_retained_gate_attribute_hash(
+                    colon + 1, name_length - (size_t) (colon - name) - 1u));
+    }
+    return mask;
+}
+
 StyleRetainedGate style_retained_gate_begin(const Stylesheet *sheet,
                                             lxb_dom_node_t *node)
 {
@@ -1620,47 +1675,10 @@ StyleRetainedGate style_retained_gate_begin(const Stylesheet *sheet,
     stylesheet_prepare_rule_index((Stylesheet *) sheet);
     if (!sheet->custom_rule_index_ready || sheet->retained_gate == NULL)
         return previous;
-    const uint64_t *gate = sheet->retained_gate;
-    const uint32_t slots = STYLE_RETAINED_GATE_SLOTS - 1u;
     StyleMatchSubject subject = {0};
     style_match_subject_prepare(node, &subject);
-    uint64_t mask = 0;
-    if (subject.tag != NULL && subject.tag_length != 0)
-        mask |= gate[style_rule_key_hash(SELECTOR_TAG, subject.tag,
-                                         subject.tag_length) & slots];
-    if (subject.id != NULL && subject.id_length != 0)
-        mask |= gate[style_rule_key_hash(SELECTOR_ID, subject.id,
-                                         subject.id_length) & slots];
-    /* Split as class_contains_length splits. */
-    size_t at = 0;
-    while (subject.classes != NULL && at < subject.classes_length) {
-        while (at < subject.classes_length
-               && isspace((unsigned char) subject.classes[at])) at++;
-        size_t begin = at;
-        while (at < subject.classes_length
-               && !isspace((unsigned char) subject.classes[at])) at++;
-        if (at != begin)
-            mask |= gate[style_rule_key_hash(SELECTOR_CLASS,
-                                             subject.classes + begin,
-                                             at - begin) & slots];
-    }
-    for (const lxb_dom_attr_t *attr =
-             lxb_dom_interface_element(node)->first_attr;
-         attr != NULL; attr = attr->next) {
-        size_t name_length = 0;
-        const char *name = (const char *) lxb_dom_attr_qualified_name(
-            (lxb_dom_attr_t *) attr, &name_length);
-        if (name == NULL || name_length == 0) continue;
-        mask |= gate[style_retained_gate_attribute_hash(name, name_length)
-                     & slots];
-        /* A prefixed name (xlink:href) also answers for its local part. */
-        const char *colon = memchr(name, ':', name_length);
-        if (colon != NULL && (size_t) (colon - name) + 1u < name_length)
-            mask |= gate[style_retained_gate_attribute_hash(
-                             colon + 1,
-                             name_length - (size_t) (colon - name) - 1u)
-                         & slots];
-    }
+    uint64_t mask = style_gate_element_slots(node, &subject,
+                                             sheet->retained_gate, NULL);
     scratch->retained_gate = (StyleRetainedGate) {
         .node = node, .mask = mask,
         .generation = sheet->retained_gate_generation

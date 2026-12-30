@@ -6,6 +6,8 @@
 #include "tilefinch/browser_report.h"
 #include "tilefinch/captive_portal.h"
 #include "tilefinch/platform.h"
+#include "tilefinch/page_services.h"
+#include "tilefinch/storage.h"
 #include "tilefinch/site_adapter.h"
 
 #include <stdio.h>
@@ -18,6 +20,28 @@
     fprintf(stderr, "tab lifecycle: %d: %s\n", __LINE__, #value); return 1; \
 } } while (0)
 
+
+static int test_local_action_document(void)
+{
+    BrowserConfig config;
+    CHECK(browser_config_init_psp(&config, BROWSER_PSP_MEMORY_REALISTIC));
+    TilefinchView *v = tilefinch_device_create(&config, NULL, 0);
+    const char *url = "https://reader.example/";
+    const char *html = "<a href='tilefinch://retry'>Try again</a>";
+    CHECK(v && tilefinch_view_commit_local_html(v, url, html, strlen(html), true, false));
+    CHECK(!tilefinch_view_is_network_document(v));
+    CHECK(browser_engine_commit_html(tilefinch_view_engine(v), url, html, strlen(html), true));
+    CHECK(tilefinch_view_is_network_document(v));
+    CHECK(tilefinch_view_destroy(v));
+    return 0;
+}
+
+static MediaCaptureVerdict mic_start(void *opaque, MediaCaptureFormat *format)
+{
+    (void)format;
+    ++*(unsigned *)opaque;
+    return MEDIA_CAPTURE_GRANTED;
+}
 
 static int test_text_picker(void)
 {
@@ -394,6 +418,10 @@ static int test_image_hold(void)
         }
     }
     CHECK(logo && logo->image != browser_engine_gallery_preview(engine, &gallery, 1, &held));
+    DrawCommand shadow = *logo;
+    shadow.image_fit |= LAYOUT_IMAGE_DROP_SHADOW;
+    CHECK(controller_inspectable_image(logo) == logo->image);
+    CHECK(!controller_inspectable_image(&shadow));
     ui.cursor_visible = true;
     ui.cursor_x_milli = viewport_css_to_device(&layout->viewport, logo->x + 20) * 1000;
     ui.cursor_y_milli = viewport_css_to_device(&layout->viewport, logo->y + 20 - y) * 1000;
@@ -555,9 +583,20 @@ static int test_retained_tab_selection_and_failure(void)
     BrowserTabTransition transition = {0};
     /* Home displays retained facts, not the engine's empty backing document.
        Opening its already-selected tab must navigate, not report a no-op. */
+    unsigned starts = 0;
+    TilefinchPlatformServices mic = {.context = &starts, .media_capture_start = mic_start};
+    tilefinch_platform_set_services(&mic);
+    uint32_t original_mic, next_mic;
+    CHECK(media_capture_session_open(&original_mic, NULL) == MEDIA_CAPTURE_GRANTED);
     CHECK(browser_tabs_request(tabs, engine, false, BROWSER_TAB_SWITCH,
         0, TILEFINCH_HOMEPAGE_URL, NULL, &transition, destination)
         == BROWSER_TAB_REQUEST_LOAD);
+    CHECK(!tilefinch_media_capture_indicator() && !tilefinch_media_capture_live()
+          && media_capture_session_end_reason(original_mic) == MEDIA_CAPTURE_END_NAVIGATION);
+    CHECK(media_capture_session_open(&next_mic, NULL) == MEDIA_CAPTURE_GRANTED
+          && original_mic != next_mic && starts == 2);
+    media_capture_session_release(next_mic, 1);
+    tilefinch_platform_set_services(NULL);
     CHECK(transition.pending && !strcmp(destination, original));
     BrowserTabTransition retained = transition;
     CHECK(browser_tabs_request(tabs, engine, false, BROWSER_TAB_NEW,
@@ -1617,7 +1656,7 @@ int main(int argc, char **argv)
         return test_user_drafts_take_history_slots_first();
     if (argc == 2 && !strcmp(argv[1], "--basic-only"))
         return test_basic_tab_restores_its_own_view();
-    if (test_split_tab_ownership() || test_context_browsing() || test_text_picker()
+    if (test_local_action_document() || test_split_tab_ownership() || test_context_browsing() || test_text_picker()
         || test_link_tools() || test_image_hold()
         || test_native_surface_capture() || test_retained_tab_selection_and_failure()
         || test_session_storage_follows_tab_identity()

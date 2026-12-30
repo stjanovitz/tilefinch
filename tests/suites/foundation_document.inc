@@ -2499,7 +2499,7 @@
         "check('number options',throwsAs(TypeError,()=>io(5)));"
         "check('threshold range',throwsAs(RangeError,()=>io({threshold:2})));"
         "check('threshold nan',throwsAs(TypeError,()=>io({threshold:'x'})));"
-        "check('null margin',throwsAs(SyntaxError,()=>io({rootMargin:null})));"
+        "check('null margin',throwsAs(DOMException,()=>io({rootMargin:null})));"
         "for(const [name,value] of ["
         "['MouseEvent',new MouseEvent('click')],"
         "['MouseEvent',document.createEvent('MouseEvents')],"

@@ -68,6 +68,10 @@ static unsigned char *image_jpeg_gray_rows(stbi__jpeg *jpeg,
     jpeg->img_comp[0].data = (stbi_uc *)
         (((size_t) jpeg->img_comp[0].raw_data + 15u) & ~(size_t) 15u);
     size_t channels = compact ? 1u : 4u;
+    if (target_width <= 0 || target_height <= 0
+        || (size_t) target_width > SIZE_MAX / channels / (size_t) target_height) {
+        return NULL;
+    }
     size_t bytes = (size_t) target_width * (size_t) target_height * channels;
     unsigned char *output = external_output != NULL ? external_output
         : image_malloc(bytes);

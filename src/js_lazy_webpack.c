@@ -1253,10 +1253,12 @@ static JSValue js_lazy_webpack_invoke(JSContext *context,
     DomBridge *bridge = JS_GetContextOpaque(context);
     ScriptRuntime *runtime = bridge == NULL ? NULL : bridge->host;
     uint32_t bundle_id = 0, factory_index = 0;
-    if (runtime == NULL || argc < 3
-        || JS_ToUint32(context, &bundle_id, argv[0]) < 0
-        || JS_ToUint32(context, &factory_index, argv[1]) < 0) {
+    if (runtime == NULL || argc < 3) {
         return JS_ThrowTypeError(context, "invalid lazy factory reference");
+    }
+    if (JS_ToUint32(context, &bundle_id, argv[0]) < 0
+        || JS_ToUint32(context, &factory_index, argv[1]) < 0) {
+        return JS_EXCEPTION;
     }
     ScriptLazyRuntimeBundle *bundle = lazy_bundle_find(runtime, bundle_id);
     if (bundle == NULL || factory_index >= bundle->factory_count) {
@@ -1363,10 +1365,12 @@ static JSValue js_lazy_webpack_wrap(JSContext *context,
     ScriptRuntime *runtime = bridge == NULL ? NULL : bridge->host;
     uint32_t bundle_id = 0, factory_index = 0;
     if (runtime == NULL || (argc != 2 && argc != 3)
-        || JS_ToUint32(context, &bundle_id, argv[0]) < 0
-        || JS_ToUint32(context, &factory_index, argv[1]) < 0
         || (argc == 3 && !JS_IsFunction(context, argv[2]))) {
         return JS_ThrowTypeError(context, "invalid lazy factory wrapper");
+    }
+    if (JS_ToUint32(context, &bundle_id, argv[0]) < 0
+        || JS_ToUint32(context, &factory_index, argv[1]) < 0) {
+        return JS_EXCEPTION;
     }
     ScriptLazyRuntimeBundle *bundle = lazy_bundle_find(runtime, bundle_id);
     if (bundle == NULL || factory_index >= bundle->factory_count) {
@@ -2141,6 +2145,39 @@ ScriptLazyEvaluation script_runtime_evaluate_external_lazy_webpack(
         source_lease, release_source, result);
 }
 
+static bool lazy_page_trace_active(JSContext *context)
+{
+    JSValue global = JS_GetGlobalObject(context);
+    if (JS_IsException(global)) {
+        lazy_discard_pending_exception(context);
+        return false;
+    }
+    JSAtom atom = JS_NewAtom(context, "__tilefinchPageTrace");
+    if (atom == JS_ATOM_NULL) {
+        JS_FreeValue(context, global);
+        lazy_discard_pending_exception(context);
+        return false;
+    }
+    JSPropertyDescriptor desc;
+    int own = JS_GetOwnProperty(context, &desc, global, atom);
+    JS_FreeAtom(context, atom);
+    JS_FreeValue(context, global);
+    if (own <= 0) {
+        if (own < 0) lazy_discard_pending_exception(context);
+        return false;
+    }
+    bool active = false;
+    if ((desc.flags & JS_PROP_GETSET) == 0) {
+        int truthy = JS_ToBool(context, desc.value);
+        if (truthy < 0) lazy_discard_pending_exception(context);
+        active = truthy == 1;
+    }
+    JS_FreeValue(context, desc.value);
+    JS_FreeValue(context, desc.getter);
+    JS_FreeValue(context, desc.setter);
+    return active;
+}
+
 ScriptLazyEvaluation script_runtime_evaluate_external_lazy_webpack_recorded(
     ScriptRuntime *runtime, lxb_dom_node_t *script_node,
     const char *source, size_t source_length, const char *source_url,
@@ -2160,12 +2197,7 @@ ScriptLazyEvaluation script_runtime_evaluate_external_lazy_webpack_recorded(
     /* Kept across evaluation for its load or error event. */
     js_rt_bridge_keep_node_handle(&runtime->bridge, script_handle);
     js_rt_saturating_add_size(&runtime->result.lazy_webpack_candidates, 1);
-    JSValue global = JS_GetGlobalObject(runtime->context);
-    JSValue page_trace = JS_GetPropertyStr(runtime->context, global,
-                                           "__tilefinchPageTrace");
-    bool page_diagnostic = JS_ToBool(runtime->context, page_trace) == 1;
-    JS_FreeValue(runtime->context, page_trace);
-    JS_FreeValue(runtime->context, global);
+    bool page_diagnostic = lazy_page_trace_active(runtime->context);
     if (page_diagnostic) {
         js_rt_saturating_add_size(&runtime->result.lazy_webpack_fallbacks, 1);
         js_rt_runtime_update_result(runtime, result);
@@ -2476,12 +2508,7 @@ JSValue js_rt_lazy_webpack_compile_module(
         return JS_UNINITIALIZED;
     }
     js_rt_saturating_add_size(&runtime->result.lazy_webpack_candidates, 1);
-    JSValue global = JS_GetGlobalObject(context);
-    JSValue page_trace = JS_GetPropertyStr(context, global,
-                                           "__tilefinchPageTrace");
-    bool page_diagnostic = JS_ToBool(context, page_trace) == 1;
-    JS_FreeValue(context, page_trace);
-    JS_FreeValue(context, global);
+    bool page_diagnostic = lazy_page_trace_active(context);
     if (page_diagnostic) {
         js_rt_saturating_add_size(&runtime->result.lazy_webpack_fallbacks, 1);
         script_lazy_webpack_plan_destroy(&plan);
@@ -2575,12 +2602,7 @@ ScriptLazyEvaluation js_rt_evaluate_inline_lazy_webpack(
         return SCRIPT_LAZY_EVALUATION_FALLBACK;
     }
     js_rt_saturating_add_size(&runtime->result.lazy_webpack_candidates, 1);
-    JSValue global = JS_GetGlobalObject(runtime->context);
-    JSValue page_trace = JS_GetPropertyStr(runtime->context, global,
-                                           "__tilefinchPageTrace");
-    bool page_diagnostic = JS_ToBool(runtime->context, page_trace) == 1;
-    JS_FreeValue(runtime->context, page_trace);
-    JS_FreeValue(runtime->context, global);
+    bool page_diagnostic = lazy_page_trace_active(runtime->context);
     if (page_diagnostic) {
         js_rt_saturating_add_size(&runtime->result.lazy_webpack_fallbacks, 1);
         script_lazy_webpack_plan_destroy(&plan);

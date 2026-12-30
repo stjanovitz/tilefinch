@@ -64,7 +64,10 @@ static bool svg_raster_open(const char *href, size_t length,
         != DATA_URL_DECODED) return false;
     ImageDecodeProbeResult probe = image_decode_probe_info(
         svg_budget, *data, *data_length, width, height, &components, NULL);
-    if (probe == IMAGE_DECODE_PROBE_SUPPORTED && *width > 0 && *height > 0)
+    /* Bound source pixels to block decompression bombs inside SVG <image>
+       data URLs before raster downscaling runs. */
+    if (probe == IMAGE_DECODE_PROBE_SUPPORTED && *width > 0 && *height > 0
+        && (uint64_t) *width * (uint64_t) *height <= 8u * 1024u * 1024u)
         return true;
     budget_free(svg_budget, *data);
     *data = NULL;
@@ -241,9 +244,15 @@ static void svg_raster_decode(const struct SvgRaster *raster, float scale)
     if (!svg_raster_open(raster->href, raster->length, &data, &length,
                          &width, &height)) return;
     int divisor = 1;
-    while ((uint64_t) (width / divisor > 0 ? width / divisor : 1)
-           * (uint64_t) (height / divisor > 0 ? height / divisor : 1)
-           > SVG_RASTER_PIXEL_LIMIT) divisor++;
+    uint64_t source_pixels = (uint64_t) width * (uint64_t) height;
+    if (source_pixels > SVG_RASTER_PIXEL_LIMIT) {
+        double ratio = (double) source_pixels / (double) SVG_RASTER_PIXEL_LIMIT;
+        divisor = (int) ceil(sqrt(ratio));
+        if (divisor < 1) divisor = 1;
+        while ((uint64_t) (width / divisor > 0 ? width / divisor : 1)
+               * (uint64_t) (height / divisor > 0 ? height / divisor : 1)
+               > SVG_RASTER_PIXEL_LIMIT) divisor++;
+    }
     ImageResource image = {
         .encoded = data,
         .encoded_length = length,

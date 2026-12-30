@@ -184,6 +184,34 @@ class PublicTreeHygiene(unittest.TestCase):
         })
         self.assertEqual(status, 0)
 
+    def test_change_notes_are_rejected_outside_the_changelog(self):
+        planted = (
+            "Runs from 2026-01-31 on hide it.\n",
+            "It is v7 that matters. v6 added the menu.\n",
+            "The offset was short until\nv7 widened it.\n",
+            "Files kept since 0.1.7 load.\n",
+            "```sh\ntrue\n```\nThe list joined in v7.\n",
+        )
+        for text in planted:
+            with self.subTest(text=text):
+                status, errors = self.run_reference_scan(
+                    {"docs/GUIDE.md": text})
+                self.assertEqual(status, 1)
+                self.assertIn("change notes", errors)
+                self.assertEqual(self.run_reference_scan(
+                    {"CHANGELOG.md": text})[0], 0)
+
+    def test_present_facts_are_not_change_notes(self):
+        status, errors = self.run_reference_scan({
+            "certs/README.md": "Root R1 (expires on 2036-06-22), valid "
+                               "until 2036-06-22. Files from v7 load.\n",
+            "docs/GUIDE.md": "Publish `vN` before a browser pins v7.\n"
+                             "1. Run:\n\n   ```sh\n   git log # since v7\n   ```\n"
+                             "The address 10.0.1.7 is local. Use TLS 1.3.\n",
+            "docs/LICENSING.md": "Code in 0.1.7 keeps its license.\n",
+        })
+        self.assertEqual((status, errors), (0, ""))
+
 
 if __name__ == "__main__":
     unittest.main()

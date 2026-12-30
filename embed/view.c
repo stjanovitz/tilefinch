@@ -74,6 +74,7 @@ static bool valid_config_size(size_t size)
         || size == offsetof(TilefinchViewConfig, handle_new_windows)
         || size == offsetof(TilefinchViewConfig, download_actions)
         || size == offsetof(TilefinchViewConfig, resolve_pages)
+        || size == offsetof(TilefinchViewConfig, media_preferences)
         || size >= sizeof(TilefinchViewConfig);
 }
 
@@ -579,6 +580,7 @@ struct TilefinchView {
 #endif
 #ifndef TILEFINCH_DEVICE_VIEW
     bool desktop;
+    unsigned media_preferences;
 #endif
 };
 
@@ -587,6 +589,7 @@ static bool active(const TilefinchView *view)
     if (!view || view->closing) return false;
 #ifndef TILEFINCH_DEVICE_VIEW
     select_context(view->context);
+    tilefinch_host_scope->media_preferences = view->media_preferences;
     /* Realm creation captures the scope. Each cooperative call selects
        its tab just as the PSP tab controller does. */
     if (view->storage.scope) view->context->profile->session_storage_scope = view->storage.scope;
@@ -727,6 +730,17 @@ TilefinchView *tilefinch_view_create(const TilefinchViewConfig *options,
     }
     size_t downloads = options->download_actions ? options->download_actions
         : options->handle_downloads ? both : 0;
+    const size_t prefs = options->media_preferences;
+    if (prefs >= 2u * TILEFINCH_MEDIA_INVERTED_COLORS ||
+        ((prefs & TILEFINCH_MEDIA_POINTER_NONE) &&
+         (prefs & (TILEFINCH_MEDIA_POINTER_FINE | TILEFINCH_MEDIA_HOVER))) ||
+        ((prefs & TILEFINCH_MEDIA_POINTER_NONE) &&
+         (prefs & TILEFINCH_MEDIA_ADDITIONAL_HOVER) &&
+         !(prefs & (TILEFINCH_MEDIA_ADDITIONAL_FINE | TILEFINCH_MEDIA_ADDITIONAL_COARSE))) ||
+        ((prefs & TILEFINCH_MEDIA_CONTRAST_MORE) && (prefs & TILEFINCH_MEDIA_CONTRAST_LESS))) {
+        config_error(error, capacity, "incompatible media preferences");
+        return NULL;
+    }
     TilefinchContext *owner = options->context;
     bool conflict = standalone || (owner && !registered(owner))
         || (owner && (owner->scope.http.open || owner->scope.storage_budget)
@@ -830,8 +844,14 @@ TilefinchView *tilefinch_view_create(const TilefinchViewConfig *options,
         return NULL;
     }
 
+    unsigned previous_prefs = tilefinch_host_scope->media_preferences;
+    tilefinch_host_scope->media_preferences = (unsigned)prefs;
     TilefinchView *view = open_view(&config, owner, error, capacity);
-    if (!view) return NULL;
+    if (!view) {
+        tilefinch_host_scope->media_preferences = previous_prefs;
+        return NULL;
+    }
+    view->media_preferences = (unsigned)prefs;
     view->storage.paths = paths;
     if (owner && (!owner->profile || !owner->views)) {
         BrowserSession *session = browser_engine_session(view->engine);
@@ -841,6 +861,7 @@ TilefinchView *tilefinch_view_create(const TilefinchViewConfig *options,
             config_error(error, capacity, "could not configure profile directories");
             browser_engine_destroy(view->engine);
             free(view);
+            tilefinch_host_scope->media_preferences = previous_prefs;
             return NULL;
         }
         owner->defer_images = options->defer_images;
@@ -853,6 +874,7 @@ TilefinchView *tilefinch_view_create(const TilefinchViewConfig *options,
             config_error(error, capacity, "desktop font lacks basic Latin coverage");
             browser_engine_destroy(view->engine);
             free(view);
+            tilefinch_host_scope->media_preferences = previous_prefs;
             return NULL;
         }
     }
@@ -861,6 +883,7 @@ TilefinchView *tilefinch_view_create(const TilefinchViewConfig *options,
                 options->replay_directory, error, capacity)) {
             browser_engine_destroy(view->engine);
             free(view);
+            tilefinch_host_scope->media_preferences = previous_prefs;
             return NULL;
         }
         view->replaying = true;
@@ -878,6 +901,8 @@ TilefinchView *tilefinch_view_create(const TilefinchViewConfig *options,
     view->handle_generated = (downloads & TILEFINCH_DOWNLOAD_GENERATED) != 0;
 #endif
     view->handle_media = options->handle_media;
+    browser_engine_navigation(view->engine)->script_execution_policy.media_disabled =
+        !view->handle_media;
     view->handle_file_inputs = options->handle_file_inputs;
     view->ask_large_scripts = options->ask_large_scripts;
     view->defer_draft_loss = options->defer_draft_loss;
@@ -1000,7 +1025,12 @@ bool tilefinch_view_destroy(TilefinchView *view)
         if (ctx->members[0] == view) ctx->members[0] = ctx->members[ctx->views];
         ctx->members[ctx->views] = NULL;
         view->context->replaying = false;
-    } else standalone = false;
+        tilefinch_host_scope->media_preferences =
+            ctx->views ? ctx->members[0]->media_preferences : 0u;
+    } else {
+        standalone = false;
+        tilefinch_host_scope->media_preferences = 0u;
+    }
 #endif
     free(view);
     return true;
@@ -1134,7 +1164,6 @@ static void navigation_status(TilefinchView *view, TilefinchNavigation status)
     view->load.changed = true;
 }
 
-#ifndef TILEFINCH_DEVICE_VIEW
 bool tilefinch_view_resize(TilefinchView *view, int width, int height)
 {
     if (!idle_navigation(view)) return false;
@@ -1142,6 +1171,10 @@ bool tilefinch_view_resize(TilefinchView *view, int width, int height)
     if (browser_engine_frame_held(view->engine)) return false;
 #endif
     if (view->display.width == width && view->display.height == height) return true;
+#ifdef TILEFINCH_DEVICE_VIEW
+    if (view->display.height != width || view->display.width != height ||
+        !browser_engine_transpose_view(view->engine)) return false;
+#else
     /* Cancel before the old layout and capture targets are replaced. */
     if (width > 0 && width <= TILEFINCH_MAX_WIDTH && height > 0 && height <= TILEFINCH_MAX_HEIGHT)
         tilefinch_view_cancel_input(view);
@@ -1149,13 +1182,12 @@ bool tilefinch_view_resize(TilefinchView *view, int width, int height)
         return view_failure(view, TILEFINCH_OPERATION_VIEW, TILEFINCH_FAILURE_UNAVAILABLE,
                             "viewport resize refused");
     }
+#endif
     view->display.width = width;
     view->display.height = height;
     (void)browser_engine_schedule_page_paint(view->engine, true, true);
     return true;
 }
-
-#endif
 
 #include "page_tools.inc"
 

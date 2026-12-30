@@ -553,7 +553,7 @@ bool browser_engine_youtube_signin_report(const BrowserEngine *engine, char *out
         "script-stop=%u stop-after-commit-ms=%lu stop-heap-limit-kib=%lu stop-heap-used-kib=%lu stop-heap-refusals=%lu stop-refused-kib=%lu stop-refused-reason=%u stop-budget-free-kib=%lu\n"
         "document-scripts-enabled=%u memory-limited=%u memory-rescued=%u heap-used-kib=%lu heap-limit-kib=%lu\n"
         "budget-current-kib=%lu budget-peak-kib=%lu budget-limit-kib=%lu page-age-s=%lu\n"
-        "scripts-discovered=%zu scripts-loaded=%zu scripts-failed=%zu scripts-skipped-quota=%zu scripts-skipped-pressure=%zu scripts-cost-rejected=%zu\n"
+        "scripts-discovered=%zu scripts-loaded=%zu scripts-failed=%zu scripts-skipped-quota=%zu scripts-skipped-pressure=%zu\n"
         "frames-discovered=%zu frames-loaded=%zu frames-failed=%zu\n"
         "page-class=%u document-http-status=%ld text-present=%u auth-navigations=%u\n"
         "activations=%u activations-without-scripts=%u form-submits=%u forms-not-sent=%u text-edits=%u\n"
@@ -608,7 +608,6 @@ bool browser_engine_youtube_signin_report(const BrowserEngine *engine, char *out
                                 - navigation->page.committed_us) / 1000000u) : 0ul,
         navigation->script_discovered, navigation->script_loaded, navigation->script_failed,
         navigation->script_skipped_quota, navigation->script_skipped_pressure,
-        navigation->script_cost_class_rejections,
         navigation->frames_discovered, navigation->frames_loaded, navigation->frames_failed,
         browser_engine_youtube_signin_page_class(navigation->page.document_url),
         navigation->last_http_status >= 100 && navigation->last_http_status <= 599

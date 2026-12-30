@@ -135,7 +135,8 @@ static void test_bundle_round_trip(void)
         "stage=navigation\n"
         "http=0\n"
         "native=0x80110601\n"
-        "detail=check-profile\n";
+        "detail=check-profile\n"
+        "url=https://user:password@example.org/page?key=value#fragment\n";
     uint8_t extra[3500];
     uint32_t random = UINT32_C(0x51A7D10C);
     for (size_t at = 0; at < sizeof(extra); at++) {
@@ -197,8 +198,13 @@ static void test_bundle_round_trip(void)
     assert(memcmp(raw + at, "tilefinch-last-error.txt",
                   strlen("tilefinch-last-error.txt")) == 0);
     at += strlen("tilefinch-last-error.txt");
+    assert(at + first_size == raw_size);
     assert(first_crc == (uint32_t) crc32(0L, raw + at, first_size));
-    assert(memcmp(raw + at, error_log, first_size) == 0);
+    char expected[sizeof(error_log)];
+    memcpy(expected, error_log, sizeof(expected));
+    memset(strstr(expected, "user:"), '*', strlen("user:password@"));
+    memset(strchr(expected, '?'), '*', strlen("?key=value#fragment"));
+    assert(memcmp(raw + at, expected, first_size) == 0);
     at += first_size;
     assert(at == raw_size);
     free(raw);
@@ -416,7 +422,7 @@ static void test_signin_report_is_one_code(void)
         "script-stop=0 stop-after-commit-ms=0 stop-heap-limit-kib=0 stop-heap-used-kib=0 stop-heap-refusals=0 stop-refused-kib=0 stop-refused-reason=0 stop-budget-free-kib=0\n"
         "document-scripts-enabled=1 memory-limited=0 memory-rescued=0 heap-used-kib=3308 heap-limit-kib=9216\n"
         "budget-current-kib=11693 budget-peak-kib=19490 budget-limit-kib=32768 page-age-s=216\n"
-        "scripts-discovered=7 scripts-loaded=0 scripts-failed=0 scripts-skipped-quota=0 scripts-skipped-pressure=0 scripts-cost-rejected=0\n"
+        "scripts-discovered=7 scripts-loaded=0 scripts-failed=0 scripts-skipped-quota=0 scripts-skipped-pressure=0\n"
         "frames-discovered=10 frames-loaded=10 frames-failed=0\n"
         "page-class=2 document-http-status=200 text-present=1 auth-navigations=14\n"
         "activations=17 activations-without-scripts=1 form-submits=10 forms-not-sent=0 text-edits=10\n"
@@ -447,7 +453,7 @@ static void test_signin_report_populated_bound(void)
         "script-stop=3 stop-after-commit-ms=18234 stop-heap-limit-kib=9216 stop-heap-used-kib=9104 stop-heap-refusals=12 stop-refused-kib=384 stop-refused-reason=2 stop-budget-free-kib=1210\n"
         "document-scripts-enabled=1 memory-limited=1 memory-rescued=1 heap-used-kib=8812 heap-limit-kib=9216\n"
         "budget-current-kib=21693 budget-peak-kib=29490 budget-limit-kib=32768 page-age-s=216\n"
-        "scripts-discovered=37 scripts-loaded=21 scripts-failed=3 scripts-skipped-quota=4 scripts-skipped-pressure=6 scripts-cost-rejected=2\n"
+        "scripts-discovered=37 scripts-loaded=21 scripts-failed=3 scripts-skipped-quota=4 scripts-skipped-pressure=6\n"
         "frames-discovered=10 frames-loaded=8 frames-failed=2\n"
         "page-class=2 document-http-status=200 text-present=1 auth-navigations=14\n"
         "activations=17 activations-without-scripts=1 form-submits=10 forms-not-sent=2 text-edits=10\n"

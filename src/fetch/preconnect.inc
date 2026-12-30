@@ -217,8 +217,8 @@ bool fetch_preconnect(const char *url_or_host, Budget *budget)
                             FETCH_PRECONNECT_TIMEOUT_MS) != CURLE_OK
         || curl_easy_setopt(easy, CURLOPT_TIMEOUT_MS,
                             FETCH_PRECONNECT_TIMEOUT_MS) != CURLE_OK
-        || curl_easy_setopt(easy, TILEFINCH_CURL_PROTOCOLS_OPT,
-                            TILEFINCH_CURL_HTTP_PROTOCOLS) != CURLE_OK
+        || curl_easy_setopt(easy, CURLOPT_PROTOCOLS_STR,
+                            "http,https") != CURLE_OK
         || !fetch_configure_http_version(easy)
         || !fetch_configure_tls(easy)
         || curl_multi_add_handle(multi, easy) != CURLM_OK) {
@@ -262,7 +262,9 @@ void fetch_preconnect_pump(void)
         }
         return;
     }
-    if (!fetch_preconnect_state.outstanding || fetch_preconnect_state.connected
+    if (TILEFINCH_FETCH_WORKER_ONLY
+        || !fetch_preconnect_state.outstanding
+        || fetch_preconnect_state.connected
         || fetch_preconnect_state.multi == NULL) {
         return;
     }

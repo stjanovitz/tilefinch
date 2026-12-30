@@ -16,6 +16,7 @@
 #include <time.h>
 
 #include "tilefinch/sha256.h"
+#include "tilefinch/site_identity.h"
 #include "tilefinch/url.h"
 #include "diagnostic_trace.h"
 #include "fnv1a.h"
@@ -848,12 +849,15 @@ const BrowserCacheEntry *browser_session_cache_lookup(
         session->cache_misses++;
         return NULL;
     }
+    bool current_google_ua = site_identity_user_agent_override(url) != NULL;
     for (size_t i = 0; i < BROWSER_CACHE_ENTRIES; i++) {
         BrowserCacheEntry *entry = &session->cache[i];
         if (entry->data != NULL
             && !entry->classic_script_origin_variant
             && !entry->resource_grant_valid
             && entry->module_request_fragment == NULL
+            && (!entry->vary_user_agent
+                || entry->google_ua_variant == current_google_ua)
             && strcmp(entry->url, key) == 0) {
             entry->stamp = ++session->clock;
             session->cache_hits++;
@@ -920,6 +924,9 @@ BrowserCacheStatus browser_session_cache_match_classic_script(
     return status;
 }
 
+static bool cache_request_google_ua(const char *url,
+                                    const TilefinchRequestContext *context);
+
 BrowserCacheStatus browser_session_cache_match_resource(
     BrowserSession *session, const char *url,
     const TilefinchRequestContext *context, uint64_t now_ns,
@@ -945,7 +952,26 @@ BrowserCacheStatus browser_session_cache_match_resource(
             entry = cache_find_resource_key(session, key, context);
         }
     }
+    if (entry != NULL && entry->vary_user_agent
+        && entry->google_ua_variant
+               != cache_request_google_ua(url, context)) {
+        entry = NULL;
+    }
     return cache_match_result(session, entry, now_ns, matched);
+}
+
+static bool cache_request_google_ua(const char *url,
+                                    const TilefinchRequestContext *context)
+{
+    const char *owner = url;
+    if (context != NULL) {
+        if (context->top_level_url != NULL && context->top_level_url[0] != '\0')
+            owner = context->top_level_url;
+        else if (context->initiator_url != NULL
+                 && context->initiator_url[0] != '\0')
+            owner = context->initiator_url;
+    }
+    return owner != NULL && site_identity_user_agent_override(owner) != NULL;
 }
 
 static bool cache_module_provenance_matches(
@@ -1006,6 +1032,11 @@ BrowserCacheStatus browser_session_cache_match_module(
             entry = &session->cache[i];
             break;
         }
+    }
+    if (entry != NULL && entry->vary_user_agent
+        && entry->google_ua_variant
+               != cache_request_google_ua(top_level_url, NULL)) {
+        entry = NULL;
     }
     return cache_match_result(session, entry, now_ns, matched);
 }
@@ -1074,15 +1105,14 @@ static bool vary_star(const char *vary)
     return false;
 }
 
-static bool vary_supported(const char *vary)
+static bool vary_supported(const char *vary, bool *ua_variant)
 {
+    if (ua_variant != NULL) *ua_variant = false;
     if (vary == NULL) return true;
     /* libcurl's decoded representation uses one stable Accept-Encoding
-       behavior for every request, and the engine sends one fixed
-       User-Agent for the whole session, so neither key can actually vary
-       within this cache's lifetime. Other request-header variants are not
-       yet represented in the bounded cache key, so conservatively do not
-       store. */
+       behavior for every request; Vary: User-Agent is keyed by the active
+       UA class (shipping vs. Google honest UA override). Other request-header
+       variants are not represented in the cache key, so do not store. */
     for (const char *at = vary; *at != '\0';) {
         while (*at == ' ' || *at == '\t' || *at == ',') at++;
         if (*at == '\0') break;
@@ -1092,21 +1122,24 @@ static bool vary_supported(const char *vary)
         size_t length = (size_t) (end - at);
         static const char accept_encoding[] = "accept-encoding";
         static const char user_agent[] = "user-agent";
-        bool supported =
-            (length == sizeof(accept_encoding) - 1
-             && strncasecmp(at, accept_encoding, length) == 0)
-            || (length == sizeof(user_agent) - 1
-                && strncasecmp(at, user_agent, length) == 0);
+        bool is_ua = length == sizeof(user_agent) - 1
+            && strncasecmp(at, user_agent, length) == 0;
+        bool supported = is_ua
+            || (length == sizeof(accept_encoding) - 1
+                && strncasecmp(at, accept_encoding, length) == 0);
         if (!supported) return false;
+        if (is_ua && ua_variant != NULL) *ua_variant = true;
         at = *end == '\0' ? end : end + 1;
     }
     return true;
 }
 
 static bool vary_supported_classic_script(const char *vary,
-                                          bool *origin_variant)
+                                          bool *origin_variant,
+                                          bool *ua_variant)
 {
     if (origin_variant != NULL) *origin_variant = false;
+    if (ua_variant != NULL) *ua_variant = false;
     if (vary == NULL) return true;
     for (const char *at = vary; *at != '\0';) {
         while (*at == ' ' || *at == '\t' || *at == ',') at++;
@@ -1120,13 +1153,14 @@ static bool vary_supported_classic_script(const char *vary,
         static const char origin[] = "origin";
         bool is_origin = length == sizeof(origin) - 1
             && strncasecmp(at, origin, length) == 0;
-        bool supported = is_origin
+        bool is_ua = length == sizeof(user_agent) - 1
+            && strncasecmp(at, user_agent, length) == 0;
+        bool supported = is_origin || is_ua
             || (length == sizeof(accept_encoding) - 1
-                && strncasecmp(at, accept_encoding, length) == 0)
-            || (length == sizeof(user_agent) - 1
-                && strncasecmp(at, user_agent, length) == 0);
+                && strncasecmp(at, accept_encoding, length) == 0);
         if (!supported) return false;
         if (is_origin && origin_variant != NULL) *origin_variant = true;
+        if (is_ua && ua_variant != NULL) *ua_variant = true;
         at = *end == '\0' ? end : end + 1;
     }
     return true;
@@ -2677,11 +2711,12 @@ static bool cache_put_http_shared_variant(
         ? cache_find_key(session, key)
         : cache_find_resource_key(session, key, resource_context);
     bool origin_variant = false;
+    bool ua_variant = false;
     bool vary_ok = provenance != NULL
         ? vary_supported_module(vary)
         : classic_script_request
-            ? vary_supported_classic_script(vary, &origin_variant)
-            : vary_supported(vary);
+            ? vary_supported_classic_script(vary, &origin_variant, &ua_variant)
+            : vary_supported(vary, &ua_variant);
     if (cache_directive(cache_control, "no-store", NULL) || vary_star(vary)
         || !vary_ok) {
         cache_remove(session, existing);
@@ -2887,6 +2922,9 @@ static bool cache_put_http_shared_variant(
              content_type == NULL ? "" : content_type);
     cache_set_policy(entry, cache_control, vary, now_ns);
     entry->classic_script_origin_variant = origin_variant;
+    entry->vary_user_agent = ua_variant;
+    entry->google_ua_variant = ua_variant
+        && cache_request_google_ua(url, resource_context);
     entry->module_effective_url = module_effective_url;
     entry->module_initiator_origin = module_initiator_origin;
     entry->module_partition_key = module_partition_key;
@@ -2998,14 +3036,16 @@ static bool cache_revalidate_variant(
         }
     }
     bool origin_variant = entry->classic_script_origin_variant;
+    bool ua_variant = entry->vary_user_agent;
     bool vary_ok = false;
     if (provenance != NULL) {
         vary_ok = vary_supported_module(vary);
     } else if (classic_script_request) {
         vary_ok = vary == NULL || vary[0] == '\0'
-            || vary_supported_classic_script(vary, &origin_variant);
+            || vary_supported_classic_script(vary, &origin_variant,
+                                             &ua_variant);
     } else if (resource_context == NULL) {
-        vary_ok = vary_supported(vary);
+        vary_ok = vary_supported(vary, &ua_variant);
     }
     if (cache_directive(cache_control, "no-store", NULL) || vary_star(vary)
         || !vary_ok) {
@@ -3037,6 +3077,9 @@ static bool cache_revalidate_variant(
     }
     entry->stamp = ++session->clock;
     entry->classic_script_origin_variant = origin_variant;
+    entry->vary_user_agent = ua_variant;
+    entry->google_ua_variant = ua_variant
+        && cache_request_google_ua(url, resource_context);
     if (provenance != NULL && replacement_effective_url != NULL) {
         budget_free(session->budget, entry->module_effective_url);
         entry->module_effective_url = replacement_effective_url;

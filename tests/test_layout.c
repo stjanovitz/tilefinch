@@ -1719,6 +1719,7 @@ int main(int argc, char **argv)
         budget_install_lexbor(&budget);
         CHECK(test_has_sibling_subject_placed_by_anchor(&budget) == 0);
         CHECK(test_has_key_set_scope(&budget) == 0);
+        CHECK(test_has_mark_without_subject_keeps_sizes(&budget) == 0);
         CHECK(test_has_descendant_subject_and_fallback(&budget) == 0);
         return test_has_scoped_invalidation_matches_fresh(&budget);
     }

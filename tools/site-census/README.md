@@ -31,24 +31,19 @@ random source (`--deterministic-replay-seed 1`). Those sheets are set
 before the load (lab `--user-css-before-load`), as the PSP app sets its
 presentation CSS before each navigation.
 
-Runs from 2026-11-19 on set the sheets before the load (`run.json` records
-`user_css_before_load`; each page's `meta.json` mode ends in
-`+user-css-before-load`). Before, the lab applied them after the load,
-which costs a whole-sheet rebuild the PSP never does (on a large news page
-about half a second of relayout time). The frames are the same, but the
-timings are not, so the first run made this way is a new timing baseline:
-compare it only with runs made the same way. `capture` and `replay` take
-`--user-css-after-load` for the older order, for comparison with older
-runs; `replay` still accepts `--user-css-before-load`, now the default.
-
-Runs from 2026-11-19 on hide page ads (lab `--hide-page-ads`; `run.json`
-records `hide_page_ads`). Earlier runs show reserved ad slots a PSP hides,
-such as an empty black or grey band, so the first run made this way is a
-new baseline: compare it only with runs made the same way. `capture` and
-`replay` take `--show-page-ads` to leave the sheet out, for a lab built
-before the option existed (it rejects `--hide-page-ads`) or for comparison
-with older runs; each page's `meta.json` mode then ends in
-`+show-page-ads`.
+Compare timings only between runs that set the sheets at the same point.
+Setting them after the load costs a whole-sheet rebuild the PSP never does;
+the frames are the same, but the timings are not. Compare nothing between a
+run with the page-ads sheet and one without it: the layout and the frames
+differ too. `capture` and `replay` take `--user-css-after-load` for that
+order, and `--show-page-ads` to leave the page-ads sheet out, for a lab that
+rejects `--hide-page-ads` or to compare with a run made without it. A run
+without the sheet shows the reserved ad slots a PSP hides, such as an empty
+black or grey band. A replay's `run.json` records both choices
+(`user_css_before_load`, `hide_page_ads`). Each page's `meta.json` mode, in a
+capture too, carries `+user-css-before-load` and `+show-page-ads`, in that
+order, when each applies. A run whose `run.json` lacks a field predates that
+option: its sheets were set after the load, or its page ads were not hidden.
 
 The command script runs the page for 150 frames of 33 ms,
 renders the top and two scrolled screens, runs the `census` lab command
@@ -77,7 +72,7 @@ used (`ticks`). Compare runs only within one mode: pump turns also add the
 idle work's time, memory and relayouts to the visit. A capture uses the
 same frames, so it records the image responses the queue requests.
 
-There are five replay passes, each writing its own JSONL:
+There are six replay passes, each writing its own JSONL:
 
 - the metrics pass (default): what the census and `compare.py` read. Each
   page runs `--repeat` times (default 3) and every timing is the minimum

@@ -31,6 +31,8 @@ void navigation_stream_destroy_staging(
     stream->stylesheet_inputs = NULL;
     stream->stylesheet_input_count = 0;
     stylesheet_document_resources_destroy(&stream->stylesheet_resources);
+    if (!stream->runtime_transferred)
+        script_runtime_set_images(stream->runtime, NULL);
     images_destroy(&stream->canvas_images);
     if (!stream->runtime_transferred) {
         script_runtime_destroy(stream->runtime);

@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -56,7 +57,11 @@ def page(image):
             '<p>Text.</p><img src="%s" width="4" height="4">' % image).encode()
 
 
-PAGES = {'/slow.html': page('/slow.png'), '/stuck.html': page('/stuck.png')}
+PAGES = {'/slow.html': page('/slow.png'), '/stuck.html': page('/stuck.png'),
+         '/first.html': b'''<!doctype html><title>First</title>
+             <script>fetch('/delay').then(() => location.href='/next.html')</script>''',
+         '/next.html': b'''<!doctype html><title>Next</title>
+             <link rel=stylesheet href="/page.css"><p>Welcome</p>'''}
 
 
 class CaptureDrainTest(unittest.TestCase):
@@ -68,6 +73,10 @@ class CaptureDrainTest(unittest.TestCase):
                 chunk = None
                 if self.path in PAGES:
                     body, kind = PAGES[self.path], 'text/html; charset=utf-8'
+                elif self.path == '/delay':
+                    body, kind, chunk = b'ok', 'text/plain', 2
+                elif self.path == '/page.css':
+                    body, kind = b'p{color:red}', 'text/css'
                 elif self.path == '/slow.png':
                     body, kind, chunk = png(), 'image/png', SLOW_CHUNK
                 elif self.path == '/stuck.png':
@@ -139,6 +148,19 @@ class CaptureDrainTest(unittest.TestCase):
             if fields.get('url', '').endswith(image):
                 records.append(fields)
         return records
+
+    def test_navigation_during_drain_keeps_next_document_styles(self):
+        commands = self.root / 'commands'
+        commands.write_text('pump 1 1\ndrain-fetches 5000\nstatus\npump 8 16\nstatus\nquit\n')
+        run = subprocess.run(
+            [str(LAB), '--url', self.origin + '/first.html', '--fetch-scripts',
+             '--commands', str(commands), '--no-loop-capture',
+             '--output', str(self.root / 'out.ppm')],
+            cwd=self.root, capture_output=True, text=True, timeout=15, check=True)
+        after = run.stdout.split('drain-fetches drained=yes', 1)[1]
+        self.assertIn('title="First"', after)
+        self.assertIn('title="Next"', after)
+        self.assertIn('resources stylesheets=1/1', after)
 
     def test_script_drains_only_when_asked_and_just_before_quit(self):
         plain = census.command_script('F', False).splitlines()

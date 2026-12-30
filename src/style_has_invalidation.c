@@ -45,18 +45,75 @@ lxb_dom_node_t *style_direction_root(lxb_dom_node_t *node)
     return found;
 }
 
-/* Form state can select outside a changed subtree. In particular, radio
-   groups need no form at all. Look only a short distance into a new
-   subtree before conceding that it could contain a control. */
-static bool style_tree_changes_controls(const lxb_dom_node_t *node)
+lxb_dom_node_t *style_choice_root(lxb_dom_node_t *parent)
 {
-    const lxb_dom_node_t *at = node;
-    for (unsigned steps = 0; at != NULL && steps < 64; steps++) {
-        if (at->type == LXB_DOM_NODE_TYPE_ELEMENT
-            && (at->local_name == LXB_TAG_INPUT || at->local_name == LXB_TAG_SELECT
-                || at->local_name == LXB_TAG_BUTTON || at->local_name == LXB_TAG_TEXTAREA
-                || at->local_name == LXB_TAG_OPTION || at->local_name == LXB_TAG_LEGEND))
-            return true;
+    if (parent == NULL) return NULL;
+    if (parent->type == LXB_DOM_NODE_TYPE_ELEMENT
+        && parent->local_name == LXB_TAG_FIELDSET
+        && document_attribute(parent, "disabled", NULL) != NULL)
+        return parent;
+    /* option_checked() / select_choice() walk arbitrary descendants of
+       <select>, stopping at nested <select> or shadow carriers. */
+    for (lxb_dom_node_t *at = parent;
+         at != NULL && at->type == LXB_DOM_NODE_TYPE_ELEMENT
+         && !document_node_is_shadow_carrier(at);
+         at = at->parent) {
+        if (at->local_name == LXB_TAG_SELECT) return at;
+    }
+    return NULL;
+}
+
+lxb_dom_node_t *style_choice_attribute_root(lxb_dom_node_t *node,
+                                            const char *attribute,
+                                            size_t length)
+{
+    if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT
+        || attribute == NULL) return NULL;
+    if (node->local_name == LXB_TAG_OPTION) {
+        if ((length == 8u && strncasecmp(attribute, "disabled", 8u) == 0)
+            || (length == 8u && strncasecmp(attribute, "selected", 8u) == 0)
+            || (length == 30u
+                && strncasecmp(attribute, "data-tilefinch-option-selected",
+                               30u) == 0)) {
+            lxb_dom_node_t *root = style_choice_root(node->parent);
+            return root != NULL && root->local_name == LXB_TAG_SELECT
+                ? root : NULL;
+        }
+    } else if (node->local_name == LXB_TAG_OPTGROUP
+               && length == 8u && strncasecmp(attribute, "disabled", 8u) == 0) {
+        lxb_dom_node_t *root = style_choice_root(node->parent);
+        return root != NULL && root->local_name == LXB_TAG_SELECT
+            ? root : NULL;
+    }
+    return NULL;
+}
+
+bool style_node_is_control(const lxb_dom_node_t *node)
+{
+    return node->type == LXB_DOM_NODE_TYPE_ELEMENT
+        && (node->local_name == LXB_TAG_INPUT
+            || node->local_name == LXB_TAG_SELECT
+            || node->local_name == LXB_TAG_TEXTAREA
+            || node->local_name == LXB_TAG_BUTTON);
+}
+
+/* Form state can select outside a changed subtree. In particular, radio
+   groups need no form at all. */
+bool style_tree_holds_controls(const lxb_dom_node_t *node, bool children,
+                               unsigned limit)
+{
+    const lxb_dom_node_t *at = children ? node->first_child : node;
+    for (unsigned steps = 0; at != NULL; steps++) {
+        if (steps >= limit) return true;
+        if (at->type == LXB_DOM_NODE_TYPE_ELEMENT)
+            switch (at->local_name) {
+            case LXB_TAG_FORM:
+            case LXB_TAG_INPUT: case LXB_TAG_SELECT: case LXB_TAG_BUTTON:
+            case LXB_TAG_TEXTAREA: case LXB_TAG_OPTION:
+            case LXB_TAG_OPTGROUP: case LXB_TAG_FIELDSET:
+            case LXB_TAG_LEGEND: return true;
+            default: break;
+            }
         if (at->first_child != NULL) {
             at = at->first_child;
             continue;
@@ -65,31 +122,24 @@ static bool style_tree_changes_controls(const lxb_dom_node_t *node)
         if (at == node) return false;
         at = at->next;
     }
-    return true;
+    return false;
 }
 
 StyleMutationReach style_mutation_reach(
-    const Stylesheet *sheet, bool reads_controls, uint16_t effects,
+    const Stylesheet *sheet, bool reads_controls, bool touches_controls,
+    uint16_t effects,
     const lxb_dom_node_t *node, const char *attribute, size_t length)
 {
     if (effects & SCRIPT_MUTATION_EFFECT_AUTHOR_DATA)
         return stylesheet_selectors_reference_attribute_prefix(sheet, attribute, length)
             ? STYLE_REACH_LOCAL : STYLE_REACH_MEASUREMENTS;
     if (!reads_controls) return STYLE_REACH_LOCAL;
-    if (effects & SCRIPT_MUTATION_EFFECT_MARKUP)
-        return STYLE_REACH_CONTROLS; /* removed children are no longer enumerable */
-    if (effects & SCRIPT_MUTATION_EFFECT_CHILD_LIST)
-        return style_tree_changes_controls(node)
-            ? STYLE_REACH_CONTROLS : STYLE_REACH_LOCAL;
-    if (effects & SCRIPT_MUTATION_EFFECT_TEXT) {
-        /* Setting element.textContent replaces the entire child list. */
-        if (!node || node->type == LXB_DOM_NODE_TYPE_ELEMENT) return STYLE_REACH_CONTROLS;
-        for (; node != NULL; node = node->parent)
-            if (node->type == LXB_DOM_NODE_TYPE_ELEMENT
-                && node->local_name == LXB_TAG_TEXTAREA) return STYLE_REACH_CONTROLS;
-    }
+    if (touches_controls) return STYLE_REACH_CONTROLS;
     if (!(effects & SCRIPT_MUTATION_EFFECT_ATTRIBUTE) || node == NULL
         || node->type != LXB_DOM_NODE_TYPE_ELEMENT) return STYLE_REACH_LOCAL;
+    if (attribute && ((length == 2 && !strncasecmp(attribute, "id", 2))
+        || (length == 4 && !strncasecmp(attribute, "form", 4))))
+        return STYLE_REACH_CONTROLS;
     switch (node->local_name) {
     case LXB_TAG_OPTION:
         if (attribute && length == sizeof("data-tilefinch-option-selected") - 1
@@ -111,14 +161,17 @@ StyleMutationReach style_mutation_reach(
         const lxb_dom_node_t *at = node->parent;
         while (at && at->local_name != LXB_TAG_FORM
                && at->local_name != LXB_TAG_FIELDSET) at = at->parent;
-        if (!at) return STYLE_REACH_LOCAL;
+        if (!at && !document_attribute((lxb_dom_node_t *)node, "form", NULL)
+            && !document_control_parser_form_owner((lxb_dom_node_t *)node))
+            return STYLE_REACH_LOCAL;
         break;
     }
     default: return STYLE_REACH_LOCAL;
     }
     static const char names[][10] = {
         "value", "checked", "required", "disabled", "readonly", "type",
-        "name", "min", "max", "selected"
+        "name", "min", "max", "selected", "multiple", "size", "step",
+        "pattern", "minlength", "maxlength"
     };
     for (size_t i = 0; attribute != NULL && i < sizeof(names) / sizeof(names[0]); i++)
         if (length == strlen(names[i]) && strncasecmp(attribute, names[i], length) == 0)
@@ -141,6 +194,9 @@ typedef struct {
     uint8_t relation;
     uint8_t region;
     bool escapes;
+    /* The argument reads form state (has_pseudo_reads_choice): it escapes
+       only for a change under a <select> or a disabled <fieldset>. */
+    bool choice;
     /* Relation other: a descendant or child combinator follows the anchor,
        so every subject lies under the anchor, not only under its parent. */
     bool below_anchor;
@@ -172,13 +228,15 @@ enum { HAS_ROLE_ANCHOR = 1, HAS_ROLE_SUBJECT = 2, HAS_ROLE_UNPLACED = 4 };
    siblings when the argument tests positions or adjacency (sibling: a new
    or removed sibling cannot otherwise move whether an element matches),
    in the whole parent subtree when a position or adjacency change reaches
-   descendants (wide), and on the parent whose :empty state a change can
-   flip (empty). */
+   descendants (wide), among the choices of an enclosing <select> or
+   disabled <fieldset> (choice), and on the parent whose :empty state a
+   change can flip (empty). */
 enum {
     HAS_FEATURE_NARROW = 1,
     HAS_FEATURE_WIDE = 2,
     HAS_FEATURE_EMPTY = 4,
-    HAS_FEATURE_SIBLING = 8
+    HAS_FEATURE_SIBLING = 8,
+    HAS_FEATURE_CHOICE = 16
 };
 
 typedef struct {
@@ -204,6 +262,7 @@ struct StyleHasPlan {
     StyleHasPlanKey *features;
     size_t feature_count, feature_capacity;
     bool wide_features;
+    bool choice_features;
     /* Some key is an attribute name (a compound with no id, class or tag),
        so elements offer their attribute names as keys too. */
     bool attribute_keys;
@@ -566,6 +625,44 @@ static size_t has_nth_of(const char *text, size_t at, size_t end)
     return end;
 }
 
+static bool has_pseudo_escapes_name(const char *text, size_t b, size_t e)
+{
+    return has_name_is(text, b, e, "disabled")
+        || has_name_is(text, b, e, "enabled");
+}
+
+/* Form state an insertion or removal can move outside its own subtree only
+   through an enclosing <select> (the option it falls back to) or disabled
+   <fieldset> (its first legend): style_choice_root. Radio groups and
+   default buttons are the control-change paths' concern. */
+static bool has_pseudo_reads_choice(const char *text, size_t b, size_t e)
+{
+    return has_name_is(text, b, e, "checked")
+        || has_name_is(text, b, e, "read-only")
+        || has_name_is(text, b, e, "read-write")
+        || has_name_is(text, b, e, "valid")
+        || has_name_is(text, b, e, "invalid")
+        || has_name_is(text, b, e, "user-valid")
+        || has_name_is(text, b, e, "user-invalid")
+        || has_name_is(text, b, e, "default")
+        || has_name_is(text, b, e, "indeterminate");
+}
+
+static bool has_argument_reads_choice(const char *text, size_t at,
+                                      size_t end, unsigned depth)
+{
+    if (depth > HAS_NESTING_LIMIT) return true;
+    HasPseudo pseudo;
+    while (has_next_pseudo(text, &at, end, &pseudo)) {
+        if (pseudo.functional
+                ? has_argument_reads_choice(text, pseudo.argument_begin,
+                                            pseudo.argument_end, depth + 1u)
+                : has_pseudo_reads_choice(text, pseudo.name_begin,
+                                          pseudo.name_end)) return true;
+    }
+    return false;
+}
+
 /* Whether a :has() argument can read an element outside its anchor's
    region: an ancestor or sibling combinator under :is()/:not() (it can
    climb above the anchor), :disabled/:enabled (a disabled fieldset
@@ -580,8 +677,7 @@ static bool has_argument_escapes(const char *text, size_t at, size_t end,
     while (has_next_pseudo(text, &cursor, end, &pseudo)) {
         size_t b = pseudo.name_begin, e = pseudo.name_end;
         if (!pseudo.functional) {
-            if (has_name_is(text, b, e, "disabled")
-                || has_name_is(text, b, e, "enabled")) return true;
+            if (has_pseudo_escapes_name(text, b, e)) return true;
             continue;
         }
         size_t ab = pseudo.argument_begin, ae = pseudo.argument_end;
@@ -816,6 +912,7 @@ static void has_add_feature(StyleHasPlan *plan, uint32_t hash, size_t entry,
     plan->features[plan->feature_count++] =
         (StyleHasPlanKey) {hash, (uint16_t) entry, role};
     if ((role & HAS_FEATURE_WIDE) != 0) plan->wide_features = true;
+    if ((role & HAS_FEATURE_CHOICE) != 0) plan->choice_features = true;
 }
 
 static bool has_compound_positional(const char *text, size_t at, size_t end)
@@ -851,6 +948,7 @@ static void has_collect_argument_items(HasAnalysis *analysis, size_t index,
            the rightmost element through their descendants. */
         bool wide = has_argument_escapes(text, at, item_end,
                                          lead == '+' || lead == '~', 0);
+        bool choice = has_argument_reads_choice(text, at, item_end, 0);
         bool sibling = false;
         for (size_t i = 0; i < count; i++) {
             char combinator = compounds[i].combinator;
@@ -881,6 +979,7 @@ static void has_collect_argument_items(HasAnalysis *analysis, size_t index,
                 || has_compound_positional(text, last->begin, last->end);
             uint8_t role = (uint8_t) (HAS_FEATURE_NARROW
                 | (wide ? HAS_FEATURE_WIDE : 0)
+                | (choice ? HAS_FEATURE_CHOICE : 0)
                 | (empty ? HAS_FEATURE_EMPTY : 0)
                 | (adjacent ? HAS_FEATURE_SIBLING : 0));
             for (size_t k = 0; k < key_count; k++)
@@ -946,6 +1045,8 @@ static void has_add_entry(HasAnalysis *analysis, uint8_t relation,
     entry->escapes = has_argument_escapes(
         analysis->text, argument_begin, argument_end,
         (entry->region & STYLE_HAS_REGION_SIBLINGS) != 0, 0);
+    entry->choice = has_argument_reads_choice(
+        analysis->text, argument_begin, argument_end, 0);
 }
 
 /* One :focus-within of the rule, `relation` to its subject. The answer
@@ -1368,6 +1469,24 @@ static const char *has_entry_text(const Stylesheet *sheet,
     return text;
 }
 
+/* The rows of style_pseudo_attributes, a bit each, that an attribute called
+   `name` answers for; `control`: on a form control, or on any element. */
+static uint64_t has_attribute_pseudos(const char *name, size_t name_length,
+                                      bool control)
+{
+    uint64_t rows = 0;
+    for (size_t i = 0; name_length != 0 && i < style_pseudo_attribute_count;
+         i++) {
+        const StylePseudoAttribute *pseudo = &style_pseudo_attributes[i];
+        if ((control || !pseudo->controls)
+            && tolower((unsigned char) name[0]) == pseudo->attribute[0]
+            && name_length == strlen(pseudo->attribute)
+            && strncasecmp(name, pseudo->attribute, name_length) == 0)
+            rows |= UINT64_C(1) << i;
+    }
+    return rows;
+}
+
 /* Whether selector `text` may read the attribute `name`: through an
    attribute selector ([name], [name=...], [name~=...] and the other
    operators) or a pseudo-class that reads it (style_pseudo_attributes).
@@ -1377,10 +1496,13 @@ static const char *has_entry_text(const Stylesheet *sheet,
    parser, so it reads every attribute (e.g. [s\74 yle] after a CSSOM
    write); pseudo-classes compare without ASCII case. `prefix` is set for
    names that may be truncated (the mutation journal bounds them), which
-   then match any attribute name they begin. */
+   then match any attribute name they begin. `pseudos` has the
+   pseudo-classes that read the name (has_attribute_pseudos): one lookup
+   answers for every rule. */
 static bool has_selector_reads_attribute(const char *text, size_t length,
                                          const char *name,
-                                         size_t name_length, bool prefix)
+                                         size_t name_length, bool prefix,
+                                         uint64_t pseudos)
 {
     for (size_t i = 0; i < length; i++) {
         if (text[i] != '[') continue;
@@ -1404,21 +1526,19 @@ static bool has_selector_reads_attribute(const char *text, size_t length,
             || text[at] == '$' || text[at] == '*'
             || isspace((unsigned char) text[at])) return true;
     }
-    for (size_t i = 0; i < style_pseudo_attribute_count; i++) {
-        const StylePseudoAttribute *pseudo = &style_pseudo_attributes[i];
-        if (name_length == strlen(pseudo->attribute)
-            && strncasecmp(name, pseudo->attribute, name_length) == 0
-            && has_text_contains(text, 0, length, pseudo->pseudo))
+    for (size_t i = 0; pseudos != 0; i++, pseudos >>= 1)
+        if ((pseudos & 1u) != 0
+            && has_text_contains(text, 0, length,
+                                 style_pseudo_attributes[i].pseudo))
             return true;
-    }
     return false;
 }
 
 static bool has_entry_relevant(const Stylesheet *sheet,
                                const StyleHasPlan *plan,
                                const StyleHasPlanEntry *entry,
-                               const char *attribute, const uint32_t *tokens,
-                               size_t token_count)
+                               const char *attribute, uint64_t pseudos,
+                               const uint32_t *tokens, size_t token_count)
 {
     if (entry->focus) {
         /* Only a focus move (or an unknown write) moves a :focus-within;
@@ -1443,7 +1563,7 @@ static bool has_entry_relevant(const Stylesheet *sheet,
     size_t length = 0;
     const char *text = has_entry_text(sheet, entry, &length);
     return text == NULL || has_selector_reads_attribute(
-        text, length, attribute, strlen(attribute), true);
+        text, length, attribute, strlen(attribute), true, pseudos);
 }
 
 /* ---- The walk. -------------------------------------------------------- */
@@ -1680,17 +1800,26 @@ static bool has_note_change(const Stylesheet *sheet, lxb_dom_node_t *node,
         .stats = stats == NULL ? &scratch : stats
     };
     /* Where an escaping argument's reads can reach anchors from: the
-       changed element's subtree, or the changed child list's parent's. */
+       changed element's subtree, or the changed child list's parent's
+       (widened to an enclosing <select> / disabled <fieldset> choice root). */
     lxb_dom_node_t *base = structure && node->parent != NULL
         && node->parent->type == LXB_DOM_NODE_TYPE_ELEMENT
         ? node->parent : node;
+    lxb_dom_node_t *choice = structure
+        ? style_choice_root(base)
+        : (attribute != NULL
+           ? style_choice_attribute_root(node, attribute, strlen(attribute))
+           : NULL);
+    if (choice != NULL) base = choice;
+    const uint64_t pseudos = attribute == NULL ? 0 : has_attribute_pseudos(
+        attribute, strlen(attribute), style_node_is_control(node));
     bool any = false, siblings = false, wiped = false;
     for (size_t i = 0; i < plan->entry_count; i++) {
         const StyleHasPlanEntry *entry = &plan->entries[i];
         if (relevant != NULL ? !HAS_BIT(relevant, i)
             : structure ? (bloom & style_has_entry_bloom_bit(i)) == 0
-            : !has_entry_relevant(sheet, plan, entry, attribute, tokens,
-                                  token_count)) continue;
+            : !has_entry_relevant(sheet, plan, entry, attribute, pseudos,
+                                  tokens, token_count)) continue;
         walk.relevant[i >> 5] |= UINT32_C(1) << (i & 31u);
         any = true;
         if (entry->custom_names != 0) {
@@ -1708,7 +1837,8 @@ static bool has_note_change(const Stylesheet *sheet, lxb_dom_node_t *node,
         /* An escaping argument's anchors under `base` style only elements
            under it: their subjects are themselves, their descendants, or
            (relation other) their parent's descendants. */
-        if (entry->escapes) {
+        if (entry->escapes
+            || (entry->choice && (!structure || choice != NULL))) {
             has_add_root(pending, base);
             has_mark(pending, plan, i, false);
         }
@@ -1891,6 +2021,8 @@ typedef struct {
     bool any;
     bool sibling_region;
     bool unbounded;
+    /* The change lies under a style_choice_root. */
+    bool choice;
 } HasTreeProbe;
 
 static void has_tree_hit(HasTreeProbe *probe, size_t index)
@@ -1899,6 +2031,7 @@ static void has_tree_hit(HasTreeProbe *probe, size_t index)
     probe->hit[index >> 5] |= UINT32_C(1) << (index & 31u);
     probe->any = true;
     if (entry->relation == STYLE_HAS_RELATION_OTHER || entry->escapes
+        || (entry->choice && probe->choice)
         || entry->anchor_key == 0) probe->unbounded = true;
     if ((entry->region & STYLE_HAS_REGION_SIBLINGS) != 0)
         probe->sibling_region = true;
@@ -1970,6 +2103,9 @@ static bool has_tree_probe(HasTreeProbe *probe, lxb_dom_node_t *node,
     const StyleHasPlan *plan = probe->plan;
     bool elements = false, text = false;
     size_t visited = 0;
+    lxb_dom_node_t *choice = plan->wide_features || plan->choice_features
+        ? style_choice_root(parent) : NULL;
+    probe->choice = choice != NULL;
     /* Elements the change adds or removes. */
     probe->role = HAS_FEATURE_NARROW;
     for (lxb_dom_node_t *child = node != NULL ? node : parent->first_child;
@@ -1997,9 +2133,11 @@ static bool has_tree_probe(HasTreeProbe *probe, lxb_dom_node_t *node,
             if (++siblings > HAS_TREE_SUBTREE_LIMIT) return false;
             (void) has_element_keys(plan, child, has_tree_feature, probe);
         }
-        if (plan->wide_features) {
-            probe->role = HAS_FEATURE_WIDE;
-            if (!has_tree_subtree(probe, parent, false)) return false;
+        if (plan->wide_features || choice != NULL) {
+            probe->role = HAS_FEATURE_WIDE
+                | (choice != NULL ? HAS_FEATURE_CHOICE : 0);
+            if (!has_tree_subtree(probe, choice != NULL ? choice : parent,
+                                  false)) return false;
         }
     }
     if (parent->type == LXB_DOM_NODE_TYPE_ELEMENT) {
@@ -2147,7 +2285,7 @@ static bool has_prefix_matches(const char *text, size_t length,
 {
     char buffer[256];
     size_t item = 0, open = 0;
-    unsigned depth = 0;
+    unsigned round = 0, square = 0;
     char quote = 0;
     for (size_t at = 0; at < length; at++) {
         char c = text[at];
@@ -2158,17 +2296,25 @@ static bool has_prefix_matches(const char *text, size_t length,
         }
         if (c == '\\') { at++; continue; }
         if (c == '"' || c == '\'') { quote = c; continue; }
-        if (c == ',' && depth == 0) { item = at + 1; continue; }
-        if (c == '(' || c == '[') { depth++; continue; }
-        if (c == ')' || c == ']') { if (depth != 0) depth--; continue; }
+        if (c == ',' && round == 0 && square == 0) {
+            item = at + 1;
+            open = item;
+            continue;
+        }
+        if (c == '(') { round++; continue; }
+        if (c == ')') { if (round != 0) round--; continue; }
+        if (c == '[') { square++; continue; }
+        if (c == ']') { if (square != 0) square--; continue; }
         if (c != ':') continue;
+        unsigned depth = round + square;
         if (depth == 0) open = at;
         if (length - at < 5 || strncasecmp(text + at, ":has(", 5) != 0)
             continue;
         size_t cut = depth == 0 ? at : open;
+        if (cut < item) return true;
         while (item < cut && isspace((unsigned char) text[item])) item++;
         size_t prefix = cut - item;
-        if (prefix + 2 > sizeof(buffer)) return true;
+        if (prefix > sizeof(buffer) - 2u) return true;
         memcpy(buffer, text + item, prefix);
         if (prefix == 0 || isspace((unsigned char) buffer[prefix - 1])
             || strchr(">+~", buffer[prefix - 1]) != NULL)
@@ -2892,6 +3038,25 @@ static bool has_argument_compound_escapes(const char *text, size_t at,
     return false;
 }
 
+/* Form state the changed subtree's own keys do not cover under a
+   style_choice_root: there the reach test assumes every anchor. */
+static bool has_argument_keys_read_choice(const char *text, size_t at,
+                                          size_t end, unsigned depth)
+{
+    if (depth > HAS_NESTING_LIMIT) return true;
+    HasPseudo pseudo;
+    while (has_next_pseudo(text, &at, end, &pseudo)) {
+        size_t b = pseudo.name_begin, e = pseudo.name_end;
+        if (pseudo.functional
+                ? has_argument_keys_read_choice(text, pseudo.argument_begin,
+                                                pseudo.argument_end,
+                                                depth + 1u)
+                : has_pseudo_escapes_name(text, b, e)
+                    || has_pseudo_reads_choice(text, b, e)) return true;
+    }
+    return false;
+}
+
 /* One :has() argument [at, end): plain items go into the Bloom set; the
    regions the others reach from the anchor are returned. */
 static uint8_t has_argument_keys_of(const char *text, size_t at, size_t end,
@@ -2922,6 +3087,8 @@ static uint8_t has_argument_keys_of(const char *text, size_t at, size_t end,
                 keys->any = true;
                 return 0;
             }
+            keys->choice = keys->choice || has_argument_keys_read_choice(
+                text, compounds[i].begin, compounds[i].end, 0);
             if (plain[i] == 0
                 || compounds[i].combinator == '+'
                 || compounds[i].combinator == '~'
@@ -3075,7 +3242,9 @@ bool style_has_argument_keys_reach(const StyleHasArgumentKeys *keys,
                                    const lxb_dom_node_t *parent)
 {
     if (keys == NULL || parent == NULL || keys->any
-        || parent->type != LXB_DOM_NODE_TYPE_ELEMENT) return true;
+        || parent->type != LXB_DOM_NODE_TYPE_ELEMENT
+        || (keys->choice && style_choice_root((lxb_dom_node_t *) parent)
+                                != NULL)) return true;
     StyleHasPlan plan = {.attribute_keys = true};
     size_t visited = 0;
     /* A plain argument needs both its last and its first key: with either
@@ -3650,7 +3819,7 @@ static bool has_values_equal(const char *old_value, size_t old_length,
 }
 
 static bool has_selector_attribute_change_sensitive(
-    const char *selector, size_t selector_length,
+    const char *selector, size_t selector_length, uint64_t pseudos,
     const char *name, size_t name_length,
     const char *old_value, size_t old_length,
     const char *new_value, size_t new_length)
@@ -3662,7 +3831,8 @@ static bool has_selector_attribute_change_sensitive(
         && has_ascii_equal(name, "class", 5);
     bool is_id = name_length == 2 && has_ascii_equal(name, "id", 2);
     if (has_selector_reads_attribute(
-            selector, selector_length, name, name_length, false)) return true;
+            selector, selector_length, name, name_length, false,
+            pseudos)) return true;
     if (is_class) {
         return has_selector_mentions_changed_class(
             selector, selector_length, old_value, old_length,
@@ -3684,9 +3854,22 @@ bool stylesheet_attribute_change_may_affect_has(
     const char *old_value, size_t old_length,
     const char *new_value, size_t new_length)
 {
+    return stylesheet_element_attribute_change_may_affect_has(
+        sheet, NULL, name, name_length, old_value, old_length,
+        new_value, new_length);
+}
+
+bool stylesheet_element_attribute_change_may_affect_has(
+    const Stylesheet *sheet, const lxb_dom_node_t *element,
+    const char *name, size_t name_length,
+    const char *old_value, size_t old_length,
+    const char *new_value, size_t new_length)
+{
     if (has_values_equal(
             old_value, old_length, new_value, new_length)) return false;
     if (sheet == NULL || name == NULL || name_length == 0) return true;
+    const bool control = element == NULL || style_node_is_control(element);
+    const uint64_t pseudos = has_attribute_pseudos(name, name_length, control);
     /* Only rules containing ":has(" can answer yes; scanning every rule's
        text per write cost chatgpt.com ~145 us a setAttribute on the host
        (1,157 rules). The index is a memo on a const sheet. */
@@ -3701,14 +3884,14 @@ bool stylesheet_attribute_change_may_affect_has(
                 if (rule->selector != NULL
                     && has_selector_reads_attribute(
                         rule->selector, rule->selector_length, name,
-                        name_length, false)) return true;
+                        name_length, false, 0)) return true;
             }
             for (size_t k = 0; k < sheet->has_custom_rule_count; k++) {
                 const char *selector = sheet->custom_rules[
                     sheet->has_custom_rule_indices[k]].selector;
                 if (has_selector_reads_attribute(
                         selector, strlen(selector), name, name_length,
-                        false))
+                        false, 0))
                     return true;
             }
             if (sheet->has_class_hash_count == 0) return false;
@@ -3738,10 +3921,13 @@ bool stylesheet_attribute_change_may_affect_has(
             }
             return false;
         }
-        /* Apart from class and id, the answer is the name's alone. */
+        /* Apart from class and id, the answer is the name's alone; not kept
+           is the rare one a form control's own rows give. */
         bool is_id = name_length == 2 && has_ascii_equal(name, "id", 2);
         char lowered[STYLE_HAS_ATTRIBUTE_MEMO_NAME];
-        bool memoized = !is_id && name_length < sizeof(lowered);
+        bool memoized = !is_id && name_length < sizeof(lowered)
+            && (pseudos == 0 || !control
+                || pseudos == has_attribute_pseudos(name, name_length, false));
         Stylesheet *memo_sheet = (Stylesheet *) sheet;
         if (memoized) {
             for (size_t i = 0; i < name_length; i++)
@@ -3759,7 +3945,7 @@ bool stylesheet_attribute_change_may_affect_has(
             const StyleRule *rule = &sheet->rules[sheet->has_rule_indices[k]];
             sensitive = rule->selector != NULL
                 && has_selector_attribute_change_sensitive(
-                    rule->selector, rule->selector_length,
+                    rule->selector, rule->selector_length, pseudos,
                     name, name_length, old_value, old_length,
                     new_value, new_length);
         }
@@ -3768,7 +3954,7 @@ bool stylesheet_attribute_change_may_affect_has(
             const char *selector = sheet->custom_rules[
                 sheet->has_custom_rule_indices[k]].selector;
             sensitive = has_selector_attribute_change_sensitive(
-                selector, strlen(selector), name, name_length,
+                selector, strlen(selector), pseudos, name, name_length,
                 old_value, old_length, new_value, new_length);
         }
         if (memoized) {
@@ -3789,14 +3975,14 @@ bool stylesheet_attribute_change_may_affect_has(
         const StyleRule *rule = &sheet->rules[i];
         if (rule->selector != NULL
             && has_selector_attribute_change_sensitive(
-                rule->selector, rule->selector_length,
+                rule->selector, rule->selector_length, pseudos,
                 name, name_length, old_value, old_length,
                 new_value, new_length)) return true;
     }
     for (size_t i = 0; i < sheet->custom_rule_count; i++) {
         const char *selector = sheet->custom_rules[i].selector;
         if (has_selector_attribute_change_sensitive(
-                selector, strlen(selector), name, name_length,
+                selector, strlen(selector), pseudos, name, name_length,
                 old_value, old_length, new_value, new_length)) return true;
     }
     return false;

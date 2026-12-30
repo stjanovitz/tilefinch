@@ -69,6 +69,7 @@ set(TILEFINCH_ENGINE_SOURCES
     src/bot_wall.c
     src/content_blocker.c
     src/content_security_policy.c
+    src/security_gate.c
     src/controller.c
     src/media_discovery.c
     src/media_candidates.c
@@ -173,6 +174,7 @@ set(TILEFINCH_ENGINE_SOURCES
     src/resource_integrity.c
     src/resources.c
     src/resources_fonts.c
+    src/hex_encode.c
     src/sha256.c
     src/web_crypto.c
     src/script_admission.c
@@ -498,7 +500,9 @@ if(PSP_BROWSER_DISABLE_TRACE)
     target_compile_definitions(tilefinch_core PRIVATE TILEFINCH_NO_TRACE=1)
 endif()
 if(NOT PSP_BROWSER_ENABLE_FETCH_TRACE)
-    target_compile_definitions(tilefinch_core PRIVATE TILEFINCH_NO_FETCH_TRACE=1)
+    # PUBLIC: with the PSP's own transport it makes
+    # fetch_background_transport_available() an inline constant (fetch.h).
+    target_compile_definitions(tilefinch_core PUBLIC TILEFINCH_NO_FETCH_TRACE=1)
 endif()
 if(TILEFINCH_OWNER_CHECKS)
     # PUBLIC: the check adds owner fields to Budget, so every consumer must
@@ -569,13 +573,7 @@ elseif(PSP_BROWSER_CURL_IMPERSONATE_LIBRARY)
         TILEFINCH_CURL_IMPERSONATE=1
         TILEFINCH_CURL_IMPERSONATE_TARGET="${PSP_BROWSER_CURL_IMPERSONATE_TARGET}")
 elseif(PSP_BROWSER_LIBCURL_TRANSPORT)
-    if(PSP AND PSP_BROWSER_CURL_STUB)
-        # Hermetic replay never issues a transfer, so a no-op stub TU can
-        # satisfy fetch.c's curl references and drop the SDK's static
-        # libcurl + mbedtls + zlib (~1MB of text the 64MB device keeps).
-        target_sources(tilefinch_core PRIVATE src/fetch_curl_stub.c)
-        target_link_libraries(tilefinch_core PUBLIC lexbor_static qjs)
-    elseif(PSP)
+    if(PSP)
         if(NOT EXISTS "${PSP_BROWSER_PSP_CA_BUNDLE}")
             message(FATAL_ERROR
                 "Real PSP networking requires PSP_BROWSER_PSP_CA_BUNDLE: ${PSP_BROWSER_PSP_CA_BUNDLE}")
@@ -613,7 +611,10 @@ if(PSP_BROWSER_FREETYPE_AVAILABLE)
 endif()
 
 if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
-    target_compile_options(tilefinch_core PRIVATE -Wall -Wextra -Wpedantic -Werror=implicit-function-declaration)
+    target_compile_options(tilefinch_core PRIVATE
+        -Wall -Wextra -Wpedantic
+        -Werror=implicit-function-declaration
+        -Werror=format-security)
     set_property(SOURCE src/generated/js_bootstrap.c
         src/js_bootstrap_shipping_twin.c APPEND PROPERTY
         COMPILE_OPTIONS -Wno-overlength-strings)

@@ -24,12 +24,50 @@
     return start === 0 ? text : output + text.slice(start);
   };
   const cssName = globalThis.__tilefinchCssName,
-    NativeWeakMap = WeakMap,
+    defineProperty = Object.defineProperty,
+    getDescriptor = Object.getOwnPropertyDescriptor,
+    setPrototypeOf = Object.setPrototypeOf,
+    freezeObject = Object.freeze,
+    makeSafe = (Ctor, names) => {
+      class Safe extends Ctor {}
+      const proto = Safe.prototype, src = Ctor.prototype;
+      for (let i = 0; i < names.length; i++) {
+        const desc = getDescriptor(src, names[i]);
+        if (desc) defineProperty(proto, names[i], desc);
+      }
+      setPrototypeOf(proto, null);
+      freezeObject(proto);
+      freezeObject(Safe);
+      return Safe;
+    },
+    SafeSet = makeSafe(Set, [
+      "add", "delete", "has", "clear", "forEach", "size",
+      "values", "keys", "entries", Symbol.iterator,
+    ]),
+    SafeMap = makeSafe(Map, [
+      "get", "set", "delete", "has", "clear", "forEach", "size",
+      "values", "keys", "entries", Symbol.iterator,
+    ]),
+    SafeWeakMap = makeSafe(WeakMap, ["get", "set", "delete", "has"]),
+    NativeWeakMap = SafeWeakMap,
+    SafeWeakRef = makeSafe(WeakRef, ["deref"]),
+    SafeWeakSet = makeSafe(WeakSet, ["add", "delete", "has"]),
+    arrayPush = Function.call.bind(Array.prototype.push),
+    arraySplice = Function.call.bind(Array.prototype.splice),
     defineProperties = Object.defineProperties,
     ownDescriptors = Object.getOwnPropertyDescriptors,
     createObject = Object.create;
-  const activeEffects = new Map(),
-    authoredTargets = new Map(),
+  defineProperty(globalThis, "__tilefinchSafeCollections", {
+    __proto__: null,
+    configurable: true,
+    value: freezeObject({
+      __proto__: null,
+      SafeSet, SafeMap, SafeWeakMap, SafeWeakSet, SafeWeakRef,
+    }),
+  });
+  let playerOrder = 0;
+  const activeEffects = new SafeMap(),
+    authoredTargets = new SafeMap(),
     /* Past this many at once the page's memory decides. */
     effectAllowance = 32,
     /* Milliseconds between two steps of an effect: each can cost a layout,
@@ -56,7 +94,7 @@
     styleInterface = () => __tilefinchRealmGlobal.CSSStyleDeclaration,
     /* The names scripts have written, and the properties they are: each
        write and read of one asks for it. */
-    settableNames = new Map(),
+    settableNames = new SafeMap(),
     declarationHandler = (names) => ({
       getPrototypeOf: () => styleInterface()?.prototype ?? null,
       get(target, name) {
@@ -118,7 +156,7 @@
      the stylesheet engine and are memoized, bounded. */
   const quirksMode = globalThis.__tilefinchQuirksMode,
     cssSupportsNative = globalThis.__tilefinchCssSupports,
-    supportedStyleNames = new Map(),
+    supportedStyleNames = new SafeMap(),
     supportedStyleProperty = (name) => {
       let answer = supportedStyleNames.get(name);
       if (answer !== undefined) return answer;
@@ -147,7 +185,7 @@
     : supportedStyleProperty(name) ||
       (!/^-?(?:ms|moz|o|khtml)-/.test(name) && loadStyleValues().known(name));
   /* The name a method argument asks for. */
-  const resolvedNames = new Map();
+  const resolvedNames = new SafeMap();
   const propertyName = (name) => {
     name = String(name);
     let own = resolvedNames.get(name);
@@ -477,7 +515,7 @@
       if (!entry) {
         entry = {
           bare: __tilefinchGetAttribute(node.__handle, "style") === null,
-          slots: new Map(),
+          slots: new SafeMap(),
         };
         animatedNodes.set(node, entry);
         anyAnimatedNode = true;
@@ -547,7 +585,7 @@
    * the clock only when it is due before the armed deadline, without
    * rescanning the others; the clock scans once when it fires.
    */
-  const runningTransitions = new Map(),
+  const runningTransitions = new SafeMap(),
     transitionEventLimit = 60000,
     transitionRecordLimit = 256,
     /* Diagnostics: records visited by clock scans, early completions,
@@ -793,19 +831,28 @@
      replacement waits for the next frame, so a handler that retargets on
      every start costs a frame per retarget rather than looping here. */
   const frameEffects = [],
-    /* Endless animations of elements outside the document. Held weakly:
-       such an element is often one the page has dropped. */
-    restingPlayers = [];
+    /* Endless animations of elements outside the document, and paused ones
+       that pause() took from livePlayers. Held weakly: such an element is
+       often one the page has dropped. */
+    restingPlayers = [],
+    /* The paused ones by element, which keeps them as long as it lives. */
+    restingOf = new SafeWeakMap();
   function runEffectFrame(now) {
     effectFramePending = false;
-    let wait = Infinity;
-    for (let at = restingPlayers.length - 1; at >= 0; at--) {
-      const player = restingPlayers[at].deref();
-      if (player?.state === "running" && !player.node.isConnected) continue;
-      restingPlayers.splice(at, 1);
-      if (player?.state === "running") activatePlayer(player);
+    let wait = Infinity, kept = 0;
+    /* In their order: the last of an element's animations covers others.
+       One can come to rest again meanwhile, at the end. */
+    const resting = restingPlayers.length;
+    for (let at = 0; at < resting; at++) {
+      const held = restingPlayers[at], player = held.deref(),
+        paused = player?.state === "paused" && !livePlayers.has(player);
+      if ((paused || player?.state === "running") &&
+          !player.node.isConnected) restingPlayers[kept++] = held;
+      else if (player?.state === "running") activatePlayer(player);
+      else if (paused) drawRested(player);
     }
-    for (const [key, effect] of activeEffects) frameEffects.push(key, effect);
+    arraySplice(restingPlayers, kept, resting - kept);
+    activeEffects.forEach((effect, key) => arrayPush(frameEffects, key, effect));
     try {
       for (let at = 0; at < frameEffects.length; at += 2) {
         const key = frameEffects[at], effect = frameEffects[at + 1];
@@ -924,7 +971,7 @@
    * it is in play one track per property with the layer it draws. It is
    * active while its time moves.
    */
-  const keyframeMembers = new Set(
+  const keyframeMembers = new SafeSet(
       ["offset", "computedOffset", "easing", "composite"]),
     enumerated = (value, allowed) => {
       value = String(value);
@@ -950,7 +997,7 @@
       if (typeof keyframes[Symbol.iterator] === "function") {
         frames = [...keyframes].map((frame) => ({ ...frame }));
       } else {
-        const byOffset = new Map(),
+        const byOffset = new SafeMap(),
           list = (value) => Array.isArray(value) ? value
             : value === undefined ? [] : [value],
           offsets = list(keyframes.offset),
@@ -1081,7 +1128,7 @@
       };
     },
     buildTracks = (player) => {
-      const { effect, node } = player, tracks = [], names = new Map();
+      const { effect, node } = player, tracks = [], names = new SafeMap();
       if (!node?.style || effect.pseudo) return tracks;
       for (const frame of effect.frames)
         for (const name of Object.keys(frame))
@@ -1115,8 +1162,11 @@
         const slot = openSlot(node, property,
             transition ? String(transition.to) : undefined),
           layer = { value: undefined, held: false, player };
-        slot.layers.push(layer);
-        tracks.push({ property, keys, slot, layer });
+        let insertAt = slot.layers.length;
+        while (insertAt > 0 && slot.layers[insertAt - 1].player.order > player.order)
+          insertAt--;
+        arraySplice(slot.layers, insertAt, 0, layer);
+        arrayPush(tracks, { property, keys, slot, layer });
       }
       return tracks;
     },
@@ -1139,10 +1189,17 @@
     },
     /* Takes the player's layers away. */
     leaveTracks = (player) => {
-      for (const { property, slot, layer } of player.tracks) {
-        const at = slot.layers.indexOf(layer);
+      if (player.node) {
+        const rested = restingOf.get(player.node);
+        if (rested) rested.delete(player);
+      }
+      for (let i = 0; i < player.tracks.length; i++) {
+        const { property, slot, layer } = player.tracks[i];
+        let at = -1;
+        for (let j = 0; j < slot.layers.length; j++)
+          if (slot.layers[j] === layer) { at = j; break; }
         if (at < 0) continue;
-        slot.layers.splice(at, 1);
+        arraySplice(slot.layers, at, 1);
         drawSlot(player.node, property, slot);
       }
       player.tracks = [];
@@ -1154,7 +1211,7 @@
     },
     /* Animations in play, for getAnimations(); held while their time moves
        or script paused them. */
-    livePlayers = new Set(),
+    livePlayers = new SafeSet(),
     playerEnd = (player) => player.effect ? endOf(player.effect.timing) : 0,
     playerEnded = (player) => player.time !== null &&
       (player.rate > 0 ? player.time >= playerEnd(player)
@@ -1170,12 +1227,22 @@
       if (!effectFits()) {
         /* One that later ones cover ends first; else this one is not
            drawn on its way. */
-        for (const other of activeEffects.keys())
-          if (other.tracks?.length && other.tracks.every(({ slot, layer }) =>
-              slot.layers[slot.layers.length - 1] !== layer)) {
-            endPlayer(other);
-            break;
+        let evicted = false;
+        activeEffects.forEach((other) => {
+          if (evicted || !other.tracks?.length) return;
+          let covered = true;
+          for (let i = 0; i < other.tracks.length; i++) {
+            const { slot, layer } = other.tracks[i];
+            if (slot.layers[slot.layers.length - 1] === layer) {
+              covered = false;
+              break;
+            }
           }
+          if (covered) {
+            evicted = true;
+            endPlayer(other);
+          }
+        });
         if (!effectFits()) {
           endPlayer(player);
           return;
@@ -1190,6 +1257,8 @@
       player.time = player.rate < 0 ? 0 : end;
       if (end === Infinity && player.rate > 0) {
         activeEffects.delete(player);
+        livePlayers.delete(player);
+        leaveTracks(player);
         return;
       }
       finishPlayer(player);
@@ -1255,7 +1324,7 @@
       if (left === Infinity && !node.isConnected) {
         activeEffects.delete(player);
         livePlayers.delete(player);
-        restingPlayers.push(new WeakRef(player));
+        arrayPush(restingPlayers, new SafeWeakRef(player));
         return Infinity;
       }
       const start = Math.min(effect.timing.delay, end);
@@ -1278,10 +1347,17 @@
       } else if (state === "running") return;
       if (state === "finished") renewFinished(player);
       player.state = "running";
-      if (state === "idle" || state === "finished") enterTracks(player);
+      if (state === "idle" || state === "finished" ||
+          player.tracks.length === 0) enterTracks(player);
       drawPlayer(player);
       if (playerEnded(player)) finishPlayer(player);
       else activatePlayer(player);
+    },
+    /* A paused one the bound put to rest is in play again. */
+    drawRested = (player) => {
+      enterTracks(player);
+      livePlayers.add(player);
+      drawPlayer(player);
     },
     /* Its time, rate or effect changed: a finished animation may have more
        to show, and what is drawn follows at once. */
@@ -1290,8 +1366,12 @@
       if (player.state === "finished" && !playerEnded(player)) {
         renewFinished(player);
         player.state = "running";
-        if (player.tracks.length === 0) enterTracks(player);
         for (const { layer } of player.tracks) layer.held = false;
+      }
+      /* The bounds take the layers of one they put to rest. */
+      if (player.state !== "finished" && player.tracks.length === 0) {
+        enterTracks(player);
+        livePlayers.add(player);
       }
       drawPlayer(player);
       if (player.state === "running") activatePlayer(player);
@@ -1307,8 +1387,20 @@
     };
   globalThis.__tilefinchElementAnimations = (node) => {
     const listed = [];
-    for (const player of livePlayers)
-      if (node === null || player.node === node) listed.push(player.animation);
+    livePlayers.forEach((player) => {
+      if (node === null || player.node === node) arrayPush(listed, player.animation);
+    });
+    if (node !== null) {
+      const rested = restingOf.get(node);
+      if (rested) rested.forEach((player) => arrayPush(listed, player.animation));
+    } else {
+      for (let at = 0; at < restingPlayers.length; at++) {
+        const player = restingPlayers[at].deref();
+        if (player && player.state === "paused" && !livePlayers.has(player) &&
+            player.node?.isConnected)
+          arrayPush(listed, player.animation);
+      }
+    }
     return listed;
   };
   /* The interfaces, made when one is first wanted. */
@@ -1426,6 +1518,7 @@
         constructor(effect = null, on = timeline) {
           super();
           const player = this.#player = {
+            order: ++playerOrder,
             animation: this,
             effect: null,
             effectObject: effect,
@@ -1532,8 +1625,34 @@
           if (state === "finished") renewFinished(player);
           player.state = "paused";
           player.time ??= player.rate < 0 ? playerEnd(player) : 0;
-          if (state !== "running") enterTracks(player);
+          if (state !== "running" || player.tracks.length === 0)
+            enterTracks(player);
           activeEffects.delete(player);
+          if (livePlayers.size >= 128) {
+            let rested = false;
+            const candidates = [];
+            livePlayers.forEach((other) => {
+              if (other !== player && other.state === "paused" &&
+                  !other.node?.isConnected)
+                arrayPush(candidates, other);
+            });
+            for (let i = 0; i < candidates.length; i++) {
+              const other = candidates[i];
+              livePlayers.delete(other);
+              leaveTracks(other);
+              if (!other.node) continue;
+              arrayPush(restingPlayers, new SafeWeakRef(other));
+              let bucket = restingOf.get(other.node);
+              if (!bucket) {
+                bucket = new SafeSet();
+                restingOf.set(other.node, bucket);
+              }
+              bucket.add(other);
+              rested = true;
+            }
+            /* The frame knows what else waits, and sets the clock. */
+            if (rested) requestEffectFrame();
+          }
           livePlayers.add(player);
           drawPlayer(player);
         }
@@ -1579,13 +1698,15 @@
             drawPlayer(player);
             return;
           }
-          if (state === "idle") enterTracks(player);
+          if (player.tracks.length === 0) enterTracks(player);
           finishPlayer(player);
         }
         /* Makes what is drawn now the page's own inline declarations. */
         commitStyles() {
-          const { node, tracks } = this.#player;
-          for (const { property, slot, layer } of tracks) {
+          const player = this.#player, { node } = player;
+          if (player.state === "paused" && player.tracks.length === 0)
+            drawRested(player);
+          for (const { property, slot, layer } of player.tracks) {
             if (layer.value === undefined) continue;
             slot.authored = layer.value;
             drawSlot(node, property, slot);
@@ -1851,7 +1972,7 @@
           if (error !== null) throw error;
         }
         if (value === "") this.cssomFallback?.delete(name);
-        else (this.cssomFallback || (this.cssomFallback = new Map())).set(name, value);
+        else (this.cssomFallback || (this.cssomFallback = new SafeMap())).set(name, value);
         return true;
     },
     write(name, value) {

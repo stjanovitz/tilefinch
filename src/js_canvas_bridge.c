@@ -9,6 +9,8 @@
 
 #define CANVAS_RASTER_WORK_LIMIT (4u * 1024u * 1024u)
 #define CANVAS_RECT_BATCH_LIMIT 32u
+/* UTF-8 uses at most three bytes per UTF-16 unit admitted by canvasText. */
+#define CANVAS_TEXT_BYTES (3u * 16384u)
 #define CANVAS_OP_MASK 15
 #define CANVAS_OP_OPAQUE 16
 #define CANVAS_OP_FULL_CLIP 32
@@ -273,7 +275,7 @@ static bool canvas_typed_bytes(JSContext *context, JSValueConst value,
     if (bytes_per_element != element_size || storage == NULL
         || offset > buffer_length || length > buffer_length - offset) {
         JS_FreeValue(context, *buffer);
-        *buffer = JS_UNDEFINED;
+        *buffer = JS_HasException(context) ? JS_EXCEPTION : JS_UNDEFINED;
         return false;
     }
     *bytes = storage + offset;
@@ -582,9 +584,9 @@ static DomBridgeCanvasStore *canvas_store_append(DomBridge *bridge)
         size_t capacity = bridge->canvas_taint_capacity == 0u ? 4u
             : bridge->canvas_taint_capacity * 2u;
         if (capacity > limit) capacity = limit;
-        DomBridgeCanvasStore *grown = budget_realloc(
+        DomBridgeCanvasStore *grown = budget_realloc_array(
             bridge->budget, bridge->canvas_taints,
-            capacity * sizeof(*grown));
+            capacity, sizeof(*grown));
         if (grown == NULL) return NULL;
         bridge->canvas_taints = grown;
         bridge->canvas_taint_capacity = capacity;
@@ -703,7 +705,7 @@ static bool canvas_mutable_pixels(JSContext *context, JSValueConst value,
         || offset > buffer_length || length > buffer_length - offset
         || length < required) {
         JS_FreeValue(context, *buffer);
-        *buffer = JS_UNDEFINED;
+        *buffer = JS_HasException(context) ? JS_EXCEPTION : JS_UNDEFINED;
         return false;
     }
     *pixels = bytes + offset;
@@ -804,15 +806,17 @@ static bool canvas_source_pixels(JSContext *context, JSValueConst value,
     return true;
 }
 
-/* A source that is also the target is read from a copy, as canvas.js does
-   for a script buffer. False when the copy cannot be made. */
+/* A source that is also the target is read from a copy. False when the copy
+   cannot be made. The drawing buffers here are taken from the runtime, not
+   the context: a refusal is a draw that does nothing or falls back, and
+   must leave no exception pending for the next native to find. */
 static bool canvas_source_unalias(JSContext *context, CanvasSource *source,
                                   const uint8_t *target, uint8_t **copy)
 {
     *copy = NULL;
     if (source->pixels == NULL || source->pixels != target) return true;
     size_t length = (size_t) source->width * (size_t) source->height * 4u;
-    *copy = js_malloc(context, length);
+    *copy = js_malloc_rt(JS_GetRuntime(context), length);
     if (*copy == NULL) return false;
     memcpy(*copy, source->pixels, length);
     source->pixels = *copy;
@@ -858,6 +862,10 @@ JSValue js_canvas_commit_surface(JSContext *context,
         if (JS_IsException(buffer)) return buffer;
         size_t buffer_length = 0;
         bytes = JS_GetArrayBuffer(context, &buffer_length, buffer);
+        if (bytes == NULL && JS_HasException(context)) {
+            JS_FreeValue(context, buffer);
+            return JS_EXCEPTION;
+        }
         valid = bytes_per_element == 1u
             && (bytes != NULL || required == 0u)
             && offset <= buffer_length
@@ -872,7 +880,9 @@ JSValue js_canvas_commit_surface(JSContext *context,
     lxb_dom_node_t *commit_node = NULL;
     if (js_rt_bridge_node_slot_for_handle(bridge, handle, &slot))
         commit_node = bridge->nodes[slot];
-    if (commit_node == NULL || !bridge_node_is_connected(commit_node)) {
+    if (commit_node == NULL || commit_node->type != LXB_DOM_NODE_TYPE_ELEMENT
+        || commit_node->local_name != LXB_TAG_CANVAS
+        || !bridge_node_is_connected(commit_node)) {
         JS_FreeValue(context, buffer);
         return JS_FALSE;
     }
@@ -925,9 +935,9 @@ JSValue js_canvas_native_surface(JSContext *context, JSValueConst this_value,
     DomBridge *bridge = JS_GetContextOpaque(context);
     int32_t width = 0, height = 0;
     if (bridge == NULL || argc < 3) return JS_FALSE;
-    if (!JS_IsNumber(argv[0])
-        || JS_ToInt32(context, &width, argv[1]) < 0
-        || JS_ToInt32(context, &height, argv[2]) < 0) return JS_FALSE;
+    if (!JS_IsNumber(argv[0])) return JS_FALSE;
+    if (JS_ToInt32(context, &width, argv[1]) < 0
+        || JS_ToInt32(context, &height, argv[2]) < 0) return JS_EXCEPTION;
     bool sized = width > 0 && height > 0;
     bool initialize_opaque = sized && argc > 4 && JS_ToBool(context, argv[4]) > 0;
     size_t required = 0;
@@ -936,16 +946,18 @@ JSValue js_canvas_native_surface(JSContext *context, JSValueConst this_value,
                   || (unsigned) width > bridge->canvas_2d.maximum_width
                   || (unsigned) height > bridge->canvas_2d.maximum_height))
         return JS_FALSE;
+    lxb_dom_node_t *node = canvas_handle_node(context, bridge, argv[0]);
+    if (JS_HasException(context)) return JS_EXCEPTION;
     const uint8_t *copy = NULL;
     size_t count = 0;
     JSValue buffer = JS_UNDEFINED;
     if (sized && argc >= 4 && JS_IsObject(argv[3])
         && (!canvas_typed_bytes(context, argv[3], 1u, &copy, &count,
                                 &buffer) || count < required)) {
+        bool threw = JS_IsException(buffer) || JS_HasException(context);
         JS_FreeValue(context, buffer);
-        return JS_FALSE;
+        return threw ? JS_EXCEPTION : JS_FALSE;
     }
-    lxb_dom_node_t *node = canvas_handle_node(context, bridge, argv[0]);
     DomBridgeCanvasStore *store = canvas_store_for_node(bridge, node);
     bool ok = node != NULL;
     if (ok && store == NULL) {
@@ -1002,8 +1014,9 @@ JSValue js_canvas_bitmap_surface(JSContext *context, JSValueConst this_value,
     }
     int32_t width = 0, height = 0;
     if (JS_ToInt32(context, &width, argv[0]) < 0
-        || JS_ToInt32(context, &height, argv[1]) < 0
-        || canvas_store_bitmap_count(bridge) >= DOM_BRIDGE_CANVAS_BITMAP_LIMIT)
+        || JS_ToInt32(context, &height, argv[1]) < 0)
+        return JS_EXCEPTION;
+    if (canvas_store_bitmap_count(bridge) >= DOM_BRIDGE_CANVAS_BITMAP_LIMIT)
         return JS_NewInt32(context, 0);
     uint8_t *pixels = canvas_store_allocate(bridge, width, height, NULL);
     DomBridgeCanvasStore *store = pixels == NULL ? NULL
@@ -1039,8 +1052,9 @@ JSValue js_canvas_origin_clean(JSContext *context, JSValueConst this_value,
     (void) this_value;
     DomBridge *bridge = JS_GetContextOpaque(context);
     if (bridge == NULL || argc < 1) return JS_TRUE;
-    return JS_NewBool(context, !js_rt_bridge_canvas_tainted(
-        bridge, canvas_handle_node(context, bridge, argv[0])));
+    lxb_dom_node_t *node = canvas_handle_node(context, bridge, argv[0]);
+    if (JS_HasException(context)) return JS_EXCEPTION;
+    return JS_NewBool(context, !js_rt_bridge_canvas_tainted(bridge, node));
 }
 
 /* Bootstrap-only: zlib's Adler-32 (first argument true) or CRC-32 of a
@@ -1054,7 +1068,7 @@ JSValue js_canvas_png_checksum(JSContext *context, JSValueConst this_value,
     (void) this_value;
     uint32_t seed = 0;
     if (argc < 3 || JS_ToUint32(context, &seed, argv[1]) < 0)
-        return JS_EXCEPTION;
+        return js_rt_throw_type_error_if_clear(context, "missing canvas checksum arguments");
     bool adler = JS_ToBool(context, argv[0]) > 0;
     const uint8_t *bytes = NULL;
     size_t count = 0;
@@ -1120,6 +1134,7 @@ JSValue js_canvas_image_source(JSContext *context,
     DomBridge *bridge = JS_GetContextOpaque(context);
     if (bridge == NULL || argc < 1) return JS_NULL;
     lxb_dom_node_t *node = js_rt_bridge_node_arg(context, bridge, argv[0]);
+    if (JS_HasException(context)) return JS_EXCEPTION;
     const ImageResource *image = canvas_image_resolve(bridge, node);
     if (image == NULL) return JS_NULL;
     const bool clean = !image->cross_origin
@@ -1148,6 +1163,7 @@ JSValue js_canvas_bitmap_image(JSContext *context, JSValueConst this_value,
     DomBridge *bridge = JS_GetContextOpaque(context);
     if (bridge == NULL || argc < 2) return JS_NULL;
     lxb_dom_node_t *node = js_rt_bridge_node_arg(context, bridge, argv[0]);
+    if (JS_HasException(context)) return JS_EXCEPTION;
     if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT
         || node->local_name != LXB_TAG_IMG) return JS_NULL;
     const ImageResource *image = images_find_node(bridge->images, node);
@@ -1191,8 +1207,8 @@ JSValue js_canvas_raster_rect(JSContext *context,
     int32_t left = 0, top = 0, right = 0, bottom = 0;
     int32_t red = 0, green = 0, blue = 0, alpha = 0, operation = 0;
     double global_alpha = 0.0;
-    if (argc < 13
-        || JS_ToInt32(context, &width, argv[1]) < 0
+    if (argc < 13) return JS_ThrowTypeError(context, "missing canvas fill arguments");
+    if (JS_ToInt32(context, &width, argv[1]) < 0
         || JS_ToInt32(context, &height, argv[2]) < 0
         || JS_ToInt32(context, &left, argv[3]) < 0
         || JS_ToInt32(context, &top, argv[4]) < 0
@@ -1227,7 +1243,7 @@ JSValue js_canvas_raster_rect(JSContext *context,
                                 &clip_path_buffer)
             || clip_path_count > 8201u || (operation & CANVAS_OP_MASK) == 0)) {
         JS_FreeValue(context, clip_path_buffer);
-        return JS_FALSE;
+        return JS_HasException(context) ? JS_EXCEPTION : JS_FALSE;
     }
     uint8_t *pixels = NULL;
     JSValue buffer = JS_UNDEFINED;
@@ -1314,7 +1330,9 @@ JSValue js_canvas_raster_rect_batch(JSContext *context,
     int32_t width = 0, height = 0;
     size_t required = 0;
     if (argc < 4 || JS_ToInt32(context, &width, argv[1]) < 0
-        || JS_ToInt32(context, &height, argv[2]) < 0) return JS_EXCEPTION;
+        || JS_ToInt32(context, &height, argv[2]) < 0) {
+        return js_rt_throw_type_error_if_clear(context, "missing canvas dimensions");
+    }
     if (!canvas_context_dimensions(context, width, height, &required))
         return JS_FALSE;
     uint8_t *pixels = NULL;
@@ -1333,7 +1351,7 @@ JSValue js_canvas_raster_rect_batch(JSContext *context,
         || count % 10u != 0u || count > 640u) {
         JS_FreeValue(context, command_buffer);
         JS_FreeValue(context, pixel_buffer);
-        return JS_FALSE;
+        return JS_HasException(context) ? JS_EXCEPTION : JS_FALSE;
     }
     bool rendered = true;
     /* One JavaScript-to-native batch is one browser-thread call.  Share the
@@ -1414,42 +1432,85 @@ JSValue js_canvas_raster_rect_batch(JSContext *context,
     return JS_NewInt32(context, work_exhausted ? 2 : 1);
 }
 
+/* Both ink and paint use the measured fractional advances. Re-anchor
+   long runs in bounded blocks so per-glyph rounding never accumulates
+   across the entire string. The pair across a boundary belongs to the
+   following block, and spacing is independent of the font metrics. */
+typedef struct {
+    double pen, anchor, extra;
+    size_t count, start;
+    unsigned previous;
+} CanvasTextCursor;
+
+static bool canvas_text_position(CanvasTextCursor *cursor, DomBridge *bridge,
+                                 const FontFace *face, int size, bool bold,
+                                 bool kerning, const char *text, size_t offset,
+                                 unsigned codepoint)
+{
+    bool boundary = cursor->count++ % 64u == 0;
+    if (boundary && offset) {
+        if (bridge->host && !js_rt_runtime_native_checkpoint(bridge->host)) return false;
+        int segment = font_text_width_at_size_fixed_mode(face, text + cursor->start,
+            offset - cursor->start, size * 64, bold, kerning);
+        if (segment >= 0)
+            cursor->pen = cursor->anchor + cursor->extra + segment / 64.0;
+    }
+    if (cursor->previous && kerning)
+        cursor->pen += font_kerning_fixed(face, cursor->previous, codepoint, size) / 64.0;
+    if (boundary) {
+        cursor->anchor = cursor->pen;
+        cursor->start = offset;
+        cursor->extra = 0;
+    }
+    cursor->previous = codepoint;
+    return true;
+}
+
+static void canvas_text_advance(CanvasTextCursor *cursor, const FontGlyph *glyph,
+                                double letter, double word)
+{
+    double extra = letter;
+    if (cursor->previous == ' ' || cursor->previous == 0xa0u) extra += word;
+    cursor->extra += extra;
+    cursor->pen += glyph->advance_fixed / 64.0 + extra;
+}
+
 /* [left, top, right, bottom] of the ink of `text` around its origin. */
 static JSValue canvas_text_ink(JSContext *context, const FontFace *face,
                                const char *text, size_t length,
-                               int pixel_height, bool bold)
+                               int pixel_height, bool bold, bool kerning,
+                               double letter, double word)
 {
-    int box[4] = {INT_MAX, INT_MAX, INT_MIN, INT_MIN};
-    int pen = 0;
-    unsigned previous = 0;
+    double box[4] = {INFINITY, INFINITY, -INFINITY, -INFINITY};
+    CanvasTextCursor cursor = {0};
     for (size_t offset = 0; offset < length;) {
         unsigned codepoint = 0;
         size_t used = font_utf8_next(text + offset, length - offset,
                                      &codepoint);
         if (used == 0u) break;
+        if (!canvas_text_position(&cursor, JS_GetContextOpaque(context), face, pixel_height,
+                                  bold, kerning, text, offset, codepoint))
+            return js_rt_throw_task_interruption(context, "canvas text interrupted");
         offset += used;
-        if (previous != 0u)
-            pen += font_kerning(face, previous, codepoint, pixel_height);
-        previous = codepoint;
         FontGlyph glyph;
         if (!font_glyph_load(face, codepoint, pixel_height, bold, &glyph))
             continue;
         if (glyph.width > 0 && glyph.height > 0) {
-            int left = pen + glyph.x_offset;
+            double left = floor(cursor.pen) + glyph.x_offset;
             if (left < box[0]) box[0] = left;
             if (glyph.y_offset < box[1]) box[1] = glyph.y_offset;
             if (left + glyph.width > box[2]) box[2] = left + glyph.width;
             if (glyph.y_offset + glyph.height > box[3])
                 box[3] = glyph.y_offset + glyph.height;
         }
-        pen += glyph.advance;
+        canvas_text_advance(&cursor, &glyph, letter, word);
         font_glyph_destroy(face, &glyph);
     }
     JSValue result = JS_NewArray(context);
     for (uint32_t i = 0; i < 4u && !JS_IsException(result); i++) {
         if (JS_SetPropertyUint32(
                 context, result, i,
-                JS_NewInt32(context, box[0] == INT_MAX ? 0 : box[i])) < 0) {
+                JS_NewFloat64(context, box[0] == INFINITY ? 0 : box[i])) < 0) {
             JS_FreeValue(context, result);
             return JS_EXCEPTION;
         }
@@ -1466,9 +1527,10 @@ JSValue js_canvas_measure_text(JSContext *context,
     DomBridge *bridge = JS_GetContextOpaque(context);
     int32_t pixel_height = 0, family = 0;
     const FontFace *script_face = argc >= 5 ? canvas_script_face(context, bridge, argv[2], argv[3]) : NULL;
-    if (bridge == NULL || argc < 5
-        || JS_ToInt32(context, &pixel_height, argv[1]) < 0
-        || (script_face == NULL && JS_ToInt32(context, &family, argv[2]) < 0)) return JS_NULL;
+    if (bridge == NULL || argc < 5) return JS_NULL;
+    if (JS_ToInt32(context, &pixel_height, argv[1]) < 0
+        || (script_face == NULL && JS_ToInt32(context, &family, argv[2]) < 0))
+        return JS_EXCEPTION;
     bool bold = script_face == NULL && JS_ToBool(context, argv[3]) > 0;
     bool italic = JS_ToBool(context, argv[4]) > 0;
     if (pixel_height < 1 || pixel_height > TILEFINCH_FONT_RASTER_PIXEL_LIMIT
@@ -1476,25 +1538,38 @@ JSValue js_canvas_measure_text(JSContext *context,
     size_t length = 0;
     const char *text = JS_ToCStringLen(context, &length, argv[0]);
     if (text == NULL) return JS_EXCEPTION;
-    if (length > 1024u) length = 1024u;
+    if (length > CANVAS_TEXT_BYTES) {
+        JS_FreeCString(context, text);
+        return JS_ThrowRangeError(context, "Canvas text limit exceeded");
+    }
     const FontFace *face = script_face != NULL ? script_face
         : canvas_font_face(bridge, family, italic, bold);
     if (face == NULL) {
         JS_FreeCString(context, text);
         return JS_NULL;
     }
+    bool kerning = argc < 7 || JS_ToBool(context, argv[6]) > 0;
     if (argc > 5 && JS_ToBool(context, argv[5]) > 0) {
+        double letter = 0, word = 0;
+        if (argc >= 9 && (JS_ToFloat64(context, &letter, argv[7]) < 0 ||
+                          JS_ToFloat64(context, &word, argv[8]) < 0)) {
+            JS_FreeCString(context, text);
+            return JS_EXCEPTION;
+        }
+        if (!isfinite(letter)) letter = 0.0;
+        if (!isfinite(word)) word = 0.0;
         JSValue ink = canvas_text_ink(context, face, text, length,
-                                      pixel_height, bold);
+                                      pixel_height, bold, kerning, letter, word);
         JS_FreeCString(context, text);
         return ink;
     }
-    int width_fixed = font_text_width_fixed(
-        face, text, length, pixel_height, bold);
+    int width_fixed = font_text_width_at_size_fixed_mode(
+        face, text, length, pixel_height * 64, bold, kerning);
     int ascent = font_ascent(face, pixel_height);
     int metric_height = font_metric_height(face, pixel_height);
     int descent = metric_height > ascent ? metric_height - ascent : 0;
     JS_FreeCString(context, text);
+    if (width_fixed < 0) return JS_NULL;
     JSValue result = JS_NewObject(context);
     if (JS_IsException(result)) return result;
     if (JS_DefinePropertyValueStr(context, result, "width",
@@ -1572,7 +1647,14 @@ static bool canvas_read_transform_clip(JSContext *context,
     if (clip[1] < 0) clip[1] = 0;
     if (clip[2] > width) clip[2] = width;
     if (clip[3] > height) clip[3] = height;
-    return clip[2] > clip[0] && clip[3] > clip[1];
+    if (!(clip[2] > clip[0] && clip[3] > clip[1])) {
+        JS_FreeValue(context, *clip_buffer);
+        *clip_buffer = JS_UNDEFINED;
+        JS_FreeValue(context, *transform_buffer);
+        *transform_buffer = JS_UNDEFINED;
+        return false;
+    }
+    return true;
 }
 
 /* A CanvasPattern's pixels as a raster native reads them. */
@@ -1814,8 +1896,10 @@ static JSValue canvas_raster_text_with_work(
     int32_t red = 0, green = 0, blue = 0, alpha = 0, operation = 0;
     double x = 0.0, baseline = 0.0, global_alpha = 0.0, line_width = 0.0;
     double horizontal_scale = 1.0;
-    if (bridge == NULL || argc < 22
-        || JS_ToInt32(context, &width, argv[1]) < 0
+    if (bridge == NULL || argc < 22) {
+        return JS_ThrowTypeError(context, "missing canvas text arguments");
+    }
+    if (JS_ToInt32(context, &width, argv[1]) < 0
         || JS_ToInt32(context, &height, argv[2]) < 0
         || JS_ToFloat64(context, &x, argv[4]) < 0
         || JS_ToFloat64(context, &baseline, argv[5]) < 0
@@ -1850,7 +1934,10 @@ static JSValue canvas_raster_text_with_work(
     size_t text_length = 0;
     const char *text = JS_ToCStringLen(context, &text_length, argv[3]);
     if (text == NULL) return JS_EXCEPTION;
-    if (text_length > 1024u) text_length = 1024u;
+    if (text_length > CANVAS_TEXT_BYTES) {
+        JS_FreeCString(context, text);
+        return JS_ThrowRangeError(context, "Canvas text limit exceeded");
+    }
     const FontFace *face = script_face != NULL ? script_face
         : canvas_font_face(bridge, family, italic, bold);
     uint8_t *pixels = NULL;
@@ -1884,7 +1971,7 @@ static JSValue canvas_raster_text_with_work(
             JS_FreeCString(context, text);
             JS_FreeValue(context, gradient_buffer);
             JS_FreeValue(context, pixel_buffer);
-            return JS_FALSE;
+            return JS_HasException(context) ? JS_EXCEPTION : JS_FALSE;
         }
     }
     double transform[6], spacing[3];
@@ -1913,11 +2000,11 @@ static JSValue canvas_raster_text_with_work(
         JS_FreeValue(context, transform_buffer);
         canvas_text_paint_close(context, &pattern, gradient_buffer);
         JS_FreeValue(context, pixel_buffer);
-        return JS_FALSE;
+        return JS_HasException(context) ? JS_EXCEPTION : JS_FALSE;
     }
-    double pen = x;
-    unsigned previous = 0;
-    size_t offset = 0, glyph_count = 0;
+    CanvasTextCursor cursor = {.pen = x};
+    size_t offset = 0;
+    bool interrupted = false;
     int stroke_radius = 0;
     /* The neighborhood of every pixel is searched, so text keeps a bound. */
     if (stroke && !canvas_integer(
@@ -1966,21 +2053,24 @@ static JSValue canvas_raster_text_with_work(
         && transform[1] == 0.0 && transform[2] == 0.0;
     const bool coverage_alpha = !painted && operation == 1 && alpha > 0
         && global_alpha == 1.0;
-    while (offset < text_length && glyph_count++ < 256u) {
+    /* Keep the pen, kerning pair and compositing mask for the whole run.
+       A long string of clipped glyphs still services the script watchdog. */
+    while (offset < text_length && !work_exhausted) {
         unsigned codepoint = 0;
         size_t used = font_utf8_next(text + offset, text_length - offset,
                                      &codepoint);
         if (used == 0u) break;
-        offset += used;
-        if (previous != 0u && spacing[2] == 0.0)
-            pen += font_kerning(face, previous, codepoint, pixel_height);
-        FontGlyph glyph;
-        if (!font_glyph_load(face, codepoint, pixel_height, bold, &glyph)) {
-            previous = codepoint;
-            continue;
+        if (!canvas_text_position(&cursor, bridge, face, pixel_height, bold,
+                                  spacing[2] == 0, text, offset, codepoint)) {
+            interrupted = true;
+            rendered = false;
+            break;
         }
+        offset += used;
+        FontGlyph glyph;
+        if (!font_glyph_load(face, codepoint, pixel_height, bold, &glyph)) continue;
         int pen_integer = 0, baseline_integer = 0;
-        if (!canvas_integer(pen, CANVAS_INTEGER_FLOOR, &pen_integer)
+        if (!canvas_integer(cursor.pen, CANVAS_INTEGER_FLOOR, &pen_integer)
             || !canvas_integer(
                    baseline, CANVAS_INTEGER_FLOOR, &baseline_integer)
             || (int64_t) pen_integer + glyph.x_offset > INT_MAX
@@ -1993,6 +2083,16 @@ static JSValue canvas_raster_text_with_work(
         }
         int source_left = pen_integer + glyph.x_offset;
         int source_top = baseline_integer + glyph.y_offset;
+        if (!glyph.pixels) goto advance_glyph;
+        if (transform[1] == 0 && transform[2] == 0 && transform[0] > 0) {
+            double start = (double)source_left - stroke_radius;
+            double end = (double)source_left + glyph.width + stroke_radius;
+            double a = x + (start - x) * horizontal_scale;
+            double b = x + (end - x) * horizontal_scale;
+            if (a * transform[0] + transform[4] >= clip[2] ||
+                b * transform[0] + transform[4] < clip[0])
+                goto advance_glyph;
+        }
         bool mapped = axis_fill && glyph.pixels != NULL
             && glyph.width >= 5 && glyph.width <= MAP_LIMIT
             && glyph.height >= 5 && glyph.height <= MAP_LIMIT
@@ -2140,9 +2240,8 @@ static JSValue canvas_raster_text_with_work(
                                    (double) coverage / 255.0);
             }
         }
-        pen += glyph.advance + spacing[0];
-        if (codepoint == ' ' || codepoint == 0xa0u) pen += spacing[1];
-        previous = codepoint;
+advance_glyph:
+        canvas_text_advance(&cursor, &glyph, spacing[0], spacing[1]);
         font_glyph_destroy(face, &glyph);
     }
 canvas_text_finished:
@@ -2171,6 +2270,7 @@ canvas_text_finished:
     JS_FreeValue(context, pixel_buffer);
     /* Work exhaustion is a bounded compatibility degradation, not a signal
        to replay the same expensive command through the JavaScript fallback. */
+    if (interrupted) return js_rt_throw_task_interruption(context, "canvas text interrupted");
     if (clipped_out != NULL) *clipped_out = work_exhausted;
     if (!rendered) return JS_FALSE;
     return JS_NewInt32(context, work_exhausted ? 2 : 1);
@@ -2332,9 +2432,9 @@ static bool canvas_raster_path_fill(
     size_t span = (size_t) (right - left);
     if (span == 0u || point_count == 0u
         || point_count > SIZE_MAX / sizeof(CanvasPathCrossing)) return false;
-    uint8_t *coverage = js_malloc(context, span);
-    CanvasPathCrossing *crossings = js_malloc(
-        context, point_count * sizeof(*crossings));
+    uint8_t *coverage = js_malloc_rt(JS_GetRuntime(context), span);
+    CanvasPathCrossing *crossings = js_malloc_rt(
+        JS_GetRuntime(context), point_count * sizeof(*crossings));
     if (coverage == NULL || crossings == NULL) {
         js_free(context, crossings);
         js_free(context, coverage);
@@ -2491,7 +2591,7 @@ static bool canvas_raster_path_stroke(
     size_t rows = (size_t) (bottom - top);
     if (span == 0u || rows == 0u || span > SIZE_MAX / rows) return false;
     size_t area = span * rows;
-    uint8_t *coverage = js_mallocz(context, area);
+    uint8_t *coverage = js_mallocz_rt(JS_GetRuntime(context), area);
     if (coverage == NULL) return false;
     static const double sample[2] = {0.25, 0.75};
     size_t start = 0;
@@ -2706,7 +2806,8 @@ static JSValue canvas_raster_path_with_work(
     int32_t line_cap = 0, line_join = 0;
     double miter_limit = 10.0;
     double global_alpha = 0.0, line_width = 0.0, dash_offset = 0.0;
-    if (argc < 21 || JS_ToInt32(context, &width, argv[1]) < 0
+    if (argc < 21) return JS_ThrowTypeError(context, "missing canvas stroke arguments");
+    if (JS_ToInt32(context, &width, argv[1]) < 0
         || JS_ToInt32(context, &height, argv[2]) < 0
         || JS_ToInt32(context, &red, argv[6]) < 0
         || JS_ToInt32(context, &green, argv[7]) < 0
@@ -2769,7 +2870,7 @@ static JSValue canvas_raster_path_with_work(
         JS_FreeValue(context, dash_buffer);
         JS_FreeValue(context, point_buffer);
         JS_FreeValue(context, pixel_buffer);
-        return JS_FALSE;
+        return JS_HasException(context) ? JS_EXCEPTION : JS_FALSE;
     }
     size_t point_count = coordinate_count / 2u;
     double minimum_x = width, minimum_y = height, maximum_x = 0, maximum_y = 0;
@@ -2859,7 +2960,7 @@ static JSValue canvas_raster_path_with_work(
     JS_FreeValue(context, point_buffer);
     JS_FreeValue(context, pixel_buffer);
     if (clipped_out != NULL) *clipped_out = clipped;
-    if (!rendered) return JS_FALSE;
+    if (!rendered) return JS_HasException(context) ? JS_EXCEPTION : JS_FALSE;
     return JS_NewInt32(context, clipped ? 2 : 1);
 }
 
@@ -2941,7 +3042,8 @@ JSValue js_canvas_raster_paint_batch(JSContext *context,
         JS_FreeValue(context, command);
         if (!payload_ok) {
             JS_FreeValue(context, result);
-            return JS_EXCEPTION;
+            return JS_HasException(context)
+                ? JS_EXCEPTION : JS_NewUint32(context, UINT32_MAX);
         }
         if (JS_IsException(result)) return result;
         if (JS_ToBool(context, result) <= 0)
@@ -3446,7 +3548,8 @@ static JSValue canvas_raster_image(JSContext *context, int argc,
     int32_t operation = 0;
     double sx = 0, sy = 0, sw = 0, sh = 0, dx = 0, dy = 0, dw = 0, dh = 0;
     double global_alpha = 0.0;
-    if (argc < 20 || JS_ToInt32(context, &width, argv[1]) < 0
+    if (argc < 20) return JS_ThrowTypeError(context, "missing canvas draw arguments");
+    if (JS_ToInt32(context, &width, argv[1]) < 0
         || JS_ToInt32(context, &height, argv[2]) < 0
         || JS_ToInt32(context, &source_width, argv[4]) < 0
         || JS_ToInt32(context, &source_height, argv[5]) < 0
@@ -3536,7 +3639,7 @@ static JSValue canvas_raster_image(JSContext *context, int argc,
     JS_FreeValue(context, transform_buffer);
     JS_FreeValue(context, source.buffer);
     JS_FreeValue(context, target_buffer);
-    if (!rendered) return JS_FALSE;
+    if (!rendered) return JS_HasException(context) ? JS_EXCEPTION : JS_FALSE;
     return JS_NewInt32(context, clipped ? 2 : 1);
 }
 
@@ -3562,7 +3665,9 @@ JSValue js_canvas_raster_image_batch(JSContext *context,
     int32_t width = 0, height = 0;
     size_t required = 0;
     if (argc < 5 || JS_ToInt32(context, &width, argv[1]) < 0
-        || JS_ToInt32(context, &height, argv[2]) < 0) return JS_EXCEPTION;
+        || JS_ToInt32(context, &height, argv[2]) < 0) {
+        return js_rt_throw_type_error_if_clear(context, "missing canvas dimensions");
+    }
     if (!canvas_context_dimensions(context, width, height, &required))
         return JS_FALSE;
     /* Source lookups are property reads on an author object, so a getter or
@@ -3578,7 +3683,7 @@ JSValue js_canvas_raster_image_batch(JSContext *context,
         || command_values == 0u || command_values % 24u != 0u
         || command_values > 16u * 24u) {
         JS_FreeValue(context, command_buffer);
-        return JS_FALSE;
+        return JS_HasException(context) ? JS_EXCEPTION : JS_FALSE;
     }
     size_t command_count = command_values / 24u;
     uint8_t source_indices[16];

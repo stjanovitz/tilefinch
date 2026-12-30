@@ -226,6 +226,9 @@ const NavigationEntry *navigation_move_history(NavigationSession *session, int d
 {
     int index;
     if (!history_destination(session, delta, &index, NULL)) return NULL;
+    /* A shifted-out source has no retained entry. Never guess its URL. */
+    session->traversal_source_plus_one = index >= 0 && (size_t)index < session->history_count
+        && session->history_index < UINT8_MAX ? (uint8_t)(session->history_index + 1u) : 0;
     if (index < 0 || (size_t)index >= session->history_count)
         history_shift(session, delta > 0);
     else session->history_index = (size_t)index;

@@ -840,7 +840,7 @@ bool navigation_stream_scan_metadata(NavigationDocumentStream *stream);
 size_t navigation_stream_active_style_preloads(const NavigationDocumentStream *stream);
 bool navigation_stream_has_active_style_speculation(const NavigationDocumentStream *stream);
 void navigation_stream_progress_preloads(NavigationDocumentStream *stream,
-    bool wait);
+    unsigned wait_ms);
 bool navigation_stream_poll_style_preloads(NavigationDocumentStream *stream);
 void navigation_stream_settle_style_preloads(NavigationDocumentStream *stream);
 void navigation_stream_settle_script_preload(NavigationDocumentStream *stream,
@@ -968,6 +968,14 @@ bool navigation_selector_mentions_attribute(const Stylesheet *sheet,
 bool navigation_head_scripts_are_nonvisual(const NavigationPage *page,
     bool relational, lxb_dom_node_t *changed);
 void navigation_retire_subtree(void *opaque, const lxb_dom_node_t *root);
+void navigation_retire_visual_batch_targets(Budget *budget,
+                                            NavigationPage *page,
+                                            const lxb_dom_node_t *root);
+void navigation_clear_visual_batch_targets(Budget *budget,
+                                           NavigationPage *page);
+/* A queued batch was dropped unloaded: the next look finds it again. */
+void navigation_look_again(NavigationPage *page);
+void navigation_bind_frame_images_moved(NavigationFrame *frame);
 void navigation_bind_node_retirement(NavigationSession *session);
 void navigation_stream_bind_node_retirement(
     NavigationDocumentStream *stream);

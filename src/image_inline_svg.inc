@@ -326,8 +326,8 @@ static void external_svg_symbol_index_build(Budget *budget,
                 index->resume = at;
                 return;
             }
-            uint32_t (*tags)[2] = budget_realloc(budget, index->tags,
-                grown * sizeof(*tags));
+            uint32_t (*tags)[2] = budget_realloc_array(
+                budget, index->tags, grown, sizeof(*tags));
             if (tags == NULL) {
                 /* Unindexed: look every fragment up by scanning the text. */
                 budget_free(budget, index->tags);
@@ -461,8 +461,8 @@ static size_t inline_svg_reference(InlineSvgReferences *table,
     if (table->reference_count == table->reference_capacity) {
         size_t capacity = table->reference_capacity == 0 ? 8u
             : table->reference_capacity * 2u;
-        InlineSvgReference *grown = budget_realloc(
-            table->budget, table->references, capacity * sizeof(*grown));
+        InlineSvgReference *grown = budget_realloc_array(
+            table->budget, table->references, capacity, sizeof(*grown));
         if (grown == NULL) {
             table->failed = true;
             return SIZE_MAX;
@@ -1159,8 +1159,9 @@ static bool inline_svg_chain_enter(InlineSvgStyleChain *chain, size_t depth,
 {
     if (depth == chain->capacity) {
         size_t capacity = chain->capacity * 2u;
-        void *grown = budget_realloc(chain->context->budget, chain->levels,
-                                     capacity * sizeof(*chain->levels));
+        void *grown = budget_realloc_array(
+            chain->context->budget, chain->levels, capacity,
+            sizeof(*chain->levels));
         if (grown == NULL) return false;
         chain->levels = grown;
         memset(chain->levels + chain->capacity, 0,
@@ -1999,7 +2000,7 @@ static TILEFINCH_OUT_OF_LINE size_t external_svg_inherited_attributes(
     output[0] = '\0';
     /* Those of the two elements, and room for one around them. */
     StyleRetainedPresentationValues *levels = nodes[0] == NULL ? NULL
-        : budget_malloc(context->budget, 3u * sizeof(*levels));
+        : budget_alloc_array(context->budget, 3u, sizeof(*levels));
     if (levels == NULL
         || !style_retained_presentation_values(
                context->stylesheet, nodes[0], &levels[0])

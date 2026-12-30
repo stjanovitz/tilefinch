@@ -1666,6 +1666,16 @@ bool stylesheet_selectors_contain(const Stylesheet *sheet, const char *text)
     return false;
 }
 
+static const char *find_attr_call_ci(const char *text)
+{
+    if (text == NULL) return NULL;
+    for (const char *at = text; *at != '\0'; at++) {
+        if ((*at == 'a' || *at == 'A') && strncasecmp(at, "attr(", 5) == 0)
+            return at;
+    }
+    return NULL;
+}
+
 static bool declaration_may_read_attr(const StyleDeclaration *declaration)
 {
     if (style_declaration_is_lazy(declaration)) {
@@ -1675,7 +1685,7 @@ static bool declaration_may_read_attr(const StyleDeclaration *declaration)
     return (declaration->values_flags
             & STYLE_DECLARATION_VALUES_GENERATED_ATTR) != 0
         || (style_declaration_has_deferred(declaration)
-            && strstr(declaration->deferred_declarations, "attr(") != NULL);
+            && find_attr_call_ci(declaration->deferred_declarations) != NULL);
 }
 
 static void attribute_reader_note(Stylesheet *sheet, const char *name,
@@ -1698,7 +1708,7 @@ static void attribute_readers_note_text(Stylesheet *sheet, const char *text)
 {
     const char *at = text;
     while (!sheet->attribute_readers_opaque
-           && (at = strstr(at, "attr(")) != NULL) {
+           && (at = find_attr_call_ci(at)) != NULL) {
         at += 5;
         while (isspace((unsigned char) *at)) at++;
         const char *start = at;
@@ -1738,7 +1748,8 @@ static void attribute_readers_collect(Stylesheet *sheet)
         }
         ComputedStyle values;
         stylesheet_declaration_values(sheet, declaration, &values);
-        if (values.generated_attr != NULL)
+        if (values.generated_attr_length != STYLE_GENERATED_SCALAR_LENGTH
+            && values.generated_attr != NULL)
             attribute_reader_note(sheet, values.generated_attr,
                                   values.generated_attr_length);
         if (values.generated_expression && values.generated_text != NULL)

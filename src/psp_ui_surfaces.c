@@ -899,7 +899,7 @@ TILEFINCH_OUT_OF_LINE void psp_ui_draw_collections(
  * of (x, y), so a band that slides does not shimmer.
  */
 static void fill_accent_ramp(uint16_t *pixels, int width, int height,
-                             int stride, UiRect rect,
+                             int stride, UiRect rect, bool portrait,
                              uint16_t from, uint16_t to)
 {
     if (rect.width <= 0 || rect.height <= 0) return;
@@ -935,7 +935,8 @@ static void fill_accent_ramp(uint16_t *pixels, int width, int height,
             if (green > 63u) green = 63u;
             if (blue > 31u) blue = 31u;
             put_pixel(pixels, width, height, stride,
-                      rect.x + x, rect.y + y,
+                      portrait ? width - 1 - (rect.y + y) : rect.x + x,
+                      portrait ? rect.x + x : rect.y + y,
                       tilefinch_rgb565_pack_codes(red, green, blue));
         }
     }
@@ -950,20 +951,22 @@ void psp_ui_draw_loading(const PspUiState *ui, uint16_t *pixels, int width,
     UiSurfaceAccent ramp = psp_ui_surface_accent(
         (BrowserChromeTheme) ui->chrome_theme);
     (void) accent;
-    int y = ui->chrome_visible ? UI_TOP_HEIGHT : 0;
+    int y = ui->chrome_visible && !ui->portrait ? UI_TOP_HEIGHT : 0;
+    int span = ui->portrait ? height : width;
     if (ui->loading && ui->progress_per_mille >= 0) {
-        int filled = width * ui->progress_per_mille / 1000;
+        int filled = span * ui->progress_per_mille / 1000;
         psp_ui_fill_rect(pixels, width, height, stride,
-                  (UiRect) { 0, y, width, 3 }, PSP_THEME_LINE, 4);
+                  ui->portrait ? (UiRect){width - 3, 0, 3, height}
+                               : (UiRect){0, y, width, 3}, PSP_THEME_LINE, 4);
         fill_accent_ramp(pixels, width, height, stride,
-                         (UiRect) { 0, y, filled, 3 },
+                         (UiRect) { 0, y, filled, 3 }, ui->portrait,
                          ramp.accent, ramp.accent_high);
     } else {
-        int segment = width / 4;
-        int range = width + segment;
+        int segment = span / 4;
+        int range = span + segment;
         int position = (int) (ui->loading_phase * 4u % (unsigned) range);
         fill_accent_ramp(pixels, width, height, stride,
-                         (UiRect) { position - segment, y, segment, 3 },
+                         (UiRect) { position - segment, y, segment, 3 }, ui->portrait,
                          ramp.accent, ramp.accent_high);
     }
 }

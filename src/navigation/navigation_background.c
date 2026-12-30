@@ -647,6 +647,82 @@ static void navigation_flush_deferred_batch(NavigationPage *page, const char *re
     NAVIGATION_VISUAL_REASON(reason);
 }
 
+/* The queued backgrounds and masks name their elements by raw pointer: those
+   inside a subtree about to be freed leave the batch, the rest still load. */
+void navigation_retire_visual_batch_targets(Budget *budget,
+                                            NavigationPage *page,
+                                            const lxb_dom_node_t *root)
+{
+    size_t kept = 0;
+    for (size_t i = 0; i < page->visual_batch_count; i++) {
+        const lxb_dom_node_t *at = page->visual_batch_targets[i].node;
+        size_t depth = 0;
+        while (at != NULL && at != root && depth < 4096u) {
+            at = at->parent;
+            depth++;
+        }
+        if (at == NULL && depth < 4096u)
+            page->visual_batch_targets[kept++] = page->visual_batch_targets[i];
+    }
+    if (kept == 0) navigation_clear_visual_batch_targets(budget, page);
+    else page->visual_batch_count = kept;
+}
+
+void navigation_clear_visual_batch_targets(Budget *budget,
+                                           NavigationPage *page)
+{
+    if (page == NULL) return;
+    if (budget != NULL) budget_free(budget, page->visual_batch_targets);
+    page->visual_batch_targets = NULL;
+    page->visual_batch_count = 0;
+    page->visual_batch_sheet_generation = 0;
+}
+
+void navigation_look_again(NavigationPage *page)
+{
+    page->viewport_images_pending = true;
+    page->image_reveal_look = true;
+    page->viewport_look_witness.valid = false;
+}
+
+/* The page's image table grew elsewhere: its entries keep their indices. */
+static void navigation_page_images_moved_cb(void *opaque,
+                                            uintptr_t previous_base,
+                                            size_t previous_count)
+{
+    NavigationSession *session = opaque;
+    (void) layout_rebind_image_resources(&session->page.layout,
+        previous_base, previous_count, &session->page.images);
+    if (session->image_table_moved != NULL)
+        session->image_table_moved(session->image_table_moved_opaque,
+            session, previous_base, previous_count, NULL);
+}
+
+static void navigation_frame_images_moved_cb(void *opaque,
+                                             uintptr_t previous_base,
+                                             size_t previous_count)
+{
+    NavigationFrame *frame = opaque;
+    if (frame == NULL || frame->presentation == NULL) return;
+    (void) layout_rebind_image_resources(
+        &frame->presentation->layout, previous_base, previous_count,
+        &frame->images);
+}
+
+void navigation_bind_page_images_moved(NavigationSession *session)
+{
+    if (session == NULL) return;
+    session->page.images.items_moved = navigation_page_images_moved_cb;
+    session->page.images.items_moved_opaque = session;
+}
+
+void navigation_bind_frame_images_moved(NavigationFrame *frame)
+{
+    if (frame == NULL) return;
+    frame->images.items_moved = navigation_frame_images_moved_cb;
+    frame->images.items_moved_opaque = frame;
+}
+
 /* Stop leaves a readable page. Retirement may be disposing an old page
    after a swap: use only its own scheduler and never publish into the new one. */
 void navigation_end_page_jobs(NavigationSession *session, NavigationPage *page,
@@ -655,9 +731,7 @@ void navigation_end_page_jobs(NavigationSession *session, NavigationPage *page,
     if (mode == PAGE_JOBS_RETIRE) {
         fonts_external_loader_cancel(&page->external_font_loader,
             page->resource_scheduler, &page->external_fonts);
-        budget_free(session->budget, page->visual_batch_targets);
-        page->visual_batch_targets = NULL;
-        page->visual_batch_count = 0;
+        navigation_clear_visual_batch_targets(session->budget, page);
     } else if (page->external_font_loader.request_id) {
         /* Preserve untried faces and the original deadline. */
         fetch_scheduler_release_request(page->resource_scheduler,
@@ -668,6 +742,7 @@ void navigation_end_page_jobs(NavigationSession *session, NavigationPage *page,
     navigation_destroy_linked_video_preview(session, page);
     if (mode == PAGE_JOBS_STOP) {
         page->linked_video_preview_attempts = LINKED_VIDEO_PREVIEW_ATTEMPTS;
+        navigation_clear_visual_batch_targets(session->budget, page);
         (void) fetch_scheduler_release_parked(page->resource_scheduler, true);
         navigation_flush_deferred_batch(page, "finish");
     }
@@ -1156,8 +1231,8 @@ static bool navigation_publish_fixed_image_paint(NavigationSession *session)
         }
     }
     /* Already-laid-out intrinsic images and SVGs need no new proof. Only the
-       newly appended suffix can change geometry. Table moves are rebound by
-       navigation_rebind_appended_images before reaching this publication. */
+       newly appended suffix can change geometry. Table moves were rebound as
+       they happened (ImageResources.items_moved). */
     for (size_t i = layout->image_resource_count; i < page->images.count; i++) {
         const ImageResource *image = &page->images.items[i];
         if (image->is_background) {
@@ -1373,19 +1448,6 @@ static bool navigation_publish_deferred_images(NavigationSession *session)
     return true;
 }
 
-void navigation_rebind_appended_images(NavigationSession *session,
-    uintptr_t previous_base, size_t previous_count)
-{
-    if (session == NULL) return;
-    if (previous_base == (uintptr_t) session->page.images.items
-        && previous_count <= session->page.images.count) return;
-    (void) layout_rebind_image_resources(&session->page.layout,
-        previous_base, previous_count, &session->page.images);
-    if (session->image_table_moved != NULL)
-        session->image_table_moved(session->image_table_moved_opaque,
-            session, previous_base, previous_count, NULL);
-}
-
 /* An optional image publication also yields to page input queued during
    the decode before it. */
 #define NAVIGATION_IMAGE_PUBLICATION \
@@ -1501,6 +1563,7 @@ static void navigation_replan_retired_document_images(
     }
     page->deferred_image_targets = targets;
     page->deferred_image_count = count;
+    page->deferred_image_sheet_generation = page->stylesheet.build_generation;
     page->image_continuation_pending = true;
 }
 
@@ -1666,12 +1729,11 @@ static bool navigation_run_deferred_image(NavigationSession *session)
     }
 
     size_t loaded_before = page->images.stats.loaded;
-    uintptr_t image_base = (uintptr_t) page->images.items;
     size_t image_count = page->images.count;
+    navigation_bind_page_images_moved(session);
     session->performance.background_image_batches++;
     ImagePriorityLoadStatus status = images_priority_load_pump(
         page->deferred_image_job);
-    navigation_rebind_appended_images(session, image_base, image_count);
     size_t admitted_batch = images_priority_load_target_count(
         page->deferred_image_job);
     if (admitted_batch != 0
@@ -1894,12 +1956,36 @@ static void navigation_queue_revealed_visuals(
         ? IMAGE_TRACKED_NODE_LIMIT - page->images.count : 0;
     if (count > room)
         navigation_evict_far_images(session, band_top, band_bottom, count - room);
-    ImagePriorityTarget *targets = budget_malloc(
-        session->budget, count * sizeof(*targets));
+    ImagePriorityTarget *targets = budget_alloc_array(
+        session->budget, count, sizeof(*targets));
     if (targets == NULL) return;
     memcpy(targets, found, count * sizeof(*targets));
     page->visual_batch_targets = targets;
     page->visual_batch_count = count;
+    page->visual_batch_sheet_generation = page->stylesheet.build_generation;
+}
+
+typedef struct {
+    struct {
+        lxb_dom_node_t *node;
+        int64_t distance;
+    } items[NAVIGATION_VIEWPORT_IMAGE_BATCH];
+    size_t count;
+    bool more; /* one was left out */
+} NavigationNearest;
+
+static void navigation_nearest_add(NavigationNearest *nearest,
+                                   lxb_dom_node_t *node, int64_t distance)
+{
+    size_t at = nearest->count;
+    while (at != 0 && distance < nearest->items[at - 1u].distance) at--;
+    if (nearest->count == NAVIGATION_VIEWPORT_IMAGE_BATCH) nearest->more = true;
+    else nearest->count++;
+    if (at == NAVIGATION_VIEWPORT_IMAGE_BATCH) return;
+    memmove(&nearest->items[at + 1u], &nearest->items[at],
+            (nearest->count - 1u - at) * sizeof(nearest->items[0]));
+    nearest->items[at].node = node;
+    nearest->items[at].distance = distance;
 }
 
 /* Admission refuses what the page's bounds cannot hold and never comes back
@@ -1937,11 +2023,10 @@ static void navigation_admit_viewport_images(NavigationSession *session)
     int64_t view_bottom = view_top + session->viewport.css_height;
     int64_t band_top = view_top - session->viewport.css_height;
     int64_t band_bottom = view_bottom + session->viewport.css_height;
-    struct {
-        lxb_dom_node_t *node;
-        int64_t distance;
-    } found[NAVIGATION_VIEWPORT_IMAGE_BATCH];
-    size_t count = 0, documents = 0;
+    /* Inline SVGs have places of their own: one that cannot be drawn is
+       found by every look, and must not keep out an <img>. */
+    NavigationNearest found = {0}, svgs = {0};
+    size_t documents = 0;
     size_t queued = page->deferred_image_targets == NULL ? 0
         : page->deferred_image_count - page->deferred_image_cursor;
     bool more = false, queue_reached = false;
@@ -1991,8 +2076,9 @@ static void navigation_admit_viewport_images(NavigationSession *session)
         if (fallback ? !page->noscript_ready : fallbacks_only) continue;
         /* An <img> the page gives no size has none until it loads. */
         if ((box->width <= 0 || box->height <= 0) && !document_image) continue;
-        if ((!document_image && !placeholder
-             && !document_node_is_tag(box->node, LXB_TAG_SVG))
+        bool is_inline_svg = !document_image && !placeholder
+            && document_node_is_tag(box->node, LXB_TAG_SVG);
+        if ((!document_image && !placeholder && !is_inline_svg)
             || images_find_node(&page->images, box->node) != NULL
             || (!(fallback && document_image)
                 && images_node_failed(&page->images, box->node))
@@ -2010,37 +2096,39 @@ static void navigation_admit_viewport_images(NavigationSession *session)
         }
         int64_t distance = bottom <= view_top ? view_top - bottom
             : top >= view_bottom ? top - view_bottom : 0;
-        size_t at = count;
-        while (at != 0 && distance < found[at - 1u].distance) at--;
-        if (at == NAVIGATION_VIEWPORT_IMAGE_BATCH) {
-            more = true;
-            continue;
-        }
-        if (count == NAVIGATION_VIEWPORT_IMAGE_BATCH) more = true;
-        else count++;
-        memmove(&found[at + 1u], &found[at],
-                (count - 1u - at) * sizeof(found[0]));
-        found[at].node = box->node;
-        found[at].distance = distance;
+        navigation_nearest_add(is_inline_svg ? &svgs : &found, box->node,
+                               distance);
     }
+    more = more || found.more;
     page->viewport_images_pending = more;
     page->image_reveal_look = more && reveal;
     navigation_viewport_look_note(session, scroll_y, false);
-    navigation_image_event(session, moved ? "look-moved" : "look", count,
-                           (size_t) scroll_y);
-    if (count == 0) return;
+    navigation_image_event(session, moved ? "look-moved" : "look",
+                           found.count + svgs.count, (size_t) scroll_y);
+    if (found.count + svgs.count == 0) return;
+    /* A refresh replaces every entry of its nodes, which would renumber the
+       table under the layout: an SVG with a background or mask entry is
+       only appended to. */
     lxb_dom_node_t *inline_svgs[NAVIGATION_VIEWPORT_IMAGE_BATCH];
+    ImagePriorityTarget painted_svgs[NAVIGATION_VIEWPORT_IMAGE_BATCH];
+    size_t painted_count = 0;
     ImagePriorityTarget targets[NAVIGATION_VIEWPORT_IMAGE_BATCH];
     /* Offsets past the cursor of the resting queue's targets this look
        reached; they outrank the rest of it when the queue must shrink. */
     size_t reached[NAVIGATION_VIEWPORT_IMAGE_BATCH];
     size_t inline_count = 0, reached_count = 0;
-    for (size_t i = 0; i < count; i++) {
-        lxb_dom_node_t *node = found[i].node;
-        if (document_node_is_tag(node, LXB_TAG_SVG)) {
-            inline_svgs[inline_count++] = node;
-            continue;
-        }
+    for (size_t i = 0; i < svgs.count; i++) {
+        lxb_dom_node_t *node = svgs.items[i].node;
+        bool painted = false;
+        for (size_t e = 0; !painted && e < page->images.count; e++)
+            painted = page->images.items[e].node == node;
+        if (painted)
+            painted_svgs[painted_count++] = (ImagePriorityTarget) {
+                .node = node, .kind = IMAGE_PRIORITY_KIND_DOCUMENT};
+        else inline_svgs[inline_count++] = node;
+    }
+    for (size_t i = 0; i < found.count; i++) {
+        lxb_dom_node_t *node = found.items[i].node;
         /* The resting queue's own target: its rank now finds it a box. */
         bool in_queue = false;
         for (size_t at = 0; !in_queue && at < queued; at++) {
@@ -2063,7 +2151,7 @@ static void navigation_admit_viewport_images(NavigationSession *session)
     const ExternalImageStats *stats = &page->images.stats;
     size_t room = page->images.count < IMAGE_TRACKED_NODE_LIMIT
         ? IMAGE_TRACKED_NODE_LIMIT - page->images.count : 0;
-    size_t wanted = inline_count + documents;
+    size_t wanted = inline_count + painted_count + documents;
     size_t slots = wanted > room ? wanted - room : 0;
     /* A look on a page with bounds to spare makes room only if it must. */
     if (slots != 0 || (images_admission_scarce(&page->images,
@@ -2074,11 +2162,12 @@ static void navigation_admit_viewport_images(NavigationSession *session)
                 || stats->decoded_bytes >= navigation_image_quota_room(
                        session->maximum_decoded_image_bytes))))
         navigation_evict_far_images(session, band_top, band_bottom, slots);
+    size_t entries_before = page->images.count;
+    size_t failures_before = page->images.failure_count;
     if (inline_count != 0) {
-        uintptr_t image_base = (uintptr_t) page->images.items;
-        size_t image_count = page->images.count;
         size_t loaded_before = page->images.stats.loaded;
         size_t duplicate_before = page->images.stats.duplicate;
+        navigation_bind_page_images_moved(session);
         navigation_ensure_layout_reuse(session);
         bool loaded = images_refresh_external_nodes_reusing_layout_styles(
             &page->document, &page->stylesheet, &page->images, inline_svgs,
@@ -2096,7 +2185,6 @@ static void navigation_admit_viewport_images(NavigationSession *session)
             page->viewport_images_pending = true;
             page->image_reveal_look = reveal;
         }
-        navigation_rebind_appended_images(session, image_base, image_count);
         session->images = &page->images;
         layout_reuse_cache_update_images(page->layout_reuse, &page->images);
         if (loaded && (page->images.stats.loaded != loaded_before
@@ -2105,6 +2193,38 @@ static void navigation_admit_viewport_images(NavigationSession *session)
             NAVIGATION_VISUAL_REASON(page->images.stats.loaded != loaded_before
                 ? "inline-svg" : "inline-dup");
         }
+    }
+    if (painted_count != 0) {
+        size_t painted_before = page->images.count;
+        navigation_bind_page_images_moved(session);
+        bool loaded = images_load_external_priority_targets(
+            &page->document, &page->stylesheet, &page->images, painted_svgs,
+            painted_count, session->budget, page->resource_base_url,
+            page->document_url, page->referrer_policy,
+            image_attempt_window(session->budget, image_attempts_spent(stats),
+                                 painted_count), session->maximum_image_bytes,
+            session->maximum_image_file_bytes,
+            session->maximum_decoded_image_bytes,
+            session->resource_timeout_ms, page->resource_scheduler,
+            session->browser_session);
+        if (!loaded && page->images.stats.load_cancelled) {
+            page->viewport_images_pending = true;
+            page->image_reveal_look = reveal;
+        }
+        session->images = &page->images;
+        layout_reuse_cache_update_images(page->layout_reuse, &page->images);
+        if (page->images.count != painted_before) {
+            page->visual_image_publication_pending = true;
+            NAVIGATION_VISUAL_REASON("inline-svg");
+        }
+    }
+    /* Those left out get the next look once some of these are drawn or
+       recorded as failed so they are skipped on the next scan. */
+    if (svgs.more
+        && (page->images.count != entries_before
+            || page->images.failure_count != failures_before)) {
+        page->viewport_images_pending = true;
+        page->image_reveal_look = page->image_reveal_look || reveal;
     }
     /* Whatever else the queue holds has no box and is found again by a later
        look when it gets one, so the reader's position can bound it all. */
@@ -2115,7 +2235,7 @@ static void navigation_admit_viewport_images(NavigationSession *session)
     }
     /* Everything this look found already waits in the queue, and what lies
        past the batch is farther than all of it. */
-    if (queue_reached && documents == 0 && inline_count == 0
+    if (queue_reached && documents == 0 && inline_count + painted_count == 0
         && page->visual_batch_targets == NULL
         && evictions == session->performance.viewport_image_evictions)
         navigation_viewport_look_note(session, scroll_y, true);
@@ -2156,6 +2276,7 @@ static void navigation_admit_viewport_images(NavigationSession *session)
     page->deferred_image_targets = queue;
     page->deferred_image_count = kept + documents;
     page->deferred_image_cursor = 0;
+    page->deferred_image_sheet_generation = page->stylesheet.build_generation;
 }
 
 bool navigation_image_publication_allowed(const NavigationSession *session)
@@ -2181,12 +2302,20 @@ static NavigationBackgroundWorkOutcome navigation_load_visual_batch(
     NavigationPage *page = &session->page;
     ImagePriorityTarget *targets = page->visual_batch_targets;
     size_t count = page->visual_batch_count;
+    uint64_t batch_sheet_generation = page->visual_batch_sheet_generation;
     page->visual_batch_targets = NULL;
     page->visual_batch_count = 0;
+    page->visual_batch_sheet_generation = 0;
+    if (targets == NULL || count == 0
+        || batch_sheet_generation != page->stylesheet.build_generation) {
+        budget_free(session->budget, targets);
+        if (count != 0) navigation_look_again(page);
+        return outcome;
+    }
     size_t loaded_before = page->images.stats.loaded;
     size_t settled_before = navigation_settled_images(&page->images);
-    uintptr_t image_base = (uintptr_t) page->images.items;
     size_t image_count = page->images.count;
+    navigation_bind_page_images_moved(session);
     ImageLayoutBoxes image_scale;
     navigation_lend_image_scale(session, &image_scale);
     bool loaded = images_load_external_priority_targets(
@@ -2208,7 +2337,6 @@ static NavigationBackgroundWorkOutcome navigation_load_visual_batch(
         page->viewport_images_pending = false;
         page->image_reveal_look = false;
     }
-    navigation_rebind_appended_images(session, image_base, image_count);
     session->images = &page->images;
     navigation_ensure_layout_reuse(session);
     layout_reuse_cache_update_images(page->layout_reuse, &page->images);
@@ -2355,8 +2483,8 @@ static NavigationBackgroundWorkOutcome navigation_image_scan_turn(NavigationSess
     NavigationBackgroundWorkOutcome outcome = NAVIGATION_BACKGROUND_WORK_SUCCESS;
     ImageResources *images = &session->page.images;
     size_t loaded_before = images->stats.loaded;
-    uintptr_t image_base = (uintptr_t) images->items;
     size_t image_count = images->count;
+    navigation_bind_page_images_moved(session);
     session->performance.background_image_batches++;
     navigation_ensure_layout_reuse(session);
     ImageLayoutBoxes image_boxes;
@@ -2372,7 +2500,6 @@ static NavigationBackgroundWorkOutcome navigation_image_scan_turn(NavigationSess
         session->browser_session, session->page.layout_reuse,
         session->fonts, session->viewport.css_width);
     navigation_return_image_boxes(session, &image_boxes);
-    navigation_rebind_appended_images(session, image_base, image_count);
     if (!loaded) {
         session->page.image_continuation_pending = false;
         session->performance.background_image_failures++;

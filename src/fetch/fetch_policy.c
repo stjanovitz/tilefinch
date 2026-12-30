@@ -185,13 +185,6 @@ static bool fetch_request_is_captive_portal_navigation_with_session(
                 session, page->target_url));
 }
 
-static bool fetch_request_is_captive_portal_navigation(
-    const FetchRequest *request)
-{
-    return fetch_request_is_captive_portal_navigation_with_session(
-        request, request == NULL ? NULL : request->cookie_session);
-}
-
 bool fetch_request_private_network_protected_with_session(
     const FetchRequest *request, const BrowserSession *session,
     const char *initial_url)
@@ -285,7 +278,8 @@ bool fetch_request_prepare_security_url_sized(
         && !fetch_url_names_local_network(upgraded)
         && !browser_session_captive_portal_url_allowed(
             security_session, upgraded)
-        && !fetch_request_is_captive_portal_navigation(request);
+        && !fetch_request_is_captive_portal_navigation_with_session(
+            request, security_session);
     const char *initiator_url = request == NULL ? NULL
         : (request->page_context == NULL ? request->initiator_url
             : request->page_context->initiator_url);
@@ -374,7 +368,8 @@ static bool fetch_request_target_allowed_for(
        bypass the portal document's own CSP. Initial user navigation is still
        admitted far enough for the resolved-peer PNA guard to provide its
        specific diagnostic; redirect hops require an exact admitted origin. */
-    if (fetch_request_is_captive_portal_navigation(request)) return true;
+    if (fetch_request_is_captive_portal_navigation_with_session(
+            request, session)) return true;
     if (captive_portal_active) return captive_portal_target;
     if (initiator_url == NULL) return true;
     TilefinchUrl initiator;
@@ -882,7 +877,7 @@ void fetch_set_blocked_origins(const char *const *hosts, size_t count)
    rest of its origin. */
 bool fetch_origin_blocked(const char *url)
 {
-    if (fetch_blocked_origin_count == 0 || url == NULL) return false;
+    if (url == NULL) return false;
     char origin[TILEFINCH_ORIGIN_SERIALIZED_LIMIT];
     /* An address that does not parse answers "not blocked" here (and
        below). Unreachable today: every caller passes a hop the hop machine
@@ -899,6 +894,11 @@ bool fetch_origin_blocked(const char *url)
     } else {
         host_length = strcspn(host, ":");
     }
+    /* Reserved internal browser origin: never reachable over the network
+       or via HTTP redirects even when no user blocklist is configured. */
+    if (tilefinch_host_within(host, host_length, "tilefinch.local", 15u))
+        return true;
+    if (fetch_blocked_origin_count == 0) return false;
     TilefinchUrl parsed;
     bool have_path = false;
     for (size_t i = 0; i < fetch_blocked_origin_count; i++) {

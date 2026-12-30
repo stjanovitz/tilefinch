@@ -18,10 +18,10 @@ provenance against the versions compiled into Tilefinch.
 PNG decoding, WOFF1, diagnostics, and HTTP share the selected zlib. The
 owned transport builds it at the SDK's Release optimization level without
 source changes. `TILEFINCH_PSP_SECTIONED_ZLIB=OFF` uses the SDK archive
-for comparison; hermetic replay keeps the SDK dependency. curl and nghttp2
-compile to fat LTO objects so the final PSP link optimizes them with the
-browser; [PSP cross-build](../DEVELOPMENT.md#psp-cross-build) covers that
-setting and its development-only alternative.
+for comparison. curl and nghttp2 compile to fat LTO objects so the final PSP
+link optimizes them with the browser;
+[PSP cross-build](../DEVELOPMENT.md#psp-cross-build) covers that setting and
+its development-only alternative.
 
 The pinned Mbed TLS also carries upstream 3.6.8 client safety fixes
 (`patches/mbedtls-3.6.7-client-safety.patch`): TLS 1.2 ServerHello version
@@ -125,9 +125,10 @@ with the reason in its error: its shape, its Cookie header, a deadline that
 passed while the worker started, or the worker itself being unavailable
 (not used by that scheduler, not started, or the scheduler's 64 KiB handoff
 buffer refused). The one exception is HTTP trace capture and replay, which
-the worker cannot do. A refused worker start or handoff buffer fails only
-that request; the next one tries again, starting the worker at most once a
-second.
+the worker cannot do; a build without them omits the browser-thread path
+(`TILEFINCH_FETCH_WORKER_ONLY`). A refused worker start or handoff buffer
+fails only that request; the next one tries again, starting the worker at
+most once a second.
 
 The worker is a byte mover, not a browser-policy authority. It never touches
 the DOM, JavaScript runtime, page allocator, cookie jar, UI, profile, logger,
@@ -329,10 +330,8 @@ or 128 batches. The transport's first user draws one byte from the platform's
 secure random service before curl's global initialization, so an attempt that
 falls short fails that request with "secure random source is not ready" and
 curl is never initialized without entropy. The credit already earned is kept,
-and the next first user gathers again from there. The hermetic replay build
-(curl stub) and the legacy SDK transport skip this draw; their TLS does not
-seed from the pool. Under `PERMIT_UNCREDITED` the pool is released after one
-attempt either way and the report says which.
+and the next first user gathers again from there. Under `PERMIT_UNCREDITED`
+the pool is released after one attempt either way and the report says which.
 
 curl 8.22 marks its TLS backend initialized before calling it, so a failed
 `psa_crypto_init()` would otherwise stay "done": a later global initialization

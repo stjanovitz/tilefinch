@@ -137,9 +137,16 @@ static void runtime_log_reentrant_checkpoint(ScriptRuntime *runtime)
         JS_FreeAtom(runtime->context, atom);
         if (name == NULL) break;
         const char *base = strrchr(name, '/');
-        length += snprintf(message + length, sizeof(message) - (size_t) length,
-                           "%s<", base == NULL ? name : base + 1);
+        int added = snprintf(message + length,
+                             sizeof(message) - (size_t) length,
+                             "%s<", base == NULL ? name : base + 1);
         JS_FreeCString(runtime->context, name);
+        if (added < 0) break;
+        if ((size_t) added >= sizeof(message) - (size_t) length) {
+            length = (int) sizeof(message) - 1;
+            break;
+        }
+        length += added;
     }
     tilefinch_platform_log_message(message);
 }
@@ -160,8 +167,6 @@ bool js_rt_runtime_checkpoint(ScriptRuntime *runtime, bool resumable)
     unsigned ledger = work_ledger_enter(WORK_LEDGER_SCRIPT);
     unsigned split = script_split_enter(SCRIPT_SPLIT_JS);
     bool ok = runtime_run_jobs_checkpoint(runtime, resumable);
-    if (runtime->scroll_waits_for_jobs && !js_rt_runtime_checkpoint_pending(runtime))
-        runtime->scroll_waits_for_jobs = false;
     script_split_leave(split);
     work_ledger_leave(ledger);
 #if defined(__PSP__) && defined(TILEFINCH_PSP_VALIDATION_LOG)
@@ -215,10 +220,8 @@ static bool runtime_run_jobs_checkpoint(ScriptRuntime *runtime, bool resumable)
     while (work < 64) {
         if (resumable && !tilefinch_input_reference && js_rt_runtime_checkpoint_pending(runtime)
             && !tilefinch_platform_cooperate_at("page-job-boundary", work,
-                                                TILEFINCH_COOPERATE_PAGE_JOB)) {
-            runtime->scroll_waits_for_jobs = true;
+                                                TILEFINCH_COOPERATE_PAGE_JOB))
             break;
-        }
 #ifdef TILEFINCH_LIBRARY
         /* Like the existing 64-job boundary, leave jobs in the VM queue;
            no later task may pass an unfinished checkpoint. Only yield in
@@ -1250,8 +1253,13 @@ bool script_runtime_set_frame_window_state(ScriptRuntime *runtime,
             ? JS_NULL : JS_NewString(runtime->context, committed_url),
         JS_NewBool(runtime->context, document_committed)
     };
-    bool ok = js_runtime_call_host(runtime, SCRIPT_HOST_SET_FRAME_WINDOW_STATE, 6,
-                           arguments, NULL);
+    bool ok = !JS_IsException(arguments[4]);
+    if (!ok) {
+        js_rt_record_exception(runtime->context, &runtime->result);
+    } else {
+        ok = js_runtime_call_host(runtime, SCRIPT_HOST_SET_FRAME_WINDOW_STATE, 6,
+                                  arguments, NULL);
+    }
     for (size_t i = 0; i < 6; i++) JS_FreeValue(runtime->context, arguments[i]);
     if (ok) ok = js_rt_runtime_refresh(runtime);
     runtime->result.success = ok;
@@ -1267,6 +1275,7 @@ void script_runtime_set_frame_dynamic_code(ScriptRuntime *runtime,
         if (runtime->frame_realms[i].context == NULL
             || runtime->frame_realms[i].frame_handle != frame_handle) continue;
         runtime->frame_realms[i].dynamic_code_allowed = allowed;
+        runtime->frame_realms[i].dynamic_code_overridden = true;
 #if defined(TILEFINCH_QUICKJS_DYNAMIC_CODE_POLICY)
         JS_SetDynamicCodeEnabled(runtime->frame_realms[i].context, allowed);
 #endif
@@ -1850,6 +1859,7 @@ bool js_rt_runtime_refresh(ScriptRuntime *runtime)
 {
     if (runtime->bridge.stats_mutations != runtime->refreshed_mutations) {
         bool refreshed = true;
+        uint64_t generation_before = runtime->document->content_generation;
 #ifdef TILEFINCH_TEST_FAULTS
         if (tilefinch_test_faults()->refuse_next_document_refresh) {
             tilefinch_test_faults()->refuse_next_document_refresh = false;
@@ -1864,6 +1874,21 @@ bool js_rt_runtime_refresh(ScriptRuntime *runtime)
             snprintf(runtime->result.error, sizeof(runtime->result.error),
                      "could not refresh mutated DOM");
             return false;
+        }
+        /* document_refresh() updates read-only stats/title/census without
+           mutating DOM nodes or styles. Keep computed-style and transition
+           ancestor caches synchronized when they already observed every DOM
+           mutation up to generation_before. */
+        uint64_t generation_after = runtime->document->content_generation;
+        if (runtime->bridge.computed_style_cache.content_generation
+            == generation_before) {
+            runtime->bridge.computed_style_cache.content_generation =
+                generation_after;
+        }
+        if (runtime->bridge.transition_ancestors_memo.content_generation
+            == generation_before) {
+            runtime->bridge.transition_ancestors_memo.content_generation =
+                generation_after;
         }
         runtime->refreshed_mutations = runtime->bridge.stats_mutations;
     }
@@ -2368,9 +2393,15 @@ bool js_runtime_pump_network(ScriptRuntime *runtime,
            exactly when a constrained realm most needs callback headroom. */
         fetch_result_free(fetched);
         fetched = NULL;
+        bool delivered = false;
+        if (JS_IsException(arguments[17])) {
+            /* Only resource timing loses a value; the response is whole. */
+            JS_FreeValue(runtime->context, JS_GetException(runtime->context));
+            arguments[17] = JS_UNDEFINED;
+        }
         TF_PROBE(runtime_fetch_deliver_begin(bridge, id));
-        bool delivered = js_runtime_call_host(runtime, SCRIPT_HOST_DELIVER_NETWORK, 18,
-                                      arguments, NULL);
+        delivered = js_runtime_call_host(runtime, SCRIPT_HOST_DELIVER_NETWORK, 18,
+                                         arguments, NULL);
         TF_PROBE(runtime_fetch_deliver_end(bridge, id, delivered));
         for (size_t value = 0; value < 18; value++) {
             JS_FreeValue(runtime->context, arguments[value]);

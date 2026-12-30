@@ -827,6 +827,8 @@ static int test_fixed_image_publication(void)
             .node = node, .source = mask_style.mask_image,
             .kind = IMAGE_PRIORITY_KIND_MASK};
         nav->page.visual_batch_count = 1;
+        nav->page.visual_batch_sheet_generation =
+            nav->page.stylesheet.build_generation;
         for (unsigned tick = 0; tick < 4 && (nav->page.visual_batch_targets != NULL
                  || nav->page.visual_image_publication_pending); tick++)
             CHECK(navigation_run_background_resources(nav) == NAVIGATION_BACKGROUND_WORK_SUCCESS);
@@ -884,6 +886,8 @@ static int test_fixed_image_publication(void)
                 .kind = IMAGE_PRIORITY_KIND_MASK};
         }
         nav->page.visual_batch_count = 3;
+        nav->page.visual_batch_sheet_generation =
+            nav->page.stylesheet.build_generation;
         size_t before_image_relayouts = nav->performance.background_image_relayouts;
         if (mode == 3) {
             nav->page.deferred_image_targets = budget_calloc(nav->budget, 1, sizeof(ImagePriorityTarget));
@@ -984,6 +988,8 @@ static int test_fixed_image_publication(void)
                 .node = node, .source = style.mask_image, .kind = IMAGE_PRIORITY_KIND_MASK};
         }
         nav->page.visual_batch_count = 3;
+        nav->page.visual_batch_sheet_generation =
+            nav->page.stylesheet.build_generation;
         VisualPublicationProbe probe = {.navigation = nav, .mode = 0};
         TilefinchPlatformServices services = {.context = &probe, .cooperate = test_visual_publication_cooperate};
         if (cancel) tilefinch_platform_set_services(&services);
@@ -1050,6 +1056,14 @@ static int test_fixed_image_publication(void)
         layout_reuse_cache_record_unresolved_visuals(nav->page.layout_reuse, false);
         CHECK(nav->page.images.count == 0
             && nav->page.layout.visual_priority_count == 1);
+        if (lane == ICON_OK) {
+            /* What a first complete layout finds is a batch the next pass
+               loads as it stands. */
+            nav->page.layout_provisional = true;
+            nav->page.visual_discovery_pending = true;
+            CHECK(navigation_complete_layout_sync(nav)
+                && nav->page.visual_batch_count == 1);
+        }
         const DrawCommand *commands = nav->page.layout.commands;
         size_t before_relayouts = nav->performance.background_image_relayouts;
         CHECK(browser_engine_render_frame(engine, NULL));
@@ -1059,12 +1073,33 @@ static int test_fixed_image_publication(void)
             24, 4u * MIB, MIB, 4u * MIB, 1000);
         nav->page.resource_scheduler = fetch_scheduler_create_in_domain(
             nav->page.fetch_domain, 4, 4u * MIB);
-        nav->page.visual_batch_targets = budget_malloc(
-            nav->budget, sizeof(ImagePriorityTarget));
+        if (lane == ICON_OK) {
+            /* A stylesheet change drops the queued batch: the next look must
+               search for what was revealed again. */
+            uint64_t stamped = nav->page.visual_batch_sheet_generation;
+            nav->page.visual_batch_sheet_generation = stamped + 1u;
+            nav->page.viewport_images_pending = false;
+            nav->page.image_reveal_look = false;
+            nav->page.viewport_look_witness.valid = true;
+            CHECK(navigation_run_background_resources(nav)
+                    == NAVIGATION_BACKGROUND_WORK_SUCCESS
+                && nav->page.visual_batch_count == 0
+                && nav->page.images.count == 0
+                && nav->page.viewport_images_pending
+                && nav->page.image_reveal_look
+                && !nav->page.viewport_look_witness.valid);
+            nav->page.visual_batch_sheet_generation = stamped;
+        }
+        if (nav->page.visual_batch_targets == NULL)
+            nav->page.visual_batch_targets = budget_malloc(
+                nav->budget, sizeof(ImagePriorityTarget));
         CHECK(nav->page.resource_scheduler != NULL
             && nav->page.visual_batch_targets != NULL);
         nav->page.visual_batch_targets[0] = nav->page.layout.visual_priority_targets[0];
         nav->page.visual_batch_count = 1;
+        if (lane != ICON_OK)
+            nav->page.visual_batch_sheet_generation =
+                nav->page.stylesheet.build_generation;
         VisualPublicationProbe probe = {.navigation = nav, .mode = 0};
         TilefinchPlatformServices services = {
             .context = &probe, .cooperate = test_visual_publication_cooperate};
@@ -2080,6 +2115,15 @@ static int test_cooperative_site_adapter_navigation(void)
     CHECK(browser_engine_commit_html(
         engine, "https://www.youtube.com/results?search_query=fixture",
         provider_actions, sizeof(provider_actions) - 1u, true));
+    /* Untrusted commit_html documents must not be able to forge
+       data-tilefinch-provider-media or trigger focus-dwell preresolve. */
+    char untrusted_provider_url[NAVIGATION_URL_LIMIT] = {0};
+    CHECK(!browser_engine_focused_provider_media_url(
+        engine, untrusted_provider_url, sizeof(untrusted_provider_url)));
+    /* Now mark the fixture as a trusted static provider adapter document
+       (as navigation_commit_static_html does in production) to test
+       autofocus and stale-region activation repair. */
+    browser_engine_navigation(engine)->page.network_document = false;
     /* An incremental provider relayout may invalidate the controller's
        region index between autofocus and the user's first Cross press. The
        authored target is still unambiguous, so restoring it must allow that

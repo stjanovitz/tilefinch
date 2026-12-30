@@ -7,6 +7,7 @@
     apply} = __tilefinchRealmGlobal.__tilefinchEventInterfaces;
   claimHooks()("__tilefinchNavigationFactory", ({
     current, snapshots, historyTarget, copyState, writeHistory, goHistory, requestNavigation,
+    arrival, arrivalFrom, arrivalType,
     settleFragment, browserDispatch, trustedEvent, newEvent, getBaseURL,
     eventHandlerAttribute, indexOf, slice, webString, opaque, navAttribute, asciiLower,
   }) => {
@@ -34,7 +35,7 @@
         return pos;
       },
       index = item => itemAt(item.position) === item ? (item.position - first()) | 0 : -1;
-    let serial = 0, active = null, transition = null;
+    let serial = 0, started = 0, active = null, transition = null;
     const entry = item => {
       if (!item.entry) {
         item.id = "i" + ++serial;
@@ -53,10 +54,22 @@
       get url() { return this.#item.url; }
       get key() { return this.#item.key; }
       get id() { return this.#item.id; }
-      get index() { return index(this.#item); }
-      get sameDocument() { return true; }
+      get index() { return this.#item.previous ? -1 : index(this.#item); }
+      get sameDocument() { return !this.#item.previous; }
       getState() { return copyState(this.#item.state); }
     }
+    class NavigationActivation {
+      #from;
+      constructor(key) {
+        brand(key);
+        this.#from = !arrivalFrom ? null : arrivalType === "reload" ? entry(arrival)
+          : entry({__proto__:null, previous:true, url:arrivalFrom});
+      }
+      get from() { return this.#from; }
+      get entry() { this.#from; return entry(arrival); }
+      get navigationType() { this.#from; return arrivalType; }
+    }
+    let activation;
     class NavigationDestination {
       #data;
       constructor(key, data) {
@@ -167,9 +180,10 @@
           new URL(url)._origin !== new URL(previous)._origin))
         throw new DOMException("Cannot update history", "SecurityError");
       if (active) {
+        const beforeAbort = started;
         fail(active, aborted());
-        // An abort handler may already have started another navigation.
-        if (active) { reject(t, aborted()); return null; }
+        // An abort listener can start AND finish a fragment change synchronously.
+        if (started !== beforeAbort) { reject(t, aborted()); return null; }
       }
       const native = kind === "native",
         sameURL = hashless(url) === hashless(previous),
@@ -193,6 +207,7 @@
         formData:asked?.formData, downloadRequest:asked?.download,
         hashChange:kind !== "history" && !asked && sameURL && previous !== url,
       });
+      started++;
       const op = active = {__proto__:null, type, url, state, controller, event,
         same, tracker:t, dispatching:true};
       let allowed;
@@ -309,7 +324,7 @@
       get canGoBack() { return !opaque() && !!itemAt(current().position - 1); }
       get canGoForward() { return !opaque() && !!itemAt(current().position + 1); }
       get transition() { return transition; }
-      get activation() { return null; }
+      get activation() { return opaque() ? null : (activation ??= new NavigationActivation(token)); }
       entries() {
         const list = [];
         if (opaque()) return list;
@@ -365,12 +380,13 @@
         return traverse(null, options);
       }
     }
-    const navigation = new Navigation(token);
-    for (const type of ["navigate", "navigatesuccess", "navigateerror", "currententrychange"])
-      defineProperty(Navigation.prototype, "on" + type, eventHandlerAttribute(type));
+    const navigation = new Navigation(token),
+      navEvents = ["navigate", "navigatesuccess", "navigateerror", "currententrychange"];
+    for (let i = 0; i < navEvents.length; i++)
+      defineProperty(Navigation.prototype, "on" + navEvents[i], eventHandlerAttribute(navEvents[i]));
     defineProperty(NavigationHistoryEntry.prototype, "ondispose", eventHandlerAttribute("dispose"));
     return {
-      interfaces:{navigation, Navigation, NavigationHistoryEntry, NavigationDestination,
+      interfaces:{navigation, Navigation, NavigationHistoryEntry, NavigationActivation, NavigationDestination,
         NavigateEvent, NavigationCurrentEntryChangeEvent},
       beforeHistory:(url,push) => begin(push ? "push" : "replace", url, undefined,
         null, null, "history"),

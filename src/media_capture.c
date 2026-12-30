@@ -245,29 +245,42 @@ uint32_t media_capture_ring_since(const MediaCaptureRing *ring,
 {
     if (ring == NULL || cursor == NULL || output == NULL
         || ring->capacity == 0) return 0;
-    uint32_t state = atomic_load_explicit(
-        (_Atomic uint32_t *) &ring->written, memory_order_acquire);
-    uint32_t capacity = ring->capacity, head = RING_HEAD(state);
-    if (*cursor >= capacity) {
-        *cursor = head;
-        return 0;
-    }
-    uint32_t waiting = head >= *cursor ? head - *cursor
-                                       : head + capacity - *cursor;
-    /* What a writer may be filling meanwhile is never read. */
+    uint32_t capacity = ring->capacity;
     uint32_t readable = capacity > 4u * MEDIA_CAPTURE_BLOCK_SAMPLES
         ? capacity - 4u * MEDIA_CAPTURE_BLOCK_SAMPLES : 0u;
-    if (waiting > readable) waiting = readable;
-    if (waiting > RING_FILLED(state)) waiting = RING_FILLED(state);
-    if (waiting > count) waiting = count;
-    uint32_t index = head >= waiting ? head - waiting
-                                     : head + capacity - waiting;
-    for (uint32_t at = 0; at < waiting; at++) {
-        output[at] = (float) ring->samples[index] / 32768.0f;
-        index = index + 1u == capacity ? 0u : index + 1u;
+    for (unsigned attempt = 0; attempt < 2u; attempt++) {
+        uint32_t state = atomic_load_explicit(
+            (_Atomic uint32_t *) &ring->written, memory_order_acquire);
+        uint32_t head = RING_HEAD(state);
+        if (*cursor >= capacity) {
+            *cursor = head;
+            return 0;
+        }
+        uint32_t waiting = head >= *cursor ? head - *cursor
+                                           : head + capacity - *cursor;
+        /* What a writer may be filling meanwhile is never read. */
+        if (waiting > readable) waiting = readable;
+        if (waiting > RING_FILLED(state)) waiting = RING_FILLED(state);
+        if (waiting > count) waiting = count;
+        uint32_t index = head >= waiting ? head - waiting
+                                         : head + capacity - waiting;
+        for (uint32_t at = 0; at < waiting; at++) {
+            output[at] = (float) ring->samples[index] / 32768.0f;
+            index = index + 1u == capacity ? 0u : index + 1u;
+        }
+        /* Re-verify the writer did not wrap past our read window while copying. */
+        uint32_t after = atomic_load_explicit(
+            (_Atomic uint32_t *) &ring->written, memory_order_acquire);
+        uint32_t after_head = RING_HEAD(after);
+        uint32_t advanced = after_head >= head
+            ? after_head - head : after_head + capacity - head;
+        if (advanced <= capacity - waiting) {
+            *cursor = head;
+            return waiting;
+        }
+        *cursor = after_head;
     }
-    *cursor = head;
-    return waiting;
+    return 0;
 }
 
 uint32_t media_capture_ring_written(const MediaCaptureRing *ring)

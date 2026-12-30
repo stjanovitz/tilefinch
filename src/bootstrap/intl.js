@@ -1,21 +1,31 @@
 /* Intl polyfill: QuickJS has no Intl, so pages that touch it receive this
    bounded surface: dates, numbers and plurals of the locales in localeRows
    (another locale resolves to en-US, as ECMA-402 does with one it lacks) in
-   the time zones of zoneGroups. Lists, relative times and display names are
-   English. Installed lazily on first access to the Intl global (see
+   the time zones of zoneGroups. Lists and display names are English.
+   Installed lazily on first access to the Intl global (see
    lazy_bootstrap_properties), or on the first Number or BigInt
    toLocaleString, or Date toLocale*String with locales or options, which
    compat.js routes here. benchmarks/capture-reference.js leaves the same
    locales and zones to the reference browser. */
-(() => {
+((caps) => {
   /* Loaded after the page may have replaced these globals: build
      errors, promises and platform objects with the constructors
      hardening.js captured. */
-  const { TypeError, RangeError, WeakMap, Array, Date, claimHooks } =
+  const { TypeError, RangeError, WeakMap, Array, Date, claimHooks,
+    String: NativeString = String, Number: NativeNumber = Number,
+    Object: NativeObject = Object, RegExp: NativeRegExp = RegExp,
+    isFinite: nativeIsFinite = Number.isFinite,
+    isInteger: nativeIsInteger = Number.isInteger,
+    objectIs = Object.is, mathAbs = Math.abs, mathTrunc = Math.trunc } =
     globalThis.__tilefinchEventInterfaces;
   const publish = claimHooks?.();
-  const collationSettings = globalThis.__tilefinchCollationSettings,
-    collationCompare = globalThis.__tilefinchCollationCompare;
+  const {
+    __tilefinchCollationSettings: collationSettings,
+    __tilefinchCollationCompare: collationCompare,
+    defaultTimeZone: rawTimeZone,
+  } = caps,
+    defaultTimeZone = typeof rawTimeZone === "string" ? rawTimeZone : "UTC";
+  let boundNumberFormat, boundGetCanonicalLocales;
   if (globalThis.Intl === undefined) {
     const localeTag = (value) =>
       String(value === undefined ? "en-US" : value).replace(/_/g, "-");
@@ -214,6 +224,7 @@
         this.script = "";
         this.region = "";
         for (const part of parts.slice(1)) {
+          if (part.length === 1) break;
           if (!this.script && /^[A-Za-z]{4}$/.test(part))
             this.script = part[0].toUpperCase() + part.slice(1).toLowerCase();
           else if (!this.region && /^([A-Za-z]{2}|[0-9]{3})$/.test(part))
@@ -635,10 +646,7 @@
        host hands it over through a temporary global
        (js_runtime_bootstrap.c). Local fields come from Date itself, so
        formatting agrees with Date for every instant, DST included. */
-    const hostZone =
-        typeof globalThis.__tilefinchDefaultTimeZone === "string"
-          ? globalThis.__tilefinchDefaultTimeZone
-          : "UTC",
+    const hostZone = defaultTimeZone,
       dateProto = Date.prototype,
       localOffset = dateProto.getTimezoneOffset,
       utcTime = dateProto.getTime,
@@ -1044,16 +1052,31 @@
         const [locale, row] = resolveLocale(locales);
         this.locale = locale;
         this.#row = row;
-        options = options || {};
-        const resolved = {};
+        if (options === null) throw new TypeError("Invalid date options");
+        const resolved = {__proto__:null};
+        let components = false;
         for (const key of [
-          ...dateFields,
-          ...timeFields,
+          "weekday", "era", "year", "month", "day", "dayPeriod",
+          ...timeFields, "fractionalSecondDigits",
           "timeZoneName",
           "dateStyle",
           "timeStyle",
-        ])
-          if (options[key] !== undefined) resolved[key] = String(options[key]);
+        ]) {
+          const value = options[key];
+          if (value === undefined) continue;
+          if (key === "dateStyle" || key === "timeStyle") {
+            const style = String(value);
+            if (!["full","long","medium","short"].includes(style))
+              throw new RangeError("Invalid date/time style");
+            resolved[key] = style;
+          } else {
+            components = true;
+            if (key !== "era" && key !== "dayPeriod" && key !== "fractionalSecondDigits")
+              resolved[key] = String(value);
+          }
+        }
+        if (components && (resolved.dateStyle || resolved.timeStyle))
+          throw new TypeError("Cannot combine styles and individual date/time fields");
         if (
           !resolved.dateStyle &&
           !resolved.timeStyle &&
@@ -1196,14 +1219,14 @@
       Object.setPrototypeOf(value, Ctor);
       return value;
     };
+    boundNumberFormat = callable(NumberFormat);
+    boundGetCanonicalLocales = (locales) => localeList(locales);
     globalThis.Intl = {
       Locale,
-      NumberFormat: callable(NumberFormat),
+      NumberFormat: boundNumberFormat,
       PluralRules,
       DateTimeFormat: callable(DateTimeFormat),
-      getCanonicalLocales(locales) {
-        return localeList(locales);
-      },
+      getCanonicalLocales: boundGetCanonicalLocales,
     };
     /* Number and Date toLocale*String format through these classes, not
        through whatever the page's Intl global holds (compat.js). Date's
@@ -1216,12 +1239,17 @@
       number: (value, locales, options) =>
         new NumberFormat(locales, options).format(value),
       date: (time, locales, options, required, defaults) => {
-        if (!Number.isFinite(time)) return "Invalid Date";
-        const source = options === undefined ? {} : Object(options),
-          merged = {};
-        for (const key of [...dateKeys, ...timeKeys, "timeZoneName",
-          "dateStyle", "timeStyle", "hour12", "hourCycle", "timeZone"])
-          if (source[key] !== undefined) merged[key] = source[key];
+        if (!nativeIsFinite(time)) return "Invalid Date";
+        const source = options === undefined ? { __proto__: null } : NativeObject(options),
+          merged = { __proto__: null };
+        for (const key of [...dateKeys, "era", ...timeKeys, "timeZoneName",
+          "dateStyle", "timeStyle", "hour12", "hourCycle", "timeZone"]) {
+          const value = source[key];
+          if (value !== undefined) merged[key] = value;
+        }
+        if ((required === "date" && merged.timeStyle !== undefined) ||
+            (required === "time" && merged.dateStyle !== undefined))
+          throw new TypeError("Incompatible locale style");
         let needDefaults = merged.dateStyle === undefined &&
           merged.timeStyle === undefined;
         if (required !== "time" && dateKeys.some((key) => key in merged))
@@ -1236,6 +1264,9 @@
       },
     });
   }
+  const resolveCanonicalLocales = boundGetCanonicalLocales ||
+      ((locales) => globalThis.Intl.getCanonicalLocales(locales)),
+    ResolvedNumberFormat = boundNumberFormat || globalThis.Intl.NumberFormat;
   if (typeof globalThis.Intl.Collator !== "function") {
     const canonicalLocale = (value) => {
         const text = String(value === undefined ? "en-US" : value).replace(
@@ -1310,7 +1341,7 @@
     globalThis.Intl.Collator = Collator;
   }
   {
-    /* These services speak English alone. */
+    /* Only report locales with data for the particular service. */
     const supportedLocales = (locales) =>
         (Array.isArray(locales) ? locales : [locales])
           .filter((value) => value !== undefined)
@@ -1318,84 +1349,139 @@
           .filter((tag) => /^en(?:-|$)/i.test(tag)),
       localeOf = (locales) => supportedLocales(locales)[0] || "en-US";
     if (typeof Intl.RelativeTimeFormat !== "function") {
-      const units = {
-          second: "second",
-          seconds: "second",
-          minute: "minute",
-          minutes: "minute",
-          hour: "hour",
-          hours: "hour",
-          day: "day",
-          days: "day",
-          week: "week",
-          weeks: "week",
-          month: "month",
-          months: "month",
-          quarter: "quarter",
-          quarters: "quarter",
-          year: "year",
-          years: "year",
-        },
-        auto = {
-          second: { 0: "now" },
-          day: { "-1": "yesterday", 0: "today", 1: "tomorrow" },
-          week: { "-1": "last week", 0: "this week", 1: "next week" },
-          month: { "-1": "last month", 0: "this month", 1: "next month" },
-          quarter: {
-            "-1": "last quarter",
-            0: "this quarter",
-            1: "next quarter",
-          },
-          year: { "-1": "last year", 0: "this year", 1: "next year" },
-        };
+      // Same language coverage as NumberFormat. Each row holds auto words,
+      // long, short and narrow patterns; a missing style inherits the prior
+      // one. Only split the selected row, never expand a locale catalogue.
+      // Units are in relativeUnits order. Auto: 0,-1,+1,-2,+2. Numeric:
+      // past|future for one, then (when different) the pair for other.
+      const relativeUnits = ["second","minute","hour","day","week","month","quarter","year"];
+      const relativeData = {
+        __proto__: null,
+        "en": [
+          "now;this minute;this hour;today|yesterday|tomorrow;this week|last week|next week;this month|last month|next month;this quarter|last quarter|next quarter;this year|last year|next year~now;this minute;this hour;today|yesterday|tomorrow;this wk.|last wk.|next wk.;this mo.|last mo.|next mo.;this qtr.|last qtr.|next qtr.;this yr.|last yr.|next yr.",
+          "# second ago|in # second|# seconds ago|in # seconds;# minute ago|in # minute|# minutes ago|in # minutes;# hour ago|in # hour|# hours ago|in # hours;# day ago|in # day|# days ago|in # days;# week ago|in # week|# weeks ago|in # weeks;# month ago|in # month|# months ago|in # months;# quarter ago|in # quarter|# quarters ago|in # quarters;# year ago|in # year|# years ago|in # years",
+          "# sec. ago|in # sec.;# min. ago|in # min.;# hr. ago|in # hr.;# day ago|in # day|# days ago|in # days;# wk. ago|in # wk.;# mo. ago|in # mo.;# qtr. ago|in # qtr.|# qtrs. ago|in # qtrs.;# yr. ago|in # yr.",
+          "#s ago|in #s;#m ago|in #m;#h ago|in #h;#d ago|in #d;#w ago|in #w;#mo ago|in #mo;#q ago|in #q;#y ago|in #y",
+        ],
+        "de": [
+          "jetzt;in dieser Minute;in dieser Stunde;heute|gestern|morgen|vorgestern|übermorgen;diese Woche|letzte Woche|nächste Woche;diesen Monat|letzten Monat|nächsten Monat;dieses Quartal|letztes Quartal|nächstes Quartal;dieses Jahr|letztes Jahr|nächstes Jahr",
+          "vor # Sekunde|in # Sekunde|vor # Sekunden|in # Sekunden;vor # Minute|in # Minute|vor # Minuten|in # Minuten;vor # Stunde|in # Stunde|vor # Stunden|in # Stunden;vor # Tag|in # Tag|vor # Tagen|in # Tagen;vor # Woche|in # Woche|vor # Wochen|in # Wochen;vor # Monat|in # Monat|vor # Monaten|in # Monaten;vor # Quartal|in # Quartal|vor # Quartalen|in # Quartalen;vor # Jahr|in # Jahr|vor # Jahren|in # Jahren",
+          "vor # Sek.|in # Sek.;vor # Min.|in # Min.;vor # Std.|in # Std.;vor # Tag|in # Tag|vor # Tagen|in # Tagen;vor # Woche|in # Woche|vor # Wochen|in # Wochen;vor # Monat|in # Monat|vor #\u00a0Monaten|in # Monaten;vor # Quart.|in # Quart.;vor # Jahr|in # Jahr|vor # Jahren|in # Jahren",
+          "vor # s|in # s;vor # m|in # m;vor # Std.|in # Std.;vor # Tag|in # Tag|vor # Tagen|in # Tagen;vor # Wo.|in # Wo.;vor #\u00a0Monat|in # Monat|vor # Monaten|in # Monaten;vor # Q|in # Q;vor # Jahr|in # Jahr|vor # Jahren|in # Jahren",
+        ],
+        "es": [
+          "ahora;este minuto;esta hora;hoy|ayer|mañana|anteayer|pasado mañana;esta semana|la semana pasada|la próxima semana;este mes|el mes pasado|el próximo mes;este trimestre|el trimestre pasado|el próximo trimestre;este año|el año pasado|el próximo año~ahora;este minuto;esta hora;hoy|ayer|mañana|anteayer|pasado mañana;esta sem.|sem. ant.|próx. sem.;este mes|el mes pasado|el próximo mes;este trimestre|el trimestre pasado|el próximo trimestre;este año|el año pasado|el próximo año",
+          "hace # segundo|dentro de # segundo|hace # segundos|dentro de # segundos;hace # minuto|dentro de # minuto|hace # minutos|dentro de # minutos;hace # hora|dentro de # hora|hace # horas|dentro de # horas;hace # día|dentro de # día|hace # días|dentro de # días;hace # semana|dentro de # semana|hace # semanas|dentro de # semanas;hace # mes|dentro de # mes|hace # meses|dentro de # meses;hace # trimestre|dentro de # trimestre|hace # trimestres|dentro de # trimestres;hace # año|dentro de # año|hace # años|dentro de # años",
+          "hace # s|dentro de # s;hace # min|dentro de # min;hace # h|dentro de # h;hace # d|dentro de # d;hace # sem.|dentro de # sem.;hace # m|dentro de # m;hace # trim.|dentro de # trim.;hace # a|dentro de # a",
+        ],
+        "fr": [
+          "maintenant;cette minute-ci;cette heure-ci;aujourd’hui|hier|demain|avant-hier|après-demain;cette semaine|la semaine dernière|la semaine prochaine;ce mois-ci|le mois dernier|le mois prochain;ce trimestre|le trimestre dernier|le trimestre prochain;cette année|l’année dernière|l’année prochaine~maintenant;cette minute-ci;cette heure-ci;aujourd’hui|hier|demain|avant-hier|après-demain;cette semaine|la semaine dernière|la semaine prochaine;ce mois-ci|le mois dernier|le mois prochain;ce trimestre|le trimestre dernier|le trimestre prochain;cette année|l’an dernier|l’an prochain",
+          "il y a # seconde|dans # seconde|il y a # secondes|dans # secondes;il y a # minute|dans # minute|il y a # minutes|dans # minutes;il y a # heure|dans # heure|il y a # heures|dans # heures;il y a # jour|dans # jour|il y a # jours|dans # jours;il y a # semaine|dans # semaine|il y a # semaines|dans # semaines;il y a # mois|dans # mois;il y a # trimestre|dans # trimestre|il y a # trimestres|dans # trimestres;il y a # an|dans # an|il y a # ans|dans # ans",
+          "il y a #\u00a0s|dans #\u00a0s;il y a #\u00a0min|dans #\u00a0min;il y a #\u00a0h|dans #\u00a0h;il y a #\u00a0j|dans #\u00a0j;il y a # sem.|dans # sem.;il y a # m.|dans # m.;il y a # trim.|dans # trim.;il y a # a|dans # a",
+          "-# s|+# s;-# min|+# min;-# h|+# h;-# j|+# j;-# sem.|+# sem.;-# m.|+# m.;-# trim.|+# trim.;-# a|+# a",
+        ],
+        "it": [
+          "ora;questo minuto;quest’ora;oggi|ieri|domani|l’altro ieri|dopodomani;questa settimana|settimana scorsa|settimana prossima;questo mese|mese scorso|mese prossimo;questo trimestre|trimestre scorso|trimestre prossimo;quest’anno|anno scorso|anno prossimo~ora;questo minuto;quest’ora;oggi|ieri|domani|l’altro ieri|dopodomani;questa sett.|sett. scorsa|sett. prossima;questo mese|mese scorso|mese prossimo;questo trim.|trim. scorso|trim. prossimo;quest’anno|anno scorso|anno prossimo",
+          "# secondo fa|tra # secondo|# secondi fa|tra # secondi;# minuto fa|tra # minuto|# minuti fa|tra # minuti;# ora fa|tra # ora|# ore fa|tra # ore;# giorno fa|tra # giorno|# giorni fa|tra # giorni;# settimana fa|tra # settimana|# settimane fa|tra # settimane;# mese fa|tra # mese|# mesi fa|tra # mesi;# trimestre fa|tra # trimestre|# trimestri fa|tra # trimestri;# anno fa|tra # anno|# anni fa|tra # anni",
+          "# sec. fa|tra # sec.;# min fa|tra # min;# h fa|tra # h;# g fa|tra # g|# gg fa|tra # gg;# sett. fa|tra # sett.;# mese fa|tra # mese|# mesi fa|tra # mesi;# trim. fa|tra # trim.;# anno fa|tra # anno|# anni fa|tra # anni",
+          "# s fa|tra # s;# min fa|tra # min;# h fa|tra # h;# g fa|tra # g|# gg fa|tra # gg;# sett. fa|tra # sett.;# mese fa|tra # mese|# mesi fa|tra # mesi;# trim. fa|tra # trim.;# anno fa|tra # anno|# anni fa|tra # anni",
+        ],
+        "pt": [
+          "agora;este minuto;esta hora;hoje|ontem|amanhã|anteontem|depois de amanhã;esta semana|semana passada|próxima semana;este mês|mês passado|próximo mês;este trimestre|último trimestre|próximo trimestre;este ano|ano passado|próximo ano",
+          "há # segundo|em # segundo|há # segundos|em # segundos;há # minuto|em # minuto|há # minutos|em # minutos;há # hora|em # hora|há # horas|em # horas;há # dia|em # dia|há # dias|em # dias;há # semana|em # semana|há # semanas|em # semanas;há # mês|em # mês|há # meses|em # meses;há # trimestre|em # trimestre|há # trimestres|em # trimestres;há # ano|em # ano|há # anos|em # anos",
+          "há # seg.|em # seg.;há # min.|em # min.;há # h|em # h;há # dia|em # dia|há # dias|em # dias;há # sem.|em # sem.;há # mês|em # mês|há # meses|em # meses;há # trim.|em # trim.;há # ano|em # ano|há # anos|em # anos",
+        ],
+        "pt-PT": [
+          "agora;este minuto;esta hora;hoje|ontem|amanhã|anteontem|depois de amanhã;esta semana|semana passada|próxima semana;este mês|mês passado|próximo mês;este trimestre|trimestre passado|próximo trimestre;este ano|ano passado|próximo ano~agora;este minuto;esta hora;hoje|ontem|amanhã|anteontem|depois de amanhã;esta semana|semana passada|próxima semana;este mês|mês passado|próximo mês;este trim.|trim. passado|próximo trim.;este ano|ano passado|próximo ano",
+          "há # segundo|dentro de # segundo|há # segundos|dentro de # segundos;há # minuto|dentro de # minuto|há # minutos|dentro de # minutos;há # hora|dentro de # hora|há # horas|dentro de # horas;há # dia|dentro de # dia|há # dias|dentro de # dias;há # semana|dentro de # semana|há # semanas|dentro de # semanas;há # mês|dentro de # mês|há # meses|dentro de # meses;há # trimestre|dentro de # trimestre|há # trimestres|dentro de # trimestres;há # ano|dentro de # ano|há # anos|dentro de # anos",
+          "há # s|dentro de # s;há # min|dentro de # min;há # h|dentro de # h;há # dia|dentro de # dia|há # dias|dentro de # dias;há # sem.|dentro de # sem.;há # mês|dentro de # mês|há # meses|dentro de # meses;há # trim.|dentro de # trim.;há # ano|dentro de # ano|há # anos|dentro de # anos",
+          "-# s|+# s;-# min|+# min;-# h|+# h;-# dia|+# dia|-# dias|+# dias;-# sem.|+# sem.;-# mês|+# mês|-# meses|+# meses;-# trim.|+# trim.;-# ano|+# ano|-# anos|+# anos",
+        ],
+        "nl": [
+          "nu;binnen een minuut;binnen een uur;vandaag|gisteren|morgen|eergisteren|overmorgen;deze week|vorige week|volgende week;deze maand|vorige maand|volgende maand;dit kwartaal|vorig kwartaal|volgend kwartaal;dit jaar|vorig jaar|volgend jaar",
+          "# seconde geleden|over # seconde|# seconden geleden|over # seconden;# minuut geleden|over # minuut|# minuten geleden|over # minuten;# uur geleden|over # uur;# dag geleden|over # dag|# dagen geleden|over # dagen;# week geleden|over # week|# weken geleden|over # weken;# maand geleden|over # maand|# maanden geleden|over # maanden;# kwartaal geleden|over # kwartaal|# kwartalen geleden|over # kwartalen;# jaar geleden|over # jaar",
+          "# sec. geleden|over # sec.;# min. geleden|over # min.;# uur geleden|over # uur;# dag geleden|over # dag|# dgn geleden|over # dgn;# week geleden|over # week|# weken geleden|over # weken;# maand geleden|over # maand|# maanden geleden|over # maanden;# kwart. geleden|over # kwart.;# jaar geleden|over # jaar",
+          "# sec. geleden|over # sec.;# min. geleden|over # min.;# uur geleden|over # uur;# dag geleden|over # dag|# dgn geleden|over # dgn;# week geleden|over # week|# weken geleden|over # weken;# maand geleden|over # maand|# maanden geleden|over # maanden;# kw. geleden|over # kw.;# jaar geleden|over # jaar",
+        ],
+        "sv": [
+          "nu;denna minut;denna timme;i dag|i går|i morgon|i förrgår|i övermorgon;denna vecka|förra veckan|nästa vecka;den här månaden|förra månaden|nästa månad;detta kvartal|förra kvartalet|nästa kvartal;i år|förra året|nästa år~nu;denna minut;denna timme;i dag|i går|i morgon|i förrgår|i övermorgon;denna v.|förra v.|nästa v.;denna mån.|förra mån.|nästa mån.;detta kv.|förra kv.|nästa kv.;i år|förra året|nästa år~nu;denna minut;denna timme;idag|igår|imorgon|i förrgår|i övermorgon;denna v.|förra v.|nästa v.;denna mån.|förra mån.|nästa mån.;detta kv.|förra kv.|nästa kv.;i år|förra året|nästa år",
+          "för # sekund sedan|om # sekund|för # sekunder sedan|om # sekunder;för # minut sedan|om # minut|för # minuter sedan|om # minuter;för # timme sedan|om # timme|för # timmar sedan|om # timmar;för # dag sedan|om # dag|för # dagar sedan|om # dagar;för # vecka sedan|om # vecka|för # veckor sedan|om # veckor;för # månad sedan|om # månad|för # månader sedan|om # månader;för # kvartal sedan|om # kvartal;för # år sedan|om # år",
+          "för # s sen|om\u00a0# sek|för # s sen|om # sek;för # min sen|om\u00a0# min;för # tim sedan|om # tim;för # d sedan|om # d|för\u00a0#\u00a0d sedan|om # d;för # v. sedan|om # v.;för # mån. sen|om # mån.;för # kv. sen|om # kv.;för # år sen|om # år",
+          "−# s|+# s;−# min|+# min;−# h|+# h;−# d|+# d;−# v|+# v.;−# mån|+# mån.;−# kv|+# kv.;−# år|+# år",
+        ],
+        "ja": [
+          "今;1 分以内;1 時間以内;今日|昨日|明日|一昨日|明後日;今週|先週|来週;今月|先月|来月;今四半期|前四半期|翌四半期;今年|昨年|来年",
+          "# 秒前|# 秒後;# 分前|# 分後;# 時間前|# 時間後;# 日前|# 日後;# 週間前|# 週間後;# か月前|# か月後;# 四半期前|# 四半期後;# 年前|# 年後",
+          null,
+          "#秒前|#秒後;#分前|#分後;#時間前|#時間後;#日前|#日後;#週間前|#週間後;#か月前|#か月後;#四半期前|#四半期後;#年前|#年後",
+        ],
+        "ko": [
+          "지금;현재 분;현재 시간;오늘|어제|내일|그저께|모레;이번 주|지난주|다음 주;이번 달|지난달|다음 달;이번 분기|지난 분기|다음 분기;올해|작년|내년",
+          "#초 전|#초 후;#분 전|#분 후;#시간 전|#시간 후;#일 전|#일 후;#주 전|#주 후;#개월 전|#개월 후;#분기 전|#분기 후;#년 전|#년 후",
+        ],
+        "zh": [
+          "现在;此刻;这一时间 / 此时;今天|昨天|明天|前天|后天;本周|上周|下周;本月|上个月|下个月;本季度|上季度|下季度;今年|去年|明年",
+          "#秒钟前|#秒钟后;#分钟前|#分钟后;#小时前|#小时后;#天前|#天后;#周前|#周后;#个月前|#个月后;#个季度前|#个季度后;#年前|#年后",
+          "#秒前|#秒后;#分钟前|#分钟后;#小时前|#小时后;#天前|#天后;#周前|#周后;#个月前|#个月后;#个季度前|#个季度后;#年前|#年后",
+        ],
+        "zh-TW": [
+          "現在;這一分鐘;這一小時;今天|昨天|明天|前天|後天;本週|上週|下週;本月|上個月|下個月;這一季|上一季|下一季;今年|去年|明年",
+          "# 秒前|# 秒後;# 分鐘前|# 分鐘後;# 小時前|# 小時後;# 天前|# 天後;# 週前|# 週後;# 個月前|# 個月後;# 季前|# 季後;# 年前|# 年後",
+        ],
+      };
+      const relativeLocales = locales => resolveCanonicalLocales(locales)
+        .filter(tag => !!relativeData[tag.split("-")[0]]);
       class RelativeTimeFormat {
+        #number;
+        #patterns;
+        #auto;
+        #plural;
         constructor(locales, options = {}) {
-          this.locale = localeOf(locales);
-          this.style = ["long", "short", "narrow"].includes(options.style)
-            ? options.style
-            : "long";
-          this.numeric = options.numeric === "auto" ? "auto" : "always";
+          this.locale = relativeLocales(locales)[0] || "en-US";
+          this.#number = new ResolvedNumberFormat(this.locale);
+          const language = this.locale.split("-")[0];
+          const isZhTrad = /^zh-(?:Hant|(?:[A-Z][a-z]{3}-)?(?:TW|HK|MO))(?:-|$)/.test(this.locale);
+          const isPtPt = /^pt-(?:[A-Z][a-z]{3}-)?(?!BR)[A-Z]{2}(?:-|$)/.test(this.locale);
+          const data = (isZhTrad && relativeData["zh-TW"])
+            || (isPtPt && relativeData["pt-PT"])
+            || relativeData[this.locale] || relativeData[language];
+          this.#plural = language === "fr" || (language === "pt" && !isPtPt);
+          const style = options.style, numeric = options.numeric;
+          this.style = style === undefined ? "long" : NativeString(style);
+          this.numeric = numeric === undefined ? "always" : NativeString(numeric);
+          if (!["long","short","narrow"].includes(this.style) ||
+              !["auto","always"].includes(this.numeric)) throw new RangeError("Invalid relative time option");
+          const short = data[2] || data[1];
+          this.#patterns = (this.style === "long" ? data[1]
+            : this.style === "short" ? short : data[3] || short).split(";");
+          if (this.numeric === "auto") {
+            // Short and narrow forms can abbreviate calendar words as well.
+            const [long, brief = long, narrow = brief] = data[0].split("~");
+            this.#auto = (this.style === "long" ? long : this.style === "short" ? brief : narrow).split(";");
+          }
         }
         format(value, unit) {
-          const number = Number(value),
-            name = units[String(unit)];
-          if (!name) throw new RangeError("Invalid unit");
-          if (!Number.isFinite(number)) throw new RangeError("Invalid value");
-          const automatic =
-            this.numeric === "auto" ? auto[name]?.[String(number)] : undefined;
-          if (automatic !== undefined) return automatic;
-          const magnitude = Math.abs(number),
-            plural = magnitude === 1 ? "" : "s",
-            /* CLDR: narrow joins the number, short abbreviates. */
-            short = {
-              second: ["s", " sec."],
-              minute: ["m", " min."],
-              hour: ["h", " hr."],
-              day: ["d", " day" + plural],
-              week: ["w", " wk."],
-              month: ["mo", " mo."],
-              quarter: ["q", " qtr" + plural + "."],
-              year: ["y", " yr."],
-            }[name],
-            label =
-              this.style === "long"
-                ? " " + name + plural
-                : short[this.style === "narrow" ? 0 : 1];
-          return number < 0
-            ? magnitude + label + " ago"
-            : "in " + magnitude + label;
+          return this.formatToParts(value, unit).map(part => part.value).join("");
         }
         formatToParts(value, unit) {
-          const text = this.format(value, unit),
-            number = String(Math.abs(Number(value))),
-            at = text.indexOf(number);
-          return at < 0
-            ? [{ type: "literal", value: text }]
-            : [
-                { type: "literal", value: text.slice(0, at) },
-                { type: "integer", value: number, unit: units[String(unit)] },
-                { type: "literal", value: text.slice(at + number.length) },
-              ].filter((part) => part.value !== "");
+          const number = +value, name = NativeString(unit).replace(/s$/, "");
+          const i = relativeUnits.indexOf(name);
+          if (i < 0) throw new RangeError("Invalid unit");
+          if (!nativeIsFinite(number)) throw new RangeError("Invalid value");
+          const magnitude = mathAbs(number), past = number < 0 || objectIs(number, -0);
+          if (this.#auto && nativeIsInteger(number) && magnitude <= 2) {
+            const automatic = this.#auto[i].split("|")[magnitude * 2 - NativeNumber(number < 0)];
+            if (automatic) return [{type:"literal", value:automatic}];
+          }
+          const choices = this.#patterns[i].split("|");
+          const one = this.#plural ? magnitude < 2 : magnitude === 1;
+          const pattern = choices[(one || choices.length === 2 ? 0 : 2) + (past ? 0 : 1)];
+          const [before, after] = pattern.split("#");
+          const parts = this.#number.formatToParts(magnitude);
+          for (const part of parts) part.unit = name;
+          if (before) parts.unshift({type:"literal",value:before});
+          if (after) parts.push({type:"literal",value:after});
+          return parts;
         }
         resolvedOptions() {
           return {
@@ -1406,7 +1492,7 @@
           };
         }
         static supportedLocalesOf(locales) {
-          return supportedLocales(locales);
+          return relativeLocales(locales);
         }
       }
       Intl.RelativeTimeFormat = RelativeTimeFormat;
@@ -1577,75 +1663,168 @@
     }
   }
   if (typeof globalThis.Intl.Segmenter !== "function") {
-    const segLocale = (value) =>
-      String(
-        value === undefined ? "en-US" : Array.isArray(value) ? value[0] : value,
-      ).replace(/_/g, "-");
-    class TilefinchSegmenter {
-      constructor(locales, options = {}) {
-        this.locale = segLocale(locales);
-        this.granularity = ["grapheme", "word", "sentence"].includes(
-          options.granularity,
-        )
-          ? options.granularity
-          : "grapheme";
+    /* Walk UTF-16 boundaries without keeping an array of every segment.
+       The fallback handles common Unicode clusters and word joins; it
+       doesn't carry a dictionary for language-specific word breaking. */
+    const hangul = n => n >= 0xac00 && n <= 0xd7a3 ? (n - 0xac00) % 28 ? 3 : 2
+      : (n >= 0x1100 && n <= 0x115f) || (n >= 0xa960 && n <= 0xa97c) ? 1
+      : (n >= 0x1160 && n <= 0x11a7) || (n >= 0xd7b0 && n <= 0xd7c6) ? 4
+      : (n >= 0x11a8 && n <= 0x11ff) || (n >= 0xd7cb && n <= 0xd7fb) ? 5 : 0;
+    const flag = n => n >= 0x1f1e6 && n <= 0x1f1ff;
+    // A missing binary Unicode property must not disable the entire Intl module.
+    let pictographs;
+    const pictograph = c => {
+      if (!pictographs) {
+        try {
+          const Pattern = globalThis.__tilefinchWorkerCloneIntrinsics?.owner?.RegExp || NativeRegExp;
+          pictographs = new Pattern("\\p{Extended_Pictographic}", "u");
+        } catch (_) {
+          pictographs = /[\u2600-\u27bf\u{1f300}-\u{1faff}]/u;
+        }
       }
-      segment(input) {
-        const text = String(input),
-          segments = [];
-        if (this.granularity === "grapheme") {
-          let index = 0;
-          for (const value of text) {
-            segments.push({ segment: value, index, input: text });
-            index += value.length;
+      return pictographs.test(c);
+    };
+    const control = c => /[\p{Cc}\p{Zl}\p{Zp}]/u.test(c);
+    function* clusters(text) {
+      let start = 0, at = 0, prior = "", h = 0, odd = false,
+          emoji = false, join = false, virama = false;
+      for (const c of text) {
+        const n = c.codePointAt(0);
+        if (n < 128 && !virama) {
+          if (at && !(prior === "\r" && c === "\n")) {
+            yield text.slice(start, at);
+            start = at;
           }
-        } else if (this.granularity === "word") {
-          const pattern = /([\p{L}\p{N}_'’]+|\s+|[^\s\p{L}\p{N}_'’]+)/gu;
-          let match;
-          while ((match = pattern.exec(text)) !== null) {
-            segments.push({
-              segment: match[0],
-              index: match.index,
-              input: text,
-              isWordLike: /[\p{L}\p{N}_]/u.test(match[0]),
-            });
+          odd = emoji = join = false;
+          h = 0;
+          prior = c;
+          at++;
+          continue;
+        }
+        const next = hangul(n);
+        const extend = /[\p{M}\u200c]/u.test(c) || (n >= 0x1f3fb && n <= 0x1f3ff) ||
+          (n >= 0xe0020 && n <= 0xe007f);
+        const keep = prior === "\r" && c === "\n" ||
+          (!control(c) && !control(prior) && (
+            extend || c === "\u200d" || (join && pictograph(c)) ||
+            (virama && /\p{L}/u.test(c)) || (odd && flag(n)) ||
+            (h === 1 && next >= 1 && next <= 4) ||
+            ((h === 2 || h === 4) && (next === 4 || next === 5)) ||
+            ((h === 3 || h === 5) && next === 5)));
+        if (at && !keep) {
+          yield text.slice(start, at);
+          start = at;
+          odd = emoji = virama = false;
+        }
+        join = c === "\u200d" && emoji;
+        if (!extend) emoji = pictograph(c);
+        if (/[\u094d\u09cd\u0acd\u0b4d\u0c4d\u0d4d]/u.test(c)) virama = true;
+        else if (!extend && c !== "\u200d") virama = false;
+        odd = flag(n) && !odd;
+        prior = c;
+        h = next;
+        at += c.length;
+      }
+      if (at) yield text.slice(start);
+    }
+    // Distinguish scripts without allocating a boundary map or a dictionary.
+    // A prolonged sound mark belongs to the kana run, not the next word.
+    const reKatakana = /^[\p{Script=Katakana}ーｰ]/u,
+      reHan = /^\p{Script=Han}/u,
+      reHiragana = /^\p{Script=Hiragana}/u,
+      reWord = /^[\p{L}\p{N}\p{Pc}]/u,
+      reSpace = /^\p{Zs}/u;
+    const wordKind = c => {
+      const n = c.charCodeAt(0);
+      if (n < 128) {
+        return (n >= 65 && n <= 90) || (n >= 97 && n <= 122)
+          || (n >= 48 && n <= 57) || n === 95 ? 1 : 0;
+      }
+      return reKatakana.test(c) ? 2
+        : reHan.test(c) ? 3 : reHiragana.test(c) ? 4
+        : reWord.test(c) ? 1 : 0;
+    };
+    function* words(text) {
+      const pieces = clusters(text);
+      let next = pieces.next(), start = 0;
+      while (!next.done) {
+        const first = next.value, kind = wordKind(first);
+        let end = start + first.length, last = first;
+        next = pieces.next();
+        if (first === " " || reSpace.test(first)) {
+          while (!next.done && (next.value === " " || reSpace.test(next.value))) {
+            end += next.value.length;
+            next = pieces.next();
           }
-        } else {
-          const pattern = /[^.!?\n]*(?:[.!?\n]+\s*|$)/g;
-          let match;
-          while ((match = pattern.exec(text)) !== null && match[0] !== "") {
-            segments.push({
-              segment: match[0],
-              index: match.index,
-              input: text,
-            });
-            if (pattern.lastIndex === match.index) pattern.lastIndex++;
+        } else if (kind === 1 || kind === 2) {
+          while (!next.done) {
+            const c = next.value;
+            if (wordKind(c) !== kind) {
+              if (kind === 2) break;
+              const after = text.slice(end + c.length, end + c.length + 2);
+              const hebrew = /^\p{Script=Hebrew}/u.test(last);
+              if (hebrew && /^[׳']$/u.test(c) && !/^\p{L}/u.test(after)) {
+                end += c.length;
+                next = pieces.next();
+                break;
+              }
+              if (wordKind(after) !== 1 ||
+                  !((/^[.'’:·׳]$/u.test(c) && /^\p{L}/u.test(last) && /^\p{L}/u.test(after)) ||
+                    (hebrew && /^[״"]$/u.test(c) && /^\p{Script=Hebrew}/u.test(after)) ||
+                    (/^[.,'’\u202f\u066b\u066c]$/u.test(c) && /^\p{N}/u.test(last) && /^\p{N}/u.test(after)))) break;
+            }
+            end += c.length;
+            last = c;
+            next = pieces.next();
           }
         }
-        const containing = (at) => {
-          at = Math.floor(Number(at) || 0);
-          for (const entry of segments) {
-            if (at >= entry.index && at < entry.index + entry.segment.length)
-              return entry;
+        const segment = text.slice(start, end);
+        yield {segment, index:start, input:text, isWordLike:!!kind && /[\p{L}\p{N}]/u.test(segment)};
+        start = end;
+      }
+    }
+    class TilefinchSegmenter {
+      constructor(locales, options = {}) {
+        this.locale = TilefinchSegmenter.supportedLocalesOf(locales)[0] || "en-US";
+        const granularity = options.granularity;
+        this.granularity = granularity === undefined ? "grapheme" : String(granularity);
+        if (!["grapheme", "word", "sentence"].includes(this.granularity))
+          throw new RangeError("Invalid granularity");
+      }
+      segment(input) {
+        const text = String(input), kind = this.granularity;
+        function* segments() {
+          if (kind === "word") yield* words(text);
+          else if (kind === "grapheme") {
+            let index = 0;
+            for (const segment of clusters(text)) {
+              yield {segment, index, input:text};
+              index += segment.length;
+            }
+          } else {
+            const pattern = /[^.!?。！？\n]*(?:[.!?。！？\n]+\s*|$)/g;
+            let match;
+            while ((match = pattern.exec(text)) !== null && match[0] !== "")
+              yield {segment:match[0], index:match.index, input:text};
           }
-          return undefined;
-        };
+        }
         return {
-          [Symbol.iterator]() {
-            return segments[Symbol.iterator]();
+          [Symbol.iterator]:segments,
+          containing(at) {
+            at = mathTrunc(+at || 0);
+            if (at < 0 || at >= text.length) return undefined;
+            for (const entry of segments())
+              if (at < entry.index + entry.segment.length) return entry;
           },
-          containing,
         };
       }
       resolvedOptions() {
         return { locale: this.locale, granularity: this.granularity };
       }
       static supportedLocalesOf(locales) {
-        return (Array.isArray(locales) ? locales : [locales])
-          .filter((value) => value !== undefined)
-          .map(segLocale);
+        return ResolvedNumberFormat.supportedLocalesOf(locales);
       }
     }
     globalThis.Intl.Segmenter = TilefinchSegmenter;
   }
-})();
+});

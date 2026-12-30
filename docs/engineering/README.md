@@ -18,10 +18,12 @@ authoritative when a focused manual is narrower.
 - [PSP_ENVELOPE.md](PSP_ENVELOPE.md): memory, CPU-slice, executable-size and
   storage budgets, and the link-time ratchets.
 - [CODE_LAYOUT.md](CODE_LAYOUT.md): why code placement moves PSP device
-  timings, how to compare device timings between builds, and the
-  hot-function order experiment.
+  timings, how to compare device timings between builds, and why the link
+  keeps its natural order.
 
 ## Input harness
+
+[INPUT_SCRIPT_HARNESS.md](INPUT_SCRIPT_HARNESS.md) introduces these pages.
 
 - [INPUT_SCRIPT_REFERENCE.md](INPUT_SCRIPT_REFERENCE.md): the input-script
   language, limits, arming, runners, outcomes and goldens.

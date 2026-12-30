@@ -219,6 +219,7 @@ bool interactive_media_advance(InteractiveMediaSession *media,
                                unsigned elapsed_ms,
                                bool *frame_changed);
 void interactive_media_composite(const InteractiveMediaSession *media,
+                                 const NavigationSession *navigation,
                                  uint16_t *frame,
                                  int width, int height, int stride);
 bool interactive_embed_hop_begin(const LabCommandContext *context,

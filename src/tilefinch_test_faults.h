@@ -219,6 +219,11 @@ typedef struct {
     /* Host work observation: ancestor cascades run by the simplified-view
        image filter. Reset by the test. */
     unsigned long long reader_image_style_resolutions;
+    /* Host work observations for deterministic perf work-budget tests.
+       Reset by the test; never compiled into PSP or SDK library builds. */
+    unsigned long long document_refresh_calls;
+    unsigned long long style_for_node_calls;
+    unsigned long long frame_tree_scans;
     /* Host observation for per-site identity tests: the request key and
        effective User-Agent of each request trace replay answered, as a
        ring of the latest 16. Reset by the test. */

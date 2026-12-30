@@ -777,7 +777,8 @@ static WebglJsReadResult webgl_typed_values(
         || length % element_size != 0u) {
         JS_FreeValue(context, *buffer);
         *buffer = JS_UNDEFINED;
-        return WEBGL_JS_READ_INVALID;
+        return JS_HasException(context)
+            ? WEBGL_JS_READ_EXCEPTION : WEBGL_JS_READ_INVALID;
     }
     *bytes = storage + offset;
     *count = length / element_size;
@@ -851,7 +852,8 @@ static WebglJsReadResult webgl_sources_resolve(
             JS_FreeValue(context, buffer);
             webgl_sources_release(context, sources, *count);
             *count = 0;
-            return WEBGL_JS_READ_INVALID;
+            return JS_HasException(context)
+                ? WEBGL_JS_READ_EXCEPTION : WEBGL_JS_READ_INVALID;
         }
         sources[*count] = (WebglSource) {
             .bytes = storage + offset,
@@ -2828,8 +2830,8 @@ static bool webgl_render_software(Budget *budget, uint8_t *surface,
     size_t work = 0;
     WebglVertex *decoded = NULL;
     if (maximum_draw_vertices != 0u) {
-        decoded = budget_malloc_category(budget, BUDGET_CATEGORY_RENDER,
-            maximum_draw_vertices * sizeof(*decoded));
+        decoded = budget_alloc_array_category(budget, BUDGET_CATEGORY_RENDER,
+            maximum_draw_vertices, sizeof(*decoded));
         if (decoded == NULL) return false;
     }
     bool rendered = true;
@@ -3231,7 +3233,9 @@ static lxb_dom_node_t *webgl_resolve_canvas(DomBridge *bridge, int64_t handle)
     size_t slot = 0;
     if (bridge == NULL
         || !js_rt_bridge_node_slot_for_handle(bridge, handle, &slot)) return NULL;
-    return bridge->nodes[slot];
+    lxb_dom_node_t *node = bridge->nodes[slot];
+    return node != NULL && node->type == LXB_DOM_NODE_TYPE_ELEMENT
+        && node->local_name == LXB_TAG_CANVAS ? node : NULL;
 }
 
 JSValue js_webgl_index_maximum(JSContext *context, JSValueConst this_value,
@@ -3804,6 +3808,10 @@ JSValue js_webgl_read_pixels(JSContext *context, JSValueConst this_value,
     if (JS_IsException(buffer)) return buffer;
     size_t storage_length = 0;
     uint8_t *storage = JS_GetArrayBuffer(context, &storage_length, buffer);
+    if (storage == NULL && JS_HasException(context)) {
+        JS_FreeValue(context, buffer);
+        return JS_EXCEPTION;
+    }
     size_t row_bytes = (size_t) width * 4u;
     size_t row_stride = row_bytes;
     size_t remainder = row_bytes % (size_t) alignment;

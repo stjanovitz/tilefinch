@@ -232,7 +232,7 @@ bool interactive_loop_render(BrowserEngine *engine, TileCache *cache,
                                    480, 272, visual_x, visual_y,
                                    visual_width, visual_height);
     }
-    interactive_media_composite(media, cache->frame, 480, 272, 480);
+    interactive_media_composite(media, navigation, cache->frame, 480, 272, 480);
     uint64_t focus_finished = interaction_now_us();
     uint64_t present_started = focus_finished;
     if (interactive_host_platform_simulator != NULL
@@ -809,6 +809,11 @@ static bool loop_drain_fetches(BrowserEngine *engine,
         loop_fetches_in_flight(navigation, &resources, &scripts, &waiting);
     size_t in_flight = in_flight_at_start;
     bool ok = true;
+    /* Completion callbacks may navigate. The replacement would inherit our
+       held domain and exhaust its stylesheet retries before admission opens.
+       Leave navigation queued for the next ordinary turn, just like forms. */
+    bool deferred = navigation->defer_script_navigation;
+    browser_engine_set_defer_script_navigation(engine, true);
     /* Bounded by the drain clock: each turn adds at least one quantum in a
        replay and sleeps one against a live network. */
     while (ok && in_flight != 0 && drain_ms < cap_ms) {
@@ -831,6 +836,7 @@ static bool loop_drain_fetches(BrowserEngine *engine,
         drain_ms = (tilefinch_platform_monotonic_time_us() - started_us)
                    / 1000u;
     }
+    browser_engine_set_defer_script_navigation(engine, deferred);
     if (held_domain != NULL) {
         fetch_scheduler_domain_set_held(held_domain, false);
         fetch_scheduler_domain_release(held_domain);
@@ -844,7 +850,8 @@ static bool loop_drain_fetches(BrowserEngine *engine,
            turns, in_flight_at_start, in_flight, resources, scripts,
            waiting);
     if (in_flight != 0)
-        fetch_scheduler_debug_dump(resources_scheduler, "drain-fetches");
+        fetch_scheduler_debug_dump(navigation->page.resource_scheduler,
+                                   "drain-fetches");
     return ok;
 }
 

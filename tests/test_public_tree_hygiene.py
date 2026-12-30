@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Keep private investigations and development journals out of public sources,
 keep docs/ARCHITECTURE.md a page of rules rather than mechanism, keep it
-and the engineering pages that hold its mechanism in the present tense, and
-keep the source files that comments, docs and owner maps name in step with
+and the engineering pages that hold its mechanism in the present tense, keep
+change notes out of every page but the changelog, and keep the source files that comments, docs and owner maps name in step with
 the tree."""
 
 from pathlib import Path
@@ -99,6 +99,30 @@ ENGINEERING_RULE_HINT = (
     "engineering pages describe the present system: name no site unless it "
     "is needed, and put history (what changed, and when) in the commit "
     "message rather than in the page.")
+
+# A page is a baseline of how things work today, so no page but the changelog
+# keeps a log: an entry for a date ("Runs from 2026-01-31 on ..."), for a
+# catalog or format version ("v7 added ...", "until v7"), or for a release
+# ("since 0.1.7"). An expiry date is a present fact, and a release number is
+# one in the pages listed here: the license that applied to a release, the
+# frozen list of releases an update check accepts, and example versions.
+CHANGE_NOTE = re.compile(
+    r"\b(?:since|until|as of)\s+(?-i:v)\d+\b(?!\.\d)|"
+    r"(?<!valid )\b(?:since|from|as of)\s+20\d\d-\d\d-\d\d\b|"
+    r"\b(?-i:v)\d+\s+(?:adds|added|introduced|changed|removed|renamed)\b|"
+    r"\b(?:joined|added|introduced|removed)\s+in\s+(?-i:v)\d+\b(?!\.\d)",
+    re.IGNORECASE)
+RELEASE_NUMBER = re.compile(r"(?<![\w.])v?0\.[1-9]\d*\.\d+(?![\w.]*\d)")
+CHANGE_NOTE_SKIP = ("third_party/", "tests/fixtures/")
+CHANGE_NOTE_SKIP_FILES = {"CHANGELOG.md", "THIRD_PARTY_NOTICES.md"}
+RELEASE_NUMBER_ALLOWED = {
+    "docs/LICENSING.md",
+    "docs/RELEASE_PROCESS.md",
+    "docs/SECURE_UPDATES.md",
+}
+CHANGE_NOTE_HINT = (
+    "say how it works today; what changed, and when, belongs in the commit "
+    "message or CHANGELOG.md.")
 
 # Source files named in comments and prose must exist, so a file that is
 # renamed, promoted to a unit or removed cannot leave pointers to its old
@@ -277,6 +301,30 @@ def private_references(root: Path) -> list[str]:
         for number, line in enumerate(text.splitlines(), 1):
             if PRIVATE_REFERENCE.search(line):
                 found.append(f"{name}:{number}")
+    return found
+
+
+def change_notes(root: Path) -> list[str]:
+    """Log entries in Markdown pages other than the changelog."""
+    found = []
+    for name in all_tracked_files(root):
+        if not name.endswith(".md") or name.startswith(CHANGE_NOTE_SKIP) \
+                or name in CHANGE_NOTE_SKIP_FILES:
+            continue
+        try:
+            text = (root / name).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        # Blank out code, keeping the lines, so a note that wraps is found.
+        prose = re.sub(r"^[ \t]*(```|~~~).*?^[ \t]*\1|`[^`\n]*`",
+                       lambda code: re.sub(r"[^\n]", " ", code[0]), text,
+                       flags=re.MULTILINE | re.DOTALL)
+        matches = list(CHANGE_NOTE.finditer(prose))
+        if name not in RELEASE_NUMBER_ALLOWED:
+            matches += RELEASE_NUMBER.finditer(prose)
+        for match in sorted(matches, key=lambda item: item.start()):
+            number = prose.count("\n", 0, match.start()) + 1
+            found.append(f"{name}:{number}: {' '.join(match[0].split())}")
     return found
 
 
@@ -465,6 +513,14 @@ def main() -> int:
     if engineering_failed:
         print(ENGINEERING_RULE_HINT, file=sys.stderr)
         return 1
+    notes = change_notes(root)
+    if notes:
+        print("public-tree hygiene: change notes in a page (file:line: note):",
+              file=sys.stderr)
+        for note in notes:
+            print(f"  {note}", file=sys.stderr)
+        print(CHANGE_NOTE_HINT, file=sys.stderr)
+        return 1
     stale = stale_source_mentions(root)
     if stale:
         print("public-tree hygiene: source files named but not in the tree "
@@ -483,7 +539,7 @@ def main() -> int:
         return 1
     print("PASS: public tree contains no private investigation files or logs, "
           "ARCHITECTURE.md and its engineering pages stay within their "
-          "rules, and named source files and owner maps match the tree")
+          "rules, no page keeps a change log, and named source files and owner maps match the tree")
     return 0
 
 

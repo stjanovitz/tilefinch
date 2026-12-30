@@ -367,6 +367,10 @@ bool stylesheet_prefers_dark_color_scheme(void)
     return stylesheet_prefers_dark;
 }
 
+#ifdef TILEFINCH_HOST_VIEWS
+#include "../host_scope.h"
+#include "tilefinch/view.h"
+#endif
 #include "media_queries.inc"
 
 static bool media_matches(const Stylesheet *sheet, const char *text, size_t length)
@@ -1045,6 +1049,7 @@ static bool sparse_supports_columns(
 SPARSE_KEYWORDS(hyphens, "none", "manual", "auto")
 
 SPARSE_KEYWORDS(font_kerning, "auto", "normal", "none")
+SPARSE_KEYWORDS(font_variant_numeric, "normal", "tabular-nums", "proportional-nums")
 
 SPARSE_KEYWORDS(text_rendering, "auto", "optimizeSpeed", "optimizeLegibility",
                 "geometricPrecision")
@@ -1473,7 +1478,7 @@ static bool supports_selector_syntax(Stylesheet *sheet, const char *text,
     char *normal = NULL;
     if (!selector_text_is_normal(text, length, false)
         && length < STYLE_SELECTOR_CHUNK_MAX_BYTES) {
-        normal = budget_malloc(sheet->budget, length * 6u + 1u);
+        normal = budget_alloc_mul_add(sheet->budget, length, 6u, 1u);
         if (normal == NULL) return false;
         length = selector_text_normalize(text, length, normal, false);
         text = normal;
@@ -2683,7 +2688,7 @@ static bool css_prelude_prepare(Stylesheet *sheet, const char **text,
     }
     if (at_rule || !selector_text_is_normal(source, source_length, nested)) {
         if (source_length > (SIZE_MAX - 1u) / 6u) return false;
-        char *normal = budget_malloc(sheet->budget, source_length * 6u + 1u);
+        char *normal = budget_alloc_mul_add(sheet->budget, source_length, 6u, 1u);
         if (normal == NULL) return false;
         if (at_rule) {
             char quote = 0;
@@ -2927,7 +2932,8 @@ static void nested_selector_expand(StyleSelectorText *out, const char *parent,
 static void scope_limit_apply(const StyleCssParseContext *context,
                               StyleSelectorText *out, size_t begin)
 {
-    if (context->scope_limit == NULL || out->failed) return;
+    if (context->scope_limit == NULL || out->failed
+        || out->text == NULL || out->length <= begin) return;
     /* The limit is a condition on the subject, after its type selector. */
     size_t total = out->length - begin, at = 0;
     const char *text = out->text + begin;
@@ -3058,11 +3064,17 @@ static bool parse_scoped_style_block(StyleCssParseContext *context,
     bool parsed = true;
     for (size_t at = 0; parsed && at < selector_length;) {
         size_t item_end = css_selector_item_end(selectors, selector_length, at);
-        one.length = 0;
-        scope_selector_expand(context, selectors + at, item_end - at, &one);
-        parsed = !one.failed
-            && parse_nested_style_block(context, css, begin, end, one.text,
-                                        one.length, depth);
+        const char *item = selectors + at;
+        size_t item_length = item_end - at;
+        trim(&item, &item_length);
+        if (item_length != 0) {
+            one.length = 0;
+            scope_selector_expand(context, item, item_length, &one);
+            parsed = !one.failed
+                && (one.length == 0
+                    || parse_nested_style_block(context, css, begin, end,
+                                                one.text, one.length, depth));
+        }
         at = item_end + (item_end < selector_length);
     }
     budget_free(one.budget, one.text);
@@ -3224,6 +3236,7 @@ static bool parse_nested_style_rule(StyleCssParseContext *context,
         }
         at = item_end + 1u;
     }
+    if (parents == 0 || children == 0) return true;
     StyleSelectorText list = {.budget = context->sheet->budget};
     StyleSelectorText out = {.budget = context->sheet->budget};
     if (!even || parents > STYLE_NESTED_SELECTOR_COMBINATIONS

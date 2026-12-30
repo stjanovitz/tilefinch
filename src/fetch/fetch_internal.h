@@ -47,24 +47,10 @@
 #include "diagnostic_trace.h"
 #include "fetch/fetch_probes.h"
 
-/* The explicit legacy PSP escape hatch still ships libcurl 7.64. Map the
-   post-7.85 string-list protocol options and 7.66's curl_multi_poll onto
-   their older equivalents without weakening the project-owned default. */
-#if LIBCURL_VERSION_NUM < 0x075500 /* 7.85.0 */
-#define TILEFINCH_CURL_PROTOCOLS_OPT CURLOPT_PROTOCOLS
-#define TILEFINCH_CURL_REDIR_PROTOCOLS_OPT CURLOPT_REDIR_PROTOCOLS
-#define TILEFINCH_CURL_HTTP_PROTOCOLS \
-    ((long) (CURLPROTO_HTTP | CURLPROTO_HTTPS))
-#else
-#define TILEFINCH_CURL_PROTOCOLS_OPT CURLOPT_PROTOCOLS_STR
-#define TILEFINCH_CURL_REDIR_PROTOCOLS_OPT CURLOPT_REDIR_PROTOCOLS_STR
-#define TILEFINCH_CURL_HTTP_PROTOCOLS "http,https"
+#if LIBCURL_VERSION_NUM < 0x075500
+#error "Tilefinch needs libcurl 7.85.0 or later"
 #endif
-#if LIBCURL_VERSION_NUM < 0x074200 /* 7.66.0 */
-#define TILEFINCH_CURL_MULTI_POLL curl_multi_wait
-#else
-#define TILEFINCH_CURL_MULTI_POLL curl_multi_poll
-#endif
+
 /* Every curl_multi_perform and curl_multi_poll of the transport goes
    through these two (the macros below), so that a validation build can
    time each call (tf_probe_fetch_multi_begin). The linker cannot do it by
@@ -87,8 +73,8 @@ static inline CURLMcode fetch_multi_poll(CURLM *multi,
 {
     TF_PROBE_LOCAL(bool, window);
     TF_PROBE(fetch_multi_begin(&window));
-    CURLMcode code = TILEFINCH_CURL_MULTI_POLL(multi, extra, extra_count,
-                                               timeout_ms, numfds);
+    CURLMcode code = curl_multi_poll(multi, extra, extra_count, timeout_ms,
+                                     numfds);
     TF_PROBE(fetch_multi_end(window, true));
     return code;
 }
@@ -96,12 +82,6 @@ static inline CURLMcode fetch_multi_poll(CURLM *multi,
     fetch_multi_perform((multi), (running))
 #define curl_multi_poll(multi, extra, count, timeout, numfds) \
     fetch_multi_poll((multi), (extra), (count), (timeout), (numfds))
-/* CURLOPT_CAINFO_BLOB arrived in 7.77.0. The owned PSP transport (8.21) and
-   modern host libcurl have it and want it (see the fetch_ca_blob_* note); the
-   legacy PSP escape hatch still on 7.64 falls back to a CAINFO path. */
-#if LIBCURL_VERSION_NUM >= 0x074D00 /* 7.77.0 */
-#define TILEFINCH_FETCH_CA_BLOB 1
-#endif
 
 #if defined(TILEFINCH_CURL_IMPERSONATE)
 extern CURLcode curl_easy_impersonate(CURL *handle, const char *target,
@@ -854,7 +834,6 @@ void fetch_result_capture_tls_version(CURL *easy, FetchResult *result);
 /* src/fetch/fetch_transfer.c, with transport.inc, scheduler.inc,
    background_transport.inc and preconnect.inc: request building, the
    libcurl lifecycle, redirect hops, the scheduler and the worker */
-bool fetch_url_names_local_network(const char *url);
 const char *fetch_effective_user_agent(const FetchRequest *request,
                                                bool mobile_safari);
 const char *fetch_hop_logical_url(const FetchHopState *hop);

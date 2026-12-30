@@ -592,12 +592,15 @@ static bool fetch_hop_advance_with(FetchHopState *hop,
     const FetchRequest *base = hop->base;
     if (!fetch_redirect_target_admitted(
             base, hop->security_session, hop->url, next)) return false;
-    /* Redirect admission is per hop.  The guard points at stable hop-owned
-       storage, so updating it here changes the socket policy before the next
-       URL can be configured or any request bytes can be sent. */
-    hop->private_network.required =
-        fetch_request_private_network_protected_with_session(
-            base, hop->security_session, next);
+    /* Redirect admission is per hop, and outside an explicit captive-portal
+       session Private Network Access protection is sticky: a public request
+       that redirects to a private/loopback/.local peer must stay protected. */
+    bool portal_active = hop->security_session != NULL
+        && browser_session_captive_portal_active(hop->security_session);
+    bool hop_pna = fetch_request_private_network_protected_with_session(
+        base, hop->security_session, next);
+    hop->private_network.required = portal_active
+        ? hop_pna : (hop->private_network.required || hop_pna);
     hop->private_network.blocked = false;
     bool cross_origin = !tilefinch_url_same_origin(hop->url, next);
     /* A script request must never forward its body or author-controlled
@@ -1142,6 +1145,18 @@ static bool fetch_configure_redirect_hop(
     if (!fetch_configure_private_network(easy, &hop->private_network)
         || curl_easy_setopt(easy, CURLOPT_URL, hop->url) != CURLE_OK
         || curl_easy_setopt(
+               easy, CURLOPT_ACCEPT_ENCODING,
+               request != NULL && request->identity_encoding
+                   ? "identity"
+                   : request != NULL && request->raw_gzip_encoding
+                       ? "gzip"
+                   : fetch_accept_encoding(
+                         context->diagnostic_mobile_safari)) != CURLE_OK
+        || curl_easy_setopt(
+               easy, CURLOPT_HTTP_CONTENT_DECODING,
+               request != NULL && request->raw_gzip_encoding ? 0L : 1L)
+               != CURLE_OK
+        || curl_easy_setopt(
                easy, CURLOPT_USERAGENT,
                fetch_effective_user_agent(
                    &(FetchRequest) {.user_agent = hop->user_agent},
@@ -1155,6 +1170,13 @@ static bool fetch_configure_redirect_hop(
                != CURLE_OK) {
         return false;
     }
+#ifdef TILEFINCH_HAVE_BOUNDED_WOFF2
+    fetch_write_context_reset_brotli(context);
+    context->decode_brotli = false;
+    context->brotli_retry_attempted = false;
+    context->response_encoding_brotli = false;
+    context->response_encoding_other = false;
+#endif
     if (!fetch_hop_configure_cookie(easy, hop, request, false)) return false;
     if (!append_request_headers(
             hop->budget, headers, request, hop->url, hop->origin,
@@ -1195,13 +1217,9 @@ static bool fetch_configure_private_network(
                          fetch_private_network_open_socket) != CURLE_OK
         || curl_easy_setopt(easy, CURLOPT_OPENSOCKETDATA, guard) != CURLE_OK)
         return false;
-#if LIBCURL_VERSION_NUM >= 0x075000 /* 7.80.0 */
     return curl_easy_setopt(easy, CURLOPT_PREREQFUNCTION,
                             fetch_private_network_prerequisite) == CURLE_OK
         && curl_easy_setopt(easy, CURLOPT_PREREQDATA, guard) == CURLE_OK;
-#else
-    return curl_easy_setopt(easy, CURLOPT_FRESH_CONNECT, 1L) == CURLE_OK;
-#endif
 }
 
 bool fetch_url(Budget *budget, const char *url, size_t maximum_bytes,
@@ -1376,11 +1394,11 @@ static bool fetch_request_internal(Budget *budget, const char *url,
         || curl_easy_setopt(
                easy, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L) != CURLE_OK
         || curl_easy_setopt(
-               easy, TILEFINCH_CURL_PROTOCOLS_OPT,
-               TILEFINCH_CURL_HTTP_PROTOCOLS) != CURLE_OK
+               easy, CURLOPT_PROTOCOLS_STR,
+               "http,https") != CURLE_OK
         || curl_easy_setopt(
-               easy, TILEFINCH_CURL_REDIR_PROTOCOLS_OPT,
-               TILEFINCH_CURL_HTTP_PROTOCOLS) != CURLE_OK
+               easy, CURLOPT_REDIR_PROTOCOLS_STR,
+               "http,https") != CURLE_OK
         || curl_easy_setopt(
                easy, CURLOPT_ACCEPT_ENCODING,
                request != NULL && request->identity_encoding
@@ -1458,8 +1476,8 @@ static bool fetch_request_internal(Budget *budget, const char *url,
     }
     if (!append_request_headers(
             budget, &headers, request, url,
-            request == NULL ? NULL : request->origin,
-            request == NULL ? NULL : request->sec_fetch_site,
+            hop->origin,
+            hop->fetch_site,
             hop->cookie_header,
             request == NULL ? NULL : request->extra_headers, true, false,
             diagnostic_mobile_safari)
@@ -1525,6 +1543,8 @@ perform_hops:
             && code == CURLE_SSL_CONNECT_ERROR
             && !context.headers_delivered
             && result->received_body_bytes == 0
+            && result->length == 0
+            && context.delivered == 0
             && fetch_try_tls12_compatibility(
                    easy, code, &tls12_retry_attempted,
                    fetch_hop_remaining_ms(hop), request)) {
@@ -1540,6 +1560,8 @@ perform_hops:
             && !context.response_encoding_other
             && !context.brotli_retry_attempted
             && result->received_body_bytes == 0
+            && result->length == 0
+            && context.delivered == 0
             && curl_easy_setopt(easy, CURLOPT_HTTP_CONTENT_DECODING, 0L)
                    == CURLE_OK
             && curl_easy_setopt(easy, CURLOPT_ACCEPT_ENCODING, "br")

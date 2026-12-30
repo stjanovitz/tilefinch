@@ -1551,7 +1551,10 @@ static bool paint_pseudo_internal(LayoutContext *context, lxb_dom_node_t *node,
     }
     size_t pseudo_command_start = insertion_index <= command_count_before
                                   ? insertion_index : command_count_before;
-    size_t next_insertion = insertion_index;
+    /* Normalize the append sentinel before advancing through layers. An
+       increment of SIZE_MAX would put the next layer before the entire
+       document, shifting pending ancestor background and border indices. */
+    size_t next_insertion = pseudo_command_start;
     /* A mask remains one colored image command: painting its source color as
        a separate fill would erase the masked transparency.  A background
        image, however, is an independent CSS layer and must be painted over
@@ -1573,14 +1576,7 @@ static bool paint_pseudo_internal(LayoutContext *context, lxb_dom_node_t *node,
             layout_place_mask(&mask, style_paint_layer(&paint->masks, 0),
                               pseudo_mask);
         layout_mask_background_gradient(context, &style, &mask);
-        if (next_insertion <= context->layout->count) {
-            if (!layout_insert_command(context, next_insertion, mask)) {
-                return false;
-            }
-            next_insertion++;
-        } else if (layout_add_command(context->layout, mask) == NULL) {
-            return false;
-        }
+        if (!layout_insert_command(context, next_insertion++, mask)) return false;
     } else {
         if (style.has_background) {
             DrawCommand fill = {
@@ -1591,14 +1587,7 @@ static bool paint_pseudo_internal(LayoutContext *context, lxb_dom_node_t *node,
                 .color = style.background, .radius = border_radius_code,
                 .opacity_scale = alpha_opacity_scale(style.background_alpha)
             };
-            if (next_insertion <= context->layout->count) {
-                if (!layout_insert_command(context, next_insertion, fill)) {
-                    return false;
-                }
-                next_insertion++;
-            } else if (layout_add_command(context->layout, fill) == NULL) {
-                return false;
-            }
+            if (!layout_insert_command(context, next_insertion++, fill)) return false;
         }
         const DrawCommand box = {
             .x = pseudo_x, .y = pseudo_y,
@@ -1647,14 +1636,7 @@ static bool paint_pseudo_internal(LayoutContext *context, lxb_dom_node_t *node,
                                    pseudo_x, pseudo_y, pseudo_width, pseudo_height);
         layout_border_broken_line(&edge, computed_style_border_line(
             &style, (StyleBorderSide) side), thickness);
-        if (next_insertion <= context->layout->count) {
-            if (!layout_insert_command(context, next_insertion, edge)) {
-                return false;
-            }
-            next_insertion++;
-        } else if (layout_add_command(context->layout, edge) == NULL) {
-            return false;
-        }
+        if (!layout_insert_command(context, next_insertion++, edge)) return false;
     }
     if (style.generated_text != NULL && style.generated_text_length != 0
         && computed_style_font_size_fixed(&style) != 0) {
@@ -1690,6 +1672,7 @@ static bool paint_pseudo_internal(LayoutContext *context, lxb_dom_node_t *node,
             .opacity_scale = alpha_opacity_scale(style.color_alpha)
         };
         draw_command_set_text_font_family(&text, style.font_family);
+        if (style.word_break_mode & STYLE_TABULAR_NUMS) text.scale |= LAYOUT_TEXT_TABULAR;
         draw_command_set_text_letter_spacing_fixed(&text, style.letter_spacing_fixed);
         layout_style_text_lines(context, &style, &text);
         /* Absolute generated ink has already been positioned. It neither
@@ -1703,23 +1686,11 @@ static bool paint_pseudo_internal(LayoutContext *context, lxb_dom_node_t *node,
             text.radius |= LAYOUT_TEXT_FIND_EXCLUDED;
             if (style.visibility_hidden) text.opacity_scale = UINT16_MAX;
         }
-        if (next_insertion <= context->layout->count) {
-            size_t shadow_count = 0;
-            if (!layout_insert_text_shadow_commands(
-                    context, &style, &text, next_insertion,
-                    &shadow_count)) {
-                return false;
-            }
-            next_insertion += shadow_count;
-            if (!layout_insert_command(context, next_insertion, text)) {
-                return false;
-            }
-        } else {
-            if (!layout_add_text_shadow_commands(context, &style, &text)
-                || layout_add_command(context->layout, text) == NULL) {
-                return false;
-            }
-        }
+        size_t shadow_count = 0;
+        if (!layout_insert_text_shadow_commands(
+                context, &style, &text, next_insertion, &shadow_count)
+            || !layout_insert_command(context, next_insertion + shadow_count, text))
+            return false;
     }
     size_t inserted = context->layout->count - command_count_before;
     size_t visual_end = flex_item ? context->layout->count
@@ -2535,8 +2506,8 @@ bool layout_add_link(LayoutDocument *layout, const DrawCommand *command,
                           : (layout->link_capacity < 1024
                              ? layout->link_capacity * 2
                              : layout->link_capacity + 1024);
-        LinkRegion *links = budget_realloc(layout->budget, layout->links,
-                                           capacity * sizeof(*links));
+        LinkRegion *links = budget_realloc_array(layout->budget, layout->links,
+                                                 capacity, sizeof(*links));
         if (links == NULL) return false;
         layout->links = links;
         layout->link_capacity = capacity;
@@ -2584,9 +2555,9 @@ bool layout_add_control(LayoutDocument *layout, int x, int y,
     if (layout->control_count == layout->control_capacity) {
         size_t capacity = layout->control_capacity == 0
                           ? 16 : layout->control_capacity * 2;
-        ControlRegion *controls = budget_realloc(
+        ControlRegion *controls = budget_realloc_array(
             layout->budget, layout->controls,
-            capacity * sizeof(*controls));
+            capacity, sizeof(*controls));
         if (controls == NULL) return false;
         layout->controls = controls;
         layout->control_capacity = capacity;
@@ -3076,11 +3047,17 @@ static void line_record_atomic(LineState *line, lxb_dom_node_t *node,
         else mode = top_edge ? LINE_ATOMIC_TOP : LINE_ATOMIC_BOTTOM;
         break;
     }
-    case VERTICAL_MIDDLE:
-        /* The parent's x-height, approximated as 0.52em (Arial/Helvetica,
-           the faces the engine's metrics follow). */
-        anchor = height / 2 + (parent_size * 33 + 64) / 128;
+    case VERTICAL_MIDDLE: {
+        const LayoutContext *ctx = line->context;
+        const FontFace *face = ctx ? font_context_face_at_weight(
+            ctx->fonts, ctx->web_fonts, parent->font_family,
+            parent->font_italic, style_uses_bold_face(parent),
+            computed_style_font_weight(parent)) : NULL;
+        int64_t x_height = font_x_height_fixed(face, computed_style_font_size_fixed(parent));
+        if (x_height == 0) x_height = (int64_t)parent_size * 33;
+        anchor = (int)(((int64_t)height * 64 + x_height + 64) / 128);
         break;
+    }
     case VERTICAL_SUPER:
         anchor = baseline + parent_size / 3 + 1;
         break;
@@ -3245,6 +3222,7 @@ void layout_resolve_text_run(LayoutTextRun *run, const LayoutContext *context,
         style->font_italic, run->metric_bold, computed_style_font_weight(style));
     run->family = font_context_metric_family(
         context->web_fonts, style->font_family, run->face);
+    if (style->word_break_mode & STYLE_TABULAR_NUMS) run->family |= FONT_METRIC_TABULAR;
     run->synthetic_bold = style_uses_synthetic_weight(
         context->fonts, context->web_fonts, style, run->face);
     run->size_fixed = computed_style_font_size_fixed(style);
@@ -3942,8 +3920,8 @@ static TILEFINCH_OUT_OF_LINE void line_note_gap(LineState *line,
         size_t capacity = context->line_gap_capacity == 0
             ? 32u : context->line_gap_capacity * 2u;
         int *grown = capacity > LINE_GAP_LIMIT ? NULL
-            : budget_realloc(line->layout->budget, context->line_gaps,
-                             capacity * sizeof(*grown));
+            : budget_realloc_array(line->layout->budget, context->line_gaps,
+                                   capacity, sizeof(*grown));
         if (grown == NULL) return;
         context->line_gaps = grown;
         context->line_gap_capacity = capacity;
@@ -5229,13 +5207,15 @@ static int balanced_ideal_width(int total_fixed, int available_fixed,
                                 int space_width_fixed, StyleTextWrap wrap)
 {
     if (total_fixed <= available_fixed || available_fixed <= 0) return 0;
-    int lines = (total_fixed + available_fixed - 1) / available_fixed;
+    int64_t lines64 = ((int64_t) total_fixed + available_fixed - 1)
+        / available_fixed;
     /* Only `pretty` keeps lines near full: `balance` is as narrow as the
        line count allows. */
     bool balance = wrap == STYLE_TEXT_WRAP_BALANCE;
-    if (lines > 6 || (!balance
-                      && total_fixed % available_fixed >= available_fixed / 3))
+    if (lines64 <= 0 || lines64 > 6
+        || (!balance && total_fixed % available_fixed >= available_fixed / 3))
         return 0;
+    int lines = (int) lines64;
     /* Two collapsed spaces of slack keep the bounded target from adding a
        line merely because a word boundary lies just beyond the ideal
        mathematical division. */
@@ -5356,6 +5336,10 @@ bool layout_unloaded_image_ratio(const Stylesheet *sheet,
 ComputedStyle layout_alt_text_flow_style(const ComputedStyle *style)
 {
     ComputedStyle flow = *style;
+    /* Match boxed alt text: keep fallback words free of inherited shadow/stroke
+       underlays so wrapped runs stay contiguous and retire completely when an
+       overlay label collides. */
+    computed_style_set_paint_stack_id(&flow, 0);
     if (flow.line_height == STYLE_LINE_HEIGHT_ZERO
         || (flow.line_height < 0 && flow.line_height > -1000)
         || (flow.line_height > 0
@@ -5363,6 +5347,19 @@ ComputedStyle layout_alt_text_flow_style(const ComputedStyle *style)
         flow.line_height = 0;
     }
     return flow;
+}
+
+/* Give wrapped fallback words the same owner as boxed alt lines. */
+void layout_mark_flowed_alt(LayoutDocument *layout, size_t start,
+                            lxb_dom_node_t *node)
+{
+    for (size_t i = start; i < layout->count; i++) {
+        DrawCommand *command = &layout->commands[i];
+        if (command->type != DRAW_TEXT || command->image != NULL
+            || draw_command_is_text_shadow(command)) continue;
+        command->image = (const ImageResource *) node;
+        command->radius |= LAYOUT_TEXT_IMAGE_ALT;
+    }
 }
 
 bool layout_add_replaced_alt_text(
@@ -5444,6 +5441,7 @@ bool layout_add_replaced_alt_text(
         .opacity_scale = alpha_opacity_scale(style->color_alpha)
     };
     draw_command_set_text_font_family(&fallback, style->font_family);
+    if (style->word_break_mode & STYLE_TABULAR_NUMS) fallback.scale |= LAYOUT_TEXT_TABULAR;
     draw_command_set_text_letter_spacing_fixed(&fallback, style->letter_spacing_fixed);
     const TextAlign align = computed_style_used_text_align(style);
     for (unsigned i = 0; i < lines; i++, fallback.y += line_height) {
@@ -6026,13 +6024,19 @@ int layout_tab_advance(const ComputedStyle *style, int space, int position)
 {
     bool length = false;
     int size = (int) computed_style_tab_size(style, &length);
-    int stop = length ? size * 64
-        : size > INT_MAX / 2 / (space > 0 ? space : 1) ? INT_MAX / 2
-        : size * layout_fixed_add(space, style->letter_spacing_fixed);
-    if (stop <= 0) return 0;
-    int advance = stop - (position > 0 ? position % stop : 0);
+    int64_t stop64 = 0;
+    if (length) {
+        stop64 = (int64_t) size * 64;
+    } else {
+        int64_t cell = (int64_t) space + (int64_t) style->letter_spacing_fixed;
+        if (cell > 0 && size > 0) stop64 = (int64_t) size * cell;
+    }
+    if (stop64 > INT_MAX / 2) stop64 = INT_MAX / 2;
+    if (stop64 <= 0) return 0;
+    int64_t advance = stop64 - (position > 0 ? (int64_t) position % stop64 : 0);
     /* A tab always shows. */
-    return advance * 2 < space ? advance + stop : advance;
+    if (advance * 2 < (int64_t) space) advance += stop64;
+    return advance > INT_MAX ? INT_MAX : (int) advance;
 }
 
 /* Puts a run of preserved spaces and tabs on the line. Where every space may
@@ -6563,6 +6567,7 @@ bool flow_text(LayoutContext *context, LineState *line,
                 command.radius |= LAYOUT_TEXT_KERNING_NONE;
             }
             draw_command_set_text_font_family(&command, style->font_family);
+            if (style->word_break_mode & STYLE_TABULAR_NUMS) command.scale |= LAYOUT_TEXT_TABULAR;
             draw_command_set_text_letter_spacing_fixed(&command, style->letter_spacing_fixed);
             layout_style_text_lines(context, style, &command);
             if (zero_line_height)
@@ -6926,9 +6931,11 @@ static bool flow_unboxed_image(LayoutContext *context, LineState *line,
     };
     inline_cssom_content_area(context, line, &alt_style, &box);
     line->cssom_open = &box;
+    size_t start = context->layout->count;
     if (!flow_text(context, line, alt, alt_length, &alt_style,
                    link_url, link_url_length, link_node))
         return cssom_box_abandon(line, &box);
+    layout_mark_flowed_alt(context->layout, start, node);
     seal_inline_fragment(line, &box, true, 0);
     line->cssom_open = box.parent;
     return true;
@@ -7960,6 +7967,8 @@ static bool flow_inline_impl(LayoutContext *context, lxb_dom_node_t *node,
             draw_command_set_object_position(
                 &command, style.object_position_x, style.object_position_y);
             layout_place_inline_svg(&command, &style);
+            if (!layout_image_shadow(context, &style, &command)) return false;
+            image_command = context->layout->count;
             DrawCommand *stored = layout_add_command(
                 context->layout, command);
             if (stored == NULL

@@ -56689,6 +56689,9 @@ static JSValue js_array_splice(JSContext *ctx, JSValueConst this_val,
             if (js_compact_array_remove(ctx, compact, start + item_count,
                                         del_count - item_count))
                 goto exception;
+            /* Keep compact array length synchronized with count even if a
+               subsequent replacement JS_SetPropertyInt64 fails or throws. */
+            compact->prop[0].u.value = JS_NewInt32(ctx, (int32_t) new_len);
         } else if (item_count != del_count) {
             if (JS_CopySubArray(ctx, obj, start + item_count,
                                 start + del_count, len - (start + del_count),
@@ -61835,16 +61838,27 @@ static JSValue js_regexp_get_legacy(JSContext *ctx, JSValueConst this_val,
     shift = str->is_wide_char;
     str_buf = str->u.str8;
     start = end = 0;
-    if (lre_exec(capture, re_bytecode, str_buf, ctx->regexp_last_index,
-                 str->len, shift, ctx) == 1) {
+    int rc = lre_exec(capture, re_bytecode, str_buf, ctx->regexp_last_index,
+                      str->len, shift, ctx);
+    if (rc < 0) {
+        if (rc == LRE_RET_TIMEOUT)
+            JS_ThrowInterrupted(ctx);
+        else
+            JS_ThrowInternalError(ctx, "out of memory in regexp execution");
+        ret = JS_EXCEPTION;
+        goto done;
+    }
+    if (rc == 1) {
         group = magic == REGEXP_LEGACY_LAST_PAREN ? capture_count - 1
             : magic < REGEXP_LEGACY_LAST_PAREN ? magic : 0;
         if (group == 0 && magic == REGEXP_LEGACY_LAST_PAREN)
             group = capture_count; /* no group to name */
-        match = &capture[2 * group];
-        if (group < capture_count && match[0] && match[1]) {
-            start = (match[0] - str_buf) >> shift;
-            end = (match[1] - str_buf) >> shift;
+        if (group < capture_count && capture != NULL) {
+            match = &capture[2 * group];
+            if (match[0] && match[1]) {
+                start = (match[0] - str_buf) >> shift;
+                end = (match[1] - str_buf) >> shift;
+            }
         }
         if (magic == REGEXP_LEGACY_LEFT) {
             end = start;

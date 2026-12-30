@@ -1010,6 +1010,7 @@ static bool navigation_stream_cache_preload(
                == BROWSER_CACHE_MISS) return false;
     const char *effective_url = result->effective_url[0] == '\0'
         ? (preload->module && cached != NULL
+           && cached->module_effective_url != NULL
             ? cached->module_effective_url : preload->url)
         : result->effective_url;
     if (result->status_code == 304) {
@@ -1300,67 +1301,37 @@ static void navigation_stream_finish_preload(
     session->preloads_completed++;
 }
 
+/* One pump, sleeping up to wait_ms when it delivers nothing. */
+static void navigation_stream_pump_preloads(
+    NavigationDocumentStream *stream, unsigned wait_ms)
+{
+    static const FetchPumpQuota quota = {
+        .maximum_body_callbacks = 2,
+        .maximum_body_bytes = 32u * 1024u,
+        .maximum_time_us = 2000
+    };
+    (void) fetch_scheduler_pump_bounded(
+        stream->scheduler, NAVIGATION_PRELOAD_CONCURRENCY, wait_ms, &quota,
+        NULL);
+}
+
 void navigation_stream_progress_preloads(
-    NavigationDocumentStream *stream, bool wait)
+    NavigationDocumentStream *stream, unsigned wait_ms)
 {
     if (stream == NULL || stream->scheduler == NULL) return;
-    NavigationSession *session = stream->session;
-    for (;;) {
-        FetchPumpQuota quota = {
-            .maximum_body_callbacks = 2,
-            .maximum_body_bytes = 32u * 1024u,
-            .maximum_time_us = 2000
-        };
-        FetchPumpMetrics metrics = {0};
-        (void) fetch_scheduler_pump_bounded(
-            stream->scheduler, NAVIGATION_PRELOAD_CONCURRENCY,
-            wait ? 10 : 0, &quota, &metrics);
-        for (size_t i = 0; i < stream->preload_count; i++) {
-            NavigationPreload *preload = &stream->preloads[i];
-            if (preload->request_id == 0 || preload->complete) continue;
-            if (!fetch_scheduler_request_complete(stream->scheduler,
-                                                  preload->request_id)) {
-                continue;
-            }
-            FetchResult *result = fetch_result_create(session->budget);
-            if (result == NULL) break;
-            bool success = false;
-            if (!fetch_scheduler_take(stream->scheduler,
-                                      preload->request_id,
-                                      &success, result)) {
-                fetch_result_free(result);
-                continue;
-            }
-            navigation_stream_finish_preload(
-                stream, preload, success, result);
-            fetch_result_free(result);
-        }
-        size_t active = navigation_stream_active_preloads(stream);
-        if (active == 0 || !wait) return;
-        if (navigation_now_us() < stream->preload_deadline_us) continue;
-        for (size_t i = 0; i < stream->preload_count; i++) {
-            NavigationPreload *preload = &stream->preloads[i];
-            if (preload->request_id == 0 || preload->complete) continue;
-            if (preload->render_blocking_style) {
-                FetchRequestProgress progress = {0};
-                if (fetch_scheduler_request_progress(
-                        stream->scheduler, preload->request_id, &progress)) {
-                    session->performance.stylesheet_preload_timeout_bytes +=
-                        progress.received_body_bytes;
-                    session->performance
-                        .stylesheet_preload_timeout_requests++;
-                    if (progress.status_code != 0) {
-                        session->performance
-                            .stylesheet_preload_timeout_responses++;
-                    }
-                }
-            }
-            fetch_scheduler_release_request(stream->scheduler, &preload->request_id,
-                "preload stage deadline exceeded");
-            preload->complete = true;
-            session->preloads_deferred++;
-        }
-        return;
+    navigation_stream_pump_preloads(stream, wait_ms);
+    for (size_t i = 0; i < stream->preload_count; i++) {
+        NavigationPreload *preload = &stream->preloads[i];
+        if (preload->request_id == 0 || preload->complete) continue;
+        if (!fetch_scheduler_request_complete(stream->scheduler,
+                                              preload->request_id)) continue;
+        FetchResult *result = fetch_result_create(stream->session->budget);
+        if (result == NULL) break;
+        bool success = false;
+        if (fetch_scheduler_take(stream->scheduler, preload->request_id,
+                                 &success, result))
+            navigation_stream_finish_preload(stream, preload, success, result);
+        fetch_result_free(result);
     }
 }
 
@@ -1394,13 +1365,16 @@ static void navigation_stream_cancel_style_preloads(
     }
 }
 
-/* One non-blocking look at the render-blocking style preloads: true once
-   none is still running (completed, or cancelled past the deadline). */
+/* One look at the render-blocking style preloads: true once none is still
+   running (completed, or cancelled past the deadline). The parser's pump
+   has nothing else to do meanwhile, so a look that finds nothing new sleeps
+   instead of spinning over the network it waits for. */
 bool navigation_stream_poll_style_preloads(
     NavigationDocumentStream *stream)
 {
     if (stream == NULL || stream->scheduler == NULL) return true;
-    navigation_stream_progress_preloads(stream, false);
+    navigation_stream_progress_preloads(
+        stream, navigation_stream_active_style_preloads(stream) != 0 ? 1 : 0);
     if (navigation_stream_active_style_preloads(stream) == 0) return true;
     if (stream->preload_deadline_us != 0
         && navigation_now_us() >= stream->preload_deadline_us) {
@@ -1416,22 +1390,14 @@ void navigation_stream_settle_style_preloads(
     if (stream == NULL || stream->scheduler == NULL) return;
     size_t waits = 0;
     while (navigation_stream_active_style_preloads(stream) != 0) {
-        navigation_stream_progress_preloads(stream, false);
+        navigation_stream_progress_preloads(stream, 0);
         if (navigation_stream_active_style_preloads(stream) == 0) return;
         if (stream->preload_deadline_us != 0
             && navigation_now_us() >= stream->preload_deadline_us) {
             navigation_stream_cancel_style_preloads(stream);
             return;
         }
-        FetchPumpQuota quota = {
-            .maximum_body_callbacks = 2,
-            .maximum_body_bytes = 32u * 1024u,
-            .maximum_time_us = 2000
-        };
-        FetchPumpMetrics metrics = {0};
-        (void) fetch_scheduler_pump_bounded(
-            stream->scheduler, NAVIGATION_PRELOAD_CONCURRENCY, 10,
-            &quota, &metrics);
+        navigation_stream_pump_preloads(stream, 10);
         /* This waits on the network, not on work of its own; a 1 s TLS
            handshake for the page's CSS bundle otherwise freezes chrome and
            cancel for as long. A cancelled wait leaves the preloads to the
@@ -1462,7 +1428,7 @@ void navigation_stream_settle_script_preload(
     size_t waits = 0;
     while (target != NULL && target->request_id != 0
            && !target->complete) {
-        navigation_stream_progress_preloads(stream, false);
+        navigation_stream_progress_preloads(stream, 0);
         if (target->request_id == 0 || target->complete) return;
         uint64_t now_us = navigation_now_us();
         bool navigation_deadline = stream->preload_deadline_us != 0
@@ -1489,15 +1455,7 @@ void navigation_stream_settle_script_preload(
             stream->session->preloads_deferred++;
             return;
         }
-        FetchPumpQuota quota = {
-            .maximum_body_callbacks = 2,
-            .maximum_body_bytes = 32u * 1024u,
-            .maximum_time_us = 2000
-        };
-        FetchPumpMetrics metrics = {0};
-        (void) fetch_scheduler_pump_bounded(
-            stream->scheduler, NAVIGATION_PRELOAD_CONCURRENCY, 10,
-            &quota, &metrics);
+        navigation_stream_pump_preloads(stream, 10);
         if (!tilefinch_platform_cooperate(
                 "script-preload-wait", ++waits)) return;
     }
@@ -1512,7 +1470,7 @@ void navigation_stream_settle_preloads(
        remaining speculation, so useful work still reaches the HTTP cache.
        The scheduler is transferred into the committed page; no preload ID
        may be forgotten while it still owns a scheduler slot. */
-    navigation_stream_progress_preloads(stream, false);
+    navigation_stream_progress_preloads(stream, 0);
     if (navigation_stream_active_preloads(stream) == 0) return;
 
     FetchResult result = {.budget = stream->session->budget};

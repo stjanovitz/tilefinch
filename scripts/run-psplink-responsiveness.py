@@ -88,6 +88,7 @@ def feedback(log):
     data = dict(focus=[], scroll=[], noop=0, superseded=0, unconfirmed_focus=[],
                 previews=[], superseded_focus_previews=[], focus_actions=[], scroll_actions=[])
     early = None
+    pending_superseded_scroll = 0
     for line in log.splitlines():
         tag, _, fields = line.partition(": ")
         if tag not in ("tilefinch-focus-first-visible", "tilefinch-focus-feedback",
@@ -102,13 +103,18 @@ def feedback(log):
                 data["superseded_focus_previews"].append(list(early))
             early = None
             data["superseded"] += 1
+            if action in ("16", "17"):
+                pending_superseded_scroll += 1
             continue
         if tag == "tilefinch-scroll-feedback":
             if row.get("noop") == "1":
                 data["noop"] += 1
                 continue
             if row.get("superseded") == "1":
-                data["superseded"] += 1
+                if pending_superseded_scroll > 0:
+                    pending_superseded_scroll -= 1
+                else:
+                    data["superseded"] += 1
                 continue
             first = int(row["first-visible"].removesuffix("us"))
             if action == "preview":
@@ -116,6 +122,7 @@ def feedback(log):
                 continue
             kind = "scroll"
         else:
+            pending_superseded_scroll = 0
             if tag == "tilefinch-focus-first-visible":
                 require(early is None and row.get("native") == "1", "Invalid native receipt")
                 early = (action, int(row["elapsed"].removesuffix("us")))

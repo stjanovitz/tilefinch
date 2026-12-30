@@ -75,6 +75,13 @@ globalThis.__tilefinchInstallFrames = (support) => {
       };
     },
     frameScope = globalThis.__tilefinchFrameScope,
+    bindFrameRealm = globalThis.__tilefinchBindFrameRealm,
+    /* Remove the privileged native frame-binding bridges from globalThis
+       immediately after capturing them. */
+    _deletedFrameBridges = (
+      reflectDelete(globalThis, "__tilefinchFrameScope"),
+      reflectDelete(globalThis, "__tilefinchBindFrameRealm")
+    ),
     /* A frame window's own Crypto (compat.js, which loads after this
        module and fills stopCryptoScope) names the scope of its pending
        derivations. They stop with its document (removed, navigated away or
@@ -181,7 +188,7 @@ globalThis.__tilefinchInstallFrames = (support) => {
          for its parent alike: a child script's eval(source) is a direct
          eval, a parent's contentWindow.eval(source) an indirect one in the
          frame realm, with the proxy as top-level this. */
-      __tilefinchBindFrameRealm(scope, proxy, handle);
+      bindFrameRealm(scope, proxy, handle);
       /* A WebIDL operation: named, length 1, not a constructor. */
       scope.postMessage = { postMessage(data, targetOrigin = "/") {
         const normalizedTarget = normalizePostMessageTarget(

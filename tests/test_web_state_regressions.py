@@ -8,7 +8,8 @@ import tempfile
 
 
 HTML = r"""<!doctype html><meta charset="utf-8">
-<style>.priority-font-probe {font-family:monospace !important}</style>
+<style>.priority-font-probe {font-family:monospace !important}
+form.pattern-probe:invalid input {color:rgb(1,2,3)}</style>
 <div id="mount"></div>
 <script>
 const mount = document.getElementById('mount');
@@ -311,13 +312,18 @@ void (async () => {
 """
 
 
-def main(lab, fixture_name=None):
+def main(lab, fixture_name=None, *, budgets=None):
     html = HTML
     if fixture_name:
         cases = pathlib.Path(__file__).parent / "fixtures" / fixture_name
         prelude = HTML.partition("const cases = {")[0]
         driver = HTML[HTML.index("globalThis.receipts ="):].replace("80));", "250));")
         html = prelude + cases.read_text(encoding="utf-8") + "\n" + driver
+    options = []
+    if budgets:
+        page, heap, scale = budgets
+        options = ["--limit-mb", str(page), "--script-heap-mb", str(heap)]
+        html = html.replace("const scale = 1;", f"const scale = {scale};")
     # Case names from the cases object, whatever its indentation; the page
     # reports its own case count below, so a case this scan missed (or a
     # fixture that never ran) fails instead of passing silently.
@@ -339,7 +345,7 @@ def main(lab, fixture_name=None):
             encoding="utf-8",
         )
         result = subprocess.run(
-            [lab, "--fixture", str(fixture), "--commands", str(commands),
+            [lab, *options, "--fixture", str(fixture), "--commands", str(commands),
              "--no-loop-capture", "--output", str(work / "final.ppm")],
             capture_output=True, text=True, timeout=45,
         )
@@ -359,6 +365,10 @@ def main(lab, fixture_name=None):
 
 
 if __name__ == "__main__":
+    if "--resource-tiers" in sys.argv:
+        for budgets in [(16,4,1), (32,8,1), (128,8,1), (64,32,2), (128,64,4), (256,128,4)]:
+            main(sys.argv[1], "web-resource-tiers.js", budgets=budgets)
+        sys.exit(0)
     main(sys.argv[1], "web-correctness-js-regressions.js" if "--correctness-js" in sys.argv[2:]
          else "web-flex-grid-regressions.js" if "--flex-grid" in sys.argv[2:]
          else "web-geometry-storage-regressions.js" if "--geometry-storage" in sys.argv[2:]

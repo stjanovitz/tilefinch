@@ -945,8 +945,6 @@ bool psp_voice_input_transcribe(
             job->engine = NULL;
         }
     }
-    if (timed_out && !lifecycle_platform_state.worker_killed)
-        psp_voice_input_evict(voice);
 
     bool success = voice_job_lifecycle_accepts_result(&job->lifecycle)
         && job->status == STT_STATUS_OK
@@ -1009,6 +1007,8 @@ bool psp_voice_input_transcribe(
         after_memory.heap_free, after_memory.heap_largest,
         before_memory.system_free, before_memory.system_largest,
         after_memory.system_free, after_memory.system_largest);
+    if (timed_out && !lifecycle_platform_state.worker_killed)
+        psp_voice_input_evict(voice);
     memset(
         capture, 0,
         STT_ENGINE_DEFAULT_MAX_CAPTURE_SAMPLES * sizeof(*capture));

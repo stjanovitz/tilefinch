@@ -6,8 +6,9 @@
   /* Loaded after the page may have replaced these globals: build
      errors, promises and platform objects with the constructors
      hardening.js captured. */
-  const { defineProperty, Error, TypeError, DOMException, WeakMap,
-    WeakRef, claimHooks } = globalThis.__tilefinchEventInterfaces;
+  const { defineProperty, Error, TypeError, DOMException, Map, Set, WeakMap,
+    WeakRef, weakRefDeref: trustedWeakRefDeref, claimHooks } =
+    globalThis.__tilefinchEventInterfaces;
   /* The NodeIterator hooks go to dom.js through this module's publisher
      (hardening.js), claimed before any page code can run. */
   const publish = claimHooks?.();
@@ -675,9 +676,12 @@
          removed in order) and the siblings around the run. */
       removed(parent, removedNodes, previousSibling, nextSibling) {
         if (!liveIterators.length || !parent) return;
-        const count = Math.min(removedNodes.length, 256);
-        for (const reference of liveIterators.slice()) {
-          const state = reference.deref();
+        const count = Math.min(removedNodes.length, 256),
+          snapshot = [];
+        for (let i = 0; i < liveIterators.length; i++)
+          snapshot[i] = liveIterators[i];
+        for (let i = 0; i < snapshot.length; i++) {
+          const state = trustedWeakRefDeref(snapshot[i]);
           if (!state) continue;
           for (let index = 0; index < count; index++) {
             const removed = removedNodes[index];

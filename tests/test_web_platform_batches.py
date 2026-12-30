@@ -279,7 +279,7 @@ class PlatformTest(unittest.TestCase):
             ("range", """
                 const r=document.createRange();
                 r.selectNodeContents(document.querySelector('p'));
-            """, "true", "r.getClientRects().length===256"),
+            """, "true", "r.getClientRects().length===350"),
         ]
         for profile in ("strict", "realistic"):
             for name, setup, ready, check in cases:

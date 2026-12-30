@@ -620,43 +620,70 @@ static MediaHlsTransportPollResult psp_hls_poll_playlist(
     /* One browser pump performs at most one transport take and one bounded
        inflate call. A compressed input slice remains resident until zlib has
        consumed it, so neither side retains a pointer into a callback stack. */
-    if (context->playlist_wire_offset
-            == context->playlist_wire_length) {
-        context->playlist_wire_offset = 0;
-        context->playlist_wire_length = 0;
-        MediaHlsTransportPollResult transport = psp_hls_poll(
-            context, handle, context->playlist_wire_chunk,
-            PSP_HLS_PLAYLIST_WIRE_CHUNK_BYTES,
-            &context->playlist_wire_length, error, error_size);
-        if (transport != MEDIA_HLS_TRANSPORT_CHUNK) {
-            if (transport == MEDIA_HLS_TRANSPORT_COMPLETE
-                && context->playlist_encoding
-                     == PSP_HLS_PLAYLIST_ENCODING_GZIP
-                && !context->playlist_inflater.finished) {
-                snprintf(error, error_size, "%s",
-                         "HLS gzip playlist ended before its trailer");
-                return MEDIA_HLS_TRANSPORT_ERROR;
-            }
-            return transport;
+    /* The next gzip member's magic can be split across two chunks. */
+    bool half_magic =
+        context->playlist_encoding == PSP_HLS_PLAYLIST_ENCODING_GZIP
+        && context->playlist_inflater.finished
+        && context->playlist_wire_length - context->playlist_wire_offset == 1u
+        && context->playlist_wire_chunk[context->playlist_wire_offset]
+               == 0x1fu;
+    if (context->playlist_wire_offset == context->playlist_wire_length
+        || half_magic
+        || (context->playlist_encoding == PSP_HLS_PLAYLIST_ENCODING_UNDECIDED
+            && context->playlist_wire_length < 2u)) {
+        size_t buffered =
+            context->playlist_encoding == PSP_HLS_PLAYLIST_ENCODING_UNDECIDED
+            ? context->playlist_wire_length : half_magic ? 1u : 0u;
+        if (half_magic) {
+            context->playlist_wire_chunk[0] = 0x1fu;
+            context->playlist_wire_offset = 0;
+            context->playlist_wire_length = 1u;
         }
-        if (context->playlist_wire_length == 0)
-            return MEDIA_HLS_TRANSPORT_WAIT;
-        if (context->playlist_encoding
-                == PSP_HLS_PLAYLIST_ENCODING_UNDECIDED) {
-            context->playlist_encoding =
-                context->playlist_wire_length >= 2u
-                && context->playlist_wire_chunk[0] == 0x1fu
-                && context->playlist_wire_chunk[1] == 0x8bu
-                    ? PSP_HLS_PLAYLIST_ENCODING_GZIP
-                    : PSP_HLS_PLAYLIST_ENCODING_IDENTITY;
+        if (buffered == 0u) {
+            context->playlist_wire_offset = 0;
+            context->playlist_wire_length = 0;
+        }
+        size_t chunk_length = 0;
+        MediaHlsTransportPollResult transport = psp_hls_poll(
+            context, handle, context->playlist_wire_chunk + buffered,
+            PSP_HLS_PLAYLIST_WIRE_CHUNK_BYTES - buffered,
+            &chunk_length, error, error_size);
+        if (transport != MEDIA_HLS_TRANSPORT_CHUNK) {
+            if (transport == MEDIA_HLS_TRANSPORT_COMPLETE && buffered != 0u
+                && !half_magic) {
+                context->playlist_encoding = PSP_HLS_PLAYLIST_ENCODING_IDENTITY;
+            } else {
+                if (transport == MEDIA_HLS_TRANSPORT_COMPLETE
+                    && context->playlist_encoding
+                         == PSP_HLS_PLAYLIST_ENCODING_GZIP
+                    && !context->playlist_inflater.finished) {
+                    snprintf(error, error_size, "%s",
+                             "HLS gzip playlist ended before its trailer");
+                    return MEDIA_HLS_TRANSPORT_ERROR;
+                }
+                return transport;
+            }
+        } else {
+            context->playlist_wire_length = buffered + chunk_length;
+            if (chunk_length == 0) return MEDIA_HLS_TRANSPORT_WAIT;
             if (context->playlist_encoding
-                    == PSP_HLS_PLAYLIST_ENCODING_GZIP
-                && !psp_hls_playlist_inflater_begin(
-                    context, error, error_size)) {
-                return psp_hls_playlist_decode_fail(
-                    context, request, handle,
-                    "HLS gzip playlist exceeds memory budget", 0,
-                    error, error_size);
+                    == PSP_HLS_PLAYLIST_ENCODING_UNDECIDED) {
+                if (context->playlist_wire_length < 2u)
+                    return MEDIA_HLS_TRANSPORT_WAIT;
+                context->playlist_encoding =
+                    context->playlist_wire_chunk[0] == 0x1fu
+                    && context->playlist_wire_chunk[1] == 0x8bu
+                        ? PSP_HLS_PLAYLIST_ENCODING_GZIP
+                        : PSP_HLS_PLAYLIST_ENCODING_IDENTITY;
+                if (context->playlist_encoding
+                        == PSP_HLS_PLAYLIST_ENCODING_GZIP
+                    && !psp_hls_playlist_inflater_begin(
+                        context, error, error_size)) {
+                    return psp_hls_playlist_decode_fail(
+                        context, request, handle,
+                        "HLS gzip playlist exceeds memory budget", 0,
+                        error, error_size);
+                }
             }
         }
     }
@@ -672,11 +699,29 @@ static MediaHlsTransportPollResult psp_hls_poll_playlist(
         *length = copied;
         return MEDIA_HLS_TRANSPORT_CHUNK;
     }
-    if (!context->playlist_inflater.initialized
-        || context->playlist_inflater.finished) {
+    if (!context->playlist_inflater.initialized) {
         return psp_hls_playlist_decode_fail(
             context, request, handle, "invalid HLS gzip stream state", 0,
             error, error_size);
+    }
+    if (context->playlist_inflater.finished) {
+        const unsigned char *tail =
+            context->playlist_wire_chunk + context->playlist_wire_offset;
+        if (available >= 2u && tail[0] == 0x1fu && tail[1] == 0x8bu) {
+            if (inflateReset(&context->playlist_inflater.stream) != Z_OK) {
+                return psp_hls_playlist_decode_fail(
+                    context, request, handle,
+                    "HLS gzip playlist reset failed", 0, error, error_size);
+            }
+            context->playlist_inflater.finished = false;
+        } else if (available == 1u && tail[0] == 0x1fu) {
+            /* Keep a lone 0x1f byte so the next pump can inspect the pair. */
+            return MEDIA_HLS_TRANSPORT_WAIT;
+        } else {
+            /* Ignore trailing post-trailer bytes cleanly. */
+            context->playlist_wire_offset = context->playlist_wire_length;
+            return MEDIA_HLS_TRANSPORT_WAIT;
+        }
     }
     int status = Z_OK;
     size_t consumed = 0;

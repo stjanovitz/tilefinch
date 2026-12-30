@@ -15,6 +15,11 @@ profile deliberately has no relay.
 
 ## Player flow
 
+On the PSP, hosting, joining with a code and **Find LAN** each first ask
+**Allow multiplayer Wi-Fi, STUN IP lookup, and UDP network access?** Nothing
+is sent, and Wi-Fi is not turned on, until the player accepts. Entering a
+response code continues the session already allowed and does not ask again.
+
 Treadline Arena demonstrates all three bounded paths:
 
 1. **Find LAN** discovers hosts for the same game on the local network.
@@ -40,8 +45,13 @@ the Memory Stick.
 The API exists for feature detection as `navigator.tilefinchMultiplayer`, but
 native admission requires all of the following:
 
-- the document is an installed Tilefinch offline app;
+- the document is a top-level installed offline app opened from Tilefinch's
+  library;
 - the call occurs synchronously from a user activation;
+- the user confirms the native multiplayer permission prompt before Wi-Fi,
+  STUN, or UDP sockets are opened;
+- remote invite codes resolve to a public IPv4 address (loopback, RFC 1918
+  LAN, link-local, multicast, and broadcast targets are rejected);
 - no other multiplayer session is active in the process; and
 - the fixed page and network budgets admit the session.
 

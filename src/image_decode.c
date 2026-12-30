@@ -26,8 +26,12 @@
 
 #undef budget_malloc
 #undef budget_realloc
+#undef budget_alloc_array
+#undef budget_realloc_array
 #define budget_malloc(b, s) budget_malloc_category((b), BUDGET_CATEGORY_RESOURCE, (s))
 #define budget_realloc(b, p, s) budget_realloc_category((b), BUDGET_CATEGORY_RESOURCE, (p), (s))
+#define budget_alloc_array(b, n, s) budget_alloc_array_category((b), BUDGET_CATEGORY_RESOURCE, (n), (s))
+#define budget_realloc_array(b, p, n, s) budget_realloc_array_category((b), BUDGET_CATEGORY_RESOURCE, (p), (n), (s))
 
 typedef struct {
     unsigned char *base;
@@ -454,8 +458,10 @@ static unsigned char *image_turn_upright(Budget *budget, unsigned char *pixels,
     bool flip_x = orientation == 2u || orientation == 3u || orientation >= 7u;
     bool flip_y = orientation == 3u || orientation == 4u || orientation == 6u
         || orientation == 7u;
-    unsigned char *upright = budget_malloc(
-        budget, (size_t) width * (size_t) height * 4u);
+    unsigned char *upright = (width <= 0 || height <= 0) ? NULL
+        : budget_alloc_bytes_mul3_category(
+              budget, BUDGET_CATEGORY_UNCATEGORIZED,
+              (size_t) width, (size_t) height, 4u);
     unsigned char *to = upright;
     int rows = turned ? width : height, columns = turned ? height : width;
     for (int y = 0; to != NULL && y < rows; y++) {
@@ -1215,7 +1221,12 @@ ImageDecodeSubmitResult image_decode_worker_submit(
     if (!image_decode_psp_worker_wake(worker)) {
         atomic_store_explicit(
             &worker->failed, true, memory_order_release);
-        image_decode_worker_release_job(worker);
+        int expected = IMAGE_DECODE_WORKER_QUEUED;
+        if (atomic_compare_exchange_strong_explicit(
+                &worker->state, &expected, IMAGE_DECODE_WORKER_FREE,
+                memory_order_acq_rel, memory_order_acquire)) {
+            image_decode_worker_release_job(worker);
+        }
         return IMAGE_DECODE_SUBMIT_REJECTED;
     }
 #else
@@ -1514,6 +1525,7 @@ ImageDecodeStatus image_resource_decode_gray_checked(
     if (decoded == NULL) return IMAGE_DECODE_DETERMINISTIC_FAILURE;
     *decoded = NULL;
     if (image == NULL || budget == NULL || image->width <= 0 || image->height <= 0
+        || (size_t) image->width > SIZE_MAX / (size_t) image->height
         || image->encoded == NULL || image->encoded_length > INT_MAX
         || image_jpeg_orientation(image->encoded, image->encoded_length) != 1u
         || !image_jpeg_gray_rows_eligible(image->encoded, image->encoded_length))

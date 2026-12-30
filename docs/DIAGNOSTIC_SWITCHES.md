@@ -189,4 +189,5 @@ default applies, but the code and its strings ship.
 | `TILEFINCH_FORCE_REBUILDS` | 1 | `src/interactive_main.c` | lab binary | Force this many extra style rebuilds in the interactive lab. |
 | `TILEFINCH_LAB_PARSER_CHUNK_BYTES` | 1 | `src/navigation/navigation_load.c` | host | Parser delivery size (256 B .. 1 MiB) for a load without a frontend quota, such as the synchronous lab load; `2048` reproduces the PSP's per-pump deliveries so per-feed work is counted as the device pays it. |
 | `TILEFINCH_PROBE_EVAL_FILE` | 1 | `src/interactive_main.c` | lab binary | Script file evaluated in the page context after the interactive lab tick loop. |
+| `TILEFINCH_TEST_MEDIA_PORT` | 1 | `src/host_media.c` | lab binary | Only in `tilefinch-media-fixture-lab`: admit HTTP media from the test server at 127.0.0.1 on this ephemeral port. The ordinary lab ignores it. |
 | `TILEFINCH_EXECUTION_CENSUS` | 1 | `src/script_census.c` | host / PSP validation | 1: independent owner-CPU opcode/native census; 2: bounded function/job/path attribution. Off by default; shipping PSP omits instrumentation. Compare sampler-off runs; reference-count builds are count-only. |

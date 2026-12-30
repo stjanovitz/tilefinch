@@ -11,7 +11,6 @@ char fetch_ca_bundle[1024];
  * on first use and cached until the configured path changes; plain malloc
  * keeps them off the page budget, which frees before quiesce.
  */
-#ifdef TILEFINCH_FETCH_CA_BLOB
 static unsigned char *fetch_ca_blob_data;
 static size_t fetch_ca_blob_length;
 static uint8_t fetch_ca_blob_digest[TILEFINCH_CA_BUNDLE_SHA256_BYTES];
@@ -32,11 +31,9 @@ static size_t fetch_ca_read_size, fetch_ca_read_offset;
 static uint8_t fetch_ca_pin_digest[TILEFINCH_CA_BUNDLE_SHA256_BYTES];
 static bool fetch_ca_pinned;
 static char fetch_ca_pin_fallback[sizeof(fetch_ca_bundle)];
-#endif
 
 static void fetch_ca_blob_reset(void)
 {
-#ifdef TILEFINCH_FETCH_CA_BLOB
 #if defined(__PSP__)
     if (fetch_ca_read_file >= 0) (void) sceIoClose(fetch_ca_read_file);
     fetch_ca_read_file = -1;
@@ -50,15 +47,12 @@ static void fetch_ca_blob_reset(void)
     memset(fetch_ca_blob_digest, 0, sizeof(fetch_ca_blob_digest));
     fetch_ca_blob_digest_valid = false;
     fetch_ca_blob_source[0] = '\0';
-#endif
 }
 
 static void fetch_ca_pin_clear(void)
 {
-#ifdef TILEFINCH_FETCH_CA_BLOB
     fetch_ca_pinned = false;
     fetch_ca_pin_fallback[0] = '\0';
-#endif
 }
 
 bool fetch_set_ca_bundle_path(const char *path)
@@ -85,9 +79,7 @@ bool fetch_set_ca_bundle_path(const char *path)
 bool fetch_set_pinned_ca_bundle_path(
     const char *path, const uint8_t digest[TILEFINCH_CA_BUNDLE_SHA256_BYTES])
 {
-#ifdef TILEFINCH_FETCH_CA_BLOB
-    /* The pin needs the configured bundle as its fallback; a CAINFO path
-       (no blob, no digest) cannot be held to it. */
+    /* The pin needs the configured bundle as its fallback. */
     if (curl_global_users != 0 || digest == NULL || fetch_ca_bundle[0] == '\0'
         || fetch_ca_pinned || path == NULL || strcmp(path, fetch_ca_bundle) == 0)
         return false;
@@ -98,36 +90,21 @@ bool fetch_set_pinned_ca_bundle_path(
     memcpy(fetch_ca_pin_digest, digest, sizeof(fetch_ca_pin_digest));
     fetch_ca_pinned = true;
     return true;
-#else
-    (void) path;
-    (void) digest;
-    return false;
-#endif
 }
 
 bool fetch_ca_bundle_pinned(void)
 {
-#ifdef TILEFINCH_FETCH_CA_BLOB
     return fetch_ca_pinned;
-#else
-    return false;
-#endif
 }
 
 bool fetch_ca_bundle_pinned_digest(
     uint8_t digest[TILEFINCH_CA_BUNDLE_SHA256_BYTES])
 {
-#ifdef TILEFINCH_FETCH_CA_BLOB
     if (!fetch_ca_pinned) return false;
     memcpy(digest, fetch_ca_pin_digest, TILEFINCH_CA_BUNDLE_SHA256_BYTES);
     return true;
-#else
-    (void) digest;
-    return false;
-#endif
 }
 
-#ifdef TILEFINCH_FETCH_CA_BLOB
 /* The pinned file could not be read or is not the bytes that were
    validated: drop it for the fallback. False when nothing is left to load,
    so the caller fails closed. */
@@ -147,7 +124,6 @@ static bool fetch_ca_pin_matches(void)
         || memcmp(fetch_ca_blob_digest, fetch_ca_pin_digest,
                   sizeof(fetch_ca_pin_digest)) == 0;
 }
-#endif
 
 const char *fetch_ca_bundle_path(void)
 {
@@ -156,16 +132,12 @@ const char *fetch_ca_bundle_path(void)
 
 bool fetch_prepare_ca_bundle(void)
 {
-#ifdef TILEFINCH_FETCH_CA_BLOB
     return fetch_ca_blob_ensure();
-#else
-    return fetch_ca_bundle[0] != '\0';
-#endif
 }
 
 void fetch_cancel_ca_bundle_preparation(void)
 {
-#if defined(TILEFINCH_FETCH_CA_BLOB) && defined(__PSP__)
+#if defined(__PSP__)
     if (fetch_ca_read_file >= 0) fetch_ca_blob_reset();
 #endif
 }
@@ -174,7 +146,7 @@ bool fetch_prepare_ca_bundle_step(bool *complete)
 {
     if (complete == NULL) return false;
     *complete = false;
-#if defined(TILEFINCH_FETCH_CA_BLOB) && defined(__PSP__)
+#if defined(__PSP__)
     if (fetch_ca_bundle[0] == '\0') return false;
     if (fetch_ca_blob_data != NULL && fetch_ca_blob_digest_valid) {
         *complete = true;
@@ -231,7 +203,6 @@ bool fetch_ca_bundle_identity(
     if (version != NULL) *version = TILEFINCH_CA_BUNDLE_VERSION;
     if (length != NULL) *length = 0;
     if (digest != NULL) memset(digest, 0, TILEFINCH_CA_BUNDLE_SHA256_BYTES);
-#ifdef TILEFINCH_FETCH_CA_BLOB
     if (fetch_ca_blob_data == NULL || !fetch_ca_blob_digest_valid)
         return false;
     if (length != NULL) *length = fetch_ca_blob_length;
@@ -239,12 +210,8 @@ bool fetch_ca_bundle_identity(
         memcpy(digest, fetch_ca_blob_digest,
                TILEFINCH_CA_BUNDLE_SHA256_BYTES);
     return true;
-#else
-    return false;
-#endif
 }
 
-#ifdef TILEFINCH_FETCH_CA_BLOB
 #if !defined(__PSP__)
 static bool fetch_ca_blob_read_file(void)
 {
@@ -307,7 +274,6 @@ bool fetch_ca_blob_ensure(void)
     return false;
 #endif
 }
-#endif /* TILEFINCH_FETCH_CA_BLOB */
 
 const char *fetch_transport_version(void)
 {
@@ -326,13 +292,8 @@ const char *fetch_transport_tls_version(void)
 const char *fetch_transport_http2_version(void)
 {
     curl_version_info_data *info = curl_version_info(CURLVERSION_NOW);
-#if LIBCURL_VERSION_NUM >= 0x072B00 /* 7.43.0 */
     return info == NULL || info->nghttp2_version == NULL
         ? "disabled" : info->nghttp2_version;
-#else
-    (void) info;
-    return "disabled";
-#endif
 }
 
 bool fetch_transport_http2_available(void)
@@ -433,7 +394,6 @@ void fetch_transport_timing_sample(
 {
     if (timing == NULL) return;
     memset(timing, 0, sizeof(*timing));
-#if LIBCURL_VERSION_NUM >= 0x073D00 /* 7.61.0 introduced the _TIME_T infos */
     if (easy == NULL) return;
     curl_off_t name_lookup_us = 0;
     curl_off_t connect_us = 0;
@@ -472,9 +432,6 @@ void fetch_transport_timing_sample(
         timing->encoded_body_bytes = FETCH_TIMING_US(encoded_body_bytes);
     }
 #undef FETCH_TIMING_US
-#else
-    (void) easy;
-#endif
 }
 
 /* Samples the completed hop on `easy`.  Only call this for a hop that
@@ -483,7 +440,6 @@ void fetch_transport_timing_sample(
 void fetch_handshake_sample(CURL *easy, FetchHandshakeSample *sample)
 {
     memset(sample, 0, sizeof(*sample));
-#if LIBCURL_VERSION_NUM >= 0x073D00 /* 7.61.0 introduced the _TIME_T infos */
     if (easy == NULL || !fetch_transport_hop_is_tls(easy)) return;
     curl_off_t connect_us = 0;
     curl_off_t appconnect_us = 0;
@@ -499,9 +455,6 @@ void fetch_handshake_sample(CURL *easy, FetchHandshakeSample *sample)
         sample->measured = true;
         sample->handshake_us = (uint64_t) (appconnect_us - connect_us);
     }
-#else
-    (void) easy;
-#endif
 }
 
 void fetch_tls_counters_add(FetchTlsHandshakeCounters *counters,
@@ -641,10 +594,8 @@ void fetch_result_set_transport_info(CURL *easy, FetchResult *result)
         result->tls_peer_issuer, sizeof(result->tls_peer_issuer),
         result->transport_code != CURLE_OK
             || result->tls_verify_result != 0);
-#if LIBCURL_VERSION_NUM >= 0x073200 /* 7.50.0 */
     (void) curl_easy_getinfo(
         easy, CURLINFO_NUM_CONNECTS, &result->new_connections);
-#endif
     fetch_transport_timing_sample(easy, &result->transport_timing);
     FetchHandshakeSample sample;
     fetch_handshake_sample(easy, &sample);
@@ -870,12 +821,10 @@ bool fetch_configure_tls(CURL *easy)
     }
 #endif
     if (fetch_ca_bundle[0] == '\0') return true;
-    /* A configured CA file does not replace libcurl's compiled-in CA
-       directory (PSPDEV's curl names /etc/ssl/certs, absent on the PSP, which
-       mbedTLS treats as fatal even after our bundle reads), so CAPATH is
-       cleared so roots.pem is the single verified trust source. */
+    /* A configured bundle does not replace a CA directory compiled into
+       libcurl, so CAPATH is cleared and roots.pem is the single verified
+       trust source. */
     if (curl_easy_setopt(easy, CURLOPT_CAPATH, NULL) != CURLE_OK) return false;
-#ifdef TILEFINCH_FETCH_CA_BLOB
     /* Install the bundle as an in-memory blob rather than a path (see the
        fetch_ca_blob_* note): the path-based CAINFO key both realpath()-fails
        on ms0: (barring session export) and embeds the program slot. Failing
@@ -888,9 +837,6 @@ bool fetch_configure_tls(CURL *easy)
         .flags = CURL_BLOB_NOCOPY
     };
     return curl_easy_setopt(easy, CURLOPT_CAINFO_BLOB, &ca_blob) == CURLE_OK;
-#else
-    return curl_easy_setopt(easy, CURLOPT_CAINFO, fetch_ca_bundle) == CURLE_OK;
-#endif
 }
 
 /* The lab's diagnostic mobile-Safari identity, under the same gate as the

@@ -1430,6 +1430,38 @@ int main(int argc, char **argv)
     }
     CHECK(remove(exit_path) == 0);
 
+    /* Invalid validation_input_reference must warn and reject the file,
+       matching every other strict boolean key. */
+    char ref_path[] = "/tmp/tilefinch-boot-input-ref-XXXXXX";
+    int ref_fd = mkstemp(ref_path);
+    CHECK(ref_fd >= 0 && close(ref_fd) == 0);
+    CHECK(write_text(ref_path, "validation_input_reference=2\n") == 0);
+    PspBootConfig ref_cfg;
+    psp_boot_config_defaults(&ref_cfg);
+    WarningCapture ref_warn = {0};
+    CHECK(!psp_boot_config_load(&ref_cfg, ref_path, capture_warning,
+                                &ref_warn));
+    CHECK(ref_warn.calls == 1
+          && strcmp(ref_warn.key, "validation_input_reference") == 0);
+    CHECK(remove(ref_path) == 0);
+
+    /* Path traversal and backslashes must be rejected in path config fields. */
+    PspBootConfig trav;
+    psp_boot_config_defaults(&trav);
+    snprintf(trav.module_cache_dir, sizeof(trav.module_cache_dir),
+             "%s", "../escape");
+    CHECK(!psp_boot_config_validate(&trav, &invalid)
+          && strcmp(invalid, "module_cache_dir") == 0);
+    psp_boot_config_defaults(&trav);
+    snprintf(trav.js_bench_dir, sizeof(trav.js_bench_dir),
+             "%s", "bench\\sub");
+    CHECK(!psp_boot_config_validate(&trav, &invalid)
+          && strcmp(invalid, "js_bench_dir") == 0);
+    psp_boot_config_defaults(&trav);
+    snprintf(trav.trace, sizeof(trav.trace), "%s", "../trace");
+    CHECK(!psp_boot_config_validate(&trav, &invalid)
+          && strcmp(invalid, "trace") == 0);
+
     puts("psp-boot-config-tests: all checks passed");
     return 0;
 }

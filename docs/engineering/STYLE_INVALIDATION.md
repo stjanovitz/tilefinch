@@ -23,28 +23,28 @@ focus marker, author `data-*`, anything else), and one for a record whose
 first write inserted content from a detached tree. The bridge sets them where
 it records the write, from the kind and name it already holds
 (`script_mutation_effects` is the table), and ORs them into the journal's
-`effects`, which also counts a write an overflow left without a record. A
-fact describes the change. It is not a reader's decision, and it says nothing
-about the stylesheet, which can change between the write and the read: what a
-selector names is asked of the sheet the reader holds.
-Readers decide by the facts. A reader that looks for one kind of record
-skips a journal without that bit (`script_mutations_any`): canvas records,
-text records, the child-list and markup records that can bring new style
-tokens or drop what the reuse cache holds, and inserted content, without which
-no record is transient (`navigation_mutation_is_transient`) and no write is
-inside an insertion (the bridge asks that for every new record). A reader that
-asks whether a whole journal is one sort of write tests the journal's bits
-(`script_mutations_only`) where it used to walk the records comparing kinds
-and names: only focus markers, only attribute and inline style writes, only
-writes that keep the committed layout servable, only the tree and style
-writes the hidden-content and unchanged-tree proofs handle. Those callers hold
-a complete journal, for which the bits are exactly the records'; past an
-overflow the bits also count the writes without a record. A reader acting on
-one record tests the record's bit instead of its name.
-`TILEFINCH_TRACE_MUTATION_FACTS` holds the facts against the table in host
-builds, at every consume, wherever a reader walks a journal, and wherever one
-skips it. `tilefinch-mutation-facts-tests` runs the web runtime tests under
-it, so a reader or writer that breaks a fact fails the suite.
+`effects`, which also counts a write an overflow left without a record. A fact
+describes the change. It is not a reader's decision, and it says nothing about
+the stylesheet, which can change between the write and the read: what a
+selector names is asked of the sheet the reader holds. Readers decide by the
+facts. A reader that looks for one kind of record skips a journal without that
+bit (`script_mutations_any`): canvas records, text records, the child-list and
+markup records that can bring new style tokens or drop what the reuse cache
+holds, and inserted content, without which no record is transient
+(`navigation_mutation_is_transient`) and no write is inside an insertion (the
+bridge asks that for every new record). A reader that asks whether a whole
+journal is one sort of write tests the journal's bits
+(`script_mutations_only`) instead of walking the records: only focus markers,
+only attribute and inline style writes, only writes that keep the committed
+layout servable, only the tree and style writes the hidden-content and
+unchanged-tree proofs handle. Those callers hold a complete journal, for which
+the bits are exactly the records'; past an overflow the bits also count the
+writes without a record. A reader acting on one record tests the record's bit
+instead of its name. `TILEFINCH_TRACE_MUTATION_FACTS` holds the facts against
+the table in host builds, at every consume, wherever a reader walks a journal,
+and wherever one skips it. `tilefinch-mutation-facts-tests` runs the web
+runtime tests under it, so a reader or writer that breaks a fact fails the
+suite.
 
 `:hover` and `:active` are marker attributes too, on the element under the
 pointer and all that hold it (`navigation_set_pointer_state` in
@@ -145,8 +145,7 @@ allowance (`loading_build_admitted`):
   counts 15 to 19, a hidden subtree less). It builds only when that is at most
   16,384 units (`LOADING_LAYOUT_WORK_FLOOR`), which is a page of roughly 1,000
   nodes without such rules. A news page with 175 of those rules and 3,000
-  elements is estimated at about 660,000 units and builds nothing; its one
-  build was about 20 s under PPSSPP.
+  elements is estimated at about 660,000 units and builds nothing.
   - The tree is counted, not read from the document's totals, which are the
     parser's and lag a tree a script built before its read. The count stops
     once the nodes alone pass the floor, and is kept until a script changes
@@ -161,7 +160,7 @@ allowance (`loading_build_admitted`):
 Work is counted, not timed, so a replay spends the allowance the same way on
 every run. A build's work is the selector candidates its style resolution
 tested plus its layout work units (nodes and text laid out). On the host both
-cost about 0.1 µs, so the sum follows a build's time.
+cost about the same, so the sum follows a build's time.
 
 - **A later build without the reuse cache starts cold.** It costs about what
   the first build did, so it starts only when the allowance still covers the

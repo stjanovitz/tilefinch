@@ -117,7 +117,7 @@ static void *bidi_grown(Budget *budget, void *items, size_t *capacity,
     size_t grown = *capacity < 16u ? 16u : *capacity;
     while (grown < needed) grown *= 2u;
     if (grown > limit) grown = limit;
-    void *moved = budget_realloc(budget, items, grown * item_size);
+    void *moved = budget_realloc_array(budget, items, grown, item_size);
     if (moved != NULL) *capacity = grown;
     return moved;
 }
@@ -1945,7 +1945,8 @@ bool layout_bidi_resolve_line(LineState *line)
             .logical_byte_offset = (uint16_t) logical_offset,
             .command_index = map->command_index,
             .advance_fixed = (uint16_t) (
-                advance > UINT16_MAX ? UINT16_MAX : advance),
+                advance < 0 ? 0
+                : (advance > UINT16_MAX ? UINT16_MAX : advance)),
             .logical_byte_length = (uint8_t) logical_length,
             .level = units[logical].level
         };

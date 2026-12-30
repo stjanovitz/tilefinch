@@ -340,10 +340,11 @@ static void computed_style_geometry_forget(DomBridge *bridge,
 
 static size_t computed_style_cache_bucket(const lxb_dom_node_t *node)
 {
-    uintptr_t key = (uintptr_t) node >> 3;
-    key ^= key >> 7;
-    key ^= key >> 13;
-    return key & (COMPUTED_STYLE_CACHE_SLOTS - 1u);
+    uint64_t key = (uint64_t) (uintptr_t) node;
+    key = (key ^ (key >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    key = (key ^ (key >> 27)) * UINT64_C(0x94d049bb133111eb);
+    key ^= key >> 31;
+    return (size_t) key & (COMPUTED_STYLE_CACHE_SLOTS - 1u);
 }
 
 static void computed_style_cache_remove(DomBridge *bridge, size_t slot)
@@ -784,7 +785,7 @@ void js_rt_bridge_computed_style_note_mutation(
     bool engine_state = attribute != NULL && attribute_length >= 15u
         && strncasecmp(attribute, "data-tilefinch-", 15u) == 0;
     if ((effects & SCRIPT_MUTATION_EFFECT_AUTHOR_DATA)
-        && style_mutation_reach(bridge->stylesheet, false, effects, node,
+        && style_mutation_reach(bridge->stylesheet, false, false, effects, node,
                                 attribute, attribute_length)
                == STYLE_REACH_MEASUREMENTS) return;
     if (!known) {
@@ -805,12 +806,30 @@ void js_rt_bridge_computed_style_note_mutation(
         return;
     }
     if (invariant_text) return;
+    lxb_dom_node_t *choice_root = kind == SCRIPT_MUTATION_CHILD_LIST
+        ? style_choice_root(node->parent)
+        : (kind == SCRIPT_MUTATION_INNER_HTML
+           || (kind == SCRIPT_MUTATION_TEXT
+               && node->type == LXB_DOM_NODE_TYPE_ELEMENT))
+            ? style_choice_root(node)
+        : kind == SCRIPT_MUTATION_ATTRIBUTE
+            ? style_choice_attribute_root(node, attribute, attribute_length)
+            : NULL;
+    if (choice_root != NULL
+        && bridge_computed_style_cached_within(bridge, choice_root)
+        && !bridge_computed_style_scope(bridge, choice_root)) {
+        cache->dirty_all = true;
+        return;
+    }
     bridge_computed_style_flags(bridge);
     if ((engine_state && (cache->dependencies & STYLE_READ_FOCUS))
         || ((cache->dependencies & STYLE_READ_CONTROLS)
             && !(effects & SCRIPT_MUTATION_EFFECT_AUTHOR_DATA)
-            && style_mutation_reach(bridge->stylesheet, true, effects, node,
-                                    attribute, attribute_length)
+            && style_mutation_reach(
+                   bridge->stylesheet, true,
+                   (bridge->mutation_hints
+                    & BRIDGE_MUTATION_TOUCHES_CONTROLS) != 0,
+                   effects, node, attribute, attribute_length)
                    == STYLE_REACH_CONTROLS)) {
         cache->dirty_all = true;
         return;
@@ -2219,11 +2238,14 @@ JS_RT_GUARDED_NATIVE(, js_transition_discover)(JSContext *context, JSValueConst 
                                int argc, JSValueConst *argv)
 {
     (void) this_value;
+    if (argc < 2)
+        return JS_ThrowTypeError(context, "transition discover requires root and limit");
     DomBridge *bridge = JS_GetContextOpaque(context);
-    lxb_dom_node_t *root = argc > 0 && bridge != NULL
+    lxb_dom_node_t *root = bridge != NULL
         ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
+    if (JS_HasException(context)) return JS_EXCEPTION;
     int32_t limit = 0;
-    if (argc < 2 || JS_ToInt32(context, &limit, argv[1]) < 0)
+    if (JS_ToInt32(context, &limit, argv[1]) < 0)
         return JS_EXCEPTION;
     JSValue found = JS_NewArray(context);
     if (JS_IsException(found)) return found;
@@ -2277,6 +2299,7 @@ JS_RT_GUARDED_NATIVE(, js_transition_snapshot)(JSContext *context,
     DomBridge *bridge = JS_GetContextOpaque(context);
     lxb_dom_node_t *node = argc > 0 && bridge != NULL
         ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
+    if (JS_HasException(context)) return JS_EXCEPTION;
     if (bridge == NULL || bridge->stylesheet == NULL || node == NULL
         || node->type != LXB_DOM_NODE_TYPE_ELEMENT) return JS_NULL;
     bool unseen = bridge_style_unseen(bridge, node);
@@ -2311,11 +2334,8 @@ JS_RT_GUARDED_NATIVE(, js_transition_snapshot)(JSContext *context,
                      i % transition.delay_count])) >= 0;
     }
     uint32_t name_count = 0;
-    if (ok && argc > 1 && JS_IsArray(context, argv[1])) {
-        JSValue length_value = JS_GetPropertyStr(context, argv[1], "length");
-        ok = !JS_IsException(length_value)
-            && JS_ToUint32(context, &name_count, length_value) >= 0;
-        JS_FreeValue(context, length_value);
+    if (ok && argc > 1) {
+        ok = js_rt_array_length(context, argv[1], &name_count) >= 0;
     }
     if (name_count > 32) name_count = 32;
     /* Applies pending drops, so a stamp of this epoch is current. */
@@ -2489,9 +2509,14 @@ JSValue js_attribute_change_may_affect_has(JSContext *context,
     bool tokenized = text[0] != NULL
         && ((length[0] == 5 && strncasecmp(text[0], "class", 5) == 0)
             || (length[0] == 2 && strncasecmp(text[0], "id", 2) == 0));
+    lxb_dom_node_t *target = ok && bridge != NULL && argc >= 2
+        ? js_rt_bridge_node_arg(context, bridge, argv[1]) : NULL;
+    if (ok && JS_HasException(context)) ok = false;
     if (ok && (known || !tokenized)) {
-        sensitive = stylesheet_attribute_change_may_affect_has(
-            bridge == NULL ? NULL : bridge->stylesheet, text[0], length[0],
+        sensitive = stylesheet_element_attribute_change_may_affect_has(
+            bridge == NULL ? NULL : bridge->stylesheet,
+            target,
+            text[0], length[0],
             known ? text[1] : NULL, known ? length[1] : 0,
             /* Absent to a value no selector names: any change. */
             known ? text[2] : "\x01", known ? length[2] : 1);
@@ -2499,8 +2524,7 @@ JSValue js_attribute_change_may_affect_has(JSContext *context,
     for (int i = 0; i < 3; i++) JS_FreeCString(context, text[i]);
     if (!ok) return JS_EXCEPTION;
     if (!sensitive && argc > 1
-        && !bridge_computed_style_tests_siblings(
-               bridge, js_rt_bridge_node_arg(context, bridge, argv[1])))
+        && !bridge_computed_style_tests_siblings(bridge, target))
         return JS_NULL;
     return JS_NewBool(context, sensitive);
 }
@@ -2517,25 +2541,26 @@ JS_RT_GUARDED_NATIVE(, js_style_reach)(JSContext *context, JSValueConst this_val
     DomBridge *bridge = JS_GetContextOpaque(context);
     lxb_dom_node_t *node = argc > 0 && bridge != NULL
         ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
+    if (JS_HasException(context)) return JS_EXCEPTION;
     if (node == NULL) return JS_TRUE;
     lxb_dom_node_t *scopes[16];
     uint32_t scope_count = 0;
-    if (argc > 1 && JS_IsArray(context, argv[1])) {
-        JSValue length_value = JS_GetPropertyStr(context, argv[1], "length");
+    if (argc > 1) {
         uint32_t length = 0;
-        bool ok = !JS_IsException(length_value)
-            && JS_ToUint32(context, &length, length_value) >= 0;
-        JS_FreeValue(context, length_value);
-        if (!ok) return JS_EXCEPTION;
-        if (length > 16) return JS_TRUE;
-        for (uint32_t i = 0; i < length; i++) {
-            JSValue value = JS_GetPropertyUint32(context, argv[1], i);
-            if (JS_IsException(value)) return JS_EXCEPTION;
-            lxb_dom_node_t *scope = js_rt_bridge_node_arg(context, bridge,
-                                                          value);
-            JS_FreeValue(context, value);
-            if (scope == NULL) return JS_TRUE;
-            scopes[scope_count++] = scope;
+        int array_state = js_rt_array_length(context, argv[1], &length);
+        if (array_state < 0) return JS_EXCEPTION;
+        if (array_state > 0) {
+            if (length > 16) return JS_TRUE;
+            for (uint32_t i = 0; i < length; i++) {
+                JSValue value = JS_GetPropertyUint32(context, argv[1], i);
+                if (JS_IsException(value)) return JS_EXCEPTION;
+                lxb_dom_node_t *scope = js_rt_bridge_node_arg(context, bridge,
+                                                              value);
+                JS_FreeValue(context, value);
+                if (JS_HasException(context)) return JS_EXCEPTION;
+                if (scope == NULL) return JS_TRUE;
+                scopes[scope_count++] = scope;
+            }
         }
     }
     unsigned depth = 0;
@@ -3102,6 +3127,9 @@ static TILEFINCH_OUT_OF_LINE const char *computed_style_sparse_modern_initial(
     }
     if (id == CSP_HYPHENS)
         return computed_style_hyphens_none(style) ? "none" : "manual";
+    if (id == CSP_FONT_VARIANT_NUMERIC)
+        return (style->word_break_mode & STYLE_TABULAR_NUMS) ? "tabular-nums"
+            : (style->word_break_mode & STYLE_PROPORTIONAL_NUMS) ? "proportional-nums" : "normal";
     if (id == CSP_FONT_KERNING)
         return computed_style_kerning_none(style) ? "none" : "auto";
     if (id == CSP_TEXT_RENDERING)
@@ -3802,7 +3830,9 @@ static int computed_style_without_container_flush(
     lxb_dom_node_t *at = node;
     for (; at != NULL && at->type == LXB_DOM_NODE_TYPE_ELEMENT; at = at->parent) {
         if (count == sizeof(ancestors) / sizeof(ancestors[0])
-            || at->ns != LXB_NS_HTML || document_node_is_shadow_carrier(at)) return 0;
+            || at->ns != LXB_NS_HTML || document_node_is_shadow_carrier(at)
+            || (at != node && document_shadow_carrier_of_host(at) != NULL))
+            return 0;
         ancestors[count++] = at;
     }
     if (at != lxb_dom_interface_node(bridge->document->html)) return 0;
@@ -4092,6 +4122,8 @@ static bool computed_style_resolve(JSContext *context, DomBridge *bridge,
         if (js_rt_bridge_flush_synchronous_layout(bridge, node)) {
             if (!js_rt_notify_style_flushed(context)) return computed_style_answer(answer, JS_EXCEPTION);
             node = js_rt_bridge_node_arg(context, bridge, argv[0]);
+            if (JS_HasException(context))
+                return computed_style_answer(answer, JS_EXCEPTION);
             if (node == NULL || bridge->stylesheet == NULL)
                 return computed_style_answer(answer, computed_style_string(context, "", empty));
         }
@@ -4101,6 +4133,8 @@ static bool computed_style_resolve(JSContext *context, DomBridge *bridge,
            of a write that follows it in this task. */
         if (!js_rt_notify_style_flushed(context)) return computed_style_answer(answer, JS_EXCEPTION);
         node = js_rt_bridge_node_arg(context, bridge, argv[0]);
+        if (JS_HasException(context))
+            return computed_style_answer(answer, JS_EXCEPTION);
         if (node == NULL || bridge->stylesheet == NULL)
             return computed_style_answer(answer, computed_style_string(context, "", empty));
     }
@@ -4344,6 +4378,8 @@ static bool computed_style_resolve(JSContext *context, DomBridge *bridge,
         if (!js_rt_notify_style_flushed(context))
             return computed_style_answer(answer, JS_EXCEPTION);
         node = js_rt_bridge_node_arg(context, bridge, argv[0]);
+        if (JS_HasException(context))
+            return computed_style_answer(answer, JS_EXCEPTION);
         if (node == NULL || bridge->stylesheet == NULL)
             return computed_style_answer(
                 answer, computed_style_string(context, "", empty));
@@ -5886,6 +5922,11 @@ static bool computed_background_layer(ComputedImageText *out,
     } else if (angle & STYLE_GRADIENT_RADIAL) {
         if (!computed_image_append(out, "%sradial-gradient(", repeat)
             || !computed_gradient_shape(out, gradient)) return false;
+    } else if (angle & STYLE_GRADIENT_CORNER) {
+        unsigned corner = angle & STYLE_GRADIENT_ANGLE_MASK;
+        if (!computed_image_append(out, "%slinear-gradient(to %s %s", repeat,
+                corner < 180 ? "right" : "left",
+                corner < 90 || corner > 270 ? "top" : "bottom")) return false;
     } else if (!computed_image_append(out, "%slinear-gradient(%udeg", repeat,
                                        angle & STYLE_GRADIENT_ANGLE_MASK)) return false;
     for (size_t i = 0; i < gradient->stop_count; i++) {
@@ -6311,7 +6352,7 @@ static bool rendered_text_style(DomBridge *bridge, lxb_dom_node_t *node,
     return bridge_computed_style(bridge, node, style, NULL, NULL, NULL);
 }
 
-JSValue js_dom_rendered_text(JSContext *context, JSValueConst this_value,
+JS_RT_GUARDED_NATIVE(, js_dom_rendered_text)(JSContext *context, JSValueConst this_value,
                              int argc, JSValueConst *argv)
 {
     (void) this_value;
@@ -6320,17 +6361,33 @@ JSValue js_dom_rendered_text(JSContext *context, JSValueConst this_value,
         || !js_rt_bridge_ensure_stylesheet(bridge)) {
         return JS_UNDEFINED;
     }
-    lxb_dom_node_t *root = js_rt_bridge_node_arg(context, bridge, argv[0]);
+    int64_t root_handle = 0;
+    if (JS_ToInt64(context, &root_handle, argv[0]) < 0) return JS_EXCEPTION;
+    int64_t from_handle = 0, to_handle = 0;
+    int32_t from_units = 0, to_units = 0;
+    if (argc >= 5) {
+        if (JS_ToInt64(context, &from_handle, argv[1]) < 0
+            || JS_ToInt32(context, &from_units, argv[2]) < 0
+            || JS_ToInt64(context, &to_handle, argv[3]) < 0
+            || JS_ToInt32(context, &to_units, argv[4]) < 0) {
+            return JS_EXCEPTION;
+        }
+    }
+    size_t root_slot = 0;
+    if (!js_rt_bridge_node_slot_for_handle(bridge, root_handle, &root_slot))
+        return JS_UNDEFINED;
+    lxb_dom_node_t *root = bridge->nodes[root_slot];
     if (root == NULL || root->type != LXB_DOM_NODE_TYPE_ELEMENT
         || !bridge_node_is_connected(root)) return JS_UNDEFINED;
     lxb_dom_node_t *from = NULL, *to = NULL;
-    int32_t from_units = 0, to_units = 0;
     if (argc >= 5) {
-        from = js_rt_bridge_node_arg(context, bridge, argv[1]);
-        to = js_rt_bridge_node_arg(context, bridge, argv[3]);
-        if (from == NULL || to == NULL
-            || JS_ToInt32(context, &from_units, argv[2]) < 0
-            || JS_ToInt32(context, &to_units, argv[4]) < 0) return JS_UNDEFINED;
+        size_t from_slot = 0, to_slot = 0;
+        if (!js_rt_bridge_node_slot_for_handle(bridge, from_handle, &from_slot)
+            || !js_rt_bridge_node_slot_for_handle(bridge, to_handle, &to_slot))
+            return JS_UNDEFINED;
+        from = bridge->nodes[from_slot];
+        to = bridge->nodes[to_slot];
+        if (from == NULL || to == NULL) return JS_UNDEFINED;
     }
     bool begun = from == NULL;
     ComputedStyle style;
@@ -6464,6 +6521,7 @@ JS_RT_GUARDED_NATIVE(, js_computed_style_get)(JSContext *context,
         return JS_NewString(context, "");
     }
     lxb_dom_node_t *node = js_rt_bridge_node_arg(context, bridge, argv[0]);
+    if (JS_HasException(context)) return JS_EXCEPTION;
     if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT
         || !js_rt_bridge_ensure_stylesheet(bridge)) {
         return JS_NewString(context, "");
@@ -6502,6 +6560,7 @@ JS_RT_GUARDED_NATIVE(, js_computed_style_read)(JSContext *context, JSValueConst 
     if (bridge == NULL || argc < 2 || !JS_IsString(argv[1]))
         return JS_UNDEFINED;
     lxb_dom_node_t *node = js_rt_bridge_node_arg(context, bridge, argv[0]);
+    if (JS_HasException(context)) return JS_EXCEPTION;
     if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT
         || !bridge_node_is_connected(node)
         || !js_rt_bridge_ensure_stylesheet(bridge)) return JS_UNDEFINED;
@@ -6550,10 +6609,11 @@ JS_RT_GUARDED_NATIVE(, js_computed_style_values)(JSContext *context,
     DomBridge *bridge = JS_GetContextOpaque(context);
     if (bridge == NULL || argc < 2)
         return JS_UNDEFINED;
-    int is_array = JS_IsArray(context, argv[1]);
-    if (is_array < 0) return JS_EXCEPTION;
-    if (is_array == 0) return JS_UNDEFINED;
+    bool is_array = false;
+    if (!js_rt_is_array(context, argv[1], &is_array)) return JS_EXCEPTION;
+    if (!is_array) return JS_UNDEFINED;
     lxb_dom_node_t *node = js_rt_bridge_node_arg(context, bridge, argv[0]);
+    if (JS_HasException(context)) return JS_EXCEPTION;
     if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT
         || !bridge_node_is_connected(node)
         || !js_rt_bridge_ensure_stylesheet(bridge)) return JS_UNDEFINED;
@@ -6587,6 +6647,11 @@ JS_RT_GUARDED_NATIVE(, js_computed_style_values)(JSContext *context,
         if (JS_IsNull(name)) {
             lxb_dom_node_t *asked = js_rt_bridge_node_arg(context, bridge,
                                                           argv[0]);
+            if (JS_HasException(context)) {
+                JS_FreeValue(context, name);
+                JS_FreeValue(context, values);
+                return JS_EXCEPTION;
+            }
             value = JS_NewBool(context, asked != NULL
                 && js_rt_bridge_node_undisplayed(bridge, asked));
         }
@@ -6594,6 +6659,12 @@ JS_RT_GUARDED_NATIVE(, js_computed_style_values)(JSContext *context,
            is resolved afresh for each name, as separate calls would. */
         lxb_dom_node_t *at = JS_IsString(name)
             ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
+        if (JS_HasException(context)) {
+            JS_FreeValue(context, value);
+            JS_FreeValue(context, name);
+            JS_FreeValue(context, values);
+            return JS_EXCEPTION;
+        }
         char canonical[128];
         size_t used = 0;
         int named = at != NULL && at->type == LXB_DOM_NODE_TYPE_ELEMENT
@@ -6629,12 +6700,19 @@ JS_RT_GUARDED_NATIVE(, js_computed_style_values)(JSContext *context,
                 ? 0 : bridge->stylesheet->build_generation;
             /* The flush can move the handle's node. */
             at = js_rt_bridge_node_arg(context, bridge, argv[0]);
+            if (JS_HasException(context)) {
+                JS_FreeValue(context, value);
+                JS_FreeValue(context, name);
+                JS_FreeValue(context, values);
+                return JS_EXCEPTION;
+            }
         }
         uint64_t generation = bridge->document == NULL
             ? 0 : bridge->document->content_generation;
         if (named < 0) {
             value = JS_EXCEPTION;
         } else if (plain && have_base && at == base.node
+                   && base_sheet != NULL && bridge->stylesheet != NULL
                    && generation == base_generation
                    && !(bridge->relayout_dirty != NULL
                         && *bridge->relayout_dirty
@@ -6678,7 +6756,10 @@ JS_RT_GUARDED_NATIVE(, js_computed_style_values)(JSContext *context,
                 JS_FreeValue(context, value);
                 value = JS_UNDEFINED;
             }
-        } else if (named > 0) {
+        } else if (named > 0 && at != NULL
+                   && at->type == LXB_DOM_NODE_TYPE_ELEMENT
+                   && bridge_node_is_connected(at)
+                   && bridge->stylesheet != NULL) {
             JSValueConst call[2] = { argv[0], name };
             value = computed_style_read_name(context, bridge, at, 2, call);
         }

@@ -52,6 +52,8 @@
 #define budget_malloc(b, s) budget_malloc_category((b), BUDGET_CATEGORY_RENDER, (s))
 #define budget_calloc(b, n, s) budget_calloc_category((b), BUDGET_CATEGORY_RENDER, (n), (s))
 #define budget_realloc(b, p, s) budget_realloc_category((b), BUDGET_CATEGORY_RENDER, (p), (s))
+#define budget_alloc_array(b, n, s) budget_alloc_array_category((b), BUDGET_CATEGORY_RENDER, (n), (s))
+#define budget_realloc_array(b, p, n, s) budget_realloc_array_category((b), BUDGET_CATEGORY_RENDER, (p), (n), (s))
 
 /* A frame-local hint for the allocation-free overflow path. It never
    outlives the immutable composition pass or substitutes partial answers. */
@@ -138,6 +140,7 @@ typedef struct {
 } OverflowGeometry;
 
 struct RenderOverflowCache {
+    uint64_t layout_generation;
     uint32_t *parent_indices;
     int *scroll_values;
     OverflowClipBox *clip_boxes;

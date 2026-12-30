@@ -90,6 +90,9 @@ static inline bool layout_hidden_content_escapes(const lxb_dom_node_t *element)
 #define LAYOUT_IMAGE_FIT_ROTATED UINT8_C(9)
 /* As DRAW_TURNED. */
 #define LAYOUT_IMAGE_FIT_TURNED UINT8_C(10)
+/* Alpha-only copy of a replaced image; low bits retain object-fit,
+   font_weight stores the blur extent. Shares the original image slot. */
+#define LAYOUT_IMAGE_DROP_SHADOW UINT8_C(0x80)
 /* Image commands do not use the text-family bits. One bit identifies an
    empty, fixed-size inline mask's native paint-only publication slot. */
 #define LAYOUT_IMAGE_SLOT_MASK UINT8_C(1)
@@ -295,6 +298,8 @@ static inline void draw_command_set_shadow_offset(DrawCommand *command,
         | ((uint32_t) (uint16_t) (int16_t) y << 16);
 }
 
+#define LAYOUT_TEXT_TABULAR (1 << 30)
+
 static inline int draw_command_text_scale(const DrawCommand *command)
 {
     return command->scale & 0x00ffffff;
@@ -316,12 +321,13 @@ static inline void draw_command_set_text_letter_spacing_fixed(
     if (fixed < 0 && fixed % 64 != 0) whole--;
     command->letter_spacing = (int8_t) whole;
     command->scale = draw_command_text_scale(command)
+        | (command->scale & LAYOUT_TEXT_TABULAR)
         | ((fixed - whole * 64) << 24);
 }
 
 static inline void draw_command_set_text_scale(DrawCommand *command, int scale)
 {
-    command->scale = (command->scale & 0x3f000000) | (scale & 0x00ffffff);
+    command->scale = (command->scale & 0x7f000000) | (scale & 0x00ffffff);
 }
 
 /* Sparse visual-order data exists only for commands in paragraphs that need
@@ -1594,6 +1600,9 @@ typedef struct LayoutDocument {
        incomplete above-the-fold shell without retaining another flag on
        every node (which would be disproportionately expensive on PSP). */
     bool unresolved_external_visuals;
+    /* Monotonic build identity; render caches check this alongside pointer
+       identity so an in-place layout rebuild cannot alias stale indices. */
+    uint64_t build_generation;
     /* Fixed-image paint publication is valid only against this exact DOM
        and cascade. No image-table pointer is retained across its growth. */
     uint64_t image_content_generation;

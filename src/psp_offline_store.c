@@ -16,7 +16,8 @@ static void offline_status(PspOfflineStore *store, const char *text)
 
 static void offline_unavailable(PspOfflineStore *store)
 {
-    offline_status(store, store != NULL && store->library->newer_format
+    offline_status(store,
+        store != NULL && store->library != NULL && store->library->newer_format
         ? "OFFLINE LIBRARY UNAVAILABLE - UPDATE TILEFINCH"
         : "OFFLINE LIBRARY UNAVAILABLE");
 }

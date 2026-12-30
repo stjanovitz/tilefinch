@@ -1777,6 +1777,27 @@ int test_native_form_submission_large_bodies(void)
 /* A submit button's own attributes decide where and how the form goes. */
 int test_form_submitter_overrides(void)
 {
+    static const char validation[] =
+        "<!doctype html><input required form=f name=q>"
+        "<form id=f action='/send'><button id=submit>Send</button>"
+        "<button id=skip formnovalidate>Skip</button></form>"
+        "<form id=n novalidate><input required><button id=go>Go</button></form>";
+    for (unsigned script = 0; script < 2; script++) {
+        BrowserEngine *e = form_test_engine(script != 0, validation, sizeof(validation) - 1);
+        CHECK(e != NULL);
+        BrowserController *c = browser_engine_controller(e);
+        ControllerAction result = {0};
+        lxb_dom_node_t *f = form_test_node(e, "f");
+        CHECK(controller_build_form_action(c, f, form_test_node(e, "submit"), true, &result)
+              && result.type == CONTROLLER_ACTION_NONE && !result.body_length);
+        CHECK(controller_build_form_action(c, f, form_test_node(e, "skip"), true, &result)
+              && result.type == CONTROLLER_ACTION_FORM_SUBMIT);
+        CHECK(controller_build_form_action(c, form_test_node(e, "n"),
+              form_test_node(e, "go"), true, &result) && result.type == CONTROLLER_ACTION_FORM_SUBMIT);
+        CHECK(controller_build_form_action(c, f, NULL, false, &result)
+              && result.type == CONTROLLER_ACTION_FORM_SUBMIT);
+        browser_engine_destroy(e);
+    }
     static const char page[] =
         "<!doctype html><form id=f method=post action='/form'>"
         "<input name=a value=1>"

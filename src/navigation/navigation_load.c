@@ -101,7 +101,7 @@ static NavigationParserCheckpointOutcome navigation_stream_body(
     tilefinch_platform_trace_step("preloads");
     navigation_stream_scan_style_preloads(stream, data, length);
     navigation_stream_launch_preloads(stream);
-    navigation_stream_progress_preloads(stream, false);
+    navigation_stream_progress_preloads(stream, 0);
     bool hard_feed_fault = navigation_test_consume_parser_checkpoint_fault(
         NAVIGATION_TEST_PARSER_FEED_HARD_FAILURE);
     tilefinch_platform_trace_step("parser-feed");
@@ -1749,6 +1749,11 @@ static bool navigation_load_finalize_build(NavigationLoad *load)
                 "candidate session staging exceeded the page budget");
             return false;
         }
+        if (fetch_origin_blocked(load->commit_url)) {
+            navigation_load_set_error(
+                load, NAVIGATION_LOAD_FAILED, "blocked reserved origin");
+            return false;
+        }
         /* Borrow the live configuration, but never copy a page or make a
            second owner of the cache even transiently. */
         candidate->live = session->live;
@@ -1860,6 +1865,9 @@ static void navigation_page_relocate_runtime_storage(
     NavigationSession *session)
 {
     if (session == NULL) return;
+    if (session->page.external_font_loader.script_faces != NULL)
+        session->page.external_font_loader.script_faces = session;
+    navigation_bind_page_images_moved(session);
     if (session->page.runtime != NULL) {
         script_runtime_set_author_fonts(session->page.runtime,
                                         navigation_author_fonts, session);
@@ -1893,6 +1901,7 @@ static void navigation_page_relocate_runtime_storage(
     }
     for (size_t i = 0; i < session->page.frame_count; i++) {
         NavigationFrame *frame = session->page.frames[i];
+        navigation_bind_frame_images_moved(frame);
         script_runtime_set_author_fonts(frame->runtime,
                                         navigation_author_fonts, session);
         script_runtime_set_images(frame->runtime, &frame->images);

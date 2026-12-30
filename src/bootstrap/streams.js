@@ -2,27 +2,30 @@
   /* Loaded after the page may have replaced these globals: build
      errors, promises and platform objects with the constructors
      hardening.js captured. */
-  const { defineProperty, getOwnPropertyDescriptor, ownKeys, push,
-    TypeError, RangeError, Promise, WeakSet, ArrayBuffer, Uint8Array,
+  const { defineProperty, getOwnPropertyDescriptor, ownKeys, push, shift,
+    unshift, splice, u8Set, u8Subarray, u8Slice, mathMin, mathTrunc,
+    mathFloor, isInteger, promiseThen, primordials,
+    TypeError, RangeError, Promise, ArrayBuffer, Uint8Array,
     TextEncoder, TextDecoder, AbortSignal, AbortController, abortController,
     controllerSignal } = globalThis.__tilefinchEventInterfaces;
-  let readableState;
+  const { SafeWeakSet } = primordials;
+  let readableState, isReadableStream, invalidateRequest;
   const validateCallbacks = (target, names) => {
-    for (const name of names) {
-      const value = target[name];
+    for (let i = 0; i < names.length; i++) {
+      const value = target[names[i]];
       if (value !== undefined && typeof value !== "function")
         throw new TypeError("Stream callback must be a function");
     }
   };
-  const streamQueueLimit = 64,
+  const streamQueueLimit = 64 * __tilefinchResourceScale,
     streamByteLimit = 256 * 1024,
     compressionByteLimit = 1024 * 1024,
     compressionNative = globalThis.__tilefinchCompressionRun,
     heapSnapshot = globalThis.__tilefinchHeapMemorySnapshot,
-    largeStreamEndpoints = new WeakSet(),
+    largeStreamEndpoints = new SafeWeakSet(),
     handledRejection = (reason) => {
       const promise = Promise.reject(reason);
-      promise.catch(() => {});
+      promiseThen(promise, undefined, () => {});
       return promise;
     },
     initializeStreamOwner = (owner, status, error) => {
@@ -34,7 +37,7 @@
           owner._closeResolve = resolve;
           owner._closeReject = reject;
         });
-        owner.closed.catch(() => {});
+        promiseThen(owner.closed, undefined, () => {});
       }
     },
     finishStreamOwner = (owner, error, failed = false) => {
@@ -61,18 +64,38 @@
        that the realm would still keep a mark's worth of heap free. */
     queueFits = (queued, bytes, mark) => {
       const next = queued + bytes;
-      if (next <= mark || Math.floor(next / mark) === Math.floor(queued / mark))
+      if (next <= mark || mathFloor(next / mark) === mathFloor(queued / mark))
         return true;
       const values = heapSnapshot?.();
       return values ? values[0] - values[1] - bytes >= mark
         : next <= mark * 16;
     },
-    closeReadableStream = (stream) => {
+    closeReadableStream = (stream, cancel = false) => {
       const state = readableState(stream);
       if (state.status !== "readable") return;
+      if (state.bytes && !cancel) {
+        const pending = state.reads[0];
+        if (pending?.request) {
+          // Revoke the producer's view even when returning an empty EOF view.
+          try { pending.buffer = transferBuffer(pending.buffer); }
+          catch (error) { failReadableStream(stream, error); throw error; }
+        }
+        if (pending?.filled) {
+          if (pending.filled % pending.stride) {
+            const error = new TypeError("Partial byte stream element");
+            failReadableStream(stream, error);
+            throw error;
+          }
+          finishBytes(state, true);
+        }
+      }
       state.status = "closed";
-      while (state.reads.length)
-        state.reads.shift().resolve({ done: true, value: undefined });
+      while (state.reads.length) {
+        const read = shift(state.reads);
+        if (read.request) invalidateRequest(read, !cancel);
+        read.resolve({ done: true, value: cancel || !read.buffer || read.auto
+          ? undefined : new read.ctor(read.buffer, read.offset, 0) });
+      }
       finishStreamOwner(state.reader);
     },
     failReadableStream = (stream, reason) => {
@@ -83,7 +106,11 @@
       state.queue.length = 0;
       state.queueBytes = 0;
       state.queueSize = 0;
-      while (state.reads.length) state.reads.shift().reject(reason);
+      while (state.reads.length) {
+        const read = shift(state.reads);
+        if (read.request) invalidateRequest(read);
+        read.reject(reason);
+      }
       finishStreamOwner(state.reader, reason, true);
     },
     requestReadableStreamPull = (stream) => {
@@ -100,7 +127,8 @@
       }
       state.pulling = true;
       try {
-        Promise.resolve(state.source.pull(state.controller)).then(
+        promiseThen(
+          Promise.resolve(state.source.pull(state.controller)),
           () => {
             state.pulling = false;
             if (state.pullAgain) {
@@ -129,7 +157,7 @@
         return Promise.resolve({ done: true, value: undefined });
       if (state.status === "errored") return Promise.reject(state.error);
       if (state.queue.length) {
-        const entry = state.queue.shift();
+        const entry = shift(state.queue);
         state.queueBytes -= entry.bytes;
         state.queueSize = state.queue.length ? state.queueSize - entry.size : 0;
         if (state.closeRequested && !state.queue.length)
@@ -139,8 +167,16 @@
       }
       if (state.reads.length >= streamQueueLimit)
         return Promise.reject(new RangeError("pending read limit exceeded"));
+      if (state.autoAllocate && __tilefinchResourceScale > 1
+          && !__tilefinchMayGrow(0, state.autoAllocate + streamByteLimit))
+        // A burst of outstanding reads can otherwise multiply the chunk
+        // allowance by the read count. Keep room against obtainable heap
+        // (including the page Budget, collecting once before refusing).
+        return Promise.reject(new RangeError("automatic read exceeds available memory"));
+      if (state.autoAllocate)
+        return readBytes(stream, new Uint8Array(state.autoAllocate), 1, true);
       const promise = new Promise((resolve, reject) => {
-        state.reads.push({ resolve, reject });
+        push(state.reads, { __proto__:null, resolve, reject });
       });
       requestReadableStreamPull(stream);
       return promise;
@@ -153,7 +189,7 @@
       state.queue.length = 0;
       state.queueBytes = 0;
       state.queueSize = 0;
-      closeReadableStream(stream);
+      closeReadableStream(stream, true);
       try {
         return Promise.resolve(
           typeof state.source.cancel === "function"
@@ -164,53 +200,303 @@
         return Promise.reject(error);
       }
     };
-  class ReadableStreamDefaultReader {
-    constructor(stream) {
-      if (!(stream instanceof ReadableStream))
-        throw new TypeError("invalid readable stream");
-      if (stream.locked) throw new TypeError("stream is locked");
-      const state = readableState(stream);
-      initializeStreamOwner(this, state.status, state.error);
-      this._stream = stream;
-      state.reader = this;
-      state.locked = true;
+  const attachReader = (reader, stream, byob) => {
+    if (!isReadableStream(stream))
+      throw new TypeError("invalid readable stream");
+    const state = readableState(stream);
+    if (byob && !state.bytes) throw new TypeError("Not a byte stream");
+    if (state.locked) throw new TypeError("stream is locked");
+    initializeStreamOwner(reader, state.status, state.error);
+    state.reader = reader;
+    state.locked = true;
+    return stream;
+  };
+  const releaseReaderLock = (reader, stream) => {
+    if (!stream) return;
+    const state = readableState(stream);
+    const error = new TypeError("reader lock released");
+    const partial = state.reads[0];
+    if (state.bytes && partial?.filled) {
+      // The next reader must still see the bytes supplied before release;
+      // if the producer already detached the buffer, still release the lock.
+      try {
+        const size = partial.filled;
+        const value = u8Slice(new Uint8Array(partial.buffer, partial.offset, size));
+        unshift(state.queue, {value, size, bytes:size});
+        state.queueSize = state.queueBytes += size;
+      } catch (_) {}
     }
-    read() {
-      if (!this._stream)
-        return Promise.reject(new TypeError("reader has no stream"));
-      return readReadableStream(this._stream);
+    releaseStreamOwner(reader, error);
+    if (state.reads.length) {
+      const pending = splice(state.reads, 0);
+      for (let i = 0; i < pending.length; i++) {
+        const read = pending[i];
+        if (read.request) invalidateRequest(read);
+        read.reject(error);
+      }
+    }
+    state.reader = null;
+    state.locked = false;
+  };
+  class ReadableStreamDefaultReader {
+    #stream;
+    constructor(stream) {
+      this.#stream = attachReader(this, stream, false);
     }
     cancel(reason) {
-      if (!this._stream)
-        return Promise.reject(new TypeError("reader has no stream"));
-      return cancelReadableStream(this._stream, reason);
+      const stream = this.#stream;
+      if (!stream) return Promise.reject(new TypeError("reader has no stream"));
+      return cancelReadableStream(stream, reason);
     }
     releaseLock() {
-      if (!this._stream) return;
-      const state = readableState(this._stream);
-      const error = new TypeError("reader lock released");
-      releaseStreamOwner(this, error);
-      if (state.reads.length) {
-        for (const read of state.reads.splice(0)) read.reject(error);
-      }
-      state.reader = null;
-      state.locked = false;
-      this._stream = null;
+      const stream = this.#stream;
+      if (!stream) return;
+      this.#stream = null;
+      releaseReaderLock(this, stream);
+    }
+    read() {
+      const stream = this.#stream;
+      if (!stream) return Promise.reject(new TypeError("reader has no stream"));
+      return readReadableStream(stream);
     }
   }
+  const { transferBuffer, viewInfo, arrayBufferByteLength } =
+    globalThis.__tilefinchWorkerCloneIntrinsics;
+  // Keep partial reads on the stream's existing bounded FIFO. A request
+  // lends the producer only the unfilled suffix of the transferred view.
+  const finishBytes = (state, eof = false) => {
+    const read = state.reads[0];
+    const value = new read.ctor(read.buffer, read.offset, read.filled / read.stride);
+    if (read.request) invalidateRequest(read, eof);
+    shift(state.reads);
+    read.resolve({done:false, value});
+  };
+  const drainBytes = stream => {
+    const state = readableState(stream);
+    while (state.queue.length && state.reads.length) {
+      const read = state.reads[0], chunk = state.queue[0];
+      if (!read.buffer) {
+        shift(state.reads).resolve({done:false, value:chunk.value});
+        shift(state.queue);
+        state.queueBytes -= chunk.bytes;
+        continue;
+      }
+      if (read.request) {
+        read.buffer = transferBuffer(read.buffer);
+        invalidateRequest(read);
+      }
+      let n = mathMin(chunk.bytes, read.size - read.filled);
+      if (read.filled + n >= read.minimum)
+        n -= (read.filled + n) % read.stride;
+      u8Set(new Uint8Array(read.buffer, read.offset + read.filled, n),
+        u8Subarray(chunk.value, 0, n));
+      read.filled += n;
+      state.queueBytes -= n;
+      chunk.bytes -= n;
+      chunk.size = chunk.bytes;
+      if (!chunk.bytes) shift(state.queue);
+      else chunk.value = u8Subarray(chunk.value, n);
+      if (read.filled >= read.minimum) finishBytes(state);
+    }
+    state.queueSize = state.queueBytes;
+    if (state.closeRequested && !state.queue.length) closeReadableStream(stream);
+    else requestReadableStreamPull(stream);
+  };
+  const readBytes = async (stream, view, min, auto = false) => {
+    if (!isReadableStream(stream)) throw new TypeError("reader has no stream");
+    const state = readableState(stream);
+    if (!state.bytes) throw new TypeError("Not a byte stream");
+    const info = viewInfo(view), backing = info[0], offset = info[1],
+      size = info[2], ctor = info[3];
+    const stride = ctor.BYTES_PER_ELEMENT || 1;
+    if (!size || !min) throw new TypeError("Empty byte stream read");
+    if (min > size / stride || min < 0 || !isInteger(min))
+      throw new RangeError("Invalid minimum read");
+    state.disturbed = true;
+    if (state.status === "errored") throw state.error;
+    if (state.reads.length >= streamQueueLimit)
+      throw new RangeError("pending read limit exceeded");
+    const buffer = auto ? backing : transferBuffer(backing);
+    if (state.status === "closed")
+      return {done:true, value:new ctor(buffer, offset, 0)};
+    return new Promise((resolve, reject) => {
+      push(state.reads, {__proto__:null, buffer, offset, size, stride, ctor, minimum:min * stride,
+        capacity:arrayBufferByteLength(buffer), auto, filled:0, request:null, resolve, reject});
+      try { drainBytes(stream); } catch (error) { failReadableStream(stream, error); }
+    });
+  };
+  const byobToken = {};
+  class ReadableStreamBYOBRequest {
+    #stream;
+    #read;
+    #view;
+    #eof = false;
+    static {
+      invalidateRequest = (read, eof = false) => {
+        const request = read.request;
+        request.#eof = eof;
+        request.#stream = request.#read = request.#view = read.request = null;
+      };
+    }
+    constructor(token, stream, read) {
+      if (token !== byobToken) throw new TypeError("Illegal constructor");
+      this.#stream = stream;
+      this.#read = read;
+      this.#view = new Uint8Array(read.buffer, read.offset + read.filled, read.size - read.filled);
+    }
+    get view() { return this.#view; }
+    respondWithNewView(view) {
+      const info = viewInfo(view), buffer = info[0], offset = info[1], size = info[2];
+      if (size === 0 && this.#eof) { this.#eof = false; return; }
+      if (!this.#view) throw new TypeError("Inactive request");
+      const read = this.#read;
+      if (offset !== read.offset + read.filled ||
+          arrayBufferByteLength(buffer) !== read.capacity)
+        throw new RangeError("Mismatched view");
+      this.#respond(size, buffer);
+    }
+    respond(n) {
+      n = mathTrunc(+n);
+      // The EOF read is already settled by close(). Permit the producer's
+      // final zero acknowledgement without retaining the stream or buffer.
+      if (n === 0 && this.#eof) { this.#eof = false; return; }
+      this.#respond(n, this.#read?.buffer);
+    }
+    #respond(n, buffer) {
+      const read = this.#read, stream = this.#stream;
+      if (!this.#view || !n) throw new TypeError("Inactive or empty response");
+      if (n < 0 || n > read.size - read.filled) throw new RangeError("Invalid response size");
+      const replacing = buffer !== read.buffer;
+      let transferred;
+      if (replacing) {
+        // Detach the original lent buffer if the producer has not already
+        // transferred it, and preserve any previously filled prefix bytes.
+        let prior = null;
+        if (arrayBufferByteLength(read.buffer)) prior = transferBuffer(read.buffer);
+        transferred = transferBuffer(buffer);
+        if (read.filled && prior) {
+          u8Set(new Uint8Array(transferred, read.offset, read.filled),
+            new Uint8Array(prior, read.offset, read.filled));
+        }
+      } else {
+        transferred = transferBuffer(buffer);
+      }
+      read.buffer = transferred;
+      invalidateRequest(read);
+      read.filled += n;
+      const state = readableState(stream);
+      if (read.filled >= read.minimum) {
+        const extra = read.filled % read.stride;
+        if (extra) {
+          read.filled -= extra;
+          const value = u8Slice(new Uint8Array(read.buffer, read.offset + read.filled, extra));
+          push(state.queue, {value, bytes:extra, size:extra});
+          state.queueBytes += extra;
+        }
+        finishBytes(state);
+      }
+      try { drainBytes(stream); }
+      catch (error) { failReadableStream(stream, error); throw error; }
+    }
+  }
+  class ReadableStreamBYOBReader {
+    #stream;
+    constructor(stream) {
+      this.#stream = attachReader(this, stream, true);
+    }
+    cancel(reason) {
+      const stream = this.#stream;
+      if (!stream) return Promise.reject(new TypeError("reader has no stream"));
+      return cancelReadableStream(stream, reason);
+    }
+    releaseLock() {
+      const stream = this.#stream;
+      if (!stream) return;
+      this.#stream = null;
+      releaseReaderLock(this, stream);
+    }
+    async read(view, options = {}) {
+      const stream = this.#stream;
+      if (!stream) throw new TypeError("reader has no stream");
+      const min = options?.min;
+      return readBytes(stream, view, min === undefined ? 1 : mathTrunc(+min));
+    }
+  }
+  const byteQueueDelta = (state, length) => {
+    let remaining = length;
+    for (let i = 0; i < state.reads.length && remaining > 0; i++) {
+      const read = state.reads[i];
+      if (!read.buffer) return 0;
+      const room = read.size - read.filled;
+      remaining = room >= remaining ? 0 : remaining - room;
+    }
+    return remaining;
+  };
+  class ReadableByteStreamController {
+    #stream;
+    constructor(token, stream) {
+      if (token !== byobToken) throw new TypeError("Illegal constructor");
+      this.#stream = stream;
+    }
+    get byobRequest() {
+      const read = readableState(this.#stream).reads[0];
+      if (!read?.buffer) return null;
+      return read.request ??= new ReadableStreamBYOBRequest(byobToken, this.#stream, read);
+    }
+    get desiredSize() { return desiredSize(readableState(this.#stream)); }
+    close() { closeController(this.#stream); }
+    error(reason) { failReadableStream(this.#stream, reason); }
+    enqueue(value) {
+      const state = readableState(this.#stream);
+      if (state.status !== "readable" || state.closeRequested)
+        throw new TypeError("stream is not readable");
+      const info = viewInfo(value), backing = info[0], offset = info[1], length = info[2];
+      if (!length) throw new TypeError("Empty byte chunk");
+      const queuedDelta = byteQueueDelta(state, length);
+      if (queuedDelta > 0 && !queueFits(state.queueBytes, queuedDelta, streamByteLimit)) {
+        const error = new RangeError("stream queue exceeds available memory");
+        failReadableStream(this.#stream, error);
+        throw error;
+      }
+      const chunk = new Uint8Array(transferBuffer(backing), offset, length);
+      push(state.queue, {value:chunk, bytes:length, size:length});
+      state.queueBytes += length;
+      try { drainBytes(this.#stream); }
+      catch (error) { failReadableStream(this.#stream, error); throw error; }
+    }
+  }
+  const desiredSize = state => state.status === "errored" ? null
+    : state.status === "closed" ? 0 : state.highWaterMark - state.queueSize;
+  const closeController = stream => {
+    const state = readableState(stream);
+    if (state.status !== "readable" || state.closeRequested)
+      throw new TypeError("stream cannot close");
+    state.closeRequested = true;
+    if (!state.queue.length) closeReadableStream(stream);
+  };
   class ReadableStream {
     #state;
     static {
       readableState = (stream) => stream.#state;
+      isReadableStream = (value) =>
+        typeof value === "object" && value !== null && #state in value;
     }
     constructor(source = {}, strategy = {}) {
       /* The queuing strategy: by default one chunk, as in the Streams
          Standard. desiredSize is the mark less the queued size; memory is
          accounted separately in queueBytes (queueFits). */
       validateCallbacks(source ?? {}, ["start", "pull", "cancel"]);
-      const mark = strategy?.highWaterMark === undefined ? 1
+      const type = source?.type;
+      if (type !== undefined && type !== "bytes") throw new TypeError("Invalid stream type");
+      const bytes = type === "bytes";
+      const mark = strategy?.highWaterMark === undefined ? (bytes ? 0 : 1)
           : Number(strategy.highWaterMark),
         size = strategy?.size;
+      if (bytes && size !== undefined) throw new RangeError("Byte streams use byte lengths");
+      const alloc = bytes ? source.autoAllocateChunkSize : undefined;
+      const autoAllocate = alloc === undefined ? 0 : mathTrunc(+alloc);
+      if (alloc !== undefined && !(autoAllocate > 0 && autoAllocate <= streamByteLimit * __tilefinchResourceScale))
+        throw new TypeError("Invalid automatic chunk size");
       if (Number.isNaN(mark) || mark < 0)
         throw new RangeError("invalid highWaterMark");
       if (size !== undefined && typeof size !== "function")
@@ -223,6 +509,7 @@
           disturbed: false,
           error: null,
           highWaterMark: mark,
+          bytes, autoAllocate,
           locked: false,
           pullAgain: false,
           pulling: false,
@@ -235,18 +522,14 @@
           status: "readable",
         };
       this.#state = state;
-      state.controller = {
-        get desiredSize() {
-          return state.status === "errored" ? null
-            : state.status === "closed" ? 0
-            : state.highWaterMark - state.queueSize;
-        },
+      state.controller = bytes ? new ReadableByteStreamController(byobToken, stream) : {
+        get desiredSize() { return desiredSize(state); },
         enqueue(value) {
           if (state.status !== "readable" || state.closeRequested)
             throw new TypeError("stream is not readable");
           const bytes = chunkBytes(value);
           if (state.reads.length) {
-            const read = state.reads.shift();
+            const read = shift(state.reads);
             read.resolve({ done: false, value });
             requestReadableStreamPull(stream);
             return;
@@ -269,24 +552,20 @@
             failReadableStream(stream, error);
             throw error;
           }
-          state.queue.push({ value, bytes, size: chunkSize });
+          push(state.queue, { value, bytes, size: chunkSize });
           state.queueBytes += bytes;
           state.queueSize += chunkSize;
           requestReadableStreamPull(stream);
         },
-        close() {
-          if (state.status !== "readable" || state.closeRequested)
-            throw new TypeError("stream cannot close");
-          state.closeRequested = true;
-          if (!state.queue.length) closeReadableStream(stream);
-        },
+        close() { closeController(stream); },
         error(reason) {
           failReadableStream(stream, reason);
         },
       };
       const started = typeof state.source.start === "function"
         ? state.source.start(state.controller) : undefined;
-      Promise.resolve(started).then(
+      promiseThen(
+        Promise.resolve(started),
         () => {
           state.started = true;
           requestReadableStreamPull(this);
@@ -301,7 +580,7 @@
       const readable = transform?.readable, writable = transform?.writable;
       readableState(readable);
       const config = validatePipe(this, writable, options);
-      pipeStream(this, writable, config).catch(() => {});
+      promiseThen(pipeStream(this, writable, config), undefined, () => {});
       return readable;
     }
     async pipeTo(destination, options = undefined) {
@@ -311,8 +590,9 @@
       return pipeStream(this, destination, validatePipe(this, destination, options));
     }
     getReader(options = {}) {
-      if (options && options.mode !== undefined)
-        throw new RangeError("BYOB readers are not supported");
+      const mode = options?.mode;
+      if (mode === "byob") return new ReadableStreamBYOBReader(this);
+      if (mode !== undefined) throw new TypeError("Invalid reader mode");
       return new ReadableStreamDefaultReader(this);
     }
     cancel(reason) {
@@ -322,7 +602,8 @@
     }
     tee(cloneByteChunks = false) {
       if (this.locked) throw new TypeError("stream is locked");
-      const reader = this.getReader();
+      const type = readableState(this).bytes ? "bytes" : undefined;
+      let reader = new ReadableStreamDefaultReader(this), byob = false;
       let left,
         right,
         leftCanceled = false,
@@ -359,7 +640,8 @@
         },
         cancelSource = () => {
           const pending = cancellation();
-          Promise.resolve(reader.cancel([leftReason, rightReason])).then(
+          promiseThen(
+            Promise.resolve(reader.cancel([leftReason, rightReason])),
             (value) => {
               release();
               settleCancellation(value);
@@ -378,27 +660,57 @@
           release();
           settleCancellation(undefined);
         },
-        pump = () => {
+        watch = owner => promiseThen(owner.closed, undefined, reason => {
+          // Switching reader modes releases the old lock, not the source.
+          if (owner === reader) fail(reason);
+        }),
+        pump = controller => {
           if (finished || (leftCanceled && rightCanceled))
             return Promise.resolve();
           if (reading) return reading;
-          const operation = reader.read().then(
+          // Preserve queued chunks. For a live pull, give byte producers a
+          // request when the branch is using BYOB. Don't lend the branch's
+          // own buffer: the branch can be cancelled while the pull is pending.
+          const request = type && !readableState(this).queue.length && controller.byobRequest;
+          if (!!request !== byob) {
+            reader.releaseLock();
+            byob = !!request;
+            reader = byob ? new ReadableStreamBYOBReader(this)
+              : new ReadableStreamDefaultReader(this);
+            watch(reader);
+          }
+          const viewSize = request ? viewInfo(request.view)[2] : 0;
+          const operation = promiseThen(
+            request
+              ? reader.read(new Uint8Array(mathMin(viewSize, streamByteLimit)))
+              : reader.read(),
             (result) => {
-              if (finished) return;
+              // Cancelling the source completes a pending read immediately.
+              // Only the underlying cancel promise can settle both branches.
+              if (finished || (leftCanceled && rightCanceled)) return;
               if (result.done) {
-                if (!leftCanceled) left.close();
-                if (!rightCanceled) right.close();
+                if (!leftCanceled) {
+                  try { left.close(); } catch (_) {}
+                }
+                if (!rightCanceled) {
+                  try { right.close(); } catch (_) {}
+                }
                 release();
                 settleCancellation(undefined);
               } else {
-                if (!leftCanceled) left.enqueue(result.value);
-                if (!rightCanceled) right.enqueue(
-                  cloneByteChunks && result.value instanceof Uint8Array
-                    ? result.value.slice() : result.value);
+                const second = !rightCanceled && !leftCanceled && (type || cloneByteChunks)
+                  && result.value instanceof Uint8Array ? u8Slice(result.value) : result.value;
+                if (!leftCanceled) {
+                  try { left.enqueue(result.value); } catch (_) {}
+                }
+                if (!rightCanceled) {
+                  try { right.enqueue(second); } catch (_) {}
+                }
               }
             },
           );
-          reading = operation.then(
+          reading = promiseThen(
+            operation,
             (value) => {
               reading = null;
               return value;
@@ -413,6 +725,7 @@
         };
       const branches = [
         new ReadableStream({
+          type,
           start(controller) {
             left = controller;
           },
@@ -424,6 +737,7 @@
           },
         }),
         new ReadableStream({
+          type,
           start(controller) {
             right = controller;
           },
@@ -437,7 +751,7 @@
       ];
       /* Neither branch may be pulling when the source errors. Forward that
          error immediately, clearing queued chunks in both branches. */
-      reader.closed.catch(fail);
+      watch(reader);
       return branches;
     }
     values(options = {}) {
@@ -448,7 +762,7 @@
         if (pending >= streamQueueLimit)
           return Promise.reject(new RangeError("pending iterator limit exceeded"));
         pending++;
-        const operation = chain.then(async () => {
+        const operation = promiseThen(chain, async () => {
           if (finished) return { done: true, value: returning ? value : undefined };
           if (returning) {
             finished = true;
@@ -476,7 +790,7 @@
             throw error;
           }
         });
-        chain = operation.then(() => { pending--; }, () => { pending--; });
+        chain = promiseThen(operation, () => { pending--; }, () => { pending--; });
         return operation;
       };
       return {
@@ -532,9 +846,9 @@
     };
     /* One subscription per endpoint, not a growing Promise.race chain
        attached to the same pending terminal promise for every chunk. */
-    writer.closed.then(
+    promiseThen(writer.closed,
       () => stop(new TypeError("destination closed before source")), stop);
-    reader.closed.catch(stop);
+    promiseThen(reader.closed, undefined, stop);
     if (signal) {
       abortListener = () => stop(signal.reason);
       globalThis.__tilefinchAddAbortAlgorithm(signal, abortListener);
@@ -560,14 +874,14 @@
         if (failure) throw failure.error;
         const { done, value } = await new Promise((resolve, reject) => {
           rejectRead = reject;
-          reader.read().then(resolve, reject);
+          promiseThen(reader.read(), resolve, reject);
         });
         rejectRead = null;
         if (failure) throw failure.error;
         if (done) break;
         await new Promise((resolve, reject) => {
           rejectRead = reject;
-          writer.write(value).then(resolve, reject);
+          promiseThen(writer.write(value), resolve, reject);
         });
         rejectRead = null;
         if (failure) throw failure.error;
@@ -576,12 +890,32 @@
       if (!preventClose) await writer.close();
     } catch (error) {
       finishing = true;
-      /* A failed abort must not skip the other endpoint's cancellation. */
-      const actions = [];
-      if (!preventAbort) actions.push(writer.abort(error));
-      if (!preventCancel) actions.push(reader.cancel(error));
-      await Promise.all(actions);
-      throw error;
+      /* A failed abort must not skip the other endpoint's cancellation, and
+         only live endpoints are aborted/cancelled; if a cleanup action
+         rejects, surface that rejection (Streams Standard shutdownWithAction). */
+      const actions = [], act = (action) => {
+        /* They are awaited in turn: one failing early is not unhandled. */
+        const done = promiseThen(Promise.resolve(), action);
+        promiseThen(done, undefined, () => {});
+        push(actions, done);
+      };
+      if (!preventAbort &&
+          destination._state !== "closed" &&
+          destination._state !== "errored")
+        act(() => writer.abort(error));
+      if (!preventCancel && readableState(source).status === "readable")
+        act(() => reader.cancel(error));
+      let cleanupError, hasCleanupError = false;
+      for (let i = 0; i < actions.length; i++) {
+        try { await actions[i]; }
+        catch (thrown) {
+          if (!hasCleanupError) {
+            cleanupError = thrown;
+            hasCleanupError = true;
+          }
+        }
+      }
+      throw hasCleanupError ? cleanupError : error;
     } finally {
       rejectRead = null;
       if (abortListener)
@@ -597,7 +931,7 @@
         writer._resolveReady = resolve;
         writer._rejectReady = reject;
       });
-      writer.ready.catch(() => {});
+      promiseThen(writer.ready, undefined, () => {});
     } else if (!pressure && writer._resolveReady) {
       writer._resolveReady();
       writer._resolveReady = writer._rejectReady = null;
@@ -712,7 +1046,8 @@
       this._writer = null;
       this._controller = new WritableStreamDefaultController(writableControllerToken, this);
       if (typeof this._sink.start === "function")
-        this._chain = Promise.resolve(this._sink.start(this._controller)).then(
+        this._chain = promiseThen(
+          Promise.resolve(this._sink.start(this._controller)),
           undefined, (reason) => this._fail(reason),
         );
     }
@@ -764,14 +1099,15 @@
         this._queueSize = --this._queuedWrites
           ? Math.max(0, this._queueSize - size) : 0;
       };
-      const operation = this._chain.then(() => {
+      const operation = promiseThen(this._chain, () => {
         if (this._state === "errored" || this._state === "erroring")
           throw this._storedError;
         return typeof this._sink.write === "function"
           ? this._sink.write(value, this._controller)
           : undefined;
       });
-      this._chain = operation.then(
+      this._chain = promiseThen(
+        operation,
         () => {
           retire();
           if (this._state === "writable")
@@ -791,7 +1127,7 @@
         return Promise.reject(new TypeError("stream is not writable"));
       this._state = "closing";
       updateWriterReady(this._writer, false);
-      const operation = this._chain.then(() => {
+      const operation = promiseThen(this._chain, () => {
         if (this._state === "errored" || this._state === "erroring")
           throw this._storedError;
         this._closeStarted = true;
@@ -799,7 +1135,8 @@
           ? this._sink.close()
           : undefined;
       });
-      this._chain = operation.then(
+      this._chain = promiseThen(
+        operation,
         () => {
           this._state = "closed";
           this._storedError = undefined;
@@ -823,19 +1160,23 @@
       /* The chain owns accepted operations until they retire. Queued work
          checks erroring before entering the sink; an in-flight close wins
          over abort, but an in-flight write must finish before sink cleanup. */
-      this._abortPromise = this._chain.then(() => {
-        if (this._state === "closed") return;
-        if (this._closeStarted) throw this._closeFailure;
-        this._state = "errored";
-        return typeof this._sink.abort === "function"
-          ? this._sink.abort(reason) : undefined;
-      }).then(() => {
-        if (this._state !== "closed")
+      this._abortPromise = promiseThen(
+        promiseThen(this._chain, () => {
+          if (this._state === "closed") return;
+          if (this._closeStarted) throw this._closeFailure;
+          this._state = "errored";
+          return typeof this._sink.abort === "function"
+            ? this._sink.abort(reason) : undefined;
+        }),
+        () => {
+          if (this._state !== "closed")
+            finishStreamOwner(this._writer, this._storedError, true);
+        },
+        (error) => {
           finishStreamOwner(this._writer, this._storedError, true);
-      }, (error) => {
-        finishStreamOwner(this._writer, this._storedError, true);
-        throw error;
-      });
+          throw error;
+        },
+      );
       notifyWritableAbort(this._controller, reason);
       return this._abortPromise;
     }
@@ -857,7 +1198,7 @@
     constructor(transformer = {}, writableStrategy = {}, readableStrategy = {}) {
       transformer ??= {};
       readableStrategy ??= {};
-      validateCallbacks(transformer, ["start", "transform", "flush"]);
+      validateCallbacks(transformer, ["start", "transform", "flush", "cancel"]);
       let readableController, writableController, requestDemand, stopped = false,
         stopReason, resolveStart, rejectStart, flushing = false;
       const started = new Promise((resolve, reject) => {
@@ -902,7 +1243,11 @@
           return started;
         },
         pull: wakeWriter,
-        cancel: failTransform,
+        cancel(reason) {
+          failTransform(reason);
+          if (typeof transformer.cancel === "function")
+            return transformer.cancel(reason);
+        },
       }, sink = {
         start(writable) {
           writableController = writable;
@@ -927,7 +1272,7 @@
             failTransform(reason);
             throw reason;
           }
-          return Promise.resolve(transformed).catch((reason) => {
+          return promiseThen(Promise.resolve(transformed), undefined, (reason) => {
             failTransform(reason);
             throw reason;
           });
@@ -943,7 +1288,8 @@
             failTransform(reason);
             return Promise.reject(reason);
           }
-          return Promise.resolve(flushed).then(
+          return promiseThen(
+            Promise.resolve(flushed),
             () => {
               const state = readableState(readable);
               if (state.status === "errored") throw state.error;
@@ -956,7 +1302,11 @@
             },
           );
         },
-        abort: failTransform,
+        abort(reason) {
+          failTransform(reason);
+          if (typeof transformer.cancel === "function")
+            return transformer.cancel(reason);
+        },
       };
       if (largeStreamEndpoints.has(transformer)) {
         largeStreamEndpoints.add(source);
@@ -977,11 +1327,15 @@
     }
   }
   defineProperty(ReadableStream.prototype, Symbol.toStringTag, {
+    __proto__: null,
     configurable: true,
     value: "ReadableStream",
   });
   globalThis.ReadableStream = ReadableStream;
   globalThis.ReadableStreamDefaultReader = ReadableStreamDefaultReader;
+  globalThis.ReadableStreamBYOBReader = ReadableStreamBYOBReader;
+  globalThis.ReadableStreamBYOBRequest = ReadableStreamBYOBRequest;
+  globalThis.ReadableByteStreamController = ReadableByteStreamController;
   const consumeReadableByteStream = async (
     stream, limit = streamByteLimit, signal = null, release = false,
   ) => {
@@ -999,7 +1353,7 @@
       if (signal) {
         abortAlgorithm = () => {
           aborted = true;
-          try { reader.cancel(signal.reason).catch(() => {}); } catch (_) {}
+          try { promiseThen(reader.cancel(signal.reason), undefined, () => {}); } catch (_) {}
         };
         globalThis.__tilefinchAddAbortAlgorithm(signal, abortAlgorithm);
       }
@@ -1013,7 +1367,7 @@
           throw new RangeError("Body exceeds bounded size");
         /* Append a byte-sequence snapshot; producers retain and may mutate
          * their Uint8Array after enqueueing it. */
-        chunks.push(result.value.slice());
+        push(chunks, u8Slice(result.value));
         total += result.value.byteLength;
       }
     } finally {
@@ -1023,9 +1377,9 @@
     }
     const bytes = new Uint8Array(total);
     let offset = 0;
-    for (const chunk of chunks) {
-      bytes.set(chunk, offset);
-      offset += chunk.byteLength;
+    for (let i = 0; i < chunks.length; i++) {
+      u8Set(bytes, chunks[i], offset);
+      offset += chunks[i].byteLength;
     }
     return bytes;
   },
@@ -1038,7 +1392,8 @@
          closed notification must wait until this consumption drains it. */
       if (state.status !== "closed" && !state.closeRequested) return null;
       let total = 0;
-      for (const entry of state.queue) {
+      for (let i = 0; i < state.queue.length; i++) {
+        const entry = state.queue[i];
         if (!(entry.value instanceof Uint8Array))
           throw new TypeError("Body stream chunk must be a Uint8Array");
         if (entry.value.byteLength > limit - total)
@@ -1047,8 +1402,9 @@
       }
       const bytes = new Uint8Array(total);
       let offset = 0;
-      for (const entry of state.queue) {
-        bytes.set(entry.value, offset);
+      for (let i = 0; i < state.queue.length; i++) {
+        const entry = state.queue[i];
+        u8Set(bytes, entry.value, offset);
         offset += entry.value.byteLength;
       }
       state.queue.length = 0;
@@ -1058,9 +1414,9 @@
       closeReadableStream(stream);
       return bytes;
     };
-  for (const [name, value] of [
-    ["__tilefinchReadableStreamDisturbed", (stream) =>
-      readableState(stream).disturbed],
+  const streamGlobals = [
+    ["__tilefinchReadableStreamDisturbed", (stream, checkOnly) =>
+      checkOnly ? isReadableStream(stream) : readableState(stream).disturbed],
     ["__tilefinchMarkReadableStreamDisturbed", (stream) => {
       readableState(stream).disturbed = true;
       return true;
@@ -1068,12 +1424,14 @@
     ["__tilefinchConsumeReadableByteStream", consumeReadableByteStream],
     ["__tilefinchConsumeBufferedReadableByteStream",
       consumeBufferedReadableByteStream],
-  ]) {
-    defineProperty(globalThis, name, {
+  ];
+  for (let i = 0; i < streamGlobals.length; i++) {
+    defineProperty(globalThis, streamGlobals[i][0], {
+      __proto__: null,
       configurable: false,
       enumerable: false,
       writable: false,
-      value,
+      value: streamGlobals[i][1],
     });
   }
   globalThis.WritableStream = WritableStream;
@@ -1159,30 +1517,41 @@
     compressionTransform = (format, decompress) => {
       const chunks = [];
       let bytes = 0;
-      const transformer = {
-        transform(value) {
-          const chunk = compressionChunk(value);
-          chunks.push(chunk);
-          bytes += chunk.byteLength;
-        },
-        flush(controller) {
-          let input;
-          if (chunks.length === 1) {
-            input = chunks[0];
-          } else {
-            input = new Uint8Array(bytes);
-            let offset = 0;
-            for (const chunk of chunks) {
-              input.set(chunk, offset);
-              offset += chunk.byteLength;
-            }
-          }
+      const clear = () => {
           chunks.length = 0;
           bytes = 0;
-          const output = compressionNative(decompress ? 1 : 0, format, input);
-          controller.enqueue(new Uint8Array(output));
         },
-      };
+        transformer = {
+          transform(value) {
+            const chunk = compressionChunk(value);
+            if (!queueFits(bytes, chunk.byteLength, compressionByteLimit)) {
+              clear();
+              throw new RangeError("compression input exceeds stream byte limit");
+            }
+            push(chunks, chunk);
+            bytes += chunk.byteLength;
+          },
+          flush(controller) {
+            let input;
+            try {
+              if (chunks.length === 1) {
+                input = chunks[0];
+              } else {
+                input = new Uint8Array(bytes);
+                let offset = 0;
+                for (let i = 0; i < chunks.length; i++) {
+                  u8Set(input, chunks[i], offset);
+                  offset += chunks[i].byteLength;
+                }
+              }
+            } finally {
+              clear();
+            }
+            const output = compressionNative(decompress ? 1 : 0, format, input);
+            controller.enqueue(new Uint8Array(output));
+          },
+          cancel: clear,
+        };
       largeStreamEndpoints.add(transformer);
       /* The whole-input codec emits only at flush. Allow it to
          accept input before there is any output consumers could read. */
@@ -1221,10 +1590,12 @@
     }
   }
   defineProperty(CompressionStream.prototype, Symbol.toStringTag, {
+    __proto__: null,
     configurable: true,
     value: "CompressionStream",
   });
   defineProperty(DecompressionStream.prototype, Symbol.toStringTag, {
+    __proto__: null,
     configurable: true,
     value: "DecompressionStream",
   });
@@ -1240,6 +1611,9 @@
   const nativeStreamConstructors = [
     ReadableStream,
     ReadableStreamDefaultReader,
+    ReadableStreamBYOBReader,
+    ReadableStreamBYOBRequest,
+    ReadableByteStreamController,
     WritableStream,
     WritableStreamDefaultWriter,
     TransformStream,
@@ -1248,12 +1622,14 @@
   ];
   if (typeof compressionNative === "function")
     push(nativeStreamConstructors, CompressionStream, DecompressionStream);
-  for (const constructor of nativeStreamConstructors) {
+  for (let i = 0; i < nativeStreamConstructors.length; i++) {
+    const constructor = nativeStreamConstructors[i];
     markNative(constructor);
-    for (const key of ownKeys(constructor.prototype)) {
+    const protoKeys = ownKeys(constructor.prototype);
+    for (let j = 0; j < protoKeys.length; j++) {
       const descriptor = getOwnPropertyDescriptor(
         constructor.prototype,
-        key,
+        protoKeys[j],
       );
       markNative(descriptor?.value);
       markNative(descriptor?.get);

@@ -137,6 +137,7 @@ typedef struct {
        empty one still makes the response a redirect (the browser thread
        resolves it against the hop's address). */
     bool location_present;
+    size_t redirect_drain_bytes;
     char cookie[FETCH_BACKGROUND_COOKIE_CAPACITY];
     char origin[FETCH_BACKGROUND_ORIGIN_CAPACITY];
     char accept[FETCH_BACKGROUND_ACCEPT_CAPACITY];
@@ -254,6 +255,7 @@ static inline uint32_t fetch_background_publish_slot(
     slot->deadline_us = duration > UINT64_MAX - slot->started_us
         ? UINT64_MAX : slot->started_us + duration;
     slot->redirects = 0;
+    slot->redirect_drain_bytes = 0;
     slot->redirect_transition_count = 0u;
     slot->redirect_loop_detected = false;
     slot->tls12_retry_attempted = false;

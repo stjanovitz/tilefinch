@@ -1410,4 +1410,104 @@ globalThis.CHECKS = [
     stage.innerHTML = "";
     return o.join();
   }, '&:hover,-,& .a,& .b,-'],
+  /* The write drops the sibling's style before the :has() rule is asked,
+     and its size must go too. Many nodes: small pages keep no sizes. */
+  ["a :has() rule resizes a sibling whose style already went", async () => {
+    stage.innerHTML = `<style>li:first-child{margin:0}.hr{display:flex}
+      .hr>div{flex:none}.hr:has([aria-expanded=true]) .hd{padding-left:45px}
+      </style><div style="float:left"><div class=hr><button>k</button><div
+      class=hd>one</div><div>two</div></div></div>` + "<i></i>".repeat(300);
+    const at = stage.querySelector(".hd"), outer = at.parentNode.parentNode;
+    await frame();
+    const width = at.offsetWidth, outside = outer.offsetWidth;
+    at.previousSibling.setAttribute("aria-expanded", "true");
+    await frame();
+    const result = [at.offsetWidth - width, outer.offsetWidth - outside];
+    stage.innerHTML = "";
+    return result.join();
+  }, "45,45"],
+  ["hidden controls change what :has() sees of a form's state", async () => {
+    stage.innerHTML = `<style>.hc{width:20px}.hn{display:none}
+      .hc:has(input:indeterminate),.hc:has(textarea:invalid){width:80px}
+      </style><form><div class=hc><input type=radio name=hr></div></form>
+      <div class=hc><div class=hn><textarea required></textarea></div></div>`
+      + "<i></i>".repeat(300);
+    const [radio, text] = stage.querySelectorAll(".hc");
+    await frame(); await frame();
+    const seen = [radio.offsetWidth, text.offsetWidth];
+    await frame();
+    stage.querySelector("form").insertAdjacentHTML("beforeend",
+      "<input type=radio name=hr checked class=hn>");
+    await frame(); await frame();
+    seen.push(getComputedStyle(radio).width);
+    stage.querySelector("textarea").textContent = "q";
+    await frame(); await frame();
+    seen.push(getComputedStyle(text).width);
+    stage.innerHTML = "";
+    return seen.join();
+  }, "80,80,20px,20px"],
+  ["paused animations past the live bound are still their element's", async () => {
+    const cards = [];
+    let held;
+    for (let i = 0; i < 131; i++) {
+      const card = document.createElement("b");
+      card.style.opacity = "0";
+      const animation =
+        card.animate({ opacity: [.5, 1] }, { duration: 20, fill: "both" });
+      animation.pause();
+      held ??= animation;
+      cards.push(card);
+    }
+    await sleep(50);
+    const [first, second] = cards;
+    stage.append(...cards);
+    held.finish();
+    const at = [opacity(first)];
+    await sleep(2600);
+    at.push(opacity(second), second.getAnimations().length);
+    stage.innerHTML = "";
+    return at.join();
+  }, "1,0.5,1"],
+  ["paused animations past the live bound keep their order", async () => {
+    const make = () => {
+      const card = document.createElement("b");
+      card.style.opacity = "0";
+      return card;
+    }, pause = (card, value) => card.animate({ opacity: [value, value] },
+      { duration: 1000, fill: "both" }).pause();
+    const both = make(), cards = [];
+    pause(both, .25);
+    pause(both, .75);
+    for (let i = 0; i < 131; i++) {
+      cards.push(make());
+      pause(cards[i], 1);
+    }
+    await sleep(50);
+    stage.append(both);
+    await sleep(2600);
+    const at = [both.getAnimations().length, opacity(both)];
+    stage.innerHTML = "";
+    return at.join();
+  }, "2,0.75"],
+  /* Its timer is due on every turn and leaves promise jobs behind. */
+  ["a page busy on every turn is told it scrolled", async () => {
+    const tall = document.createElement("div");
+    tall.style.height = "3000px";
+    document.body.append(tall);
+    let turns = 0, seen = 0, at = 0;
+    const told = () => { seen++; at ||= turns; };
+    document.addEventListener("scroll", told);
+    await new Promise((done) => {
+      (function busy() {
+        for (let i = 0; i < 100; i++) queueMicrotask(() => {});
+        if (++turns === 20) scrollTo(0, 200);
+        if (turns < 60) setTimeout(busy, 0); else done();
+      })();
+    });
+    document.removeEventListener("scroll", told);
+    const result = [seen > 0, at < 40, scrollY];
+    scrollTo(0, 0);
+    tall.remove();
+    return result.join();
+  }, "true,true,200"],
 ];

@@ -61,6 +61,33 @@ def run_cases(args, names, prepare, report_case, timeout=110, *, collect_stalls=
     require(os.environ.get("PSPDEV"), "Set PSPDEV to the PSP SDK directory")
     for filename in (*ASSETS, "fonts/TilefinchSans-Regular.ttf"):
         require((args.build_dir / filename).is_file(), f"Missing validation build asset: {filename}")
+
+    # Check any existing tracked bridge before creating args.out so a failed
+    # preflight does not leave behind an output directory that blocks retries.
+    state = Path(os.environ.get("PSPLINK_STATE_DIR")
+                 or Path(os.environ.get("TMPDIR") or "/tmp") / "tilefinch-psplink")
+    registered_pid = state / ".tilefinch-usbhostfs.pid"
+    registered_root = state / ".tilefinch-usbhostfs.root"
+    bridge_live = False
+    if registered_pid.is_file():
+        pid_lines = registered_pid.read_text().splitlines()
+        if pid_lines and pid_lines[0].isdigit():
+            pid = int(pid_lines[0])
+            if pid > 0:
+                try:
+                    os.kill(pid, 0)
+                    bridge_live = True
+                except PermissionError:
+                    bridge_live = True
+                except ProcessLookupError:
+                    bridge_live = False
+    old_root = None
+    if bridge_live and registered_root.is_file():
+        old = registered_root.read_text().splitlines()
+        require(old and old[0], "The existing PSPLink root record is empty")
+        old_root = Path(old[0])
+        require(old_root.is_dir(), "The existing PSPLink root is gone; check that bridge first")
+
     args.out.mkdir(mode=0o700, parents=True)
     stage = args.out / "host0"
     stage.mkdir()
@@ -82,16 +109,9 @@ def run_cases(args, names, prepare, report_case, timeout=110, *, collect_stalls=
         require(result.returncode == 0, f"Device command failed; see {output}")
         return output.read_text(errors="replace")
 
-    # Probe any existing tracked bridge at its original root before the hold
-    # command can replace it. A live browser still needs its open host0 files.
-    state = Path(os.environ.get("PSPLINK_STATE_DIR")
-                 or Path(os.environ.get("TMPDIR") or "/tmp") / "tilefinch-psplink")
-    registered_root = state / ".tilefinch-usbhostfs.root"
-    if registered_root.is_file():
-        old = registered_root.read_text().splitlines()
-        require(old and old[0], "The existing PSPLink root record is empty")
-        old_root = Path(old[0])
-        require(old_root.is_dir(), "The existing PSPLink root is gone; check that bridge first")
+    # Probe any existing live tracked bridge at its original root before the
+    # hold command can replace it. A live browser still needs its host0 files.
+    if old_root is not None:
         require_retired(command([link, "exec", "modlist"], args.out / "device-before.txt",
                                 30, dict(env, HOST_ROOT=str(old_root))))
 

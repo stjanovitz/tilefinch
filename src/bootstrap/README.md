@@ -179,42 +179,42 @@ The current files intentionally retain the bootstrap's established logical
 boundaries. Moving APIs between modules or changing runtime order should be a
 separate, behavior-reviewed change.
 
-Canvas, IndexedDB, CSS motion, bounded Streams, bounded capability probes,
-DOM traversal (NodeFilter, TreeWalker, NodeIterator, their Document
-factories, and the point hit-test APIs) and the CSSOM rule objects
-(`cssom-rules.js`: CSSRule
-and its subclasses, built the first time a page reads a sheet's `cssRules`
-or names a rule interface) are ROM-backed on-demand modules. The capability module exposes the Web Speech
-shape with an empty engine and a Media Source shape that advertises no
-supported byte-stream types; it does not pretend the PSP implements either
-pipeline. Their standards-visible globals and Canvas prototype entries begin
-as configurable accessors; the first read, write, Canvas dimension operation,
-or (for `motion.js`) a layout that found animations, `Element.animate()` or a
-transition listener synchronously evaluates the corresponding bytecode,
-replaces the accessors with the normal implementation, and continues the
-original operation. This keeps feature detection honest without charging every
-page realm for uncommon stateful APIs or the animation clock.
-Window messaging's bounded structured-clone wire (`frame-clone.js`, the
-encoder and decoder every `postMessage()` between windows and frames uses)
-is built the first time a realm posts or receives such a message; it has
-no global names of its own, so `platform.js` asks for it through a private
-native, as the form collections and typed form-value conversions, secondary documents and CSSOM rule
-modules do. The layout-less `getBoundingClientRect()` fallback
-(`geometry.js`, for an element native layout holds no authoritative box
-for) is built the same way, through a private native from `dom.js`, on
-the first such measurement, and so are constraint validation's checks and
-messages (`validation.js`, from `platform.js`), on the first validity read
-or check, and script-side detached documents (`detached-documents.js`, from
-`platform.js`: XML documents, `new Document()`, the template contents
-owner), on the first one a realm makes. `frame-content.js`, from
-`frames.js`, holds what the page sees of its frames and writes into them
-(Location, viewport, written documents), built with the first frame window.
-Those private natives are deleted before page script, and each consumer takes its factory off the global right
-after loading it (the rule is in Interface snapshot in
-`docs/engineering/JS_RUNTIME.md`). These modules were moved out of an eager
-module for source or heap headroom, so the generator pins their atoms with the
-eager modules' (`sources.def`): the atoms were resident already, and the
-modules run from ROM when they load.
+Canvas, IndexedDB, CSS motion, bounded Streams, bounded capability probes, DOM
+traversal (NodeFilter, TreeWalker, NodeIterator, their Document factories, and
+the point hit-test APIs) and the CSSOM rule objects (`cssom-rules.js`: CSSRule
+and its subclasses, built the first time a page reads a sheet's `cssRules` or
+names a rule interface) are ROM-backed on-demand modules. The capability
+module exposes the Web Speech shape with an empty engine and a Media Source
+shape that advertises no supported byte-stream types; it does not pretend the
+PSP implements either pipeline. Their standards-visible globals and Canvas
+prototype entries begin as configurable accessors; the first read, write,
+Canvas dimension operation, or (for `motion.js`) a layout that found
+animations, `Element.animate()` or a transition listener synchronously
+evaluates the corresponding bytecode, replaces the accessors with the normal
+implementation, and continues the original operation. This keeps feature
+detection honest without charging every page realm for uncommon stateful APIs
+or the animation clock. Window messaging's bounded structured-clone wire
+(`frame-clone.js`, the encoder and decoder every `postMessage()` between
+windows and frames uses) is built the first time a realm posts or receives
+such a message; it has no global names of its own, so `platform.js` asks for
+it through a private native, as the form collections and typed form-value
+conversions, secondary documents and CSSOM rule modules do. The layout-less
+`getBoundingClientRect()` fallback (`geometry.js`, for an element native
+layout holds no authoritative box for) is built the same way, through a
+private native from `dom.js`, on the first such measurement, and so are
+constraint validation's checks and messages (`validation.js`, from
+`platform.js`), on the first validity read or check, and script-side detached
+documents (`detached-documents.js`, from `platform.js`: XML documents, `new
+Document()`, the template contents owner), on the first one a realm makes.
+`frame-content.js`, from `frames.js`, holds what the page sees of its frames
+and writes into them (Location, viewport, written documents), built with the
+first frame window. Those private natives are deleted before page script, and
+each consumer takes its factory off the global right after loading it (the
+rule is in Interface snapshot in `docs/engineering/JS_RUNTIME.md`). These
+modules are kept apart from the eager modules to save source and heap, but
+share their atoms, so the generator pins their atoms with the eager modules'
+(`sources.def`): that costs no extra resident heap, and the modules run from
+ROM when they load.
 
 The separate `dom-attributes.js` module handles namespace-aware writes,
 Attr node insertion, and copying namespace mirrors. Ordinary HTML
@@ -241,7 +241,7 @@ script. Its atoms are its own, so they are not pinned.
 `event-source.js` (`EventSource`), `file-reader.js` (`FileReader`),
 `gpu.js` (`GPU`, `WGSLLanguageFeatures` and navigator.gpu's object) and
 `multiplayer.js` (the channel behind `navigator.tilefinchMultiplayer`) hold
-APIs few pages use, moved out of `compat.js` and `platform.js`. The three
+APIs few pages use, so no realm pays for them at startup. The three
 globals' first read loads their module, as for Streams. `platform.js` keeps
 navigator.gpu's getter, which loads `gpu.js` through a private native in a
 secure context, and the module hands it the object through its hook
@@ -291,7 +291,6 @@ animation name and times, never a rule. Inline transitions and
 draws often for an effect's first seconds, then rarely, and stops drawing
 what nobody can see.
 
-The authored JavaScript was mechanically formatted once with the default
-Prettier 3.6.2 rules. Prettier is not a project dependency or a build step;
-future edits should preserve the surrounding readable style without requiring
-a formatter run for every change.
+The authored JavaScript follows the default Prettier style. Prettier is not a
+project dependency or a build step: keep the style of the surrounding code; a
+formatter run is not needed for each change.

@@ -842,6 +842,8 @@ static bool navigation_plan_static_image_geometry(
                    deferred_count * sizeof(*deferred));
             session->page.deferred_image_targets = deferred;
             session->page.deferred_image_count = deferred_count;
+            session->page.deferred_image_sheet_generation =
+                session->page.stylesheet.build_generation;
         }
     }
     /* With no eager visible images and no other image-producing content,
@@ -903,6 +905,7 @@ static bool navigation_plan_mutable_document_images(NavigationSession *session)
     if (count == 0) goto decline;
     page->deferred_image_targets = targets;
     page->deferred_image_count = count;
+    page->deferred_image_sheet_generation = page->stylesheet.build_generation;
     return true;
 decline:
     budget_free(session->budget, targets);
@@ -1235,6 +1238,10 @@ bool navigation_finish_authoritative_layout(
         navigation_update_font_usage(session);
     }
     session->page.loaded = true;
+    if (session->page.runtime != NULL) {
+        script_runtime_set_network_document(
+            session->page.runtime, session->page.network_document);
+    }
     session->page.script_compile_memory_refusals_at_commit =
         session->page.script_result.host_compile_memory_refusals;
     script_runtime_heavy_commit(session->page.runtime);
@@ -1363,6 +1370,7 @@ typedef struct {
     NavigationDocumentStream *streaming;
     bool allow_runtime;
     bool defer_authoritative_layout;
+    bool installed_app;
     LayoutBuildJob **deferred_layout_job;
     bool *deferred_preview_candidate;
     FetchSchedulerDomain *candidate_fetch_domain;
@@ -1474,6 +1482,7 @@ static TILEFINCH_OUT_OF_LINE bool commit_setup(NavigationSession *session,
            table. */
         script_runtime_set_images(
             session->page.runtime, &session->page.images);
+        navigation_bind_page_images_moved(session);
     } else if (txn->streaming != NULL
                && txn->streaming->script_disabled_after_failure) {
         session->page.script_result = txn->streaming->script_result;
@@ -1487,16 +1496,6 @@ static TILEFINCH_OUT_OF_LINE bool commit_setup(NavigationSession *session,
             txn->streaming->scripts.early.skipped_pressure;
         session->script_inline_data_quota_exemptions =
             txn->streaming->scripts.early.inline_data_quota_exemptions;
-        session->script_cost_class_rejections =
-            txn->streaming->scripts.early.cost_class_rejections;
-        session->script_watchdog_classification_misses =
-            txn->streaming->scripts.early.watchdog_classification_misses;
-        session->script_watchdog_classification_miss_bytes =
-            txn->streaming->scripts.early.watchdog_classification_miss_bytes;
-        session->script_watchdog_classification_miss_loops =
-            txn->streaming->scripts.early.watchdog_classification_miss_loops;
-        session->script_watchdog_classification_miss_flags =
-            txn->streaming->scripts.early.watchdog_classification_miss_flags;
     }
     if (txn->streaming != NULL) {
         const ExternalScriptMetrics *early = &txn->streaming->scripts.early;
@@ -1511,8 +1510,7 @@ static TILEFINCH_OUT_OF_LINE bool commit_setup(NavigationSession *session,
         if (shed_author_script_work
             || early->failed != 0u || early->skipped_cross_origin != 0u
             || early->skipped_quota != 0u
-            || early->skipped_pressure != 0u
-            || early->cost_class_rejections != 0u) {
+            || early->skipped_pressure != 0u) {
             session->page.script_degradation_observed = true;
         }
     }
@@ -1971,6 +1969,18 @@ static TILEFINCH_OUT_OF_LINE bool commit_scripts(NavigationSession *session,
                 txn->fonts, NULL,
                 &session->page.script_result);
             navigation_bind_node_retirement(session);
+#ifdef TILEFINCH_LOCAL_PAYLOADS
+            /* Only a synchronous HTML commit, never a fetched document.
+               Keep this permission independent of provider-page trust. */
+            if (!txn->defer_authoritative_layout)
+                script_runtime_allow_blob_audio(session->page.runtime);
+#endif
+#ifndef TILEFINCH_LIBRARY
+            /* Only a synchronous top-level installed offline-app commit, never
+               a fetched document or arbitrary local HTML commit. */
+            if (!txn->defer_authoritative_layout && txn->installed_app)
+                script_runtime_allow_multiplayer(session->page.runtime);
+#endif
 #ifdef TILEFINCH_LIBRARY_BRIDGE
             if (session->pending_bridge &&
                 !tf_bridge_attach(session->page.runtime, session->pending_bridge)) return false;
@@ -2106,8 +2116,7 @@ static TILEFINCH_OUT_OF_LINE bool commit_scripts(NavigationSession *session,
             }
             bool hydration_degraded = !scripts_ok || metrics.failed != 0
                 || metrics.skipped_quota != 0
-                || metrics.skipped_pressure != 0
-                || metrics.cost_class_rejections != 0;
+                || metrics.skipped_pressure != 0;
             if (hydration_degraded || metrics.skipped_cross_origin != 0u)
                 session->page.script_degradation_observed = true;
             if (metrics.skipped_pressure != 0u)
@@ -2152,16 +2161,6 @@ static TILEFINCH_OUT_OF_LINE bool commit_scripts(NavigationSession *session,
                 metrics.inline_data_fast_path_bytes;
             session->script_inline_data_quota_exemptions =
                 metrics.inline_data_quota_exemptions;
-            session->script_cost_class_rejections =
-                metrics.cost_class_rejections;
-            session->script_watchdog_classification_misses =
-                metrics.watchdog_classification_misses;
-            session->script_watchdog_classification_miss_bytes =
-                metrics.watchdog_classification_miss_bytes;
-            session->script_watchdog_classification_miss_loops =
-                metrics.watchdog_classification_miss_loops;
-            session->script_watchdog_classification_miss_flags =
-                metrics.watchdog_classification_miss_flags;
             /* A rejected/throwing author script is diagnostic evidence, not
                a reason to discard the already parsed server-rendered page. */
                 navigation_record_soft_script_error(session, &metrics);
@@ -3146,6 +3145,9 @@ bool navigation_commit_document(
     txn.streaming = streaming;
     txn.allow_runtime = allow_runtime;
     txn.defer_authoritative_layout = defer_authoritative_layout;
+    txn.installed_app = !defer_authoritative_layout
+        && session->next_commit_installed_app;
+    session->next_commit_installed_app = false;
     txn.deferred_layout_job = deferred_layout_job;
     txn.deferred_preview_candidate = deferred_preview_candidate;
     /* A direct commit (a site adapter's page, committed HTML) may be the
@@ -3193,9 +3195,15 @@ bool navigation_commit_document(
     bool rollback_progressive_frame;
     commit_snapshot_capture(session, &txn.snapshot);
     if (!commit_setup(session, &txn)) goto fail;
+    session->page.network_document =
+        txn.defer_authoritative_layout || txn.allow_runtime;
     if (!commit_style(session, &txn)) goto fail;
     if (!commit_external_sheets(session, &txn)) goto fail;
     if (!commit_scripts(session, &txn)) goto fail;
+    if (session->page.runtime != NULL) {
+        script_runtime_set_network_document(
+            session->page.runtime, session->page.network_document);
+    }
     if (!commit_post_script_style(session, &txn)) goto fail;
     if (!commit_final_style(session, &txn)) goto fail;
     if (!commit_fonts(session, &txn)) goto fail;

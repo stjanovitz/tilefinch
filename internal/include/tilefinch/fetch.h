@@ -686,7 +686,7 @@ typedef struct {
  * worker, six request descriptors and bounded response buffers; callers retain
  * all policy, DOM, Budget and filesystem work on the browser thread.
  *
- * Host/replay builds expose the same API as an unavailable capability so the
+ * Host builds expose the same API as an unavailable capability so the
  * ordinary cooperative FetchScheduler remains the deterministic test path.
  */
 #define FETCH_BACKGROUND_REQUEST_LIMIT 6u
@@ -825,7 +825,18 @@ _Static_assert(sizeof(FetchBackgroundResult) < 16u * 1024u,
 _Static_assert(sizeof(FetchBackgroundMediaResponse) < 3u * 1024u,
                "media response summary exceeded its PSP stack budget");
 
+/* 1 where the worker transport carries every request: the PSP's own
+   transport, in a build with no HTTP trace to record or replay and no library
+   host whose own HTTP client may serve them. The browser-thread libcurl path
+   cannot run there and is compiled out. */
+#if defined(TILEFINCH_PSP_OWNED_TRANSPORT) \
+    && defined(TILEFINCH_NO_FETCH_TRACE) && !defined(TILEFINCH_LIBRARY)
+#define TILEFINCH_FETCH_WORKER_ONLY 1
+static inline bool fetch_background_transport_available(void) { return true; }
+#else
+#define TILEFINCH_FETCH_WORKER_ONLY 0
 bool fetch_background_transport_available(void);
+#endif
 bool fetch_background_transport_initialize(Budget *budget);
 typedef enum {
     FETCH_BACKGROUND_ENQUEUE_ADMITTED = 0,
@@ -1176,8 +1187,8 @@ void fetch_preconnect_counters_reset(void);
  * later real requests. Returns true when a speculative connection is
  * outstanding for that host afterward -- freshly started, or already warm (a
  * "reused" no-op).  Inert (returns false) when the transport runtime is
- * unavailable, when handle creation fails (e.g. the hermetic replay/stub
- * build), or when the input is empty or not http(s).  Only one connection is
+ * unavailable, when handle creation fails (e.g. a build without an HTTP
+ * client), or when the input is empty or not http(s).  Only one connection is
  * ever outstanding: a request for a different host replaces the current one.
  */
 bool fetch_preconnect(const char *url_or_host, Budget *budget);
@@ -1539,6 +1550,7 @@ bool fetch_scheduler_tls_handshake_counters(
     const FetchScheduler *scheduler, FetchTlsHandshakeCounters *counters);
 void fetch_set_blocked_origins(const char *const *hosts, size_t count);
 bool fetch_origin_blocked(const char *url);
+bool fetch_url_names_local_network(const char *url);
 void fetch_scheduler_debug_dump(const FetchScheduler *scheduler,
                                 const char *label);
 void fetch_scheduler_reservation_state(const FetchScheduler *scheduler,
@@ -1559,8 +1571,8 @@ bool fetch_scheduler_uses_virtual_replay(const FetchScheduler *scheduler);
 void fetch_scheduler_destroy(FetchScheduler *scheduler);
 /* Ordinary PSP builds omit capture/replay. These entry points then refuse
    with an explanatory error, without accessing files or changing sessions;
-   active/statistics queries report inactive/zero. Host, validation and PSP
-   hermetic-replay builds retain it by default. */
+   active/statistics queries report inactive/zero. Host and validation
+   builds retain it by default. */
 bool fetch_trace_capture_begin(const char *directory, char *error,
                                size_t error_size);
 /* Arms capture to begin immediately before the Nth top-level document

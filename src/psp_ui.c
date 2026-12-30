@@ -434,6 +434,58 @@ bool psp_ui_filter_toolbar_input(PspUiToolbarInputState *state, PspUiInput *inpu
     return result == PSP_UI_TOOLBAR_GESTURE_READER;
 }
 
+/* Both the cooperative input owner and the ordinary loop see Triangle.
+   Only the ordinary loop can rescale a committed page. */
+bool psp_ui_page_toolbar(PspUiToolbarInputState *state, PspUiInput *input,
+                         const PspUiState *ui, uint64_t now_ms)
+{
+    bool page = ui && ui->screen == PSP_UI_SCREEN_PAGE;
+    bool reader = psp_ui_filter_toolbar_input(state, input, page, now_ms);
+    if (!state || !input) return reader;
+    /* Don't let a slow turn (or releasing Triangle first) start a repeat
+       in the new orientation. */
+    if (state->consume_up) {
+        state->consume_up = (input->held & PSP_UI_BUTTON_UP) != 0;
+        input->held &= ~PSP_UI_BUTTON_UP;
+    }
+    if (!page || ui->page_gamepad_capture || ui->page_fullscreen
+        || psp_ui_glyph_offer_visible(ui))
+        return reader;
+    if (!ui->portrait && state->gesture.started_on_page && state->gesture.held
+        && !state->gesture.triggered && (input->held & PSP_UI_BUTTON_UP)) {
+        state->gesture.triggered = true;
+        state->portrait_pending = true;
+        state->consume_up = true;
+        input->held &= ~PSP_UI_BUTTON_UP;
+        input->pressed &= ~PSP_UI_BUTTON_UP;
+    } else if (ui->portrait && (input->pressed & PSP_UI_BUTTON_TOOLBAR)) {
+        state->portrait_pending = true;
+        input->pressed &= ~PSP_UI_BUTTON_TOOLBAR;
+    }
+    return reader;
+}
+
+static uint32_t portrait_arrows(uint32_t buttons)
+{
+    uint32_t result = buttons & ~(PSP_UI_BUTTON_UP | PSP_UI_BUTTON_DOWN
+        | PSP_UI_BUTTON_LEFT | PSP_UI_BUTTON_RIGHT);
+    if (buttons & PSP_UI_BUTTON_UP) result |= PSP_UI_BUTTON_LEFT;
+    if (buttons & PSP_UI_BUTTON_DOWN) result |= PSP_UI_BUTTON_RIGHT;
+    if (buttons & PSP_UI_BUTTON_LEFT) result |= PSP_UI_BUTTON_DOWN;
+    if (buttons & PSP_UI_BUTTON_RIGHT) result |= PSP_UI_BUTTON_UP;
+    return result;
+}
+
+PspUiInput psp_ui_portrait_input(PspUiInput input)
+{
+    input.held = portrait_arrows(input.held);
+    input.pressed = portrait_arrows(input.pressed);
+    uint8_t x = input.analog_x;
+    input.analog_x = input.analog_y;
+    input.analog_y = (uint8_t) (255u - x);
+    return input;
+}
+
 void psp_ui_init(PspUiState *ui)
 {
     if (ui == NULL) return;
@@ -2226,6 +2278,17 @@ PspUiIntent psp_ui_update(PspUiState *ui, const PspUiInput *input)
 {
     PspUiIntent intent = { .action = PSP_UI_ACTION_NONE };
     if (ui == NULL || input == NULL) return intent;
+    bool portrait = ui->portrait && ui->screen == PSP_UI_SCREEN_PAGE;
+    PspUiInput logical;
+    if (portrait) {
+        logical = psp_ui_portrait_input(*input);
+        input = &logical;
+    }
+    if (ui->portrait_scrolling &&
+        (!portrait || !(input->held & (PSP_UI_BUTTON_UP | PSP_UI_BUTTON_DOWN)))) {
+        ui->portrait_scrolling = false;
+        intent.scroll_settle = portrait && !ui->page_gamepad_capture;
+    }
     ui->loading_phase = (ui->loading_phase + 1u) % 1024u;
     if (ui->overlay_animation_frames > 0) {
         ui->overlay_animation_frames--;
@@ -3477,11 +3540,13 @@ PspUiIntent psp_ui_update(PspUiState *ui, const PspUiInput *input)
             ui->cursor_x_milli += dx;
             ui->cursor_y_milli += dy;
             if (ui->cursor_x_milli < 0) ui->cursor_x_milli = 0;
-            if (ui->cursor_x_milli > UI_CURSOR_MAX_X)
-                ui->cursor_x_milli = UI_CURSOR_MAX_X;
+            int max_x = portrait ? UI_CURSOR_MAX_Y : UI_CURSOR_MAX_X;
+            int max_y = portrait ? UI_CURSOR_MAX_X : UI_CURSOR_MAX_Y;
+            if (ui->cursor_x_milli > max_x)
+                ui->cursor_x_milli = max_x;
             if (ui->cursor_y_milli < 0) ui->cursor_y_milli = 0;
-            if (ui->cursor_y_milli > UI_CURSOR_MAX_Y)
-                ui->cursor_y_milli = UI_CURSOR_MAX_Y;
+            if (ui->cursor_y_milli > max_y)
+                ui->cursor_y_milli = max_y;
             int x = ui->cursor_x_milli / 1000;
             int y = ui->cursor_y_milli / 1000;
             cursor_moved = x != old_x || y != old_y;
@@ -3499,7 +3564,7 @@ PspUiIntent psp_ui_update(PspUiState *ui, const PspUiInput *input)
             }
             bool edge_scroll =
                 (dy < 0 && ui->cursor_y_milli == 0)
-                || (dy > 0 && ui->cursor_y_milli == UI_CURSOR_MAX_Y);
+                || (dy > 0 && ui->cursor_y_milli == max_y);
             if (edge_scroll) {
                 intent.scroll_delta = analog_scroll_delta(ui, input);
             } else {
@@ -3580,6 +3645,13 @@ PspUiIntent psp_ui_update(PspUiState *ui, const PspUiInput *input)
         intent.action = PSP_UI_ACTION_FOCUS_AT;
         intent.pointer_x = handoff_x;
         intent.pointer_y = handoff_y;
+    } else if (portrait && (pressed & direction_mask) && !ui->page_gamepad_capture) {
+        if (pressed & (PSP_UI_BUTTON_UP | PSP_UI_BUTTON_DOWN)) {
+            intent.scroll_delta = (pressed & PSP_UI_BUTTON_DOWN) ? 40 : -40;
+            ui->portrait_scrolling = true;
+            intent.scroll_settle = false;
+        } else intent.action = (pressed & PSP_UI_BUTTON_LEFT)
+            ? PSP_UI_ACTION_FOCUS_PREVIOUS : PSP_UI_ACTION_FOCUS_NEXT;
     } else if (pressed & PSP_UI_BUTTON_UP) {
         intent.action = PSP_UI_ACTION_FOCUS_UP;
     } else if (pressed & PSP_UI_BUTTON_DOWN) {
@@ -3596,9 +3668,10 @@ PspUiIntent psp_ui_update(PspUiState *ui, const PspUiInput *input)
 
     if (!ui->analog_cursor_enabled) {
         bool was_scrolling = ui->analog_scroll_direction != 0;
-        intent.scroll_delta = analog_scroll_delta(ui, input);
-        intent.scroll_settle =
-            was_scrolling && ui->analog_scroll_direction == 0;
+        int analog = analog_scroll_delta(ui, input);
+        if (analog != 0) intent.scroll_delta = analog;
+        if (ui->analog_scroll_direction || ui->portrait_scrolling) intent.scroll_settle = false;
+        else if (was_scrolling) intent.scroll_settle = true;
     }
     if (intent.action != PSP_UI_ACTION_NONE || intent.scroll_delta != 0
         || intent.pointer_phase != PSP_UI_POINTER_NONE) {

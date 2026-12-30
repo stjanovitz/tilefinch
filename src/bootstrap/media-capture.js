@@ -1,4 +1,4 @@
-(() => {
+((caps) => {
   /* Loaded after the page may have replaced these globals: build
      errors, promises and platform objects with the constructors
      hardening.js captured, and publish private hooks with its
@@ -7,7 +7,7 @@
     Promise, Set, Array, claimHooks } = globalThis.__tilefinchEventInterfaces;
   const publish = claimHooks?.();
   const micLabel = publish?.libraryMode ? "Default microphone" : "PSP microphone";
-  const command = globalThis.__tilefinchMediaCaptureCommand,
+  const { __tilefinchMediaCaptureCommand: command } = caps,
     createPrivateWeakMap = globalThis.__tilefinchCreatePrivateWeakMap,
     createEvent = globalThis.__tilefinchCreateEvent,
     /* Loaded after the page may have replaced these globals: extend the
@@ -15,7 +15,6 @@
        Navigator. Handler attributes register through its listener pair. */
     { Event, EventTarget, DOMException, Navigator: NavigatorInterface,
       addListener, removeListener } = globalThis.__tilefinchEventInterfaces;
-  delete globalThis.__tilefinchMediaCaptureCommand;
   if (typeof command !== "function" || typeof createPrivateWeakMap !== "function" ||
       typeof createEvent !== "function")
     throw new Error("Media capture bridge is unavailable");
@@ -479,10 +478,9 @@
     MediaStream,
     getAudioTracks: MediaStream.prototype.getAudioTracks,
   }));
-  defineProperty(globalThis, "__tilefinchMediaCaptureStreamTrack", { __proto__: null,
-    configurable: true,
-    writable: false,
-    value: (stream) => {
+  return {
+    __proto__: null,
+    streamTrack: (stream) => {
       const state = streams.get(stream);
       if (!state) return 0;
       let chosen = null;
@@ -492,11 +490,7 @@
       }
       return chosen !== null && chosen.readyState === "live" ? chosen.serial : 0;
     },
-  });
-  defineProperty(globalThis, "__tilefinchMediaCaptureHostEvent", { __proto__: null,
-    configurable: true,
-    writable: false,
-    value: (generation, trusted, dispatch) => {
+    hostEvent: (generation, trusted, dispatch) => {
       const ended = [];
       for (const track of [...liveTracks]) {
         const state = tracks.get(track);
@@ -512,5 +506,5 @@
       };
       deliver();
     },
-  });
-})();
+  };
+});

@@ -10,6 +10,7 @@ import tempfile
 import threading
 
 lab = Path(sys.argv[1]).resolve()
+fixture_lab = Path(sys.argv[2]).resolve()
 root = Path(__file__).resolve().parents[1]
 
 def assert_decoded_picture(path):
@@ -39,8 +40,11 @@ with tempfile.TemporaryDirectory(prefix="tilefinch-player-cleanup-") as director
     assert "interaction-latency command=media-close" in output, output
 print("local playback, seeks and title-cache teardown passed")
 
+requested = threading.Event()
+
 class MediaHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        requested.set()
         if self.path != '/clip.mp4':
             self.send_error(404)
             return
@@ -78,11 +82,24 @@ try:
                             'media-seek 0\nmedia-close\nmedia-open\nmedia-run 2 33\n'
                             'media-close\nstatus\nrender '
                             + str(work/'after.ppm') + '\nquit\n')
-        result = subprocess.run([
-            str(lab), '--fixture', str(page), '--no-javascript',
+        arguments = ['--fixture', str(page), '--no-javascript',
             '--psp-profile', 'realistic', '--commands', str(commands),
             '--no-loop-capture', '--loop-output-dir', str(work), '--output', os.devnull,
-        ], env=environment, capture_output=True, text=True, timeout=30)
+        ]
+        def play(binary, port):
+            return subprocess.run([str(binary), *arguments],
+                                  env=dict(environment, TILEFINCH_TEST_MEDIA_PORT=str(port)),
+                                  capture_output=True, text=True, timeout=30)
+
+        # The ordinary lab never opts in. The test binary accepts only
+        # this server, not another loopback port.
+        for binary, port in ((lab, server.server_port), (fixture_lab, 1)):
+            refused = play(binary, port)
+            assert refused.returncode != 0
+            assert 'invalid or blocked network media URL' in refused.stdout + refused.stderr
+            assert not requested.is_set()
+        result = play(fixture_lab, server.server_port)
+        assert requested.is_set()
         output = result.stdout + result.stderr
         assert result.returncode == 0, output
         assert re.search(r'teardown=0\b.*status=PASS', output), output
@@ -99,8 +116,7 @@ try:
         commands.write_text('play-page-media\nmedia-run 2 33\nrender '
                             + str(work/'hidden-playing.ppm')
                             + '\nmedia-close\nquit\n')
-        hidden = subprocess.run(result.args, env=environment, capture_output=True,
-                                text=True, timeout=30)
+        hidden = play(fixture_lab, server.server_port)
         assert hidden.returncode == 0, hidden.stdout + hidden.stderr
         assert re.search(r'teardown=0\b.*status=PASS', hidden.stdout), hidden.stdout
         assert_decoded_picture(work/'hidden-playing.ppm')

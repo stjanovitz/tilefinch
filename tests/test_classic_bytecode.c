@@ -1102,7 +1102,7 @@ static bool visit_pressed(ClassicFixture *fixture, const char *url,
             result);
         *released = script_runtime_withdraw_source_release(runtime);
         /* Withdrawn: a later evaluation is offered nothing. */
-        ok = ok && !script_runtime_source_released(runtime);
+        ok = ok && !script_runtime_withdraw_source_release(runtime);
         (void) script_runtime_collect_and_trim(runtime);
         run_idle_stores(runtime, result);
     }

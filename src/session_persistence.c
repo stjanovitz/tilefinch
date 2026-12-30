@@ -783,14 +783,15 @@ static bool async_commit_cache(BrowserSessionPersistenceLoad *load)
     }
     load->value = NULL;
     char cache_control[48] = {0};
-    if ((load->flags & UINT32_C(1)) != 0)
-        strcat(cache_control, "no-cache");
-    if ((load->flags & UINT32_C(2)) != 0)
-        strcat(cache_control, cache_control[0] == '\0'
-                              ? "must-revalidate" : ",must-revalidate");
-    if ((load->flags & UINT32_C(4)) != 0)
-        strcat(cache_control, cache_control[0] == '\0'
-                              ? "immutable" : ",immutable");
+    bool has_no_cache = (load->flags & UINT32_C(1)) != 0;
+    bool has_must_revalidate = (load->flags & UINT32_C(2)) != 0;
+    bool has_immutable = (load->flags & UINT32_C(4)) != 0;
+    snprintf(cache_control, sizeof(cache_control), "%s%s%s%s%s",
+             has_no_cache ? "no-cache" : "",
+             (has_no_cache && has_must_revalidate) ? "," : "",
+             has_must_revalidate ? "must-revalidate" : "",
+             ((has_no_cache || has_must_revalidate) && has_immutable) ? "," : "",
+             has_immutable ? "immutable" : "");
     bool stored = browser_session_cache_put_http_shared(
         staging, load->url, body, load->etag, load->modified,
         load->content_type, cache_control, load->vary, 0);

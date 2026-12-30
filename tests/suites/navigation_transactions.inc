@@ -376,6 +376,16 @@ static bool test_late_script_oom_reveals_staged_page_shell(void)
     bool staged = committed
         && navigation_advance_runtime(&navigation, 2, 4)
         && navigation.page.layout.count == 0;
+    /* Mark only the live sheet, not the retained source, to distinguish an
+       actual resample after realm retirement from relayout of the same CSS. */
+    size_t original_rules = navigation.page.stylesheet.count;
+    if (staged) {
+        const char partial[] = "main{color:blue}";
+        staged = stylesheet_add_user_css(&navigation.page.stylesheet,
+                                         partial, sizeof(partial) - 1)
+            && navigation.page.stylesheet.count > original_rules;
+        navigation.page.stylesheet_resources.dropped_large_source_by_ceiling = true;
+    }
     bool retired = staged
         && navigation_advance_runtime(&navigation, 2, 4);
     lxb_dom_node_t *survivor = retired ? test_find_id(
@@ -384,6 +394,8 @@ static bool test_late_script_oom_reveals_staged_page_shell(void)
     bool ok = committed && initial_commands != 0 && staged && retired
         && navigation.page.runtime == NULL
         && navigation.page.stylesheet.static_custom_element_fallback
+        && !navigation.page.stylesheet_resources.dropped_large_source_by_ceiling
+        && navigation.page.stylesheet.count == original_rules
         && navigation.page.layout.count != 0 && survivor != NULL
         && strstr(navigation.page.script_result.summary,
                   "JavaScript stopped") != NULL;

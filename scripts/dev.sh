@@ -14,7 +14,7 @@ if [ -z "$jobs" ]; then jobs=4; fi
 # Only the ordinary edit loop supplies a default. Keep explicit CTest
 # settings (including reservations from compute.py) and release gates intact.
 case "$action" in
-    test|focus)
+    test)
         if [ "${CTEST_PARALLEL_LEVEL+x}" != x ]; then
             CTEST_PARALLEL_LEVEL=4
             for limit in "$jobs" "${CMAKE_BUILD_PARALLEL_LEVEL:-}"; do
@@ -171,17 +171,6 @@ case "$action" in
         ensure_fast
         run_tests
         ;;
-    focus)
-        query=$build_dir/.cmake/api/v1/query
-        if [ ! -f "$query/codemodel-v2" ]; then
-            mkdir -p "$query"
-            cmake -E touch "$query/codemodel-v2"
-            configure_fast
-        else
-            ensure_fast
-        fi
-        exec python3 "$root/scripts/focus.py" "$build_dir" "$@" --build-jobs "$jobs"
-        ;;
     unit)
         if [ "$#" -gt 1 ]; then
             printf '%s\n' "usage: scripts/dev.sh unit [core|foundation|web-runtime|layout]" >&2
@@ -254,7 +243,7 @@ case "$action" in
         ;;
     *)
         printf '%s\n' \
-            "usage: scripts/dev.sh [build|static|run|run-static|unit|focus|test|psp|release|release-static|run-release|test-release|verify|sanitize|configure|configure-release] [arguments...]" >&2
+            "usage: scripts/dev.sh [build|static|run|run-static|unit|test|psp|release|release-static|run-release|test-release|verify|sanitize|configure|configure-release] [arguments...]" >&2
         exit 2
         ;;
 esac

@@ -363,11 +363,30 @@ int main(void)
     /* One native play target per card, not a second action row. */
     CHECK(!strstr(doc.html, ">Play from here</a>"));
     CHECK(strstr(doc.playlist->next_url, "tilefinch_offset=12") && !strstr(doc.playlist->next_url, "fixture-next"));
+    char directory[] = "/tmp/tilefinch-playlist-XXXXXX", path[256];
+    CHECK(mkdtemp(directory));
+    snprintf(path, sizeof(path), "%s/trace.meta", directory);
+    FILE *file = fopen(path, "wb"); CHECK(file);
+    CHECK(fprintf(file, "psp-http-trace-clock=1\norigin-ms=1700000000000\ncapture-complete=yes\nrecord-count=1\n") > 0 && fclose(file) == 0);
+    snprintf(path, sizeof(path), "%s/0000.meta", directory);
+    file = fopen(path, "wb"); CHECK(file);
+    CHECK(fprintf(file, "psp-http-trace=1\nmethod=GET\nurl=https://m.youtube.com/playlist?list=PLfixture\n"
+        "success=1\nstatus=200\nlength=%zu\neffective-url=https://m.youtube.com/playlist?list=PLfixture\n"
+        "content-type=text/html; charset=utf-8\nset-cookie-count=0\n", used) > 0 && fclose(file) == 0);
+    snprintf(path, sizeof(path), "%s/0000.body", directory);
+    file = fopen(path, "wb"); CHECK(file);
+    CHECK(fwrite(source, 1, used, file) == used && fclose(file) == 0);
+    CHECK(fetch_trace_replay_begin(directory, error, sizeof(error)));
     BrowserConfig config; browser_config_init(&config, NULL);
     config.resources.enabled = false; config.javascript.enabled = false;
     BrowserEngine *engine = browser_engine_create(&config, error, sizeof(error));
+    /* Identical author markup cannot opt itself into provider actions.
+       Load through the actual adapter to exercise the trusted path. */
     CHECK(engine && browser_engine_commit_html(engine, url, doc.html, doc.html_length, true));
     NavigationSession *navigation = browser_engine_navigation(engine);
+    CHECK(navigation->page.network_document);
+    CHECK(browser_engine_load_url(engine, url, true));
+    CHECK(!navigation->page.network_document);
     const LinkRegion *first_card = NULL, *play_all = NULL;
     size_t card_count = 0;
     for (size_t i = 0; i < navigation->page.layout.link_count; i++) {
@@ -399,6 +418,7 @@ int main(void)
     Budget *engine_budget = browser_engine_budget(engine);
     CHECK(browser_engine_shutdown(engine) && engine_budget->current == 0);
     browser_engine_destroy(engine);
+    fetch_trace_end();
     char next[2048]; snprintf(next, sizeof(next), "%s", doc.playlist->next_url);
     youtube_lite_document_destroy(&doc);
     CHECK(youtube_lite_build_document(&budget, next, source, used, &doc, error, sizeof(error)));
@@ -417,19 +437,6 @@ int main(void)
     budget.limit = limit;
     /* Real cooperative loader -> authority-bound facts cache -> queue.
        Starting from an already displayed page must need no second fetch. */
-    char directory[] = "/tmp/tilefinch-playlist-XXXXXX", path[256];
-    CHECK(mkdtemp(directory));
-    snprintf(path, sizeof(path), "%s/trace.meta", directory);
-    FILE *file = fopen(path, "wb"); CHECK(file);
-    CHECK(fprintf(file, "psp-http-trace-clock=1\norigin-ms=1700000000000\ncapture-complete=yes\nrecord-count=1\n") > 0 && fclose(file) == 0);
-    snprintf(path, sizeof(path), "%s/0000.meta", directory);
-    file = fopen(path, "wb"); CHECK(file);
-    CHECK(fprintf(file, "psp-http-trace=1\nmethod=GET\nurl=https://m.youtube.com/playlist?list=PLfixture\n"
-        "success=1\nstatus=200\nlength=%zu\neffective-url=https://m.youtube.com/playlist?list=PLfixture\n"
-        "content-type=text/html; charset=utf-8\nset-cookie-count=0\n", used) > 0 && fclose(file) == 0);
-    snprintf(path, sizeof(path), "%s/0000.body", directory);
-    file = fopen(path, "wb"); CHECK(file);
-    CHECK(fwrite(source, 1, used, file) == used && fclose(file) == 0);
     CHECK(fetch_trace_replay_begin(directory, error, sizeof(error)));
     CHECK(youtube_lite_load(&budget, &session, url, YOUTUBE_LITE_MAXIMUM_SOURCE_BYTES, 1000, &doc, error, sizeof(error)));
     youtube_lite_document_destroy(&doc);

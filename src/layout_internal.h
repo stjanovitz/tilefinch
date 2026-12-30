@@ -89,9 +89,13 @@ static inline bool layout_ratio_image_slot(lxb_dom_node_t *node,
 #undef budget_malloc
 #undef budget_calloc
 #undef budget_realloc
+#undef budget_alloc_array
+#undef budget_realloc_array
 #define budget_malloc(b, s) budget_malloc_category((b), BUDGET_CATEGORY_LAYOUT, (s))
 #define budget_calloc(b, n, s) budget_calloc_category((b), BUDGET_CATEGORY_LAYOUT, (n), (s))
 #define budget_realloc(b, p, s) budget_realloc_category((b), BUDGET_CATEGORY_LAYOUT, (p), (s))
+#define budget_alloc_array(b, n, s) budget_alloc_array_category((b), BUDGET_CATEGORY_LAYOUT, (n), (s))
+#define budget_realloc_array(b, p, n, s) budget_realloc_array_category((b), BUDGET_CATEGORY_LAYOUT, (p), (n), (s))
 
 typedef struct {
     lxb_dom_node_t *cell;
@@ -658,6 +662,9 @@ struct LayoutReuseCache {
     bool style_growth_blocked;
     size_t style_mask;
     size_t style_shortfall;
+    /* Since the sizes were last cleared, a style went or was not kept:
+       its element may still have a size measured under it. */
+    bool style_unkept;
     bool font_publication_active;
     /* A stylesheet picture was laid out as content (`content: url()`), so
        the arrival of one can change sizes. */
@@ -2013,6 +2020,33 @@ static inline size_t layout_pointer_hash(const void *pointer)
    the layout subsystem. */
 
 AlignItems flex_item_alignment(const ComputedStyle *container, const ComputedStyle *item);
+/* Physical columns start on the inline side in horizontal writing,
+   but on the block side in vertical writing. Keep text direction intact. */
+static inline bool flex_column_from_right(const ComputedStyle *style)
+{
+    unsigned mode = computed_style_writing_mode(style);
+    bool right = mode == STYLE_WRITING_HORIZONTAL_TB
+        ? computed_style_direction_rtl(style) : mode == STYLE_WRITING_VERTICAL_RL;
+    return right != style->flex_wrap_reverse;
+}
+/* In vertical writing modes, layout_block_turn_axes() folds RTL into
+   FLEX_COLUMN_REVERSE / flex_wrap_reverse so physical reflection follows the
+   vertical inline axis. Writing-mode start/end already follow RTL, so cancel
+   that fold when resolving start/end via style_align_content_in_axis(). */
+static inline bool flex_vertical_rtl(const ComputedStyle *style)
+{
+    return computed_style_writing_mode(style) != STYLE_WRITING_HORIZONTAL_TB
+        && computed_style_direction_rtl(style);
+}
+static inline bool flex_column_justify_reversed(const ComputedStyle *style,
+                                                bool physical_reverse)
+{
+    return physical_reverse != flex_vertical_rtl(style);
+}
+static inline bool flex_row_align_reversed(const ComputedStyle *style)
+{
+    return style->flex_wrap_reverse != flex_vertical_rtl(style);
+}
 void layout_align_positioned_flex_item(LayoutContext *context,
     const ComputedStyle *style, int content_x, int content_y,
     int content_width, int content_height, const FlatItem *item);
@@ -2132,6 +2166,8 @@ void layout_bidi_scale_commands(
 void layout_bidi_rebase_command(
     LayoutDocument *layout, size_t command_index, int old_x_fixed);
 DrawCommand *layout_add_command(LayoutDocument *layout, DrawCommand command);
+bool layout_image_shadow(LayoutContext *context, const ComputedStyle *style,
+                         const DrawCommand *image);
 bool layout_add_text_shadow_commands(
     LayoutContext *context, const ComputedStyle *style,
     const DrawCommand *text);
@@ -2694,6 +2730,8 @@ bool layout_unloaded_image_ratio(const Stylesheet *sheet,
    authored line-height below one line (BBC wraps images in line-height:0)
    would stack every wrapped line on the first, so it uses `normal`. */
 ComputedStyle layout_alt_text_flow_style(const ComputedStyle *style);
+void layout_mark_flowed_alt(LayoutDocument *layout, size_t start,
+                            lxb_dom_node_t *node);
 int resolve_declared_length(const Stylesheet *sheet, int value, bool percent, int reference);
 /* Boxes beside one another keep what rounding took from their percentage
    widths and margins, in 64ths of a pixel, so that three thirds fill a row

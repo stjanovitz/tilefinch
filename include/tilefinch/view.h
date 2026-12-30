@@ -99,6 +99,21 @@ enum {
     TILEFINCH_DOWNLOAD_GENERATED = 2
 };
 
+/* CSS media and matchMedia preferences, fixed for one view. No flags:
+   coarse pointer, no hover, reduced motion, no contrast preference. */
+enum {
+    TILEFINCH_MEDIA_POINTER_FINE = 1,
+    TILEFINCH_MEDIA_POINTER_NONE = 2,
+    TILEFINCH_MEDIA_HOVER = 4,
+    TILEFINCH_MEDIA_ADDITIONAL_COARSE = 8,
+    TILEFINCH_MEDIA_ADDITIONAL_FINE = 16,
+    TILEFINCH_MEDIA_ADDITIONAL_HOVER = 32,
+    TILEFINCH_MEDIA_ALLOW_MOTION = 64,
+    TILEFINCH_MEDIA_CONTRAST_MORE = 128,
+    TILEFINCH_MEDIA_CONTRAST_LESS = 256,
+    TILEFINCH_MEDIA_INVERTED_COLORS = 512
+};
+
 typedef struct {
     size_t struct_size; /* Set by tilefinch_view_config_init. Append fields only. */
     int width;
@@ -161,6 +176,8 @@ typedef struct {
        reload and history. Only map exact trusted URLs. Never use a page
        URL as a path. NETWORK delegates, REFUSE never falls through. */
     bool resolve_pages;
+    /* size_t alignment keeps this beyond the preceding version's padding. */
+    size_t media_preferences;
 } TilefinchViewConfig;
 
 /* Defaults: 800x480, 32 MiB, JavaScript enabled. */

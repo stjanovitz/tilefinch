@@ -282,6 +282,7 @@ struct TilefinchWasmInstance {
     TilefinchWasmInstance *next_native;
     bool counted_live;
     bool owns_runtime_operation;
+    Budget *previous_runtime_budget;
     /* The finite interpreter ceiling bounds a single call; the host realm's
        existing watchdog bounds aggregate task time across calls/instances. */
     JSContext *active_context;
@@ -881,8 +882,9 @@ static void wasm_runtime_release_if_idle(void)
     memset(&wasm_runtime_state, 0, sizeof(wasm_runtime_state));
 }
 
-static bool wasm_runtime_enter(Budget *budget)
+static bool wasm_runtime_enter(Budget *budget, Budget **previous_budget_out)
 {
+    if (previous_budget_out != NULL) *previous_budget_out = NULL;
     if (budget == NULL) return false;
 #if defined(TILEFINCH_HAVE_WAMR_COMPONENT)
     if (!wasm_component_load()) return false;
@@ -935,13 +937,15 @@ static bool wasm_runtime_enter(Budget *budget)
         wasm_runtime_set_log_level(WASM_LOG_LEVEL_ERROR);
         wasm_runtime_state.initialized = true;
     }
-#ifdef TILEFINCH_HOST_VIEWS
-    wasm_runtime_state.budget = budget;
-#endif
     if (wasm_runtime_state.active_operations == SIZE_MAX) {
         wasm_runtime_release_if_idle();
         return false;
     }
+#ifdef TILEFINCH_HOST_VIEWS
+    if (previous_budget_out != NULL)
+        *previous_budget_out = wasm_runtime_state.budget;
+    wasm_runtime_state.budget = budget;
+#endif
     wasm_runtime_state.active_operations++;
     return true;
 }
@@ -950,16 +954,20 @@ static bool wasm_runtime_enter(Budget *budget)
    themselves: a validate/compile/instantiate sequence within one task would
    otherwise initialize the runtime once per step. The realm releases it at
    task boundaries and teardown (js_wasm_release_idle_runtime). */
-static void wasm_runtime_leave(void)
+static void wasm_runtime_leave(Budget *previous_budget)
 {
     if (wasm_runtime_state.active_operations != 0)
         wasm_runtime_state.active_operations--;
 #ifdef TILEFINCH_HOST_VIEWS
-    /* An operation nested in an export call (an import that validates,
-       compiles or instantiates) hands the budget back to that call, not to
-       NULL, so the rest of the call stays charged to its context. */
-    if (wasm_runtime_state.active_operations == 0)
-        wasm_runtime_state.budget = wasm_runtime_state.pushed_budget;
+    /* Restore the enclosing operation's budget (or the enclosing export
+       call's pushed budget when the outermost operation exits) so nested
+       cross-context validate/compile/instantiate never leave a stale
+       Budget pointer active. */
+    wasm_runtime_state.budget = wasm_runtime_state.active_operations == 0
+        ? wasm_runtime_state.pushed_budget
+        : previous_budget;
+#else
+    (void) previous_budget;
 #endif
 }
 
@@ -998,11 +1006,12 @@ static void wasm_instance_release_native(TilefinchWasmInstance *instance)
     Budget *budget = instance->budget;
     bool counted_live = instance->counted_live;
     bool owns_runtime_operation = instance->owns_runtime_operation;
+    Budget *previous_runtime_budget = instance->previous_runtime_budget;
     budget_free(budget, instance);
     if (counted_live && wasm_runtime_state.live_instances != 0)
         wasm_runtime_state.live_instances--;
     if (owns_runtime_operation)
-        wasm_runtime_leave();
+        wasm_runtime_leave(previous_runtime_budget);
 }
 
 static void wasm_instance_destroy(
@@ -1135,10 +1144,10 @@ bool js_wasm_guard_buffer_transfer(JSContext *realm)
             realm, wasm_guarded_buffer_transfer, 0, (int) i, 1, &original);
         JS_FreeValue(realm, original);
         ok = !JS_IsException(guarded)
-            && JS_DefinePropertyValueStr(
+            && js_rt_define_prop_flags(
                    realm, guarded, "name", JS_NewString(realm, names[i]),
                    JS_PROP_CONFIGURABLE | JS_PROP_THROW) > 0
-            && JS_DefinePropertyValueStr(
+            && js_rt_define_prop_flags(
                    realm, prototype, names[i], JS_DupValue(realm, guarded),
                    JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE
                        | JS_PROP_THROW) > 0;
@@ -1512,10 +1521,14 @@ static JSValue js_wasm_call_export(
                      - trace_started_us));
     }
     if (!wasm_memory_refresh(context, instance, false)) {
+        JS_FreeValue(context, instance->pending_import_exception);
+        instance->pending_import_exception = JS_UNDEFINED;
         wasm_runtime_set_exception(instance->instance, NULL);
         return JS_EXCEPTION;
     }
     if (!wasm_task_checkpoint(context)) {
+        JS_FreeValue(context, instance->pending_import_exception);
+        instance->pending_import_exception = JS_UNDEFINED;
         wasm_runtime_set_exception(instance->instance, NULL);
         return JS_EXCEPTION;
     }
@@ -1688,19 +1701,19 @@ static JSValue wasm_global_export(
     }
     JSValue object = JS_NewObject(context);
     if (JS_IsException(object)) return JS_EXCEPTION;
-    bool okay = JS_DefinePropertyValueStr(
+    bool okay = js_rt_define_prop_flags(
             context, object, "__tilefinchWasmGlobal",
             JS_NewBool(context, true), 0) >= 0
-        && JS_DefinePropertyValueStr(
+        && js_rt_define_prop_flags(
             context, object, "__tilefinchWasmInstance",
             JS_DupValue(context, instance_object), 0) >= 0
-        && JS_DefinePropertyValueStr(
+        && js_rt_define_prop_flags(
             context, object, "__tilefinchWasmName",
             JS_NewString(context, name), 0) >= 0
-        && JS_DefinePropertyValueStr(
+        && js_rt_define_prop_flags(
             context, object, "__tilefinchWasmType",
             JS_NewString(context, type), 0) >= 0
-        && JS_DefinePropertyValueStr(
+        && js_rt_define_prop_flags(
             context, object, "__tilefinchWasmMutable",
             JS_NewBool(context, global.is_mutable), 0) >= 0;
     if (!okay) {
@@ -2011,7 +2024,8 @@ static int wasm_validate_source(
         JS_ThrowInternalError(context, "WebAssembly runtime is detached");
         return -1;
     }
-    if (!wasm_runtime_enter(bridge->budget)) {
+    Budget *previous_runtime_budget = NULL;
+    if (!wasm_runtime_enter(bridge->budget, &previous_runtime_budget)) {
         JS_FreeValue(context, source_owner);
         JS_ThrowOutOfMemory(context);
         return -1;
@@ -2020,7 +2034,7 @@ static int wasm_validate_source(
         bridge->budget, BUDGET_CATEGORY_JAVASCRIPT, source_length);
     if (validation_copy == NULL) {
         JS_FreeValue(context, source_owner);
-        wasm_runtime_leave();
+        wasm_runtime_leave(previous_runtime_budget);
         JS_ThrowOutOfMemory(context);
         return -1;
     }
@@ -2032,7 +2046,7 @@ static int wasm_validate_source(
         || wasm_module_cache_descriptors(cache, candidate);
     if (candidate != NULL) wasm_runtime_unload(candidate);
     budget_free(bridge->budget, validation_copy);
-    wasm_runtime_leave();
+    wasm_runtime_leave(previous_runtime_budget);
     if (!cached) {
         JS_FreeValue(context, source_owner);
         JS_ThrowOutOfMemory(context);
@@ -2061,6 +2075,14 @@ JSValue js_wasm_compile(
     DomBridge *bridge = JS_GetContextOpaque(context);
     if (bridge == NULL || bridge->budget == NULL)
         return JS_ThrowInternalError(context, "WebAssembly runtime is detached");
+    if (bridge->document != NULL
+        && !tilefinch_security_gate_eval_allowed(
+               &bridge->document->content_security_policy,
+               TILEFINCH_SECURITY_EVAL_WASM, bridge->dynamic_code_allowed)) {
+        return wasm_throw_runtime(
+            context, "WebAssembly compile failed",
+            "Content Security Policy blocks WebAssembly compilation");
+    }
     TilefinchWasmModule *module = budget_calloc_category(
         bridge->budget, BUDGET_CATEGORY_JAVASCRIPT, 1u, sizeof(*module));
     if (module == NULL) return JS_ThrowOutOfMemory(context);
@@ -2262,12 +2284,13 @@ JSValue js_wasm_module_info(
         }
         return result;
     }
-    if (!wasm_runtime_enter(module->budget))
+    Budget *previous_runtime_budget = NULL;
+    if (!wasm_runtime_enter(module->budget, &previous_runtime_budget))
         return JS_ThrowOutOfMemory(context);
     uint8_t *copy = budget_malloc_category(
         module->budget, BUDGET_CATEGORY_JAVASCRIPT, module->length);
     if (copy == NULL) {
-        wasm_runtime_leave();
+        wasm_runtime_leave(previous_runtime_budget);
         return JS_ThrowOutOfMemory(context);
     }
     memcpy(copy, module->bytes, module->length);
@@ -2276,7 +2299,7 @@ JSValue js_wasm_module_info(
         copy, module->length, error, sizeof(error));
     if (inspected == NULL) {
         budget_free(module->budget, copy);
-        wasm_runtime_leave();
+        wasm_runtime_leave(previous_runtime_budget);
         return wasm_throw_runtime(
             context, "WebAssembly module inspection failed", error);
     }
@@ -2286,7 +2309,7 @@ JSValue js_wasm_module_info(
     if (count < 0 || count > (int32_t) TILEFINCH_WASM_MAX_EXPORTS) {
         wasm_runtime_unload(inspected);
         budget_free(module->budget, copy);
-        wasm_runtime_leave();
+        wasm_runtime_leave(previous_runtime_budget);
         return JS_ThrowRangeError(
             context, "WebAssembly descriptor count exceeds Tilefinch limits");
     }
@@ -2328,7 +2351,7 @@ JSValue js_wasm_module_info(
     }
     wasm_runtime_unload(inspected);
     budget_free(module->budget, copy);
-    wasm_runtime_leave();
+    wasm_runtime_leave(previous_runtime_budget);
     return result;
 }
 
@@ -2505,7 +2528,17 @@ JSValue js_wasm_instantiate(
         JS_FreeValue(context, source_owner);
         return JS_ThrowInternalError(context, "WebAssembly runtime is detached");
     }
-    if (!wasm_runtime_enter(bridge->budget)) {
+    if (bridge->document != NULL
+        && !tilefinch_security_gate_eval_allowed(
+               &bridge->document->content_security_policy,
+               TILEFINCH_SECURITY_EVAL_WASM, bridge->dynamic_code_allowed)) {
+        JS_FreeValue(context, source_owner);
+        return wasm_throw_runtime(
+            context, "WebAssembly compile failed",
+            "Content Security Policy blocks WebAssembly instantiation");
+    }
+    Budget *previous_runtime_budget = NULL;
+    if (!wasm_runtime_enter(bridge->budget, &previous_runtime_budget)) {
         JS_FreeValue(context, source_owner);
         return JS_ThrowOutOfMemory(context);
     }
@@ -2519,7 +2552,7 @@ JSValue js_wasm_instantiate(
     if (instance == NULL || instance->module_bytes == NULL) {
         if (instance != NULL) budget_free(bridge->budget, instance);
         JS_FreeValue(context, source_owner);
-        wasm_runtime_leave();
+        wasm_runtime_leave(previous_runtime_budget);
         return JS_ThrowOutOfMemory(context);
     }
     instance->budget = bridge->budget;
@@ -2533,6 +2566,7 @@ JSValue js_wasm_instantiate(
     instance->memory_object = JS_UNDEFINED;
     instance->pending_import_exception = JS_UNDEFINED;
     instance->owns_runtime_operation = true;
+    instance->previous_runtime_budget = previous_runtime_budget;
     instance->module_length = source_length;
     memcpy(instance->module_bytes, source, source_length);
     JS_FreeValue(context, source_owner);
@@ -2588,8 +2622,11 @@ JSValue js_wasm_instantiate(
     }
     JSContext *previous_context = instance->active_context;
     instance->active_context = context;
+    WasmBudgetScope instantiate_budget =
+        wasm_runtime_push_budget(instance->budget);
     instance->instance = wasm_runtime_instantiate_ex(
         instance->module, &instantiate, error, sizeof(error));
+    wasm_runtime_pop_budget(instantiate_budget);
     instance->active_context = previous_context;
     if (instance->instance == NULL) {
         /* An import invoked by the start function may have thrown. Surface
@@ -2627,8 +2664,10 @@ JSValue js_wasm_instantiate(
             return JS_EXCEPTION;
         }
     }
+    WasmBudgetScope exec_budget = wasm_runtime_push_budget(instance->budget);
     instance->execution = wasm_runtime_create_exec_env(
         instance->instance, TILEFINCH_WASM_STACK_BYTES);
+    wasm_runtime_pop_budget(exec_budget);
     if (instance->execution == NULL) {
         wasm_instance_destroy(JS_GetRuntime(context), instance);
         return JS_ThrowOutOfMemory(context);
@@ -2738,6 +2777,8 @@ JSValue js_wasm_instantiate(
                 exported.name);
         }
         if (JS_IsException(value)) {
+            instance->owns_runtime_operation = false;
+            wasm_runtime_leave(previous_runtime_budget);
             JS_FreeValue(context, exports);
             JS_FreeValue(context, instance_object);
             return JS_EXCEPTION;
@@ -2746,17 +2787,21 @@ JSValue js_wasm_instantiate(
             && js_rt_define_field(
                    context, exports, exported.name, value) < 0) {
             /* js_rt_define_field consumes value even when it fails. */
+            instance->owns_runtime_operation = false;
+            wasm_runtime_leave(previous_runtime_budget);
             JS_FreeValue(context, exports);
             JS_FreeValue(context, instance_object);
             return JS_EXCEPTION;
         }
     }
     if (js_rt_define_field(context, instance_object, "exports", exports) < 0) {
+        instance->owns_runtime_operation = false;
+        wasm_runtime_leave(previous_runtime_budget);
         JS_FreeValue(context, instance_object);
         return JS_EXCEPTION;
     }
     instance->owns_runtime_operation = false;
-    wasm_runtime_leave();
+    wasm_runtime_leave(previous_runtime_budget);
     return instance_object;
 }
 

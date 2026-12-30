@@ -187,6 +187,7 @@ static bool safe_ascii(
     const uint8_t *bytes, size_t length, bool filename)
 {
     if (length == 0) return false;
+    if (filename && bytes[0] == '.') return false;
     for (size_t index = 0; index < length; index++) {
         unsigned value = bytes[index];
         if (filename) {
@@ -196,6 +197,8 @@ static bool safe_ascii(
                   || value == '.' || value == '_' || value == '-')) {
                 return false;
             }
+            if (value == '.' && index + 1u < length && bytes[index + 1u] == '.')
+                return false;
         } else if (value < 0x20u || value > 0x7eu) {
             return false;
         }

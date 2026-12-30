@@ -23,8 +23,8 @@ layout gate, not a claim that every live search result or downloaded image is
 covered.
 
 The reduced markup preserves the nested percentage-width text input,
-`appearance:none`, anonymous CSS table, and 1% submit column of the
-search-page layout that exposed the original regression. It is not a redistributed live page,
+`appearance:none`, anonymous CSS table, and 1% submit column of a real
+search page's layout. It is not a redistributed live page,
 nor a claim that these engine goldens are Chrome fidelity references. The
 separate fidelity scoreboard retains that role.
 
@@ -40,7 +40,6 @@ never updates references. A deliberate reference change requires inspecting
 the candidate images, explaining the improved behavior, and re-running the
 full host suite; do not accept a new reference merely to clear a failure.
 
-No private capture corpus is required for this check. Scroll-gate negative
-control: temporarily hiding the sixth result while
-preserving its layout makes `results-lower` fail with 16,759 changed pixels.
-Removing that fault restores the exact match; the references were not changed.
+No private capture corpus is required for this check. To confirm that the
+scroll gate still catches a missing result, temporarily hide the sixth result
+while preserving its layout: `results-lower` must fail.

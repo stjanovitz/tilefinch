@@ -302,5 +302,11 @@ void navigation_arm_next_commit_local(NavigationSession *session, bool armed)
     if (session != NULL) session->next_commit_local = armed;
 }
 
+void navigation_arm_next_commit_installed_app(NavigationSession *session,
+                                              bool armed)
+{
+    if (session != NULL) session->next_commit_installed_app = armed;
+}
+
 _Static_assert(NAVIGATION_PRELOAD_LIMIT <= SCRIPT_PRELOADED_SCRIPT_LIMIT,
                "the map of preloaded scripts has room for every preload");

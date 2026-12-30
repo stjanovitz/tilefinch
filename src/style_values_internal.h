@@ -442,7 +442,10 @@ typedef struct {
        line between two repetitions exists. Zero tracks when there are none. */
     uint8_t repeat_start;
     uint8_t repeat_tracks;
-    uint8_t repeat_fits;
+    union {
+        uint8_t repeat_fits;
+        uint8_t subgrid_lines; /* One copy of a name-only auto-fill group. */
+    };
     uint8_t line_names[GRID_TRACK_REPEAT_LIMIT + 1]
                       [STYLE_GRID_LINE_NAMES_PER_LINE];
     uint8_t track_types[GRID_TRACK_REPEAT_LIMIT];

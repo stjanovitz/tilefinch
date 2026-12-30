@@ -360,8 +360,8 @@ static bool overflow_cache_build(TileCache *cache)
 
     /* Transient sweep state: the sorted clip boxes and three index
        lists. */
-    uint64_t *order = budget_malloc(
-        cache->budget, clip_count * (sizeof(uint64_t) + 3u * sizeof(uint32_t)));
+    uint64_t *order = budget_alloc_array(
+        cache->budget, clip_count, sizeof(uint64_t) + 3u * sizeof(uint32_t));
     if (order == NULL) return false;
     uint32_t *sweep_storage = (uint32_t *) (order + clip_count);
     size_t clip_at = 0;
@@ -392,10 +392,10 @@ static bool overflow_cache_build(TileCache *cache)
         budget_free(cache->budget, order);
         return false;
     }
-    overflow->parent_indices = budget_malloc(
-        cache->budget, layout->node_box_count * sizeof(uint32_t));
-    overflow->scroll_values = budget_malloc(
-        cache->budget, layout->node_box_count * 2u * sizeof(int));
+    overflow->parent_indices = budget_alloc_array(
+        cache->budget, layout->node_box_count, sizeof(uint32_t));
+    overflow->scroll_values = budget_alloc_array(
+        cache->budget, layout->node_box_count, 2u * sizeof(int));
     overflow->clip_boxes = budget_calloc(
         cache->budget, clip_count, sizeof(*overflow->clip_boxes));
     overflow->geometry = budget_calloc(
@@ -453,6 +453,7 @@ static bool overflow_cache_build(TileCache *cache)
             .rounded_ordinal = rounded_ordinal
         };
     }
+    overflow->layout_generation = layout->build_generation;
     overflow->rounded_count = rounded;
     layout_positioned_clip_index_prepare(layout, &overflow->positioned);
     cache->overflow_cache = overflow;
@@ -487,6 +488,11 @@ static uint64_t overflow_fixed_geometry_signature(const TileCache *cache);
 bool render_overflow_cache_prepare(TileCache *cache)
 {
     if (cache->overflow_cache_disabled) return false;
+    if (cache->overflow_cache != NULL
+        && cache->overflow_cache->layout_generation
+               != cache->layout->build_generation) {
+        render_overflow_cache_destroy(cache);
+    }
     if (cache->overflow_cache == NULL && !overflow_cache_build(cache)) {
         cache->overflow_cache_disabled = true;
         cache->overflow_cache_fallbacks++;
@@ -941,6 +947,7 @@ typedef struct {
 
 struct RenderOverlayIndex {
     const LayoutDocument *layout;
+    uint64_t layout_generation;
     size_t count;
     size_t fixed_count;
     size_t sticky_count;
@@ -1025,8 +1032,8 @@ static void overlay_sticky_rows_fill(TileCache *cache,
         / OVERLAY_STICKY_RUN;
     /* A few are cheaper to paint than to ask about. */
     if (runs < 4u) return;
-    index->sticky_rows = budget_malloc(cache->budget,
-                                       runs * sizeof(*index->sticky_rows));
+    index->sticky_rows = budget_alloc_array(cache->budget,
+                                            runs, sizeof(*index->sticky_rows));
     for (size_t run = 0; index->sticky_rows != NULL && run < runs; run++) {
         int top = INT_MAX, bottom = INT_MIN;
         for (size_t at = run * OVERLAY_STICKY_RUN;
@@ -1053,6 +1060,7 @@ static const struct RenderOverlayIndex *overlay_index_prepare(TileCache *cache)
     const LayoutDocument *layout = cache->layout;
     struct RenderOverlayIndex *index = cache->overlay_index;
     if (index != NULL && index->layout == layout
+        && index->layout_generation == layout->build_generation
         && index->count == layout->count
         && index->fixed_count == layout->fixed_count
         && index->sticky_count == layout->sticky_count
@@ -1088,12 +1096,12 @@ static const struct RenderOverlayIndex *overlay_index_prepare(TileCache *cache)
                 sticky_entries <= RENDER_OVERLAY_INDEX_LIMIT;
             if (!index->fixed_indexed) fixed_entries = 0;
             if (!index->sticky_indexed) sticky_entries = 0;
-            index->fixed = fixed_entries == 0 ? NULL : budget_malloc(
-                cache->budget, fixed_entries * sizeof(*index->fixed));
-            index->sticky = sticky_entries == 0 ? NULL : budget_malloc(
-                cache->budget, sticky_entries * sizeof(*index->sticky));
-            index->raised = raised_runs == 0 ? NULL : budget_malloc(
-                cache->budget, raised_runs * sizeof(*index->raised));
+            index->fixed = fixed_entries == 0 ? NULL : budget_alloc_array(
+                cache->budget, fixed_entries, sizeof(*index->fixed));
+            index->sticky = sticky_entries == 0 ? NULL : budget_alloc_array(
+                cache->budget, sticky_entries, sizeof(*index->sticky));
+            index->raised = raised_runs == 0 ? NULL : budget_alloc_array(
+                cache->budget, raised_runs, sizeof(*index->raised));
             cache->overlay_index = index;
             if ((raised_runs != 0 && index->raised == NULL)
                 || (fixed_entries != 0 && index->fixed == NULL)
@@ -1144,6 +1152,7 @@ static const struct RenderOverlayIndex *overlay_index_prepare(TileCache *cache)
         raised_runs = runs;
     }
     index->layout = layout;
+    index->layout_generation = layout->build_generation;
     index->count = layout->count;
     index->fixed_count = layout->fixed_count;
     index->sticky_count = layout->sticky_count;
@@ -1445,10 +1454,10 @@ bool render_build_fixed_cache(TileCache *cache, int viewport_width,
                                         sizeof(*cache->fixed_pixels));
     cache->fixed_alpha = budget_calloc(cache->budget, pixels,
                                        sizeof(*cache->fixed_alpha));
-    cache->fixed_row_first = budget_malloc(
-        cache->budget, height * sizeof(*cache->fixed_row_first));
-    cache->fixed_row_last = budget_malloc(
-        cache->budget, height * sizeof(*cache->fixed_row_last));
+    cache->fixed_row_first = budget_alloc_array(
+        cache->budget, height, sizeof(*cache->fixed_row_first));
+    cache->fixed_row_last = budget_alloc_array(
+        cache->budget, height, sizeof(*cache->fixed_row_last));
     if (cache->fixed_pixels == NULL || cache->fixed_alpha == NULL
         || cache->fixed_row_first == NULL || cache->fixed_row_last == NULL) {
         budget_free(cache->budget, cache->fixed_row_last);
@@ -2143,10 +2152,10 @@ static bool build_sticky_cache(TileCache *cache, int scroll_y,
                                          sizeof(*cache->sticky_pixels));
     cache->sticky_alpha = budget_calloc(cache->budget, pixels,
                                         sizeof(*cache->sticky_alpha));
-    cache->sticky_row_first = budget_malloc(
-        cache->budget, height * sizeof(*cache->sticky_row_first));
-    cache->sticky_row_last = budget_malloc(
-        cache->budget, height * sizeof(*cache->sticky_row_last));
+    cache->sticky_row_first = budget_alloc_array(
+        cache->budget, height, sizeof(*cache->sticky_row_first));
+    cache->sticky_row_last = budget_alloc_array(
+        cache->budget, height, sizeof(*cache->sticky_row_last));
     if (cache->sticky_pixels == NULL || cache->sticky_alpha == NULL
         || cache->sticky_row_first == NULL || cache->sticky_row_last == NULL) {
         render_sticky_cache_clear(cache);
@@ -2531,23 +2540,56 @@ void render_paint_focus_outline(uint16_t *frame, size_t frame_pixels,
     if (frame == NULL || viewport_width <= 0 || viewport_height <= 0
         || frame_pixels < (size_t) viewport_width * viewport_height
         || width <= 0 || height <= 0) return;
-    int left = x - 2, top = y - 2;
-    int right = x + width + 1, bottom = y + height + 1;
+    int64_t left = (int64_t) x - 2, top = (int64_t) y - 2;
+    int64_t right = (int64_t) x + width + 1;
+    int64_t bottom = (int64_t) y + height + 1;
+    if (right < 0 || bottom < 0 || left >= viewport_width
+        || top >= viewport_height) return;
     uint16_t white = rgb565(0xffffff);
     uint16_t blue = rgb565(0x0a84ff);
-    for (int px = left; px <= right; px++) {
-        focus_pixel(frame, viewport_width, viewport_height, px, top, white);
-        focus_pixel(frame, viewport_width, viewport_height, px, bottom, white);
-        focus_pixel(frame, viewport_width, viewport_height, px, top + 1, blue);
-        focus_pixel(frame, viewport_width, viewport_height, px, bottom - 1,
-                    blue);
+    int64_t px_begin = left < 0 ? 0 : left;
+    int64_t px_end = right >= viewport_width ? (int64_t) viewport_width - 1 : right;
+    bool draw_h = (top >= 0 && top < viewport_height)
+        || (bottom >= 0 && bottom < viewport_height)
+        || (top + 1 >= 0 && top + 1 < viewport_height)
+        || (bottom - 1 >= 0 && bottom - 1 < viewport_height);
+    if (draw_h) {
+        for (int64_t px = px_begin; px <= px_end; px++) {
+            if (top >= 0 && top < viewport_height)
+                focus_pixel(frame, viewport_width, viewport_height,
+                            (int) px, (int) top, white);
+            if (bottom >= 0 && bottom < viewport_height)
+                focus_pixel(frame, viewport_width, viewport_height,
+                            (int) px, (int) bottom, white);
+            if (top + 1 >= 0 && top + 1 < viewport_height)
+                focus_pixel(frame, viewport_width, viewport_height,
+                            (int) px, (int) (top + 1), blue);
+            if (bottom - 1 >= 0 && bottom - 1 < viewport_height)
+                focus_pixel(frame, viewport_width, viewport_height,
+                            (int) px, (int) (bottom - 1), blue);
+        }
     }
-    for (int py = top; py <= bottom; py++) {
-        focus_pixel(frame, viewport_width, viewport_height, left, py, white);
-        focus_pixel(frame, viewport_width, viewport_height, right, py, white);
-        focus_pixel(frame, viewport_width, viewport_height, left + 1, py, blue);
-        focus_pixel(frame, viewport_width, viewport_height, right - 1, py,
-                    blue);
+    int64_t py_begin = top < 0 ? 0 : top;
+    int64_t py_end = bottom >= viewport_height ? (int64_t) viewport_height - 1 : bottom;
+    bool draw_v = (left >= 0 && left < viewport_width)
+        || (right >= 0 && right < viewport_width)
+        || (left + 1 >= 0 && left + 1 < viewport_width)
+        || (right - 1 >= 0 && right - 1 < viewport_width);
+    if (draw_v) {
+        for (int64_t py = py_begin; py <= py_end; py++) {
+            if (left >= 0 && left < viewport_width)
+                focus_pixel(frame, viewport_width, viewport_height,
+                            (int) left, (int) py, white);
+            if (right >= 0 && right < viewport_width)
+                focus_pixel(frame, viewport_width, viewport_height,
+                            (int) right, (int) py, white);
+            if (left + 1 >= 0 && left + 1 < viewport_width)
+                focus_pixel(frame, viewport_width, viewport_height,
+                            (int) (left + 1), (int) py, blue);
+            if (right - 1 >= 0 && right - 1 < viewport_width)
+                focus_pixel(frame, viewport_width, viewport_height,
+                            (int) (right - 1), (int) py, blue);
+        }
     }
 }
 
@@ -2585,35 +2627,59 @@ void render_paint_authored_focus_outline(
         || width <= 0 || height <= 0 || outline_width <= 0
         || outline_style == STYLE_OUTLINE_NONE || alpha == 0) return;
     if (outline_width > 16) outline_width = 16;
-    int outset = outline_offset + outline_width;
-    int left = x - outset, top = y - outset;
-    int right = x + width + outset - 1;
-    int bottom = y + height + outset - 1;
+    int64_t outset = (int64_t) outline_offset + outline_width;
+    int64_t left = (int64_t) x - outset, top = (int64_t) y - outset;
+    int64_t right = (int64_t) x + width + outset - 1;
+    int64_t bottom = (int64_t) y + height + outset - 1;
+    if (right < 0 || bottom < 0 || left >= viewport_width
+        || top >= viewport_height) return;
     for (int line = 0; line < outline_width; line++) {
-        int line_left = left + line, line_top = top + line;
-        int line_right = right - line, line_bottom = bottom - line;
+        int64_t line_left = left + line, line_top = top + line;
+        int64_t line_right = right - line, line_bottom = bottom - line;
         if (line_left > line_right || line_top > line_bottom) break;
-        for (int px = line_left; px <= line_right; px++) {
-            int position = px - line_left;
-            if (!focus_outline_pattern(
-                    outline_style, position, outline_width)) continue;
-            paint_authored_focus_pixel(
-                frame, viewport_width, viewport_height,
-                px, line_top, color, alpha);
-            paint_authored_focus_pixel(
-                frame, viewport_width, viewport_height,
-                px, line_bottom, color, alpha);
+        bool top_in = line_top >= 0 && line_top < viewport_height;
+        bool bottom_in = line_bottom >= 0 && line_bottom < viewport_height;
+        if (top_in || bottom_in) {
+            int64_t px_begin = line_left < 0 ? 0 : line_left;
+            int64_t px_end = line_right >= viewport_width
+                ? (int64_t) viewport_width - 1 : line_right;
+            for (int64_t px = px_begin; px <= px_end; px++) {
+                int64_t pos64 = px - line_left;
+                int position = pos64 > INT_MAX ? (int) (pos64 % (outline_width * 6))
+                    : (int) pos64;
+                if (!focus_outline_pattern(
+                        outline_style, position, outline_width)) continue;
+                if (top_in)
+                    paint_authored_focus_pixel(
+                        frame, viewport_width, viewport_height,
+                        (int) px, (int) line_top, color, alpha);
+                if (bottom_in)
+                    paint_authored_focus_pixel(
+                        frame, viewport_width, viewport_height,
+                        (int) px, (int) line_bottom, color, alpha);
+            }
         }
-        for (int py = line_top + 1; py < line_bottom; py++) {
-            int position = py - line_top;
-            if (!focus_outline_pattern(
-                    outline_style, position, outline_width)) continue;
-            paint_authored_focus_pixel(
-                frame, viewport_width, viewport_height,
-                line_left, py, color, alpha);
-            paint_authored_focus_pixel(
-                frame, viewport_width, viewport_height,
-                line_right, py, color, alpha);
+        bool left_in = line_left >= 0 && line_left < viewport_width;
+        bool right_in = line_right >= 0 && line_right < viewport_width;
+        if ((left_in || right_in) && line_top + 1 < line_bottom) {
+            int64_t py_begin = line_top + 1 < 0 ? 0 : line_top + 1;
+            int64_t py_end = line_bottom - 1 >= viewport_height
+                ? (int64_t) viewport_height - 1 : line_bottom - 1;
+            for (int64_t py = py_begin; py <= py_end; py++) {
+                int64_t pos64 = py - line_top;
+                int position = pos64 > INT_MAX ? (int) (pos64 % (outline_width * 6))
+                    : (int) pos64;
+                if (!focus_outline_pattern(
+                        outline_style, position, outline_width)) continue;
+                if (left_in)
+                    paint_authored_focus_pixel(
+                        frame, viewport_width, viewport_height,
+                        (int) line_left, (int) py, color, alpha);
+                if (right_in)
+                    paint_authored_focus_pixel(
+                        frame, viewport_width, viewport_height,
+                        (int) line_right, (int) py, color, alpha);
+            }
         }
     }
 }

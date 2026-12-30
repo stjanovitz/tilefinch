@@ -85,7 +85,10 @@ static int layout_block_replaced_auto_width(LayoutContext *context,
     }
     LayoutReplacedInfo replaced;
     layout_replaced_info(context, node, style, &replaced);
-    bool available_image = (replaced.available || replaced.ratio_only)
+    /* Inline SVG has a usable viewBox ratio before a bitmap exists, even
+       when a single presentation attribute supplies its other dimension. */
+    bool available_image = (replaced.available || replaced.ratio_only
+                            || node->local_name == LXB_TAG_SVG)
         && !replaced.fallback_dimensions;
     int intrinsic_width = replaced.natural_width;
     int intrinsic_height = replaced.natural_height;
@@ -715,7 +718,7 @@ bool layout_list_reserve(LayoutContext *context, void *list, size_t *capacity,
     void *items;
     memcpy(&items, list, sizeof(items));
     size_t wanted = *capacity == 0 ? 8 : *capacity * 2;
-    items = budget_realloc(context->layout->budget, items, wanted * size);
+    items = budget_realloc_array(context->layout->budget, items, wanted, size);
     if (items == NULL) return false;
     memcpy(list, &items, sizeof(items));
     *capacity = wanted;
@@ -1917,7 +1920,7 @@ static void align_column_item(LayoutContext *context, const LayoutBlockFlowState
     if (!box) return;
     int left = item->style.margin.left, right = item->style.margin.right;
     int free = flow->content_width - box->width - left - right;
-    bool trailing = (alignment == ALIGN_END) != computed_style_direction_rtl(flow->style);
+    bool trailing = (alignment == ALIGN_END) != flex_column_from_right(flow->style);
     int target = flow->content_x + left
         + (alignment == ALIGN_CENTER ? free / 2 : trailing ? free : 0);
     int dx = target - box->x;
@@ -2180,7 +2183,8 @@ static JustifyContent layout_block_column_justify(const ComputedStyle *style,
     bool reversed, int free_height)
 {
     return style_align_content_for_space(
-        style_align_content_in_axis(style->justify_content, reversed),
+        style_align_content_in_axis(style->justify_content,
+            flex_column_justify_reversed(style, reversed)),
         free_height);
 }
 
@@ -3054,17 +3058,17 @@ static bool layout_block_flow_children(LayoutContext *context,
             if (column_flex
                 && (item_alignment == ALIGN_CENTER
                     || item_alignment == ALIGN_END
-                    || computed_style_direction_rtl(style))
+                    || flex_column_from_right(style))
                 && !cross_auto) {
                 align_column_item(context, flow, flow_item, item_alignment);
             } else if (cross_auto && assigned_column_cross_size) {
                 /* The auto margins take the free space the item left. */
                 align_column_item(context, flow, flow_item,
                     !flow_item->style.margin_left_auto
-                        ? (computed_style_direction_rtl(style)
+                        ? (flex_column_from_right(style)
                                ? ALIGN_END : ALIGN_START)
                     : flow_item->style.margin_right_auto ? ALIGN_CENTER
-                    : computed_style_direction_rtl(style)
+                    : flex_column_from_right(style)
                         ? ALIGN_START : ALIGN_END);
             }
             line->y = child_bottom;
@@ -3534,7 +3538,13 @@ static lxb_dom_node_t *layout_clip_path_element(const LayoutContext *context,
     if (context->document == NULL || context->document->html == NULL)
         return NULL;
     lxb_dom_node_t *root = lxb_dom_interface_node(context->document->html);
-    for (lxb_dom_node_t *node = root; node != NULL;) {
+    size_t visited = 0;
+    for (lxb_dom_node_t *node = root; node != NULL
+         && visited < DOCUMENT_TRAVERSAL_NODE_LIMIT; visited++) {
+        if ((visited & 255u) == 255u
+            && !layout_cooperate((LayoutContext *) context, node)) {
+            return NULL;
+        }
         if (node->type == LXB_DOM_NODE_TYPE_ELEMENT) {
             lxb_dom_attr_t *attr = lxb_dom_interface_element(node)->attr_id;
             size_t length = 0;
@@ -3566,6 +3576,7 @@ static void layout_clip_drawn(const LayoutContext *context,
     const ClipShape *shape, int width, int height, const int box[4],
     ClipShapeRegion *region)
 {
+    if (width <= 0 || height <= 0) return;
     ClipMarkup markup = {.budget = context->layout->budget};
     int inner[2] = {width - box[1] - box[3], height - box[0] - box[2]};
     char head[96];
@@ -4083,23 +4094,22 @@ static TILEFINCH_OUT_OF_LINE int layout_block_overflow_bottom(
 static TILEFINCH_OUT_OF_LINE void layout_block_turn_axes(
     ComputedStyle *style, unsigned writing_mode)
 {
-    switch (style->flex_direction) {
-    case FLEX_ROW:
-        style->flex_direction = FLEX_COLUMN;
-        break;
-    case FLEX_ROW_REVERSE:
-        style->flex_direction = FLEX_COLUMN_REVERSE;
-        break;
-    case FLEX_COLUMN:
-        style->flex_direction =
-            writing_mode == STYLE_WRITING_VERTICAL_RL
-                ? FLEX_ROW_REVERSE : FLEX_ROW;
-        break;
-    case FLEX_COLUMN_REVERSE:
-        style->flex_direction =
-            writing_mode == STYLE_WRITING_VERTICAL_RL
-                ? FLEX_ROW : FLEX_ROW_REVERSE;
-        break;
+    if (style->display == DISPLAY_FLEX || style->display == DISPLAY_INLINE_FLEX) {
+        bool rtl = computed_style_direction_rtl(style);
+        int gap = style->gap;
+        style->gap = style->row_gap;
+        style->row_gap = gap;
+        if (style->flex_direction == FLEX_ROW || style->flex_direction == FLEX_ROW_REVERSE) {
+            bool reverse = style->flex_direction == FLEX_ROW_REVERSE;
+            style->flex_direction = reverse != rtl ? FLEX_COLUMN_REVERSE : FLEX_COLUMN;
+        } else {
+            /* The physical row placer already mirrors horizontal rows for
+               RTL. Compensate here: direction reverses the vertical axis. */
+            bool reverse = style->flex_direction == FLEX_COLUMN_REVERSE;
+            bool right = writing_mode == STYLE_WRITING_VERTICAL_RL;
+            style->flex_direction = (reverse != right) != rtl ? FLEX_ROW_REVERSE : FLEX_ROW;
+            style->flex_wrap_reverse = style->flex_wrap_reverse != rtl;
+        }
     }
     /* The half turn that makes sideways lines read upwards would put
        these upside down. A label meant to stand in a narrow column is

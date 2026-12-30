@@ -226,5 +226,22 @@ int main(void)
         for (int col = 0; col < 172; ++col)
             changed += header[row][col] != pixels[row + 10][col + 240];
     CHECK(changed > 0);
+    /* Extreme SVG text transforms and huge stroke widths must not write
+       out of bounds or leak Budget memory during rasterization. */
+    {
+        static const unsigned char extreme_svg[] =
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"64\">"
+            "<text x=\"10\" y=\"30\" font-size=\"16\" fill=\"#112233\" "
+            "stroke=\"#ff0000\" stroke-width=\"1e38\" "
+            "transform=\"scale(1,-1e12)\">-</text></svg>";
+        Budget svg_budget;
+        budget_init(&svg_budget, 2u * 1024u * 1024u);
+        ImageResource svg_img = {0};
+        if (psp_image_decode(&svg_budget, extreme_svg, sizeof(extreme_svg) - 1u,
+                             64, &svg_img)) {
+            image_resource_free_decoded(&svg_budget, svg_img.pixels);
+        }
+        CHECK(svg_budget.current == 0);
+    }
     return 0;
 }

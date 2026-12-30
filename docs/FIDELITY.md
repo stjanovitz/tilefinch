@@ -267,7 +267,10 @@ references are not.
 The rules of a `<style>` element inside an SVG picture apply to it, and the
 rules of the page to an inline `<svg>` and to the symbols, gradients and clips
 it takes from elsewhere in the page. Lines take their `<marker>` elements. A
-`<pattern>` fill, a filter and `<foreignObject>` are not drawn.
+`<pattern>` fill and `<foreignObject>` are not drawn. The only filters drawn
+are drop and inset shadows on a picture's sole visible shape, within fixed
+limits (`src/image_svg_shadows.inc`); a shape with any other filter is drawn
+without it.
 
 An inline `<svg>` without a viewBox keeps one unit to a CSS pixel whatever
 the size of its box, which cuts it; with `overflow: visible` it shows what
@@ -558,18 +561,18 @@ set.
 ## Registered custom properties
 
 `CSS.registerProperty` and `@property` apply one set of registration rules
-within the existing 256-property and custom-value bounds: a custom property
-name, a syntax string that parses, an initial value for any syntax but `*`,
-and a computationally independent initial value for `<length>`. Only
-`<length>` is computed as a type; any other valid syntax (Tailwind's
-`<color>`, for example) keeps its initial value and inheritance but is
-substituted as untyped tokens and is not interpolated by type. Registered
-`em`/`rem`/`ch` lengths inherit computed pixels rather than being evaluated
-again against a descendant's font. Registrations survive stylesheet rebuilds,
-override same-name `@property` rules, and are not reused across documents.
-The callable is lazy so unused registration support does not consume a
-JavaScript wrapper in small realms. This is not full Properties and Values
-API coverage.
+with at most 8,192 registrations (`STYLE_REGISTERED_PROPERTY_LIMIT`) and
+bounded values: a custom property name, a syntax string that parses, an
+initial value for any syntax but `*`, and a computationally independent
+initial value for `<length>`. Only `<length>` is computed as a type; any other
+valid syntax (Tailwind's `<color>`, for example) keeps its initial value and
+inheritance but is substituted as untyped tokens and is not interpolated by
+type. Registered `em`/`rem`/`ch` lengths inherit computed pixels rather than
+being evaluated again against a descendant's font. Registrations survive
+stylesheet rebuilds, override same-name `@property` rules, and are not reused
+across documents. The callable is lazy so unused registration support does not
+consume a JavaScript wrapper in small realms. This is not full Properties and
+Values API coverage.
 
 ## Known evidence limits
 

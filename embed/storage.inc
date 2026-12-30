@@ -59,6 +59,11 @@ bool tilefinch_view_in_portal(const TilefinchView *v)
     return active(v) && browser_engine_captive_portal_active(v->engine);
 }
 
+bool tilefinch_view_is_network_document(const TilefinchView *v)
+{
+    return active(v) && browser_engine_is_network_document(v->engine);
+}
+
 bool tilefinch_view_portal_redirect(TilefinchView *v, const char *from, const char *to)
 {
     return active(v) && from && to && browser_engine_portal_accept_target(v->engine, from, to);

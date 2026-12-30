@@ -257,6 +257,23 @@ static inline bool fetch_background_redirect_cookie_overflow_fatal(
         || status_code == 308;
 }
 
+/* Whether a response's body is a redirect's: the next hop is requested
+   whoever follows it, so the body is neither published nor charged to the
+   response's limits. */
+static inline bool fetch_background_redirect_body_unread(
+    long status_code, bool has_location)
+{
+    return fetch_background_redirect_cookie_overflow_fatal(
+        false, status_code, has_location);
+}
+
+/* Enough of an unread redirect body has arrived: a longer one is cut off,
+   which ends the hop as the redirect it is, not as a failure. */
+static inline bool fetch_background_redirect_drain_ended(size_t drained)
+{
+    return drained > 64u * 1024u;
+}
+
 /* A redirect that will be followed lost part of its Location, so following
    it would open another address. The worker keeps the field in a buffer of
    `capacity` bytes, for the browser thread (a single hop's redirect) or for

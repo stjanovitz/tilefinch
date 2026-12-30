@@ -102,37 +102,39 @@ maximum blend operations. In
 equation is kept and reported by `getParameter(BLEND_EQUATION_ALPHA)` but,
 like a separate alpha factor, never shows in the opaque buffer.
 
-Only a draw with blending off, or with `FUNC_ADD` and factors that are
-`ZERO`, `ONE`, `SRC_ALPHA`, `ONE_MINUS_SRC_ALPHA` or drawn as one of them,
-gets the antialiasing fringe. The fringe is a partial-coverage
-blend over the buffer, which has no exact form for `FUNC_SUBTRACT`,
-`FUNC_REVERSE_SUBTRACT`, `MIN_EXT` or `MAX_EXT` (a multisample buffer would
-clamp each sample before averaging), nor for a colour or constant factor: on
-the GE the fringe is an alpha blend, which would draw the edge of a multiply
-as a plain mix. three.js r128's `MultiplyBlending` (`ZERO`, `SRC_COLOR`) and
-`SubtractiveBlending` (`ZERO`, `ONE_MINUS_SRC_COLOR`), with or without
-`premultipliedAlpha`, draw as WebGL does, and a `CustomBlending` material
-draws with any equation and factors in the table above. Stencil and polygon
-offset setters are accepted and have no effect. An
-explicit `antialias:true` enables a bounded edge-coverage mode rather than a
-second multisample framebuffer: the PSP GE adds hardware-smoothed line and
-eligible triangle fringes, while the host fallback uses four fixed coverage
-samples only for triangle rasterization. There the pixel centre still decides
-which triangle owns a pixel (watertight, top-left fill rule), and the samples
-only add a partial-coverage fringe where a triangle misses the centre, so
-triangles that share an edge never let the clear colour through. On PSP, full-clear opaque frames also
-use a bounded temporal edge pass during small camera motion. It reprojects a
-limited number of preceding fringe samples at low alpha, resets across large
-camera, surface, or context changes, and never blends the filled scene. This
-avoids full-frame history, long trails, and another framebuffer while making
-camera shake more stable. It keeps all ordinary vertex and work ceilings.
-Leave it off for deliberately pixelated art or when a measured scene needs
-every last millisecond. Check the returned context attributes and queried
-limits instead of assuming desktop defaults.
+Only a draw with blending off, or with `FUNC_ADD` and factors that are `ZERO`,
+`ONE`, `SRC_ALPHA`, `ONE_MINUS_SRC_ALPHA` or drawn as one of them, gets the
+antialiasing fringe. The fringe is a partial-coverage blend over the buffer,
+which has no exact form for `FUNC_SUBTRACT`, `FUNC_REVERSE_SUBTRACT`,
+`MIN_EXT` or `MAX_EXT` (a multisample buffer would clamp each sample before
+averaging), nor for a colour or constant factor: on the GE the fringe is an
+alpha blend, which would draw the edge of a multiply as a plain mix. three.js
+r128's `MultiplyBlending` (`ZERO`, `SRC_COLOR`) and `SubtractiveBlending`
+(`ZERO`, `ONE_MINUS_SRC_COLOR`), with or without `premultipliedAlpha`, draw as
+WebGL does, and a `CustomBlending` material draws with any equation and
+factors in the table above. The polygon offset setter is accepted and has no
+effect; the stencil setters have none in a context that did not request
+stencil. An explicit `antialias:true` enables a bounded edge-coverage mode
+rather than a second multisample framebuffer: the PSP GE adds
+hardware-smoothed line and eligible triangle fringes, while the host fallback
+uses four fixed coverage samples only for triangle rasterization. There the
+pixel centre still decides which triangle owns a pixel (watertight, top-left
+fill rule), and the samples only add a partial-coverage fringe where a
+triangle misses the centre, so triangles that share an edge never let the
+clear colour through. On PSP, full-clear opaque frames also use a bounded
+temporal edge pass during small camera motion. It reprojects a limited number
+of preceding fringe samples at low alpha, resets across large camera, surface,
+or context changes, and never blends the filled scene. This avoids full-frame
+history, long trails, and another framebuffer while making camera shake more
+stable. It keeps all ordinary vertex and work ceilings. Leave it off for
+deliberately pixelated art or when a measured scene needs every last
+millisecond. Check the returned context attributes and queried limits instead
+of assuming desktop defaults.
 
 `getSupportedExtensions()` lists `ANGLE_instanced_arrays`, `EXT_blend_minmax`,
-`OES_vertex_array_object` and `TILEFINCH_repeated_frame_commands`. Enable
-each with `getExtension()` before using its constants or functions.
+`OES_vertex_array_object` and `WEBGL_lose_context`, and, in a context that did
+not request stencil, `TILEFINCH_repeated_frame_commands`. Enable each with
+`getExtension()` before using its constants or functions.
 
 ## Use shaders the GE can translate
 
@@ -609,17 +611,18 @@ and shares GE command ownership with the media presenter rather than adding a
 second graphics authority. Texture generations avoid re-uploading unchanged
 pixels within one native `(realm epoch, canvas handle)` owner: textures a
 frame keeps using stay resident, and a new one takes a free gap, evicting the
-least recently used textures the frame does not use; fresh realms,
-context restoration, canvas changes, and the video layout's reuse of the
-EDRAM texture region clear that authority before lookup. Page-owned command,
-buffer, texture, depth, and presentation memory is charged through `Budget`,
-so a failed allocation or an oversized scene refuses the operation without
-growing a hidden heap. The one fixed block outside `Budget` is the 64 KiB GE
-display list, whose size does not depend on the scene: a realm's first frame
-takes it from the heap, later frames reuse it, and it is freed when the realm
-that last rendered ends (every frame waits for the GE before returning, so the
-GE never reads it after that). If the heap cannot supply it, that flush fails
-and the context is lost, as for any other allocation failure.
+least recently used textures the frame does not use; fresh realms, context
+restoration, canvas changes, and the video layout's reuse of the EDRAM texture
+region clear that authority before lookup. Page-owned command, buffer,
+texture, depth, and presentation memory is charged through `Budget`, so a
+failed allocation or an oversized scene refuses the operation without growing
+a hidden heap. The one fixed block outside `Budget` is the 64 KiB GE display
+list, whose size does not depend on the scene: a realm's first frame takes it
+from the heap, later frames reuse it, and it is freed when the realm that last
+rendered ends (every frame waits up to 50 ms for the GE before returning; if
+the GE does not finish in that time, later GE frames are refused). If the heap
+cannot supply it, that flush fails and the context is lost, as for any other
+allocation failure.
 
 PSP draw translation first counts the exact bounded vertex requirement, then
 charges only that much scratch for the submission. All emitted vertices occupy

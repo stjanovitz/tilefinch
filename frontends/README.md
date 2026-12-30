@@ -47,19 +47,19 @@ time to be available. It includes the Tilefinch engine library, fonts, and
 an application-menu entry (the menu needs `$HOME/.local/bin` on its PATH).
 See [Linux packaging](linux/README.md) and [macOS packaging](macos/README.md).
 
-The local Home's YouTube and Wikipedia shortcuts open ordinary websites.
-The PSP's native video-site interface is not part of the desktop SDK.
-Use `--no-home` to start blank, `--fixture /path/to/page.html` to load a local
+The local Home's YouTube and Wikipedia shortcuts open ordinary websites. The
+PSP's native video-site interface is not part of the desktop SDK. Use
+`--no-home` to start blank, `--fixture /path/to/page.html` to load a local
 HTML file, or `--url https://example.org/` to open a URL. Pass these directly
-to the executable on Linux. With macOS `open`, put `--args` before them.
-Both desktop examples default to a 384 MiB page budget. Use
-`--memory-mib 32` to try a smaller budget (`--args --memory-mib 32` with
-`open`). The accepted range is 16–512 MiB. This sets a ceiling, not a
-reservation. Above 32 MiB the engine allows larger script bundles and
-scales image counts and decoded storage with the view budget. At the
-desktop default, the page and script-created images (such as raster map
-tiles) each have room for up to 192 entries and 48 MiB of decoded pixels.
-Both draw from the same view budget. The per-download limit is unchanged.
+to the executable on Linux. With macOS `open`, put `--args` before them. Both
+desktop examples default to a 384 MiB page budget. Use `--memory-mib 32` to
+try a smaller budget (`--args --memory-mib 32` with `open`). The accepted
+range is 16–512 MiB. This sets a ceiling, not a reservation. Above 32 MiB the
+engine allows larger script bundles and scales image counts and decoded
+storage with the view budget. At the desktop default, the page has room for up
+to 192 images and script-created images (such as raster map tiles) for up to
+512, each with up to 48 MiB of decoded pixels. Both draw from the same view
+budget. The per-download limit is unchanged.
 
 - Use the mouse or trackpad to scroll and click, or use Tab and Return for focus and activation.
 - Click the address field to place the caret, or press Ctrl/Cmd+L to select the

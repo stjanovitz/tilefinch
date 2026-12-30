@@ -1,4 +1,5 @@
 #include "tilefinch/multiplayer_protocol.h"
+#include "tilefinch/binary_cursor.h"
 
 #include <string.h>
 
@@ -48,28 +49,44 @@ bool tilefinch_multiplayer_packet_decode(
 {
     if (bytes == NULL || packet == NULL
         || length < TILEFINCH_MULTIPLAYER_WIRE_HEADER_BYTES
-        || length > TILEFINCH_MULTIPLAYER_WIRE_PACKET_LIMIT
-        || multiplayer_read_u32(bytes) != TILEFINCH_MULTIPLAYER_WIRE_MAGIC
-        || bytes[4] != TILEFINCH_MULTIPLAYER_WIRE_VERSION
-        || !multiplayer_packet_kind_valid(bytes[5])
-        || (bytes[6] & ~1u) != 0 || bytes[7] != 0)
+        || length > TILEFINCH_MULTIPLAYER_WIRE_PACKET_LIMIT)
         return false;
-    size_t payload_length = multiplayer_read_u16(bytes + 22);
-    if (payload_length != length - TILEFINCH_MULTIPLAYER_WIRE_HEADER_BYTES
-        || payload_length > TILEFINCH_MULTIPLAYER_MESSAGE_LIMIT)
+    TfCursor cursor = tf_cursor_init(bytes, length);
+    uint32_t magic = 0u, game_hash = 0u, sender = 0u, receiver = 0u, cookie = 0u;
+    uint16_t sequence = 0u, payload_length = 0u;
+    uint8_t version = 0u, kind = 0u, flags = 0u, reserved = 0u;
+    if (!tf_cursor_read_u32_be(&cursor, &magic)
+        || !tf_cursor_read_u8(&cursor, &version)
+        || !tf_cursor_read_u8(&cursor, &kind)
+        || !tf_cursor_read_u8(&cursor, &flags)
+        || !tf_cursor_read_u8(&cursor, &reserved)
+        || !tf_cursor_read_u32_be(&cursor, &game_hash)
+        || !tf_cursor_read_u32_be(&cursor, &sender)
+        || !tf_cursor_read_u32_be(&cursor, &receiver)
+        || !tf_cursor_read_u16_be(&cursor, &sequence)
+        || !tf_cursor_read_u16_be(&cursor, &payload_length)
+        || !tf_cursor_read_u32_be(&cursor, &cookie))
         return false;
-    uint32_t game_hash = multiplayer_read_u32(bytes + 8);
-    uint32_t sender = multiplayer_read_u32(bytes + 12);
-    if (game_hash == 0 || sender == 0) return false;
+    if (magic != TILEFINCH_MULTIPLAYER_WIRE_MAGIC
+        || version != TILEFINCH_MULTIPLAYER_WIRE_VERSION
+        || !multiplayer_packet_kind_valid(kind)
+        || (flags & ~1u) != 0 || reserved != 0
+        || game_hash == 0 || sender == 0
+        || payload_length > TILEFINCH_MULTIPLAYER_MESSAGE_LIMIT
+        || payload_length != tf_cursor_remaining(&cursor))
+        return false;
+    const uint8_t *payload = NULL;
+    if (!tf_cursor_read_slice(&cursor, payload_length, &payload))
+        return false;
     *packet = (TilefinchMultiplayerWirePacket) {
-        .kind = (TilefinchMultiplayerPacketKind) bytes[5],
+        .kind = (TilefinchMultiplayerPacketKind) kind,
         .game_hash = game_hash,
         .sender = sender,
-        .receiver = multiplayer_read_u32(bytes + 16),
-        .cookie = multiplayer_read_u32(bytes + 24),
-        .sequence = multiplayer_read_u16(bytes + 20),
-        .binary = (bytes[6] & 1u) != 0,
-        .payload = bytes + TILEFINCH_MULTIPLAYER_WIRE_HEADER_BYTES,
+        .receiver = receiver,
+        .cookie = cookie,
+        .sequence = sequence,
+        .binary = (flags & 1u) != 0,
+        .payload = payload,
         .payload_length = payload_length
     };
     return true;

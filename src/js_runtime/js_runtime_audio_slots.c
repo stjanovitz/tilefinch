@@ -1512,7 +1512,8 @@ static JSValue audio_slot_analyser_data(JSContext *ctx, JSValueConst self, int a
         else
             for (size_t i = 0; i < count; i++) {
                 float v = floorf(128.0f * (1.0f + time[i]));
-                ((uint8_t *) out)[i] = (uint8_t) (v < 0 ? 0 : v > 255 ? 255 : v);
+                ((uint8_t *) out)[i] = (uint8_t) (
+                    !(v > 0.0f) ? 0 : v >= 255.0f ? 255 : (int) v);
             }
         return JS_UNDEFINED;
     }
@@ -1801,6 +1802,9 @@ static bool audio_slot_curve_values(JSContext *ctx, JSValueConst object, float *
             return false;
         }
         uint8_t *bytes = JS_GetArrayBuffer(ctx, &storage, owner);
+        if (bytes == NULL && JS_HasException(ctx)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        }
         bool valid = bytes && element == 4 && offset <= storage && length <= storage - offset &&
                      length % 4 == 0;
         size_t n = valid ? length / 4 : 0;

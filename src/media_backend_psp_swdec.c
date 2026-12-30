@@ -3184,8 +3184,8 @@ static bool swdec_reset_perform(
     memset(backend->au_slots, 0, sizeof(backend->au_slots));
     for (unsigned i = 0; i < SWDEC_RING_SLOTS; i++) {
         SwdecVideoSlot *slot = &backend->slots[i];
+        if (slot->quarantined) continue;
         slot->claimed = false;
-        slot->quarantined = false;
         atomic_store_explicit(
             &slot->retire_when_unborrowed, false, memory_order_release);
         atomic_store_explicit(
@@ -3603,13 +3603,22 @@ static void swdec_destroy(void *opaque)
         budget_free(backend->budget, backend->jobs[i].packet);
     budget_free(backend->budget, backend->au_bytes);
     budget_free(backend->budget, backend->parameter_sets);
+    bool rgb_pool_quarantined = false;
+    bool slot_borrowed = false;
     for (unsigned i = 0; i < SWDEC_RING_SLOTS; i++) {
+        if (backend->slots[i].quarantined || backend->slots[i].readers != 0u) {
+            swdec_quarantined = true;
+            if (backend->slots[i].readers != 0u) slot_borrowed = true;
+            if (backend->rgb_slot_pooled[i]) rgb_pool_quarantined = true;
+            continue;
+        }
         if (backend->rgb_slot_pooled[i])
             media_psp_me_pool_unclaim(backend->rgb_slots[i]);
         else
             budget_free(backend->budget, backend->rgb_slots[i]);
     }
-    budget_reservation_release(&backend->rgb_pool_reservation);
+    if (!rgb_pool_quarantined)
+        budget_reservation_release(&backend->rgb_pool_reservation);
     if (backend->aux_arena_pooled) {
         media_psp_me_pool_unclaim(backend->aux_arena);
         budget_reservation_release(&backend->aux_arena_reservation);
@@ -3622,7 +3631,7 @@ static void swdec_destroy(void *opaque)
     } else {
         budget_free(backend->budget, backend->decoder_arena);
     }
-    budget_free(backend->budget, backend);
+    if (!slot_borrowed) budget_free(backend->budget, backend);
 }
 
 #include "swdec/swdec_audio_start.inc"

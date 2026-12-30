@@ -142,6 +142,7 @@ bool layout_block_replaced_section(LayoutContext *context,
                 &command, style->object_position_x,
                 style->object_position_y);
             layout_place_inline_svg(&command, style);
+            if (!layout_image_shadow(context, style, &command)) return false;
             if (layout_add_command(context->layout, command) == NULL) {
                 return false;
             }
@@ -257,8 +258,10 @@ bool layout_block_missing_image_alt(LayoutContext *context,
     const char *alt = document_attribute(node, "alt", &alt_length);
     if (alt != NULL && alt_length != 0) {
         ComputedStyle alt_style = layout_alt_text_flow_style(style);
+        size_t start = context->layout->count;
         if (!flow_text(context, line, alt, alt_length, &alt_style,
                        NULL, 0, NULL)) return false;
+        layout_mark_flowed_alt(context->layout, start, node);
         /* This replaced element has no intrinsic/declared box yet.
            Its flowed fallback must reserve its final line before the
            replaced-content tail skips ordinary child-line flushing. */

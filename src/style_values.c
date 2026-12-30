@@ -1726,8 +1726,11 @@ bool style_parse_color_with_alpha(const Stylesheet *sheet, const char *text,
                                    size_t length, uint32_t *color,
                                    uint8_t *alpha)
 {
-    return style_parse_color_with_alpha_depth(
+    struct StyleLongValue *mark = sheet == NULL ? NULL : sheet->long_values;
+    bool ok = style_parse_color_with_alpha_depth(
         sheet, text, length, color, alpha, 0);
+    style_long_values_end(sheet, mark);
+    return ok;
 }
 
 bool style_parse_color(const Stylesheet *sheet, const char *text,
@@ -2527,11 +2530,8 @@ bool style_next_top_level_token(const char *text, size_t length,
     return true;
 }
 
-/* `to <side>` / `to <corner>`.  Corners are approximated with the 45-degree
-   diagonals: the true CSS "magic corner" angle depends on the box aspect
-   ratio, which is not known at parse time and is not worth a second
-   resolution pass on this device. A `prefixed` gradient names the side it
-   starts from, without `to`. */
+/* Preserve a corner keyword until paint knows the tile's aspect ratio.
+   A prefixed gradient names the side it starts from, without "to". */
 static bool gradient_side_angle(const char *text, size_t length,
                                 bool prefixed, uint16_t *angle)
 {
@@ -2560,6 +2560,7 @@ static bool gradient_side_angle(const char *text, size_t length,
         if (strcmp(normalized, sides[i].name + (prefixed ? 3 : 0)) == 0) {
             *angle = (uint16_t) ((sides[i].angle + (prefixed ? 180u : 0u))
                                  % 360u);
+            if (*angle % 90u) *angle |= STYLE_GRADIENT_CORNER;
             return true;
         }
     }
@@ -5606,9 +5607,13 @@ bool style_font_family_is_monospace(const char *text, size_t length)
 bool style_parse_font_shorthand(const Stylesheet *sheet, const char *text,
                                  size_t length, ComputedStyle *font)
 {
+    struct StyleLongValue *mark = sheet == NULL ? NULL : sheet->long_values;
     char small[STYLE_CUSTOM_RESOLVED_CAPACITY];
     char *resolved = style_resolve_text(sheet, text, length, small);
-    return resolved != NULL && style_parse_resolved_font(sheet, resolved, font, NULL);
+    bool ok = resolved != NULL
+        && style_parse_resolved_font(sheet, resolved, font, NULL);
+    style_long_values_end(sheet, mark);
+    return ok;
 }
 
 bool style_parse_resolved_font(const Stylesheet *sheet, const char *resolved,
@@ -6230,6 +6235,32 @@ static bool grid_parse_repeat(GridTrackParse *parse, const char *text,
         return false;
     /* A function's result is rounded and brought into the range. */
     count = floor(count + 0.5);
+    if (tracks->subgrid) {
+        if (fits) return false;
+        unsigned first_line = parse->subgrid_line;
+        parse->repeated = true;
+        if (!grid_parse_tracks(parse, text + body, length - body, limit)
+            || first_line == parse->subgrid_line) return false;
+        parse->repeated = false;
+        unsigned lines = parse->subgrid_line - first_line;
+        if (automatic) {
+            if (parse->subgrid_line > limit + 1u) return false;
+            tracks->repeat_start = (uint8_t) first_line;
+            tracks->repeat_tracks = (uint8_t) lines;
+        } else {
+            /* Even a huge count copies at most the retained line slots. */
+            while (--count >= 1 && parse->subgrid_line <= limit) {
+                for (unsigned i = 0; i < lines && parse->subgrid_line <= limit; i++) {
+                    unsigned to = parse->subgrid_line++;
+                    memcpy(parse->names[to], parse->names[first_line + i],
+                           sizeof(parse->names[to]));
+                    memcpy(parse->name_lengths[to], parse->name_lengths[first_line + i],
+                           sizeof(parse->name_lengths[to]));
+                }
+            }
+        }
+        return true;
+    }
     unsigned first = tracks->track_count;
     parse->repeated = true;
     do {
@@ -6264,7 +6295,6 @@ static bool grid_parse_tracks(GridTrackParse *parse, const char *text,
                 return false;
             continue;
         }
-        if (parse->tracks.subgrid) return false;
         size_t start = at;
         for (int depth = 0; at < length; at++) {
             char character = text[at];
@@ -6281,6 +6311,7 @@ static bool grid_parse_tracks(GridTrackParse *parse, const char *text,
                 return false;
             continue;
         }
+        if (parse->tracks.subgrid) return false;
         uint8_t type = GRID_TRACK_AUTO;
         unsigned value = 0, minimum = 0;
         if (!style_parse_grid_track(parse->sheet, token, used, &type, &value,
@@ -6342,6 +6373,8 @@ static unsigned grid_retain_tracks(Stylesheet *sheet, const char *value,
     *subgrid = tracks->subgrid != 0;
     if (!grid_parse_tracks(&parse, value, strlen(value), limit)
         || (tracks->track_count == 0 && !*subgrid)) return 0;
+    if (*subgrid) tracks->subgrid_lines = (uint8_t)
+        (parse.subgrid_line > limit ? limit + 1u : parse.subgrid_line);
     for (unsigned i = 0; tracks->repeat_tracks != 0
                          && i < tracks->track_count; i++)
         if (!grid_track_definite(tracks, i)) return 0;
@@ -6795,7 +6828,7 @@ bool stylesheet_grid_automatic_repeat(
 {
     const StyleGridTrackTemplate *template =
         style_grid_track_template(sheet, container, rows);
-    if (template == NULL || template->repeat_tracks == 0) return false;
+    if (template == NULL || template->subgrid || template->repeat_tracks == 0) return false;
     *start = template->repeat_start;
     *tracks = template->repeat_tracks;
     *fits = template->repeat_fits != 0;
@@ -6871,7 +6904,22 @@ static const uint8_t *grid_line_names(const Stylesheet *sheet,
     const StyleGridTrackTemplate *template =
         style_grid_track_template(sheet, container, rows);
     if (template == NULL || line > GRID_TRACK_REPEAT_LIMIT) return none;
-    if (template->subgrid) return template->line_names[line];
+    if (template->subgrid) {
+        /* A subgrid borrows its tracks. Its repeat bits hold the inherited
+           span, so auto-fill can reserve positions for trailing groups. */
+        unsigned span = computed_style_grid_repeats(container, rows);
+        if (span && line > span) return none;
+        unsigned group = template->repeat_tracks;
+        if (span && group && line >= template->repeat_start) {
+            unsigned fixed = template->subgrid_lines - group;
+            unsigned room = span + 1 > fixed ? span + 1 - fixed : 0;
+            unsigned repeated = room - room % group;
+            unsigned offset = line - template->repeat_start;
+            line = template->repeat_start + (offset < repeated
+                ? offset % group : group + offset - repeated);
+        }
+        return line < template->subgrid_lines ? template->line_names[line] : none;
+    }
     return line > stylesheet_grid_track_count(sheet, container, rows)
         ? none : template->line_names[
             grid_held_index(template, container, rows, line, true)];
@@ -7153,7 +7201,16 @@ bool stylesheet_serialize_grid_template_tracks(
         grid_text_append(&text, "none");
         return !text.failed;
     }
-    if (template->subgrid) grid_text_append(&text, "subgrid");
+    if (template->subgrid) {
+        grid_text_append(&text, "subgrid");
+        unsigned first = template->repeat_start, group = template->repeat_tracks;
+        for (unsigned i = 0; i < template->subgrid_lines; i++) {
+            if (group && i == first) grid_text_append(&text, " repeat(auto-fill, ");
+            grid_text_names(sheet, &text, template->line_names[i], NULL, false, true);
+            if (group && i + 1 == first + group) grid_text_append(&text, ")");
+        }
+        return !text.failed;
+    }
     /* One repetition of an automatic repeat() stands for all of them. */
     ComputedStyle once = *container;
     computed_style_set_grid_repeats(&once, rows, 1u);
@@ -7161,8 +7218,7 @@ bool stylesheet_serialize_grid_template_tracks(
     const uint8_t *seam = group == 0 ? NULL
         : template->line_names[first + group];
     unsigned count = stylesheet_grid_track_count(sheet, &once, rows);
-    unsigned lines = template->subgrid ? GRID_TRACK_REPEAT_LIMIT : count;
-    for (unsigned line = 0; line <= lines; line++) {
+    for (unsigned line = 0; line <= count; line++) {
         const uint8_t *names = grid_line_names(sheet, &once, rows, line);
         bool starts = group != 0 && line == first;
         bool ends = group != 0 && line == first + group;
@@ -7198,6 +7254,8 @@ bool stylesheet_serialize_used_grid_columns(
     unsigned start = 0, group = 0;
     bool fits = false;
     ComputedStyle used = *container;
+    if (subgrid && count >= origin && count - origin <= GRID_TRACK_REPEAT_LIMIT)
+        computed_style_set_grid_repeats(&used, false, count - origin);
     if (stylesheet_grid_automatic_repeat(sheet, container, false, &start,
                                          &group, &fits)) {
         unsigned once = stylesheet_grid_track_count(sheet, container, false);

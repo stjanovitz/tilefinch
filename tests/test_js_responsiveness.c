@@ -2373,7 +2373,7 @@ static int test_runtime_task_time_slice(void)
         CHECK(script_runtime_advance(runtime, 16, 16, &result));
         JSValue value = JS_Eval(runtime->context, "taskOrder", 9, "<check>", 0);
         const char *order = JS_ToCString(runtime->context, value);
-        static const char *expected[] = { "p0m", "p0ms1m", "p0ms1m2m" };
+        static const char *expected[] = { "ps0m", "ps0m1m", "ps0m1m2m" };
         CHECK(order != NULL && strcmp(order, expected[i]) == 0);
         JS_FreeCString(runtime->context, order);
         JS_FreeValue(runtime->context, value);
@@ -12953,7 +12953,7 @@ int main(int argc, char **argv)
         "parent.removeChild(child);child.setAttribute('data-after','yes');"
         "let invalidMargin=false,invalidThreshold=false;"
         "try{new IntersectionObserver(()=>{},{rootMargin:'1em'})}"
-        "catch(error){invalidMargin=error instanceof SyntaxError}"
+        "catch(error){invalidMargin=error instanceof DOMException&&error.name==='SyntaxError'}"
         "try{new IntersectionObserver(()=>{},{threshold:2})}"
         "catch(error){invalidThreshold=error instanceof RangeError}"
         "const io=new IntersectionObserver(()=>{},"

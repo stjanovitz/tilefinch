@@ -46,7 +46,7 @@ bool tilefinch_view_commit_local_html(TilefinchView *v, const char *url,
     if (!active(v) || draft_waiting(v) || !html || !url || length > v->load.document_limit)
         return false;
     if (reset_style) (void)browser_engine_set_user_css(v->engine, "", 0);
-    if (!browser_engine_commit_html(v->engine, url, html, length, record_history)) return false;
+    if (!browser_engine_commit_generated_html(v->engine, url, html, length, record_history)) return false;
     invalidate_page_handles(v);
     return true;
 }

@@ -57,8 +57,8 @@ typedef struct {
     SceUID event;
     SceUID thread;
     atomic_int stop_requested;
-    atomic_bool setup_active;
-    atomic_bool poll_active;
+    /* Set but while the worker is parked on its event with no work. */
+    atomic_bool worker_busy;
     SceUID owner_thread;
     uint64_t setup_yield_finished_us;
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
@@ -239,6 +239,7 @@ static void fetch_background_reset_response_headers(
     slot->result.response_referrer_policy_metadata_valid = true;
     slot->result.response_security_headers_truncated = false;
     slot->result.set_cookies_truncated = false;
+    slot->redirect_drain_bytes = 0;
     atomic_store_explicit(
         &slot->headers_state, FETCH_BACKGROUND_HEADERS_EMPTY,
         memory_order_release);
@@ -468,9 +469,16 @@ static size_t fetch_background_receive_body(
         &fetch_background.body_callbacks, 1u, memory_order_relaxed);
     size_t length = size * count;
     slot->last_progress_us = fetch_background_now_us();
-    /* Redirect bodies are neither exposed nor charged to the final response. */
-    if (slot->header_status >= 300 && slot->header_status < 400)
-        return length;
+    /* Whoever follows the redirect. Cut off at a bound, so a slow or huge
+       body cannot hold a worker lane (fetch_background_finish_easy). Other
+       3xx responses keep their body. */
+    if (fetch_background_redirect_body_unread(
+            slot->header_status, slot->location_present)) {
+        slot->redirect_drain_bytes += length;
+        return fetch_background_redirect_drain_ended(
+            slot->redirect_drain_bytes) ? 0 : length;
+    }
+    if (slot->header_status == 304) return length;
     if (slot->streaming
         && atomic_load_explicit(
                &slot->chunk_state, memory_order_acquire)
@@ -849,11 +857,11 @@ static bool fetch_background_configure_easy(FetchBackgroundSlot *slot)
         || curl_easy_setopt(
                slot->easy, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L) != CURLE_OK
         || curl_easy_setopt(
-               slot->easy, TILEFINCH_CURL_PROTOCOLS_OPT,
-               TILEFINCH_CURL_HTTP_PROTOCOLS) != CURLE_OK
+               slot->easy, CURLOPT_PROTOCOLS_STR,
+               "http,https") != CURLE_OK
         || curl_easy_setopt(
-               slot->easy, TILEFINCH_CURL_REDIR_PROTOCOLS_OPT,
-               TILEFINCH_CURL_HTTP_PROTOCOLS) != CURLE_OK
+               slot->easy, CURLOPT_REDIR_PROTOCOLS_STR,
+               "http,https") != CURLE_OK
         || curl_easy_setopt(
                slot->easy, CURLOPT_ACCEPT_ENCODING,
                slot->identity_encoding ? "identity"
@@ -1192,6 +1200,7 @@ static bool fetch_background_follow_redirect(FetchBackgroundSlot *slot)
         slot->body_enabled = false;
     }
     slot->redirects++;
+    slot->redirect_drain_bytes = 0;
     slot->length = 0;
     slot->chunk_offset = 0;
     slot->total_length = 0;
@@ -1208,6 +1217,13 @@ static void fetch_background_finish_easy(
     FetchBackgroundSlot *slot, CURLcode code)
 {
     if (slot == NULL || slot->easy == NULL) return;
+    if (code == CURLE_WRITE_ERROR
+        && fetch_background_redirect_drain_ended(slot->redirect_drain_bytes)
+        && fetch_background_redirect_body_unread(
+            slot->header_status, slot->location_present)) {
+        code = CURLE_OK;
+        slot->curl_error[0] = '\0';
+    }
     long status = 0;
     char *effective_url = NULL;
     (void) curl_easy_getinfo(slot->easy, CURLINFO_RESPONSE_CODE, &status);
@@ -1263,18 +1279,14 @@ static void fetch_background_finish_easy(
         slot->easy, CURLINFO_HTTP_VERSION,
         &slot->result.negotiated_http_version);
     slot->result.connection_id = -1;
-#if LIBCURL_VERSION_NUM >= 0x080200
     {
         curl_off_t connection_id = -1;
         if (curl_easy_getinfo(slot->easy, CURLINFO_CONN_ID, &connection_id)
                 == CURLE_OK)
             slot->result.connection_id = (long long) connection_id;
     }
-#endif
-#if LIBCURL_VERSION_NUM >= 0x073200
     (void) curl_easy_getinfo(
         slot->easy, CURLINFO_NUM_CONNECTS, &slot->result.new_connections);
-#endif
     fetch_transport_timing_sample(
         slot->easy, &slot->result.transport_timing);
     FetchHandshakeSample handshake;
@@ -1325,10 +1337,13 @@ static void fetch_background_finish_easy(
         slot->result.success = admitted;
         slot->result.timed_out = code == CURLE_OPERATION_TIMEDOUT;
         slot->transfer_done = true;
-        if (slot->length != 0) {
-            fetch_background_publish_stream_chunk(slot);
-        } else {
-            fetch_background_publish_complete(slot, admitted, code);
+        if (atomic_load_explicit(&slot->chunk_state, memory_order_acquire)
+                == FETCH_BACKGROUND_CHUNK_EMPTY) {
+            if (slot->length != 0) {
+                fetch_background_publish_stream_chunk(slot);
+            } else {
+                fetch_background_publish_complete(slot, admitted, code);
+            }
         }
     } else {
         fetch_background_publish_complete(slot, admitted, code);
@@ -1376,8 +1391,8 @@ static bool fetch_background_preconnect_configure(void)
         || curl_easy_setopt(easy, CURLOPT_TIMEOUT_MS, preconnect->timeout_ms)
                != CURLE_OK
         || curl_easy_setopt(
-               easy, TILEFINCH_CURL_PROTOCOLS_OPT,
-               TILEFINCH_CURL_HTTP_PROTOCOLS) != CURLE_OK
+               easy, CURLOPT_PROTOCOLS_STR,
+               "http,https") != CURLE_OK
         || curl_multi_add_handle(fetch_background.multi, easy) != CURLM_OK) {
         fetch_background_preconnect_release(false);
         return false;
@@ -1446,6 +1461,8 @@ static void fetch_background_start_queued(void)
 {
     for (unsigned i = 0; i < FETCH_BACKGROUND_REQUEST_LIMIT; i++) {
         FetchBackgroundSlot *slot = &fetch_background.slots[i];
+        int state = atomic_load_explicit(&slot->state, memory_order_acquire);
+        if (state != FETCH_BACKGROUND_SLOT_QUEUED) continue;
         int expected = FETCH_BACKGROUND_SLOT_QUEUED;
         if (atomic_load_explicit(
                 &slot->cancel_requested, memory_order_acquire)) {
@@ -1618,8 +1635,16 @@ static void fetch_background_resume_streams(void)
                 fetch_background_slot_release_curl(slot);
                 slot->result.success = false;
                 slot->transfer_done = true;
-                fetch_background_publish_complete(
-                    slot, false, code);
+                if (atomic_load_explicit(
+                        &slot->chunk_state, memory_order_acquire)
+                        == FETCH_BACKGROUND_CHUNK_EMPTY) {
+                    if (slot->length != 0) {
+                        fetch_background_publish_stream_chunk(slot);
+                    } else {
+                        fetch_background_publish_complete(
+                            slot, false, code);
+                    }
+                }
             }
         }
     }
@@ -1715,10 +1740,14 @@ static bool fetch_background_has_worker_work(void)
                 && atomic_load_explicit(
                        &fetch_background.websockets[i].close_pending,
                        memory_order_acquire)
-                && atomic_load_explicit(
-                       &fetch_background.websockets[i].event_state,
-                       memory_order_acquire)
-                       == FETCH_BACKGROUND_WEBSOCKET_EVENT_EMPTY)) return true;
+                && (atomic_load_explicit(
+                        &fetch_background.websockets[i].event_state,
+                        memory_order_acquire)
+                        == FETCH_BACKGROUND_WEBSOCKET_EVENT_EMPTY
+                    || atomic_load_explicit(
+                           &fetch_background.websockets[i].discard_when_closed,
+                           memory_order_acquire))))
+            return true;
     }
     return false;
 }
@@ -1761,9 +1790,7 @@ static void fetch_background_wake_worker(void)
 {
     (void) sceKernelSetEventFlag(
         fetch_background.event, FETCH_BACKGROUND_EVENT_WAKE);
-#if LIBCURL_VERSION_NUM >= 0x074400
     (void) curl_multi_wakeup(fetch_background.multi);
-#endif
 }
 
 /* Worker and browser halves of the WebSocket lane. The host loopback test
@@ -1776,6 +1803,13 @@ static int fetch_background_worker_main(SceSize args, void *argp)
     (void) args;
     (void) argp;
     for (;;) {
+        /* Any step below can wait on firmware network service that runs
+           under the browser: name lookup, TCP and TLS setup, a poll, and the
+           send that resuming a paused HTTP/2 stream makes. The browser
+           donates time while this is set
+           (fetch_background_transport_cooperate). */
+        atomic_store_explicit(&fetch_background.worker_busy, true,
+                              memory_order_release);
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
         uint64_t loop_started_us = fetch_background_now_us();
         uint64_t service_started_us = loop_started_us;
@@ -1818,17 +1852,11 @@ static int fetch_background_worker_main(SceSize args, void *argp)
                another connection's synchronous DNS/TCP/TLS setup. */
             setup_started_us = fetch_background_now_us();
             worker_id = sceKernelGetThreadId();
-            /* Publish before demotion: that syscall can immediately hand
-               the CPU to the browser, which must already see the lease. */
-            atomic_store_explicit(&fetch_background.setup_active, true,
-                                  memory_order_release);
             int priority_result = sceKernelChangeThreadPriority(
                 worker_id, TILEFINCH_PSP_THREAD_PRIORITY_TRANSPORT_SETUP);
             if (priority_result >= 0) {
                 setup_priority_active = true;
             } else {
-                atomic_store_explicit(&fetch_background.setup_active, false,
-                                      memory_order_release);
                 (void) atomic_fetch_add_explicit(
                     &fetch_background.worker_priority_failures, 1u,
                     memory_order_relaxed);
@@ -1854,10 +1882,6 @@ static int fetch_background_worker_main(SceSize args, void *argp)
                 &fetch_background.worker_priority_failures, 1u,
                 memory_order_relaxed);
         }
-        /* Restore service priority before closing the setup lease. */
-        if (setup_priority_active)
-            atomic_store_explicit(&fetch_background.setup_active, false,
-                                  memory_order_release);
         if (setup_body_mask != 0) {
             uint64_t setup_finished_us = fetch_background_now_us();
             for (unsigned i = 0; i < FETCH_BACKGROUND_REQUEST_LIMIT; i++) {
@@ -1962,14 +1986,10 @@ static int fetch_background_worker_main(SceSize args, void *argp)
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
             uint64_t poll_started_us = fetch_background_now_us();
 #endif
-            atomic_store_explicit(&fetch_background.poll_active, true,
-                                  memory_order_release);
             CURLMcode poll_code = curl_multi_poll(
                 fetch_background.multi, websocket_fds,
                 websocket_fd_count,
                 FETCH_BACKGROUND_POLL_MS, &descriptors);
-            atomic_store_explicit(&fetch_background.poll_active, false,
-                                  memory_order_release);
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
             fetch_background_atomic_max(
                 &fetch_background.worker_poll_max_us,
@@ -1989,6 +2009,8 @@ static int fetch_background_worker_main(SceSize args, void *argp)
             &fetch_background.worker_loop_max_us,
             fetch_background_now_us() - loop_started_us);
 #endif
+        atomic_store_explicit(&fetch_background.worker_busy, false,
+                              memory_order_release);
         (void) sceKernelWaitEventFlag(
             fetch_background.event, FETCH_BACKGROUND_EVENT_WAKE,
             PSP_EVENT_WAITOR | PSP_EVENT_WAITCLEAR,
@@ -1997,6 +2019,7 @@ static int fetch_background_worker_main(SceSize args, void *argp)
     return 0;
 }
 
+#if !TILEFINCH_FETCH_WORKER_ONLY
 bool fetch_background_transport_available(void)
 {
     /* A response-keyed replay answers worker requests from its records
@@ -2010,19 +2033,19 @@ bool fetch_background_transport_available(void)
        request its replay will make. */
     return !fetch_trace_active();
 }
+#endif
 
 void fetch_background_transport_cooperate(uint64_t now_us)
 {
     if (!fetch_background.initialized
-        || (!atomic_load_explicit(&fetch_background.setup_active, memory_order_acquire)
-            && !atomic_load_explicit(&fetch_background.poll_active, memory_order_acquire))
+        || !atomic_load_explicit(&fetch_background.worker_busy, memory_order_acquire)
         || sceKernelGetThreadId() != fetch_background.owner_thread
         || atomic_load_explicit(&fetch_background.stop_requested, memory_order_acquire)
         || !fetch_background_setup_yield_due(true, now_us,
                     fetch_background.setup_yield_finished_us)) return;
-    /* Both a poll and a connection setup may be waiting on lower-priority
-       firmware network service (the resolver, TCP, the socket layer) rather
-       than on the CPU. Donate to that service regardless of the worker's own
+    /* A busy worker may be waiting on lower-priority firmware network
+       service (the resolver, TCP, the socket layer) rather than on the CPU,
+       in any of its steps. Donate to that service regardless of the worker's own
        run state. A READY-only test here left the worker WAITING inside DNS
        or a handshake while the browser's navigation pump spun above the
        firmware: on hardware the worker made one perform in sixty seconds
@@ -2073,20 +2096,17 @@ static bool fetch_background_transport_start(Budget *budget)
     /* Which step failed, for the validation report of a failed start. */
     TF_PROBE_SNAPSHOT(const char *, failure_stage, "unknown");
     int failure_code = 0;
-#ifdef TILEFINCH_FETCH_CA_BLOB
     if (fetch_ca_bundle[0] != '\0' && !fetch_ca_blob_ensure()) {
         TF_PROBE(fetch_background_start_ca_blob_failed(budget));
         (void) curl_global_release();
         return false;
     }
-#endif
     memset(&fetch_background, 0, sizeof(fetch_background));
     fetch_background.budget = budget;
     fetch_background.event = -1;
     fetch_background.thread = -1;
     atomic_init(&fetch_background.stop_requested, 0);
-    atomic_init(&fetch_background.setup_active, false);
-    atomic_init(&fetch_background.poll_active, false);
+    atomic_init(&fetch_background.worker_busy, false);
     fetch_background.owner_thread = sceKernelGetThreadId();
     atomic_init(&fetch_background.streaming_started, 0u);
     atomic_init(&fetch_background.fixed_started, 0u);
@@ -2218,9 +2238,7 @@ static bool fetch_background_preconnect_begin(
         memory_order_release);
     (void) sceKernelSetEventFlag(
         fetch_background.event, FETCH_BACKGROUND_EVENT_WAKE);
-#if LIBCURL_VERSION_NUM >= 0x074400
     (void) curl_multi_wakeup(fetch_background.multi);
-#endif
     return true;
 }
 
@@ -2249,9 +2267,7 @@ static void fetch_background_preconnect_retire(void)
         memory_order_release);
     (void) sceKernelSetEventFlag(
         fetch_background.event, FETCH_BACKGROUND_EVENT_WAKE);
-#if LIBCURL_VERSION_NUM >= 0x074400
     (void) curl_multi_wakeup(fetch_background.multi);
-#endif
 }
 
 static bool fetch_background_copy_field(
@@ -2295,9 +2311,7 @@ static uint64_t fetch_background_submit_slot(
         publication_bytes, fetch_background_now_us());
     (void) sceKernelSetEventFlag(
         fetch_background.event, FETCH_BACKGROUND_EVENT_WAKE);
-#if LIBCURL_VERSION_NUM >= 0x074400
     (void) curl_multi_wakeup(fetch_background.multi);
-#endif
     if (status != NULL) *status = FETCH_BACKGROUND_ENQUEUE_ADMITTED;
     return fetch_background_make_id(
         (unsigned) (slot - fetch_background.slots), generation);
@@ -3012,9 +3026,7 @@ bool fetch_background_transport_take_chunk(
             memory_order_release);
         (void) sceKernelSetEventFlag(
             fetch_background.event, FETCH_BACKGROUND_EVENT_WAKE);
-#if LIBCURL_VERSION_NUM >= 0x074400
         (void) curl_multi_wakeup(fetch_background.multi);
-#endif
     }
     return true;
 }
@@ -3026,9 +3038,7 @@ static void fetch_background_release_slot(FetchBackgroundSlot *slot)
         &slot->state, FETCH_BACKGROUND_SLOT_FREE, memory_order_release);
     (void) sceKernelSetEventFlag(
         fetch_background.event, FETCH_BACKGROUND_EVENT_WAKE);
-#if LIBCURL_VERSION_NUM >= 0x074400
     (void) curl_multi_wakeup(fetch_background.multi);
-#endif
 }
 
 bool fetch_background_transport_take_fetch_result_consumed(
@@ -3222,9 +3232,7 @@ bool fetch_background_transport_cancel(
     if (freed) fetch_background_slot_drop_large_fields(slot);
     (void) sceKernelSetEventFlag(
         fetch_background.event, FETCH_BACKGROUND_EVENT_WAKE);
-#if LIBCURL_VERSION_NUM >= 0x074400
     (void) curl_multi_wakeup(fetch_background.multi);
-#endif
     return true;
 }
 
@@ -3408,9 +3416,7 @@ bool fetch_background_transport_shutdown(unsigned timeout_ms)
         &fetch_background.stop_requested, 1, memory_order_release);
     (void) sceKernelSetEventFlag(
         fetch_background.event, FETCH_BACKGROUND_EVENT_WAKE);
-#if LIBCURL_VERSION_NUM >= 0x074400
     (void) curl_multi_wakeup(fetch_background.multi);
-#endif
     uint64_t wait64 = (uint64_t) timeout_ms * 1000u;
     SceUInt wait_us = wait64 > UINT_MAX ? UINT_MAX : (SceUInt) wait64;
     if (psp_thread_wait_end_bounded(

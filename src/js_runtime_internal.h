@@ -12,6 +12,7 @@
 
 #include "tilefinch/media_capture.h"
 #include "tilefinch/page_dialog.h"
+#include "tilefinch/security_gate.h"
 #include "tilefinch/js_runtime.h"
 #ifndef __PSP__
 /* Numeric ownership observation for host tests, never a page hook. */
@@ -700,7 +701,10 @@ enum {
     BRIDGE_MUTATION_KEEPS_IMAGES = 1u,
     BRIDGE_MUTATION_FOCUS_EDGE = 2u,
     BRIDGE_MUTATION_TEXT_STYLE_INVARIANT = 4u,
-    BRIDGE_MUTATION_TEXT_STATS_HANDLED = 8u
+    BRIDGE_MUTATION_TEXT_STATS_HANDLED = 8u,
+    /* The change took or brought a form control
+       (bridge_mutation_touches_controls). */
+    BRIDGE_MUTATION_TOUCHES_CONTROLS = 16u
 };
 
 typedef struct DomBridge {
@@ -734,6 +738,11 @@ typedef struct DomBridge {
     char *document_url;
     const char *top_level_url;
     bool opaque_origin;
+    bool ancestors_untrustworthy;
+    bool network_document;
+#ifndef TILEFINCH_LIBRARY
+    bool allow_multiplayer;
+#endif
     char calculated_base_url[TILEFINCH_URL_SERIALIZED_LIMIT];
     bool document_base_dirty;
     /* A connected <meta http-equiv=refresh> may have been inserted (or its
@@ -1109,7 +1118,11 @@ typedef struct DomBridge {
     bool navigation_user_activated;
     char navigation_url[2048];
     bool media_requested;
+    bool media_repeatable;
+    bool media_followup_seek;
+    bool media_release_after_request;
 #ifdef TILEFINCH_LOCAL_PAYLOADS
+    bool allow_blob_audio;
     ScriptLocalPayload *local_file, *local_sound;
 #endif
 #ifdef TILEFINCH_WINDOW_ACTIONS
@@ -1129,6 +1142,7 @@ typedef struct DomBridge {
        whether this document has already shown the notice once. */
     bool page_controls_notice_once;
     bool page_controls_notice_shown;
+    bool page_controls_requested;
     bool user_activation_active;
     bool user_activation_has_been_active;
     uint64_t user_activation_expires_ms;
@@ -1609,6 +1623,7 @@ struct ScriptRuntime {
            the caller's. A new realm inherits its parent's, as about:blank and
            srcdoc do; committing a fetched document replaces it natively. */
         bool dynamic_code_allowed;
+        bool dynamic_code_overridden;
         long frame_handle;
     } frame_realms[SCRIPT_FRAME_REALM_LIMIT];
     /* Boot-window donation experiment (TILEFINCH_JS_BOOT_WINDOW_KB): the page
@@ -1618,7 +1633,6 @@ struct ScriptRuntime {
     size_t base_memory_limit;
     size_t boot_window_bytes;
     bool boot_window_active;
-    bool scroll_waits_for_jobs;
 #ifdef TILEFINCH_PSP_VALIDATION_LOG
     bool heap_failure_census_reported;
     bool checkpoint_trace_suppressed;
@@ -2184,18 +2198,104 @@ static inline bool js_rt_property_name_equal(const char *first,
    of the native, while it still holds node, layout or image pointers.
    Defining an own data property never consults the prototype chain. Both
    consume `value`, as JS_SetProperty* does; -1 means an exception. */
-static inline int js_rt_define_field(JSContext *context, JSValueConst object,
-                                     const char *name, JSValue value)
+static inline bool js_rt_bridge_is_secure_context(const DomBridge *bridge)
 {
+    if (bridge == NULL || bridge->ancestors_untrustworthy) return false;
+    return tilefinch_security_gate_is_secure_context(
+        bridge->document_url, bridge->top_level_url);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+#define JS_RT_NODISCARD __attribute__((warn_unused_result))
+#else
+#define JS_RT_NODISCARD
+#endif
+
+static inline JS_RT_NODISCARD int js_rt_define_prop_flags(
+    JSContext *context, JSValueConst object, const char *name,
+    JSValue value, int flags)
+{
+    if (JS_IsException(value)) return -1;
+    return JS_DefinePropertyValueStr(context, object, name, value, flags);
+}
+
+static inline JS_RT_NODISCARD int js_rt_define_field(
+    JSContext *context, JSValueConst object, const char *name, JSValue value)
+{
+    if (JS_IsException(value)) return -1;
     return JS_DefinePropertyValueStr(context, object, name, value,
                                      JS_PROP_C_W_E);
 }
 
-static inline int js_rt_define_index(JSContext *context, JSValueConst array,
-                                     uint32_t index, JSValue value)
+static inline JS_RT_NODISCARD int js_rt_define_index(
+    JSContext *context, JSValueConst array, uint32_t index, JSValue value)
 {
+    if (JS_IsException(value)) return -1;
     return JS_DefinePropertyValueUint32(context, array, index, value,
                                         JS_PROP_C_W_E);
+}
+
+static inline JS_RT_NODISCARD int js_rt_set_field(
+    JSContext *context, JSValueConst object, const char *name, JSValue value)
+{
+    if (JS_IsException(value)) return -1;
+    return JS_SetPropertyStr(context, object, name, value);
+}
+
+static inline JS_RT_NODISCARD int js_rt_set_index(
+    JSContext *context, JSValueConst array, uint32_t index, JSValue value)
+{
+    if (JS_IsException(value)) return -1;
+    return JS_SetPropertyUint32(context, array, index, value);
+}
+
+/* Safe wrapper around JS_IsArray(): returns false when QuickJS threw (e.g.
+   on a revoked Proxy), preventing -1 from being treated as truthy. */
+static inline JS_RT_NODISCARD bool js_rt_is_array(
+    JSContext *context, JSValueConst value, bool *out_is_array)
+{
+    if (out_is_array != NULL) *out_is_array = false;
+    int result = JS_IsArray(context, value);
+    if (result < 0) return false;
+    if (out_is_array != NULL) *out_is_array = result > 0;
+    return true;
+}
+
+/* Returns 1 if value is an array (setting *out_length), 0 if not an array,
+   or -1 if QuickJS threw (revoked Proxy or throwing length coercion). */
+static inline JS_RT_NODISCARD int js_rt_array_length(
+    JSContext *context, JSValueConst value, uint32_t *out_length)
+{
+    if (out_length != NULL) *out_length = 0;
+    bool is_array = false;
+    if (!js_rt_is_array(context, value, &is_array)) return -1;
+    if (!is_array) return 0;
+    JSValue length_value = JS_GetPropertyStr(context, value, "length");
+    if (JS_IsException(length_value)) return -1;
+    uint32_t length = 0;
+    int ok = JS_ToUint32(context, &length, length_value);
+    JS_FreeValue(context, length_value);
+    if (ok < 0) return -1;
+    if (out_length != NULL) *out_length = length;
+    return 1;
+}
+
+/* Preserve any already-pending exception; otherwise throw a TypeError. */
+static inline JSValue js_rt_throw_type_error_if_clear(
+    JSContext *context, const char *message)
+{
+    return JS_HasException(context)
+        ? JS_EXCEPTION
+        : JS_ThrowTypeError(context, "%s", message);
+}
+
+/* Guarantee an exception is actually pending before returning JS_EXCEPTION. */
+static inline JSValue js_rt_fail_exception(
+    JSContext *context, const char *fallback_message)
+{
+    return JS_HasException(context)
+        ? JS_EXCEPTION
+        : JS_ThrowInternalError(context, "%s", fallback_message);
 }
 
 /* The DOM-native guard (DomBridge.native_depth). A guarded native's body
@@ -2363,6 +2463,11 @@ bool js_rt_evaluate_source(JSContext *context, const char *source,
 bool js_rt_evaluate_browser_source(JSContext *context, const char *source,
                                    size_t length, const char *name,
                                    ScriptResult *result);
+bool js_rt_evaluate_browser_source_value(JSContext *context,
+                                         const char *source, size_t length,
+                                         const char *name,
+                                         ScriptResult *result,
+                                         JSValue *value_out);
 const char *js_rt_bridge_calculated_base_url(DomBridge *bridge);
 bool js_rt_image_preload_changed(DomBridge *bridge, lxb_dom_node_t *node);
 int js_rt_image_decode_ticket(DomBridge *bridge, long handle, int op, int ticket);
@@ -3293,6 +3398,8 @@ JSValue js_dom_set_attribute(JSContext *context,
 JSValue js_dom_set_control_value(JSContext *context,
                                  JSValueConst this_value,
                                  int argc, JSValueConst *argv);
+JSValue js_dom_constraints(JSContext *context, JSValueConst this_value,
+                           int argc, JSValueConst *argv);
 JSValue js_dom_control_checked(JSContext *context, JSValueConst this_value,
                               int argc, JSValueConst *argv);
 JSValue js_dom_form_direction(JSContext *context, JSValueConst this_value,

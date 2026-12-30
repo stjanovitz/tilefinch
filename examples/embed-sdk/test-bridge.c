@@ -66,9 +66,14 @@ int main(void)
     api.struct_size--;
     /* Nothing leaves an offline context, so no beacon is queued. */
     APP("let t='';try{Navigator.prototype.sendBeacon.call({},'/')}catch(e){t=e.name}"
+        "try{navigator.sendBeacon('data:,')}catch(e){t+=':'+e.name}"
+        "const d=Object.getOwnPropertyDescriptor(URL.prototype,'protocol');"
+        "Object.defineProperty(URL.prototype,'protocol',{configurable:true,get(){return 'https:'}});"
+        "try{navigator.sendBeacon('data:,')}catch(e){t+=':'+e.name}"
+        "Object.defineProperty(URL.prototype,'protocol',d);"
         "document.title=navigator.sendBeacon('https://x.invalid/','data')+':'+"
         "navigator.sendBeacon('/same')+':'+t");
-    CHECK(shows(v, "false:false:TypeError"));
+    CHECK(shows(v, "false:false:TypeError:TypeError:TypeError"));
     TilefinchBridgeRequest r;
     TilefinchBridgeStats stats;
     APP("let a=new Uint8Array([0,7,8,9]);"

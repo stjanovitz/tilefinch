@@ -705,8 +705,8 @@ static bool layout_emit_decoration(
         context->sheet, style);
     size_t drop_shadow_index = box_shadow_count
         + (outset_slot && box_shadow_count == focus_shadow_index);
-    /* The drop shadow of an opaque box is its box shadow, under the others.
-       What a see-through element or its contents would cast is not drawn. */
+    /* Opaque boxes cast their whole outline. A transparent image instead
+       casts its own alpha mask when the replaced content is placed. */
     bool drop_shadow = paint_stack != NULL
         && paint_stack->drop_shadow.argb != 0 && style->has_background
         && style->background_alpha == 255 && !element_mask_declared

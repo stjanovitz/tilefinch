@@ -132,6 +132,7 @@ bool Browser::start(const QString &url, const QString &fixture, unsigned memoryM
     }
     config.context = context;
     config.desktop = true;
+    config.media_preferences = TILEFINCH_MEDIA_POINTER_FINE | TILEFINCH_MEDIA_HOVER;
     fixturePath = QFile::encodeName(fixture);
     config.resolve_pages = true;
     config.tab_user = this;
@@ -149,8 +150,10 @@ bool Browser::start(const QString &url, const QString &fixture, unsigned memoryM
     };
     if (tilefinch_features() & TILEFINCH_FEATURE_MULTITOUCH) {
         for (auto *device : QInputDevice::devices())
-            if (device->type() == QInputDevice::DeviceType::TouchScreen)
+            if (device->type() == QInputDevice::DeviceType::TouchScreen) {
                 config.multitouch = true;
+                config.media_preferences |= TILEFINCH_MEDIA_ADDITIONAL_COARSE;
+            }
     }
     page->setAttribute(Qt::WA_AcceptTouchEvents, config.multitouch);
     const auto directory = QFile::encodeName(profile);

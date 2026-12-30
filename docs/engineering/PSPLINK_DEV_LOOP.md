@@ -511,13 +511,15 @@ shipping heap declaration to accommodate a developer environment.
   do not perturb playback cadence. Repeated network sessions can leave PSP
   firmware state unhealthy; the network supervisor must unwind or retain it
   safely rather than terminating beneath a live transport lease.
-- **Host reboot / task/session death**: run `psplink-shell.sh ready` (the normal
-  deploy and validation scripts do this themselves). If it reports that
+- **Host reboot / task/session death**: run `psplink-shell.sh ready` (the
+  normal deploy and validation scripts do this themselves). If it reports that
   `usbhostfs_pc` is running but PSPLink is unreachable, replug USB or relaunch
-  PSPLink on the device. The ignored `.tilefinch-usbhostfs.log` beside the
-  build records whether the bridge found the PSP or failed before connecting.
-  If it instead reports that the host environment denied the local socket,
-  grant that host command permission and retry; the device is already ready.
+  PSPLink on the device. The bridge log, `.tilefinch-usbhostfs.log` in the
+  wrapper's state directory (`$PSPLINK_STATE_DIR`, by default
+  `${TMPDIR:-/tmp}/tilefinch-psplink`), records whether the bridge found the
+  PSP or failed before connecting. If it instead reports that the host
+  environment denied the local socket, grant that host command permission and
+  retry; the device is already ready.
 - **ge-present-probe stalls (PPSSPP)**: the harness launches the GUI
   emulator with a hardcoded OpenGL backend; on macOS it intermittently goes
   "application not responding" during pre-boot (window-server/context

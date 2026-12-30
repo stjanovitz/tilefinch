@@ -235,6 +235,48 @@ static int test_survey_alt_text_wraps(void)
     }
     CHECK(lines >= 2);
     CHECK(parity_page_destroy(&page));
+    /* The label over a missing product photo must remain legible. A caption
+       below a second photo and a hidden overlay do not displace its alt. */
+    CHECK(parity_page_load(&page,
+        "<!doctype html><style>div{position:relative}img{display:block}"
+        "span{position:absolute;top:2px;left:8px}</style>"
+        "<div><img width=144 height=80 src=a alt=product><span>Sale</span></div>"
+        "<div><img width=144 height=80 src=b alt=visible>"
+        "<span style='visibility:hidden'>Hidden</span>Caption</div>"
+        "<div><img width=210 src=c alt='long image description'>"
+        "<span>Deal</span></div>"));
+    unsigned suppressed = 0, visible = 0;
+    for (size_t i = 0; i < page.layout.count; i++) {
+        const DrawCommand *c = &page.layout.commands[i];
+        if (c->type != DRAW_TEXT || !(c->radius & LAYOUT_TEXT_IMAGE_ALT)) continue;
+        if (c->opacity_scale == 0) suppressed++;
+        if (c->opacity_scale != 0 && c->text[0] == 'v') visible++;
+    }
+    CHECK(suppressed == 4 && visible == 1);
+    CHECK(parity_page_destroy(&page));
+    /* Inherited text-shadow must not leave ghost ink or split wrapped alt
+       words so that only one word retires on overlay collision. */
+    CHECK(parity_page_load(&page,
+        "<!doctype html><style>body{text-shadow:1px 1px #000}"
+        "div{position:relative}img{display:block}"
+        "span{position:absolute;top:2px;left:8px}</style>"
+        "<div><img width=210 src=c alt='shadowed wrapped description'>"
+        "<span>Deal</span></div>"));
+    unsigned shadow_suppressed = 0, shadow_visible = 0, shadow_alt_shadows = 0;
+    for (size_t i = 0; i < page.layout.count; i++) {
+        const DrawCommand *c = &page.layout.commands[i];
+        if (c->type != DRAW_TEXT) continue;
+        if (c->radius & LAYOUT_TEXT_IMAGE_ALT) {
+            if (c->opacity_scale == 0) shadow_suppressed++;
+            else shadow_visible++;
+        } else if (draw_command_is_text_shadow(c)
+                   && strcmp(c->text, "Deal") != 0) {
+            shadow_alt_shadows++;
+        }
+    }
+    CHECK(shadow_suppressed == 3 && shadow_visible == 0
+          && shadow_alt_shadows == 0);
+    CHECK(parity_page_destroy(&page));
     return 0;
 }
 

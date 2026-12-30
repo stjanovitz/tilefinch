@@ -5,7 +5,6 @@
 
 int main(void)
 {
-#if LIBCURL_VERSION_NUM >= 0x075000
     /* Invoke through a callback, as libcurl does. No DNS or live peers. */
     curl_prereq_callback volatile check = fetch_private_network_prerequisite;
     struct {
@@ -26,6 +25,5 @@ int main(void)
         assert(result == (peers[i].blocked ? CURL_PREREQFUNC_ABORT : CURL_PREREQFUNC_OK));
         assert(guard.blocked == peers[i].blocked);
     }
-#endif
     return 0;
 }

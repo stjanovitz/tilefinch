@@ -132,10 +132,14 @@ The section is a bounded numeric snapshot taken before failed-open cleanup:
 
 No new memory probe, per-frame tracing or file write occurs for this section.
 The extra fields contain no addresses, media contents, URLs or credentials.
-The surrounding general error report can include the failing page URL and
-error text; review those before posting publicly. Never attach saved-login,
-cookie or session files. The separate sign-in-only report below intentionally
-excludes general error logs.
+The surrounding general error report leaves credentials (`user:pass@`),
+`?query`, `#fragment`, and newline/control characters out of its `url=` line
+when `data/tilefinch-last-error.txt` is written. Building a QR payload also
+overwrites any credentials, query or fragment left in such a line with `*`, so
+byte counts stay exact. The report can still include the failing origin, path,
+and error text, so review those before posting publicly. Never attach
+saved-login, cookie or session files. The separate sign-in-only report below
+intentionally excludes general error logs.
 
 ## YouTube sign-in report
 

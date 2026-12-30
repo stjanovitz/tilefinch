@@ -383,8 +383,8 @@ static bool fetch_configure_stall_watchdog(CURL *easy)
  *
  * Keep TLS 1.3 as the default path. A handshake failure may retry once, only
  * before headers or body exist, inside the original request deadline. This
- * is intentionally unavailable to host and legacy transports, whose TLS
- * behavior is different and supplied no evidence for this workaround.
+ * is intentionally unavailable to host transports, whose TLS behavior
+ * is different and supplied no evidence for this workaround.
  */
 static bool fetch_try_tls12_compatibility(
     CURL *easy, CURLcode result, bool *attempted, long remaining_ms,
@@ -799,20 +799,16 @@ static bool curl_global_acquire(Budget *budget)
                      "curl transport is unavailable in this build");
             return false;
         }
-#if !defined(__PSP__) || defined(TILEFINCH_PSP_OWNED_TRANSPORT)
         /* TLS seeds from the platform's secure random source (on the PSP,
            the credited entropy pool). Ask it first: curl 8.22 keeps a
            failed TLS init as done, so a refused draw must stop here, where
-           the next first user gathers again (the pool keeps its credit).
-           The hermetic replay stub and the legacy SDK transport do not seed
-           from this source. */
+           the next first user gathers again (the pool keeps its credit). */
         unsigned char random_probe;
         if (!tilefinch_platform_secure_random(&random_probe, 1u)) {
             snprintf(curl_global_error, sizeof(curl_global_error), "%s",
                      "secure random source is not ready");
             return false;
         }
-#endif
 #ifdef TILEFINCH_COOPERATIVE_CURL
         if (curl_pool_owners) {
             if (!budget_concurrent_pool_join(&curl_concurrent_pool, budget)) {

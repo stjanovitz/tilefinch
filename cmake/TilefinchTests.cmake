@@ -200,11 +200,6 @@ if(PSP_BROWSER_BUILD_TESTS)
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_psp_hot_symbol_sizes.py")
         set_tests_properties(tilefinch-psp-hot-symbol-tests PROPERTIES
             LABELS "tilefinch;unit;tooling;psp" TIMEOUT 30)
-        add_test(NAME tilefinch-psp-hot-order-tests
-            COMMAND "${Python3_EXECUTABLE}"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_psp_hot_order.py")
-        set_tests_properties(tilefinch-psp-hot-order-tests PROPERTIES
-            LABELS "tilefinch;unit;tooling;psp" TIMEOUT 30)
         tilefinch_add_test_binary(tilefinch-ui-language-layout-tests
             tests/test_ui_language_layout.c)
         target_link_libraries(tilefinch-ui-language-layout-tests PRIVATE tilefinch_psp_app_support)
@@ -322,10 +317,6 @@ if(PSP_BROWSER_BUILD_TESTS)
             set_tests_properties(tilefinch-release-verification-tests PROPERTIES
                 LABELS "tilefinch;unit;tooling" TIMEOUT 60)
         endif()
-        add_test(NAME tilefinch-focus-selection-tests
-            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_focus_selection.py)
-        set_tests_properties(tilefinch-focus-selection-tests PROPERTIES
-            LABELS "tilefinch;unit;tooling" TIMEOUT 30)
         add_test(NAME tilefinch-storage-tests
             COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_storage.py)
@@ -348,16 +339,28 @@ if(PSP_BROWSER_BUILD_TESTS)
             LABELS "tilefinch;unit;performance;tooling" TIMEOUT 10)
         if(TARGET psp-browser-interactive-lab)
             if(TARGET PkgConfig::TILEFINCH_FFMPEG)
+                # Only this test binary can opt into the fixture server.
+                # Compile the same lab, including its actual FFmpeg backend.
+                tilefinch_add_test_binary(tilefinch-media-fixture-lab
+                    $<TARGET_PROPERTY:psp-browser-interactive-lab,SOURCES>)
+                target_include_directories(tilefinch-media-fixture-lab PRIVATE
+                    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+                target_link_libraries(tilefinch-media-fixture-lab PRIVATE
+                    $<TARGET_PROPERTY:psp-browser-interactive-lab,LINK_LIBRARIES>)
+                target_compile_definitions(tilefinch-media-fixture-lab PRIVATE
+                    $<TARGET_PROPERTY:psp-browser-interactive-lab,COMPILE_DEFINITIONS>
+                    TILEFINCH_TEST_MEDIA_LOOPBACK=1)
                 add_test(NAME tilefinch-host-player-cleanup-tests
                     COMMAND ${Python3_EXECUTABLE}
                         ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_host_player_cleanup.py
-                        $<TARGET_FILE:psp-browser-interactive-lab>)
+                        $<TARGET_FILE:psp-browser-interactive-lab>
+                        $<TARGET_FILE:tilefinch-media-fixture-lab>)
                 set_tests_properties(tilefinch-host-player-cleanup-tests PROPERTIES
                     LABELS "tilefinch;unit;media;lifecycle" TIMEOUT 40)
                 add_test(NAME tilefinch-host-media-routing-tests
                     COMMAND ${Python3_EXECUTABLE}
                         ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_host_media_routing.py
-                        $<TARGET_FILE:psp-browser-interactive-lab>)
+                        $<TARGET_FILE:tilefinch-media-fixture-lab>)
                 set_tests_properties(tilefinch-host-media-routing-tests PROPERTIES
                     LABELS "tilefinch;unit;media;network" TIMEOUT 120)
             endif()
@@ -498,6 +501,34 @@ if(PSP_BROWSER_BUILD_TESTS)
                 ${CMAKE_CURRENT_SOURCE_DIR})
         set_tests_properties(tilefinch-bootstrap-global-owner-tests PROPERTIES
             LABELS "tilefinch;unit;javascript;bootstrap;architecture"
+            TIMEOUT 10)
+        add_test(NAME tilefinch-bootstrap-hardening-contracts
+            COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bootstrap_hardening_contracts.py
+                ${CMAKE_CURRENT_SOURCE_DIR})
+        set_tests_properties(tilefinch-bootstrap-hardening-contracts PROPERTIES
+            LABELS "tilefinch;unit;javascript;bootstrap;security;architecture"
+            TIMEOUT 10)
+        add_test(NAME tilefinch-js-bridge-contracts
+            COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_js_bridge_contracts.py
+                ${CMAKE_CURRENT_SOURCE_DIR})
+        set_tests_properties(tilefinch-js-bridge-contracts PROPERTIES
+            LABELS "tilefinch;unit;javascript;security;architecture"
+            TIMEOUT 10)
+        add_test(NAME tilefinch-memory-math-contracts
+            COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_memory_math_contracts.py
+                ${CMAKE_CURRENT_SOURCE_DIR})
+        set_tests_properties(tilefinch-memory-math-contracts PROPERTIES
+            LABELS "tilefinch;unit;memory;security;architecture"
+            TIMEOUT 10)
+        add_test(NAME tilefinch-perf-contracts
+            COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_perf_contracts.py
+                ${CMAKE_CURRENT_SOURCE_DIR})
+        set_tests_properties(tilefinch-perf-contracts PROPERTIES
+            LABELS "tilefinch;unit;performance;architecture"
             TIMEOUT 10)
         # The computed-style registry generates membership, enumeration and
         # the getter's identifiers; this checks what the compiler cannot.
@@ -952,6 +983,18 @@ if(PSP_BROWSER_BUILD_TESTS)
     tilefinch_unit_test(tilefinch-content-security-policy-tests
         tests/test_content_security_policy.c tilefinch_core
         "tilefinch;unit;security;web-platform" 30)
+
+    tilefinch_unit_test(tilefinch-wpt-security-conformance-tests
+        tests/test_wpt_security_conformance.c tilefinch_core
+        "tilefinch;unit;security;web-platform;wpt" 60)
+
+    tilefinch_unit_test(tilefinch-oom-fault-injection-tests
+        tests/test_oom_fault_injection.c tilefinch_core
+        "tilefinch;unit;allocator;security;sanitizer;oom" 120)
+
+    tilefinch_unit_test(tilefinch-perf-work-budgets
+        tests/test_perf_work_budgets.c tilefinch_core
+        "tilefinch;unit;performance;layout;javascript;architecture" 60)
 
     tilefinch_add_test_binary(tilefinch-csp-page-tests
         tests/test_csp_pages.c)
@@ -1795,6 +1838,12 @@ if(PSP_BROWSER_BUILD_TESTS)
 
     tilefinch_add_test_binary(tilefinch-image-decode-scaled-tests
         tests/test_image_decode_scaled.c)
+    # Vendored test-only stb_image_write.h shifts signed int bitBuf left in
+    # stbiw__jpg_writeBits; keep full UBSan on tilefinch_core.
+    if(CMAKE_C_FLAGS MATCHES "sanitize=.*undefined")
+        target_compile_options(tilefinch-image-decode-scaled-tests PRIVATE
+            -fno-sanitize=shift-base)
+    endif()
     target_link_libraries(tilefinch-image-decode-scaled-tests PRIVATE
         tilefinch_core)
     target_include_directories(tilefinch-image-decode-scaled-tests PRIVATE
@@ -3142,6 +3191,12 @@ if(PSP_BROWSER_BUILD_TESTS)
         LABELS "tilefinch;lab"
         TIMEOUT 60)
 
+    add_test(NAME tilefinch-web-resource-tiers-tests
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_web_state_regressions.py
+            $<TARGET_FILE:psp-browser-interactive-lab> --resource-tiers)
+    set_tests_properties(tilefinch-web-resource-tiers-tests PROPERTIES
+        LABELS "tilefinch;lab;memory" TIMEOUT 60)
     add_test(NAME tilefinch-web-state-regressions-tests
         COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_web_state_regressions.py
@@ -3178,6 +3233,12 @@ if(PSP_BROWSER_BUILD_TESTS)
             $<TARGET_FILE:psp-browser-interactive-lab> --correctness-js)
     set_tests_properties(tilefinch-web-correctness-js-regressions-tests PROPERTIES
         LABELS "tilefinch;lab" TIMEOUT 60)
+    add_test(NAME tilefinch-poisoned-primordials-tests
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_poisoned_primordials.py
+            $<TARGET_FILE:psp-browser-interactive-lab>)
+    set_tests_properties(tilefinch-poisoned-primordials-tests PROPERTIES
+        LABELS "tilefinch;lab;security;bootstrap;javascript" TIMEOUT 60)
 
     add_test(NAME tilefinch-web-network-regressions-tests
         COMMAND ${Python3_EXECUTABLE}

@@ -17,8 +17,11 @@ generated downloads directly; do not enqueue them as network URLs.
 
 User-activated file pickers also work for hidden file inputs. File input is
 bounded at 256 KiB; generated Blob or data downloads and Blob audio are
-bounded at 1 MiB each. Hosts still own playback and report completion;
-the page can replay a clip or loop it.
+bounded at 1 MiB each. A top-level page supplied with
+`tilefinch_view_load_html` can request its own Blob audio without a click,
+including replays and loops. The host still decides whether to play each
+request and reports completion. For network audio or video, call `play()`
+from a user action, such as a button click.
 
 ## Managed downloads
 

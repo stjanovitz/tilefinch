@@ -306,6 +306,11 @@ bool tilefinch_view_take_controls_notice(TilefinchView *v)
     return active(v) && browser_engine_take_page_controls_notice(v->engine);
 }
 
+bool tilefinch_view_page_controls_requested(const TilefinchView *v)
+{
+    return active(v) && browser_engine_page_controls_requested(v->engine);
+}
+
 bool tilefinch_view_publish_gamepad(TilefinchView *v, const TilefinchGamepadState *state)
 {
     return active(v) && state && browser_engine_set_gamepad_state(v->engine, state);

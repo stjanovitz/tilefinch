@@ -493,6 +493,7 @@ DrawTextFace draw_command_text_face(const LayoutDocument *layout,
     result.face = draw_command_face(layout, command);
     result.metric_family = font_context_metric_family(
         layout->web_fonts, draw_command_font_family(command), result.face);
+    if (command->scale & LAYOUT_TEXT_TABULAR) result.metric_family |= FONT_METRIC_TABULAR;
     result.weight = draw_command_font_weight(command);
     result.bold_face = draw_uses_bold_face(command);
     result.synthetic_bold = font_face_needs_synthetic_bold(
@@ -677,13 +678,18 @@ void layout_style_for_node_into(LayoutContext *context,
                                        const ComputedStyle *parent,
                                        ComputedStyle *result)
 {
-    context->style_resolutions++;
-    /* Every layout path resolves each element's style here, including
+    /* Count inherited text styles for interruption, not for caching.
+       Every layout path resolves styles here, including
        inline and list content that never reaches a block checkpoint (the
        article's 595 KB reference list). A declined check leaves the build
        cancelled for the next block checkpoint to return. */
-    if ((context->style_resolutions & 7u) == 0)
+    if (context != NULL && (++context->style_resolutions & 7u) == 0)
         (void) layout_cooperate_timed(context);
+    if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT) {
+        *result = style_for_non_element(
+            context == NULL ? NULL : context->sheet, node, parent);
+        return;
+    }
     /* Open addressing over the fixed bounded array: hash the node pointer
        to a home slot and probe a short window, evicting the oldest stamp in
        the window on a miss.  This is the single owner of the cache keying
@@ -1757,12 +1763,15 @@ static TILEFINCH_OUT_OF_LINE bool layout_note_image_map(
     lxb_dom_node_t *map = root;
     const char *value = NULL;
     size_t length = 0;
-    while (map != NULL
+    size_t visited = 0;
+    while (map != NULL && visited < DOCUMENT_TRAVERSAL_NODE_LIMIT
            && !(document_node_is_tag(map, LXB_TAG_MAP)
                 && (value = document_attribute(map, "name", NULL)) != NULL
-                && strcmp(value, name) == 0))
+                && strcmp(value, name) == 0)) {
         map = layout_next_within(root, map);
-    if (map == NULL) return true;
+        visited++;
+    }
+    if (map == NULL || visited >= DOCUMENT_TRAVERSAL_NODE_LIMIT) return true;
     for (lxb_dom_node_t *at = map; (at = layout_next_within(map, at)) != NULL;) {
         float box[4] = {0, 0, (float) width, (float) height};
         if (!document_node_is_tag(at, LXB_TAG_AREA)
@@ -2394,8 +2403,11 @@ static bool layout_job_init(LayoutBuildJob *job)
         if (job->container_log)
             job->container_input_generation = job->document->content_generation;
     }
+    static uint64_t next_layout_build_generation = 0;
     context->container_live = job->container_log;
     memset(layout, 0, sizeof(*layout));
+    if (++next_layout_build_generation == 0) next_layout_build_generation = 1;
+    layout->build_generation = next_layout_build_generation;
     layout->retain_container_padding = job->retain_container_padding;
     layout->inline_fragments_disabled = !job->document->script_realm_bound;
     layout->image_content_generation = job->document->content_generation;
@@ -3400,9 +3412,8 @@ int layout_visual_to_css(const LayoutDocument *layout, int value)
 static void *clone_array(Budget *budget, const void *source, size_t count,
                          size_t item_size)
 {
-    if (count == 0) return NULL;
-    if (count > SIZE_MAX / item_size) return NULL;
-    void *copy = budget_malloc(budget, count * item_size);
+    if (count == 0 || item_size == 0) return NULL;
+    void *copy = budget_alloc_array(budget, count, item_size);
     if (copy != NULL) memcpy(copy, source, count * item_size);
     return copy;
 }
@@ -3495,14 +3506,22 @@ static TILEFINCH_OUT_OF_LINE bool layout_clone_gradients(
         const LayoutGradient *entry = source->gradients[i];
         LayoutGradientTile tile = entry->tile;
         if (entry->ramp.stop_count != 0 && tile.width != 0) {
-            int right = viewport_scale_ceil(tile.x + tile.width, numerator,
+            int64_t right_in = (int64_t) tile.x + tile.width;
+            int64_t bottom_in = (int64_t) tile.y + tile.height;
+            int right_clamped = right_in > INT_MAX ? INT_MAX
+                : (right_in < INT_MIN ? INT_MIN : (int) right_in);
+            int bottom_clamped = bottom_in > INT_MAX ? INT_MAX
+                : (bottom_in < INT_MIN ? INT_MIN : (int) bottom_in);
+            int right = viewport_scale_ceil(right_clamped, numerator,
                                             denominator);
-            int bottom = viewport_scale_ceil(tile.y + tile.height, numerator,
+            int bottom = viewport_scale_ceil(bottom_clamped, numerator,
                                              denominator);
             tile.x = viewport_scale_floor(tile.x, numerator, denominator);
             tile.y = viewport_scale_floor(tile.y, numerator, denominator);
-            tile.width = right - tile.x;
-            tile.height = bottom - tile.y;
+            int64_t w64 = (int64_t) right - tile.x;
+            int64_t h64 = (int64_t) bottom - tile.y;
+            tile.width = w64 <= 0 ? 0 : (w64 > INT_MAX ? INT_MAX : (int) w64);
+            tile.height = h64 <= 0 ? 0 : (h64 > INT_MAX ? INT_MAX : (int) h64);
             tile.gap_x = viewport_scale_floor(tile.gap_x, numerator,
                                               denominator);
             tile.gap_y = viewport_scale_floor(tile.gap_y, numerator,
@@ -3585,6 +3604,13 @@ static void layout_scale_visual_command(DrawCommand *command,
         command->font_size = viewport_scale_ceil(
             command->font_size, numerator, denominator);
     } else if (command->type == DRAW_IMAGE) {
+        if (command->image_fit & LAYOUT_IMAGE_DROP_SHADOW) {
+            int extent = viewport_scale_floor(draw_command_font_weight_code(command),
+                                              numerator, denominator);
+            if (extent > STYLE_BOX_SHADOW_BLUR_LIMIT) extent = STYLE_BOX_SHADOW_BLUR_LIMIT;
+            command->font_weight = (command->font_weight & ~LAYOUT_COMMAND_FONT_WEIGHT_MASK)
+                                  | (uint8_t)extent;
+        }
         /* Replaced images pack object-position into radius/font_size.
            Preserve each percentage and scale only its signed CSS-pixel
            offset. Treating these words as radius codes corrupts both
@@ -3653,6 +3679,9 @@ bool layout_clone_visual(LayoutDocument *visual,
         return false;
     }
     memset(visual, 0, sizeof(*visual));
+    static uint64_t next_visual_build_generation = UINT64_C(1) << 63;
+    if (++next_visual_build_generation == 0) next_visual_build_generation = 1;
+    visual->build_generation = next_visual_build_generation;
     visual->budget = source->budget;
     visual->fonts = source->fonts;
     visual->web_fonts = source->web_fonts;
@@ -3665,10 +3694,14 @@ bool layout_clone_visual(LayoutDocument *visual,
     memcpy(visual->text_lines, source->text_lines,
            sizeof(visual->text_lines));
     visual->text_line_count = source->text_line_count;
-    for (size_t i = 0; i < visual->text_line_count; i++)
-        visual->text_lines[i].width = (uint8_t) viewport_scale_ceil(
+    for (size_t i = 0; i < visual->text_line_count; i++) {
+        int scaled_width = viewport_scale_ceil(
             visual->text_lines[i].width, source->viewport.scale_numerator,
             source->viewport.scale_denominator);
+        visual->text_lines[i].width = (uint8_t) (
+            scaled_width < 0 ? 0
+            : (scaled_width > UINT8_MAX ? UINT8_MAX : scaled_width));
+    }
     memcpy(visual->mix_blend_modes, source->mix_blend_modes,
            sizeof(visual->mix_blend_modes));
     visual->count = visual->capacity = source->count;
@@ -3729,7 +3762,8 @@ bool layout_clone_visual(LayoutDocument *visual,
         || (source->sticky_count != 0 && visual->sticky_ranges == NULL)
         || (source->fixed_count != 0 && visual->fixed_ranges == NULL)
         || (source->node_box_count != 0 && visual->node_boxes == NULL)
-        || (source->node_clip_radius_codes != NULL
+        || (source->node_box_count != 0
+            && source->node_clip_radius_codes != NULL
             && visual->node_clip_radius_codes == NULL)
         || visual->turned_count != source->turned_count
         || !layout_clone_clip_polygons(visual, source)

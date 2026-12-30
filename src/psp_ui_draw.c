@@ -1509,7 +1509,7 @@ int psp_ui_browser_bottom_height(const PspUiState *ui)
 /* The bottom bar shown alone for a focus change (focus_hint_visible). */
 bool psp_ui_focus_hint_shown(const PspUiState *ui)
 {
-    return ui != NULL && !ui->chrome_visible && ui->focus_hint_visible
+    return ui != NULL && !ui->portrait && !ui->chrome_visible && ui->focus_hint_visible
         && ui->screen == PSP_UI_SCREEN_PAGE && ui->focus_label_valid
         && !ui->focus_editable && !ui->page_gamepad_capture
         && !ui->page_fullscreen;
@@ -1518,7 +1518,7 @@ bool psp_ui_focus_hint_shown(const PspUiState *ui)
 /* Whether the page's bottom bar covers its last rows this frame. */
 bool psp_ui_bottom_bar_shown(const PspUiState *ui)
 {
-    return (ui->chrome_visible && ui->screen == PSP_UI_SCREEN_PAGE)
+    return (ui->chrome_visible && !ui->portrait && ui->screen == PSP_UI_SCREEN_PAGE)
         || psp_ui_focus_hint_shown(ui);
 }
 
@@ -1528,7 +1528,7 @@ void psp_ui_opaque_chrome_rows(
     unsigned top = 0u, bottom = 0u;
     /* Diagnostic QR owns its full surface and bypasses browser chrome. Native
        HOME/Collections likewise do not use the page base-copy path. */
-    if (ui != NULL && ui->chrome_visible
+    if (ui != NULL && ui->chrome_visible && !ui->portrait
         && ui->screen != PSP_UI_SCREEN_DIAGNOSTIC_QR
         && ui->screen != PSP_UI_SCREEN_SHARE_QR
         && !psp_ui_screen_is_native_surface(ui->screen)) {
@@ -1867,6 +1867,38 @@ static void draw_legend_row(uint16_t *pixels, int width, int height,
     }
 }
 
+/* With the D-pad at the bottom, page (x,y) maps to panel (479-y,x).
+   Work in small blocks so successive columns reuse the same cache lines
+   while the writes to uncached display memory stay contiguous. */
+void psp_ui_copy_portrait(const uint16_t *frame, uint16_t *panel, int stride)
+{
+    if (!frame || !panel || stride < 480) return;
+    for (int row = 0; row < 272; row += 16)
+        for (int col = 0; col < 480; col += 16)
+            for (int y = row; y < row + 16; ++y) {
+                uint16_t *out = panel + y * stride + col;
+                const uint16_t *in = frame + (479 - col) * 272 + y;
+#if defined(__GNUC__)
+                /* Halve uncached scanout stores. memcpy keeps the two
+                   halfwords alias-safe; a host may supply an odd stride. */
+                if (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && ((uintptr_t)out & 3u) == 0) {
+                    for (int x = 0; x < 16; x += 2) {
+                        uint32_t pair = in[-x * 272] | (uint32_t)in[-(x + 1) * 272] << 16;
+                        __builtin_memcpy(__builtin_assume_aligned(out + x, 4), &pair, sizeof(pair));
+                    }
+                    continue;
+                }
+#endif
+                for (int x = 0; x < 16; ++x) out[x] = in[-x * 272];
+            }
+}
+
+static UiRect page_rect(const PspUiState *ui, int width, UiRect rect)
+{
+    if (!ui->portrait || psp_ui_screen_is_native_surface(ui->screen)) return rect;
+    return (UiRect){width - rect.y - rect.height, rect.x, rect.height, rect.width};
+}
+
 void psp_ui_draw_focus(const PspUiState *ui, uint16_t *pixels, int width,
                        int height, int stride, uint16_t accent)
 {
@@ -1875,6 +1907,7 @@ void psp_ui_draw_focus(const PspUiState *ui, uint16_t *pixels, int width,
         ui->focus_x - 4, ui->focus_y - 4,
         ui->focus_width + 8, ui->focus_height + 8
     };
+    focus = page_rect(ui, width, focus);
     if (focus.x + focus.width < 0 || focus.y + focus.height < 0
         || focus.x >= width || focus.y >= height) return;
     psp_ui_outline_rect(pixels, width, height, stride, focus,
@@ -1890,73 +1923,36 @@ void psp_ui_draw_cursor(const PspUiState *ui, uint16_t *pixels, int width,
 {
     if (!ui->analog_cursor_enabled || ui->cursor_fade == 0u
         || ui->cursor_shape == PSP_UI_CURSOR_HIDDEN) return;
+    /* Paint each shape in authored order, including overlaps during fades.
+       Keep one clip/rotate/fill path for all five cursor silhouettes. */
+    typedef struct { int8_t x, y, w, h, highlight; } Stroke;
+    static const Stroke cross[] = {
+        {-6,-1,13,3,0}, {-1,-6,3,13,0}, {-5,0,11,1,1}, {0,-5,1,11,1}
+    }, pointer[] = {
+        {0,0,2,11,0}, {2,2,2,8,0}, {4,4,2,6,0}, {1,1,1,9,1}, {3,3,1,7,1}
+    }, text[] = {
+        {-3,-6,7,2,0}, {-1,-5,3,11,0}, {-3,5,7,2,0}, {0,-5,1,11,1}
+    }, horizontal[] = {
+        {-6,-1,13,3,0}, {-5,0,11,1,1}, {-5,-2,1,5,1}, {5,-2,1,5,1}
+    }, vertical[] = {
+        {-1,-6,3,13,0}, {0,-5,1,11,1}, {-2,-5,5,1,1}, {-2,5,5,1,1}
+    };
+    const Stroke *shape = cross;
+    switch (ui->cursor_shape) {
+        case PSP_UI_CURSOR_POINTER: shape = pointer; break;
+        case PSP_UI_CURSOR_TEXT: shape = text; break;
+        case PSP_UI_CURSOR_RESIZE_HORIZONTAL: shape = horizontal; break;
+        case PSP_UI_CURSOR_RESIZE_VERTICAL: shape = vertical; break;
+    }
     int x = ui->cursor_x_milli / 1000;
     int y = ui->cursor_y_milli / 1000;
     uint16_t shadow = PSP_THEME_GROUND;
-    /* The fade is the fill's own opacity ladder: three steps between gone
-       and present, no second code path and no per-pixel arithmetic beyond
-       the blend the primitive already does. */
-    unsigned ink = ui->cursor_fade + 1u;
-    if (ui->cursor_shape == PSP_UI_CURSOR_POINTER) {
-        psp_ui_fill_rect(pixels, width, height, stride,
-                  (UiRect) {x, y, 2, 11}, shadow, ink);
-        psp_ui_fill_rect(pixels, width, height, stride,
-                  (UiRect) {x + 2, y + 2, 2, 8}, shadow, ink);
-        psp_ui_fill_rect(pixels, width, height, stride,
-                  (UiRect) {x + 4, y + 4, 2, 6}, shadow, ink);
-        psp_ui_fill_rect(pixels, width, height, stride,
-                  (UiRect) {x + 1, y + 1, 1, 9}, accent, ink);
-        psp_ui_fill_rect(pixels, width, height, stride,
-                  (UiRect) {x + 3, y + 3, 1, 7}, accent, ink);
-        return;
+    for (unsigned i = 0; i < (shape == pointer ? 5u : 4u); ++i) {
+        Stroke s = shape[i];
+        UiRect rect = {x + s.x, y + s.y, s.w, s.h};
+        psp_ui_fill_rect(pixels, width, height, stride, page_rect(ui, width, rect),
+                         s.highlight ? accent : shadow, ui->cursor_fade + 1u);
     }
-    if (ui->cursor_shape == PSP_UI_CURSOR_TEXT) {
-        psp_ui_fill_rect(pixels, width, height, stride,
-                  (UiRect) {x - 3, y - 6, 7, 2}, shadow, ink);
-        psp_ui_fill_rect(pixels, width, height, stride,
-                  (UiRect) {x - 1, y - 5, 3, 11}, shadow, ink);
-        psp_ui_fill_rect(pixels, width, height, stride,
-                  (UiRect) {x - 3, y + 5, 7, 2}, shadow, ink);
-        psp_ui_fill_rect(pixels, width, height, stride,
-                  (UiRect) {x, y - 5, 1, 11}, accent, ink);
-        return;
-    }
-    if (ui->cursor_shape == PSP_UI_CURSOR_RESIZE_HORIZONTAL
-        || ui->cursor_shape == PSP_UI_CURSOR_RESIZE_VERTICAL) {
-        bool horizontal =
-            ui->cursor_shape == PSP_UI_CURSOR_RESIZE_HORIZONTAL;
-        psp_ui_fill_rect(pixels, width, height, stride,
-                  horizontal ? (UiRect) {x - 6, y - 1, 13, 3}
-                             : (UiRect) {x - 1, y - 6, 3, 13},
-                  shadow, ink);
-        psp_ui_fill_rect(pixels, width, height, stride,
-                  horizontal ? (UiRect) {x - 5, y, 11, 1}
-                             : (UiRect) {x, y - 5, 1, 11},
-                  accent, ink);
-        /* Arrowheads keep the resize cursor from reading as two parallel
-           bars when the dark outline and accent centre line separate on a
-           low-response LCD. */
-        if (horizontal) {
-            psp_ui_fill_rect(pixels, width, height, stride,
-                      (UiRect) {x - 5, y - 2, 1, 5}, accent, ink);
-            psp_ui_fill_rect(pixels, width, height, stride,
-                      (UiRect) {x + 5, y - 2, 1, 5}, accent, ink);
-        } else {
-            psp_ui_fill_rect(pixels, width, height, stride,
-                      (UiRect) {x - 2, y - 5, 5, 1}, accent, ink);
-            psp_ui_fill_rect(pixels, width, height, stride,
-                      (UiRect) {x - 2, y + 5, 5, 1}, accent, ink);
-        }
-        return;
-    }
-    psp_ui_fill_rect(pixels, width, height, stride,
-              (UiRect) {x - 6, y - 1, 13, 3}, shadow, ink);
-    psp_ui_fill_rect(pixels, width, height, stride,
-              (UiRect) {x - 1, y - 6, 3, 13}, shadow, ink);
-    psp_ui_fill_rect(pixels, width, height, stride,
-              (UiRect) {x - 5, y, 11, 1}, accent, ink);
-    psp_ui_fill_rect(pixels, width, height, stride,
-              (UiRect) {x, y - 5, 1, 11}, accent, ink);
 }
 
 void psp_ui_draw_scrollbar(const PspUiState *ui, uint16_t *pixels, int width,
@@ -1964,13 +1960,16 @@ void psp_ui_draw_scrollbar(const PspUiState *ui, uint16_t *pixels, int width,
 {
     if (ui->maximum_scroll_y <= 0
         || ui->page_scrollbar_width == 2u) return;
-    int track_top = ui->chrome_visible ? UI_TOP_HEIGHT + 4 : 4;
-    int track_bottom = ui->chrome_visible
-        ? height - psp_ui_browser_bottom_height(ui) - 4 : height - 4;
+    int page_height = ui->portrait ? width : height;
+    int page_width = ui->portrait ? height : width;
+    bool bars = ui->chrome_visible && !ui->portrait;
+    int track_top = bars ? UI_TOP_HEIGHT + 4 : 4;
+    int track_bottom = bars
+        ? page_height - psp_ui_browser_bottom_height(ui) - 4 : page_height - 4;
     int track_height = track_bottom - track_top;
     if (track_height < 16) return;
-    int viewport_estimate = ui->maximum_scroll_y + height;
-    int thumb_height = height * track_height / viewport_estimate;
+    int viewport_estimate = ui->maximum_scroll_y + page_height;
+    int thumb_height = page_height * track_height / viewport_estimate;
     if (thumb_height < 14) thumb_height = 14;
     if (thumb_height > track_height) thumb_height = track_height;
     int travel = track_height - thumb_height;
@@ -1981,16 +1980,16 @@ void psp_ui_draw_scrollbar(const PspUiState *ui, uint16_t *pixels, int width,
     int track_width = ui->page_scrollbar_width == 1u ? 2 : 4;
     int thumb_width = ui->page_scrollbar_width == 1u ? 3 : 5;
     psp_ui_fill_round_rect(pixels, width, height, stride,
-                    (UiRect) {
-                        width - track_width - 2, track_top,
+                    page_rect(ui, width, (UiRect) {
+                        page_width - track_width - 2, track_top,
                         track_width, track_height
-                    },
+                    }),
                     1, PSP_THEME_SURFACE, 2);
     psp_ui_fill_round_rect(pixels, width, height, stride,
-                    (UiRect) {
-                        width - thumb_width - 2, thumb_y,
+                    page_rect(ui, width, (UiRect) {
+                        page_width - thumb_width - 2, thumb_y,
                         thumb_width, thumb_height
-                    },
+                    }),
                     2, accent, 4);
 }
 

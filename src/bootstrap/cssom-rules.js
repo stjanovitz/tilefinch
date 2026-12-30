@@ -6,9 +6,8 @@
    through a rule rebuilds that rule's text and its ancestors' and replaces
    the top-level rule in the sheet, keeping every rule object; a refused
    write leaves every rule object as it was. */
-(() => {
-const nativeCssRuleOpen = globalThis.__tilefinchCssRuleOpen;
-delete globalThis.__tilefinchCssRuleOpen;
+((caps) => {
+const { __tilefinchCssRuleOpen: nativeCssRuleOpen } = caps;
 globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
     "__tilefinchCreateRuleModel", {
   __proto__: null,
@@ -570,4 +569,4 @@ globalThis.__tilefinchEventInterfaces.defineProperty(globalThis,
     return { model, parseRule, mediaList };
   },
 });
-})();
+});

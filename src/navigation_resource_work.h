@@ -7,9 +7,7 @@
 void navigation_commit_presentation(NavigationSession *, NavigationUserCssTransaction *,
                                     void (*adopt_shell)(void *), void *opaque);
 
-#ifdef TILEFINCH_HOST_VIEWS
 NavigationUserCssTransaction *navigation_resize_begin(NavigationSession *, int width, int height);
-#endif
 /* BrowserEngine joins the shared image worker when its final view closes.
    Discard only this view's navigation state. */
 void navigation_destroy_managed(NavigationSession *session);

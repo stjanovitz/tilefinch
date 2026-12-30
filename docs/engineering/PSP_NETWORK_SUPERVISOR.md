@@ -86,7 +86,7 @@ The supervisor consumes one resolved target. Request precedence is fixed and
 tested:
 
 ```text
-shutdown > suspend > voice memory inhibit > navigation > boot warmup
+shutdown > suspend > voice memory inhibit > navigation > multiplayer > boot warmup
 ```
 
 Each requester has a generation. A stale clear cannot cancel a newer demand.
@@ -130,21 +130,24 @@ bounded snapshot of those atomics per transition; workers never mutate
 supervisor state.
 
 The shared transport worker carries page, media, update, and preconnect work.
-The only `sceNetResolverStartNtoA` call is curl's `gethostbyname` seam on that
-same worker, so it is covered by the same slot lease. That seam first asks the
-access point's DNS servers (APCTL primary/secondary) itself over one UDP socket
+Curl resolves names through the `gethostbyname` seam, on that worker or, for a
+blocking fetch, on the browser thread; one lock serializes its lookups. The
+multiplayer worker resolves its STUN server with its own
+`sceNetResolverStartNtoA` call, and teardown waits for that worker as well as
+for the transport slots. The `gethostbyname` seam first asks the access
+point's DNS servers (APCTL primary/secondary) itself over one UDP socket
 opened and closed within the call (`src/psp_dns_stub.h`: 400/400/800/800 ms
-alternating servers, 2.4 s total), because the firmware resolver never returns
-on about one PSP-3000 lookup in fifteen and hangs can be consecutive. The
-firmware resolver, stopped by `psp_network_dns_guard` after 3 s and retried
-once, runs only when the stub has no server or socket, gets a truncated reply,
-or gets no usable answer; an NXDOMAIN from the stub is final. Single-label and
-`*.localhost` names skip the stub. A stub that hears nothing for three lookups
-the firmware then resolves stands down for the process, which is what a PPSSPP
-run relying on `TILEFINCH_PPSSPP_HOST_ALIASES` (no emulated UDP DNS) sees. Teardown first closes a
-global admission gate, asks the worker to cancel, and waits for those slots.
-The media machine couples to networking only by retiring its transport slot
-during media quiescence.
+alternating servers, 2.4 s total), because the firmware resolver can hang
+without returning, several lookups in a row. The firmware resolver, stopped by
+`psp_network_dns_guard` after 3 s and retried once, runs only when the stub
+has no server or socket, gets a truncated reply, or gets no usable answer; an
+NXDOMAIN from the stub is final. Single-label and `*.localhost` names skip the
+stub. A stub that hears nothing for three lookups the firmware then resolves
+stands down for the process, which is what a PPSSPP run relying on
+`TILEFINCH_PPSSPP_HOST_ALIASES` (no emulated UDP DNS) sees. Teardown first
+closes a global admission gate, asks the worker to cancel, and waits for those
+slots. The media machine couples to networking only by retiring its transport
+slot during media quiescence.
 
 A consumer error is a hint, not proof of stack regression. DNS/connect and
 socket send/receive failures set a one-shot hint; HTTP status, TLS policy, and
@@ -164,9 +167,10 @@ profile, loads a firmware module, starts a new network request, or pumps
 browser work from that loop. The keyboard does not own the boot request, so
 Cancel returns without submitting anything and leaves the existing network
 policy unchanged. Validation can disable this overlap with
-`validation_keyboard_warmup=0` to compare the same build.
-Suspend stopping has an aggressive but still bounded 24-unit allowance to fit
-the external power-callback deadline. No policy loop exceeds 32 units.
+`validation_keyboard_warmup=0` to compare the same build. Suspend runs no pump
+loop, to fit the external power-callback deadline: it closes admission, asks
+the workers to stop, and checks them once. A worker still running leaves the
+stack retained with a lease wedge, cleared after resume.
 
 Validation records three parity numbers on the same PSP and access point:
 cold warmup-to-Ready, navigation-demand-to-Ready, and retained
@@ -175,9 +179,9 @@ resume-revalidate time. Shipping builds do not carry shadow bookkeeping.
 ## Implementation
 
 The reducer is authoritative; callers keep no parallel started/warmup flags.
-`Starting` uses the unchanged
-inner ladder; foreground demand advances cheap rungs within an 8 ms/12-unit
-slice while background warmup advances one unit after input and presentation.
+`Starting` runs the inner ladder; foreground demand advances cheap rungs
+within an 8 ms/12-unit slice while background warmup advances one unit after
+input and presentation.
 
 Transport admission, five-second health probes, corroborated consumer hints,
 one APCTL-only rejoin, and full restart escalation are live. APCTL leave and

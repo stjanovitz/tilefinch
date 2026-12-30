@@ -7,6 +7,8 @@
 #include "navigation/navigation_probes.h"
 
 #include "data_url.h"
+#include "tilefinch/security_gate.h"
+#include "tilefinch_test_faults.h"
 
 static bool navigation_refresh_frame_presentation(
     NavigationSession *session, NavigationFrame *frame);
@@ -1303,6 +1305,9 @@ static bool navigation_load_frames_for_context(
             navigation_prune_frame_sources(session, parent_runtime, false);
         return true;
     }
+#ifdef TILEFINCH_TEST_FAULTS
+    tilefinch_test_faults()->frame_tree_scans++;
+#endif
     long *handles = NULL;
     size_t count = 0;
     if (!collect_iframes(
@@ -1704,6 +1709,17 @@ static bool navigation_load_frame_list(
                 request->own_referrer_policy);
             if (initiator_referrer_policy == NULL)
                 initiator_referrer_policy = "no-referrer";
+        } else if (node != NULL) {
+            size_t attr_policy_length = 0;
+            const char *attr_policy = document_attribute(
+                node, "referrerpolicy", &attr_policy_length);
+            if (attr_policy != NULL && attr_policy_length != 0) {
+                uint8_t code = tilefinch_referrer_policy_code(
+                    attr_policy, attr_policy_length, false);
+                const char *named = code == 0 ? NULL
+                    : tilefinch_referrer_policy_name(code);
+                if (named != NULL) initiator_referrer_policy = named;
+            }
         }
         snprintf(frame->referrer_policy, sizeof(frame->referrer_policy),
                  "%s", initiator_referrer_policy);
@@ -1928,7 +1944,7 @@ static bool navigation_frame_element_hidden(
    initialization even when the parent doesn't paint the frame. */
 static bool navigation_frame_build_style(
     NavigationSession *session, NavigationFrame *frame, Stylesheet *sheet,
-    const ViewportContext *viewport, bool *renumbered)
+    const ViewportContext *viewport)
 {
     char base_url[NAVIGATION_URL_LIMIT];
     bool external = session->external_resources_enabled
@@ -1987,9 +2003,16 @@ static bool navigation_frame_build_style(
                 || item->source_hash == 0
                 || !document_node_is_tag(node, LXB_TAG_IMG)
                 || image_resource_source_current(sheet, item)) continue;
+            /* The visible snapshot's list loses its pointers into a table
+               about to be renumbered: a refused refresh keeps that list. */
+            static const ImageResources no_images;
+            if (frame->presentation != NULL)
+                (void) layout_rebind_image_resources(
+                    &frame->presentation->layout,
+                    (uintptr_t) frame->images.items, frame->images.count,
+                    &no_images);
             images_discard_nodes(&frame->images, &node, 1u,
                                  session->maximum_images);
-            *renumbered = true;
             i = (size_t) -1;
         }
         frame->images.top_level_url = session->page.document_url;
@@ -2014,18 +2037,11 @@ static bool navigation_frame_snapshot_room(NavigationSession *session,
 {
     if (images->count < images->capacity
         || images_find_node(images, frame->element) != NULL) return true;
-    uintptr_t base = (uintptr_t) images->items;
-    size_t count = images->count;
-    if (!images_reserve_capacity(images, session->budget,
-                                 count + NAVIGATION_FRAME_UNASKED))
-        return false;
     NavigationFrame *parent = navigation_frame_parent(session, frame);
-    if (parent == NULL)
-        navigation_rebind_appended_images(session, base, count);
-    else if (parent->presentation != NULL)
-        (void) layout_rebind_image_resources(
-            &parent->presentation->layout, base, count, images);
-    return true;
+    if (parent == NULL) navigation_bind_page_images_moved(session);
+    else navigation_bind_frame_images_moved(parent);
+    return images_reserve_capacity(images, session->budget,
+                                   images->count + NAVIGATION_FRAME_UNASKED);
 }
 
 /* Build one bounded visual snapshot of a child browsing context. The child
@@ -2075,11 +2091,8 @@ static bool navigation_refresh_frame_presentation(
        scale (1.6x for Turnstile's 300px widget) and crop. Its device-*
        media features still describe the screen, as its script's do. */
     /* Loading the frame's images may move that table: the current
-       snapshot's display list is rebound to it, or loses its pointers into
-       it when a changed image's entry left and renumbered it. */
-    uintptr_t image_base = (uintptr_t) frame->images.items;
-    size_t image_count = frame->images.count;
-    bool renumbered = false;
+       snapshot's display list follows it. */
+    navigation_bind_frame_images_moved(frame);
     /* A hidden frame keeps its layout (the child's script sees the same
        viewport and geometry), but drawing pixels nothing shows would cost
        the 4-byte surface the parent's image table keeps (0.18 MB at the
@@ -2093,16 +2106,10 @@ static bool navigation_refresh_frame_presentation(
     viewport.screen_height = device_height;
     okay = okay
         && navigation_frame_build_style(
-            session, frame, &fresh->stylesheet, &viewport, &renumbered)
+            session, frame, &fresh->stylesheet, &viewport)
         && images_reserve_capacity(
             &frame->images, session->budget,
             frame->images.count + NAVIGATION_FRAME_UNASKED);
-    static const ImageResources no_images;
-    if (frame->presentation != NULL
-        && (renumbered || (uintptr_t) frame->images.items != image_base))
-        (void) layout_rebind_image_resources(
-            &frame->presentation->layout, image_base, image_count,
-            renumbered ? &no_images : &frame->images);
     okay = okay
         && layout_build_context(
             &fresh->layout, session->budget, &frame->document,
@@ -2454,7 +2461,8 @@ static bool navigation_complete_frame_response(NavigationSession *session,
     snprintf(response_referrer_policy, sizeof(response_referrer_policy),
              "%s", frame->referrer_policy);
     bool referrer_policy_header_present = false;
-    if (!fetch_response_referrer_policy(
+    if (!frame->local
+        && !fetch_response_referrer_policy(
             fetch, &referrer_policy_header_present,
             response_referrer_policy)) {
         /* A live/v9 result carries this policy outside the bounded ordinary
@@ -2608,10 +2616,29 @@ static bool navigation_complete_frame_response(NavigationSession *session,
             session, frame->parent_frame_slot_plus_one);
         tilefinch_csp_bind_document_origin(response_csp, frame->parent_url);
     }
-    bool embedding_allowed = response_policy_valid
-        && (frame->local || tilefinch_frame_embedding_allowed(
-               response_csp, final_url, frame->parent_url,
-               fetch->response_headers, fetch->response_headers_length));
+    bool embedding_allowed = response_policy_valid;
+    if (embedding_allowed && !frame->local) {
+        /* Collect the full ancestor chain (mapping opaque-origin ancestors to
+           "about:blank") and evaluate via the single framing security gate. */
+        const char *ancestor_urls[NAVIGATION_FRAME_LIMIT + 1u];
+        size_t ancestor_count = 0;
+        const NavigationFrame *ancestor = navigation_frame_parent(session, frame);
+        while (ancestor != NULL && ancestor_count < NAVIGATION_FRAME_LIMIT) {
+            ancestor_urls[ancestor_count++] = ancestor->opaque_origin
+                ? "about:blank" : ancestor->url;
+            ancestor = navigation_frame_parent(session, ancestor);
+        }
+        if (ancestor != NULL) {
+            embedding_allowed = false;
+        } else {
+            const char *top_url = session->page.document_url[0] != '\0'
+                ? session->page.document_url : frame->parent_url;
+            ancestor_urls[ancestor_count++] = top_url;
+            embedding_allowed = tilefinch_security_gate_frame_ancestors_allowed(
+                response_csp, final_url, ancestor_urls, ancestor_count,
+                fetch->response_headers, fetch->response_headers_length);
+        }
+    }
     /* An error page is a document like any other, and its frame loads. */
     bool ok = fetched_ok && fetch->status_code >= 200
               && fetch->status_code != 204 && fetch->status_code != 205
@@ -2625,6 +2652,8 @@ static bool navigation_complete_frame_response(NavigationSession *session,
                      tilefinch_encoding_from_content_type(
                          fetch->content_type));
     if (ok) {
+        (void) navigation_scan_document_referrer_policy(
+            &frame->document, frame->referrer_policy);
         frame->document.content_security_policy = *response_csp;
         if (response_csp->header_present)
             (void) document_nonce_hiding_enable(&frame->document);
@@ -2670,8 +2699,9 @@ static bool navigation_complete_frame_response(NavigationSession *session,
         parent_state_oom = !ok
             && script_runtime_heap_rejections(frame->parent_runtime) > before;
         /* contentWindow.eval compiles in the parent's runtime but obeys the
-           child document's own policy, which a fetched child does not inherit. */
-        if (ok && !parent_keeps) {
+           child document's own policy, including any <meta> CSP adopted by
+           same-origin srcdoc/blob:/written frames. */
+        if (ok) {
             script_runtime_set_frame_dynamic_code(
                 frame->parent_runtime, frame->parent_handle,
                 tilefinch_csp_allows_dynamic_code(
@@ -2725,6 +2755,28 @@ static bool navigation_complete_frame_response(NavigationSession *session,
                 &frame->script_result);
             script_runtime_inherit_storage_scope(frame->runtime,
                                                  frame->parent_runtime);
+            if (frame->runtime != NULL) {
+                const char *ancestors[NAVIGATION_FRAME_LIMIT + 1u];
+                size_t ancestor_count = 0;
+                const NavigationFrame *anc = navigation_frame_parent(session, frame);
+                while (anc != NULL && ancestor_count < NAVIGATION_FRAME_LIMIT) {
+                    ancestors[ancestor_count++] = anc->opaque_origin
+                        ? "about:blank" : anc->url;
+                    anc = navigation_frame_parent(session, anc);
+                }
+                bool chain_ok = false;
+                if (anc == NULL) {
+                    const char *top_url = session->page.document_url[0] != '\0'
+                        ? session->page.document_url : frame->parent_url;
+                    ancestors[ancestor_count++] = top_url;
+                    chain_ok = tilefinch_security_gate_is_secure_context_chain(
+                        frame->opaque_origin ? "about:blank" : frame->url,
+                        ancestors, ancestor_count);
+                }
+                if (!chain_ok)
+                    script_runtime_set_ancestors_untrustworthy(
+                        frame->runtime, true);
+            }
         }
 #if defined(TILEFINCH_FRAME_LITE)
         if (frame->runtime != NULL) {
@@ -2754,7 +2806,10 @@ static bool navigation_complete_frame_response(NavigationSession *session,
                 frame->parent_frame_slot_plus_one == 0,
                 navigation_queue_frame_message,
                 session);
-        if (ok) script_runtime_set_images(frame->runtime, &frame->images);
+        if (ok) {
+            script_runtime_set_images(frame->runtime, &frame->images);
+            navigation_bind_frame_images_moved(frame);
+        }
         /* Simple dialogs: a same-origin, unsandboxed (or allow-modals)
            chain up to the top-level document shares its page load's
            dialog policy; every other frame's alert/confirm/prompt get the
@@ -2885,7 +2940,10 @@ bool navigation_test_complete_frame_with_headers(
         int written = snprintf(fetch->response_headers,
                                sizeof(fetch->response_headers), "%s",
                                response_headers);
-        fetch->response_headers_length = written > 0 ? (size_t) written : 0u;
+        if (written <= 0) fetch->response_headers_length = 0u;
+        else if ((size_t) written >= sizeof(fetch->response_headers))
+            fetch->response_headers_length = sizeof(fetch->response_headers) - 1u;
+        else fetch->response_headers_length = (size_t) written;
     }
     frame->fetch_pending = true;
     bool completed = navigation_complete_frame(session, frame, true, fetch);

@@ -86,6 +86,8 @@ static bool stream_stage_pending(WriteContext *context,
     if (retained != 0 && context->pending_offset != 0) {
         memmove(context->pending,
                 context->pending + context->pending_offset, retained);
+        context->pending_offset = 0;
+        context->pending_length = retained;
     }
     unsigned char *pending = budget_realloc(
         context->result->budget, context->pending, needed);
@@ -182,6 +184,7 @@ static bool buffered_deliver_chunk(WriteContext *context,
     }
     memcpy(result->data + result->length, data, length);
     result->length += length;
+    result->received_body_bytes = result->length;
     context->delivered = result->length;
     result->data[result->length] = '\0';
     if (context->metrics != NULL) {
@@ -1195,7 +1198,17 @@ size_t fetch_receive_header(char *data, size_t size, size_t count,
 #endif
             const char *space = memchr(data, ' ', length);
             if (space != NULL) {
-                context->result->status_code = strtol(space + 1, NULL, 10);
+                const char *at = space + 1;
+                const char *end = data + length;
+                while (at < end && (*at == ' ' || *at == '\t')) at++;
+                long parsed_status = 0;
+                while (at < end && *at >= '0' && *at <= '9') {
+                    if (parsed_status <= 999999L) {
+                        parsed_status = parsed_status * 10L + (*at - '0');
+                    }
+                    at++;
+                }
+                context->result->status_code = parsed_status;
                 fetch_copy_status_text(
                     context->result->status_text,
                     sizeof(context->result->status_text), space + 1,

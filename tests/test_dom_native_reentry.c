@@ -1744,13 +1744,43 @@ static bool run_cases(void)
         "'apply','promiseThen','promiseReject','abortController',"
         "'controllerSignal','signalReason','claimHooks',"
         "'getOwnPropertyDescriptor','ownKeys','construct','freeze','push',"
-        "'setFontRules'];"
+        "'shift','unshift','splice','u8Set','u8Subarray','u8Slice',"
+        "'regExpTest','stringSplit','mathMin','mathTrunc','mathFloor',"
+        "'mathRound','mathAbs','typedArrayTag',"
+        "'isInteger','isFinite','objectIs',"
+        "'setForEach','setClear','setDelete','setHas',"
+        "'setAdd','setSize','weakRefDeref','arrayIndexOf',"
+        "'nodeCompareDocumentPosition','nodeContains','primordials'];"
         "for(const key of['Event','EventTarget','Navigator','Document',"
         "'XMLHttpRequest','console',...listen])"
         "check(keys.includes(key),'keys '+keys);"
+        "check(!('setFontRules' in table),'setFontRules must stay private');"
+        "check(!table.ownKeys(globalThis).some(k=>typeof k==='string'&&"
+        "k.startsWith('__tilefinch')),'ownKeys must filter globalThis');"
+        "check(Object.isFrozen(table.primordials)&&"
+        "Object.getPrototypeOf(table.primordials)===null,"
+        "'primordials frozen and null-proto');"
+        "for(const name of['SafeSet','SafeMap','SafeWeakMap','SafeWeakSet','SafeWeakRef']){"
+        "const C=table.primordials[name];"
+        "check(Object.isFrozen(C)&&Object.isFrozen(C.prototype)&&"
+        "Object.getPrototypeOf(C.prototype)===null,name+' frozen');}"
+        "let badRecv=false;"
+        "try{Document.prototype.getElementById.call(document.body,'x')}catch(e){"
+        "badRecv=e instanceof TypeError;}"
+        "check(badRecv,'getElementById on Element must throw TypeError');"
         "for(const key of keys)if(!listen.includes(key))"
-        "check((typeof table[key]==='function'||key==='console')&&"
+        "check((typeof table[key]==='function'||key==='console'||key==='Math')&&"
         "table[key]===globalThis[key],key+' is not the public interface');"
+        "const a=[1,2],b=new Uint8Array(2);table.u8Set(b,a);"
+        "check(table.shift(a)===1&&table.unshift(a,3)===2&&"
+        "table.splice(a,0,1)[0]===3&&a.join()==='2'&&"
+        "table.u8Subarray(b,1).buffer===b.buffer&&table.u8Slice(b)[1]===2&&"
+        "table.regExpTest(/x/,'x')&&table.stringSplit('a:b',':')[1]==='b',"
+        "'collection and string intrinsics');"
+        "check(table.mathMin===Math.min&&table.mathTrunc===Math.trunc&&"
+        "table.mathFloor===Math.floor&&table.mathAbs===Math.abs&&"
+        "table.isInteger===Number.isInteger&&table.isFinite===Number.isFinite&&"
+        "table.objectIs===Object.is&&table.Math===Math,'numeric intrinsics');"
         /* The listener pair is EventTarget's own methods, call-bound. */
         "const t=new EventTarget;let got=0;const f=()=>got++;"
         "table.addListener(t,'x',f);t.dispatchEvent(new Event('x'));"
@@ -1909,6 +1939,238 @@ static bool run_cases(void)
         "check(!ids.includes('shadowOnly')&&!ids.includes('\\x01shadowForm'),"
         "'shadow id leaked: '+ids);"
         "globalThis.pocSummary='OK'})()");
+    ok &= run_page_case("deep-audit-reentry-hardening-and-web-apis",
+        "(()=>{" REENTRY_BODY
+        "const g=__tilefinchQuery('#g'),p=__tilefinchQuery('#p');"
+        "const marker=new Error('boom');let caught=null;"
+        "try{__tilefinchRenderedText({valueOf(){__tilefinchSetText(g,'');"
+        "__tilefinchCreate('div');throw marker}})}"
+        "catch(e){caught=e}"
+        "check(caught===marker,'renderedText exception lost');"
+        "let itemErr=null;"
+        "try{document.body.childNodes.item({valueOf(){throw marker}})}"
+        "catch(e){itemErr=e}"
+        "check(itemErr===marker,'NodeList.item swallowed exception');"
+        /* Canvas drawImage(sourceCanvas) must snapshot clean pixels so
+           subsequent source mutations before flush never corrupt dst. */
+        "const src=document.createElement('canvas');"
+        "src.width=4;src.height=4;const sc=src.getContext('2d');"
+        "sc.fillStyle='rgb(255,0,0)';sc.fillRect(0,0,4,4);"
+        "const dst=document.createElement('canvas');"
+        "dst.width=4;dst.height=4;const dc=dst.getContext('2d');"
+        "dc.drawImage(src,0,0);"
+        "sc.fillStyle='rgb(0,0,255)';sc.fillRect(0,0,4,4);"
+        "const px=dc.getImageData(1,1,1,1).data;"
+        "check(px[0]===255&&px[2]===0,'canvas drawImage mutated: '+px);"
+        /* Range.toString() inside a Comment node must return empty string. */
+        "const box=document.createElement('div');"
+        "const cmt=document.createComment('secret');"
+        "const txt=document.createTextNode('after');"
+        "box.append(cmt,txt);document.body.append(box);"
+        "const r=document.createRange();r.setStart(cmt,0);r.setEnd(cmt,3);"
+        "check(r.toString()==='','comment range toString: '+r.toString());"
+        /* Selection.containsNode(text, false) checks node containment. */
+        "const sel=getSelection();sel.removeAllRanges();"
+        "const ri=document.createRange();ri.setStart(txt,0);ri.setEnd(txt,5);"
+        "sel.addRange(ri);"
+        "check(sel.containsNode(txt,false),'containsNode inside text');"
+        "sel.removeAllRanges();const ro=document.createRange();"
+        "ro.selectNode(txt);sel.addRange(ro);"
+        "check(sel.containsNode(txt,false),'containsNode around text');"
+        "sel.removeAllRanges();"
+        /* Element.classList PutForwards, outerHTML LegacyNullToEmptyString,
+           and HTMLSelectElement.namedItem via getAttribute('name'). */
+        "const cls=document.createElement('div');cls.classList='a b';"
+        "check(cls.className==='a b','classList setter: '+cls.className);"
+        "const wrap=document.createElement('div');"
+        "wrap.innerHTML='<span id=oh>hi</span>';"
+        "wrap.firstChild.outerHTML=null;"
+        "check(wrap.innerHTML==='','outerHTML null: '+wrap.innerHTML);"
+        "const sl=document.createElement('select');"
+        "sl.innerHTML='<option name=optN>v</option>';"
+        "check(sl.namedItem('optN')===sl.firstChild,'select namedItem');"
+        /* Lazy module transient bridges must be deleted before author use. */
+        "void Intl.DateTimeFormat;"
+        "check(!('__tilefinchCollationSettings' in globalThis)"
+        "&&!('__tilefinchCollationCompare' in globalThis)"
+        "&&!('__tilefinchDefaultTimeZone' in globalThis)"
+        "&&!('__tilefinchHostChannel' in globalThis),'intl bridge leaked');"
+        "globalThis.pocSummary='OK'})()", true);
+    ok &= run_page_case("memory-safety-audit-regressions",
+        "(()=>{" REENTRY_BODY
+        "const marker=new Error('safety-marker');"
+        /* 1. __tilefinchFetchAsync with invalid redirect and default accept
+              must never free the static wildcard accept literal. */
+        "check(typeof __tilefinchFetchAsync==='function','missing fetchAsync');"
+        "let fetchErr=null;"
+        "try{__tilefinchFetchAsync(1,'https://dom-reentry.test/','GET',undefined,"
+        "undefined,undefined,undefined,undefined,undefined,undefined,undefined,"
+        "'invalid-redirect')}catch(e){fetchErr=e}"
+        "check(fetchErr instanceof TypeError,'fetchAsync invalid redirect: '+fetchErr);"
+        "fetchErr=null;"
+        "try{__tilefinchFetchAsync(2,'https://dom-reentry.test/','GET',undefined,"
+        "undefined,undefined,undefined,undefined,undefined,undefined,undefined,"
+        "'invalid-redirect',undefined,'text/plain')}catch(e){fetchErr=e}"
+        "check(fetchErr instanceof TypeError,'fetchAsync invalid redirect accept: '+fetchErr);"
+        /* 2. Manual slot assignment via shadowRoot({slotAssignment:'manual'})
+              exercises guarded js_dom_assign_slot cleanly. */
+        "const sh=document.createElement('div');"
+        "const light=document.createElement('span');"
+        "sh.appendChild(light);document.body.appendChild(sh);"
+        "const msr=sh.attachShadow({mode:'open',slotAssignment:'manual'});"
+        "const slot=document.createElement('slot');msr.appendChild(slot);"
+        "slot.assign(light);"
+        "check(slot.assignedNodes().length===1&&slot.assignedNodes()[0]===light,"
+        "'manual slot assign');"
+        /* 3. __tilefinchStyleSet on a Text node must not confuse node types. */
+        "check(typeof __tilefinchStyleSet==='function','missing styleSet');"
+        "const txt=document.createTextNode('plain');"
+        "document.body.appendChild(txt);"
+        "const kids=__tilefinchChildNodes(__tilefinchQuery('body'));"
+        "const txtHandle=kids[kids.length-1];"
+        "check(typeof txtHandle==='number'&&__tilefinchNodeType(txtHandle)===3,"
+        "'text handle');"
+        "check(__tilefinchStyleSet(txtHandle,'color','red')===false,"
+        "'styleSet accepted text node');"
+        /* 4. Canvas fillText with an empty clip must release transform/clip
+              buffers cleanly (verified by teardown ownership check). */
+        "const cv=document.createElement('canvas');"
+        "cv.width=16;cv.height=16;"
+        "const ctx=cv.getContext('2d');"
+        "ctx.beginPath();ctx.rect(0,0,0,0);ctx.clip();"
+        "ctx.fillText('clipped',2,10);"
+        /* 5. Native argument coercion exceptions must propagate instead of
+              leaving dangling exceptions on the JSContext. */
+        "if(typeof __tilefinchHeapRoom==='function'){"
+        "let mgErr=null;"
+        "try{__tilefinchHeapRoom({valueOf(){throw marker}})}catch(e){mgErr=e}"
+        "check(mgErr===marker,'heapRoom exception lost');}"
+        "if(typeof __tilefinchMakeFastGetter==='function'){"
+        "let fgErr=null;"
+        "try{__tilefinchMakeFastGetter({valueOf(){throw marker}},()=>{},'x')}"
+        "catch(e){fgErr=e}"
+        "check(fgErr===marker,'makeFastGetter exception lost');}"
+        "check(typeof __tilefinchNodeType==='function','missing nodeType');"
+        "let ntErr=null;"
+        "try{__tilefinchNodeType({valueOf(){throw marker}})}catch(e){ntErr=e}"
+        "check(ntErr===marker,'nodeType exception lost');"
+        /* 6. Author getter on __tilefinchPageTrace must not execute during
+              evaluation or teardown. */
+        "let traceRan=false;"
+        "Object.defineProperty(globalThis,'__tilefinchPageTrace',{"
+        "configurable:true,get(){traceRan=true;throw new Error('trace')}});"
+        "check(!traceRan,'pageTrace getter ran');"
+        "delete globalThis.__tilefinchPageTrace;"
+        "globalThis.pocSummary='OK'})()", true);
+    /* A canvas drawn from another is the source as it was at the call,
+       however the source changes before the draw is carried out. */
+    ok &= run_page_case("canvas-source-changes-after-draw",
+        "(()=>{" REENTRY_BODY
+        "const make=(w=8)=>{const c=document.createElement('canvas');"
+        "c.width=c.height=w;return c};"
+        "const red=(c,x=0)=>{x.fillStyle='rgb(255,0,0)';x.fillRect(0,0,c.width,c.height)};"
+        "const at=(x,l=1,t=1)=>[...x.getImageData(l,t,1,1).data].join();"
+        "const ways={"
+        "rect(x){x.fillStyle='rgb(0,0,255)';x.fillRect(0,0,8,8);x.getImageData(0,0,1,1)},"
+        "clear(x){x.clearRect(0,0,8,8)},"
+        "path(x){x.fillStyle='rgb(0,0,255)';x.beginPath();x.arc(4,4,8,0,7);x.fill();"
+        "x.getImageData(0,0,1,1)},"
+        "clip(x){x.beginPath();x.rect(0,0,8,8);x.clip();x.fillStyle='rgb(0,0,255)';x.fillRect(0,0,8,8)},"
+        "put(x){x.putImageData(new ImageData(8,8),0,0)},"
+        "image(x){const o=make(),y=o.getContext('2d');y.fillStyle='rgb(0,255,0)';"
+        "y.fillRect(0,0,8,8);x.drawImage(o,0,0);x.getImageData(0,0,1,1)},"
+        "self(x){x.clearRect(4,0,4,8);x.drawImage(x.canvas,-4,0)},"
+        "size(x){x.canvas.width=8},reset(x){x.reset()}};"
+        "for(const name in ways){const s=make(),x=s.getContext('2d');red(s,x);"
+        "const d=make(),y=d.getContext('2d');y.drawImage(s,0,0);ways[name](x);"
+        "y.drawImage(s,100,100);check(at(y)==='255,0,0,255',name+' '+at(y))}"
+        /* A chain: each reads the one before as it then was. */
+        "const a=make(),b=make(),c=make(),[p,q,r]=[a,b,c].map(e=>e.getContext('2d'));"
+        "red(a,p);q.drawImage(a,0,0);r.drawImage(b,0,0);p.clearRect(0,0,8,8);"
+        "q.drawImage(a,0,0);q.clearRect(0,0,8,8);p.drawImage(c,0,0);r.clearRect(0,0,8,8);"
+        "check(at(p)==='255,0,0,255'&&at(q)==='0,0,0,0'&&at(r)==='0,0,0,0','chain');"
+        /* Drawn onto itself. */
+        "const s=make(),x=s.getContext('2d');x.fillStyle='rgb(255,0,0)';x.fillRect(0,0,4,8);"
+        "x.drawImage(s,4,0);check(at(x,5)==='255,0,0,255','self');"
+        /* transferToImageBitmap clears the canvas it came from. */
+        "const o=new OffscreenCanvas(8,8),z=o.getContext('2d');red(o,z);"
+        "const d=make(),y=d.getContext('2d');y.drawImage(o,0,0);o.transferToImageBitmap();"
+        "check(at(y)==='255,0,0,255'&&at(z)==='0,0,0,0','transfer');"
+        "globalThis.pocSummary='OK'})()", true);
+    /* Paused past the live bound outside the document: shown once in it,
+       and played from there. */
+    ok &= run_page_case("paused-animations-survive-the-live-bound",
+        "(()=>{" REENTRY_BODY
+        "const cards=[],runs=[];for(let i=0;i<131;i++){"
+        "const e=document.createElement('div');e.style.opacity='0';"
+        "const run=e.animate({opacity:[.5,1]},{duration:20,fill:'both'});run.pause();"
+        "cards.push(e);runs.push(run)}"
+        "document.body.append(...cards);"
+        "const seen=i=>getComputedStyle(cards[i]).opacity,ends=[0,1,64,130];"
+        "globalThis.pocSummary='waiting';for(const i of ends)runs[i].play();"
+        "Promise.all(ends.map(i=>runs[i].finished)).then(()=>{"
+        "globalThis.pocSummary=ends.every(i=>seen(i)==='1')?'OK':"
+        "'opacity '+ends.map(seen)})})()", true);
+    ok &= run_case("pipe-to-cleanup-is-handled",
+        "(()=>{const seen=[];addEventListener('unhandledrejection',e=>{"
+        "seen.push(String(e.reason&&e.reason.message));e.preventDefault()});"
+        "const stop=new AbortController();globalThis.pocSummary='waiting';"
+        "const source=new ReadableStream({cancel(){throw new Error('cancel')}});"
+        "const sink=new WritableStream({abort(){return new Promise(r=>setTimeout(r,5))}});"
+        "source.pipeTo(sink,{signal:stop.signal}).then(()=>seen.push('piped'),"
+        "e=>seen.push('caught '+e.message)).then(()=>setTimeout(()=>{"
+        "globalThis.pocSummary=seen.join()==='caught cancel'?'OK':seen.join()},1));"
+        "stop.abort(new Error('stop'))})()");
+    ok &= run_case("legacy-all-missing-array-values-throws-cleanly",
+        "(()=>{const orig=Array.prototype.values;let err=null;"
+        "try{delete Array.prototype.values;void document.all}"
+        "catch(e){err=e}finally{Array.prototype.values=orig}"
+        "if(!(err instanceof Error))throw new Error('expected Error, got '+err);"
+        "globalThis.pocSummary='OK'})()");
+    ok &= run_page_case("security-audit-round2-regressions",
+        "(()=>{" REENTRY_BODY
+        /* 1. Transient bootstrap/frame helpers must not be reachable on globalThis. */
+        "check(!('__tilefinchSetCryptoBufferNormalizer' in globalThis)"
+        "&&!('__tilefinchFrameScope' in globalThis)"
+        "&&!('__tilefinchBindFrameRealm' in globalThis),'transient hook leaked');"
+        /* 2. __tilefinchBlobFits() with missing argument must throw a TypeError,
+              never return an unthrown JS_EXCEPTION. */
+        "if(typeof __tilefinchBlobFits==='function'){"
+        "let bfErr=null;try{__tilefinchBlobFits()}catch(e){bfErr=e}"
+        "check(bfErr instanceof TypeError,'blobFits error: '+bfErr);}"
+        /* 3. QuickJS RegExp.$9 after a zero-capture match must return '' safely. */
+        "check(/abc/.test('abc')&&RegExp.$9==='','RegExp.$9 out of bounds');"
+        /* 4. Poisoning Set/Array/Node prototypes and Function.prototype.bind must
+              not break lazy Range / TreeWalker / IndexedDB modules. */
+        "const origBind=Function.prototype.bind;"
+        "const origIndexOf=Array.prototype.indexOf;"
+        "const origContains=Node.prototype.contains;"
+        "try{"
+        "Function.prototype.bind=function(){throw new Error('bind poisoned')};"
+        "Array.prototype.indexOf=function(){throw new Error('indexOf poisoned')};"
+        "Node.prototype.contains=function(){throw new Error('contains poisoned')};"
+        "const r=document.createRange();"
+        "const host=document.createElement('div');"
+        "const kid=document.createElement('span');"
+        "host.appendChild(kid);document.body.appendChild(host);"
+        "r.selectNodeContents(host);"
+        "check(r.intersectsNode(kid),'range intersects under poison');"
+        "const tw=document.createTreeWalker(host,NodeFilter.SHOW_ELEMENT);"
+        "check(tw.nextNode()===kid,'treeWalker under poison');"
+        "check(typeof indexedDB==='object'&&indexedDB!==null,'indexedDB under poison');"
+        "}finally{"
+        "Function.prototype.bind=origBind;"
+        "Array.prototype.indexOf=origIndexOf;"
+        "Node.prototype.contains=origContains;}"
+        /* 5. Revoked Proxy passed to array-inspecting native paths must throw cleanly. */
+        "const rev=Proxy.revocable([],{});rev.revoke();"
+        "let revErr=null;try{structuredClone(rev.proxy)}catch(e){revErr=e}"
+        "check(revErr instanceof DOMException&&revErr.name==='DataCloneError',"
+        "'revoked proxy clone error: '+revErr);"
+        "revErr=null;try{__tilefinchSetAdoptedSheets(rev.proxy)}catch(e){revErr=e}"
+        "check(revErr===null||revErr instanceof TypeError||revErr instanceof ReferenceError,"
+        "'revoked proxy native error: '+revErr);"
+        "globalThis.pocSummary='OK'})()", true);
     return ok;
 }
 

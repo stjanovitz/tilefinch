@@ -2278,6 +2278,7 @@ typedef struct {
     bool bidi_text_present;
     bool bidi_markup_present;
     bool pointer_event_attributes_present;
+    bool authored_constraints_present;
     bool autofocus_attribute_present;
     bool noscript_present;
 } DocumentStats;
@@ -2547,6 +2548,13 @@ static bool gather_stats(lxb_dom_node_t *node, bool in_body, bool hidden,
             if (!document_stats_add(&stats->elements, 1)) return false;
             if (node->local_name == LXB_TAG_NOSCRIPT)
                 stats->noscript_present = true;
+            if (node->local_name == LXB_TAG_INPUT && !stats->authored_constraints_present
+                && document_attribute(node, "value", NULL)) {
+                size_t n = 0;
+                const char *type = document_attribute(node, "type", &n);
+                stats->authored_constraints_present = document_attribute(node, "pattern", NULL)
+                    || (type && n == 3 && !strncasecmp(type, "url", 3));
+            }
             lxb_dom_element_t *element = lxb_dom_interface_element(node);
             for (lxb_dom_attr_t *attr = element->first_attr;
                  attr != NULL; attr = attr->next) {
@@ -2676,6 +2684,7 @@ void document_parser_abort(DocumentParser *parser)
         media_declared_video_cache_destroy(&parser->document);
         (void) media_json_responses_release(&parser->document);
         document_cssom_sheets_destroy(&parser->document);
+        document_nonce_registry_destroy(&parser->document);
         document_adopted_sheets_destroy(&parser->document);
         while (parser->document.registered_properties != NULL) {
             DocumentRegisteredProperty *property =
@@ -2684,6 +2693,25 @@ void document_parser_abort(DocumentParser *parser)
             budget_free(parser->document.budget, property);
         }
         parser->document.registered_property_count = 0;
+        DocumentControlState *state = parser->document.control_states;
+        while (state != NULL) {
+            DocumentControlState *next = state->next;
+            budget_free(parser->document.budget, state->value);
+            budget_free(parser->document.budget, state->default_value);
+            budget_free(parser->document.budget, state);
+            state = next;
+        }
+        budget_free(parser->document.budget,
+                    parser->document.parser_insertions.entries);
+        budget_free(parser->document.budget,
+                    parser->document.declared_shadow_roots);
+        budget_free(parser->document.budget, parser->document.title);
+        budget_free(parser->document.budget, parser->document.body_text);
+        budget_free(parser->document.budget,
+                    parser->document.base_href_snapshot);
+        budget_free(parser->document.budget,
+                    parser->document.frozen_base_url);
+        image_noscript_release(&parser->document);
     }
     BudgetAllocationOwner allocation_owner =
         parser->document.allocation_owner;
@@ -3589,6 +3617,9 @@ static bool document_refresh_content(PocDocument *document, bool title_changed)
 {
     if (document == NULL || document->html == NULL
         || document->budget == NULL) return false;
+#ifdef TILEFINCH_TEST_FAULTS
+    tilefinch_test_faults()->document_refresh_calls++;
+#endif
     BudgetAllocationOwner previous =
         document_allocation_owner_enter(document);
     DocumentStats stats = {0};
@@ -3647,6 +3678,7 @@ static bool document_refresh_content(PocDocument *document, bool title_changed)
         stats.pointer_event_attributes_present;
     document->autofocus_attribute_present =
         stats.autofocus_attribute_present;
+    document->authored_constraints_present = stats.authored_constraints_present;
     document->noscript_present = stats.noscript_present;
     document->noscript_insertions_seen = document_noscript_insertions;
     document_note_connected_mutation(document);

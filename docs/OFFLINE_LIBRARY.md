@@ -124,9 +124,6 @@ bytes:
   the bytes;
 - the page inserts that script dynamically, or any other loader asks the
   cache for the response;
-- a cross-origin script of at least 192 KiB needs the static cost check
-  (packs hold only same-origin responses, so this does not occur in
-  practice);
 - the page-capability trace wraps the source;
 - the running app is installed again (the capture reads every source).
 
@@ -235,8 +232,8 @@ offset. The saved bytes are kept only when the fresh URL names the same
 encoded video (`<id>.video.identity`); a re-encoded video starts again from
 zero. If the storage cannot read the record or check the files, the
 download stays paused and keeps the saved bytes for another attempt.
-A download paused on 0.1.52, which kept no such record, continues when
-the video's format and lengths are unchanged.
+A paused download without that record, as an older release leaves it,
+continues when the video's format and lengths are unchanged.
 
 **Menu → Settings → Video → Resume saves** is off by default. When it is on,
 Tilefinch opens the offline index after the first page is ready and resumes

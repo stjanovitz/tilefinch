@@ -604,7 +604,8 @@ static void js_bench_run_gc(JsBenchSession *session, JsBenchRuntime *bench)
                    (long long) usage.malloc_size, (long long) usage.obj_count);
     /* Release the graph so later kernels start from an empty heap. */
     JSValue global = JS_GetGlobalObject(context);
-    (void) JS_SetPropertyStr(context, global, "__benchRoot", JS_UNDEFINED);
+    if (JS_SetPropertyStr(context, global, "__benchRoot", JS_UNDEFINED) < 0)
+        JS_FreeValue(context, JS_GetException(context));
     JS_FreeValue(context, global);
     JS_RunGC(bench->runtime);
 }

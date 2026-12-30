@@ -8,6 +8,11 @@ mechanics.
 
 ## Unreleased
 
+## 0.1.70 — 2026-12-29
+
+- Improved website compatibility.
+- Improved browser security and reliability.
+
 ## 0.1.69 — 2026-12-26
 
 - Improved website layout, image loading, and form controls.

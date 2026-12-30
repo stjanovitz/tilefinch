@@ -260,6 +260,11 @@ static bool fetch_scheduler_prepare_transport(FetchScheduler *scheduler)
                 : curl_global_error);
         return false;
     }
+    if (TILEFINCH_FETCH_WORKER_ONLY) {
+        /* Requests run on the worker's own multi handle. */
+        scheduler->global_acquired = true;
+        return true;
+    }
     CURLM *multi = curl_multi_init();
     if (multi == NULL) {
         fetch_scheduler_set_error(scheduler,
@@ -505,8 +510,9 @@ static FetchRequest scheduled_background_hop_shape(
             : item->background_stall_seconds,
         .worker_timing = item != NULL && scheduled_body_streams(item)
             ? FETCH_WORKER_TIMING_STREAM : FETCH_WORKER_TIMING_BUFFERED,
-        .block_private_network = base != NULL
-            && base->block_private_network,
+        .block_private_network = hop != NULL
+            ? hop->private_network.required
+            : (base != NULL && base->block_private_network),
         /* The cookie/referrer/CORS policies have already produced the fixed
            wire shape above. The worker is a single-hop byte transport and
            receives no browser-owned policy or session pointers. */
@@ -934,6 +940,11 @@ static bool scheduled_fetch_prepare(FetchScheduler *scheduler,
         return scheduled_fetch_prepare_failure(
             item, refusal.stage, refusal.code);
     }
+    if (TILEFINCH_FETCH_WORKER_ONLY) {
+        /* A refused hop has named its stage above; fail closed regardless. */
+        return scheduled_fetch_prepare_failure(
+            item, refusal.stage, refusal.code);
+    }
     item->easy = curl_easy_init();
     if (item->easy == NULL) {
         return scheduled_fetch_prepare_failure(
@@ -971,11 +982,11 @@ static bool scheduled_fetch_prepare(FetchScheduler *scheduler,
                item->easy,
                CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L) != CURLE_OK
         || curl_easy_setopt(
-               item->easy, TILEFINCH_CURL_PROTOCOLS_OPT,
-               TILEFINCH_CURL_HTTP_PROTOCOLS) != CURLE_OK
+               item->easy, CURLOPT_PROTOCOLS_STR,
+               "http,https") != CURLE_OK
         || curl_easy_setopt(
-               item->easy, TILEFINCH_CURL_REDIR_PROTOCOLS_OPT,
-               TILEFINCH_CURL_HTTP_PROTOCOLS) != CURLE_OK
+               item->easy, CURLOPT_REDIR_PROTOCOLS_STR,
+               "http,https") != CURLE_OK
         || curl_easy_setopt(
                item->easy, CURLOPT_ACCEPT_ENCODING,
                item->request.identity_encoding
@@ -1066,7 +1077,7 @@ static bool scheduled_fetch_prepare(FetchScheduler *scheduler,
     }
     if (!append_request_headers(
             scheduler->budget, &item->headers, &item->request,
-            item->url, item->origin, item->fetch_site,
+            item->url, item->hop->origin, item->hop->fetch_site,
             item->hop->cookie_header, item->extra_headers,
             true, false,
             diagnostic_mobile_safari)) {
@@ -1857,6 +1868,8 @@ static bool scheduled_retry_tls12_compatibility(
         || item->hop->private_network.blocked
         || item->writer.headers_delivered
         || item->result.received_body_bytes != 0
+        || item->result.length != 0
+        || item->writer.delivered != 0
         || !fetch_try_tls12_compatibility(
                item->easy, result, &item->tls12_retry_attempted,
                fetch_hop_remaining_ms(item->hop), &item->request)) {
@@ -1885,7 +1898,9 @@ static bool scheduled_retry_brotli_fallback(
         || !item->writer.response_encoding_brotli
         || item->writer.response_encoding_other
         || item->writer.brotli_retry_attempted
-        || item->result.received_body_bytes != 0) {
+        || item->result.received_body_bytes != 0
+        || item->result.length != 0
+        || item->writer.delivered != 0) {
         return false;
     }
     if (curl_multi_remove_handle(scheduler->multi, item->easy) != CURLM_OK) {
@@ -2155,9 +2170,9 @@ static bool scheduled_background_deliver_headers(
     }
     fetch_chain_note_response(&item->result, item->hop, first_cookie, true);
     long status = item->result.status_code;
-    item->writer.redirect_response =
-        (status == 301 || status == 302 || status == 303
-         || status == 307 || status == 308) && has_location;
+    item->writer.redirect_response = !item->writer.single_hop
+        && (status == 301 || status == 302 || status == 303
+            || status == 307 || status == 308) && has_location;
     item->writer.has_response_location = has_location;
     item->writer.credentials_tainted = item->hop->credentials_tainted;
     if (!location_kept) {
@@ -2234,7 +2249,6 @@ static bool scheduled_background_deliver_chunk(
     if (scheduler == NULL || item == NULL || !item->background_backend
         || item->background_request_id == 0
         || !item->background_headers_delivered
-        || item->writer.redirect_response
         || item->writer.pending_offset < item->writer.pending_length) {
         return true;
     }
@@ -2242,6 +2256,17 @@ static bool scheduled_background_deliver_chunk(
     if (!fetch_background_transport_progress(
             item->background_request_id, &progress)
         || progress.available_body_bytes == 0) return true;
+    if (item->writer.redirect_response) {
+        /* The network worker keeps a redirect's body to itself; a replayed
+           one can still arrive. */
+        size_t capacity = scheduler->background_chunk_capacity;
+        size_t length = 0;
+        if (!fetch_background_transport_take_chunk(
+                item->background_request_id, scheduler->background_chunk,
+                capacity, &length)) return true;
+        item->writer.redirect_drained_bytes += length;
+        return true;
+    }
     if (progress.available_body_bytes
             > scheduler->background_chunk_capacity) {
         snprintf(item->result.error, sizeof(item->result.error), "%s",
@@ -2304,9 +2329,11 @@ static bool scheduled_background_finish_hop(
         return false;
     }
     uint64_t completed_id = item->background_request_id;
-    size_t consumed = item->streaming
-        ? item->stream_metrics.bytes_received
-        : item->writer.consumed + item->result.length;
+    size_t consumed = item->writer.redirect_response
+        ? item->writer.redirect_drained_bytes
+        : (item->streaming
+               ? item->stream_metrics.bytes_received
+               : item->writer.consumed + item->result.length);
     bool success = fetch_background_transport_take_fetch_result_consumed(
         completed_id, scheduler->budget, &item->result, consumed);
     item->background_request_id = 0;
@@ -2388,6 +2415,7 @@ static bool scheduled_background_finish_hop(
                from it). */
             item->writer.response_cookie_start = item->result.set_cookie_count;
             item->writer.redirect_response = false;
+            item->writer.redirect_drained_bytes = 0;
             item->writer.has_response_location = false;
             item->writer.headers_delivered = false;
             fetch_reset_response_metadata(&item->result);
@@ -2420,7 +2448,7 @@ size_t fetch_scheduler_pump_bounded(
 {
     if (metrics != NULL) memset(metrics, 0, sizeof(*metrics));
     if (scheduler == NULL || maximum_completions == 0
-        || (!HOST_HTTP && scheduler->multi == NULL)) return 0;
+        || (!HOST_HTTP && !scheduler->global_acquired)) return 0;
     FetchPumpMetrics local = {0};
     FetchPumpMetrics *pump = metrics == NULL ? &local : metrics;
     size_t bytes_remaining = quota == NULL
@@ -2602,7 +2630,10 @@ size_t fetch_scheduler_pump_bounded(
                 completed++;
             }
         }
-        for (size_t visited = 0; visited < scheduler->capacity; visited++) {
+        /* No request owns an easy handle in a worker-only build. */
+        for (size_t visited = 0; !TILEFINCH_FETCH_WORKER_ONLY
+                                 && visited < scheduler->capacity;
+             visited++) {
             size_t i = (scheduler->pump_cursor + visited)
                      % scheduler->capacity;
             ScheduledFetch *item = scheduler->items[i];
@@ -2641,7 +2672,8 @@ size_t fetch_scheduler_pump_bounded(
             }
         }
         bool regular_active = false;
-        for (size_t i = 0; i < scheduler->capacity; i++) {
+        for (size_t i = 0; !TILEFINCH_FETCH_WORKER_ONLY
+                           && i < scheduler->capacity; i++) {
             ScheduledFetch *item = scheduler->items[i];
             if (item != NULL && item->active && item->easy != NULL) {
                 regular_active = true;
@@ -2702,7 +2734,8 @@ size_t fetch_scheduler_pump_bounded(
         }
         int remaining = 0;
         CURLMsg *message = NULL;
-        while (completed < maximum_completions
+        while (!TILEFINCH_FETCH_WORKER_ONLY
+               && completed < maximum_completions
                && (message = curl_multi_info_read(
                        scheduler->multi, &remaining)) != NULL) {
             if (message->msg != CURLMSG_DONE) continue;

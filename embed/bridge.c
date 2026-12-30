@@ -171,15 +171,31 @@ void tf_app_document(ScriptRuntime *r)
         "const text = reason !== null && (typeof reason === 'object' || typeof reason === 'function')"
         "? describe(reason) : typeof reason === 'bigint' ? '[value]' : string(reason);"
         "report('error', 'Uncaught (in promise)', text === undefined ? '[value]' : text)})}) }"
-        "if (offline) { const send = Navigator.prototype.sendBeacon;"
-        "Object.defineProperty(Navigator.prototype, 'sendBeacon', {configurable: true, enumerable: true,"
-        "writable: true, value: function sendBeacon(url, data = null) { return send.call(this, 'data:,') }}) }"
+        "if (offline) { const receiver = navigator, parse = URL, string = String,"
+        "typeError = TypeError, doc = document, apply = Reflect.apply,"
+        "markNative = globalThis.__tilefinchMarkNativeFunction,"
+        "baseOf = (Object.getOwnPropertyDescriptor(Node.prototype, 'baseURI') ||"
+        " Object.getOwnPropertyDescriptor(Document.prototype, 'baseURI')).get,"
+        "protocolOf = Object.getOwnPropertyDescriptor(URL.prototype, 'protocol').get;"
+        "const fn = function sendBeacon(url, data = null) {"
+        "if (this !== receiver) throw new typeError('Illegal invocation');"
+        "if (arguments.length < 1) throw new typeError("
+        "\"Failed to execute 'sendBeacon' on 'Navigator': 1 argument required, but only 0 present.\");"
+        "const target = new parse(string(url), apply(baseOf, doc, []));"
+        "const protocol = apply(protocolOf, target, []);"
+        "if (protocol !== 'http:' && protocol !== 'https:')"
+        " throw new typeError('Beacon requires an HTTP(S) URL');"
+        "return false };"
+        "if (typeof markNative === 'function') markNative(fn);"
+        "Object.defineProperty(Navigator.prototype, 'sendBeacon', {__proto__: null,"
+        "configurable: true, enumerable: true, writable: true, value: fn}) }"
         "})";
     const TilefinchAppConfig *app = tf_active_app();
     bool watch = app && app->report, offline = tf_offline_context();
     if (!r || (!watch && !offline)) return;
     JSContext *ctx = r->context;
-    JSValue setup = JS_Eval(ctx, source, sizeof(source) - 1, "<application realm>", JS_EVAL_TYPE_GLOBAL);
+    JSValue setup = JS_Eval(ctx, source, sizeof(source) - 1, "<application realm>",
+                            JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_TRUSTED);
     if (!JS_IsException(setup)) {
         JSValue argv[] = {JS_NewCFunction(ctx, app_console, "report", 3),
                           JS_NewCFunction(ctx, app_error_text, "describe", 1),
@@ -931,7 +947,8 @@ bool tf_bridge_attach(ScriptRuntime *r, const struct BridgeLoad *load)
         return false;
     }
 #endif
-    JSValue factory = JS_Eval(ctx, source, sizeof(source)-1, "<application bridge>", JS_EVAL_TYPE_GLOBAL);
+    JSValue factory = JS_Eval(ctx, source, sizeof(source)-1, "<application bridge>",
+                              JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_TRUSTED);
     JSValue result = JS_EXCEPTION;
     if (!JS_IsException(factory)) {
         JSValue argv[] = {JS_NewCFunction(ctx, command, "dispatch", 5),

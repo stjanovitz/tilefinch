@@ -178,9 +178,10 @@ history entry as the HTML Standard's history handling says.
 
 - `location.replace()` replaces it: the loaded document takes the entry, so
   back skips the page that redirected (the same mechanism as a followed
-  refresh, `navigation_arm_history_replace`). The arming belongs to the next
-  navigation that starts, whichever it is, and only that navigation's load or
-  direct commit (a site adapter's page) uses it.
+  refresh, `navigation_note_intent`). The arming belongs to the next
+  navigation that starts, whichever it is. Only that navigation's load or
+  direct commit (a site adapter's page) uses it, and only for the address
+  that was asked for.
 - `location.assign()`, assigning `location.href` or a URL part, and following
   a link push a new entry. Assigning the address already shown replaces the
   entry, as `replace()` does, and the new document starts at the top.

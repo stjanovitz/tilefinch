@@ -1,8 +1,7 @@
-/* Native installs this source first, removes the temporary installer property,
-   and only then passes the privileged compiler as an argument.  Author code
-   can poison ordinary constructors before this lazy module runs, but no such
-   constructor can observe a compiler bridge on the global object. */
-globalThis.__tilefinchInstallWorker = (
+/* Native evaluates this script directly to obtain its installer closure and
+   passes privileged realm/worker capabilities as arguments without ever
+   binding an installer property on globalThis. */
+((
   runWorkerNative,
   traceWorkerNative,
   createWorkerRealmNative,
@@ -16,7 +15,8 @@ globalThis.__tilefinchInstallWorker = (
   share,
   fontShorthandValid,
 ) => {
-  const { stopCryptoScope, cancelTimer, eventState } = share;
+  const { stopCryptoScope, cancelTimer, eventState,
+    setCryptoBufferNormalizer } = share;
   /* Dispatch passes Event's phase numbers (1 capturing, 2 at target,
      3 bubbling) as literals instead of reading them from the global Event,
      which a page can replace. */
@@ -28,11 +28,14 @@ globalThis.__tilefinchInstallWorker = (
      hardening.js captured. */
   const { defineProperty, getOwnPropertyDescriptor, ownKeys,
     Error, TypeError, RangeError, DOMException, Promise, promiseThen, Map, Set,
-    Proxy, Array, URL, Headers, Response, Blob, TextEncoder, TextDecoder,
-    URLSearchParams, AbortController, Request,
+    WeakRef, Proxy, Array, URL, Headers, Response, Blob, TextEncoder,
+    TextDecoder, URLSearchParams, AbortController, Request,
     /* The lifetime and fetch controllers below are the browser's own: they
        abort and give their signals with AbortController's own methods. */
-    abortController: abortWith, controllerSignal, signalReason } =
+    abortController: abortWith, controllerSignal, signalReason,
+    setForEach: trustedSetForEach, setClear: trustedSetClear,
+    setDelete: trustedSetDelete, setSize: trustedSetSize,
+    weakRefDeref: trustedWeakRefDeref } =
     globalThis.__tilefinchEventInterfaces;
   /* WebIDL: postMessage's message argument is required. */
   const requireMessage = (count, owner) => {
@@ -70,8 +73,6 @@ globalThis.__tilefinchInstallWorker = (
     invokeEventTargetCheckpointed =
       globalThis.__tilefinchInvokeEventTargetCheckpointed,
     createWorkerCrypto = globalThis.__tilefinchCreateWorkerCrypto,
-    setCryptoBufferNormalizer =
-      globalThis.__tilefinchSetCryptoBufferNormalizer,
     normalizeTimerDelay = globalThis.__tilefinchNormalizeTimerDelay,
     scheduleTask = globalThis.__tilefinchScheduleTask,
     scheduleOwnedTimer = globalThis.__tilefinchScheduleOwnedTimer,
@@ -161,7 +162,7 @@ globalThis.__tilefinchInstallWorker = (
     "MessageChannel", "MessageEvent", "MessagePort",
     "PerformanceEntry", "PerformanceMeasure", "PerformanceMark",
     "PerformanceObserverEntryList", "PerformanceResourceTiming", "ReadableStream",
-    "ReadableStreamBYOBReader", "ReadableStreamBYOBRequest",
+    "ReadableByteStreamController", "ReadableStreamBYOBReader", "ReadableStreamBYOBRequest",
     "ReadableStreamDefaultController", "ReadableStreamDefaultReader",
     "CloseEvent", "CustomEvent", "ProgressEvent", "XMLHttpRequest",
     "XMLHttpRequestEventTarget", "XMLHttpRequestUpload",
@@ -2975,73 +2976,110 @@ globalThis.__tilefinchInstallWorker = (
   function shutdownWorkerState(state, reason = 0) {
     if (!state.active) return;
     if (traceWorkerLifecycle)
-      traceWorkerNative("worker-lifecycle", {
-        stage: "terminate", id: state.id, reason,
-        at: workerProgressClock.now(),
-      });
+      try {
+        traceWorkerNative("worker-lifecycle", {
+          stage: "terminate", id: state.id, reason,
+          at: workerProgressClock.now(),
+        });
+      } catch (_) {}
     state.active = false;
     if (state.startupInbound) {
-      workerProgress.inboundDropped += state.startupInbound.length;
-      for (const entry of state.startupInbound) if (entry.task) cancelTimer(entry.task);
-      state.startupInbound.length = 0;
+      const inbound = state.startupInbound;
       state.startupInbound = null;
+      workerProgress.inboundDropped += inbound.length;
+      for (let i = 0; i < inbound.length; i++) {
+        const entry = inbound[i];
+        if (entry?.task) try { cancelTimer(entry.task); } catch (_) {}
+      }
+      inbound.length = 0;
     }
-    for (const observer of state.performanceObservers || []) {
-      const observerState = workerPerformanceObserverStates.get(observer);
-      if (!observerState) continue;
-      deferredWorkerPerformanceObservers.delete(observerState);
-      observerState.pending = false;
-      observerState.records.length = 0;
+    if (state.performanceObservers) {
+      try {
+        trustedSetForEach(state.performanceObservers, (observer) => {
+          const observerState = workerPerformanceObserverStates.get(observer);
+          if (!observerState) return;
+          trustedSetDelete(deferredWorkerPerformanceObservers, observerState);
+          observerState.pending = false;
+          observerState.records.length = 0;
+        });
+      } catch (_) {}
+      try { trustedSetClear(state.performanceObservers); } catch (_) {}
     }
-    state.performanceObservers?.clear();
     activeWorkers--;
     workerProgress.terminations++;
     workerProgress.lastId = state.id;
     workerProgress.lastTerminationReason = reason;
     workerProgress.lastTaskMs = workerProgressClock.now();
-    for (const writer of state.opfsWriters) {
-      try { writer._abort(new DOMException(
-        "Worker is terminated", "AbortError")); } catch (_) {}
-    }
-    state.opfsWriters.clear();
+    try {
+      trustedSetForEach(state.opfsWriters, (writer) => {
+        try { writer._abort(new DOMException(
+          "Worker is terminated", "AbortError")); } catch (_) {}
+      });
+    } catch (_) {}
+    try { trustedSetClear(state.opfsWriters); } catch (_) {}
     /* The stopped realm can no longer see its derivations settle. */
-    stopCryptoScope(state.crypto, false);
+    try { stopCryptoScope(state.crypto, false); } catch (_) {}
     state.crypto = null;
     retireWorkerRealm(state);
     if (state.startTimer) {
-      cancelTimer(state.startTimer);
+      try { cancelTimer(state.startTimer); } catch (_) {}
       state.startTimer = 0;
     }
-    for (const id of state.timers) cancelTimer(id);
+    const timerCount = trustedSetSize(state.timers);
+    try {
+      trustedSetForEach(state.timers, (id) => {
+        try { cancelTimer(id); } catch (_) {}
+      });
+    } catch (_) {}
     workerProgress.pendingTimers = Math.max(
-      0, workerProgress.pendingTimers - state.timers.size);
-    state.timers.clear();
-    state.parentChildren?.delete(state.selfWorker);
+      0, workerProgress.pendingTimers - timerCount);
+    try { trustedSetClear(state.timers); } catch (_) {}
+    if (state.parentChildren)
+      try { trustedSetDelete(state.parentChildren, state.selfWorker); }
+      catch (_) {}
     state.parentChildren = null;
     state.selfWorker = null;
-    for (const ref of state.xhrs) {
-      const xhr = ref.deref();
-      if (xhr) try { abortXHRForWorker(xhr); } catch (_) {}
+    try {
+      trustedSetForEach(state.xhrs, (ref) => {
+        const xhr = trustedWeakRefDeref(ref);
+        if (xhr) try { abortXHRForWorker(xhr); } catch (_) {}
+      });
+    } catch (_) {}
+    try { trustedSetClear(state.xhrs); } catch (_) {}
+    try {
+      trustedSetForEach(state.fileReaders, (ref) => {
+        const reader = trustedWeakRefDeref(ref);
+        if (reader) try { abortFileReaderForWorker(reader); } catch (_) {}
+      });
+    } catch (_) {}
+    try { trustedSetClear(state.fileReaders); } catch (_) {}
+    try {
+      trustedSetForEach(state.webSockets, (socket) => {
+        try { closeWebSocketForWorker(socket); } catch (_) {}
+      });
+    } catch (_) {}
+    try { trustedSetClear(state.webSockets); } catch (_) {}
+    try {
+      trustedSetForEach(state.idbConnections, (ref) => {
+        const database = trustedWeakRefDeref(ref);
+        if (database) try { abortIndexedDBForWorker(database); } catch (_) {}
+      });
+    } catch (_) {}
+    try { trustedSetClear(state.idbConnections); } catch (_) {}
+    const children = [];
+    try {
+      trustedSetForEach(state.children, (child) => {
+        children[children.length] = child;
+      });
+    } catch (_) {}
+    try { trustedSetClear(state.children); } catch (_) {}
+    for (let i = 0; i < children.length; i++) {
+      try {
+        const childState = workerStates.get(children[i]);
+        if (childState) shutdownWorkerState(childState, reason);
+        else children[i].terminate();
+      } catch (_) {}
     }
-    state.xhrs.clear();
-    for (const ref of state.fileReaders) {
-      const reader = ref.deref();
-      if (reader) try { abortFileReaderForWorker(reader); } catch (_) {}
-    }
-    state.fileReaders.clear();
-    for (const socket of state.webSockets) {
-      try { closeWebSocketForWorker(socket); } catch (_) {}
-    }
-    state.webSockets.clear();
-    for (const ref of state.idbConnections) {
-      const database = ref.deref();
-      if (database) try { abortIndexedDBForWorker(database); } catch (_) {}
-    }
-    state.idbConnections.clear();
-    for (const child of state.children) {
-      try { child.terminate(); } catch (_) {}
-    }
-    state.children.clear();
     /* Termination stops Worker execution but does not stop the Worker object
        from being an EventTarget for synthetic author events. Keep its owner
        listener map until the object itself becomes unreachable. */
@@ -3055,10 +3093,11 @@ globalThis.__tilefinchInstallWorker = (
     state.scope = null;
     /* Keep the owner EventTarget, not the stopped realm's constructors and
        global handlers. The private table has only the fixed handler slots. */
-    share.workerIndexedDB?.(state.cloneIntrinsics, true);
+    try { share.workerIndexedDB?.(state.cloneIntrinsics, true); } catch (_) {}
     state.cloneIntrinsics = null;
-    for (const type of workerIntrinsics.keys(state.scopeHandlers)) {
-      const slot = state.scopeHandlers[type];
+    const handlerKeys = workerIntrinsics.keys(state.scopeHandlers);
+    for (let i = 0; i < handlerKeys.length; i++) {
+      const slot = state.scopeHandlers[handlerKeys[i]];
       slot.value = null;
       slot.wrapper = null;
     }
@@ -3077,4 +3116,4 @@ globalThis.__tilefinchInstallWorker = (
     markNative(descriptor?.get);
     markNative(descriptor?.set);
   }
-};
+});

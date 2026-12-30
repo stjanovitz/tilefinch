@@ -143,17 +143,18 @@ static int64_t legacy_all_length(JSContext *context,
 }
 
 /* An array index atom as a number; -1 for any other string, -2 for a
-   symbol. */
+   symbol, -3 on exception (e.g. OOM). */
 static int64_t legacy_all_atom_index(JSContext *context, JSAtom atom)
 {
     JSValue key = JS_AtomToValue(context, atom);
-    if (JS_IsSymbol(key) || JS_IsException(key)) {
+    if (JS_IsException(key)) return -3;
+    if (JS_IsSymbol(key)) {
         JS_FreeValue(context, key);
         return -2;
     }
     const char *text = JS_ToCString(context, key);
     JS_FreeValue(context, key);
-    if (text == NULL) return -2;
+    if (text == NULL) return -3;
     int64_t index = text[0] == '\0' || (text[0] == '0' && text[1] != '\0')
         ? -1 : 0;
     for (const char *c = text; index >= 0 && *c != '\0'; c++) {
@@ -316,6 +317,7 @@ static JSValue legacy_all_item_or_named(JSContext *context,
     if (atom == JS_ATOM_NULL) return JS_EXCEPTION;
     int64_t index = legacy_all_atom_index(context, atom);
     JS_FreeAtom(context, atom);
+    if (index == -3) return JS_EXCEPTION;
     return index >= 0 ? legacy_all_item_at(context, collection, index)
                       : legacy_all_named(context, collection, argv[0]);
 }
@@ -360,6 +362,7 @@ static int legacy_all_get_own_property(JSContext *context,
         JS_GetOpaque(object, legacy_all_class_id);
     if (collection == NULL) return 0;
     int64_t index = legacy_all_atom_index(context, atom);
+    if (index == -3) return -1;
     JSValue value;
     if (index >= 0) {
         value = legacy_all_item_at(context, collection, index);
@@ -470,8 +473,12 @@ static bool legacy_all_ensure_class(JSContext *context)
     JSRuntime *runtime = JS_GetRuntime(context);
     if (legacy_all_class_id == 0) JS_NewClassID(&legacy_all_class_id);
     if (!JS_IsRegisteredClass(runtime, legacy_all_class_id)
-        && JS_NewClass(runtime, legacy_all_class_id, &legacy_all_class) < 0)
+        && JS_NewClass(runtime, legacy_all_class_id, &legacy_all_class) < 0) {
+        if (!JS_HasException(context)) {
+            JS_ThrowInternalError(context, "HTMLAllCollection registration failed");
+        }
         return false;
+    }
     JSValue existing = JS_GetClassProto(context, legacy_all_class_id);
     bool ready = JS_IsObject(existing);
     JS_FreeValue(context, existing);
@@ -517,6 +524,9 @@ static bool legacy_all_ensure_class(JSContext *context)
     JS_FreeValue(context, global);
     if (!ok) {
         JS_FreeValue(context, prototype);
+        if (!JS_HasException(context)) {
+            JS_ThrowInternalError(context, "HTMLAllCollection initialization failed");
+        }
         return false;
     }
     JS_SetClassProto(context, legacy_all_class_id, prototype);
@@ -799,9 +809,9 @@ static bool legacy_define_character_set(JSContext *context,
         JSValue getter = JS_NewCFunctionData(
             context, js_document_character_set, 0, i, 2, data);
         ok = !JS_IsException(getter)
-            && JS_DefinePropertyValueStr(context, getter, "name",
-                                         JS_NewString(context, label),
-                                         JS_PROP_CONFIGURABLE) >= 0;
+            && js_rt_define_prop_flags(context, getter, "name",
+                                       JS_NewString(context, label),
+                                       JS_PROP_CONFIGURABLE) >= 0;
         JSAtom atom = ok ? JS_NewAtom(context, names[i]) : JS_ATOM_NULL;
         if (ok && atom != JS_ATOM_NULL) {
             ok = JS_DefinePropertyGetSet(
@@ -910,9 +920,9 @@ bool js_runtime_install_legacy_surface(ScriptRuntime *host,
         : JS_EXCEPTION;
     bool ok = JS_IsObject(prototype) && all_atom != JS_ATOM_NULL
         && !JS_IsException(getter)
-        && JS_DefinePropertyValueStr(context, getter, "name",
-                                     JS_NewString(context, "get all"),
-                                     JS_PROP_CONFIGURABLE) >= 0;
+        && js_rt_define_prop_flags(context, getter, "name",
+                                   JS_NewString(context, "get all"),
+                                   JS_PROP_CONFIGURABLE) >= 0;
     if (ok) {
         ok = JS_DefinePropertyGetSet(
                  context, prototype, all_atom, getter, JS_UNDEFINED,

@@ -1086,13 +1086,18 @@ static __attribute__((noinline)) int style_parse_shortened_declaration(
     uint64_t *revert_rule_mask, uint64_t *revert_rule_mask_high)
 {
     StylePropertyParse whole = *parse;
+    struct StyleLongValue *mark =
+        whole.sheet == NULL ? NULL : whole.sheet->long_values;
     char *shortened = style_long_value(whole.sheet, whole.value_length);
-    if (shortened == NULL
-        || !style_shorten_image_urls(whole.sheet, &whole.value,
-                                     &whole.value_length, shortened,
-                                     whole.value_length)) return -1;
-    return style_parse_property_declaration(
-        entry, &whole, revert_rule_mask, revert_rule_mask_high);
+    int result = shortened == NULL
+            || !style_shorten_image_urls(whole.sheet, &whole.value,
+                                         &whole.value_length, shortened,
+                                         whole.value_length)
+        ? -1
+        : style_parse_property_declaration(
+              entry, &whole, revert_rule_mask, revert_rule_mask_high);
+    style_long_values_end(whole.sheet, mark);
+    return result;
 }
 
 static bool style_parse_property_declaration(

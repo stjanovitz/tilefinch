@@ -1021,8 +1021,7 @@ static int test_fetch_api_edges(void)
 
 /* ---- Live Range limits and replace-all mutations ---- */
 
-/* A page that keeps many Ranges got QuotaExceededError from new Range()
-   past 256; the oldest now stop following mutations instead. textContent
+/* Creating idle ranges must not evict an existing live boundary. textContent
    and innerHTML move boundaries inside the replaced children to (parent,
    0) even without a MutationObserver, which no longer snapshots child
    lists for Ranges alone (its 256-child cap left a boundary in a removed
@@ -1030,12 +1029,13 @@ static int test_fetch_api_edges(void)
 static const char live_ranges_probe[] =
     PROBE_PRELUDE
     "const p=document.getElementById('p'),text=p.firstChild;"
-    "const keep=[];let thrown=null;"
+    "const keep=[],oldest=new Range();oldest.setStart(text,1);let thrown=null;"
     "try{for(let i=0;i<5000;i++)keep.push(i&1?new Range():"
     "document.createRange())}catch(e){thrown=e}"
     "t('no quota error',()=>thrown===null&&keep.length===5000);"
     "const newest=keep[4999];newest.setStart(text,2);newest.setEnd(text,4);"
     "text.insertData(0,'ab');"
+    "t('oldest live',()=>oldest.startOffset===3);"
     "t('newest live',()=>newest.startOffset===4&&newest.endOffset===6);"
     "t('oldest readable',()=>keep[0].startContainer===document"
     "&&keep[0].collapsed);"

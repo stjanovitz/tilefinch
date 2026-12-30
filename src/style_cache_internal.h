@@ -594,6 +594,9 @@ typedef struct {
     uint8_t anchor_regions[STYLE_HAS_ANCHOR_LIMIT];
     uint8_t anchor_count;
     bool any;
+    /* An argument reads form state: `any` for a change under a <select> or
+       a disabled <fieldset>. */
+    bool choice;
     uint8_t regions;
 } StyleHasArgumentKeys;
 void style_selector_has_argument_keys(const char *selector, size_t length,

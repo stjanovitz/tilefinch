@@ -4,12 +4,16 @@
 
 #include "style_budget_category.h"
 #include "style_internal.h"
+#include "style_mutation.h"
+#include "form_constraints.h"
 #include "style_cache_internal.h"
 #include "tilefinch/platform.h"
+#include "tilefinch/controller.h"
 #include "tilefinch/selector_syntax.h"
 #include "tilefinch_compiler.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1118,31 +1122,49 @@ static bool custom_element_navigation_fallback_is_authoritative(
 
 
 const StylePseudoAttribute style_pseudo_attributes[] = {
-    {STYLE_FOCUS_MARKER, ":focus"},
-    {"checked", ":checked"}, {"selected", ":checked"},
-    {"data-tilefinch-option-selected", ":checked"},
-    {"data-tilefinch-option-selected", "valid"},
-    {"readonly", "valid"},
-    {"disabled", ":disabled"}, {"disabled", ":enabled"},
-    {"required", ":required"}, {"required", ":optional"},
-    {"href", ":link"}, {"href", ":any-link"},
-    {"open", ":open"}, {"open", ":modal"},
-    {"data-tilefinch-modal", ":modal"},
-    {"data-tilefinch-popover-open", ":popover-open"},
-    {"value", ":placeholder-shown"}, {"placeholder", ":placeholder-shown"},
-    {"readonly", ":read-"}, {"disabled", ":read-"},
-    {"contenteditable", ":read-"},
-    {"value", "valid"}, {"checked", "valid"}, {"required", "valid"},
-    {"disabled", "valid"}, {"value", "-range"},
-    {"checked", ":default"}, {"checked", ":indeterminate"},
-    {"data-tilefinch-indeterminate", ":indeterminate"},
-    {"lang", ":lang("}, {"dir", ":dir("},
-    {STYLE_TARGET_MARKER, ":target"},
-    {STYLE_HOVER_MARKER, ":hover"}, {STYLE_ACTIVE_MARKER, ":active"},
-    {STYLE_STATE_MARKER, ":state("}
+    {STYLE_FOCUS_MARKER, ":focus", false}, {"checked", ":checked", false},
+    {"selected", ":checked", false},
+    {"data-tilefinch-option-selected", ":checked", false},
+    {"data-tilefinch-option-selected", "valid", false},
+    {"readonly", "valid", false}, {"disabled", ":disabled", false},
+    {"disabled", ":enabled", false}, {"required", ":required", false},
+    {"required", ":optional", false}, {"href", ":link", false},
+    {"href", ":any-link", false}, {"open", ":open", false},
+    {"open", ":modal", false}, {"data-tilefinch-modal", ":modal", false},
+    {"data-tilefinch-popover-open", ":popover-open", false},
+    {"value", ":placeholder-shown", false},
+    {"placeholder", ":placeholder-shown", false},
+    {"readonly", ":read-", false}, {"disabled", ":read-", false},
+    {"contenteditable", ":read-", false}, {"value", "valid", false},
+    {"checked", "valid", false}, {"required", "valid", false},
+    {"disabled", "valid", false}, {"value", "-range", false},
+    {"value", ":indeterminate", false}, {"selected", ":default", false},
+    {"selected", "valid", false},
+    {"disabled", ":checked", false}, {"min", "valid", true},
+    {"max", "valid", true}, {"min", "-range", true}, {"max", "-range", true},
+    {"disabled", "-range", false}, {"readonly", "-range", false},
+    {"type", "valid", true}, {"type", "-range", true},
+    {"type", ":indeterminate", true}, {"type", ":default", true},
+    {"type", ":read-", true}, {"type", ":placeholder-shown", true},
+    {"name", "valid", true}, {"name", ":indeterminate", true},
+    {"step", "valid", true}, {"pattern", "valid", true},
+    {"minlength", "valid", true}, {"maxlength", "valid", true},
+    {"form", "valid", true}, {"form", ":indeterminate", true},
+    {"multiple", "valid", true}, {"size", "valid", true},
+    {"multiple", ":checked", true}, {"size", ":checked", true},
+    {"checked", ":default", false}, {"checked", ":indeterminate", false},
+    {"data-tilefinch-indeterminate", ":indeterminate", false},
+    {"lang", ":lang(", false}, {"dir", ":dir(", false},
+    {STYLE_TARGET_MARKER, ":target", false},
+    {STYLE_HOVER_MARKER, ":hover", false},
+    {STYLE_ACTIVE_MARKER, ":active", false},
+    {STYLE_STATE_MARKER, ":state(", false}
 };
 const size_t style_pseudo_attribute_count =
     sizeof(style_pseudo_attributes) / sizeof(style_pseudo_attributes[0]);
+_Static_assert(sizeof(style_pseudo_attributes)
+                   / sizeof(style_pseudo_attributes[0]) <= 64u,
+               "a bit per row (has_attribute_pseudos)");
 
 /* Classify once, testing only names of the same length. Candidate matching
    must not run every pseudo-class's string comparisons and state queries. */
@@ -1464,33 +1486,50 @@ static bool nth_expression_matches(size_t index, const char *text,
     char *n = strchr(expression, 'n');
     if (n == NULL) {
         char *end = NULL;
-        long expected = strtol(expression, &end, 10);
-        return end != expression && *end == '\0' && expected > 0
-               && index == (size_t) expected;
+        errno = 0;
+        long long expected = strtoll(expression, &end, 10);
+        return errno == 0 && end != expression && *end == '\0' && expected > 0
+               && (uint64_t) expected == (uint64_t) index;
     }
-    long coefficient = 1;
+    long long coefficient = 1;
     if (n != expression) {
         if (n == expression + 1 && expression[0] == '-') coefficient = -1;
         else if (!(n == expression + 1 && expression[0] == '+')) {
             char saved = *n;
             *n = '\0';
             char *end = NULL;
-            coefficient = strtol(expression, &end, 10);
-            bool coefficient_valid = end == n;
+            errno = 0;
+            coefficient = strtoll(expression, &end, 10);
+            bool coefficient_valid = errno == 0 && end == n;
             *n = saved;
             if (end == expression || !coefficient_valid) return false;
         }
     }
     char *tail = n + 1;
-    long offset = 0;
+    long long offset = 0;
     if (*tail != '\0') {
         char *end = NULL;
-        offset = strtol(tail, &end, 10);
-        if (end == tail || *end != '\0') return false;
+        errno = 0;
+        offset = strtoll(tail, &end, 10);
+        if (errno != 0 || end == tail || *end != '\0') return false;
     }
-    long difference = (long) index - offset;
-    if (coefficient == 0) return difference == 0;
-    return difference % coefficient == 0 && difference / coefficient >= 0;
+    if (coefficient == 0)
+        return offset > 0 && (uint64_t) offset == (uint64_t) index;
+    if (offset <= 0) {
+        if (coefficient < 0) return false;
+        uint64_t mag = (uint64_t) index + (uint64_t) (-(offset + 1)) + 1u;
+        return (mag % (uint64_t) coefficient) == 0;
+    }
+    if ((uint64_t) index == (uint64_t) offset) return true;
+    if ((uint64_t) index > (uint64_t) offset) {
+        if (coefficient < 0) return false;
+        return (((uint64_t) index - (uint64_t) offset)
+                % (uint64_t) coefficient) == 0;
+    }
+    if (coefficient > 0) return false;
+    uint64_t mag = (uint64_t) offset - (uint64_t) index;
+    uint64_t coeff_mag = (uint64_t) (-(coefficient + 1)) + 1u;
+    return (mag % coeff_mag) == 0;
 }
 
 /* The first/last/only predicates need only distinguish index 1 from 2
@@ -2141,16 +2180,22 @@ enum {
     CONTROL_HOLDS_CHECK = 2u,
     CONTROL_HOLDS_NUMBER = 4u,
     CONTROL_SUBMITS = 8u,
-    CONTROL_NOT_VALIDATED = 16u
+    CONTROL_NOT_VALIDATED = 16u,
+    CONTROL_NO_PLACEHOLDER = 32u
 };
 
 static unsigned control_traits(lxb_dom_node_t *node)
 {
-    static const struct { char type[9]; uint8_t traits; } types[] = {
+    static const struct { char type[15]; uint8_t traits; } types[] = {
         {"checkbox", CONTROL_HOLDS_CHECK}, {"radio", CONTROL_HOLDS_CHECK},
         {"number", CONTROL_HOLDS_TEXT | CONTROL_HOLDS_NUMBER},
+        {"week", CONTROL_HOLDS_TEXT | CONTROL_HOLDS_NUMBER | CONTROL_NO_PLACEHOLDER},
+        {"month", CONTROL_HOLDS_TEXT | CONTROL_HOLDS_NUMBER | CONTROL_NO_PLACEHOLDER},
+        {"date", CONTROL_HOLDS_TEXT | CONTROL_HOLDS_NUMBER | CONTROL_NO_PLACEHOLDER},
+        {"time", CONTROL_HOLDS_TEXT | CONTROL_HOLDS_NUMBER | CONTROL_NO_PLACEHOLDER},
+        {"datetime-local", CONTROL_HOLDS_TEXT | CONTROL_HOLDS_NUMBER | CONTROL_NO_PLACEHOLDER},
         {"range", CONTROL_HOLDS_NUMBER}, {"submit", CONTROL_SUBMITS},
-        {"image", CONTROL_SUBMITS}, {"file", 0}, {"color", 0},
+        {"image", CONTROL_SUBMITS | CONTROL_NOT_VALIDATED}, {"file", 0}, {"color", 0},
         {"hidden", CONTROL_NOT_VALIDATED}, {"reset", CONTROL_NOT_VALIDATED},
         {"button", CONTROL_NOT_VALIDATED}
     };
@@ -2160,17 +2205,21 @@ static unsigned control_traits(lxb_dom_node_t *node)
         return style_tag_is(node, "select") ? 0 : CONTROL_NOT_VALIDATED;
     size_t length = 0;
     const char *type = document_attribute(node, "type", &length);
+    if (button) return type && (span_case_equal(type, length, "button")
+                             || span_case_equal(type, length, "reset"))
+        ? CONTROL_NOT_VALIDATED : CONTROL_SUBMITS;
     for (size_t i = 0; type != NULL
              && i < sizeof(types) / sizeof(types[0]); i++)
         if (span_case_equal(type, length, types[i].type))
             return types[i].traits;
-    return button ? CONTROL_SUBMITS : CONTROL_HOLDS_TEXT;
+    return CONTROL_HOLDS_TEXT;
 }
 
 static lxb_dom_node_t *state_pseudo_next(lxb_dom_node_t *at,
                                          const lxb_dom_node_t *root)
 {
-    if (at->first_child != NULL) return at->first_child;
+    if (at->first_child != NULL && (at == root || !document_node_is_shadow_carrier(at)))
+        return at->first_child;
     while (at != root && at->next == NULL) at = at->parent;
     return at == root ? NULL : at->next;
 }
@@ -2213,113 +2262,357 @@ static void state_pseudo_remember(
     };
 }
 
+static lxb_dom_node_t *state_pseudo_skip_subtree(lxb_dom_node_t *at,
+                                                 const lxb_dom_node_t *root)
+{
+    while (at != root && at->next == NULL) at = at->parent;
+    return at == root ? NULL : at->next;
+}
+
+static void radio_group_scan(lxb_dom_node_t *scope, lxb_dom_node_t *skip,
+                             lxb_dom_node_t *owner,
+                             const char *explicit_id, size_t explicit_length,
+                             const char *name, size_t length,
+                             bool *checked, bool *required)
+{
+    size_t visited = 0, other = 0;
+    for (lxb_dom_node_t *at = scope;
+         at != NULL && !*checked && visited++ < STATE_PSEUDO_NODE_LIMIT; ) {
+        if (skip != NULL && at == skip) {
+            at = state_pseudo_skip_subtree(at, scope);
+            continue;
+        }
+        if (style_tag_is(at, "input")) {
+            const char *text = document_attribute(at, "name", &other);
+            if (text != NULL && other == length
+                && memcmp(text, name, length) == 0) {
+                text = document_attribute(at, "type", &other);
+                if (span_case_equal(text, other, "radio")) {
+                    bool same_owner = owner != NULL
+                        ? controller_form_control_has_owner(
+                            at, owner, explicit_id, explicit_length)
+                        : controller_control_form_owner(at) == NULL;
+                    if (same_owner) {
+                        *checked = document_control_checked(at);
+                        *required = *required
+                            || document_attribute(at, "required", NULL) != NULL;
+                    }
+                }
+            }
+        }
+        at = state_pseudo_next(at, scope);
+    }
+}
+
 /* Whether a member of a radio button's group is checked or, with
    `missing`, whether the group must have one and has not. */
 static bool radio_group_state(const Stylesheet *sheet, lxb_dom_node_t *node,
                               bool missing)
 {
-    size_t length = 0, other = 0;
+    size_t length = 0;
     const char *name = document_attribute(node, "name", &length);
     bool checked = document_control_checked(node);
     bool required = document_attribute(node, "required", NULL) != NULL;
     if (!checked && name != NULL && length != 0) {
+        lxb_dom_node_t *owner = controller_control_form_owner(node);
         lxb_dom_node_t *root = node;
-        while (root->parent != NULL && !style_tag_is(root, "form"))
+        while (root->parent != NULL && !document_node_is_shadow_carrier(root))
             root = root->parent;
+        lxb_dom_node_t *group = owner ? owner : root;
         bool known = false;
         const StyleRelativeSelectorCacheEntry *entry = state_pseudo_cache(
-            sheet, root, name, length, &known);
+            sheet, group, name, length, &known);
         if (known) return missing ? entry->group_missing : entry->matched;
-        size_t visited = 0;
-        for (lxb_dom_node_t *at = root; at != NULL && !checked
-                 && visited++ < STATE_PSEUDO_NODE_LIMIT;
-             at = state_pseudo_next(at, root)) {
-            if (!style_tag_is(at, "input")) continue;
-            const char *text = document_attribute(at, "name", &other);
-            if (text == NULL || other != length
-                || memcmp(text, name, length) != 0) continue;
-            text = document_attribute(at, "type", &other);
-            if (!span_case_equal(text, other, "radio")) continue;
-            checked = document_control_checked(at);
-            required = required
-                || document_attribute(at, "required", NULL) != NULL;
+        size_t explicit_length = 0;
+        const char *explicit_id = owner != NULL
+            ? controller_form_explicit_owner_id(owner, root, &explicit_length)
+            : NULL;
+        if (owner != NULL) {
+            radio_group_scan(owner, NULL, owner, explicit_id, explicit_length,
+                             name, length, &checked, &required);
+            if (!checked)
+                radio_group_scan(root, owner, owner, explicit_id,
+                                 explicit_length, name, length,
+                                 &checked, &required);
+        } else {
+            radio_group_scan(root, NULL, NULL, NULL, 0,
+                             name, length, &checked, &required);
         }
-        state_pseudo_remember(sheet, root, name, length, checked,
+        state_pseudo_remember(sheet, group, name, length, checked,
                               required && !checked);
     }
     return missing ? required && !checked : checked;
 }
 
-/* The number in an attribute or value; `fallback` for none. */
-static double control_number(const char *text, size_t length, double fallback)
-{
-    char number[48];
-    if (text == NULL || length == 0 || length >= sizeof(number))
-        return fallback;
-    memcpy(number, text, length);
-    number[length] = '\0';
-    char *end = NULL;
-    double value = strtod(number, &end);
-    return end == number || !isfinite(value) ? fallback : value;
-}
-
-static bool control_out_of_range(lxb_dom_node_t *node)
-{
-    size_t length = 0;
-    const char *text = document_control_text(node, &length);
-    double value = control_number(text, length, NAN);
-    text = document_attribute(node, "min", &length);
-    double minimum = control_number(text, length, -INFINITY);
-    text = document_attribute(node, "max", &length);
-    return value < minimum
-        || value > control_number(text, length, INFINITY);
-}
-
-/* Controls no constraint applies to: neither valid nor invalid. */
+/* Snapshot of intrinsic constraints. Do not call back into script from a
+   selector or native activation. Realm-only errors are recorded separately. */
 static bool control_barred(lxb_dom_node_t *node, unsigned traits)
 {
-    return (traits & CONTROL_NOT_VALIDATED) != 0
-        || document_attribute(node, "readonly", NULL) != NULL
-        || style_node_effectively_disabled(node);
+    if ((traits & CONTROL_NOT_VALIDATED) || style_node_effectively_disabled(node))
+        return true;
+    if ((traits & CONTROL_HOLDS_TEXT) && document_attribute(node, "readonly", NULL))
+        return true;
+    for (lxb_dom_node_t *at = node->parent; at && !document_node_is_shadow_carrier(at);
+         at = at->parent)
+        if (style_tag_is(at, "datalist")) return true;
+    return false;
 }
 
-/* Whether a control fails the checks its attributes ask for, or carries a
-   script's message, text its type cannot read or a later value its pattern
-   refuses (platform.js reports those). An authored value's pattern is not
-   seen here. */
-static bool control_invalid(const Stylesheet *sheet, lxb_dom_node_t *node)
+static bool select_missing(lxb_dom_node_t *node)
 {
-    unsigned traits = control_traits(node);
-    if (control_barred(node, traits)) return false;
-    if ((document_control_validity(node) & DOCUMENT_CONTROL_INVALID) != 0)
-        return true;
-    if ((traits & CONTROL_SUBMITS) != 0) return false;
-    size_t length = 0, type_length = 0;
-    const char *type = document_attribute(node, "type", &type_length);
-    const char *text = NULL;
-    if ((traits & CONTROL_HOLDS_CHECK) != 0) {
-        if (span_case_equal(type, type_length, "radio"))
-            return radio_group_state(sheet, node, true);
-        length = document_control_checked(node);
-    } else if (style_tag_is(node, "select")) {
-        lxb_dom_node_t *option = document_selected_option(node);
-        text = option == NULL ? NULL
-            : document_attribute(option, "value", &length);
-        /* Without the attribute the label is the value. */
-        if (option != NULL && text == NULL) length = 1;
-    } else {
-        text = document_control_text(node, &length);
+    lxb_dom_node_t *option = document_selected_option(node);
+    if (!option) return true;
+    if (document_select_list_box(node) || option->parent != node) return false;
+    size_t visited = 0, length = 0;
+    for (lxb_dom_node_t *at = node->first_child; at && at != option
+         && visited++ < STATE_PSEUDO_NODE_LIMIT; at = state_pseudo_next(at, node))
+        if (style_tag_is(at, "option")) return false;
+    if (document_attribute(option, "value", &length)) return length == 0;
+    for (lxb_dom_node_t *at = option->first_child; at
+         && visited++ < STATE_PSEUDO_NODE_LIMIT; at = state_pseudo_next(at, option)) {
+        if (at->type != LXB_DOM_NODE_TYPE_TEXT) continue;
+        const char *text = document_text_data(at, &length);
+        for (size_t i = 0; text && i < length; i++)
+            if (!isspace((unsigned char)text[i])) return false;
     }
-    if (length == 0)
-        return document_attribute(node, "required", NULL) != NULL;
-    if ((traits & CONTROL_HOLDS_NUMBER) != 0) return control_out_of_range(node);
-    if (type == NULL || text == NULL || traits != CONTROL_HOLDS_TEXT)
-        return false;
-    if (span_case_equal(type, type_length, "url"))
-        return memchr(text, ':', length) == NULL;
-    if (!span_case_equal(type, type_length, "email")) return false;
-    const char *at = memchr(text, '@', length);
-    return at == NULL || at == text || at + 1 == text + length;
+    return true;
+}
+
+static inline bool control_ascii_whitespace(unsigned char c)
+{
+    return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r';
+}
+
+static inline void control_skip_crlf(const char *text, size_t length, size_t *i)
+{
+    while (*i < length && (text[*i] == '\r' || text[*i] == '\n')) (*i)++;
+}
+
+static bool control_email_valid(const char *text, size_t length, bool multiple)
+{
+    size_t i = 0;
+    do {
+        while (i < length && control_ascii_whitespace((unsigned char)text[i])) i++;
+        size_t local_len = 0;
+        while (i < length) {
+            unsigned char c = (unsigned char)text[i];
+            if (c == '\r' || c == '\n') { i++; continue; }
+            if (c == '@') break;
+            if (!c || c >= 128 || (!isalnum(c) && !strchr(".!#$%&'*+/=?^_`{|}~-", c)))
+                return false;
+            local_len++;
+            i++;
+        }
+        if (local_len == 0 || i == length) return false;
+        i++;
+        for (;;) {
+            size_t label_len = 0;
+            unsigned char first = 0, last = 0;
+            while (i < length) {
+                unsigned char c = (unsigned char)text[i];
+                if (c == '\r' || c == '\n') { i++; continue; }
+                if (!isalnum(c) && c != '-') break;
+                if (label_len == 0) first = c;
+                last = c;
+                label_len++;
+                i++;
+            }
+            if (label_len == 0 || label_len > 63 || first == '-' || last == '-')
+                return false;
+            control_skip_crlf(text, length, &i);
+            if (i == length || text[i] != '.') break;
+            i++;
+        }
+        while (i < length && control_ascii_whitespace((unsigned char)text[i])) i++;
+        if (i == length) return true;
+        if (!multiple || text[i++] != ',') return false;
+    } while (i < length);
+    return false;
+}
+
+/* Calendar controls count UTC milliseconds, except months. No locale,
+   time zone or conversion through the device's 32-bit time_t. */
+static int control_pair(const char *p)
+{
+    return isdigit((unsigned char)p[0]) && isdigit((unsigned char)p[1])
+        ? (p[0] - '0') * 10 + p[1] - '0' : -1;
+}
+
+static int control_year_start(int year)
+{
+    int y = year - 1;
+    return 365 * y + y / 4 - y / 100 + y / 400 - 719162;
+}
+
+static int control_first_week(int year)
+{
+    int jan4 = control_year_start(year) + 3;
+    return jan4 - ((jan4 + 3) % 7 + 7) % 7;
+}
+
+static double control_number(const char *text, size_t length, const char *type)
+{
+    if (!text || !length || length >= 64) return NAN;
+    if (!type) {
+        char number[64], *end;
+        memcpy(number, text, length);
+        number[length] = 0;
+        if (text[0] == '+' || text[length-1] == '.' || strstr(number, ".e") ||
+            strstr(number, ".E") || strspn(number, "0123456789-.eE+") != length) return NAN;
+        double n = strtod(number, &end);
+        return end == number + length && isfinite(n) ? n : NAN;
+    }
+    double day = 0;
+    if (strcmp(type, "time")) {
+        int y = 0;
+        size_t i = 0;
+        while (i < length && isdigit((unsigned char)text[i])) {
+            y = y * 10 + text[i++] - '0';
+            if (y > 275760) return NAN;
+        }
+        if (i < 4 || !y || length - i < 3 || text[i++] != '-') return NAN;
+        text += i;
+        length -= i;
+        if (!strcmp(type, "week")) {
+            if (length != 3 || *text != 'W') return NAN;
+            int week = control_pair(text+1);
+            int start = control_first_week(y) + (week - 1) * 7;
+            return week > 0 && start < control_first_week(y + 1) ? start * 86400000.0 : NAN;
+        }
+        int m = control_pair(text);
+        if (m < 1 || m > 12) return NAN;
+        if (!strcmp(type, "month")) return length == 2 ? (y - 1970) * 12 + m - 1 : NAN;
+        if (length < 5 || text[2] != '-') return NAN;
+        int d = control_pair(text + 3);
+        static const int days[] = {0,31,59,90,120,151,181,212,243,273,304,334,365};
+        bool leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+        if (d < 1 || d > days[m] - days[m-1] + (m == 2 && leap)) return NAN;
+        day = (control_year_start(y) + days[m-1] + (leap && m > 2) + d - 1) * 86400000.0;
+        if (!strcmp(type, "date")) return length == 5 ? day : NAN;
+        if (length < 6 || (text[5] != 'T' && text[5] != ' ')) return NAN;
+        text += 6;
+        length -= 6;
+    }
+    if (length < 5 || text[2] != ':') return NAN;
+    int h = control_pair(text), m = control_pair(text + 3), s = 0, ms = 0;
+    if (length > 5) {
+        if (length < 8 || text[5] != ':') return NAN;
+        s = control_pair(text + 6);
+        if (length > 8) {
+            if (text[8] != '.' || length < 10 || length > 12) return NAN;
+            for (size_t i = 9; i < 12; i++) {
+                ms *= 10;
+                if (i < length) {
+                    if (!isdigit((unsigned char)text[i])) return NAN;
+                    ms += text[i] - '0';
+                }
+            }
+        }
+    }
+    if (h < 0 || h >= 24 || m < 0 || m >= 60 || s < 0 || s >= 60) return NAN;
+    return day + ((h * 60 + m) * 60 + s) * 1000 + ms;
+}
+
+static double constraint_attr(lxb_dom_node_t *node, const char *name, const char *type)
+{
+    size_t n;
+    const char *value = document_attribute(node, name, &n);
+    return control_number(value, n, type);
+}
+
+static unsigned control_numeric_flags(lxb_dom_node_t *node, const char *type,
+                                      const char *text, size_t length, bool required)
+{
+    double value = control_number(text, length, type);
+    double min = constraint_attr(node, "min", type), max = constraint_attr(node, "max", type);
+    unsigned flags = isfinite(min) || isfinite(max) ? FORM_HAS_RANGE : 0;
+    if (!isfinite(value)) return flags | (required ? FORM_MISSING : 0);
+    bool clock = type && !strcmp(type, "time");
+    if (clock && min > max) {
+        if (value > max && value < min) flags |= FORM_UNDER | FORM_OVER;
+    } else {
+        if (value < min) flags |= FORM_UNDER;
+        if (value > max) flags |= FORM_OVER;
+    }
+    size_t n;
+    const char *raw = document_attribute(node, "step", &n);
+    if (raw && span_case_equal(raw, n, "any")) return flags;
+    double step = control_number(raw, n, NULL);
+    bool week = type && !strcmp(type, "week");
+    bool seconds = clock || (type && !strcmp(type, "datetime-local"));
+    if (!(step > 0)) step = seconds ? 60 : 1;
+    step *= seconds ? 1000 : week ? 604800000 : type && !strcmp(type, "date") ? 86400000 : 1;
+    double base = isfinite(min) ? min : constraint_attr(node, "value", type);
+    if (!isfinite(base)) base = week ? -259200000 : 0;
+    double units = (value - base) / step;
+    if (fabs(units - round(units)) > 1e-9) flags |= FORM_STEP;
+    return flags;
+}
+
+static unsigned intrinsic_constraints(const Stylesheet *sheet, lxb_dom_node_t *node,
+                                      unsigned traits)
+{
+    if (traits & CONTROL_SUBMITS) return 0;
+    bool required = document_attribute(node, "required", NULL) != NULL;
+    size_t n = 0, length = 0;
+    const char *type = document_attribute(node, "type", &n);
+    if (traits & CONTROL_HOLDS_CHECK) {
+        bool missing = span_case_equal(type, n, "radio")
+            ? radio_group_state(sheet, node, true) : required && !document_control_checked(node);
+        return missing ? FORM_MISSING : 0;
+    }
+    if (style_tag_is(node, "select")) return required && select_missing(node) ? FORM_MISSING : 0;
+    if (!style_tag_is(node, "input")) n = 0;
+    const char *text = document_control_text(node, &length);
+    if (n && span_case_equal(type, n, "range")) return FORM_HAS_RANGE;
+    if (n && span_case_equal(type, n, "color")) return 0;
+    if (n && span_case_equal(type, n, "file"))
+        return required && !(document_control_validity(node) & DOCUMENT_CONTROL_HAS_FILES)
+            ? FORM_MISSING : 0;
+    if (traits & CONTROL_HOLDS_NUMBER) {
+        static const char *const types[] = {"date","week","time","month","datetime-local"};
+        const char *calendar = NULL;
+        for (size_t i = 0; i < sizeof(types)/sizeof(*types); i++)
+            if (span_case_equal(type, n, types[i])) calendar = types[i];
+        return control_numeric_flags(node, calendar, text, length, required);
+    }
+    bool email = n && span_case_equal(type,n,"email"), url = n && span_case_equal(type,n,"url");
+    if (email || url) {
+        while (length && control_ascii_whitespace((unsigned char)*text)) { text++; length--; }
+        while (length && control_ascii_whitespace((unsigned char)text[length-1])) length--;
+    }
+    if (!length) return required ? FORM_MISSING : 0;
+    if (email && !control_email_valid(text, length, document_attribute(node,"multiple",NULL) != NULL))
+        return FORM_TYPE;
+    if (url) {
+        size_t i = 0;
+        control_skip_crlf(text, length, &i);
+        if (i == length || !isalpha((unsigned char)text[i])) return FORM_TYPE;
+        i++;
+        while (i < length) {
+            unsigned char c = (unsigned char)text[i];
+            if (c == '\r' || c == '\n') { i++; continue; }
+            if (!isalnum(c) && c != '+' && c != '-' && c != '.') break;
+            i++;
+        }
+        if (i == length || text[i] != ':') return FORM_TYPE;
+    }
+    return 0;
+}
+
+unsigned form_constraints(const Stylesheet *sheet, lxb_dom_node_t *node, bool eligibility_only)
+{
+    if (!node || !style_node_is_control(node)) return FORM_BARRED;
+    unsigned traits = control_traits(node);
+    if (control_barred(node, traits)) return FORM_BARRED;
+    return eligibility_only ? 0 : intrinsic_constraints(sheet, node, traits);
+}
+
+bool form_control_invalid(const Stylesheet *sheet, lxb_dom_node_t *node)
+{
+    unsigned flags = form_constraints(sheet, node, false);
+    return !(flags & FORM_BARRED) && ((flags & FORM_FAILURES) ||
+        (document_control_validity(node) & DOCUMENT_CONTROL_INVALID));
 }
 
 /* The pseudo-classes that read what a control holds. */
@@ -2332,7 +2625,8 @@ static bool state_pseudo_matches(const Stylesheet *sheet,
     size_t length = 0;
     switch (kind) {
     case STYLE_PSEUDO_PLACEHOLDER_SHOWN:
-        if (!text || document_attribute(node, "placeholder", NULL) == NULL)
+        if (!text || (traits & CONTROL_NO_PLACEHOLDER)
+            || document_attribute(node, "placeholder", NULL) == NULL)
             return false;
         (void) document_control_text(node, &length);
         return length == 0;
@@ -2356,30 +2650,34 @@ static bool state_pseudo_matches(const Stylesheet *sheet,
         bool invalid = false;
         if (style_tag_is(node, "form") || style_tag_is(node, "fieldset")) {
             bool known = false;
+            /* A radio group may literally be named ":invalid". Empty
+               names never form groups, so reserve that key for validity. */
             const StyleRelativeSelectorCacheEntry *entry =
-                state_pseudo_cache(sheet, node, ":invalid", 8, &known);
+                state_pseudo_cache(sheet, node, "", 0, &known);
             if (known) return entry->matched == (kind == STYLE_PSEUDO_INVALID);
             size_t visited = 0;
-            for (lxb_dom_node_t *at = node; at != NULL && !invalid
+            if (style_tag_is(node, "form"))
+                invalid = controller_form_any_control(node, sheet, form_control_invalid);
+            else for (lxb_dom_node_t *at = node; at != NULL && !invalid
                      && visited++ < STATE_PSEUDO_NODE_LIMIT;
                  at = state_pseudo_next(at, node))
                 invalid = at->type == LXB_DOM_NODE_TYPE_ELEMENT
-                    && control_invalid(sheet, at);
-            state_pseudo_remember(sheet, node, ":invalid", 8, invalid, false);
+                    && form_control_invalid(sheet, at);
+            state_pseudo_remember(sheet, node, "", 0, invalid, false);
         } else if (control_barred(node, traits)) {
             return false;
         } else {
-            invalid = control_invalid(sheet, node);
+            invalid = form_control_invalid(sheet, node);
         }
         return invalid == (kind == STYLE_PSEUDO_INVALID);
     }
     case STYLE_PSEUDO_IN_RANGE:
-    case STYLE_PSEUDO_OUT_OF_RANGE:
-        return (traits & CONTROL_HOLDS_NUMBER) != 0
-            && (document_attribute(node, "min", NULL) != NULL
-                || document_attribute(node, "max", NULL) != NULL)
-            && control_out_of_range(node)
-                   == (kind == STYLE_PSEUDO_OUT_OF_RANGE);
+    case STYLE_PSEUDO_OUT_OF_RANGE: {
+        if (!(traits & CONTROL_HOLDS_NUMBER)) return false;
+        unsigned flags = form_constraints(sheet, node, false);
+        return (flags & FORM_HAS_RANGE) && ((flags & (FORM_UNDER | FORM_OVER)) != 0)
+            == (kind == STYLE_PSEUDO_OUT_OF_RANGE);
+    }
     case STYLE_PSEUDO_DEFAULT: {
         if (style_tag_is(node, "option"))
             return document_attribute(node, "selected", NULL) != NULL;

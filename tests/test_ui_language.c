@@ -200,12 +200,11 @@ int main(void)
     CHECK(TILEFINCH_UI_LANGUAGE_PORTUGUESE == 11);
     CHECK(TILEFINCH_UI_LANGUAGE_BENGALI == 12 && TILEFINCH_UI_LANGUAGE_ASSAMESE == 13);
     /* Hebrew comes last, so saved settings keep their numbers. It joined
-       in immutable v18; every language now reads v25. */
+       in immutable v18. */
     CHECK(TILEFINCH_UI_LANGUAGE_HEBREW == 14);
     CHECK(!strcmp(tilefinch_ui_language_spec(TILEFINCH_UI_LANGUAGE_HEBREW)->code, "he"));
     CHECK(tilefinch_ui_language_spec(TILEFINCH_UI_LANGUAGE_HEBREW)->glyphs
         == BROWSER_GLYPH_LANGUAGE_HEBREW);
-    CHECK(tilefinch_ui_language_spec(TILEFINCH_UI_LANGUAGE_HEBREW)->version == 25);
     CHECK(tilefinch_ui_language_spec(TILEFINCH_UI_LANGUAGE_HEBREW)->minimum_glyph_sequence == 1);
     /* Direction is a property of the language: Arabic and Hebrew read
        right to left, every other language (and an unknown one) does not. */
@@ -221,8 +220,6 @@ int main(void)
     CHECK(!strcmp(tilefinch_ui_language_spec(TILEFINCH_UI_LANGUAGE_PORTUGUESE)->code, "pt"));
     CHECK(tilefinch_ui_language_spec(TILEFINCH_UI_LANGUAGE_PORTUGUESE)->glyphs
         == BROWSER_GLYPH_LANGUAGE_EMBEDDED);
-    CHECK(tilefinch_ui_language_spec(TILEFINCH_UI_LANGUAGE_PORTUGUESE)->version == 25);
-    CHECK(tilefinch_ui_language_spec(TILEFINCH_UI_LANGUAGE_SPANISH)->version == 25);
     char url[256];
     CHECK(!tilefinch_ui_language_url(0, url, sizeof(url)));
     CHECK(!tilefinch_ui_language_url(1, url, 4));
@@ -230,10 +227,11 @@ int main(void)
     /* The configured models repository (the default here), not a copy. */
     CHECK(tilefinch_ui_language_url(TILEFINCH_UI_LANGUAGE_SPANISH, url, sizeof(url))
           && !strcmp(url, "https://raw.githubusercontent.com/stjanovitz/"
-                          "tilefinch-models/main/translations/ui/v25/es.tful"));
+                          "tilefinch-models/main/translations/ui/v26/es.tful"));
     size_t length = 0;
     for (unsigned language = 1; language < TILEFINCH_UI_LANGUAGE_COUNT; language++) {
         const TilefinchUiLanguageSpec *spec = tilefinch_ui_language_spec(language);
+        CHECK(spec && spec->version == 26);
         char source[1024];
         char expected_key[128];
         snprintf(expected_key, sizeof(expected_key), "translations/ui/v%u/%s.tful",
@@ -259,6 +257,11 @@ int main(void)
             budget.categories[BUDGET_CATEGORY_UNCATEGORIZED].current;
         TilefinchUiTranslation *t = tilefinch_ui_translation_create(&budget, language, bytes, length);
         CHECK(t);
+        const char *frame = "An embedded frame on this site wants to hear you.";
+        const char *translated = tilefinch_ui_translation_text(t, frame);
+        CHECK(translated && strcmp(translated, frame) != 0);
+        CHECK(strcmp(translated, tilefinch_ui_translation_text(
+            t, "This site wants to hear you.")) != 0);
         /* The interface catalog (and Arabic's display cache) is not style
            memory: borrowing the style hash must not borrow style's budget
            category with it. */
@@ -281,7 +284,6 @@ int main(void)
             CHECK(!strcmp(tilefinch_ui_translation_text(t, "Subtitles"), "Legendas"));
         }
         if (language == TILEFINCH_UI_LANGUAGE_BENGALI || language == TILEFINCH_UI_LANGUAGE_ASSAMESE) {
-            CHECK(tilefinch_ui_language_spec(language)->version == 25);
             CHECK(!strcmp(tilefinch_ui_translation_text(t, "Bengali"), "বাংলা"));
             CHECK(!strcmp(tilefinch_ui_translation_text(t, "Assamese"), "অসমীয়া"));
         }

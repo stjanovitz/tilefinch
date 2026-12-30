@@ -1,4 +1,6 @@
 #include "tilefinch/controller.h"
+#include "style_mutation.h"
+#include "form_constraints.h"
 
 #include "tilefinch/fetch.h"
 #include "tilefinch/file_download.h"
@@ -14,6 +16,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "hex_encode.h"
 #include <string.h>
 #include <strings.h>
 
@@ -201,33 +204,6 @@ static bool controller_form_method_is_get(lxb_dom_node_t *form)
     return length == 3u && strncasecmp(value, "get", 3u) == 0;
 }
 
-static bool node_effectively_disabled(lxb_dom_node_t *node)
-{
-    if (has_attribute(node, "disabled")) return true;
-    if (document_element_name_is(node, "option")) {
-        for (lxb_dom_node_t *at = node->parent; at != NULL;
-             at = at->parent) {
-            if ((document_element_name_is(at, "optgroup")
-                 || document_element_name_is(at, "select"))
-                && has_attribute(at, "disabled")) return true;
-            if (document_element_name_is(at, "select")) break;
-        }
-    }
-    for (lxb_dom_node_t *at = node == NULL ? NULL : node->parent;
-         at != NULL; at = at->parent) {
-        if (!document_element_name_is(at, "fieldset") || !has_attribute(at, "disabled")) {
-            continue;
-        }
-        lxb_dom_node_t *legend = NULL;
-        for (lxb_dom_node_t *child = at->first_child; child != NULL;
-             child = child->next) {
-            if (document_element_name_is(child, "legend")) { legend = child; break; }
-        }
-        if (legend != NULL && node_descends_from(node, legend)) continue;
-        return true;
-    }
-    return false;
-}
 
 /* Form entry list being written. Past `capacity` it stops storing and
    keeps counting, so one pass learns the size a spilled body needs. */
@@ -374,7 +350,7 @@ static void serialize_form_select(lxb_dom_node_t *select,
 {
     if (!has_attribute(select, "multiple")) {
         lxb_dom_node_t *option = document_selected_option(select);
-        if (option && !node_effectively_disabled(option))
+        if (option && !style_node_effectively_disabled(option))
             append_form_option(writer, option, name, name_length);
         return;
     }
@@ -386,7 +362,7 @@ static void serialize_form_select(lxb_dom_node_t *select,
             return;
         }
         if (document_element_name_is(at, "option") && document_option_selected(at)
-            && !node_effectively_disabled(at)) append_form_option(writer, at, name, name_length);
+            && !style_node_effectively_disabled(at)) append_form_option(writer, at, name, name_length);
     }
 }
 
@@ -481,7 +457,7 @@ static void serialize_form_controls(lxb_dom_node_t *form, bool native_basic,
                 append_form_image_button(writer, name, name_length);
             if (name == NULL || name_length == 0
                 || !form_control_has_owner(at, form, id, id_length)
-                || node_effectively_disabled(at)) continue;
+                || style_node_effectively_disabled(at)) continue;
             bool successful = true;
             if (input && (attribute_is(at, "type", "checkbox")
                           || attribute_is(at, "type", "radio"))
@@ -627,6 +603,57 @@ static lxb_dom_node_t *form_owner(lxb_dom_node_t *node)
 lxb_dom_node_t *controller_control_form_owner(lxb_dom_node_t *node)
 {
     return form_owner(node);
+}
+
+const char *controller_form_explicit_owner_id(lxb_dom_node_t *form,
+                                              lxb_dom_node_t *root,
+                                              size_t *length)
+{
+    if (form == NULL || root == NULL || length == NULL) return NULL;
+    return form_explicit_owner_id(form, root, length);
+}
+
+bool controller_form_control_has_owner(lxb_dom_node_t *control,
+                                       lxb_dom_node_t *form,
+                                       const char *explicit_id,
+                                       size_t id_length)
+{
+    if (control == NULL || form == NULL) return false;
+    return form_control_has_owner(control, form, explicit_id, id_length);
+}
+
+/* Like submission, match explicit IDs once per form, not once per
+   candidate. Scan the form's own descendants first so forms deep in a
+   large document still see their own controls, then check outside for
+   explicit form="..." and parser-associated controls. */
+bool controller_form_any_control(lxb_dom_node_t *form, const Stylesheet *sheet,
+                                 bool (*predicate)(const Stylesheet *, lxb_dom_node_t *))
+{
+    if (form == NULL || predicate == NULL) return false;
+    lxb_dom_node_t *root = form_tree_root(form);
+    if (!root) return false;
+    size_t length = 0;
+    const char *id = form_explicit_owner_id(form, root, &length);
+    size_t visited = 0;
+    for (lxb_dom_node_t *at = form->first_child;
+         at && visited++ < CONTROLLER_FORM_NODE_LIMIT;
+         at = form_tree_next(at, form, false)) {
+        if (style_node_is_control(at) && form_control_has_owner(at, form, id, length)
+            && predicate(sheet, at)) return true;
+    }
+    visited = 0;
+    for (lxb_dom_node_t *at = root->first_child;
+         at && visited++ < CONTROLLER_FORM_NODE_LIMIT; ) {
+        if (at == form) {
+            while (at != root && at->next == NULL) at = at->parent;
+            at = at == root ? NULL : at->next;
+            continue;
+        }
+        if (style_node_is_control(at) && form_control_has_owner(at, form, id, length)
+            && predicate(sheet, at)) return true;
+        at = form_tree_next(at, root, false);
+    }
+    return false;
 }
 
 static lxb_dom_node_t *form_tree_find_id(lxb_dom_node_t *root,
@@ -1340,7 +1367,7 @@ static bool controller_try_structured_audio_fallback(
         || (!document_element_name_is(node, "button")
             && !(document_element_name_is(node, "input")
                  && attribute_is(node, "type", "button")))
-        || node_effectively_disabled(node)
+        || style_node_effectively_disabled(node)
         || (node_is_submit_button(node) && form_owner(node) != NULL)
         || has_attribute(node, "onclick")
         || controller_node_has_authored_media(node)) return false;
@@ -1382,7 +1409,7 @@ static bool form_implicit_controls(lxb_dom_node_t *form, bool native_basic,
         }
         if (input_blocks_implicit_submission(at)
             && form_control_has_owner(at, form, id, id_length)
-            && !node_effectively_disabled(at)) (*blocking_fields)++;
+            && !style_node_effectively_disabled(at)) (*blocking_fields)++;
     }
     return true;
 }
@@ -1397,7 +1424,7 @@ static bool controller_build_implicit_form_action(
     ControllerActivationOutcome initial_outcome, ControllerAction *action)
 {
     lxb_dom_node_t *form = form_owner(input);
-    if (form == NULL || node_effectively_disabled(input)
+    if (form == NULL || style_node_effectively_disabled(input)
         || !input_blocks_implicit_submission(input)) return false;
     lxb_dom_node_t *submitter = NULL;
     size_t blocking_fields = 0;
@@ -1405,7 +1432,7 @@ static bool controller_build_implicit_form_action(
             controller_node_in_native_basic_root(controller, form),
             &submitter, &blocking_fields))
         return false;
-    if (submitter != NULL && node_effectively_disabled(submitter))
+    if (submitter != NULL && style_node_effectively_disabled(submitter))
         return false;
     if (submitter != NULL) {
         long form_handle = controller_node_snapshot_handle(controller, form);
@@ -1518,6 +1545,16 @@ static bool controller_prepare_form_action(
         if (submitter != NULL && form_owner(submitter) != form)
             submitter = NULL;
     }
+    /* A dispatched submit already validated before the event. Do not
+       validate again after a handler intentionally changes the fields.
+       form.submit() skips interactive validation altogether. */
+    if (dispatch_submit_event && !native_body_ready &&
+        !has_attribute(form, "novalidate") &&
+        !(submitter && has_attribute(submitter, "formnovalidate")) &&
+        controller_form_any_control(form, NULL, form_control_invalid)) {
+        action->activation_outcome = CONTROLLER_ACTIVATION_CANCELLED;
+        return true;
+    }
     /* Basic admission accepts only safe GET/search controls. Recheck that
        property at the native submission sink so a lingering author realm
        cannot turn the projected form into POST between extraction and use. */
@@ -1544,10 +1581,14 @@ static bool controller_prepare_form_action(
         : document_attribute(override, "formaction", &action_length);
     if (target == NULL)
         target = document_attribute(form, "action", &action_length);
+    const char *document_url = navigation_active_document_url(navigation);
+    if (document_url == NULL || document_url[0] == '\0') {
+        document_url = current->url;
+    }
     char target_copy[NAVIGATION_URL_LIMIT];
-    const char *resolution_base = current->url;
+    const char *resolution_base = document_url;
     if (target == NULL || action_length == 0) {
-        snprintf(target_copy, sizeof(target_copy), "%s", current->url);
+        snprintf(target_copy, sizeof(target_copy), "%s", document_url);
     } else {
         if (action_length >= sizeof(target_copy)) return false;
         memcpy(target_copy, target, action_length);
@@ -1615,13 +1656,9 @@ static bool controller_prepare_form_action(
             memcpy(boundary, entries + 2u, CONTROLLER_FORM_BOUNDARY_LENGTH);
         } else {
             unsigned char random[CONTROLLER_FORM_BOUNDARY_LENGTH / 2u];
-            static const char hex[] = "0123456789abcdef";
             if (!tilefinch_platform_secure_random(random, sizeof(random)))
                 return false;
-            for (size_t i = 0; i < sizeof(random); i++) {
-                boundary[2u * i] = hex[random[i] >> 4u];
-                boundary[2u * i + 1u] = hex[random[i] & 15u];
-            }
+            tilefinch_hex_encode_lower(boundary, random, sizeof(random));
         }
         snprintf(action->content_type, sizeof(action->content_type),
                  "multipart/form-data; boundary=%s", boundary);
@@ -1740,7 +1777,9 @@ static lxb_dom_node_t *retained_pointer_down_node(const BrowserController *contr
 static void retain_pointer_down_node(BrowserController *controller,
                                      lxb_dom_node_t *node)
 {
-    controller->pointer_down_node = controller->navigation->page.runtime ? NULL : node;
+    /* A load may have cleared the controller, and its session with it. */
+    controller->pointer_down_node = node != NULL
+        && controller->navigation->page.runtime == NULL ? node : NULL;
     controller->pointer_down_handle = controller_node_snapshot_handle(controller, node);
     controller->pointer_down_active = controller->pointer_down_node != NULL
         || controller->pointer_down_handle != 0;
@@ -1755,7 +1794,8 @@ static lxb_dom_node_t *retained_pointer_hover_node(const BrowserController *cont
 static void retain_pointer_hover_node(BrowserController *controller,
                                       lxb_dom_node_t *node)
 {
-    controller->pointer_hover_node = controller->navigation->page.runtime ? NULL : node;
+    controller->pointer_hover_node = node != NULL
+        && controller->navigation->page.runtime == NULL ? node : NULL;
     controller->pointer_hover_handle = controller_node_snapshot_handle(controller, node);
 }
 
@@ -2440,7 +2480,7 @@ static bool controller_focus_relative(BrowserController *controller,
             || controller_focus_skips(layout, node, current)) continue;
 #ifdef TILEFINCH_LIBRARY_BRIDGE
         if (dial) {
-            if (candidate >= layout->link_count && node_effectively_disabled(node)) continue;
+            if (candidate >= layout->link_count && style_node_effectively_disabled(node)) continue;
             if (current && resolved && (dial_group(node) == group) != (dial == 1)) continue;
         }
 #endif
@@ -2981,7 +3021,8 @@ static ControllerScrollReach prepare_hit_regions(const LayoutDocument *layout,
 
 const ImageResource *controller_inspectable_image(const DrawCommand *draw)
 {
-    const ImageResource *image = draw->type == DRAW_IMAGE ? draw->image : NULL;
+    if (draw->type != DRAW_IMAGE || (draw->image_fit & LAYOUT_IMAGE_DROP_SHADOW)) return NULL;
+    const ImageResource *image = draw->image;
     if (!image || !image->node || !image->pixels || image->is_background ||
         image->is_canvas || image->is_mask || image->adopted_surface ||
         image->request_replaced || image->width <= 0 || image->height <= 0 ||
@@ -4101,8 +4142,8 @@ void controller_settle_parsed_radios(PocDocument *document)
     for (lxb_dom_node_t *radio = root;
          (radio = next_checked_radio(radio, root)) != NULL;) count++;
     if (count < 2u) return;
-    lxb_dom_node_t **radios = budget_malloc(document->budget,
-                                            count * sizeof(*radios));
+    lxb_dom_node_t **radios = budget_alloc_array(document->budget,
+                                                 count, sizeof(*radios));
     if (radios == NULL) return;
     for (lxb_dom_node_t *radio = root;
          at < count && (radio = next_checked_radio(radio, root)) != NULL;)
@@ -4451,7 +4492,7 @@ size_t controller_select_restore_choice(lxb_dom_node_t *select, uint64_t choice)
     size_t match = SIZE_MAX;
     for (size_t at = 0; at < count; at++) {
         if (controller_select_option_key(options[at]) != choice) continue;
-        if (match != SIZE_MAX || node_effectively_disabled(options[at])) return 0;
+        if (match != SIZE_MAX || style_node_effectively_disabled(options[at])) return 0;
         match = at;
     }
     if (match == SIZE_MAX) return 0;
@@ -4479,7 +4520,7 @@ static ControllerNativeDefaultResult controller_advance_select(
     bool found = false;
     for (size_t checked = 0; checked < count; checked++) {
         next = (next + 1u) % count;
-        if (!node_effectively_disabled(options[next])) {
+        if (!style_node_effectively_disabled(options[next])) {
             found = true;
             break;
         }
@@ -4735,7 +4776,7 @@ static ControllerNativeDefaultResult controller_native_default(
     BrowserController *controller, lxb_dom_node_t *node, unsigned depth)
 {
     if (controller == NULL || node == NULL || depth > 1u
-        || node_effectively_disabled(node)) return CONTROLLER_NATIVE_DEFAULT_NONE;
+        || style_node_effectively_disabled(node)) return CONTROLLER_NATIVE_DEFAULT_NONE;
     ControllerNativeDefaultResult result = CONTROLLER_NATIVE_DEFAULT_NONE;
     if (document_element_name_is(node, "input")
         && (attribute_is(node, "type", "checkbox")
@@ -4806,7 +4847,7 @@ lxb_dom_node_t *controller_focused_node(
 bool controller_is_file_input(lxb_dom_node_t *node)
 {
     return node && document_element_name_is(node, "input") &&
-        attribute_is(node, "type", "file") && !node_effectively_disabled(node);
+        attribute_is(node, "type", "file") && !style_node_effectively_disabled(node);
 }
 
 long controller_file_target(const BrowserController *controller)
@@ -5250,8 +5291,8 @@ static bool controller_activate_press(BrowserController *controller,
             ? CONTROLLER_ACTION_CONTROL : CONTROLLER_ACTION_NAVIGATE;
         if (javascript_reference) action->url[0] = '\0';
         else if (oversized) action->type = CONTROLLER_ACTION_NONE;
-        action->prefer_native_media = has_attribute(
-            node, "data-tilefinch-provider-media");
+        action->prefer_native_media = !navigation->page.network_document
+            && has_attribute(node, "data-tilefinch-provider-media");
         if (navigation->page.document.feed_view && navigation->page.feed_next
             && has_attribute(node, "data-feed-more")) {
             action->feed_more = navigation->page.feed_next;
@@ -5389,7 +5430,7 @@ static bool controller_activate_press(BrowserController *controller,
             for (unsigned depth = 0; at != NULL && depth < DOCUMENT_ANCESTOR_LIMIT;
                  depth++, at = at->parent) {
                 if (node_is_submit_button(at)) {
-                    lxb_dom_node_t *form = node_effectively_disabled(at)
+                    lxb_dom_node_t *form = style_node_effectively_disabled(at)
                         ? NULL : form_owner(at);
                     if (form != NULL) {
                         return controller_build_form_action_with_outcome(
@@ -5783,7 +5824,7 @@ static bool edit_field_with(BrowserController *controller, FieldEdit edit,
     }
     bool retained_value = control.type != CONTROL_EDITABLE;
     char *value = NULL;
-    if (!node_effectively_disabled(control.node)
+    if (!style_node_effectively_disabled(control.node)
         && (!retained_value || !has_attribute(control.node, "readonly")))
         value = *scratch = control_text_take(controller, &control,
                                              typed_length, &length);
@@ -6009,7 +6050,7 @@ bool controller_control_input_info(const ControlRegion *control, ControllerTextI
         && control->type != CONTROL_EDITABLE) return false;
 
     info->editable = control->type == CONTROL_EDITABLE
-        || (!has_attribute(control->node, "readonly") && !node_effectively_disabled(control->node));
+        || (!has_attribute(control->node, "readonly") && !style_node_effectively_disabled(control->node));
     info->multiline = control->type != CONTROL_INPUT;
     info->voice_allowed = !autocomplete_is_sensitive(control->node);
     if (control->type == CONTROL_INPUT) {
@@ -6042,7 +6083,7 @@ bool controller_keyboard_done_submits(const BrowserController *controller)
         || layout->controls[index].type != CONTROL_INPUT) return false;
     lxb_dom_node_t *input = layout->controls[index].node;
     lxb_dom_node_t *form = form_owner(input);
-    if (form == NULL || node_effectively_disabled(input)
+    if (form == NULL || style_node_effectively_disabled(input)
         || has_attribute(input, "readonly")
         || !input_blocks_implicit_submission(input)) return false;
     lxb_dom_node_t *submitter = NULL;
@@ -6051,7 +6092,7 @@ bool controller_keyboard_done_submits(const BrowserController *controller)
             controller_node_in_native_basic_root(controller, form),
             &submitter, &blocking_fields)) return false;
     return blocking_fields == 1
-        && (submitter == NULL || !node_effectively_disabled(submitter));
+        && (submitter == NULL || !style_node_effectively_disabled(submitter));
 }
 
 bool controller_replace_text(BrowserController *controller,

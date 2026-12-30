@@ -42,6 +42,7 @@ static inline int style_percent_offset_split(int value, int *offset)
    ramp is painted. */
 #define STYLE_GRADIENT_STOP_AUTO INT16_MIN
 #define STYLE_GRADIENT_ANGLE_MASK UINT16_C(0x01ff)
+#define STYLE_GRADIENT_CORNER UINT16_C(0x0200)
 /* Around the center, from the angle in the low bits. */
 #define STYLE_GRADIENT_CONIC UINT16_C(0x1000)
 #define STYLE_GRADIENT_REPEATING UINT16_C(0x2000)
@@ -378,6 +379,8 @@ enum {
 #define STYLE_WORD_BREAK_MASK UINT8_C(0x03)
 #define STYLE_HYPHENS_NONE UINT8_C(0x04)
 #define STYLE_FONT_KERNING_NONE UINT8_C(0x08)
+#define STYLE_TABULAR_NUMS UINT8_C(0x10)
+#define STYLE_PROPORTIONAL_NUMS UINT8_C(0x20)
 
 typedef uint8_t FloatMode;
 enum {
@@ -2131,6 +2134,7 @@ typedef enum {
 #define STYLE_ANIMATION_LONGHANDS \
     ((unsigned) (STYLE_ANIMATION_TIMELINE - STYLE_ANIMATION_SHORTHAND))
 
+#define STYLE_MOTION_KEYLESS UINT16_MAX
 /* One authored transition or animation declaration, shorthand or longhand,
    or one @keyframes rule. The transition ones are retained only so
    getComputedStyle and the script transition lifecycle see the cascade. Selector and value text live in the
@@ -2152,6 +2156,10 @@ typedef struct {
     /* How far on the next motion rule is, or a step towards it; 0 for
        none (motion_rules_link). */
     uint16_t next_motion;
+    /* The slot of a tag, class, id or attribute name every element the rule
+       selects carries (stylesheet_custom_rule_gate_key), or
+       STYLE_MOTION_KEYLESS. */
+    uint16_t gate_slot;
     unsigned origin;
     unsigned layer;
     unsigned specificity;
@@ -3558,6 +3566,11 @@ uint8_t style_node_pseudo_image_mask(const Stylesheet *sheet,
                                      lxb_dom_node_t *node);
 ComputedStyle style_for_node(const Stylesheet *sheet, lxb_dom_node_t *node,
                              const ComputedStyle *parent);
+/* Fast inherited style for non-element (text) nodes: skips rule matching,
+   scratch scopes, and L1/L2 style caches (whose slots should hold elements). */
+ComputedStyle style_for_non_element(const Stylesheet *sheet,
+                                    lxb_dom_node_t *node,
+                                    const ComputedStyle *parent);
 /*
  * Resolves a node with and without Tilefinch's internal focus marker. True
  * means the two computed styles differ only in CSS outline fields and no
@@ -3653,6 +3666,13 @@ bool stylesheet_attribute_change_tokens(
     size_t capacity, size_t *count);
 bool stylesheet_attribute_change_may_affect_has(
     const Stylesheet *sheet, const char *name, size_t name_length,
+    const char *old_value, size_t old_length,
+    const char *new_value, size_t new_length);
+/* The same for a known element (NULL: any), whose kind decides whether an
+   attribute such as type or name is form state. */
+bool stylesheet_element_attribute_change_may_affect_has(
+    const Stylesheet *sheet, const lxb_dom_node_t *element,
+    const char *name, size_t name_length,
     const char *old_value, size_t old_length,
     const char *new_value, size_t new_length);
 /* True when inserting `node` under `parent` (asked after the insertion),

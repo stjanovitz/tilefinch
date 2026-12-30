@@ -84,7 +84,6 @@ the script itself changes:
 ./scripts/dev.sh static          # static renderer only
 ./scripts/dev.sh unit foundation # one aggregate unit-suite filter
 ./scripts/dev.sh unit            # core: foundation + runtime + layout
-./scripts/dev.sh focus           # edit-loop selection for uncommitted changes
 ./scripts/dev.sh test            # build registered test binaries + CTest
 ./scripts/dev.sh release         # optimized interactive lab
 ./scripts/dev.sh test-release    # optimized local test gate
@@ -93,32 +92,13 @@ the script itself changes:
 ./scripts/dev.sh psp             # the named-target PSP cross-build
 ```
 
-- `focus [base] [--list]` compares the working tree to a commit (default
-  `HEAD`), including untracked files. Use the branch point as base to
-  include committed edits. `--list` configures if needed but does not build
-  or execute the tests.
-  - Selection combines subsystem labels, required tests, prerequisites and
-    test ownership in this build. A shared test executable includes its
-    other registered modes. Engine edits keep the configured pixel checks.
-    The standalone video analyzer and Chromium reference driver still run
-    for their own changes, explicit dependencies and full runs.
-  - A private header listed in this build's core compiler dependency files
-    or a bootstrap script listed in its source manifest keeps every engine
-    test, including unlabelled ones. Unverified headers, generated-only
-    changes, bootstrap manifest changes and the locale script shared with
-    the reference environment select the full suite.
-  - Focus builds selected executables using CMake’s local target model.
-    Pure script tests can skip compilation. Broad Make builds use the
-    aggregate target to avoid repeated dependency walks.
-  - Within a selection, failures recorded by CTest in the same tree run
-    first, then direct matches, then the rest. Failures do not stop later
-    groups. Dependencies stay together.
-  - No changes, unknown paths, fixtures, a missing model
-    or missing required tests select everything. This is a development
-    shortcut, not proof that omitted tests pass. Run the full optimized
-    gate for integration and release.
-- `test` and `focus` default to at most four CTest workers, bounded by
-  the build job count and `CMAKE_BUILD_PARALLEL_LEVEL`. An explicit
+- After `dev.sh test` has built the tree, `ctest --test-dir build-dev -L LABEL
+  --output-on-failure` runs one subsystem's tests (`-L layout`, for example;
+  `--print-labels` lists the labels), and `--rerun-failed` repeats only the
+  failures of the last run. CTest does not rebuild a changed binary. Run the
+  full gate before integration and release.
+- `test` defaults to at most four CTest workers, bounded by the build job
+  count and `CMAKE_BUILD_PARALLEL_LEVEL`. An explicit
   `CTEST_PARALLEL_LEVEL` or compute pool reservation takes precedence.
   Set `CTEST_PARALLEL_LEVEL=1` for serial execution. These defaults do not
   apply to `test-release` or `verify`.
@@ -181,7 +161,6 @@ detach jobs, close inherited descriptors, or remove pool files in use.
 | `psp` | `build-preset-psp` | MinSizeRel | the shipping PSP cross-build |
 | `psp-http1` | `build-preset-psp-http1` | as `psp` | current stack with HTTP/1.1 only, for comparison |
 | `psp-hardened` | `build-preset-psp-hardening` | as `psp` | compiler-hardening candidate |
-| `psp-replay` | `build-preset-psp-replay` | as `psp` | hermetic replay: a curl stub replaces the network stack. Does not compile at present: `src/fetch.c` reads a libcurl version field that the toolchain headers the stub builds against lack |
 
 | Other tree | Made by | Purpose |
 |---|---|---|
@@ -202,12 +181,11 @@ unrelated standalone diagnostic EBOOT that nothing builds.
 
 `scripts/check-presets.py` is the compile-only gate for all of them: it
 configures and builds every configure preset and the validation tree, runs
-no tests, and reports each one that fails (`psp-replay` is a known failure,
-and `psp-hardened` compiles but stops at the shipping size check). The host
-suite builds only `release` and the PSP gate only `psp`, so run it after a
-change to CMake files, to a build switch, or to code under one. PSP presets
-need `PSPDEV`; `--host-only` leaves them out, and `--preset NAME` checks
-one.
+no tests, and reports each one that fails (`psp-hardened` compiles but stops
+at the shipping size check). The host suite builds only `release` and the PSP
+gate only `psp`, so run it after a change to CMake files, to a build switch,
+or to code under one. PSP presets need `PSPDEV`; `--host-only` leaves them
+out, and `--preset NAME` checks one.
 
 Configuring into a directory inside the source tree that `CMakePresets.json`
 does not name fails on a fresh configure. `CMakeLists.txt` allowlists the few
@@ -392,12 +370,33 @@ cmake --build --preset hostile
 ctest --preset hostile
 ```
 
-`sanitize` enables AddressSanitizer and UndefinedBehaviorSanitizer with frame
+`sanitize` enables AddressSanitizer and UndefinedBehaviorSanitizer
+(including `signed-integer-overflow` and `integer-divide-by-zero`) with frame
 pointers. It builds QuickJS at `-O1`, because unoptimized instrumented
 interpreter frames can exhaust the unchanged stack guard on small, finite
 component trees; no stack or heap limit changes. It keeps the FFmpeg media
 backend but disables SDL audio output, avoiding SDL's Cocoa/LaunchServices
 bootstrap in many parallel tests.
+
+The sanitizer and release suites include two further checks:
+
+- `tilefinch-oom-fault-injection-tests` fails one Budget allocation per run,
+  each in turn up to a fixed number per area, across HTML, CSS, layout,
+  rendering, page script, WebGL, WebAssembly, images, session data, HLS, CSP
+  and Reader mode. Nothing may crash or leak Budget.
+- `tilefinch-airlock-fuzz-smoke-tests` runs fixed seeds and mutations through
+  every fuzz target in `fuzz/`.
+
+Coverage-guided runs of those targets belong on a cloud runner
+([fuzzing](../tests/fuzz/README.md)).
+
+`tests/test_memory_math_contracts.py` checks `src/` and `embed/`. The files in
+its `AIRLOCK_MEMORY_FILES` list may not multiply inside an allocation call;
+they use the checked helpers (`budget_alloc_array*`, `integer_math.h`). Add a
+new parser of untrusted input to that list. `strcat`, `sprintf`, `vsprintf`,
+`gets`, an unbounded `sscanf("%s")` and an unchecked `+= snprintf()` are
+refused in every file it scans, and the remaining `strcpy()` calls and
+raw-multiplication allocations may only decrease.
 
 On macOS, `scripts/run-sanitizer-tests.sh` runs the suite in parallel with
 symbolization off, then reruns only failed tests serially with symbols while
@@ -456,7 +455,8 @@ each claim to an environment):
 | response-keyed replay | deterministic network inputs and closed request ledgers |
 | Chrome fidelity scoreboard | structural pixel similarity at the PSP viewport |
 | PSP cross-build ratchets | 32-bit ABI, actual `.text`, `.rodata`, stack and hot-symbol size |
-| work record (`tilefinch-work`) | deterministic operation counts, identical on host, PPSSPP and device, for comparing changes without timing noise |
+| work record (`tilefinch-work`) | deterministic operation counts, identical on host, PPSSPP and device, for comparing changes without timing noise (`scripts/compare-work-vector.py`) |
+| perf work budgets & contracts (`tilefinch-perf-work-budgets`, `tilefinch-perf-contracts`) | deterministic steady-state work ceilings, linear scaling ratchets from N to 10N, and static hot-path guards (no uncached cascades in scroll/hit-test/render, no `document_refresh()` in incremental DOM, bounded float math in rasterizers) |
 | PPSSPP | packaged EBOOT, Allegrex execution, deterministic scripted flows |
 | offline device replay | a recorded journey replayed on the PSP from `host0:`, with responses released on a fixed clock so a faster build cannot fake a faster network |
 | physical PSP | firmware, caches, WLAN, Memory Stick, latency, media and lifecycle truth |
@@ -557,8 +557,8 @@ tab rollback, timeout/retry and local Back. This does not replace
 
 ### PSP transport dependencies
 
-The live-network PSP build consumes project-owned, hash-pinned curl, Mbed
-TLS, zlib, and optional nghttp2 archives. Populate the ignored offline cache once
+PSP builds consume project-owned, hash-pinned curl, Mbed TLS, zlib, and
+optional nghttp2 archives. Populate the ignored offline cache once
 before configuring a fresh PSP tree:
 
 ```sh
@@ -783,11 +783,19 @@ the decoder's memory is charged is in
 Checking, profiling, and comparing the decoder are in
 [Software-decoder diagnostics](engineering/SWDEC_DIAGNOSTICS.md).
 
-### PSP compiler-hardening candidate
+### PSP compiler hardening
 
-The PSP toolchain supports `-fstack-protector-strong` and
-`_FORTIFY_SOURCE=2`. The candidate preset keeps them out of the shipping
-preset until their device cost is qualified:
+The PSP toolchain supports `-fstack-protector-strong`,
+`-ftrivial-auto-var-init=zero`, and `_FORTIFY_SOURCE=2`.
+
+- **Shipping hardening (`TILEFINCH_PSP_AIRLOCK_HARDENING=ON`, the PSP
+  default):** enables all three flags on `tilefinch-launcher` and on a chosen
+  list of source files that parse untrusted input, within the shipping `.text`
+  and hot-function ratchets. `TILEFINCH_PSP_AIRLOCK_SOURCES` in
+  `cmake/TilefinchDependencies.cmake` lists the files.
+- **Full-image hardening candidate (`TILEFINCH_PSP_COMPILER_HARDENING=ON`,
+  `psp-hardened` preset):** applies those flags to every PSP C translation
+  unit, which exceeds the shipping `.text` ceiling and stays opt-in:
 
 ```sh
 cmake --preset psp-hardened
@@ -796,10 +804,10 @@ cmake --build build-preset-psp-hardening \
 ```
 
 Its build enforces the same `.text` and hot-function ratchets as `psp`.
-Newlib initializes one process-wide fixed stack guard, so this is corruption
-detection and exploit friction, not a randomized canary. Do not enable it in
-the `psp` preset from build evidence alone: promotion requires a real PSP
-boot, navigation, and media smoke, a before/after input and frame-cadence
+Newlib initializes one process-wide fixed stack guard, so the stack protector
+is corruption detection and exploit friction, not a randomized canary.
+Promoting full-image hardening into `psp` requires a real PSP boot,
+navigation, and media smoke, a before/after input and frame-cadence
 comparison, and the normal named-target cross-build.
 
 ## Dependencies and QuickJS
@@ -991,9 +999,8 @@ Three rules keep such a split safe:
   `static inline` in the private header. Host builds do not inline across
   units; the PSP build links these libraries as one whole program.
 - A new unit goes in the same CMake target as its owner and takes every
-  per-file build property the owner has, including its entries in
-  `cmake/PspHotOrder.ld`. Tests that read a source file as text follow the
-  code to the unit that holds it.
+  per-file build property the owner has. Tests that read a source file as
+  text follow the code to the unit that holds it.
 
 An owner may also keep private `.inc` seams under `src/<owner>/`. Each is
 included exactly once, by one unit, in dependency order; it is not a

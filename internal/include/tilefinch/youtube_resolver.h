@@ -120,6 +120,7 @@ bool youtube_direct_delivery_admitted(
 
 /* True only for a bounded video-id route this resolver can consume. */
 bool youtube_watch_url_supported(const char *url);
+bool youtube_watch_url_matches_id(const char *url, const char *requested);
 bool youtube_watch_url_video_id(
     const char *url, char output[YOUTUBE_VIDEO_ID_CAPACITY]);
 /* Explicit, bounded t/start time from a supported video URL: bare seconds or

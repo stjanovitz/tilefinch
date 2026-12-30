@@ -1713,56 +1713,24 @@ function installReplayEnvironment(configuration) {
     static supportedLocalesOf(locales) { return supportedLocales(locales); }
   }
 
-  const relativeUnits = {
-    second: "second", seconds: "second", minute: "minute", minutes: "minute",
-    hour: "hour", hours: "hour", day: "day", days: "day", week: "week", weeks: "week",
-    month: "month", months: "month", quarter: "quarter", quarters: "quarter",
-    year: "year", years: "year",
-  };
-  const relativeAutomatic = {
-    second: { 0: "now" }, day: { "-1": "yesterday", 0: "today", 1: "tomorrow" },
-    week: { "-1": "last week", 0: "this week", 1: "next week" },
-    month: { "-1": "last month", 0: "this month", 1: "next month" },
-    quarter: { "-1": "last quarter", 0: "this quarter", 1: "next quarter" },
-    year: { "-1": "last year", 0: "this year", 1: "next year" },
-  };
+  // Restrict the reference formatter to the language families the engine
+  // implements, while keeping its locale data independent of the engine.
   class BoundedRelativeTimeFormat {
+    #formatter;
     constructor(locales, options = {}) {
-      this.locale = localeOf(locales);
-      this.style = ["long", "short", "narrow"].includes(options.style)
-        ? options.style : "long";
-      this.numeric = options.numeric === "auto" ? "auto" : "always";
+      const locale = BoundedRelativeTimeFormat.supportedLocalesOf(locales)[0] || "en-US";
+      this.#formatter = new nativeIntl.RelativeTimeFormat(locale, {
+        numeric: options.numeric, style: options.style, numberingSystem: "latn",
+      });
     }
-    format(value, unit) {
-      const number = Number(value);
-      const name = relativeUnits[String(unit)];
-      if (!name) throw new RangeError("Invalid unit");
-      if (!Number.isFinite(number)) throw new RangeError("Invalid value");
-      const automatic = this.numeric === "auto"
-        ? relativeAutomatic[name]?.[String(number)] : undefined;
-      if (automatic !== undefined) return automatic;
-      const magnitude = Math.abs(number);
-      const label = this.style === "narrow"
-        ? ({ second: "s", minute: "m", hour: "h", day: "d", week: "w",
-          month: "mo", quarter: "q", year: "y" })[name]
-        : name + (magnitude === 1 ? "" : "s");
-      return number < 0 ? `${magnitude} ${label} ago` : `in ${magnitude} ${label}`;
+    format(value, unit) { return this.#formatter.format(value, unit); }
+    formatToParts(value, unit) { return this.#formatter.formatToParts(value, unit); }
+    resolvedOptions() { return this.#formatter.resolvedOptions(); }
+    static supportedLocalesOf(locales) {
+      return (Array.isArray(locales) ? locales : [locales])
+        .filter(tag => tag !== undefined).map(tag => String(new BoundedLocale(tag)))
+        .filter(tag => /^(en|sv|de|fr|es|it|pt|nl|ja|zh|ko)(-|$)/.test(tag));
     }
-    formatToParts(value, unit) {
-      const result = this.format(value, unit);
-      const number = String(Math.abs(Number(value)));
-      const index = result.indexOf(number);
-      return index < 0 ? [{ type: "literal", value: result }] : [
-        { type: "literal", value: result.slice(0, index) },
-        { type: "integer", value: number, unit: relativeUnits[String(unit)] },
-        { type: "literal", value: result.slice(index + number.length) },
-      ];
-    }
-    resolvedOptions() {
-      return { locale: this.locale, style: this.style, numeric: this.numeric,
-        numberingSystem: "latn" };
-    }
-    static supportedLocalesOf(locales) { return supportedLocales(locales); }
   }
 
   class BoundedListFormat {
@@ -1860,50 +1828,165 @@ function installReplayEnvironment(configuration) {
   /* Keep this limited segmentation identical to bootstrap/intl.js. Native
      Chromium ICU would change wrapping, while omitting Segmenter altogether
      prevents pages from initializing even though the engine exposes it. */
-  const segmentLocale = (value) => String(value === undefined ? "en-US"
-    : Array.isArray(value) ? value[0] : value).replace(/_/g, "-");
+  /* Walk UTF-16 boundaries without keeping an array of every segment.
+     The fallback handles common Unicode clusters and word joins; it
+     doesn't carry a dictionary for language-specific word breaking. */
+  const hangul = n => n >= 0xac00 && n <= 0xd7a3 ? (n - 0xac00) % 28 ? 3 : 2
+    : (n >= 0x1100 && n <= 0x115f) || (n >= 0xa960 && n <= 0xa97c) ? 1
+    : (n >= 0x1160 && n <= 0x11a7) || (n >= 0xd7b0 && n <= 0xd7c6) ? 4
+    : (n >= 0x11a8 && n <= 0x11ff) || (n >= 0xd7cb && n <= 0xd7fb) ? 5 : 0;
+  const flag = n => n >= 0x1f1e6 && n <= 0x1f1ff;
+  // A missing binary Unicode property must not disable the entire Intl module.
+  let pictographs;
+  const pictograph = c => {
+    if (!pictographs) {
+      try {
+        pictographs = new RegExp("\\p{Extended_Pictographic}", "u");
+      } catch (_) {
+        pictographs = /[\u2600-\u27bf\u{1f300}-\u{1faff}]/u;
+      }
+    }
+    return pictographs.test(c);
+  };
+  const control = c => /[\p{Cc}\p{Zl}\p{Zp}]/u.test(c);
+  function* clusters(text) {
+    let start = 0, at = 0, prior = "", h = 0, odd = false,
+        emoji = false, join = false, virama = false;
+    for (const c of text) {
+      const n = c.codePointAt(0);
+      if (n < 128 && !virama) {
+        if (at && !(prior === "\r" && c === "\n")) {
+          yield text.slice(start, at);
+          start = at;
+        }
+        odd = emoji = join = false;
+        h = 0;
+        prior = c;
+        at++;
+        continue;
+      }
+      const next = hangul(n);
+      const extend = /[\p{M}\u200c]/u.test(c) || (n >= 0x1f3fb && n <= 0x1f3ff) ||
+        (n >= 0xe0020 && n <= 0xe007f);
+      const keep = prior === "\r" && c === "\n" ||
+        (!control(c) && !control(prior) && (
+          extend || c === "\u200d" || (join && pictograph(c)) ||
+          (virama && /\p{L}/u.test(c)) || (odd && flag(n)) ||
+          (h === 1 && next >= 1 && next <= 4) ||
+          ((h === 2 || h === 4) && (next === 4 || next === 5)) ||
+          ((h === 3 || h === 5) && next === 5)));
+      if (at && !keep) {
+        yield text.slice(start, at);
+        start = at;
+        odd = emoji = virama = false;
+      }
+      join = c === "\u200d" && emoji;
+      if (!extend) emoji = pictograph(c);
+      if (/[\u094d\u09cd\u0acd\u0b4d\u0c4d\u0d4d]/u.test(c)) virama = true;
+      else if (!extend && c !== "\u200d") virama = false;
+      odd = flag(n) && !odd;
+      prior = c;
+      h = next;
+      at += c.length;
+    }
+    if (at) yield text.slice(start);
+  }
+  // Distinguish scripts without allocating a boundary map or a dictionary.
+  // A prolonged sound mark belongs to the kana run, not the next word.
+  const reKatakana = /^[\p{Script=Katakana}ーｰ]/u,
+    reHan = /^\p{Script=Han}/u,
+    reHiragana = /^\p{Script=Hiragana}/u,
+    reWord = /^[\p{L}\p{N}\p{Pc}]/u,
+    reSpace = /^\p{Zs}/u;
+  const wordKind = c => {
+    const n = c.charCodeAt(0);
+    if (n < 128) {
+      return (n >= 65 && n <= 90) || (n >= 97 && n <= 122)
+        || (n >= 48 && n <= 57) || n === 95 ? 1 : 0;
+    }
+    return reKatakana.test(c) ? 2
+      : reHan.test(c) ? 3 : reHiragana.test(c) ? 4
+      : reWord.test(c) ? 1 : 0;
+  };
+  function* words(text) {
+    const pieces = clusters(text);
+    let next = pieces.next(), start = 0;
+    while (!next.done) {
+      const first = next.value, kind = wordKind(first);
+      let end = start + first.length, last = first;
+      next = pieces.next();
+      if (first === " " || reSpace.test(first)) {
+        while (!next.done && (next.value === " " || reSpace.test(next.value))) {
+          end += next.value.length;
+          next = pieces.next();
+        }
+      } else if (kind === 1 || kind === 2) {
+        while (!next.done) {
+          const c = next.value;
+          if (wordKind(c) !== kind) {
+            if (kind === 2) break;
+            const after = text.slice(end + c.length, end + c.length + 2);
+            const hebrew = /^\p{Script=Hebrew}/u.test(last);
+            if (hebrew && /^[׳']$/u.test(c) && !/^\p{L}/u.test(after)) {
+              end += c.length;
+              next = pieces.next();
+              break;
+            }
+            if (wordKind(after) !== 1 ||
+                !((/^[.'’:·׳]$/u.test(c) && /^\p{L}/u.test(last) && /^\p{L}/u.test(after)) ||
+                  (hebrew && /^[״"]$/u.test(c) && /^\p{Script=Hebrew}/u.test(after)) ||
+                  (/^[.,'’\u202f\u066b\u066c]$/u.test(c) && /^\p{N}/u.test(last) && /^\p{N}/u.test(after)))) break;
+          }
+          end += c.length;
+          last = c;
+          next = pieces.next();
+        }
+      }
+      const segment = text.slice(start, end);
+      yield {segment, index:start, input:text, isWordLike:!!kind && /[\p{L}\p{N}]/u.test(segment)};
+      start = end;
+    }
+  }
   class BoundedSegmenter {
     constructor(locales, options = {}) {
-      this.locale = segmentLocale(locales);
-      this.granularity = ["grapheme", "word", "sentence"].includes(options.granularity)
-        ? options.granularity : "grapheme";
+      this.locale = BoundedSegmenter.supportedLocalesOf(locales)[0] || "en-US";
+      const granularity = options.granularity;
+      this.granularity = granularity === undefined ? "grapheme" : String(granularity);
+      if (!["grapheme", "word", "sentence"].includes(this.granularity))
+        throw new RangeError("Invalid granularity");
     }
     segment(input) {
-      const text = String(input), segments = [];
-      if (this.granularity === "grapheme") {
-        let index = 0;
-        for (const value of text) {
-          segments.push({ segment: value, index, input: text });
-          index += value.length;
-        }
-      } else if (this.granularity === "word") {
-        const pattern = /([\p{L}\p{N}_'’]+|\s+|[^\s\p{L}\p{N}_'’]+)/gu;
-        let match;
-        while ((match = pattern.exec(text)) !== null)
-          segments.push({ segment: match[0], index: match.index, input: text,
-            isWordLike: /[\p{L}\p{N}_]/u.test(match[0]) });
-      } else {
-        const pattern = /[^.!?\n]*(?:[.!?\n]+\s*|$)/g;
-        let match;
-        while ((match = pattern.exec(text)) !== null && match[0] !== "") {
-          segments.push({ segment: match[0], index: match.index, input: text });
-          if (pattern.lastIndex === match.index) pattern.lastIndex++;
+      const text = String(input), kind = this.granularity;
+      function* segments() {
+        if (kind === "word") yield* words(text);
+        else if (kind === "grapheme") {
+          let index = 0;
+          for (const segment of clusters(text)) {
+            yield {segment, index, input:text};
+            index += segment.length;
+          }
+        } else {
+          const pattern = /[^.!?。！？\n]*(?:[.!?。！？\n]+\s*|$)/g;
+          let match;
+          while ((match = pattern.exec(text)) !== null && match[0] !== "")
+            yield {segment:match[0], index:match.index, input:text};
         }
       }
       return {
-        [Symbol.iterator]() { return segments[Symbol.iterator](); },
+        [Symbol.iterator]:segments,
         containing(at) {
-          at = Math.floor(Number(at) || 0);
-          for (const entry of segments)
-            if (at >= entry.index && at < entry.index + entry.segment.length) return entry;
-          return undefined;
+          at = Math.trunc(+at || 0);
+          if (at < 0 || at >= text.length) return undefined;
+          for (const entry of segments())
+            if (at < entry.index + entry.segment.length) return entry;
         },
       };
     }
-    resolvedOptions() { return { locale: this.locale, granularity: this.granularity }; }
+    resolvedOptions() {
+      return { locale: this.locale, granularity: this.granularity };
+    }
     static supportedLocalesOf(locales) {
-      return (Array.isArray(locales) ? locales : [locales])
-        .filter(value => value !== undefined).map(segmentLocale);
+      return BoundedNumberFormat.supportedLocalesOf(locales);
     }
   }
 

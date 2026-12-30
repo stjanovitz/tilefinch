@@ -219,7 +219,7 @@ host suites explicitly. A fresh release preset alone does not enable them:
 
 ```sh
 python3 scripts/release_stage.py host-config cmake --preset release \
-    -DTILEFINCH_ENABLE_PRIVATE_TESTS=ON -DPSP_BROWSER_USE_BELLARD_QUICKJS=ON \
+        -DTILEFINCH_ENABLE_PRIVATE_TESTS=ON \
     -DTILEFINCH_BUILD_EMBED_API=ON -DTILEFINCH_BUILD_SDL_FRONTEND=ON \
     -DPSP_BROWSER_BUILD_HOST_MEDIA_LAB=ON \
     -DTILEFINCH_UPDATE_ROOT_V1=/offline-export/root-v1.tfur
@@ -338,11 +338,12 @@ The script stops at the first failure. In order it:
    `.text` ratchets, staged fonts/TLS roots, and the staged
    notices tree. `cmake/StagePspInstall.cmake` fails this build if any
    file in `cmake/PspNoticesManifest.cmake` is missing.
-8. Scans both staged EBOOTs and fails if compiler-expanded strings disclose
-   the release builder's source tree or home directory. PSP builds map project,
-   dependency-build, and toolchain paths to stable virtual prefixes before
-   compilation; this check prevents a dependency or build-path change from
-   silently undoing that privacy boundary.
+8. Scans both staged EBOOTs and the staged PRX modules and fails if
+   compiler-expanded strings disclose the release builder's source tree or
+   home directory. PSP builds map project, dependency-build, and toolchain
+   paths to stable virtual prefixes before compilation; this check prevents a
+   dependency or build-path change from silently undoing that privacy
+   boundary.
 9. Independently re-checks every notices-manifest entry against the staged
    tree, then packages `dist/tilefinch-v<version>/`: the install zip, the
    unsigned TFUP built from the staged `slot-a` (so first-install and
@@ -359,38 +360,13 @@ That artifact has its own sequence and release ceremony in the public
 `tilefinch-models` asset repository; it is never added to the browser zip or
 TFUP.
 
-### Retrying a cut on the same machine
-
-Use `scripts/cut-release.sh --resume` with the usual arguments **from the
-first attempt** to checkpoint host verification. Without this option every
-host test runs normally. Use a dedicated clean checkout, the same local
-account and an unchanged host installation. Configure all release suites
-and supply the signed rehearsal fixtures first: this mode refuses a skipped
-enabled test. Do not edit inputs or run other commands in the same tree
-during a cut.
-
-The host build still runs. CTest keeps the ordinary tests together and runs
-each independent serial reference-browser group separately. It compares
-the result of each group to the registered tests, including disabled ones.
-Only a completely passing group earns a private checkpoint, valid for four
-hours under `build-preset-release/Testing/release-checkpoints`. A retry
-checks the commit, checkout, job count, environment, test inventory, built
-commands, local fixtures and tools again. A changed fingerprint, expired
-or missing checkpoint requires fresh execution. Never transfer checkpoints
-or treat them as signed evidence. If the OS, installed libraries or external
-services have changed, omit `--resume` and verify from scratch.
-
-The standalone fidelity ratchet, clean PSP build, verification of staged
-files and relink inputs, independent rebuild, device and update journeys,
-privacy review and signing are never satisfied by these checkpoints. A
-partial distribution still blocks a cut; inspect it separately.
+### Cutting on a loaded machine
 
 For a shared machine experiencing spurious timing failures under load,
 configure the host preset with `-DTILEFINCH_TEST_CONTENTION_GUARD=ON`
 before starting a cut. This reserves extra CTest slots for three heavy
 tests and runs two short timing checks alone. It can lengthen an otherwise
 healthy run; the default is OFF. It changes neither deadlines nor coverage.
-Changing this setting invalidates existing checkpoints.
 
 ## Step 4 — offline signing, tag, and GitHub release
 
@@ -413,7 +389,17 @@ credentials, which the build environment must never hold:
 4. **Verify after publishing** that the latest-release metadata URL serves
    the new envelope and that an installed previous release sees and
    installs the update.
-5. **Review local storage** with `python3 scripts/storage.py report`.
+5. **Remove local release evidence after publication.** Once the public
+   download and update checks pass, verify the private backup against the
+   original reports, captures and logs, including the post-publication
+   results. Check the file list and content hashes from a read-back.
+   Delete the verified local working copies, including temporary recordings,
+   screenshots and duplicate downloads. Keep a small receipt with the
+   release version, backup location and checksum. Never upload credentials,
+   signing material or raw sessions. If evidence cannot be backed up safely,
+   verification fails or another job still needs it, keep it private locally
+   and record what remains and why.
+6. **Review local storage** with `python3 scripts/storage.py report`.
    Retain the latest three distribution sets and all compatibility fixtures.
    Older packages are review candidates only: verify the published copies
    against their checksums and confirm they are not needed for tests or

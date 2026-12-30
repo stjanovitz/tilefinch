@@ -1,7 +1,9 @@
 #include "psp_multiplayer.h"
 
+#include "fetch_peer.h"
 #include "tilefinch/multiplayer.h"
 #include "tilefinch/multiplayer_protocol.h"
+#include "tilefinch/page_dialog.h"
 #include "tilefinch/platform.h"
 #include "tilefinch/psp_threads.h"
 #include "psp_thread_contract.h"
@@ -231,6 +233,15 @@ static bool multiplayer_decode_endpoint(const char *code,
     uint16_t port = 0;
     if (!tilefinch_multiplayer_invite_decode(code, &address, &port))
         return false;
+    unsigned char ipv4[4] = {
+        (unsigned char) (address >> 24),
+        (unsigned char) (address >> 16),
+        (unsigned char) (address >> 8),
+        (unsigned char) address
+    };
+    /* Never allow remote invite codes to target loopback, RFC1918 LAN,
+       link-local, multicast, or broadcast endpoints (PNA / SSRF guard). */
+    if (fetch_private_ipv4(ipv4)) return false;
     memset(endpoint, 0, sizeof(*endpoint));
     endpoint->sin_family = AF_INET;
     endpoint->sin_port = htons(port);
@@ -694,6 +705,18 @@ static uint64_t multiplayer_backend_open(
         || context->network == NULL || context->network_lifecycle == NULL
         || context->session != NULL)
         return 0;
+    /* Require explicit user confirmation before waking Wi-Fi, querying STUN
+       for the public IP/port, or opening raw UDP sockets. */
+    TilefinchPageDialogRequest consent = {
+        .kind = TILEFINCH_PAGE_DIALOG_CONFIRM,
+        .host = "tilefinch.local",
+        .message = "Allow multiplayer Wi-Fi, STUN IP lookup, and UDP network access?"
+    };
+    TilefinchPageDialogResponse answer = {0};
+    if (!tilefinch_platform_page_dialog(&consent, &answer)
+        || answer.outcome != TILEFINCH_PAGE_DIALOG_OUTCOME_ACCEPTED) {
+        return 0;
+    }
     PspMultiplayerSession *session = budget_calloc_category(
         budget, BUDGET_CATEGORY_JAVASCRIPT, 1u, sizeof(*session));
     if (session == NULL) return 0;

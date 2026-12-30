@@ -528,9 +528,11 @@ JSValue js_dom_note_event_state(JSContext *context, JSValueConst this_value,
     int64_t handle = 0;
     int32_t state = 0;
     size_t slot = 0;
-    if (argc < 2 || JS_ToInt64(context, &handle, argv[0]) < 0
-        || JS_ToInt32(context, &state, argv[1]) < 0
-        || !js_rt_bridge_node_slot_for_handle(bridge, handle, &slot))
+    if (argc < 2) return JS_FALSE;
+    if (JS_ToInt64(context, &handle, argv[0]) < 0
+        || JS_ToInt32(context, &state, argv[1]) < 0)
+        return JS_EXCEPTION;
+    if (!js_rt_bridge_node_slot_for_handle(bridge, handle, &slot))
         return JS_FALSE;
     int32_t where = state & 3;
     unsigned char event = where == 1 ? BRIDGE_NODE_EVENT_ROOTED
@@ -586,8 +588,9 @@ JSValue js_dom_grow_event_targets(JSContext *context,
     (void) this_value;
     DomBridge *bridge = JS_GetContextOpaque(context);
     int64_t current = 0;
-    if (argc < 1 || JS_ToInt64(context, &current, argv[0]) < 0
-        || current <= 0 || bridge == NULL || bridge->host == NULL)
+    if (argc < 1) return JS_NewInt64(context, current);
+    if (JS_ToInt64(context, &current, argv[0]) < 0) return JS_EXCEPTION;
+    if (current <= 0 || bridge == NULL || bridge->host == NULL)
         return JS_NewInt64(context, current);
     if ((uint64_t) current >= BRIDGE_EVENT_TARGET_LIMIT)
         return JS_NewInt64(context, current);

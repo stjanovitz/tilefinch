@@ -1846,7 +1846,10 @@ int swdec_me_attach_path(
     me_attached = 1;
     watchdog_on = 1;
     watchdog_th = sceKernelCreateThread("swdec_me_watchdog", watchdog_thread, 0x10, 0x4000, 0, NULL);   /* higher prio than main */
-    if (watchdog_th >= 0) sceKernelStartThread(watchdog_th, 0, NULL);
+    if (watchdog_th >= 0 && sceKernelStartThread(watchdog_th, 0, NULL) < 0) {
+        sceKernelDeleteThread(watchdog_th);
+        watchdog_th = -1;
+    }
     SWDEC_LOG_TO(log, "swdec-me: attached, ME heartbeat %u, worker %08x, deblock-on-ME %d\n", b->heartbeat, (unsigned) swdec_me_worker, swdec_me_deblock);
     return 0;
 }
@@ -1906,8 +1909,11 @@ void swdec_me_detach(void)
 #endif
     watchdog_on = 0;
     if (watchdog_th >= 0) {           /* the thread must be gone before this module unloads */
-        (void) psp_thread_wait_end_bounded(watchdog_th, 2000000u);
-        sceKernelDeleteThread(watchdog_th);
+        if (psp_thread_wait_end_bounded(watchdog_th, 2000000u)) {
+            sceKernelDeleteThread(watchdog_th);
+        } else {
+            sceKernelTerminateDeleteThread(watchdog_th);
+        }
         watchdog_th = -1;
     }
     me_flush_deferred();   /* the watchdog is gone: print what it left */
@@ -1927,8 +1933,10 @@ void swdec_me_detach(void)
         while (q->acons != q->aprod && spins++ < 3000) sceKernelDelayThread(1000);
         sceKernelDelayThread(5000);
     }
-    swdec_pipe_set(NULL);
+    /* Hold the Media Engine in reset before clearing swdec_pipe so an active
+       ME audio loop can never observe UNC(NULL) (0x40000000). */
     swdec_me_stop();
+    swdec_pipe_set(NULL);
 #if SWDEC_DIAG_ENABLED
     if (me_log) {
         const volatile unsigned *words = UNC(me_stack);
@@ -2032,9 +2040,15 @@ static void me_occ_report(void)
                              && (size_t) used < sizeof line; i++) {
             unsigned share, ci;     /* tenths of a percent */
             swdec_occupancy_share(me_occ.samples[i], n, &share, &ci);
-            used += snprintf(line + used, sizeof line - (size_t) used,
-                             " %s=%u.%u+-%u.%u%%", me_phase_names[i],
-                             share / 10u, share % 10u, ci / 10u, ci % 10u);
+            int added = snprintf(line + used, sizeof line - (size_t) used,
+                                 " %s=%u.%u+-%u.%u%%", me_phase_names[i],
+                                 share / 10u, share % 10u, ci / 10u, ci % 10u);
+            if (added < 0) break;
+            if ((size_t) added >= sizeof line - (size_t) used) {
+                used = (int) sizeof line - 1;
+                break;
+            }
+            used += added;
         }
         me_log("%s handler=%uus (%u ns/sample, %u ppm of %uus)\n", line,
                me_occ.handler_us,
@@ -2082,10 +2096,16 @@ static void me_occ_report(void)
             compared++;
             if (diff <= ci + 1u) agree++;  /* within the interval (+rounding) */
         }
-        used += snprintf(line + used, sizeof line - (size_t) used,
-                         " %s=%u.%u%%(%u.%u)", me_phase_names[i],
-                         tick_share / 10u, tick_share % 10u,
-                         share / 10u, share % 10u);
+        int added = snprintf(line + used, sizeof line - (size_t) used,
+                             " %s=%u.%u%%(%u.%u)", me_phase_names[i],
+                             tick_share / 10u, tick_share % 10u,
+                             share / 10u, share % 10u);
+        if (added < 0) break;
+        if ((size_t) added >= sizeof line - (size_t) used) {
+            used = (int) sizeof line - 1;
+            break;
+        }
+        used += added;
     }
     /* Not counted: the phase in progress when the stream opened and when
        this report was taken (at most one phase each), and any time the ME
@@ -2232,10 +2252,16 @@ static void me_offcpu_report(void)
         unsigned ci = n > 1
             ? (unsigned) (196ull * swdec_occupancy_isqrt64(var / (n - 1)) / 100ull)
             : 0u;
-        used += snprintf(line + used, sizeof line - (size_t) used,
-                         " %s=%u+-%u",
-                         census.acc[best].name[0] ? census.acc[best].name : "?",
-                         (unsigned) best_mean, ci);
+        int added = snprintf(line + used, sizeof line - (size_t) used,
+                             " %s=%u+-%u",
+                             census.acc[best].name[0] ? census.acc[best].name : "?",
+                             (unsigned) best_mean, ci);
+        if (added < 0) break;
+        if ((size_t) added >= sizeof line - (size_t) used) {
+            used = (int) sizeof line - 1;
+            break;
+        }
+        used += added;
     }
     unsigned wall = census.wall / census.aus;
     me_log("%s threads=%d unattributed=%uus\n", line, census.acc_n,

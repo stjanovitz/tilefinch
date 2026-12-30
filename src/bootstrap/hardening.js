@@ -187,13 +187,57 @@
     eventTargetPrototype.removeEventListener);
   captured.dispatch = Function.call.bind(eventTargetPrototype.dispatchEvent);
   captured.defineProperty = defineProperty;
+  const nativeApply = Reflect.apply,
+    stringStartsWith = String.prototype.startsWith;
+  /* Native bridge entry points are implementation slots, not Web globals.
+     Keep them out of author-visible global inventories both through
+     Reflect.ownKeys and through captured.ownKeys so author code reading
+     __tilefinchEventInterfaces.ownKeys cannot bypass the filter. */
+  const authorGlobalKeys = (keys) => {
+      const visible = [];
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        if (typeof key !== "string"
+            || !nativeApply(stringStartsWith, key, ["__tilefinch"]))
+          visible[visible.length] = key;
+      }
+      return visible;
+    },
+    reflectedOwnKeys = function ownKeys(target) {
+      const keys = nativeOwnKeys(target);
+      return target === globalThis ? authorGlobalKeys(keys) : keys;
+    };
   captured.getOwnPropertyDescriptor = getDescriptor;
-  captured.ownKeys = nativeOwnKeys;
+  captured.ownKeys = reflectedOwnKeys;
   captured.construct = Reflect.construct;
   captured.freeze = freeze;
   captured.push = Function.call.bind(Array.prototype.push);
-  const nativeApply = Reflect.apply,
-    stringStartsWith = String.prototype.startsWith;
+  captured.shift = Function.call.bind(Array.prototype.shift);
+  captured.unshift = Function.call.bind(Array.prototype.unshift);
+  captured.splice = Function.call.bind(Array.prototype.splice);
+  captured.u8Set = Function.call.bind(Uint8Array.prototype.set);
+  captured.u8Subarray = Function.call.bind(Uint8Array.prototype.subarray);
+  captured.u8Slice = Function.call.bind(Uint8Array.prototype.slice);
+  captured.regExpTest = Function.call.bind(RegExp.prototype.test);
+  captured.stringSplit = Function.call.bind(String.prototype.split);
+  captured.mathMin = Math.min;
+  captured.mathTrunc = Math.trunc;
+  captured.mathFloor = Math.floor;
+  captured.mathRound = Math.round;
+  captured.mathAbs = Math.abs;
+  captured.typedArrayTag = Function.call.bind(
+    getDescriptor(
+      Object.getPrototypeOf(Uint8ClampedArray.prototype),
+      Symbol.toStringTag,
+    ).get,
+  );
+  captured.isInteger = Number.isInteger;
+  captured.isFinite = Number.isFinite;
+  captured.objectIs = Object.is;
+  captured.String = String;
+  captured.Number = Number;
+  captured.Object = Object;
+  captured.Math = Math;
   captured.queueMicrotask = globalThis.queueMicrotask;
   /* AbortController's own abort() and signal getter, and AbortSignal's
      reason getter, call-bound: worker.js ends a worker's lifetime signal
@@ -202,7 +246,7 @@
   captured.abortController = Function.call.bind(controllerPrototype.abort);
   captured.fetch = globalThis.fetch;
   captured.setTimeout = globalThis.setTimeout;
-  captured.setFontRules = globalThis.__tilefinchSetFontRules;
+  const setFontRules = globalThis.__tilefinchSetFontRules;
   deleteProperty(globalThis, "__tilefinchSetFontRules");
   const createElement = document.createElement;
   const nativeWebglRender = globalThis.__tilefinchWebGLRender;
@@ -225,6 +269,17 @@
   captured.apply = Reflect.apply;
   captured.promiseThen = Function.call.bind(Promise.prototype.then);
   captured.promiseReject = Promise.reject.bind(Promise);
+  captured.setForEach = Function.call.bind(Set.prototype.forEach);
+  captured.setClear = Function.call.bind(Set.prototype.clear);
+  captured.setDelete = Function.call.bind(Set.prototype.delete);
+  captured.setHas = Function.call.bind(Set.prototype.has);
+  captured.setAdd = Function.call.bind(Set.prototype.add);
+  captured.setSize = Function.call.bind(getDescriptor(Set.prototype, "size").get);
+  captured.weakRefDeref = Function.call.bind(WeakRef.prototype.deref);
+  captured.arrayIndexOf = Function.call.bind(Array.prototype.indexOf);
+  captured.nodeCompareDocumentPosition = Function.call.bind(
+    globalThis.Node.prototype.compareDocumentPosition);
+  captured.nodeContains = Function.call.bind(globalThis.Node.prototype.contains);
   /* The private hooks lazy modules publish for eager modules and native
      code to call by name, reserved before author code as getters: a page
      can neither define one before its module loads (so its function is
@@ -318,6 +373,8 @@
         if (isLibraryProfile)
           defineProperty(publish, "libraryMode", { __proto__: null, value: true });
       }
+      if (feature === 8 && setFontRules)
+        defineProperty(publish, "setFontRules", { __proto__: null, value: setFontRules });
       if (feature === 16 && isLibraryProfile)
         defineProperty(publish, "libraryMode", { __proto__: null, value: true });
       if (feature === 0)
@@ -327,6 +384,14 @@
       return publish;
     };
   }
+  /* Reuse the frozen, null-prototype Safe* collection subclasses built by
+     cssom.js before author code ran (zero duplicate prototypes/shapes).
+     Exposed non-enumerably on __tilefinchEventInterfaces so Object.keys() and
+     globalThis stay untouched. */
+  const primordials = globalThis.__tilefinchSafeCollections;
+  deleteProperty(globalThis, "__tilefinchSafeCollections");
+  if (primordials)
+    defineProperty(captured, "primordials", { __proto__: null, value: primordials });
   defineProperty(globalThis, "__tilefinchEventInterfaces", {
     configurable: false,
     enumerable: false,
@@ -442,11 +507,14 @@
             defineProperty(
               prototype,
               moved[at],
-              moved[at + 1] || {
-                value: undefined,
-                writable: true,
-                configurable: true,
-              },
+              moved[at + 1]
+                ? { __proto__: null, ...moved[at + 1] }
+                : {
+                    __proto__: null,
+                    value: undefined,
+                    writable: true,
+                    configurable: true,
+                  },
             );
           privateWeakMapSet(secondaryPrototypes, base, prototype);
         }
@@ -454,26 +522,9 @@
       },
     });
   }
-  /* Native bridge entry points are implementation slots, not Web globals.
-     They are deliberately non-enumerable, but reflection APIs expose
-     non-enumerable names too. Keep those names out of author-visible global
-     inventories while retaining the actual slots for later lazy bootstrap
-     groups and native callbacks. */
-  const authorGlobalKeys = (keys) => {
-      const visible = [];
-      for (let i = 0; i < keys.length; i++) {
-        const key = keys[i];
-        if (typeof key !== "string"
-            || !nativeApply(stringStartsWith, key, ["__tilefinch"]))
-          visible[visible.length] = key;
-      }
-      return visible;
-    },
-    reflectedOwnKeys = function ownKeys(target) {
-      const keys = nativeOwnKeys(target);
-      return target === globalThis ? authorGlobalKeys(keys) : keys;
-    },
-    reflectedOwnPropertyNames = function getOwnPropertyNames(target) {
+  /* Reuse authorGlobalKeys / reflectedOwnKeys captured above for the
+     global-inventory reflection filters. */
+  const reflectedOwnPropertyNames = function getOwnPropertyNames(target) {
       const keys = ownPropertyNames(target);
       return target === globalThis ? authorGlobalKeys(keys) : keys;
     },

@@ -113,22 +113,24 @@ A bounded mobile-CSS run is:
 `--scroll-all` walks from top to bottom in half-viewport increments, writes `scroll-manifest.tsv`, rejects blank frames, and verifies that the top frame is identical after tile eviction. It saves top/middle/bottom PPMs; repeatable `--save-scroll Y` options add semantic checkpoints. `--viewport-width` and `--viewport-height` select the device render surface within guarded ranges; page viewport metadata selects the CSS layout viewport. `--no-render` runs fetch/parse/style/layout/link analysis while retaining the framebuffer reservation but writing no images.
 
 `--psp-profile strict` selects a 16 MiB content ceiling, 4 MiB JavaScript
-ceiling, 1 MiB cumulative script-source allowance, and eight tiles.
-`--psp-profile realistic` is the PSP application's own configuration, taken
-from the `BROWSER_PSP_APP_*` constants that `src/psp_boot_config.c` and the
-PSP app use (`browser_config_apply_psp_app_defaults()`): a 32 MiB page
-envelope, a 5 MiB JavaScript heap with the app's 4 MiB boot window, GC
-growth and array-cap engine knobs (an explicit environment value wins), 256
-scripts, memory-based script admission with a 16 MiB source ceiling and
-4 MiB per file, a 60-second script timeout, an 8 MiB document cap, four
-history entries, a 640 KiB session cache, 24 tiles, and the app's
-stylesheet and image limits. A lab replay therefore admits what the device
-admits without explicit limit flags. The VM value is a ceiling rather than
-an up-front reservation. The public `BrowserEngine` profile additionally
-records an 8 MiB minimum non-page reserve for UI, stacks, TLS/backend state,
-sockets, libc metadata, and fragmentation; that reserve is deliberately
-unavailable to page content. `browser_config_apply_psp_memory_profile()`
-applies the same strict or realistic policy to embedders (realistic there is
+ceiling, 1 MiB cumulative script-source allowance, and eight tiles. In the
+static renderer, `--psp-profile realistic` selects only a 24 MiB page ceiling,
+a 4 MiB JavaScript ceiling, eight tiles and the realistic script execution
+policy. In the interactive lab it is the PSP application's own configuration,
+taken from the `BROWSER_PSP_APP_*` constants that `src/psp_boot_config.c` and
+the PSP app use (`browser_config_apply_psp_app_defaults()`): a 32 MiB page
+envelope, a 5 MiB JavaScript heap with the app's 4 MiB boot window, GC growth
+and array-cap engine knobs (an explicit environment value wins), 512 scripts,
+memory-based script admission with a 16 MiB source ceiling and 4 MiB per file,
+a 60-second script timeout, an 8 MiB document cap, four history entries, a 640
+KiB session cache, 24 tiles, and the app's stylesheet and image limits. A lab
+replay therefore admits what the device admits without explicit limit flags.
+The VM value is a ceiling rather than an up-front reservation. The public
+`BrowserEngine` profile additionally records an 8 MiB minimum non-page reserve
+for UI, stacks, TLS/backend state, sockets, libc metadata, and fragmentation;
+that reserve is deliberately unavailable to page content.
+`browser_config_apply_psp_memory_profile()` applies the same strict or
+realistic policy to embedders (realistic there is
 `browser_config_apply_psp_app_defaults()` too).
 
 Both profiles enable generic allocation-pressure adaptation: as owned memory
@@ -191,14 +193,14 @@ tool, not a gate.
 
 For URL navigation, the persistent lab owns the same bounded external
 stylesheet and image pipeline as the static renderer: at the default 24 MiB
-limit, at most 24 stylesheets (2,112 KiB total, 768 KiB each) and 24 images
+limit, at most 64 stylesheets (3 MiB total, 768 KiB each) and 24 images
 (1.5 MiB encoded total, 512 KiB each, 3 MiB decoded) with a 15-second
 per-resource timeout; a limit of 16 MiB or less with adaptive resources
 tightens those to 4 stylesheets (512 KiB total, 192 KiB each) and 12 images
 (768 KiB encoded, 256 KiB each, 1.5 MiB decoded). The image count bounds
 network work: icon-sized inline-SVG rasters (64x64 or less) and data: URLs of
 at most 4 KiB do not spend it, but still pay the decoded and encoded byte
-quotas and the 128-node tracking limit.
+quotas and the 192-node tracking limit.
 
 `<link rel=preload as=style>` responses use a separate lane (the same count,
 half the stylesheet byte total), so preloads can never refuse an active
@@ -239,19 +241,23 @@ therefore moves pixels as well as DOM geometry without invalidating the base
 page tiles. The same box-model pass distinguishes client and offset sizes and
 supports content/border-box sizing plus maximum width/height constraints.
 
-Page `fetch()` and asynchronous `XMLHttpRequest` use a cooperative libcurl-multi
-scheduler. It permits at most four active same-origin transfers, eight queued
-completions, 512 KiB per response, and 2 MiB of aggregate response reservation.
-That runtime scheduler is one view of the page-wide 16-slot domain shared with
-resource and child-frame runtime views; a simultaneous one-slot document load
-makes the per-navigation transient scheduled-transfer maximum 17.
-Each browser tick gives socket polling at most 4 ms and delivers at most the
-runtime callback budget, so network work cannot take over the event loop.
-Fetch `AbortSignal`, `XMLHttpRequest.abort()`, and XHR timeouts cancel the native
-easy handle, release its reservation, deliver the appropriate terminal event or
-DOMException, and ignore any late completion. Navigation destroys all active
-handles and retained response buffers. Synchronous
-XHR remains available only when a page explicitly requests `async=false`.
+Page `fetch()` and asynchronous `XMLHttpRequest` use a cooperative
+libcurl-multi scheduler. A realm holds at most eight native fetches at once;
+further requests wait in a JavaScript queue. One response may be 1 MiB, or
+more (up to 8 MiB) where the script file limit is larger and the page Budget
+can stage it; an opaque `no-cors` body is capped at 64 KiB. Together the
+requests share a 2 MiB reservation pool, each charged at most half of it, so
+two always fit. That runtime scheduler is one view of the page-wide 16-slot
+domain shared with resource and child-frame runtime views; a simultaneous
+one-slot document load makes the per-navigation transient scheduled-transfer
+maximum 17. Each browser tick gives socket polling at most 4 ms and delivers
+at most the runtime callback budget, so network work cannot take over the
+event loop. Fetch `AbortSignal`, `XMLHttpRequest.abort()`, and XHR timeouts
+cancel the native easy handle, release its reservation, deliver the
+appropriate terminal event or DOMException, and ignore any late completion.
+Navigation destroys all active handles and retained response buffers.
+Synchronous XHR remains available only when a page explicitly requests
+`async=false`.
 
 The browser-session asset cache is both entry- and byte-bounded. HTTP-backed
 entries distinguish fresh and stale responses, honor `max-age`, `no-cache`,

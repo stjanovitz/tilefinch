@@ -4919,6 +4919,7 @@ static int test_has_attribute_readers_agree(void)
         const char *name;     /* changed attribute */
         bool exact;           /* screen answer for that exact name */
         bool plan;            /* plan reaches .watch */
+        const char *tag;      /* the element it is on (NULL: a) */
     } cases[] = {
         /* An escaped name is only resolved by the full selector parser:
            both fail open. */
@@ -4935,6 +4936,15 @@ static int test_has_attribute_readers_agree(void)
         {":ANY-LINK", "href", true, true},
         /* An unrelated attribute stays out on both sides. */
         {"[data-on]", "title", false, false},
+        /* The type, name or bounds of a control are form state; the same
+           names on another element are not. */
+        {":invalid", "type", true, true, "input"},
+        {":indeterminate", "NAME", true, true, "input"},
+        {":invalid", "multiple", true, true, "select"},
+        {":invalid", "type", false, false, "source"},
+        {":indeterminate", "name", false, false, "iframe"},
+        {":invalid", "max", false, false, NULL},
+        {"[type=x]", "type", true, true, "source"},
     };
     bool failed = false;
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -4946,8 +4956,8 @@ static int test_has_attribute_readers_agree(void)
         char html[256];
         int length = snprintf(html, sizeof(html),
             "<style>.watch{color:blue}.watch:has(%s){color:red}</style>"
-            "<div class=watch id=watch><a id=edit>x</a></div>",
-            cases[i].rule);
+            "<div class=watch id=watch><%s id=edit></div>",
+            cases[i].rule, cases[i].tag == NULL ? "a" : cases[i].tag);
         CHECK(length > 0 && (size_t) length < sizeof(html));
         CHECK(document_parse(&document, &budget, html, (size_t) length, 17)
               && stylesheet_build(&sheet, &budget, &document, 480));
@@ -4956,8 +4966,11 @@ static int test_has_attribute_readers_agree(void)
         lxb_dom_node_t *edit = find_id(root, "edit");
         CHECK(watch != NULL && edit != NULL);
         const char *name = cases[i].name;
-        bool exact = stylesheet_attribute_change_may_affect_has(
-            &sheet, name, strlen(name), NULL, 0, "x", 1);
+        bool exact = stylesheet_element_attribute_change_may_affect_has(
+            &sheet, edit, name, strlen(name), NULL, 0, "x", 1);
+        /* Without the element, any attribute it might read counts. */
+        CHECK(!exact || stylesheet_attribute_change_may_affect_has(
+            &sheet, name, strlen(name), NULL, 0, "x", 1));
         bool plan = has_plan_change_reaches(&sheet, edit, name, watch);
         if (exact != cases[i].exact || plan != cases[i].plan) {
             fprintf(stderr, "has attribute case %zu (%s / %s): screen %d "
@@ -7709,6 +7722,9 @@ static int test_transition_candidate_rejection(void)
         ":is(.hot,p){transition-property:opacity}"
         ":not(.hot){transition-duration:350ms}"
         ".parent:has(.hot) p{transition-delay:40ms}"
+        "[CLASS]{transition-behavior:allow-discrete;transition-delay:60ms}"
+        "[title]{transition-delay:70ms}.no\\:x{transition-delay:80ms}"
+        "[id=target].hot{transition-timing-function:ease-in}"
         ".hot::before{transition:transform 450ms}";
     CHECK(stylesheet_add_css(&sheet, css, sizeof(css) - 1u));
     lxb_dom_node_t *nodes[] = {
@@ -7727,7 +7743,7 @@ static int test_transition_candidate_rejection(void)
                  pseudo++) {
                 /* Text past timing_text_used is never written or read:
                    start both alike so the whole records compare. */
-                StyleTransitionComputed fast, linear;
+                StyleTransitionComputed fast, linear, gated;
                 memset(&fast, 0, sizeof(fast));
                 memset(&linear, 0, sizeof(linear));
                 uint64_t before = sheet.selector_match_calls;
@@ -7736,19 +7752,33 @@ static int test_transition_candidate_rejection(void)
                 uint64_t fast_calls = sheet.selector_match_calls - before;
                 /* Disable only rejection metadata in this same sheet. The
                    full matcher remains the oracle for every declaration. */
-                uint8_t suffix[520];
+                uint8_t suffix[540];
+                uint16_t slots[540];
                 CHECK(sheet.transition_rule_count <= sizeof(suffix));
                 for (size_t r = 0; r < sheet.transition_rule_count; r++) {
                     suffix[r] = sheet.transition_rules[r].fast_key_suffix_bytes;
                     sheet.transition_rules[r].fast_key_suffix_bytes = UINT8_MAX;
+                    slots[r] = sheet.transition_rules[r].gate_slot;
+                    sheet.transition_rules[r].gate_slot = STYLE_MOTION_KEYLESS;
                 }
                 before = sheet.selector_match_calls;
                 CHECK(style_transition_computed(&sheet, nodes[n], pseudo,
                                                 &linear));
                 uint64_t linear_calls = sheet.selector_match_calls - before;
+                /* The slots alone, for rules without a stored fast key. */
+                for (size_t r = 0; r < sheet.transition_rule_count; r++)
+                    sheet.transition_rules[r].gate_slot = slots[r];
+                memset(&gated, 0, sizeof(gated));
+                before = sheet.selector_match_calls;
+                CHECK(style_transition_computed(&sheet, nodes[n], pseudo,
+                                                &gated));
+                uint64_t gated_calls = sheet.selector_match_calls - before;
                 for (size_t r = 0; r < sheet.transition_rule_count; r++)
                     sheet.transition_rules[r].fast_key_suffix_bytes = suffix[r];
                 CHECK(memcmp(&fast, &linear, sizeof(fast)) == 0);
+                CHECK(memcmp(&gated, &linear, sizeof(gated)) == 0);
+                CHECK(pseudo != PSEUDO_NONE
+                      || gated_calls + 448u <= linear_calls);
                 if (pseudo == PSEUDO_NONE) {
                     if (linear_calls < fast_calls + 512u)
                         fprintf(stderr, "transition candidates rules=%zu fast=%llu linear=%llu\n",
@@ -11644,6 +11674,156 @@ int main(int argc, char **argv)
               && !stylesheet_grid_track(&gsheet, &gs, false, 7).bounded);
         stylesheet_destroy(&gsheet);
         document_destroy(&gdoc);
+    }
+
+    /* Deep audit regressions: generated_scalar (counter) must not crash
+       attribute_readers_collect, uppercase ATTR() must be tracked, extreme
+       :nth-child() offsets must not UB/mis-match, and document_parser_abort
+       must release all auxiliary parser allocations cleanly. */
+    {
+        static const char audit_html[] =
+            "<!doctype html><style>"
+            "#c::before { content: \"\xe2\x80\xa2\"; }"
+            "#u::before { content: ATTR(data-label); }"
+            "li:nth-child(-n-9999999999999999999) { color: #111111; }"
+            "li:nth-child(99999999999999999999n+1) { color: #222222; }"
+            "li:nth-child(2n-1) { color: #334455; }"
+            "</style><body><div id=c></div><div id=u data-label=ok></div>"
+            "<ul><li id=li1>1</li><li id=li2>2</li></ul></body>";
+        PocDocument adoc = {0};
+        Stylesheet asheet = {0};
+        CHECK(document_parse(&adoc, &budget, audit_html,
+                             sizeof(audit_html) - 1u, 17));
+        CHECK(stylesheet_build(&asheet, &budget, &adoc, 480));
+        /* Lazy prescan tracks uppercase ATTR() before declarations materialize. */
+        CHECK(stylesheet_declarations_read_attribute(&asheet, "data-label", 10u));
+        CHECK(!stylesheet_declarations_read_attribute(&asheet, "data-unused", 11u));
+        /* Materializing the 3-byte BMP scalar (generated_scalar union) must
+           not crash attribute_readers_collect on a subsequent rebuild. */
+        ComputedStyle c_before = style_for_pseudo(
+            &asheet, find_id(lxb_dom_interface_node(adoc.html), "c"),
+            PSEUDO_BEFORE, NULL);
+        CHECK(c_before.generated_content);
+        asheet.attribute_readers_ready = false;
+        CHECK(stylesheet_declarations_read_attribute(&asheet, "data-label", 10u));
+        CHECK(!stylesheet_declarations_read_attribute(&asheet, "data-unused", 11u));
+        ComputedStyle li1 = style_for_node(
+            &asheet, find_id(lxb_dom_interface_node(adoc.html), "li1"), NULL);
+        ComputedStyle li2 = style_for_node(
+            &asheet, find_id(lxb_dom_interface_node(adoc.html), "li2"), NULL);
+        CHECK(li1.color == 0x334455 && li2.color != 0x334455
+              && li1.color != 0x111111 && li1.color != 0x222222);
+        stylesheet_destroy(&asheet);
+        document_destroy(&adoc);
+
+        size_t before_abort = budget.current;
+        DocumentParser parser = {0};
+        static const char partial_html[] =
+            "<!doctype html><head><title>Partial</title>"
+            "<base href='https://example.test/sub/'>"
+            "<script nonce='n1'>1</script></head>"
+            "<body><input value='abc'>"
+            "<div id=h><template shadowrootmode=open><b>x</b></template></div>";
+        CHECK(document_parser_begin(&parser, &budget));
+        CHECK(document_parser_feed(&parser, partial_html,
+                                   sizeof(partial_html) - 1u));
+        document_parser_abort(&parser);
+        CHECK(budget.current == before_abort);
+    }
+
+    /* Memory-safety audit regressions:
+       1. Mismatched brackets in :is(...:has(...)) must never underflow/overflow
+          the stack buffer in has_prefix_matches().
+       2. <canvas width="0" style="content: url(...)"> must never divide by
+          zero in layout_replaced_info().
+       3. Repeated parsing of long shortened/color/font declarations must not
+          leak StyleLongValue entries on the Stylesheet arena. */
+    {
+        static const char safety_html[] =
+            "<!doctype html><style>"
+            ":is(]:,[:has(a)]) { color: red; }"
+            ":is([x=']'],div:has(span)) { color: blue; }"
+            "</style><body><div id=d><span>ok</span></div>"
+            "<canvas id=c width=0 style=\"content: url(icon.svg)\"></canvas>"
+            "</body>";
+        PocDocument sdoc = {0};
+        Stylesheet ssheet = {0};
+        CHECK(document_parse(&sdoc, &budget, safety_html,
+                             sizeof(safety_html) - 1u, 17));
+        CHECK(stylesheet_build(&ssheet, &budget, &sdoc, 480));
+        lxb_dom_node_t *sroot = lxb_dom_interface_node(sdoc.html);
+        lxb_dom_node_t *sdiv = find_id(sroot, "d");
+        CHECK(sdiv != NULL);
+        (void) stylesheet_head_scripts_affect_ancestors(&ssheet, sroot, sdiv);
+        lxb_dom_node_t *canvas = find_id(sroot, "c");
+        CHECK(canvas != NULL);
+        ComputedStyle cs = style_for_node(&ssheet, canvas, NULL);
+        LayoutDocument layout = {0};
+        CHECK(layout_build(&layout, &budget, &sdoc, &ssheet, NULL, NULL, 480));
+        layout_destroy(&layout);
+        (void) cs;
+
+        /* Ensure repeated long-value color/font/shortened declarations
+           release StyleLongValue entries and keep sheet->long_values steady. */
+        static const char long_color[] =
+            "rgb(from var(--a, rgb(10, 20, 30)) r g b / 0.5)";
+        static const char long_font[] =
+            "italic bold 16px/1.5 \"Very Long Custom Font Family Name One\", "
+            "\"Very Long Custom Font Family Name Two\", sans-serif";
+        struct StyleLongValue *before_long = ssheet.long_values;
+        uint32_t color_out = 0;
+        uint8_t alpha_out = 0;
+        for (int i = 0; i < 32; i++) {
+            (void) style_parse_color_with_alpha(
+                &ssheet, long_color, sizeof(long_color) - 1u,
+                &color_out, &alpha_out);
+            ComputedStyle tmp = layout_initial_root_style();
+            (void) style_parse_font_shorthand(
+                &ssheet, long_font, sizeof(long_font) - 1u, &tmp);
+        }
+        CHECK(ssheet.long_values == before_long);
+        stylesheet_destroy(&ssheet);
+        document_destroy(&sdoc);
+
+        /* Security & memory-safety audit round 2 regressions:
+           1. Malformed @scope empty selector items must not SIGSEGV or SIGFPE.
+           2. Zero-dimension clip-path: path(...) and rotated backdrop-filter
+              must not over-read or leave uninitialized pixels.
+           3. Extreme focus-outline coordinates must clamp instead of looping. */
+        static const char round2_html[] =
+            "<!doctype html><style>"
+            "@scope (.card) to (.limit) { , .a { color: red; } }"
+            "@scope (.card) { , { .b { color: blue; } } }"
+            ".zclip { width: 0; height: 0; clip-path: path('M 0 0 L 10 10 Z'); }"
+            ".blur { width: 20px; height: 20px; transform: rotate(15deg); "
+            "backdrop-filter: blur(2px); background: rgba(255,0,0,0.4); }"
+            "</style><body><div class=card><span class=a>a</span>"
+            "<span class=b>b</span><div class=zclip></div>"
+            "<div class=blur>x</div></div></body>";
+        PocDocument r2doc = {0};
+        Stylesheet r2sheet = {0};
+        LayoutDocument r2layout = {0};
+        CHECK(document_parse(&r2doc, &budget, round2_html,
+                             sizeof(round2_html) - 1u, 17));
+        CHECK(stylesheet_build(&r2sheet, &budget, &r2doc, 480));
+        CHECK(layout_build(&r2layout, &budget, &r2doc, &r2sheet,
+                           NULL, NULL, 480));
+        uint16_t pixels[64 * 64];
+        memset(pixels, 0, sizeof(pixels));
+        TileCache r2cache = {0};
+        CHECK(tile_cache_init(&r2cache, &budget, &r2layout, 4)
+              && tile_cache_set_frame(&r2cache, pixels, 64u * 64u)
+              && tile_cache_render_frame(&r2cache, 0, 64, 64, NULL));
+        tile_cache_destroy(&r2cache);
+        render_paint_focus_outline(pixels, 64u * 64u, 64, 64,
+                                   INT_MAX - 10, -500000, 1000000, 1000000);
+        render_paint_authored_focus_outline(
+            pixels, 64u * 64u, 64, 64,
+            INT_MAX - 10, -500000, 1000000, 1000000,
+            4, 2, 1u, 0x00ff00u, 255u);
+        layout_destroy(&r2layout);
+        stylesheet_destroy(&r2sheet);
+        document_destroy(&r2doc);
     }
 
     stylesheet_destroy(&linear);

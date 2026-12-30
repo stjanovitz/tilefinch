@@ -10,9 +10,12 @@
     Uint8Array, ArrayBuffer, Blob, TypeError, claimHooks } =
     globalThis.__tilefinchEventInterfaces;
   const publish = claimHooks?.(),
+    createPrivateWeakMap = globalThis.__tilefinchCreatePrivateWeakMap,
     tilefinchBlobBytes = globalThis.__tilefinchBlobBytes,
     httpTokenPattern = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/,
     webSockets = new Map(),
+    socketStates = createPrivateWeakMap(),
+    stateOf = (socket) => socketStates.get(socket),
     webSocketLimit = 2,
     webSocketByteLimit = 64 * 1024,
     webSocketQueueLimit = 16;
@@ -73,23 +76,26 @@
       this.bufferedAmount = 0;
       this.extensions = "";
       this.protocol = "";
-      this._binaryType = "blob";
       this.onopen = null;
       this.onmessage = null;
       this.onerror = null;
       this.onclose = null;
-      this._nativeId = 0;
-      this._queue = [];
-      this._sending = false;
-      this._closeRequest = null;
+      const state = {
+        binaryType: "blob",
+        nativeId: 0,
+        queue: [],
+        sending: false,
+        closeRequest: null,
+      };
+      socketStates.set(this, state);
       if (webSockets.size < webSocketLimit) {
         try {
-          this._nativeId = Number(
+          state.nativeId = Number(
             __tilefinchWebSocketStart(this.url, list.map(String).join(", ")),
           );
         } catch (_) {}
       }
-      if (this._nativeId > 0) webSockets.set(this._nativeId, this);
+      if (state.nativeId > 0) webSockets.set(state.nativeId, this);
       else if (!__tilefinchRealmGlobal.__tilefinchScheduleTask(
         () => this._fail("duplex transport unavailable"), 0)) {
         this.readyState = WebSocket.CLOSED;
@@ -97,12 +103,16 @@
       }
     }
     get binaryType() {
-      return this._binaryType;
+      const state = stateOf(this);
+      if (!state) throw new TypeError("Illegal invocation");
+      return state.binaryType;
     }
     set binaryType(value) {
+      const state = stateOf(this);
+      if (!state) throw new TypeError("Illegal invocation");
       value = String(value);
       if (value === "blob" || value === "arraybuffer")
-        this._binaryType = value;
+        state.binaryType = value;
     }
     _emit(event) {
       dispatch(this, event);
@@ -117,11 +127,14 @@
       }
     }
     _finish(code, reason, wasClean, withError) {
-      if (this.readyState === WebSocket.CLOSED) return;
-      if (this._nativeId) webSockets.delete(this._nativeId);
-      this._nativeId = 0;
+      const state = stateOf(this);
+      if (!state || this.readyState === WebSocket.CLOSED) return;
+      if (state.nativeId) webSockets.delete(state.nativeId);
+      state.nativeId = 0;
       this.readyState = WebSocket.CLOSED;
-      this._queue = [];
+      state.queue = [];
+      state.sending = false;
+      state.closeRequest = null;
       this.bufferedAmount = 0;
       if (withError) this._emit(new Event("error"));
       this._emit(new CloseEvent("close", {
@@ -132,32 +145,38 @@
       this._finish(1006, String(reason || ""), false, true);
     }
     _pump() {
+      const state = stateOf(this);
+      if (!state) return;
       if (
         (this.readyState !== WebSocket.OPEN &&
           this.readyState !== WebSocket.CLOSING) ||
-        this._sending ||
-        !this._queue.length
+        state.sending ||
+        !state.queue.length
       ) {
         if (
-          !this._sending &&
-          !this._queue.length &&
-          this._closeRequest &&
-          this._nativeId
+          !state.sending &&
+          !state.queue.length &&
+          state.closeRequest &&
+          state.nativeId
         ) {
-          const request = this._closeRequest;
-          this._closeRequest = null;
+          const request = state.closeRequest;
+          state.closeRequest = null;
           if (!__tilefinchWebSocketClose(
-            this._nativeId, request.code, request.reason))
+            state.nativeId, request.code, request.reason))
             this._fail("WebSocket close admission failed");
         }
         return;
       }
-      const item = this._queue[0];
+      const item = state.queue[0];
+      /* Refused only once the peer's close frame or a failure has arrived,
+         ahead of its event: that close event ends the socket and says why. */
       if (__tilefinchWebSocketSend(
-        this._nativeId, item.bytes.buffer, item.binary))
-        this._sending = true;
+        state.nativeId, item.bytes.buffer, item.binary))
+        state.sending = true;
     }
     send(data) {
+      const state = stateOf(this);
+      if (!state) throw new TypeError("Illegal invocation");
       if (this.readyState === WebSocket.CONNECTING)
         throw new DOMException("WebSocket is connecting", "InvalidStateError");
       if (this.readyState !== WebSocket.OPEN) return;
@@ -178,14 +197,16 @@
       }
       if (
         bytes.byteLength > webSocketByteLimit - this.bufferedAmount ||
-        this._queue.length >= webSocketQueueLimit
+        state.queue.length >= webSocketQueueLimit
       )
         throw new DOMException("WebSocket send queue is full", "QuotaExceededError");
-      this._queue.push({ bytes, binary });
+      state.queue.push({ bytes, binary });
       this.bufferedAmount += bytes.byteLength;
       this._pump();
     }
     close(code, reason = "") {
+      const state = stateOf(this);
+      if (!state) throw new TypeError("Illegal invocation");
       const numericCode = code === undefined ? 1000 : Number(code);
       reason = String(reason);
       if (
@@ -200,7 +221,7 @@
       if (this.readyState === WebSocket.CLOSED ||
           this.readyState === WebSocket.CLOSING) return;
       this.readyState = WebSocket.CLOSING;
-      this._closeRequest = { code: numericCode, reason };
+      state.closeRequest = { code: numericCode, reason };
       this._pump();
     }
   }
@@ -215,17 +236,18 @@
   globalThis.WebSocket = WebSocket;
   publish?.("__tilefinchWebSocketInterface", WebSocket);
   publish?.("__tilefinchCloseWebSocketForWorker", (socket) => {
-    if (!(socket instanceof WebSocket)) return false;
-    if (socket._nativeId) {
-      webSockets.delete(socket._nativeId);
-      try { __tilefinchWebSocketClose(socket._nativeId, 1000, ""); }
+    const state = stateOf(socket);
+    if (!state) return false;
+    if (state.nativeId) {
+      webSockets.delete(state.nativeId);
+      try { __tilefinchWebSocketClose(state.nativeId, 1000, ""); }
       catch (_) {}
     }
-    socket._nativeId = 0;
+    state.nativeId = 0;
     socket.readyState = WebSocket.CLOSED;
-    socket._queue = [];
-    socket._sending = false;
-    socket._closeRequest = null;
+    state.queue = [];
+    state.sending = false;
+    state.closeRequest = null;
     socket.bufferedAmount = 0;
     socket.onopen = null;
     socket.onmessage = null;
@@ -242,7 +264,8 @@
     clean,
   ) => {
     const socket = webSockets.get(Number(id));
-    if (!socket || socket.readyState === WebSocket.CLOSED) return false;
+    const state = socket ? stateOf(socket) : null;
+    if (!state || socket.readyState === WebSocket.CLOSED) return false;
     if (kind === "open") {
       if (socket.readyState !== WebSocket.CONNECTING) return false;
       socket.protocol = String(detail || "");
@@ -255,7 +278,7 @@
         ? payload : new Uint8Array(payload).buffer;
       let data;
       if (kind === "text") data = new TextDecoder().decode(buffer);
-      else data = socket.binaryType === "arraybuffer"
+      else data = state.binaryType === "arraybuffer"
         ? buffer : new Blob([buffer]);
       socket._emit(new MessageEvent("message", {
         __proto__: null,
@@ -264,8 +287,8 @@
         source: null,
       }));
     } else if (kind === "drain") {
-      const item = socket._queue.shift();
-      socket._sending = false;
+      const item = state.queue.shift();
+      state.sending = false;
       if (item)
         socket.bufferedAmount = Math.max(
           0, socket.bufferedAmount - item.bytes.byteLength);

@@ -42,8 +42,7 @@ decode with `tf_setPoint_request_decode`, check device-specific ranges, and
 reply with `tf_setPoint_respond`. Reject invalid requests. Send state with
 `tf_reading_send`. Check all return values. Generated helpers put the service
 first: `tf_<service>_respond` for requests, `tf_<service>_send` for events
-and state. Regenerate the bindings and update callers of the earlier
-verb-first helpers. JavaScript names and wire data are unchanged.
+and state.
 
 The wire format is little-endian;
 it requires IEEE binary64 and two's-complement integers. Rebuild both sides

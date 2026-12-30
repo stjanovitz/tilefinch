@@ -502,7 +502,10 @@ bool psp_app_view_screenshot(PspApp *app, const char *url)
     if (strncmp(url, prefix, sizeof(prefix) - 1u)) return false;
     const char *name = url + sizeof(prefix) - 1u;
     char path[SCREENSHOT_PNG_PATH_CAPACITY];
-    if (!tilefinch_view_document_matches(app->browser->view, "https://tilefinch.local/screenshots")
+    if (psp_captive_portal_active(app->interactive)
+        || tilefinch_view_in_portal(app->browser->view)
+        || tilefinch_view_is_network_document(app->browser->view)
+        || !tilefinch_view_document_matches(app->browser->view, "https://tilefinch.local/screenshots")
         || !psp_screenshot_name_valid(name)) return true;
     int n = snprintf(path, sizeof(path), "%s/screenshots/%s",
                      app->process->install_paths.data_dir, name);

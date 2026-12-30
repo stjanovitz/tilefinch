@@ -483,10 +483,16 @@ static void stall_steps_report(const char *phase, uint64_t now_us)
                        && (size_t) used < sizeof(message); i++) {
         uint64_t end = i + 1 < stall_step_count
             ? stall_steps[i + 1].at_us : now_us;
-        used += snprintf(message + used, sizeof(message) - (size_t) used,
-                         " %s=%llums", stall_steps[i].label,
-                         (unsigned long long)
-                             ((end - stall_steps[i].at_us) / 1000u));
+        int added = snprintf(message + used, sizeof(message) - (size_t) used,
+                             " %s=%llums", stall_steps[i].label,
+                             (unsigned long long)
+                                 ((end - stall_steps[i].at_us) / 1000u));
+        if (added < 0) break;
+        if ((size_t) added >= sizeof(message) - (size_t) used) {
+            used = (int) sizeof(message) - 1;
+            break;
+        }
+        used += added;
     }
     tilefinch_platform_log_message(message);
 }

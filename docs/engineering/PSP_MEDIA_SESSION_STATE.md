@@ -254,8 +254,7 @@ is `Priming.WaitingForSource`; two independent mode flags are not required.
 
 Leaving `Buffering` is readiness-dispatched. A brief stall whose audio ring
 did not drain returns directly to `Playing`; a drained presentation returns to
-`Priming`. This preserves existing behavior and avoids adding a visible hold
-after every transient refill.
+`Priming`. This avoids a visible hold after every transient refill.
 
 `Dormant` represents a healthy paused pipeline retained for instant same-video
 replay. Calling that state `Idle` would make the resource invariant false, so

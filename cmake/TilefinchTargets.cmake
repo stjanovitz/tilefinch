@@ -78,7 +78,7 @@ if(NOT PSP AND PSP_BROWSER_BUILD_HOST_MEDIA_LAB)
             set_property(SOURCE src/host_media.c APPEND PROPERTY
                 COMPILE_OPTIONS
                 -Wall -Wextra -Wpedantic
-                -Werror=implicit-function-declaration)
+                -Werror=implicit-function-declaration -Werror=format-security)
         endif()
         message(STATUS "Host video lab: FFmpeg enabled")
     else()
@@ -131,7 +131,7 @@ else()
 endif()
 if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(tilefinch_diagnostic_qr PRIVATE
-        -Wall -Wextra -Wpedantic -Werror=implicit-function-declaration)
+        -Wall -Wextra -Wpedantic -Werror=implicit-function-declaration -Werror=format-security)
 endif()
 
 add_library(tilefinch_psp_ui STATIC
@@ -204,7 +204,7 @@ if(PSP AND TILEFINCH_PSP_VALIDATION_LOG)
 endif()
 if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(tilefinch_psp_ui PRIVATE
-        -Wall -Wextra -Wpedantic -Werror=implicit-function-declaration)
+        -Wall -Wextra -Wpedantic -Werror=implicit-function-declaration -Werror=format-security)
 endif()
 
 # Scanout front end shared by every PSP executable. They and the host tests
@@ -222,7 +222,7 @@ if(PSP AND TILEFINCH_PSP_VALIDATION_LOG)
 endif()
 if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(tilefinch_psp_display PRIVATE
-        -Wall -Wextra -Wpedantic -Werror=implicit-function-declaration)
+        -Wall -Wextra -Wpedantic -Werror=implicit-function-declaration -Werror=format-security)
 endif()
 
 # Video presentation scaler. Shared with the host tests so the tables and the
@@ -234,7 +234,7 @@ add_library(tilefinch_psp_media_scale STATIC src/psp_media_scale.c)
 target_include_directories(tilefinch_psp_media_scale PUBLIC include internal/include)
 if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(tilefinch_psp_media_scale PRIVATE
-        -Wall -Wextra -Wpedantic -Werror=implicit-function-declaration -O2)
+        -Wall -Wextra -Wpedantic -Werror=implicit-function-declaration -Werror=format-security -O2)
 endif()
 
 # Where a decoded frame lands and, on a PSP, the graphics engine that draws it
@@ -257,7 +257,7 @@ target_link_libraries(psp-browser-interactive-lab PRIVATE
     tilefinch_psp_media_present)
 if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(tilefinch_psp_media_present PRIVATE
-        -Wall -Wextra -Wpedantic -Werror=implicit-function-declaration)
+        -Wall -Wextra -Wpedantic -Werror=implicit-function-declaration -Werror=format-security)
 endif()
 
 add_library(tilefinch_voice_frontend STATIC
@@ -271,7 +271,7 @@ target_compile_definitions(tilefinch_voice_frontend PRIVATE
     TILEFINCH_VOICE_SENDUMP_ROW_BYTES=${TILEFINCH_VOICE_SENDUMP_ROW_BYTES})
 if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(tilefinch_voice_frontend PRIVATE
-        -Wall -Wextra -Wpedantic -Werror=implicit-function-declaration)
+        -Wall -Wextra -Wpedantic -Werror=implicit-function-declaration -Werror=format-security)
 endif()
 
 if(NOT PSP)
@@ -294,7 +294,7 @@ if(PSP)
     target_include_directories(tilefinch-xmb-redirect PRIVATE include internal/include)
     target_compile_options(tilefinch-xmb-redirect PRIVATE
         -Os -G0 -fno-pic
-        -Wall -Wextra -Wpedantic -Werror=implicit-function-declaration
+        -Wall -Wextra -Wpedantic -Werror=implicit-function-declaration -Werror=format-security
         "SHELL:-isystem ${PSPDEV}/psp/sdk/include")
     target_link_options(tilefinch-xmb-redirect PRIVATE
         -nostdlib
@@ -338,6 +338,12 @@ if(PSP)
     endif()
     target_compile_options(tilefinch-launcher PRIVATE -flto)
     target_link_options(tilefinch-launcher PRIVATE -flto)
+    if(TILEFINCH_PSP_AIRLOCK_HARDENING AND NOT TILEFINCH_PSP_COMPILER_HARDENING)
+        target_compile_options(tilefinch-launcher PRIVATE
+            ${TILEFINCH_PSP_HARDENING_FLAGS})
+        target_compile_definitions(tilefinch-launcher PRIVATE
+            _FORTIFY_SOURCE=2)
+    endif()
     target_link_libraries(tilefinch-launcher PRIVATE
         tilefinch_psp_display tilefinch_psp_systemctrl_imports tilefinch_boot_handoff
         ${TILEFINCH_PSP_CRYPTO_LIBRARIES}
@@ -380,31 +386,29 @@ if(PSP)
     # stdout for PPSSPP's log to capture, has its own output directory so
     # it can never replace the browser EBOOT, and has no engine dependency
     # at all. Driven by scripts/run-ppsspp-crypto-selftest.sh.
-    if(TILEFINCH_PSP_TRANSPORT_IS_OWNED)
-        add_executable(psp-crypto-selftest
-            src/psp_crypto_selftest_main.c)
-        target_include_directories(psp-crypto-selftest PRIVATE include internal/include)
-        target_link_libraries(psp-crypto-selftest PRIVATE
-            ${TILEFINCH_PSP_CRYPTO_LIBRARIES}
-            pspdebug tilefinch_psp_display pspdisplay pspge)
-        if(TILEFINCH_PSP_ALLEGREX_BIGNUM_ASM)
-            target_compile_definitions(psp-crypto-selftest PRIVATE
-                TILEFINCH_ALLEGREX_MULADDC=1)
-        endif()
-        # Everest changes the mbedtls_ecdh_context layout and gates its
-        # x25519.h / Hacl declarations, so the EBOOT must see the same macro
-        # the mbedTLS library was built with. Matches the -D passed in
-        # cmake/PspOwnedTransport.cmake.
-        if(TILEFINCH_PSP_EVEREST_X25519)
-            target_compile_definitions(psp-crypto-selftest PRIVATE
-                MBEDTLS_ECDH_VARIANT_EVEREST_ENABLED=1)
-        endif()
-        set_target_properties(psp-crypto-selftest PROPERTIES
-            RUNTIME_OUTPUT_DIRECTORY
-                "${CMAKE_CURRENT_BINARY_DIR}/crypto-selftest")
-        create_pbp_file(TARGET psp-crypto-selftest
-            TITLE "Tilefinch Crypto Selftest")
+    add_executable(psp-crypto-selftest
+        src/psp_crypto_selftest_main.c)
+    target_include_directories(psp-crypto-selftest PRIVATE include internal/include)
+    target_link_libraries(psp-crypto-selftest PRIVATE
+        ${TILEFINCH_PSP_CRYPTO_LIBRARIES}
+        pspdebug tilefinch_psp_display pspdisplay pspge)
+    if(TILEFINCH_PSP_ALLEGREX_BIGNUM_ASM)
+        target_compile_definitions(psp-crypto-selftest PRIVATE
+            TILEFINCH_ALLEGREX_MULADDC=1)
     endif()
+    # Everest changes the mbedtls_ecdh_context layout and gates its
+    # x25519.h / Hacl declarations, so the EBOOT must see the same macro
+    # the mbedTLS library was built with. Matches the -D passed in
+    # cmake/PspOwnedTransport.cmake.
+    if(TILEFINCH_PSP_EVEREST_X25519)
+        target_compile_definitions(psp-crypto-selftest PRIVATE
+            MBEDTLS_ECDH_VARIANT_EVEREST_ENABLED=1)
+    endif()
+    set_target_properties(psp-crypto-selftest PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY
+            "${CMAKE_CURRENT_BINARY_DIR}/crypto-selftest")
+    create_pbp_file(TARGET psp-crypto-selftest
+        TITLE "Tilefinch Crypto Selftest")
 
     if(PSP_BROWSER_LIBCURL_TRANSPORT)
         # Full browser EBOOT: navigation, QuickJS, hermetic replay,
@@ -452,7 +456,7 @@ if(PSP)
             src/psp_text_input.c
             src/psp_atomic_shims.c
             src/psp_newlib_shims.c)
-        if(TILEFINCH_PSP_VALIDATION_LOG AND NOT PSP_BROWSER_CURL_STUB)
+        if(TILEFINCH_PSP_VALIDATION_LOG)
             target_sources(psp-browser-script PRIVATE
                 src/psp_update_e2e.c src/psp_update_route.c)
             target_sources(psp-browser-script PRIVATE src/psp_transport_probe.c)
@@ -525,55 +529,21 @@ if(PSP)
             target_link_options(psp-browser-script PRIVATE
                 "LINKER:--defsym=_vfiprintf_r=_vfprintf_r")
         endif()
-        # Hot-code placement experiment (docs/engineering/CODE_LAYOUT.md).
-        # Every function has its own section (-ffunction-sections), so a GNU
-        # ld --section-ordering-file can put the profiled hot functions first
-        # in .text, each tier starting on an 8 KiB link boundary (a fixed
-        # offset within an I-cache way). Link-only: the objects, and so the
-        # instructions and frame hashes, are unchanged. Off by default: on a
-        # PSP the ordered layout was slower than the natural link order
-        # (CODE_LAYOUT.md). With it on,
-        # tools/check_psp_hot_order.py fails a link that left more than 5% of
-        # the order's heat outside its block.
-        option(PSP_BROWSER_PSP_HOT_ORDER
-            "Link the profiled hot-function order (cmake/PspHotOrder.ld) first in PSP .text (experiment; slower on a PSP)" OFF)
-        # Experiments only: links another ordering file (a control layout,
-        # a candidate list, a padding control). Never set it in a shipping or
-        # baseline build.
+        # Placement experiments only (docs/engineering/CODE_LAYOUT.md): links a
+        # GNU ld --section-ordering-file. Every function has its own section
+        # (-ffunction-sections), so the file can place code without changing
+        # an object. Never set it in a shipping or baseline build.
         set(PSP_BROWSER_PSP_SECTION_ORDERING_FILE "" CACHE FILEPATH
-            "Replace the committed PSP hot order with this GNU ld section ordering file (experiment)")
+            "Link the PSP browser with this GNU ld section ordering file (experiment)")
         option(PSP_BROWSER_PSP_LINK_MAP
             "Write a linker map beside the PSP browser ELF and dev PRX" OFF)
-        set(TILEFINCH_PSP_SECTION_ORDERING_FILE "")
         if(PSP_BROWSER_PSP_SECTION_ORDERING_FILE)
-            message(WARNING "PSP hot order replaced by "
+            message(WARNING "PSP section ordering file "
                 "${PSP_BROWSER_PSP_SECTION_ORDERING_FILE}: experiment build")
-            set(TILEFINCH_PSP_SECTION_ORDERING_FILE
-                "${PSP_BROWSER_PSP_SECTION_ORDERING_FILE}")
-        elseif(PSP_BROWSER_PSP_HOT_ORDER)
-            set(TILEFINCH_PSP_SECTION_ORDERING_FILE
-                "${CMAKE_CURRENT_SOURCE_DIR}/cmake/PspHotOrder.ld")
-        endif()
-        set(TILEFINCH_PSP_HOT_ORDER_CHECK)
-        if(PSP_BROWSER_PSP_HOT_ORDER AND NOT PSP_BROWSER_PSP_SECTION_ORDERING_FILE)
-            find_package(Python3 REQUIRED COMPONENTS Interpreter)
-            set(TILEFINCH_PSP_HOT_ORDER_CHECK
-                "${Python3_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_psp_hot_order.py"
-                --nm "${CMAKE_NM}"
-                --order "${TILEFINCH_PSP_SECTION_ORDERING_FILE}"
-                --min-placed 0.95)
-        endif()
-        set(TILEFINCH_PSP_LAYOUT_LINK_OPTIONS)
-        if(TILEFINCH_PSP_SECTION_ORDERING_FILE)
-            list(APPEND TILEFINCH_PSP_LAYOUT_LINK_OPTIONS
-                "LINKER:--section-ordering-file,${TILEFINCH_PSP_SECTION_ORDERING_FILE}")
-            set_property(TARGET psp-browser-script APPEND PROPERTY
-                LINK_DEPENDS "${TILEFINCH_PSP_SECTION_ORDERING_FILE}")
-        endif()
-        if(TILEFINCH_PSP_LAYOUT_LINK_OPTIONS)
             target_link_options(psp-browser-script PRIVATE
-                ${TILEFINCH_PSP_LAYOUT_LINK_OPTIONS})
+                "LINKER:--section-ordering-file,${PSP_BROWSER_PSP_SECTION_ORDERING_FILE}")
+            set_property(TARGET psp-browser-script APPEND PROPERTY
+                LINK_DEPENDS "${PSP_BROWSER_PSP_SECTION_ORDERING_FILE}")
         endif()
         if(PSP_BROWSER_PSP_LINK_MAP)
             target_link_options(psp-browser-script PRIVATE
@@ -618,7 +588,7 @@ if(PSP)
             COMMENT "Removing legacy slot-local decoder components")
         if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
             target_compile_options(psp-browser-script PRIVATE
-                -Wall -Wextra -Wpedantic -Werror=implicit-function-declaration)
+                -Wall -Wextra -Wpedantic -Werror=implicit-function-declaration -Werror=format-security)
             # pspdev.cmake hands the SDK headers to every target with a
             # plain -I, and -Wpedantic flags their out-of-range enumerators.
             # Re-listing the directory with -isystem makes GCC treat it as a
@@ -705,24 +675,21 @@ if(PSP)
                 TITLE "Tilefinch Voice Component Probe")
             add_dependencies(psp-voice-component-probe tilefinch-voice-component)
         endif()
-        if(NOT PSP_BROWSER_CURL_STUB)
-            target_sources(psp-browser-script PRIVATE
-                src/psp_network.c
-                src/psp_multiplayer.c
-                src/psp_time.c)
-            target_compile_definitions(psp-browser-script PRIVATE
-                TILEFINCH_PSP_LIVE_NETWORK=1)
-            # The DNS stub draws query IDs from the entropy pool in every
-            # transport mode; the owned transport also lists it after
-            # libmbedcrypto for the TLS hook.
-            target_link_libraries(psp-browser-script PRIVATE
-                ${TILEFINCH_PSP_TRANSPORT_LIBRARIES}
-                tilefinch_psp_entropy
-                "-Wl,--whole-archive"
-                pspnet pspnet_inet pspnet_apctl pspnet_resolver pspwlan
-                psputility
-                "-Wl,--no-whole-archive")
-        endif()
+        target_sources(psp-browser-script PRIVATE
+            src/psp_network.c
+            src/psp_multiplayer.c
+            src/psp_time.c)
+        target_compile_definitions(psp-browser-script PRIVATE
+            TILEFINCH_PSP_LIVE_NETWORK=1)
+        # The DNS stub draws query IDs from the entropy pool; the transport
+        # also lists it after libmbedcrypto for the TLS hook.
+        target_link_libraries(psp-browser-script PRIVATE
+            ${TILEFINCH_PSP_TRANSPORT_LIBRARIES}
+            tilefinch_psp_entropy
+            "-Wl,--whole-archive"
+            pspnet pspnet_inet pspnet_apctl pspnet_resolver pspwlan
+            psputility
+            "-Wl,--no-whole-archive")
         # psp-fixup-imports expects SDK import archives after application and
         # third-party static libraries; those libraries may themselves pull
         # additional kernel/user imports. Keep this final ordering explicit.
@@ -764,19 +731,15 @@ if(PSP)
         # PSP .text ratchets; history is in git. Raising either limit
         # needs a re-measurement and a device-cost justification (AGENTS.md).
         if(TILEFINCH_PSP_VALIDATION_LOG)
-            # Validation-only: 6,606,000 bytes, user-approved 2026-12-24 with
-            # the shipping limit below. The unprofiled image measured
-            # 6,590,280 bytes, about 432 KB of it validation logging.
-            # Previously 6,320,000 (2026-12-23).
-            set(TILEFINCH_PSP_TEXT_LIMIT 6606000)
+            # Portrait and media validation: the PSPLink module measured
+            # 6,674,024 bytes. The extra space is diagnostic code only.
+            set(TILEFINCH_PSP_TEXT_LIMIT 6674816)
         else()
-            # Allow a public rebuild without private profile data. The
-            # unprofiled image measured 6,158,028 bytes after the 12-24 site
-            # and web standards work; profile feedback takes about 45 KB off.
-            # User-approved 2026-12-24, 13 KiB above it: the growth comes out
-            # of page memory. Previously 5,888,000 (2026-12-23). Page-memory,
-            # cache and download limits unchanged.
-            set(TILEFINCH_PSP_TEXT_LIMIT 6172000)
+            # Allow public rebuilds without profile data. Keep portrait's
+            # 3 KiB allowance and the 5 KiB for tabular digits, image shadows
+            # and media replay. Portrait reuses the framebuffer and shadows
+            # reuse decoded pixels; no new page, tile or download allowance.
+            set(TILEFINCH_PSP_TEXT_LIMIT 6219264)
         endif()
         # Recorded before any override below, for
         # scripts/check-quickjs-pgo-size.sh.
@@ -797,7 +760,7 @@ if(PSP)
         # as LTO objects; the check names a tree that turned that off
         # (cmake/PspOwnedTransport.cmake) instead of asking for a raise.
         set(TILEFINCH_PSP_TEXT_TRANSPORT_LTO_OFF OFF)
-        if(TILEFINCH_PSP_TRANSPORT_IS_OWNED AND NOT TILEFINCH_PSP_TRANSPORT_LTO)
+        if(NOT TILEFINCH_PSP_TRANSPORT_LTO)
             set(TILEFINCH_PSP_TEXT_TRANSPORT_LTO_OFF ON)
         endif()
         # Public struct layouts must not depend on defines private to one
@@ -871,12 +834,6 @@ if(PSP)
                 -DTILEFINCH_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CheckPspHotSymbolSizes.cmake"
             COMMENT "Checking PSP hot-function instruction-cache ratchets")
-        if(TILEFINCH_PSP_HOT_ORDER_CHECK)
-            add_custom_command(TARGET psp-browser-script POST_BUILD
-                COMMAND ${TILEFINCH_PSP_HOT_ORDER_CHECK}
-                    --elf $<TARGET_FILE:psp-browser-script>.unstripped
-                COMMENT "Checking the PSP hot-function order placement")
-        endif()
         add_custom_command(TARGET psp-browser-script POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E make_directory
                 $<TARGET_FILE_DIR:psp-browser-script>/fonts
@@ -890,16 +847,14 @@ if(PSP)
                 "${PSP_BROWSER_METRIC_SANS_BOLD_FONT}"
                 $<TARGET_FILE_DIR:psp-browser-script>/fonts
             COMMENT "Staging fonts beside the browser EBOOT")
-        if(NOT PSP_BROWSER_CURL_STUB)
-            add_custom_command(TARGET psp-browser-script POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "${PSP_BROWSER_PSP_CA_BUNDLE}"
-                    $<TARGET_FILE_DIR:psp-browser-script>/roots.pem
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "${CMAKE_CURRENT_SOURCE_DIR}/psp-assets/boot-live.cfg"
-                    $<TARGET_FILE_DIR:psp-browser-script>/boot-defaults.cfg
-                COMMENT "Staging the PSP TLS trust bundle")
-        endif()
+        add_custom_command(TARGET psp-browser-script POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${PSP_BROWSER_PSP_CA_BUNDLE}"
+                $<TARGET_FILE_DIR:psp-browser-script>/roots.pem
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_CURRENT_SOURCE_DIR}/psp-assets/boot-live.cfg"
+                $<TARGET_FILE_DIR:psp-browser-script>/boot-defaults.cfg
+            COMMENT "Staging the PSP TLS trust bundle")
         if(PSP_BROWSER_ENABLE_PSP_VOICE)
             find_program(TILEFINCH_HOST_PYTHON NAMES python3 REQUIRED)
             set(_tilefinch_voice_map_dir
@@ -1030,7 +985,7 @@ if(PSP)
             $<TARGET_PROPERTY:psp-browser-script,COMPILE_DEFINITIONS>)
         target_link_options(psp-browser-script-dev-prx PRIVATE
             "LINKER:--wrap=__libcglue_init" "LINKER:--wrap=main")
-        if(TILEFINCH_PSP_VALIDATION_LOG AND NOT PSP_BROWSER_CURL_STUB)
+        if(TILEFINCH_PSP_VALIDATION_LOG)
             target_link_options(psp-browser-script-dev-prx PRIVATE ${_transport_probe_link_options})
             target_compile_definitions(psp-browser-script-dev-prx PRIVATE
                 TILEFINCH_PSP_BOOT_UNWRAPPED_SEMAPHORE=1)
@@ -1104,15 +1059,13 @@ if(PSP)
                 target_link_libraries(psp-browser-script-dev-prx PRIVATE
                     tilefinch_voice_frontend pspaudio)
             endif()
-            if(NOT PSP_BROWSER_CURL_STUB)
-                target_link_libraries(psp-browser-script-dev-prx PRIVATE
-                    ${TILEFINCH_PSP_TRANSPORT_LIBRARIES}
-                    tilefinch_psp_entropy
-                    "-Wl,--whole-archive"
-                    pspnet pspnet_inet pspnet_apctl pspnet_resolver pspwlan
-                    psputility
-                    "-Wl,--no-whole-archive")
-            endif()
+            target_link_libraries(psp-browser-script-dev-prx PRIVATE
+                ${TILEFINCH_PSP_TRANSPORT_LIBRARIES}
+                tilefinch_psp_entropy
+                "-Wl,--whole-archive"
+                pspnet pspnet_inet pspnet_apctl pspnet_resolver pspwlan
+                psputility
+                "-Wl,--no-whole-archive")
             target_link_libraries(psp-browser-script-dev-prx PRIVATE
                 m pspdisplay pspge pspctrl pspgu pspdmac psppower
                 pspaudiocodec pspaudio psputility psphprm)
@@ -1136,21 +1089,15 @@ if(PSP)
                 LINK_DEPENDS
                 "${PSPDEV}/psp/sdk/lib/linkfile.prx"
                 "${PSPDEV}/psp/sdk/lib/prxexports.o")
-            if(TILEFINCH_PSP_LAYOUT_LINK_OPTIONS)
+            if(PSP_BROWSER_PSP_SECTION_ORDERING_FILE)
                 target_link_options(psp-browser-script-dev-prx PRIVATE
-                    ${TILEFINCH_PSP_LAYOUT_LINK_OPTIONS})
+                    "LINKER:--section-ordering-file,${PSP_BROWSER_PSP_SECTION_ORDERING_FILE}")
                 set_property(TARGET psp-browser-script-dev-prx APPEND PROPERTY
-                    LINK_DEPENDS "${TILEFINCH_PSP_SECTION_ORDERING_FILE}")
+                    LINK_DEPENDS "${PSP_BROWSER_PSP_SECTION_ORDERING_FILE}")
             endif()
             if(PSP_BROWSER_PSP_LINK_MAP)
                 target_link_options(psp-browser-script-dev-prx PRIVATE
                     "LINKER:-Map,${CMAKE_CURRENT_BINARY_DIR}/psp-browser-script-dev.map")
-            endif()
-            if(TILEFINCH_PSP_HOT_ORDER_CHECK)
-                add_custom_command(TARGET psp-browser-script-dev-prx POST_BUILD
-                    COMMAND ${TILEFINCH_PSP_HOT_ORDER_CHECK}
-                        --elf $<TARGET_FILE:psp-browser-script-dev-prx>
-                    COMMENT "Checking the PSP hot-function order placement")
             endif()
             add_custom_command(TARGET psp-browser-script-dev-prx POST_BUILD
                 COMMAND ${CMAKE_COMMAND}

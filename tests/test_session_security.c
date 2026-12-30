@@ -3213,6 +3213,98 @@ int main(void)
     browser_shared_body_release(overflow_body);
     browser_session_destroy(&overflow_session);
 
+    /* Deep audit regressions: CSP oversized meta/header fail-closed,
+       case-insensitive __Host-/__Secure- cookie prefixes & explicit Path,
+       and Vary: User-Agent cache class separation. */
+    {
+        TilefinchContentSecurityPolicy meta_csp = {0};
+        tilefinch_csp_bind_document_origin(&meta_csp, "https://page.test/");
+        char huge_meta[TILEFINCH_CSP_STORAGE_BYTES + 128u];
+        memcpy(huge_meta, "default-src 'none'; script-src ", 31u);
+        memset(huge_meta + 31u, 'a', sizeof(huge_meta) - 32u);
+        huge_meta[sizeof(huge_meta) - 1u] = '\0';
+        CHECK(tilefinch_csp_add_meta_policy(&meta_csp, huge_meta,
+                                            sizeof(huge_meta) - 1u));
+        CHECK(meta_csp.failed && !meta_csp.valid
+              && !tilefinch_csp_allows_inline_script(&meta_csp, NULL));
+
+        TilefinchContentSecurityPolicy hdr_csp = {0};
+        char huge_hdr[TILEFINCH_CSP_STORAGE_BYTES + 128u];
+        memcpy(huge_hdr, "content-security-policy: default-src ", 37u);
+        memset(huge_hdr + 37u, 'b', sizeof(huge_hdr) - 39u);
+        huge_hdr[sizeof(huge_hdr) - 2u] = '\n';
+        huge_hdr[sizeof(huge_hdr) - 1u] = '\0';
+        CHECK(!tilefinch_csp_parse_response_headers(
+            &hdr_csp, "https://page.test/", huge_hdr,
+            sizeof(huge_hdr) - 1u, false));
+        CHECK(!tilefinch_csp_allows_inline_script(&hdr_csp, NULL));
+
+        BrowserSession sec_session;
+        CHECK(browser_session_init(&sec_session, &budget, 32u * 1024u));
+        TilefinchRequestContext https_ctx =
+            overlay_test_context("https://prefix.test/");
+        TilefinchRequestContext http_ctx =
+            overlay_test_context("http://prefix.test/");
+        /* __host- (lowercase) requires explicit Path=/ attribute, even on "/". */
+        CHECK(!browser_session_cookie_set_http_context(
+            &sec_session, &https_ctx, "__host-tok=bad; Secure"));
+        CHECK(browser_session_cookie_set_http_context(
+            &sec_session, &https_ctx, "__host-tok=ok; Secure; Path=/"));
+        CHECK(!browser_session_cookie_set_http_context(
+            &sec_session, &http_ctx, "__secure-tok=bad; Path=/"));
+        char cookie_hdr[256];
+        CHECK(browser_session_cookie_header_context(
+                  &sec_session, &https_ctx, cookie_hdr, sizeof(cookie_hdr))
+              && strcmp(cookie_hdr, "__host-tok=ok") == 0);
+
+        /* Vary: User-Agent separates Google UA override from shipping UA. */
+        static const unsigned char ua_body[] = "google-ua-payload";
+        TilefinchRequestContext g_ctx = {
+            .target_url = "https://cdn.test/asset.js",
+            .initiator_url = "https://www.google.com/",
+            .top_level_url = "https://www.google.com/",
+            .method = "GET", .mode = TILEFINCH_REQUEST_MODE_NO_CORS,
+            .credentials = TILEFINCH_CREDENTIALS_INCLUDE,
+            .destination = TILEFINCH_DESTINATION_SCRIPT
+        };
+        TilefinchRequestContext other_ctx = {
+            .target_url = "https://cdn.test/asset.js",
+            .initiator_url = "https://other.test/",
+            .top_level_url = "https://other.test/",
+            .method = "GET", .mode = TILEFINCH_REQUEST_MODE_NO_CORS,
+            .credentials = TILEFINCH_CREDENTIALS_INCLUDE,
+            .destination = TILEFINCH_DESTINATION_SCRIPT
+        };
+        unsigned char *ua_copy = budget_malloc_category(
+            &budget, BUDGET_CATEGORY_RESOURCE, sizeof(ua_body) - 1u);
+        CHECK(ua_copy != NULL);
+        memcpy(ua_copy, ua_body, sizeof(ua_body) - 1u);
+        BrowserSharedBody *ua_shared = browser_shared_body_take(
+            &budget, ua_copy, sizeof(ua_body) - 1u);
+        CHECK(ua_shared != NULL);
+        TilefinchResourceGrant ua_grant = {
+            .destination = TILEFINCH_DESTINATION_SCRIPT,
+            .mode = TILEFINCH_REQUEST_MODE_NO_CORS,
+            .credentials = TILEFINCH_CREDENTIALS_INCLUDE
+        };
+        CHECK(browser_session_cache_put_http_shared_resource(
+            &sec_session, "https://cdn.test/asset.js", ua_shared, NULL, NULL,
+            "text/javascript", "max-age=600", "User-Agent", 100, &g_ctx,
+            &ua_grant));
+        browser_shared_body_release(ua_shared);
+        const BrowserCacheEntry *matched = NULL;
+        CHECK(browser_session_cache_match_resource(
+                  &sec_session, "https://cdn.test/asset.js", &g_ctx,
+                  200, &matched) == BROWSER_CACHE_FRESH
+              && matched != NULL);
+        matched = NULL;
+        CHECK(browser_session_cache_match_resource(
+                  &sec_session, "https://cdn.test/asset.js", &other_ctx,
+                  200, &matched) == BROWSER_CACHE_MISS
+              && matched == NULL);
+        browser_session_destroy(&sec_session);
+    }
+
     browser_session_destroy(&session);
     CHECK(budget.current == 0);
     puts("session-security-tests status=PASS");

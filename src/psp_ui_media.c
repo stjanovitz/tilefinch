@@ -846,16 +846,7 @@ PspUiMediaIntent psp_ui_media_update(PspUiMediaState *media,
     }
     PspUiInput rotated;
     if (presentation != NULL && presentation->clockwise) {
-        rotated = *input;
-        uint32_t arrows = PSP_UI_BUTTON_UP | PSP_UI_BUTTON_DOWN
-            | PSP_UI_BUTTON_LEFT | PSP_UI_BUTTON_RIGHT;
-        rotated.pressed &= ~arrows;
-        if (input->pressed & PSP_UI_BUTTON_UP) rotated.pressed |= PSP_UI_BUTTON_LEFT;
-        if (input->pressed & PSP_UI_BUTTON_DOWN) rotated.pressed |= PSP_UI_BUTTON_RIGHT;
-        if (input->pressed & PSP_UI_BUTTON_LEFT) rotated.pressed |= PSP_UI_BUTTON_DOWN;
-        if (input->pressed & PSP_UI_BUTTON_RIGHT) rotated.pressed |= PSP_UI_BUTTON_UP;
-        rotated.analog_x = input->analog_y;
-        rotated.analog_y = (uint8_t) (255u - input->analog_x);
+        rotated = psp_ui_portrait_input(*input);
         input = &rotated;
     }
     uint32_t pressed = input->pressed;

@@ -237,6 +237,10 @@ typedef struct {
     /* Classic no-CORS scripts send no Origin header. Responses which Vary on
        Origin are reusable only by that request class, never generic fetch. */
     bool classic_script_origin_variant;
+    /* True when the response varied on User-Agent; matched against the
+       session's active UA class (shipping vs. Google honest UA override). */
+    bool vary_user_agent;
+    bool google_ua_variant;
     /* True only when response_url provenance was explicitly retained.  A
        request-key fallback is useful for CSS bases but is not CORS evidence. */
     bool response_url_known;

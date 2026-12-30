@@ -215,7 +215,9 @@ static bool image_png_header(const unsigned char *data, uint32_t length,
     uint32_t height = image_png_be32(data + 4);
     int depth = data[8], color = data[9];
     if (width == 0 || height == 0 || width > STBI_MAX_DIMENSIONS
-        || height > STBI_MAX_DIMENSIONS || data[10] != 0 || data[11] != 0
+        || height > STBI_MAX_DIMENSIONS
+        || (uint64_t) width * (uint64_t) height > 32u * 1024u * 1024u
+        || data[10] != 0 || data[11] != 0
         || data[12] > 1) return false;
     if (depth != 1 && depth != 2 && depth != 4 && depth != 8 && depth != 16)
         return false;

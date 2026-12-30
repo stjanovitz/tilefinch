@@ -4,6 +4,9 @@
 #include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
+#ifdef TILEFINCH_TEST_MEDIA_LOOPBACK
+#include <stdlib.h>
+#endif
 #include <string.h>
 #include <strings.h>
 
@@ -85,6 +88,10 @@ struct HostMediaPlayer {
     uint64_t dropped_audio_samples;
     unsigned audio_sample_rate;
     unsigned audio_channels;
+    enum AVSampleFormat audio_input_format;
+    int audio_input_sample_rate;
+    AVChannelLayout audio_input_ch_layout;
+    bool audio_input_layout_valid;
     size_t working_set_bytes;
     bool have_pending;
     bool input_eof;
@@ -129,6 +136,26 @@ struct HostMediaPlayer {
    server that ignores it. */
 #define HOST_MEDIA_PROBE_BYTES (32u * 1024u)
 
+static bool host_media_fixture(const TilefinchUrl *url)
+{
+#ifdef TILEFINCH_TEST_MEDIA_LOOPBACK
+    /* Only the test runner can name the fixture's ephemeral port. */
+    const char *port = getenv("TILEFINCH_TEST_MEDIA_PORT");
+    if (port && url->port >= 1024) {
+        char expected[6];
+        snprintf(expected, sizeof(expected), "%u", (unsigned) url->port);
+        static const char prefix[] = "http://127.0.0.1:";
+        return !strcmp(port, expected)
+            && !strncmp(url->value, prefix, sizeof(prefix) - 1u)
+            && url->path_offset == sizeof(prefix) - 1u + strlen(expected)
+            && url->value[url->path_offset] == '/';
+    }
+#else
+    (void) url;
+#endif
+    return false;
+}
+
 /*
  * What a network media address answers decides its route, as on the PSP:
  * FFmpeg is told HLS or MP4 instead of guessing, and an address that says
@@ -137,18 +164,19 @@ struct HostMediaPlayer {
  * answer that says nothing leaves FFmpeg to probe, as before.
  */
 static MediaResponseKind host_media_probe_response(
-    Budget *budget, const char *url, char *error, size_t error_size)
+    Budget *budget, const char *url, bool fixture, char *error, size_t error_size)
 {
     char range[64];
     if (!media_http_build_probe_range_header(range, sizeof(range)))
         return MEDIA_RESPONSE_UNKNOWN;
     FetchRequest request = {
         .allow_http_errors = true,
+        .block_private_network = !fixture,
         .accept = "video/mp4,application/vnd.apple.mpegurl,video/*;q=0.9,"
                   "*/*;q=0.5",
         .user_agent = TILEFINCH_BROWSER_USER_AGENT,
         .extra_headers = range,
-        .redirect_same_origin_only = false
+        .redirect_same_origin_only = fixture
     };
     FetchResult *result = fetch_result_create(budget);
     if (result == NULL) return MEDIA_RESPONSE_UNKNOWN;
@@ -264,6 +292,26 @@ static bool media_receive_audio_frames(HostMediaPlayer *player,
         int64_t timestamp = player->audio_frame->best_effort_timestamp;
         if (timestamp == AV_NOPTS_VALUE)
             timestamp = player->audio_frame->pts;
+        if (player->audio_frame->nb_samples <= 0
+            || player->audio_frame->format != (int) player->audio_input_format
+            || player->audio_frame->sample_rate
+                   != player->audio_input_sample_rate
+            || !player->audio_input_layout_valid
+            || av_channel_layout_compare(
+                   &player->audio_frame->ch_layout,
+                   &player->audio_input_ch_layout) != 0
+            || player->audio_frame->extended_data == NULL) {
+            media_error(
+                error, error_size,
+                "audio format/channel layout changed mid-stream "
+                "(fmt=%d rate=%d ch=%d samples=%d)",
+                player->audio_frame->format,
+                player->audio_frame->sample_rate,
+                player->audio_frame->ch_layout.nb_channels,
+                player->audio_frame->nb_samples);
+            av_frame_unref(player->audio_frame);
+            return false;
+        }
         int output_capacity = (int) (
             player->audio_buffer_bytes
             / (sizeof(int16_t) * player->audio_channels));
@@ -301,8 +349,12 @@ static bool media_receive_audio_frames(HostMediaPlayer *player,
             int64_t video_origin_us = av_rescale_q(
                 player->first_timestamp, player->time_base,
                 (AVRational) {1, 1000000});
-            frame_start_us = audio_us > video_origin_us
-                ? (uint64_t) (audio_us - video_origin_us) : 0;
+            if (audio_us == AV_NOPTS_VALUE || video_origin_us == AV_NOPTS_VALUE) {
+                have_frame_time = false;
+            } else {
+                frame_start_us = audio_us > video_origin_us
+                    ? (uint64_t) audio_us - (uint64_t) video_origin_us : 0;
+            }
         }
         if (player->audio_seek_pending && samples > 0) {
             if (have_frame_time
@@ -553,10 +605,15 @@ static bool media_initialize_audio(HostMediaPlayer *player,
         player->audio_decoder->sample_rate, 0, NULL);
     av_channel_layout_uninit(&output_layout);
     if (status < 0 || player->audio_resampler == NULL
-        || swr_init(player->audio_resampler) < 0) {
+        || swr_init(player->audio_resampler) < 0
+        || av_channel_layout_copy(&player->audio_input_ch_layout,
+                                  &player->audio_decoder->ch_layout) < 0) {
         media_error(error, error_size, "could not initialize audio resampler");
         return false;
     }
+    player->audio_input_format = player->audio_decoder->sample_fmt;
+    player->audio_input_sample_rate = player->audio_decoder->sample_rate;
+    player->audio_input_layout_valid = true;
     player->audio_stream_index = stream_index;
     player->audio_time_base = stream->time_base;
     if (stream->duration > 0 && stream->duration != AV_NOPTS_VALUE) {
@@ -695,11 +752,15 @@ static lxb_dom_node_t *media_create_native_video(HostMediaPlayer *player,
 static uint64_t media_timestamp_us(const HostMediaPlayer *player,
                                    int64_t timestamp)
 {
-    if (timestamp == AV_NOPTS_VALUE) return player->clock_us;
-    int64_t relative = timestamp - player->first_timestamp;
-    if (relative <= 0) return 0;
-    return (uint64_t) av_rescale_q(
-        relative, player->time_base, (AVRational) {1, 1000000});
+    if (timestamp == AV_NOPTS_VALUE || player->time_base.num <= 0
+        || player->time_base.den <= 0) return player->clock_us;
+    if (timestamp <= player->first_timestamp) return 0;
+    uint64_t delta = (uint64_t) timestamp - (uint64_t) player->first_timestamp;
+    int64_t clamped = delta > (uint64_t) INT64_MAX
+        ? INT64_MAX : (int64_t) delta;
+    int64_t scaled = av_rescale_q(
+        clamped, player->time_base, (AVRational) {1, 1000000});
+    return scaled < 0 || scaled == AV_NOPTS_VALUE ? 0 : (uint64_t) scaled;
 }
 
 static bool media_receive_frame(HostMediaPlayer *player,
@@ -860,13 +921,18 @@ static bool media_audio_clock_master_active(
     output_pending = SDL_GetQueuedAudioSize(player->audio_device) != 0;
 #endif
     bool declared_end_reached = false;
-    if (player->audio_stream_end_known) {
+    if (player->audio_stream_end_known
+        && player->time_base.num > 0 && player->time_base.den > 0) {
         int64_t video_origin_us = av_rescale_q(
             player->first_timestamp, player->time_base,
             (AVRational) {1, 1000000});
-        uint64_t relative_end = player->audio_stream_end_us > video_origin_us
-            ? (uint64_t) (player->audio_stream_end_us - video_origin_us) : 0;
-        declared_end_reached = player->clock_us >= relative_end;
+        if (video_origin_us != AV_NOPTS_VALUE) {
+            uint64_t relative_end = player->audio_stream_end_us > video_origin_us
+                ? (uint64_t) player->audio_stream_end_us
+                  - (uint64_t) video_origin_us
+                : 0;
+            declared_end_reached = player->clock_us >= relative_end;
+        }
     }
     return host_media_audio_clock_is_master(
         true, player->audio_decoder_drained,
@@ -973,9 +1039,14 @@ HostMediaPlayer *host_media_create(Budget *budget, BrowserSession *session,
     }
     AVDictionary *options = NULL;
     TilefinchUrl input_url = {0};
+    bool fixture = false;
     if (network_input) {
-        if (!tilefinch_url_parse(input, &input_url)) {
-            media_error(error, error_size, "invalid network media URL");
+        bool parsed = tilefinch_url_parse(input, &input_url);
+        fixture = parsed && !direct_stream && host_media_fixture(&input_url);
+        if (!parsed
+            || fetch_origin_blocked(input)
+            || (!fixture && fetch_url_names_local_network(input))) {
+            media_error(error, error_size, "invalid or blocked network media URL");
             host_media_destroy(player);
             return NULL;
         }
@@ -984,15 +1055,15 @@ HostMediaPlayer *host_media_create(Budget *budget, BrowserSession *session,
             input_url.scheme == TILEFINCH_URL_SCHEME_HTTPS
                 ? "https,tcp,tls,httpproxy"
                 : "http,tcp,httpproxy", 0);
+        if (input_url.scheme == TILEFINCH_URL_SCHEME_HTTPS)
+            av_dict_set(&options, "tls_verify", "1", 0);
         av_dict_set(&options, "user_agent", HOST_MEDIA_NETWORK_UA, 0);
 #ifdef TILEFINCH_APP_PROVIDER
         if (direct_stream)
             av_dict_set(
                 &options, "referer", "https://www.youtube.com/", 0);
 #endif
-        av_dict_set(
-            &options, "max_redirects",
-            direct_stream ? "0" : "3", 0);
+        av_dict_set(&options, "max_redirects", "0", 0);
         av_dict_set(&options, "rw_timeout", "15000000", 0);
     } else {
         av_dict_set(&options, "protocol_whitelist", "file", 0);
@@ -1001,7 +1072,7 @@ HostMediaPlayer *host_media_create(Budget *budget, BrowserSession *session,
     MediaResponseKind response = MEDIA_RESPONSE_UNKNOWN;
     if (network_input && !direct_stream) {
         response = host_media_probe_response(
-            budget, input, error, error_size);
+            budget, input, fixture, error, error_size);
         if (response == MEDIA_RESPONSE_UNAVAILABLE) {
             av_dict_free(&options);
             host_media_destroy(player);
@@ -1098,8 +1169,8 @@ HostMediaPlayer *host_media_create(Budget *budget, BrowserSession *session,
         host_media_destroy(player);
         return NULL;
     }
-    player->pixels = budget_malloc_category(
-        budget, BUDGET_CATEGORY_RESOURCE, pixels * 4u);
+    player->pixels = budget_alloc_array_category(
+        budget, BUDGET_CATEGORY_RESOURCE, pixels, 4u);
     if (player->pixels == NULL) {
         media_error(error, error_size,
                     "video surface exceeded page memory budget");
@@ -1323,10 +1394,11 @@ const void *host_media_surface_identity(
 }
 
 bool host_media_copy_current_frame_rgb565(
-    const HostMediaPlayer *player, uint16_t *pixels,
-    int width, int height, int stride)
+    const HostMediaPlayer *player, const NavigationSession *navigation,
+    uint16_t *pixels, int width, int height, int stride)
 {
-    if (player == NULL || player->pixels == NULL || pixels == NULL
+    if (!host_media_is_attached(player, navigation)
+        || player->pixels == NULL || pixels == NULL
         || player->output_width <= 0 || player->output_height <= 0
         || width <= 0 || height <= 0 || stride < width) return false;
     for (int y = 0; y < height; y++) {
@@ -1628,6 +1700,10 @@ void host_media_destroy(HostMediaPlayer *player)
     budget_free(player->budget, player->audio_buffer);
     media_clear_video_queue(player);
     swr_free(&player->audio_resampler);
+    if (player->audio_input_layout_valid) {
+        av_channel_layout_uninit(&player->audio_input_ch_layout);
+        player->audio_input_layout_valid = false;
+    }
     av_frame_free(&player->audio_frame);
     avcodec_free_context(&player->audio_decoder);
     sws_freeContext(player->scaler);

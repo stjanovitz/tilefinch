@@ -592,9 +592,9 @@ static bool blocker_load_custom(ContentBlocker *blocker, const char *path,
         candidate->rules = NULL;
         candidate->strings = NULL;
     } else {
-        ContentBlockerRule *rules = budget_realloc_category(
+        ContentBlockerRule *rules = budget_realloc_array_category(
             blocker->budget, BUDGET_CATEGORY_SESSION, candidate->rules,
-            candidate->rule_count * sizeof(*candidate->rules));
+            candidate->rule_count, sizeof(*candidate->rules));
         if (rules == NULL) return false;
         candidate->rules = rules;
         char *strings = budget_realloc_category(

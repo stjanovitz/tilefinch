@@ -38,9 +38,10 @@
         const state = stateFor(node);
         const blob = trustedMapGet(blobURLs, source) ||
           (state.blobURL === source && state.blob);
-        if (!blob || blobStateOf(blob).length > 1048576) return false;
-        if (!__tilefinchRequestMedia(node.__handle, command, source, time,
-                                    trustedTypedArrayBuffer(blobBytes(blob)))) return false;
+        if (!blob || blobStateOf(blob).length > 1048576) return null;
+        const accepted = __tilefinchRequestMedia(node.__handle, command, source, time,
+                                    trustedTypedArrayBuffer(blobBytes(blob)));
+        if (!accepted) return accepted;
         state.blob = blob;
         state.blobURL = source;
         return true;

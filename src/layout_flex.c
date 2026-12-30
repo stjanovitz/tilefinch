@@ -161,7 +161,7 @@ void layout_align_positioned_flex_item(LayoutContext *context,
             AlignItems align = flex_item_alignment(style, &item->style);
             justify = align == ALIGN_CENTER ? JUSTIFY_CENTER
                 : align == ALIGN_END ? JUSTIFY_END : JUSTIFY_START;
-            flipped = style->flex_wrap_reverse != (column && rtl);
+            flipped = column ? flex_column_from_right(style) : style->flex_wrap_reverse;
         }
         int unused_gap = 0;
         int offset = layout_content_offset(justify, space, 1, &unused_gap);
@@ -230,8 +230,8 @@ void layout_note_generated_box(LayoutContext *context,
                == context->generated_box_capacity) {
         size_t capacity = context->generated_box_capacity == 0
             ? 16u : context->generated_box_capacity * 2u;
-        boxes = budget_realloc(context->layout->budget, boxes,
-                               capacity * sizeof(*boxes));
+        boxes = budget_realloc_array(context->layout->budget, boxes,
+                                     capacity, sizeof(*boxes));
         if (boxes == NULL) return;
         context->generated_boxes = boxes;
         context->generated_box_capacity = capacity;
@@ -923,8 +923,8 @@ static FlexMainItem *plan_measured_column(
     size_t count, bool definite, bool shrink)
 {
     if (count == 0 || count > LAYOUT_MEASURED_COLUMN_LIMIT) return NULL;
-    FlexMainItem *items = budget_malloc_category(
-        order->budget, BUDGET_CATEGORY_LAYOUT, count * sizeof(*items));
+    FlexMainItem *items = budget_alloc_array_category(
+        order->budget, BUDGET_CATEGORY_LAYOUT, count, sizeof(*items));
     if (items == NULL) return NULL;
     const Stylesheet *sheet = context->sheet;
     int available = layout_subtract_coordinate(height, layout_clamp_coordinate(
@@ -1286,8 +1286,8 @@ static void flex_order_plan_list(FlexOrderPlan *plan, LayoutContext *context,
                                  const ComputedStyle *style, size_t count)
 {
     if (count > FLEX_ORDER_ITEM_LIMIT) return;
-    FlexOrderEntry *entries = budget_malloc_category(plan->budget,
-        BUDGET_CATEGORY_LAYOUT, count * sizeof(*entries));
+    FlexOrderEntry *entries = budget_alloc_array_category(
+        plan->budget, BUDGET_CATEGORY_LAYOUT, count, sizeof(*entries));
     if (entries == NULL) return;
     FlatItemIterator iterator;
     FlatItem item;
@@ -1356,7 +1356,8 @@ bool flex_order_plan_build(FlexOrderPlan *plan,
        items keep their document order instead of a walk for each. */
     if (plan->ordered_nodes != NULL || plan->count == FLEX_ORDER_VALUE_LIMIT)
         return true;
-    plan->values = budget_malloc(plan->budget, plan->count * sizeof(*values));
+    plan->values = budget_alloc_array(plan->budget, plan->count,
+                                      sizeof(*values));
     if (plan->values == NULL) {
         flex_order_plan_destroy(plan);
         return false;
@@ -2312,8 +2313,8 @@ bool place_wrapped_flex_columns(LayoutContext *context,
 {
     if (item_count == 0 || content_height <= 0) return true;
     if (item_count > SIZE_MAX / (5 * sizeof(int))) return false;
-    int *tracks = budget_malloc(context->layout->budget,
-                                item_count * 5 * sizeof(*tracks));
+    int *tracks = budget_alloc_array(context->layout->budget,
+                                     item_count, 5u * sizeof(*tracks));
     if (tracks == NULL) return false;
     int *widths = tracks;
     int *origins = tracks + item_count;
@@ -2355,7 +2356,9 @@ bool place_wrapped_flex_columns(LayoutContext *context,
     used_heights[column] = used_height;
     size_t column_count = column + 1;
     const JustifyContent column_justify = style_align_content_in_axis(
-        style->justify_content, style->flex_direction == FLEX_COLUMN_REVERSE);
+        style->justify_content,
+        flex_column_justify_reversed(style,
+            style->flex_direction == FLEX_COLUMN_REVERSE));
     int natural_width = style->gap * (int) (column_count - 1);
     for (size_t i = 0; i < column_count; i++) {
         natural_width = layout_add_coordinate(natural_width, widths[i]);
@@ -2374,7 +2377,8 @@ bool place_wrapped_flex_columns(LayoutContext *context,
         stretch_remainder = free_width % (int) column_count;
     }
 
-    if (!style->flex_wrap_reverse) {
+    bool from_right = flex_column_from_right(style);
+    if (!from_right) {
         int cursor = content_x + initial_offset;
         for (size_t i = 0; i < column_count; i++) {
             origins[i] = cursor;
@@ -2456,7 +2460,7 @@ bool place_wrapped_flex_columns(LayoutContext *context,
         }
         int track_width = widths[column] + stretch_each
             + ((int) column < stretch_remainder ? 1 : 0);
-        int target_x = style->flex_wrap_reverse
+        int target_x = from_right
             ? origins[column] + track_width - item.style.margin.right
               - box->width
             : origins[column] + item.style.margin.left;
@@ -2497,7 +2501,7 @@ int distribute_flex_rows(LayoutContext *context,
     *stretch_lines = 0;
     if (!style->flex_wrap || declared <= 0) return declared;
     JustifyContent align = style_align_content_in_axis(style->align_content,
-                                                      style->flex_wrap_reverse);
+                                                      flex_row_align_reversed(style));
     FlexItemIterator scan;
     FlatItem item;
     flex_iterator_init(&scan, context, container, style, order_plan);
@@ -2705,11 +2709,16 @@ void align_flex_row_items(LayoutContext *context,
                 continue;
             }
             AlignItems alignment = flex_item_alignment(style, &item.style);
-            if (item.style.margin_top_auto
-                || item.style.margin_bottom_auto) {
-                int offset = item.style.margin_top_auto
-                    ? (item.style.margin_bottom_auto
-                       ? free_cross / 2 : free_cross)
+            /* reverse_flex_cross_items() reflects physical Y afterwards when
+               flex_wrap_reverse is set; swap physical top/bottom auto margins
+               here so margin-top:auto still lands at the physical bottom. */
+            bool top_auto = style->flex_wrap_reverse
+                ? item.style.margin_bottom_auto : item.style.margin_top_auto;
+            bool bottom_auto = style->flex_wrap_reverse
+                ? item.style.margin_top_auto : item.style.margin_bottom_auto;
+            if (top_auto || bottom_auto) {
+                int offset = top_auto
+                    ? (bottom_auto ? free_cross / 2 : free_cross)
                     : 0;
                 if (offset > 0) {
                     translate_flex_item(context, &item,

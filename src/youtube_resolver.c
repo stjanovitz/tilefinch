@@ -1669,9 +1669,8 @@ bool youtube_watch_url_video_id(
     return true;
 }
 
-bool youtube_watch_url_supported(const char *url)
+static bool watch_route_id(const char *url, char video_id[YOUTUBE_VIDEO_ID_CAPACITY])
 {
-    char video_id[YOUTUBE_VIDEO_ID_CAPACITY];
     if (!youtube_watch_url_video_id(url, video_id)) return false;
     TilefinchUrl parsed;
     if (!tilefinch_url_parse(url, &parsed) || !parsed.has_query) return true;
@@ -1683,6 +1682,20 @@ bool youtube_watch_url_supported(const char *url)
             && field.value_end > field.value) return false;
     }
     return true;
+}
+
+bool youtube_watch_url_supported(const char *url)
+{
+    char id[YOUTUBE_VIDEO_ID_CAPACITY];
+    return watch_route_id(url, id);
+}
+
+bool youtube_watch_url_matches_id(const char *url, const char *requested)
+{
+    char id[YOUTUBE_VIDEO_ID_CAPACITY];
+    if (requested == NULL || !watch_route_id(url, id)) return false;
+    size_t length = strcspn(requested, "&#");
+    return strlen(id) == length && memcmp(id, requested, length) == 0;
 }
 
 /* Units in h, m, s order and each at most once. Every number is at most six

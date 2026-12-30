@@ -262,6 +262,23 @@ static int test_worker_and_dynamic_code_policy(void)
         &csp, "https://page.test/", intersection,
         sizeof(intersection) - 1u, false));
     CHECK(!tilefinch_csp_allows_dynamic_code(&csp));
+    CHECK(!tilefinch_csp_allows_wasm_eval(&csp));
+
+    static const char wasm_only[] =
+        "content-security-policy: script-src 'self' 'wasm-unsafe-eval'\n";
+    CHECK(tilefinch_csp_parse_response_headers(
+        &csp, "https://page.test/", wasm_only,
+        sizeof(wasm_only) - 1u, false));
+    CHECK(!tilefinch_csp_allows_dynamic_code(&csp));
+    CHECK(tilefinch_csp_allows_wasm_eval(&csp));
+
+    static const char wasm_intersect[] =
+        "content-security-policy: script-src 'self' 'wasm-unsafe-eval'\n"
+        "content-security-policy: script-src 'self'\n";
+    CHECK(tilefinch_csp_parse_response_headers(
+        &csp, "https://page.test/", wasm_intersect,
+        sizeof(wasm_intersect) - 1u, false));
+    CHECK(!tilefinch_csp_allows_wasm_eval(&csp));
     return 0;
 }
 
@@ -435,7 +452,11 @@ static int test_nonce_and_strict_dynamic_requests(void)
     CHECK(tilefinch_csp_allows_request_granted(
         &csp, TILEFINCH_DESTINATION_SCRIPT, "https://x.test/a.js",
         inserted));
-    CHECK(tilefinch_csp_allows_worker(&csp, "https://x.test/worker.js"));
+    /* CSP3 §4.2.2: 'strict-dynamic' does not admit workers; worker-src falls
+       back to script-src's ordinary URL sources ('self' and https://cdn.test). */
+    CHECK(!tilefinch_csp_allows_worker(&csp, "https://x.test/worker.js"));
+    CHECK(tilefinch_csp_allows_worker(&csp, "https://page.test/worker.js"));
+    CHECK(tilefinch_csp_allows_worker(&csp, "https://cdn.test/worker.js"));
     /* eval is unchanged: no 'unsafe-eval'. */
     CHECK(!tilefinch_csp_allows_dynamic_code(&csp));
     /* 'strict-dynamic' disables 'unsafe-inline' for script attributes. */

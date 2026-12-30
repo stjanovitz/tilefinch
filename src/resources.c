@@ -2175,10 +2175,20 @@ static bool apply_stylesheet_data(ResourceContext *context,
         && stylesheet_parse_deferrable(context, depth, css_length)) {
         if (!use_cached && context->session != NULL && fetched != NULL
             && !fetched->response_limit_exceeded) {
+            const char *before_store = (const char *) css_data;
+            bool has_tail = source.rule_tail_begin != NULL
+                && before_store != NULL
+                && source.rule_tail_begin >= before_store
+                && source.rule_tail_begin <= before_store + css_length;
+            size_t tail_offset = has_tail
+                ? (size_t) (source.rule_tail_begin - before_store) : 0u;
             (void) cache_store_fetch(
                 context->session, resolved, fetched, &stable_provenance,
                 request_context, resource_grant);
             css_data = (const unsigned char *) fetched->data;
+            if (has_tail)
+                source.rule_tail_begin = css_data != NULL
+                    ? (const char *) css_data + tail_offset : NULL;
         }
         bool deferred = stylesheet_defer_parse(
             context, css_data, css_length, fetched, stable_body,

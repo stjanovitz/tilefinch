@@ -82,8 +82,8 @@ bool host_media_is_attached(const HostMediaPlayer *player,
 const void *host_media_surface_identity(
     const HostMediaPlayer *player, const NavigationSession *navigation);
 bool host_media_copy_current_frame_rgb565(
-    const HostMediaPlayer *player, uint16_t *pixels,
-    int width, int height, int stride);
+    const HostMediaPlayer *player, const NavigationSession *navigation,
+    uint16_t *pixels, int width, int height, int stride);
 bool host_media_get_stats(const HostMediaPlayer *player,
                           HostMediaStats *stats);
 void host_media_destroy(HostMediaPlayer *player);

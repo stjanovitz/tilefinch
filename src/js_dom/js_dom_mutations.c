@@ -9,6 +9,8 @@
 
 #include "js_dom/js_dom_private.h"
 #include "style_animations.h"
+#include "style_mutation.h"
+#include "form_constraints.h"
 
 /* Exported by Lexbor's dom/interfaces/element.c but not declared in its
    headers: records an element's qualified name with its case. */
@@ -52,10 +54,35 @@ static void bridge_note_children_styles(DomBridge *bridge,
     journal->stylesheet_rebuild_required = true;
 }
 
+/* Element.moveBefore is inserting within the page: the removing steps do
+   not run (dom.js). Read as an own data property, so that no page getter
+   can run in the middle of a move. */
+static bool bridge_move_preserved(DomBridge *bridge)
+{
+    JSContext *context = bridge->host->context;
+    JSAtom atom = JS_NewAtom(context, "__tilefinchCustomElementMovePreserved");
+    if (atom == JS_ATOM_NULL) return false;
+    JSValue global = JS_GetGlobalObject(context);
+    JSPropertyDescriptor slot;
+    bool preserved = false;
+    if (JS_GetOwnProperty(context, &slot, global, atom) > 0) {
+        preserved = JS_VALUE_GET_TAG(slot.value) == JS_TAG_INT
+            && JS_VALUE_GET_INT(slot.value) > 0;
+        JS_FreeValue(context, slot.value);
+        JS_FreeValue(context, slot.getter);
+        JS_FreeValue(context, slot.setter);
+    }
+    JS_FreeValue(context, global);
+    JS_FreeAtom(context, atom);
+    return preserved;
+}
+
 /* Leaving the document takes a dialog or popover out of the top layer (the
    HTML removing steps): a dialog stays open, no longer modal, and a popover
-   closes. A document that never showed one does not know the name. */
-static void bridge_leave_top_layer(DomBridge *bridge, lxb_dom_node_t *root)
+   closes. With `children` only what is below root leaves. A document that
+   never showed one does not know the name. */
+static void bridge_leave_top_layer(DomBridge *bridge, lxb_dom_node_t *root,
+                                   bool children, bool moving)
 {
     static const char *const markers[] = {
         "data-tilefinch-modal", "data-tilefinch-popover-open"
@@ -66,7 +93,10 @@ static void bridge_leave_top_layer(DomBridge *bridge, lxb_dom_node_t *root)
         if (lxb_dom_attr_data_by_local_name(
                 lxb_dom_interface_document(bridge->document->html)->attrs,
                 (const lxb_char_t *) markers[i], size) == NULL) continue;
-        DomDocumentOrderTraversal traversal = {.next = root, .boundary = root};
+        if (moving && bridge_move_preserved(bridge)) return;
+        DomDocumentOrderTraversal traversal = {
+            .next = children ? root->first_child : root, .boundary = root
+        };
         for (lxb_dom_node_t *at = dom_document_order_next(&traversal);
              at != NULL; at = dom_document_order_next(&traversal))
             if (at->type == LXB_DOM_NODE_TYPE_ELEMENT)
@@ -88,7 +118,7 @@ static void bridge_detach_and_discard_children(
         bridge_arm_wrapper_sweep(bridge);
     }
     bridge_note_children_styles(bridge, parent);
-    bridge_leave_top_layer(bridge, parent);
+    bridge_leave_top_layer(bridge, parent, true, false);
     while (parent->first_child != NULL) {
         lxb_dom_node_t *child = parent->first_child;
         unsigned child_type = (unsigned) child->type;
@@ -841,6 +871,8 @@ void js_dom_bridge_mutation_journal_append(
                 && (bridge->mutation_hints & BRIDGE_MUTATION_KEEPS_IMAGES);
             record->reuse_applied = false;
             record->focus_edge = false;
+            record->touches_controls |=
+                (bridge->mutation_hints & BRIDGE_MUTATION_TOUCHES_CONTROLS) != 0;
             record->effects |= effects;
             if (record->inside_insert != 0
                 && bridge_mutation_inside_insert(journal, node)
@@ -912,6 +944,8 @@ void js_dom_bridge_mutation_journal_append(
     *head = (uint16_t) journal->count;
     record->inside_insert = inside_insert;
     record->focus_edge = (bridge->mutation_hints & BRIDGE_MUTATION_FOCUS_EDGE) != 0;
+    record->touches_controls =
+        (bridge->mutation_hints & BRIDGE_MUTATION_TOUCHES_CONTROLS) != 0;
     record->kind = kind;
     record->node = node;
     record->effects = effects;
@@ -966,6 +1000,29 @@ static bool bridge_mutation_moves_form_controls(ScriptMutationKind kind,
                             || strncasecmp(attribute, "name", 4) == 0
                             || strncasecmp(attribute, "type", 4) == 0))
         || (length > 14 && strncasecmp(attribute, "data-tilefinch", 14) == 0);
+}
+
+/* Whether a tree or text change brings, takes or fills a form control, so
+   that a form-state selector can change its answer elsewhere. Asked while a
+   removed node is still in the page and once a moved one has arrived; the
+   writers that replace an element's children ask about the old ones
+   themselves, before those go. */
+static bool bridge_mutation_touches_controls(ScriptMutationKind kind,
+                                             const lxb_dom_node_t *node)
+{
+    if (kind == SCRIPT_MUTATION_ATTRIBUTE
+        || kind == SCRIPT_MUTATION_INLINE_STYLE
+        || kind == SCRIPT_MUTATION_CANVAS) return false;
+    if (node == NULL) return true;
+    /* Text is the value of a <textarea>, and may be an <option>'s. */
+    for (const lxb_dom_node_t *at = node; at != NULL; at = at->parent)
+        if (at->local_name == LXB_TAG_TEXTAREA
+            || at->local_name == LXB_TAG_OPTION) return true;
+    if (kind == SCRIPT_MUTATION_TEXT) return false;
+    /* New markup was just parsed node by node; a tree that only moves is
+       not worth an unbounded walk. */
+    bool markup = kind == SCRIPT_MUTATION_INNER_HTML;
+    return style_tree_holds_controls(node, markup, markup ? UINT_MAX : 512u);
 }
 
 static void bridge_mutated_summarized(
@@ -1043,6 +1100,8 @@ static void bridge_mutated_summarized(
        keeps its already-bound selection. */
     media_declared_video_cache_invalidate(bridge->document);
     document_note_connected_mutation(bridge->document);
+    if (bridge_mutation_touches_controls(kind, node))
+        bridge->mutation_hints |= BRIDGE_MUTATION_TOUCHES_CONTROLS;
     /* The publication journal may already be full. Invalidate the parser's
        separate scratch styles at the write, not by replaying that journal.
        Bound the extra work if the script stops reading geometry. */
@@ -1458,7 +1517,8 @@ void script_runtime_note_pointer_marker(ScriptRuntime *runtime,
         bridge->mutations->image_reveal_possible = true;
 }
 
-JSValue js_dom_assign_slot(JSContext *context, JSValueConst this_value,
+JS_RT_GUARDED_NATIVE(, js_dom_assign_slot)(JSContext *context,
+                           JSValueConst this_value,
                            int argc, JSValueConst *argv)
 {
     (void) this_value;
@@ -1466,6 +1526,7 @@ JSValue js_dom_assign_slot(JSContext *context, JSValueConst this_value,
     if (bridge == NULL || argc < 1
         || (unsigned) (argc - 1) > DOCUMENT_MANUAL_SLOT_LIST_LIMIT) return JS_FALSE;
     lxb_dom_node_t *slot = js_rt_bridge_node_arg(context, bridge, argv[0]);
+    if (JS_HasException(context)) return JS_EXCEPTION;
     if (slot == NULL) return JS_FALSE;
     lxb_dom_node_t **nodes = js_malloc(context,
                                        (size_t) argc * sizeof(*nodes));
@@ -1473,6 +1534,10 @@ JSValue js_dom_assign_slot(JSContext *context, JSValueConst this_value,
     size_t count = 0;
     for (int i = 1; i < argc; i++) {
         lxb_dom_node_t *node = js_rt_bridge_node_arg(context, bridge, argv[i]);
+        if (JS_HasException(context)) {
+            js_free(context, nodes);
+            return JS_EXCEPTION;
+        }
         if (node == NULL || (node->type != LXB_DOM_NODE_TYPE_ELEMENT
                              && node->type != LXB_DOM_NODE_TYPE_TEXT)) {
             js_free(context, nodes);
@@ -1615,6 +1680,7 @@ JSValue js_dom_clone(JSContext *context, JSValueConst this_value,
     DomBridge *bridge = JS_GetContextOpaque(context);
     lxb_dom_node_t *node = argc > 0
         ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
+    if (JS_HasException(context)) return JS_EXCEPTION;
     bool deep = argc > 1 && JS_ToBool(context, argv[1]) > 0;
     if (node != NULL) js_dom_bridge_reclaim_detached(bridge, node);
     if (deep && node != NULL) {
@@ -1691,6 +1757,7 @@ JSValue js_dom_attributes(JSContext *context,
     DomBridge *bridge = JS_GetContextOpaque(context);
     lxb_dom_node_t *node = argc > 0
         ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
+    if (JS_HasException(context)) return JS_EXCEPTION;
     /* The names alone, or {name, value} objects. */
     bool names_only = argc > 1 && JS_ToBool(context, argv[1]) > 0;
     JSValue array = JS_NewArray(context);
@@ -1711,7 +1778,8 @@ JSValue js_dom_attributes(JSContext *context,
         JS_FreeAtom(context, atom);
         if (JS_IsException(text)) goto failed;
         if (names_only) {
-            (void) js_rt_define_index(context, array, index++, text);
+            if (js_rt_define_index(context, array, index++, text) < 0)
+                goto failed;
             continue;
         }
         const lxb_char_t *value = lxb_dom_attr_value(attr, &value_length);
@@ -1720,10 +1788,15 @@ JSValue js_dom_attributes(JSContext *context,
             JS_FreeValue(context, text);
             goto failed;
         }
-        (void) js_rt_define_field(context, item, "name", text);
-        (void) js_rt_define_field(context, item, "value",
-            JS_NewStringLen(context, (const char *) value, value_length));
-        (void) js_rt_define_index(context, array, index++, item);
+        if (js_rt_define_field(context, item, "name", text) < 0
+            || js_rt_define_field(
+                   context, item, "value",
+                   JS_NewStringLen(context, (const char *) value, value_length)) < 0) {
+            JS_FreeValue(context, item);
+            goto failed;
+        }
+        if (js_rt_define_index(context, array, index++, item) < 0)
+            goto failed;
     }
     return array;
 failed:
@@ -1955,9 +2028,11 @@ JS_RT_GUARDED_NATIVE(, js_dom_set_custom_state)(JSContext *context,
     if (bridge == NULL || argc < 2) return JS_FALSE;
     lxb_dom_node_t *node = js_rt_bridge_node_arg(
         context, bridge, argv[0]);
+    if (JS_HasException(context)) return JS_EXCEPTION;
     int32_t state = 0;
-    if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT
-        || JS_ToInt32(context, &state, argv[1]) < 0) return JS_FALSE;
+    if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT)
+        return JS_FALSE;
+    if (JS_ToInt32(context, &state, argv[1]) < 0) return JS_EXCEPTION;
     lxb_dom_element_t *element = lxb_dom_interface_element(node);
     element->custom_state = state > 0
         ? LXB_DOM_ELEMENT_CUSTOM_STATE_CUSTOM
@@ -1978,6 +2053,7 @@ JSValue js_dom_get_custom_state(JSContext *context,
     if (bridge == NULL || argc < 1) return JS_NewInt32(context, 0);
     lxb_dom_node_t *node = js_rt_bridge_node_arg(
         context, bridge, argv[0]);
+    if (JS_HasException(context)) return JS_EXCEPTION;
     if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT) {
         return JS_NewInt32(context, 0);
     }
@@ -1992,6 +2068,7 @@ JS_RT_GUARDED_NATIVE(, js_dom_set_text)(JSContext *context, JSValueConst this_va
     DomBridge *bridge = JS_GetContextOpaque(context);
     lxb_dom_node_t *node = argc > 0
                            ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
+    if (JS_HasException(context)) return JS_EXCEPTION;
     if (node == NULL || argc < 2) return JS_FALSE;
     size_t length = 0;
     const char *text = JS_ToCStringLen(context, &length, argv[1]);
@@ -1999,6 +2076,7 @@ JS_RT_GUARDED_NATIVE(, js_dom_set_text)(JSContext *context, JSValueConst this_va
     lxb_status_t status = LXB_STATUS_OK;
     bool style_invariant = false;
     bool text_stats_handled = false;
+    bool held_controls = false;
     /* The TEXT note below covers every write here. Brackets stay around
        Lexbor calls only: discarding a subtree can run JavaScript cleanup,
        whose native side effects must still count. */
@@ -2049,6 +2127,7 @@ JS_RT_GUARDED_NATIVE(, js_dom_set_text)(JSContext *context, JSValueConst this_va
         if (length != 0 && replacement == NULL) {
             status = LXB_STATUS_ERROR_MEMORY_ALLOCATION;
         } else {
+            held_controls = style_tree_holds_controls(node, true, UINT_MAX);
             /* As bridge_detach_and_discard_children: the sweep hands the
                event state of a retained removed subtree to its wrappers. */
             if (node->first_child != NULL) {
@@ -2056,6 +2135,7 @@ JS_RT_GUARDED_NATIVE(, js_dom_set_text)(JSContext *context, JSValueConst this_va
                 bridge_arm_wrapper_sweep(bridge);
             }
             bridge_note_children_styles(bridge, node);
+            bridge_leave_top_layer(bridge, node, true, false);
             while (node->first_child != NULL) {
                 lxb_dom_node_t *removed = node->first_child;
                 document_style_quiet_begin();
@@ -2079,7 +2159,8 @@ JS_RT_GUARDED_NATIVE(, js_dom_set_text)(JSContext *context, JSValueConst this_va
     if (status == LXB_STATUS_OK) {
         bridge->mutation_hints =
             (style_invariant ? BRIDGE_MUTATION_TEXT_STYLE_INVARIANT : 0u)
-            | (text_stats_handled ? BRIDGE_MUTATION_TEXT_STATS_HANDLED : 0u);
+            | (text_stats_handled ? BRIDGE_MUTATION_TEXT_STATS_HANDLED : 0u)
+            | (held_controls ? BRIDGE_MUTATION_TOUCHES_CONTROLS : 0u);
         bridge_mutated(bridge, SCRIPT_MUTATION_TEXT, node, NULL, 0);
         lxb_dom_node_t *preparation_root = node;
         for (lxb_dom_node_t *at = node->parent; at != NULL; at = at->parent) {
@@ -2239,6 +2320,7 @@ JSValue js_dom_get_inner_html(JSContext *context,
     DomBridge *bridge = JS_GetContextOpaque(context);
     lxb_dom_node_t *node = argc > 0
                            ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
+    if (JS_HasException(context)) return JS_EXCEPTION;
     if (node == NULL || (node->type != LXB_DOM_NODE_TYPE_ELEMENT
         && node->type != LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT)) {
         return JS_NULL;
@@ -2382,6 +2464,7 @@ static bool bridge_replace_inner_html(
                                     length * DOM_INNER_HTML_LARGE_ROOM
                                         + nodes * DOM_INNER_HTML_NODE_ROOM));
     bool changed = false;
+    bool held_controls = false;
     /* The :has() entries the old children leave (probed before they go)
        and the new ones reach (after they arrive). */
     uint64_t has_entries = UINT64_MAX;
@@ -2394,6 +2477,7 @@ static bool bridge_replace_inner_html(
     if (has_serial != 0 && bridge_journal_reaches_subtree(bridge, node, false))
         has_serial = 0;
     if (valid) {
+        held_controls = style_tree_holds_controls(node, true, UINT_MAX);
         bridge_detach_and_discard_children(bridge, node);
         changed = true;
         document_style_quiet_begin();
@@ -2424,6 +2508,8 @@ static bool bridge_replace_inner_html(
             relational = true;
             has_entries = UINT64_MAX;
         }
+        if (held_controls)
+            bridge->mutation_hints |= BRIDGE_MUTATION_TOUCHES_CONTROLS;
         bridge_mutated_summarized(
             bridge, SCRIPT_MUTATION_INNER_HTML, node, NULL, 0, relational,
             NULL, 0, has_entries, has_serial);
@@ -2464,6 +2550,7 @@ JS_RT_GUARDED_NATIVE(, js_dom_set_inner_html)(JSContext *context,
     DomBridge *bridge = JS_GetContextOpaque(context);
     lxb_dom_node_t *node = argc > 0
                            ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
+    if (JS_HasException(context)) return JS_EXCEPTION;
     if (node == NULL || (node->type != LXB_DOM_NODE_TYPE_ELEMENT
         && node->type != LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT) || argc < 2) {
         return JS_FALSE;
@@ -2516,10 +2603,13 @@ JS_RT_GUARDED_NATIVE(, js_dom_image_property)(JSContext *context,
     DomBridge *bridge = JS_GetContextOpaque(context);
     lxb_dom_node_t *node = bridge != NULL && argc > 0
         ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
+    if (JS_HasException(context)) return JS_EXCEPTION;
     int32_t property = -1;
-    if (node == NULL || argc < 2
-        || JS_ToInt32(context, &property, argv[1]) < 0
-        || !bridge_mutation_node_name_is(node, "img")) {
+    if (node == NULL || argc < 2) {
+        return JS_NewInt32(context, 0);
+    }
+    if (JS_ToInt32(context, &property, argv[1]) < 0) return JS_EXCEPTION;
+    if (!bridge_mutation_node_name_is(node, "img")) {
         return property == 0 ? JS_NewString(context, "")
                              : JS_NewInt32(context, 0);
     }
@@ -2602,15 +2692,16 @@ JS_RT_GUARDED_NATIVE(, js_dom_set_attribute)(JSContext *context,
     DomBridge *bridge = JS_GetContextOpaque(context);
     lxb_dom_node_t *node = argc > 0
                            ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
+    if (JS_HasException(context)) return JS_EXCEPTION;
     if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT || argc < 3) {
         return JS_FALSE;
     }
     size_t name_length = 0, value_length = 0;
     const char *name = JS_ToCStringLen(context, &name_length, argv[1]);
+    if (name == NULL) return JS_EXCEPTION;
     const char *value = JS_ToCStringLen(context, &value_length, argv[2]);
-    if (name == NULL || value == NULL) {
-        if (name != NULL) JS_FreeCString(context, name);
-        if (value != NULL) JS_FreeCString(context, value);
+    if (value == NULL) {
+        JS_FreeCString(context, name);
         return JS_EXCEPTION;
     }
     /* The focus marker is always empty: "p" only says how focus came. */
@@ -2661,8 +2752,8 @@ JS_RT_GUARDED_NATIVE(, js_dom_set_attribute)(JSContext *context,
             || (name_length > 5 && strncasecmp(name, "data-", 5) == 0)
             || (name_length > 5 && strncasecmp(name, "aria-", 5) == 0));
     bool relational_selector_sensitive =
-        !unchanged_selector_identity && stylesheet_attribute_change_may_affect_has(
-            bridge == NULL ? NULL : bridge->stylesheet,
+        !unchanged_selector_identity && stylesheet_element_attribute_change_may_affect_has(
+            bridge == NULL ? NULL : bridge->stylesheet, node,
             name, name_length,
             old_present ? (old_value == NULL ? "" : (const char *) old_value)
                         : NULL,
@@ -2766,6 +2857,10 @@ JSValue js_dom_set_control_value(JSContext *context,
     const char *value = JS_ToCStringLen(context, &length, argv[1]);
     if (value == NULL) return JS_EXCEPTION;
     lxb_dom_node_t *node = js_rt_bridge_node_arg(context, bridge, argv[0]);
+    if (JS_HasException(context)) {
+        JS_FreeCString(context, value);
+        return JS_EXCEPTION;
+    }
     if (bridge->document == NULL || node == NULL
         || node->type != LXB_DOM_NODE_TYPE_ELEMENT) {
         JS_FreeCString(context, value);
@@ -2783,9 +2878,10 @@ JSValue js_dom_set_control_value(JSContext *context,
         /* (handle, "", flag, on): what script knows of its validity. The
            page changes only where a rule asks. */
         JS_FreeCString(context, value);
-        bool touched = JS_ToBool(context, argv[2]) != 0;
+        bool files = JS_IsNull(argv[2]);
+        bool touched = !files && JS_ToBool(context, argv[2]) != 0;
         if (document_control_validity_set(
-                bridge->document, node, touched ? DOCUMENT_CONTROL_TOUCHED
+                bridge->document, node, files ? DOCUMENT_CONTROL_HAS_FILES : touched ? DOCUMENT_CONTROL_TOUCHED
                     : DOCUMENT_CONTROL_INVALID, JS_ToBool(context, argv[3]) != 0)
             && bridge->stylesheet != NULL
             && stylesheet_selectors_contain(bridge->stylesheet,
@@ -2817,6 +2913,21 @@ JSValue js_dom_set_control_value(JSContext *context,
     } else document_control_value_refuse(bridge->document, node);
     JS_FreeCString(context, value);
     return JS_NewBool(context, set);
+}
+
+JS_RT_GUARDED_NATIVE(, js_dom_constraints)(JSContext *context,
+    JSValueConst this_value, int argc, JSValueConst *argv)
+{
+    (void)this_value;
+    DomBridge *bridge = JS_GetContextOpaque(context);
+    if (!argc) return JS_NewBool(context, bridge && bridge->document &&
+                                bridge->document->authored_constraints_present);
+    lxb_dom_node_t *node = bridge
+        ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
+    if (JS_HasException(context)) return JS_EXCEPTION;
+    if (!node) return JS_NULL;
+    return JS_NewInt32(context, (int)form_constraints(NULL, node,
+        argc > 1 && JS_ToBool(context, argv[1]) > 0));
 }
 
 JS_RT_GUARDED_NATIVE(, js_dom_control_checked)(JSContext *context,
@@ -2875,6 +2986,7 @@ JSValue js_dom_form_direction(JSContext *context, JSValueConst this_value,
     DomBridge *bridge = JS_GetContextOpaque(context);
     lxb_dom_node_t *root = argc != 0
         ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
+    if (JS_HasException(context)) return JS_EXCEPTION;
     lxb_dom_node_t *node = root == NULL ? NULL : root->first_child;
     for (size_t visited = 0; node != NULL && visited < 512u && remaining; visited++) {
         bool descend = true;
@@ -2912,6 +3024,7 @@ JSValue js_dom_select_choice(JSContext *context, JSValueConst this_value,
     (void) this_value;
     DomBridge *bridge = JS_GetContextOpaque(context);
     lxb_dom_node_t *node = argc ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
+    if (JS_HasException(context)) return JS_EXCEPTION;
     if (!node) return JS_NULL;
     lxb_dom_node_t *option = argc > 1 && JS_ToBool(context, argv[1])
         ? document_default_option(node) : document_selected_option(node);
@@ -2926,6 +3039,7 @@ JSValue js_dom_parser_form_owner(JSContext *context,
     DomBridge *bridge = JS_GetContextOpaque(context);
     lxb_dom_node_t *node = argc > 0
         ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
+    if (JS_HasException(context)) return JS_EXCEPTION;
     lxb_dom_node_t *owner =
         document_control_parser_form_owner(node);
     if (bridge == NULL || owner == NULL) return JS_NULL;
@@ -2972,6 +3086,7 @@ JS_RT_GUARDED_NATIVE(, js_dom_remove_attribute)(JSContext *context,
     DomBridge *bridge = JS_GetContextOpaque(context);
     lxb_dom_node_t *node = argc > 0
         ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
+    if (JS_HasException(context)) return JS_EXCEPTION;
     if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT
         || argc < 2) return JS_FALSE;
     size_t name_length = 0;
@@ -2996,8 +3111,8 @@ JS_RT_GUARDED_NATIVE(, js_dom_remove_attribute)(JSContext *context,
         }
     }
     bool relational_selector_sensitive =
-        stylesheet_attribute_change_may_affect_has(
-            bridge == NULL ? NULL : bridge->stylesheet,
+        stylesheet_element_attribute_change_may_affect_has(
+            bridge == NULL ? NULL : bridge->stylesheet, node,
             name, name_length,
             existed ? (old_value == NULL ? "" : (const char *) old_value)
                     : NULL,
@@ -3271,6 +3386,7 @@ JS_RT_GUARDED_NATIVE(, js_style_get)(JSContext *context, JSValueConst this_value
     DomBridge *bridge = JS_GetContextOpaque(context);
     lxb_dom_node_t *node = argc > 0
         ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
+    if (JS_HasException(context)) return JS_EXCEPTION;
     if (node == NULL) return JS_NewString(context, "");
     size_t wanted_length = 0;
     const char *wanted = argc == 1 ? NULL
@@ -3420,7 +3536,9 @@ JSValue js_rt_motion_advance(JSContext *context, JSValueConst this_value,
     (void) this_value;
     DomBridge *bridge = JS_GetContextOpaque(context);
     double now = 0.0;
-    if (argc < 3 || JS_ToFloat64(context, &now, argv[0]) < 0)
+    if (argc < 3)
+        return JS_ThrowTypeError(context, "motion advance requires time and flags");
+    if (JS_ToFloat64(context, &now, argv[0]) < 0)
         return JS_EXCEPTION;
     MotionEvents events = {
         .bridge = bridge, .context = context,
@@ -3447,6 +3565,10 @@ JSValue js_rt_motion_advance(JSContext *context, JSValueConst this_value,
             bridge->stylesheet, &service);
         /* No page code has run since the generation was read. */
         if (!events.display) js_rt_bridge_keep_shown_generation(bridge);
+        if (JS_HasException(context)) {
+            JS_FreeValue(context, events.list);
+            return JS_EXCEPTION;
+        }
     }
     if (js_rt_define_index(context, events.list, 0,
                            JS_NewFloat64(context, wait)) < 0) {
@@ -3488,14 +3610,20 @@ JS_RT_GUARDED_NATIVE(, js_style_set)(JSContext *context, JSValueConst this_value
     DomBridge *bridge = JS_GetContextOpaque(context);
     lxb_dom_node_t *node = argc > 0
         ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
-    if (node == NULL || argc < 3) return JS_FALSE;
+    if (JS_HasException(context)) return JS_EXCEPTION;
+    if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT || argc < 3)
+        return JS_FALSE;
     size_t wanted_length = 0, value_length = 0;
     const char *wanted = JS_ToCStringLen(context, &wanted_length, argv[1]);
+    if (wanted == NULL) return JS_EXCEPTION;
     const char *value = JS_ToCStringLen(context, &value_length, argv[2]);
-    if (wanted == NULL || value == NULL
-        || wanted_length > 96 || value_length >= INLINE_STYLE_WRITE_LIMIT) {
-        if (wanted != NULL) JS_FreeCString(context, wanted);
-        if (value != NULL) JS_FreeCString(context, value);
+    if (value == NULL) {
+        JS_FreeCString(context, wanted);
+        return JS_EXCEPTION;
+    }
+    if (wanted_length > 96 || value_length >= INLINE_STYLE_WRITE_LIMIT) {
+        JS_FreeCString(context, wanted);
+        JS_FreeCString(context, value);
         return JS_FALSE;
     }
     size_t old_length = 0;
@@ -3703,7 +3831,7 @@ static void bridge_note_removal(DomBridge *bridge, lxb_dom_node_t *node)
     /* The removed tree's rooted event state may move to its wrappers. */
     js_dom_bridge_event_state_splitting(bridge, node->parent);
     bridge_arm_wrapper_sweep(bridge);
-    bridge_leave_top_layer(bridge, node);
+    bridge_leave_top_layer(bridge, node, false, false);
     BridgeMutationResourceFlags removed_resources =
         bridge_mutation_resource_subtree(bridge->document, node);
     ScriptMutationKind removal_kind =
@@ -3779,7 +3907,7 @@ static BridgeDeparture bridge_note_departure(DomBridge *bridge,
         departure.departed = true;
         return departure;
     }
-    bridge_leave_top_layer(bridge, node);
+    bridge_leave_top_layer(bridge, node, false, true);
     departure.probed = true;
     departure.relational = stylesheet_tree_change_has_entries(
         bridge->stylesheet, node, node->parent, &departure.has_entries,
@@ -3813,7 +3941,16 @@ static void bridge_child_inserted(
     }
     size_t before = bridge->mutations == NULL ? 0 : bridge->mutations->count;
     /* A move also changed the parent it left, which the classification
-       of the new position does not see. */
+       of the new position does not see: a <textarea>'s text was its value. */
+    if (!was_detached && old_parent != NULL
+        && old_parent->local_name == LXB_TAG_TEXTAREA)
+        bridge->mutation_hints |= BRIDGE_MUTATION_TOUCHES_CONTROLS;
+    /* The select it left chooses again. */
+    if (!was_detached && style_choice_root(old_parent) != NULL)
+        js_rt_bridge_computed_style_note_mutation(
+            bridge, SCRIPT_MUTATION_INNER_HTML,
+            script_mutation_effects(SCRIPT_MUTATION_INNER_HTML, NULL, 0),
+            old_parent, NULL, 0, false, NULL, 0);
     if (was_detached) {
         bridge_mutated(bridge, kind, node, NULL, 0);
     } else if (departure.probed && node->parent != NULL) {
@@ -3859,8 +3996,10 @@ JS_RT_GUARDED_NATIVE(, js_dom_append)(JSContext *context, JSValueConst this_valu
     DomBridge *bridge = JS_GetContextOpaque(context);
     lxb_dom_node_t *parent = argc > 0
         ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
+    if (JS_HasException(context)) return JS_EXCEPTION;
     lxb_dom_node_t *child = argc > 1
         ? js_rt_bridge_node_arg(context, bridge, argv[1]) : NULL;
+    if (JS_HasException(context)) return JS_EXCEPTION;
     if (parent == NULL || child == NULL || parent == child) return JS_FALSE;
     ScriptMutationKind kind = bridge_child_mutation_kind(bridge, parent, child);
     bool was_detached = !bridge_node_is_connected(child);
@@ -3885,12 +4024,15 @@ JS_RT_GUARDED_NATIVE(, js_dom_prepare_dynamic_subtree)(JSContext *context,
     DomBridge *bridge = JS_GetContextOpaque(context);
     lxb_dom_node_t *parent = argc > 0
         ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
+    if (JS_HasException(context)) return JS_EXCEPTION;
     if (parent == NULL) return JS_FALSE;
     /* (parent, first[, last]): the siblings an insertion just added. */
     lxb_dom_node_t *first = argc > 1
         ? js_rt_bridge_node_arg(context, bridge, argv[1]) : NULL;
+    if (JS_HasException(context)) return JS_EXCEPTION;
     lxb_dom_node_t *last = argc > 2
         ? js_rt_bridge_node_arg(context, bridge, argv[2]) : first;
+    if (JS_HasException(context)) return JS_EXCEPTION;
     return JS_NewBool(
         context,
         js_rt_dynamic_prepare_insertion(context, parent, first, last) >= 0);
@@ -3904,10 +4046,13 @@ JS_RT_GUARDED_NATIVE(, js_dom_insert_before)(JSContext *context,
     DomBridge *bridge = JS_GetContextOpaque(context);
     lxb_dom_node_t *parent = argc > 0
         ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
+    if (JS_HasException(context)) return JS_EXCEPTION;
     lxb_dom_node_t *node = argc > 1
         ? js_rt_bridge_node_arg(context, bridge, argv[1]) : NULL;
+    if (JS_HasException(context)) return JS_EXCEPTION;
     lxb_dom_node_t *child = argc > 2
         ? js_rt_bridge_node_arg(context, bridge, argv[2]) : NULL;
+    if (JS_HasException(context)) return JS_EXCEPTION;
     if (parent == NULL || node == NULL || child == NULL
         || node == parent) return JS_FALSE;
     /* The DOM pre-insert algorithm validates ancestry and reference-child
@@ -3938,6 +4083,7 @@ JSValue js_dom_remove(JSContext *context, JSValueConst this_value,
     DomBridge *bridge = JS_GetContextOpaque(context);
     lxb_dom_node_t *node = argc > 0
                            ? js_rt_bridge_node_arg(context, bridge, argv[0]) : NULL;
+    if (JS_HasException(context)) return JS_EXCEPTION;
     if (node == NULL || node->parent == NULL) return JS_FALSE;
     bridge_note_removal(bridge, node);
     document_style_quiet_begin();

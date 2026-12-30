@@ -4,20 +4,17 @@
    reader's events are trusted, dispatched through EventTarget's own
    dispatch, and its tasks are cancelled with the cancel that reaches every
    timer. Worker teardown aborts a reader through the hook this publishes. */
-(() => {
+((caps) => {
   /* Loaded after the page may have replaced these globals: build errors
      and platform objects with the constructors hardening.js captured. */
   const { defineProperty, getOwnPropertyDescriptor, apply, EventTarget,
     DOMException, Blob, claimHooks } =
     globalThis.__tilefinchEventInterfaces;
   const publish = claimHooks?.(),
-    domShared = globalThis.__tilefinchDomShared,
-    trustedEvent = globalThis.__tilefinchTrustedEvent,
+    { domShared, trustedEvent } = caps,
     createEvent = globalThis.__tilefinchCreateEvent,
     tilefinchBlobBytes = globalThis.__tilefinchBlobBytes,
     tilefinchBlobText = globalThis.__tilefinchBlobText;
-  delete globalThis.__tilefinchDomShared;
-  delete globalThis.__tilefinchTrustedEvent;
   const fileReaderDispatch = domShared.dispatchSimpleEvent,
     tilefinchBlobSize = getOwnPropertyDescriptor(Blob.prototype, "size").get,
     fromCharCode = String.fromCharCode;
@@ -179,4 +176,4 @@
     state.error = new DOMException("Worker is terminated", "AbortError");
     return true;
   });
-})();
+});

@@ -6,17 +6,20 @@ tests/fixtures/page-script-behaviour.js holds the checks and their expected
 values, which Chromium gives. They run over HTTP: modules, script elements and
 content security policy need a page load. A second page's policy forbids
 `data:`, which every kind of `data:` load must then respect. A third checks
-that the first layout shows what a stylesheet's load handler changed.
+that the first layout shows what a stylesheet's load handler changed. A fourth
+reveals icons while its script keeps replacing other markup: all of them load.
 """
 from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import json
+import struct
 import subprocess
 import sys
 import threading
 import time
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECKS = ROOT / "tests" / "fixtures" / "page-script-behaviour.js"
@@ -38,6 +41,67 @@ PAGE = b"""<!doctype html><meta charset=utf-8><style>body{margin:0}</style>
     body: JSON.stringify([CHECKS.length, failures])});
 })();
 </script>"""
+
+ICONS = b"""<!doctype html><meta charset=utf-8><style>
+.menu{display:none}.open .menu{display:block}i{display:block;width:24px;
+height:24px}.a{background:url(/icon-a.png)}.b{background:url(/icon-b.png)}
+.c{background:url(/icon-c.png)}</style>
+<body>Icons<div class=menu><i class=a></i><i class=b></i>
+<i class=c></i></div><script>
+let frames = 0;
+const aside = document.createElement("div");
+setInterval(() => { aside.innerHTML = "<b>m</b>" + ++frames; }, 16);
+setTimeout(() => { document.body.className = "open"; }, 300);
+(async () => {
+  let asked = "";
+  for (let i = 0; i < 40 && asked !== "a,b,c"; i++) {
+    await new Promise((done) => setTimeout(done, 200));
+    asked = await (await fetch("/icons-asked")).text();
+  }
+  await fetch("/result", {method: "POST", body: JSON.stringify([1,
+    asked === "a,b,c" ? [] : ["icons loaded: " + asked]])});
+})();
+</script>"""
+
+# An SVG that paints a background is found by every look until its picture is
+# there: a sprite that fails is asked for once, and again when the page names
+# another.
+SPRITES = b"""<!doctype html><meta charset=utf-8><style>
+svg{width:24px;height:24px;background:url(/icon-a.png)}
+p{display:none}p.on{display:block}</style>
+<body>Icons<img src=/icon-a.png><div id=box></div><p>more</p><script>
+setTimeout(() => {
+  document.getElementById("box").innerHTML = ["/sprite.svg#gone",
+    "/missing.svg#a"].map((name) =>
+      `<svg viewBox="0 0 24 24"><use href="${name}"></use></svg>`).join("");
+}, 300);
+setInterval(() => document.querySelector("p").classList.toggle("on"), 100);
+const sleep = (time) => new Promise((done) => setTimeout(done, time)),
+  asked = async () => (await fetch("/sprites-asked")).text();
+(async () => {
+  let first = "", then = "";
+  for (let i = 0; i < 30 && first !== "/missing.svg,/sprite.svg"; i++) {
+    await sleep(100);
+    first = await asked();
+  }
+  await sleep(2500);
+  first = await asked();
+  document.querySelector("use").setAttribute("href", "/other.svg#a");
+  for (let i = 0; i < 40 && !then.includes("/other.svg"); i++) {
+    await sleep(100);
+    then = await asked();
+  }
+  const failures = [];
+  if (first !== "/missing.svg,/sprite.svg")
+    failures.push("failed sprites asked for: " + first);
+  if (!then.includes("/other.svg"))
+    failures.push("a new sprite was not asked for: " + then);
+  await fetch("/result", {method: "POST",
+    body: JSON.stringify([2, failures])});
+})();
+</script>"""
+SPRITE = b"""<svg xmlns="http://www.w3.org/2000/svg"><symbol id="a"
+viewBox="0 0 24 24"><path d="M2 2h20v20H2z"/></symbol></svg>"""
 
 REFUSED = b"""<!doctype html><meta charset=utf-8><body><script>
 globalThis.ran = 0;
@@ -95,16 +159,19 @@ document.head.append(link);
 POLICY = "default-src 'self'; script-src 'self' 'unsafe-inline'"
 
 
-def run_page(lab: Path, output: Path, page: bytes, policy: str | None) -> int:
+def run_page(lab: Path, output: Path, page: bytes, policy: str | None,
+             steps: str = "pump 250\n" * 200) -> int:
     results: list[bytes] = []
     arrived = threading.Event()
+    icons: set[str] = set()
+    sprites: list[str] = []
 
     class Server(BaseHTTPRequestHandler):
         def log_message(self, *_arguments) -> None:
             pass
 
-        def reply(self, body: bytes, kind: str) -> None:
-            self.send_response(200)
+        def reply(self, body: bytes, kind: str, status: int = 200) -> None:
+            self.send_response(status)
             self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(body)))
             if policy:
@@ -122,6 +189,18 @@ def run_page(lab: Path, output: Path, page: bytes, policy: str | None) -> int:
                 self.reply(b"", "text/javascript")
             elif self.path == "/late.css":
                 self.reply(b"p{color:#222}", "text/css")
+            elif self.path.startswith("/icon-"):
+                icons.add(self.path[len("/icon-")])
+                self.reply(png(24, 24), "image/png")
+            elif self.path.endswith(".svg"):
+                sprites.append(self.path)
+                found = self.path != "/missing.svg"
+                self.reply(SPRITE if found else b"", "image/svg+xml",
+                           200 if found else 404)
+            elif self.path == "/sprites-asked":
+                self.reply(",".join(sorted(sprites)).encode(), "text/plain")
+            elif self.path == "/icons-asked":
+                self.reply(",".join(sorted(icons)).encode(), "text/plain")
             else:
                 self.reply(b"", "text/plain")
 
@@ -135,7 +214,7 @@ def run_page(lab: Path, output: Path, page: bytes, policy: str | None) -> int:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     output.mkdir(parents=True, exist_ok=True)
     commands = output / "commands.txt"
-    commands.write_text("pump 250\n" * 200 + "quit\n")
+    commands.write_text(steps + "quit\n")
     log = output / "lab.log"
     with log.open("w") as stream:
         process = subprocess.Popen(
@@ -160,6 +239,18 @@ def run_page(lab: Path, output: Path, page: bytes, policy: str | None) -> int:
     return count
 
 
+def png(width: int, height: int) -> bytes:
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data)))
+    row = b"\0" + b"\x80\x40\x20" * width
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height,
+                                         8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(row * height))
+            + chunk(b"IEND", b""))
+
+
 def main() -> None:
     if len(sys.argv) != 3:
         raise SystemExit(f"usage: {sys.argv[0]} LAB OUTPUT_DIRECTORY")
@@ -167,6 +258,10 @@ def main() -> None:
     count = run_page(lab, output / "checks", PAGE, None)
     count += run_page(lab, output / "policy", REFUSED, POLICY)
     count += run_page(lab, output / "handler", HANDLER, None)
+    count += run_page(lab, output / "icons", ICONS, None,
+                      "tick 1 16\nidle 1\n" * 1500)
+    count += run_page(lab, output / "sprites", SPRITES, None,
+                      "tick 1 16\nidle 1\n" * 1500)
     print(f"{count} page script checks passed")
 
 

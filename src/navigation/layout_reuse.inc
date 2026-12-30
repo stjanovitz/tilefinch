@@ -18,6 +18,10 @@ static void navigation_reuse_invalidate_scope(
             session->page.layout_reuse, record->scope, record->node,
             record->relational);
     }
+    lxb_dom_node_t *choice = style_choice_root(record->scope);
+    if (choice != NULL)
+        layout_reuse_cache_invalidate_node_scoped(
+            session->page.layout_reuse, choice, false);
 }
 
 /* A transient record (navigation_mutation_is_transient) a geometry build
@@ -214,9 +218,12 @@ void navigation_prepare_layout_reuse(
                 /* Applied while connected, its content since detached by
                    a write recorded elsewhere: still owes the settle. */
                 if (record->reuse_seen
-                    && navigation_mutation_is_transient(mutations, i))
+                    && navigation_mutation_is_transient(mutations, i)) {
+                    /* What the build saw a control do to the others. */
+                    controls_changed |= controls && record->touches_controls;
                     navigation_reuse_settle_transient(session, record, retire,
                                                       shadow_roots);
+                }
                 continue;
             }
             record->reuse_applied = true;
@@ -227,6 +234,8 @@ void navigation_prepare_layout_reuse(
                evicts it from the cache if it is freed. Unless a geometry
                build in the turn saw it. */
             if (navigation_mutation_is_transient(mutations, i)) {
+                controls_changed |= controls && record->reuse_seen
+                    && record->touches_controls;
                 navigation_reuse_settle_transient(session, record, retire,
                                                   shadow_roots);
                 continue;
@@ -256,12 +265,14 @@ void navigation_prepare_layout_reuse(
                 lxb_dom_node_t *root = style_direction_root(record->scope);
                 if (root != NULL)
                     layout_reuse_cache_invalidate_node_scoped(cache, root, false);
+                lxb_dom_node_t *choice = style_choice_root(record->scope);
+                if (choice != NULL)
+                    layout_reuse_cache_invalidate_node_scoped(cache, choice, false);
             }
             /* Retirement clears the pointer, not the effect of removing a
                control on its former form or radio group. */
             if (record->node == NULL) {
-                if (controls && (record->effects & (SCRIPT_MUTATION_EFFECT_TEXT
-                    | SCRIPT_MUTATION_EFFECT_CHILD_LIST | SCRIPT_MUTATION_EFFECT_MARKUP)))
+                if (controls && record->touches_controls)
                     controls_changed = true;
                 continue;
             }
@@ -276,7 +287,8 @@ void navigation_prepare_layout_reuse(
             if ((record->effects & SCRIPT_MUTATION_EFFECT_AUTHOR_DATA)
                 || (controls && !controls_changed)) {
                 StyleMutationReach reach = style_mutation_reach(
-                    &session->page.stylesheet, controls, record->effects,
+                    &session->page.stylesheet, controls,
+                    record->touches_controls, record->effects,
                     record->node, record->attribute, strlen(record->attribute));
                 if (reach == STYLE_REACH_MEASUREMENTS) {
                     layout_reuse_cache_invalidate_measurements(cache, record->node);
@@ -297,6 +309,12 @@ void navigation_prepare_layout_reuse(
             if (record->kind == SCRIPT_MUTATION_CHILD_LIST
                 || record->kind == SCRIPT_MUTATION_INNER_HTML
                 || record->kind == SCRIPT_MUTATION_UNKNOWN) {
+                lxb_dom_node_t *choice = style_choice_root(
+                    record->kind == SCRIPT_MUTATION_CHILD_LIST
+                        ? record->node->parent : record->node);
+                if (choice != NULL)
+                    layout_reuse_cache_invalidate_node_scoped(
+                        cache, choice, false);
                 /* A child-list record carries the bridge's classification
                    of the insertion or removal, an innerHTML record that of
                    the children it replaced and added (with the :has()
@@ -335,6 +353,20 @@ void navigation_prepare_layout_reuse(
                         session->page.layout_reuse, record->node, true);
                 }
                 continue;
+            }
+            if (record->kind == SCRIPT_MUTATION_TEXT
+                && record->node->type == LXB_DOM_NODE_TYPE_ELEMENT) {
+                lxb_dom_node_t *choice = style_choice_root(record->node);
+                if (choice != NULL)
+                    layout_reuse_cache_invalidate_node_scoped(
+                        cache, choice, false);
+            } else if (record->kind == SCRIPT_MUTATION_ATTRIBUTE) {
+                lxb_dom_node_t *choice = style_choice_attribute_root(
+                    record->node, record->attribute,
+                    strlen(record->attribute));
+                if (choice != NULL)
+                    layout_reuse_cache_invalidate_node_scoped(
+                        cache, choice, false);
             }
             if ((record->effects & SCRIPT_MUTATION_EFFECT_FOCUS_MARKER)
                     != 0) {
@@ -470,11 +502,12 @@ void navigation_settle_transient_reuse(
         return;
     bool retire = layout_reuse_cache_node_retirement(session->page.layout_reuse);
     bool shadow_roots = script_runtime_has_shadow_roots(session->page.runtime);
-    bool settled = false;
+    bool settled = false, controls_changed = false;
     for (size_t i = 0; i < mutations->count; i++) {
         ScriptMutationRecord *record = &mutations->records[i];
         if (!record->reuse_seen
             || !navigation_mutation_is_transient(mutations, i)) continue;
+        controls_changed |= record->touches_controls;
         navigation_reuse_settle_transient(session, record, retire,
                                           shadow_roots);
         settled = true;
@@ -483,6 +516,10 @@ void navigation_settle_transient_reuse(
     layout_reuse_cache_set_structure_filter(session->page.layout_reuse,
                                             UINT64_MAX, 0);
     layout_reuse_cache_flush_invalidations(session->page.layout_reuse);
+    if (controls_changed
+        && layout_reuse_reads_controls(session->page.layout_reuse))
+        layout_reuse_cache_invalidate_checked(
+            session->page.layout_reuse, &(lxb_dom_node_t *) {NULL}, 1);
 }
 
 size_t navigation_yield_layout_text_measures(NavigationSession *session,

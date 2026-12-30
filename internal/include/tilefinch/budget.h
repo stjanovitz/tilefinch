@@ -222,6 +222,78 @@ void *budget_malloc(Budget *budget, size_t size);
 void *budget_calloc(Budget *budget, size_t count, size_t size);
 void *budget_realloc(Budget *budget, void *ptr, size_t size);
 void budget_free(Budget *budget, void *ptr);
+
+/* Overflow-checked array and scaled-buffer allocation helpers. Return NULL
+   before touching the allocator when count * element_size (+ extra) overflows
+   size_t (critical on 32-bit PSP builds). */
+static inline bool budget_checked_mul_size(size_t a, size_t b, size_t *out)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    size_t product = 0;
+    if (__builtin_mul_overflow(a, b, &product)) return false;
+    *out = product;
+    return true;
+#else
+    if (a != 0 && b > SIZE_MAX / a) return false;
+    *out = a * b;
+    return true;
+#endif
+}
+
+static inline void *budget_alloc_array_category(
+    Budget *budget, BudgetCategory category, size_t count, size_t element_size)
+{
+    size_t total = 0;
+    if (!budget_checked_mul_size(count, element_size, &total)) return NULL;
+    return budget_malloc_category(budget, category, total);
+}
+
+static inline void *budget_alloc_array(
+    Budget *budget, size_t count, size_t element_size)
+{
+    size_t total = 0;
+    if (!budget_checked_mul_size(count, element_size, &total)) return NULL;
+    return budget_malloc(budget, total);
+}
+
+static inline void *budget_realloc_array_category(
+    Budget *budget, BudgetCategory category, void *ptr,
+    size_t count, size_t element_size)
+{
+    size_t total = 0;
+    if (!budget_checked_mul_size(count, element_size, &total)) return NULL;
+    return budget_realloc_category(budget, category, ptr, total);
+}
+
+static inline void *budget_realloc_array(
+    Budget *budget, void *ptr, size_t count, size_t element_size)
+{
+    size_t total = 0;
+    if (!budget_checked_mul_size(count, element_size, &total)) return NULL;
+    return budget_realloc(budget, ptr, total);
+}
+
+static inline void *budget_alloc_mul_add(
+    Budget *budget, size_t count, size_t element_size, size_t extra)
+{
+    size_t total = 0;
+    if (!budget_checked_mul_size(count, element_size, &total)
+        || total > SIZE_MAX - extra) {
+        return NULL;
+    }
+    return budget_malloc(budget, total + extra);
+}
+
+static inline void *budget_alloc_bytes_mul3_category(
+    Budget *budget, BudgetCategory category, size_t a, size_t b, size_t c)
+{
+    size_t ab = 0, total = 0;
+    if (!budget_checked_mul_size(a, b, &ab)
+        || !budget_checked_mul_size(ab, c, &total)) {
+        return NULL;
+    }
+    return budget_malloc_category(budget, category, total);
+}
 size_t budget_usable_size(const void *ptr);
 /* Charge for an ordinary allocation of this payload, including its header. */
 size_t budget_malloc_charge(size_t size);

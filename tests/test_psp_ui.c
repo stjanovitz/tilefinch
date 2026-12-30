@@ -70,6 +70,92 @@ static bool test_menu_blit(
     return true;
 }
 
+static bool test_portrait_page(void)
+{
+    PspUiState ui;
+    psp_ui_init(&ui);
+    PspUiToolbarInputState toolbar = {0};
+    PspUiInput input = {.analog_x = 128, .analog_y = 128};
+    input.held = input.pressed = PSP_UI_BUTTON_TOOLBAR | PSP_UI_BUTTON_UP;
+    CHECK(!psp_ui_page_toolbar(&toolbar, &input, &ui, 1000));
+    CHECK(toolbar.portrait_pending && !input.pressed && !(input.held & PSP_UI_BUTTON_UP));
+    toolbar.portrait_pending = false;
+    ui.portrait = true;
+    ui.chrome_visible = false;
+    input.held = PSP_UI_BUTTON_TOOLBAR | PSP_UI_BUTTON_UP;
+    CHECK(!psp_ui_page_toolbar(&toolbar, &input, &ui, 1800));
+    CHECK(!(input.held & PSP_UI_BUTTON_UP));
+    input.held = PSP_UI_BUTTON_UP;
+    CHECK(!psp_ui_page_toolbar(&toolbar, &input, &ui, 1820));
+    CHECK(!input.held);
+    input.held = 0;
+    CHECK(!psp_ui_page_toolbar(&toolbar, &input, &ui, 1850));
+    CHECK(!toolbar.portrait_pending && !input.pressed);
+    input.held = PSP_UI_BUTTON_LEFT;
+    input.pressed = PSP_UI_BUTTON_LEFT;
+    CHECK(psp_ui_update(&ui, &input).scroll_delta == 40);
+    input.pressed = 0;
+    CHECK(!psp_ui_update(&ui, &input).scroll_settle);
+    input.held = 0;
+    CHECK(psp_ui_update(&ui, &input).scroll_settle);
+    CHECK(!psp_ui_update(&ui, &input).scroll_settle);
+    input.pressed = PSP_UI_BUTTON_RIGHT;
+    CHECK(psp_ui_update(&ui, &input).scroll_delta == -40);
+    input.pressed = PSP_UI_BUTTON_UP;
+    CHECK(psp_ui_update(&ui, &input).action == PSP_UI_ACTION_FOCUS_PREVIOUS);
+    input.pressed = PSP_UI_BUTTON_DOWN;
+    CHECK(psp_ui_update(&ui, &input).action == PSP_UI_ACTION_FOCUS_NEXT);
+    input.pressed = PSP_UI_BUTTON_PAGE_DOWN;
+    CHECK(psp_ui_update(&ui, &input).action == PSP_UI_ACTION_PAGE_DOWN);
+    ui.analog_cursor_enabled = true;
+    input.pressed = PSP_UI_BUTTON_RIGHT;
+    CHECK(psp_ui_update(&ui, &input).scroll_delta == -40);
+    input.pressed = 0;
+    CHECK(psp_ui_update(&ui, &input).scroll_settle);
+    ui.cursor_x_milli = 270000;
+    ui.cursor_y_milli = 478000;
+    input = (PspUiInput){.analog_x = 0, .analog_y = 255, .elapsed_ms = 64};
+    PspUiIntent intent = psp_ui_update(&ui, &input);
+    CHECK(intent.pointer_x == 271 && intent.pointer_y == 479 && intent.scroll_delta > 0);
+    input = (PspUiInput){.analog_x = 128, .analog_y = 128};
+    input.pressed = input.held = PSP_UI_BUTTON_TOOLBAR;
+    CHECK(!psp_ui_page_toolbar(&toolbar, &input, &ui, 2000));
+    input.pressed = input.held = 0;
+    CHECK(!psp_ui_page_toolbar(&toolbar, &input, &ui, 2050));
+    CHECK(!input.pressed && toolbar.portrait_pending);
+    /* A logical screen and the physical scanout must agree at every
+       pixel, including the clipped cursor, ring and scroll thumb. */
+    static uint16_t logical[272 * 480], physical[512 * 272];
+    for (int i = 0; i < 272 * 480; ++i) logical[i] = (uint16_t)(i * 127);
+    /* Alternating aligned and unaligned rows, with guard pixels. */
+    memset(physical, 0xab, sizeof(physical));
+    psp_ui_copy_portrait(logical, physical + 1, 481);
+    for (int y = 0; y < 272; ++y) {
+        CHECK(physical[y * 481] == 0xabab);
+        for (int x = 0; x < 480; ++x)
+            CHECK(physical[1 + y * 481 + x] == logical[(479 - x) * 272 + y]);
+    }
+    memset(physical, 0xab, sizeof(physical));
+    psp_ui_copy_portrait(logical, physical, 512);
+    psp_ui_set_focus(&ui, true, 11, 319, 109, 16);
+    ui.scroll_y = 320;
+    ui.maximum_scroll_y = 800;
+    ui.cursor_fade = 3;
+    ui.cursor_shape = PSP_UI_CURSOR_POINTER;
+    ui.loading = true;
+    ui.progress_per_mille = 400;
+    psp_ui_composite(&ui, physical, 480, 272, 512);
+    ui.portrait = false;
+    psp_ui_composite(&ui, logical, 272, 480, 272);
+    for (int y = 0; y < 272; ++y) {
+        for (int x = 0; x < 480; ++x)
+            CHECK(physical[y * 512 + x] == logical[(479 - x) * 272 + y]);
+        for (int x = 480; x < 512; ++x)
+            CHECK(physical[y * 512 + x] == 0xabab);
+    }
+    return true;
+}
+
 static bool test_page_activation_activity(void)
 {
     enum { WIDTH = 480, HEIGHT = 272 };
@@ -10721,6 +10807,7 @@ static bool test_collection_download_progress(void)
 
 int main(void)
 {
+    if (!test_portrait_page()) return 1;
     if (!test_collection_download_progress()) return 1;
     if (!test_details_press_during_pending_load()) return 1;
     if (!test_media_open_press_has_one_owner()) return 1;

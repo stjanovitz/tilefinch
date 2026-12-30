@@ -251,6 +251,15 @@ uint64_t controller_select_history_order(lxb_dom_node_t *select);
 size_t controller_select_restore_choice(lxb_dom_node_t *select, uint64_t choice);
 /* The same current owning form used for native submission. */
 lxb_dom_node_t *controller_control_form_owner(lxb_dom_node_t *node);
+const char *controller_form_explicit_owner_id(lxb_dom_node_t *form,
+                                              lxb_dom_node_t *root,
+                                              size_t *length);
+bool controller_form_control_has_owner(lxb_dom_node_t *control,
+                                       lxb_dom_node_t *form,
+                                       const char *explicit_id,
+                                       size_t id_length);
+bool controller_form_any_control(lxb_dom_node_t *form, const Stylesheet *sheet,
+                                 bool (*predicate)(const Stylesheet *, lxb_dom_node_t *));
 /* Once, when parsing ends: of the radio buttons of a group that markup
    checks, only the last stays checked. */
 void controller_settle_parsed_radios(PocDocument *document);

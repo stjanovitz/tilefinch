@@ -494,6 +494,13 @@ bool clip_shape_uniform_inset(const ClipShape *shape, unsigned limit,
 void clip_shape_outline_begin(ClipShapeOutline *outline, Budget *budget,
                               int width, int height)
 {
+    if (width <= 0 || height <= 0) {
+        *outline = (ClipShapeOutline) {
+            .budget = budget,
+            .failed = true
+        };
+        return;
+    }
     *outline = (ClipShapeOutline) {
         .budget = budget,
         .unit = {(float) CLIP_SHAPE_POLYGON_UNIT / (float) width,
@@ -504,15 +511,15 @@ void clip_shape_outline_begin(ClipShapeOutline *outline, Budget *budget,
 
 static void outline_push(ClipShapeOutline *outline, const int32_t vertex[2])
 {
+    if (outline->failed) return;
     ClipShapePolygon *polygon = &outline->polygon;
     int32_t kept[2] = {vertex[0], vertex[1]};
-    if (outline->failed) return;
     if (polygon->count == outline->capacity) {
         size_t capacity = outline->capacity == 0
             ? 16u : outline->capacity * 2u;
         void *grown = capacity > CLIP_SHAPE_VERTEX_LIMIT ? NULL
-            : budget_realloc(outline->budget, polygon->vertex,
-                             capacity * sizeof(*polygon->vertex));
+            : budget_realloc_array(outline->budget, polygon->vertex,
+                                   capacity, sizeof(*polygon->vertex));
         if (grown == NULL) {
             outline->failed = true;
             return;
@@ -527,7 +534,8 @@ static void outline_push(ClipShapeOutline *outline, const int32_t vertex[2])
    the first one's start and left the same way, which covers nothing. */
 static void outline_close(ClipShapeOutline *outline)
 {
-    if (outline->polygon.count == 0) return;
+    if (outline->failed || outline->polygon.count == 0
+        || outline->contour >= outline->polygon.count) return;
     outline_push(outline, outline->polygon.vertex[outline->contour]);
     if (outline->contour != 0)
         outline_push(outline, outline->polygon.vertex[0]);
@@ -537,6 +545,7 @@ void clip_shape_outline_point(void *opaque, float x, float y, bool starts)
 {
     enum { REACH = 32 * CLIP_SHAPE_POLYGON_UNIT };
     ClipShapeOutline *outline = opaque;
+    if (outline->failed) return;
     float at[2] = {outline->turn[0] * x + outline->turn[2] * y,
                    outline->turn[1] * x + outline->turn[3] * y};
     int32_t vertex[2];
@@ -946,10 +955,14 @@ bool clip_shape_polygon_span(const ClipShapePolygon *polygon, int code,
         bool down = to > from;
         int64_t top = down ? from : to, end = down ? to : from;
         int64_t x = down ? a[0] : b[0], reach = down ? b[0] - x : a[0] - x;
-        int64_t at = (x + reach * (row - top) / (end - top)) * 2 * width
-            - UNIT;
+        int64_t span = end - top;
+        int64_t delta = row - top;
+        int64_t step = (int64_t) ((double) reach * (double) delta
+                                  / (double) span);
+        int64_t at = (x + step) * 2 * width - UNIT;
         int pixel = at <= 0 ? 0 : at > (int64_t) width * 2 * UNIT ? width
             : (int) ((at + 2 * UNIT - 1) / (2 * UNIT));
+        if (pixel > INT_MAX / 2 - 1) pixel = INT_MAX / 2 - 1;
         uint32_t slot = count++;
         for (; slot != 0 && crossing[slot - 1u] / 2 > pixel; slot--)
             crossing[slot] = crossing[slot - 1u];

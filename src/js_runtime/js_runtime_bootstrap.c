@@ -256,8 +256,9 @@ JSValue js_rt_read_bootstrap_bytecode(
 static BootstrapBytecodeResult runtime_evaluate_bootstrap_bytecode(
     ScriptRuntime *runtime, const char *source, size_t length,
     const char *source_url, const BrowserBootstrapBytecode *bytecode,
-    bool prefer_source_on_tight_heap)
+    bool prefer_source_on_tight_heap, JSValue *value_out)
 {
+    if (value_out != NULL) *value_out = JS_UNDEFINED;
 #if !defined(TILEFINCH_BOOTSTRAP_BYTECODE_ONLY)
     if (getenv("TILEFINCH_DISABLE_BOOTSTRAP_BYTECODE") != NULL) {
         return BOOTSTRAP_BYTECODE_UNAVAILABLE;
@@ -345,7 +346,8 @@ static BootstrapBytecodeResult runtime_evaluate_bootstrap_bytecode(
         js_rt_record_exception(runtime->context, &runtime->result);
         return BOOTSTRAP_BYTECODE_FAILED;
     }
-    JS_FreeValue(runtime->context, evaluated);
+    if (value_out != NULL) *value_out = evaluated;
+    else JS_FreeValue(runtime->context, evaluated);
     js_rt_saturating_add_size(
         &runtime->result.bootstrap_bytecode_restores, 1);
     js_rt_saturating_add_size(
@@ -360,13 +362,14 @@ static BootstrapBytecodeResult runtime_evaluate_bootstrap_bytecode(
     return BOOTSTRAP_BYTECODE_EVALUATED;
 }
 
-static bool runtime_evaluate_bootstrap_profiled(
+static bool runtime_evaluate_bootstrap_profiled_value(
     ScriptRuntime *runtime, const char *source, size_t length,
     const char *source_url, const BrowserBootstrapBytecode *bytecode,
     bool prefer_source_on_tight_heap,
     bool trace, uint64_t *bootstrap_total_us,
-    uint64_t *bootstrap_compile_us)
+    uint64_t *bootstrap_compile_us, JSValue *value_out)
 {
+    if (value_out != NULL) *value_out = JS_UNDEFINED;
 #ifdef JS_RT_BOOTSTRAP_SHIPPING_TWIN
     /* A host test's realm of the shipping copy: the same module, as the
        shipping build embeds it. */
@@ -389,7 +392,7 @@ static bool runtime_evaluate_bootstrap_profiled(
     uint64_t started = js_rt_monotonic_time_ns();
     BootstrapBytecodeResult restored = runtime_evaluate_bootstrap_bytecode(
         runtime, source, length, source_url, bytecode,
-        prefer_source_on_tight_heap);
+        prefer_source_on_tight_heap, value_out);
     bool evaluated = restored == BOOTSTRAP_BYTECODE_EVALUATED;
     if (restored == BOOTSTRAP_BYTECODE_UNAVAILABLE) {
         if (source == NULL) {
@@ -399,10 +402,14 @@ static bool runtime_evaluate_bootstrap_profiled(
         } else {
             /* The source fallback is the browser's code as its bytecode
                is: it reads the interface snapshot. */
-            evaluated = js_rt_evaluate_browser_source(
+            evaluated = js_rt_evaluate_browser_source_value(
                     runtime->context, source, length, source_url,
-                    &runtime->result)
+                    &runtime->result, value_out)
                 && js_rt_runtime_script_checkpoint(runtime, 1);
+            if (!evaluated && value_out != NULL) {
+                JS_FreeValue(runtime->context, *value_out);
+                *value_out = JS_UNDEFINED;
+            }
         }
     }
     uint64_t finished = js_rt_monotonic_time_ns();
@@ -463,6 +470,56 @@ static bool runtime_evaluate_bootstrap_profiled(
     }
 #endif
     return evaluated;
+}
+
+static bool runtime_evaluate_bootstrap_profiled(
+    ScriptRuntime *runtime, const char *source, size_t length,
+    const char *source_url, const BrowserBootstrapBytecode *bytecode,
+    bool prefer_source_on_tight_heap,
+    bool trace, uint64_t *bootstrap_total_us,
+    uint64_t *bootstrap_compile_us)
+{
+    return runtime_evaluate_bootstrap_profiled_value(
+        runtime, source, length, source_url, bytecode,
+        prefer_source_on_tight_heap, trace, bootstrap_total_us,
+        bootstrap_compile_us, NULL);
+}
+
+/* Evaluates a capability-injected lazy bootstrap module whose completion
+   value is its installer closure, then invokes it directly with private
+   arguments so no transient bridge property ever touches globalThis. */
+static bool runtime_evaluate_bootstrap_installer(
+    ScriptRuntime *runtime, const char *source, size_t length,
+    const char *source_url, const BrowserBootstrapBytecode *bytecode,
+    bool trace, uint64_t *bootstrap_total_us,
+    uint64_t *bootstrap_compile_us, int argc, JSValueConst *argv,
+    JSValue *exports_out)
+{
+    if (exports_out != NULL) *exports_out = JS_UNDEFINED;
+    JSValue installer = JS_UNDEFINED;
+    if (!runtime_evaluate_bootstrap_profiled_value(
+            runtime, source, length, source_url, bytecode, false,
+            trace, bootstrap_total_us, bootstrap_compile_us, &installer)) {
+        return false;
+    }
+    if (!JS_IsFunction(runtime->context, installer)) {
+        JS_FreeValue(runtime->context, installer);
+        return false;
+    }
+    BudgetAllocationOwner previous_owner =
+        bridge_document_owner_enter(&runtime->bridge);
+    JSValue result = JS_Call(runtime->context, installer, JS_UNDEFINED,
+                             argc, argv);
+    bridge_document_owner_leave(&runtime->bridge, previous_owner);
+    JS_FreeValue(runtime->context, installer);
+    if (JS_IsException(result)) {
+        JS_FreeValue(runtime->context, result);
+        js_rt_record_exception(runtime->context, &runtime->result);
+        return false;
+    }
+    if (exports_out != NULL) *exports_out = result;
+    else JS_FreeValue(runtime->context, result);
+    return true;
 }
 
 _Static_assert(LAZY_BOOTSTRAP_INDEXED_DB == 1 && LAZY_BOOTSTRAP_MOTION == 2
@@ -536,6 +593,9 @@ static const LazyBootstrapProperty lazy_bootstrap_properties[] = {
     {"ReadableStream", LAZY_BOOTSTRAP_STREAMS, LAZY_BOOTSTRAP_GLOBAL},
     {"ReadableStreamDefaultReader", LAZY_BOOTSTRAP_STREAMS,
      LAZY_BOOTSTRAP_GLOBAL},
+    {"ReadableStreamBYOBReader", LAZY_BOOTSTRAP_STREAMS, LAZY_BOOTSTRAP_GLOBAL},
+    {"ReadableByteStreamController", LAZY_BOOTSTRAP_STREAMS, LAZY_BOOTSTRAP_GLOBAL},
+    {"ReadableStreamBYOBRequest", LAZY_BOOTSTRAP_STREAMS, LAZY_BOOTSTRAP_GLOBAL},
     {"WritableStream", LAZY_BOOTSTRAP_STREAMS, LAZY_BOOTSTRAP_GLOBAL},
     {"WritableStreamDefaultController", LAZY_BOOTSTRAP_STREAMS,
      LAZY_BOOTSTRAP_GLOBAL},
@@ -883,7 +943,6 @@ static JSValue runtime_harden_global_hooks(JSContext *context,
         "__tilefinchCreatePrivateWeakMap",
         "__tilefinchCreateMessageEvent",
         "__tilefinchCreateWorkerCrypto",
-        "__tilefinchSetCryptoBufferNormalizer",
         "__tilefinchCreateWorkerPerformance",
         "__tilefinchWorkerCloneIntrinsics",
         "__tilefinchDispatchActivationHandle",
@@ -921,7 +980,11 @@ static JSValue runtime_harden_global_hooks(JSContext *context,
         "__tilefinchSetFocusHandle",
         "__tilefinchWrap",
         /* Invoked by native code or later bootstrap modules by name.
-           ReceiveMessage deliberately remains replaceable for failure tests. */
+           ReceiveMessage remains replaceable only in test builds with
+           JS_RT_TEST_INSTRUMENTS enabled. */
+#ifndef JS_RT_TEST_INSTRUMENTS
+        "__tilefinchReceiveMessage",
+#endif
         "__tilefinchCommitSameDocument",
         "__tilefinchDeliverWebSocket",
         "__tilefinchDeliverNetwork",
@@ -1006,9 +1069,11 @@ done:
    while that bootstrap evaluates. With `with_state`, `state` is a
    Float64Array over host_state itself. */
 static bool runtime_define_host_channel(ScriptRuntime *runtime,
-                                        bool with_state)
+                                        bool with_state,
+                                        JSValue *channel_out)
 {
     JSContext *context = runtime->context;
+    if (channel_out != NULL) *channel_out = JS_UNDEFINED;
     JSValue channel = JS_NewObjectProto(context, JS_NULL);
     if (JS_IsException(channel)) return false;
     if (with_state) {
@@ -1033,6 +1098,8 @@ static bool runtime_define_host_channel(ScriptRuntime *runtime,
             return false;
         }
     }
+    JSValue held = channel_out != NULL
+        ? JS_DupValue(context, channel) : JS_UNDEFINED;
     /* Only TRUE counts: a page-owned non-configurable name answers FALSE,
        and its accessor would then receive what the bootstrap attaches and
        hand the native a page object in its place (see
@@ -1042,7 +1109,27 @@ static bool runtime_define_host_channel(ScriptRuntime *runtime,
         context, global, "__tilefinchHostChannel", channel,
         JS_PROP_CONFIGURABLE) > 0;
     JS_FreeValue(context, global);
+    if (channel_out != NULL) {
+        if (defined) *channel_out = held;
+        else JS_FreeValue(context, held);
+    }
     return defined;
+}
+
+static void runtime_take_private_channel_value(JSContext *context,
+                                               JSValue channel,
+                                               const char *property,
+                                               JSValue *slot)
+{
+    JSValue value = JS_IsObject(channel)
+        ? JS_GetPropertyStr(context, channel, property) : JS_UNDEFINED;
+    if (JS_IsObject(value)) {
+        JS_FreeValue(context, *slot);
+        *slot = value;
+    } else {
+        JS_FreeValue(context, value);
+    }
+    JS_FreeValue(context, channel);
 }
 
 /* Keep the record the bootstrap attached as `property` (when it did) and
@@ -1103,38 +1190,6 @@ static bool runtime_lazy_test_probes(ScriptRuntime *runtime, bool open)
     JS_FreeValue(context, global);
     return ok;
 #endif
-}
-
-/* The dom.js share, and with `trusted` the trusted-event marker, for one
-   lazy module's evaluation (event-source.js, file-reader.js): defined over
-   any page-defined value before it and removed before author code
-   resumes. Only TRUE counts, as for the test-probe flag above: a page's
-   non-configurable name fails the load instead of reaching the module. */
-static bool runtime_lazy_privileges(ScriptRuntime *runtime, bool trusted,
-                                    bool open)
-{
-    static const char *const names[2] = {
-        "__tilefinchDomShared", "__tilefinchTrustedEvent" };
-    JSContext *context = runtime->context;
-    JSValue global = JS_GetGlobalObject(context);
-    bool ok = !JS_IsException(global);
-    for (size_t i = 0; !JS_IsException(global) && i < (trusted ? 2u : 1u);
-         i++) {
-        JSValueConst value = i == 0 ? runtime->dom_share
-                                    : runtime->host_trusted_event;
-        JSAtom atom = JS_NewAtom(context, names[i]);
-        bool step = atom != JS_ATOM_NULL
-            && (open ? JS_IsObject(value)
-                           && JS_DefinePropertyValue(
-                                  context, global, atom,
-                                  JS_DupValue(context, value),
-                                  JS_PROP_CONFIGURABLE) > 0
-                     : JS_DeleteProperty(context, global, atom, 0) > 0);
-        ok = ok && step;
-        if (atom != JS_ATOM_NULL) JS_FreeAtom(context, atom);
-    }
-    JS_FreeValue(context, global);
-    return ok;
 }
 
 /* Bridges a lazy bootstrap group needs only while it initializes. */
@@ -1234,106 +1289,75 @@ static bool runtime_load_lazy_bootstrap_module(
     if (!runtime_lazy_test_probes(runtime, true)) {
         /* A page-defined, non-configurable flag: fail the load. */
     } else if (feature == LAZY_BOOTSTRAP_CANVAS) {
-        JSValue global = JS_GetGlobalObject(runtime->context);
-        bool bridge_ready = !JS_IsException(global)
+        JSValue caps = JS_NewObjectProto(runtime->context, JS_NULL);
+        bool bridge_ready = !JS_IsException(caps)
             && js_rt_install_natives(
-                   runtime->context, global, runtime_canvas_private_natives,
+                   runtime->context, caps, runtime_canvas_private_natives,
                    RUNTIME_CANVAS_PRIVATE_NATIVE_COUNT);
         if (bridge_ready) {
-            evaluated = runtime_evaluate_bootstrap_profiled(
+            JSValueConst argv[1] = { caps };
+            evaluated = runtime_evaluate_bootstrap_installer(
                 runtime, TILEFINCH_BOOTSTRAP_SOURCE_ARGS(
                              browser_bootstrap_canvas,
                              browser_bootstrap_canvas_bytecode),
                 "<browser-canvas-lazy>", &browser_bootstrap_canvas_bytecode,
-                false, trace, &total_us, &compile_us);
+                trace, &total_us, &compile_us, 1, argv, NULL);
         }
-        /* canvas.js deletes them itself; keep them from author code even
-           when its evaluation failed first. */
-        for (size_t i = 0; !JS_IsException(global)
-             && i < RUNTIME_CANVAS_PRIVATE_NATIVE_COUNT; i++) {
-            JSAtom atom = JS_NewAtom(
-                runtime->context, runtime_canvas_private_natives[i].name);
-            if (atom == JS_ATOM_NULL) continue;
-            (void) JS_DeleteProperty(runtime->context, global, atom, 0);
-            JS_FreeAtom(runtime->context, atom);
-        }
-        JS_FreeValue(runtime->context, global);
+        JS_FreeValue(runtime->context, caps);
     } else if (feature == LAZY_BOOTSTRAP_INDEXED_DB) {
-        JSValue global = JS_GetGlobalObject(runtime->context);
-        JSAtom bridge_atom = JS_NewAtom(
-            runtime->context,
-            "__tilefinchQueueCheckpointContinuation");
-        bool bridge_ready = !JS_IsException(global)
-            && bridge_atom != JS_ATOM_NULL
+        JSValue caps = JS_NewObjectProto(runtime->context, JS_NULL);
+        JSValue channel = JS_NewObjectProto(runtime->context, JS_NULL);
+        bool bridge_ready = !JS_IsException(caps) && !JS_IsException(channel)
             && js_rt_install_native(
-                runtime->context, global, &runtime_checkpoint_continuation)
-            && runtime_define_host_channel(runtime, false);
+                runtime->context, caps, &runtime_checkpoint_continuation)
+            && js_rt_define_prop_flags(
+                   runtime->context, caps, "hostChannel",
+                   JS_DupValue(runtime->context, channel), 0) > 0;
         if (bridge_ready) {
-            evaluated = runtime_evaluate_bootstrap_profiled(
+            JSValueConst argv[1] = { caps };
+            evaluated = runtime_evaluate_bootstrap_installer(
                 runtime, TILEFINCH_BOOTSTRAP_SOURCE_ARGS(
                              browser_bootstrap_indexeddb,
                              browser_bootstrap_indexeddb_bytecode),
                 "<browser-indexeddb-lazy>",
-                &browser_bootstrap_indexeddb_bytecode, false, trace,
-                &total_us, &compile_us);
-            /* The lazy module captures this capability synchronously. Keep it
-               unavailable to author code even when module evaluation fails
-               before its own cleanup runs. */
+                &browser_bootstrap_indexeddb_bytecode, trace,
+                &total_us, &compile_us, 1, argv, NULL);
+            runtime_take_private_channel_value(
+                runtime->context, channel, "indexedDBStats",
+                &runtime->host_indexed_db_stats);
+        } else {
+            JS_FreeValue(runtime->context, channel);
         }
-        if (bridge_atom != JS_ATOM_NULL) {
-            (void) JS_DeleteProperty(
-                runtime->context, global, bridge_atom, 0);
-            JS_FreeAtom(runtime->context, bridge_atom);
-        }
-        if (bridge_ready
-            && !js_runtime_take_host_channel(
-                   runtime, "indexedDBStats",
-                   &runtime->host_indexed_db_stats))
-            evaluated = false;
-        JS_FreeValue(runtime->context, global);
+        JS_FreeValue(runtime->context, caps);
     } else if (feature == LAZY_BOOTSTRAP_MOTION) {
-        JSValue global = JS_GetGlobalObject(runtime->context);
-        JSAtom bridge_atom = JS_NewAtom(
-            runtime->context, "__tilefinchMotionAdvance");
-        JSAtom share_atom = JS_NewAtom(
-            runtime->context, "__tilefinchDomShared");
-        /* Only TRUE counts for the share: a page-owned non-configurable
-           name fails the load instead of reaching the module. */
-        bool bridge_ready = !JS_IsException(global)
-            && bridge_atom != JS_ATOM_NULL
-            && share_atom != JS_ATOM_NULL
+        JSValue caps = JS_NewObjectProto(runtime->context, JS_NULL);
+        JSValue channel = JS_NewObjectProto(runtime->context, JS_NULL);
+        bool bridge_ready = !JS_IsException(caps) && !JS_IsException(channel)
+            && JS_IsObject(runtime->dom_share)
             && js_rt_install_native(
-                runtime->context, global, &runtime_motion_advance)
-            && JS_DefinePropertyValue(
-                runtime->context, global, share_atom,
-                JS_DupValue(runtime->context, runtime->dom_share),
-                JS_PROP_CONFIGURABLE) > 0
-            && runtime_define_host_channel(runtime, false);
+                runtime->context, caps, &runtime_motion_advance)
+            && js_rt_define_prop_flags(
+                   runtime->context, caps, "domShared",
+                   JS_DupValue(runtime->context, runtime->dom_share), 0) > 0
+            && js_rt_define_prop_flags(
+                   runtime->context, caps, "hostChannel",
+                   JS_DupValue(runtime->context, channel), 0) > 0;
         if (bridge_ready) {
-            evaluated = runtime_evaluate_bootstrap_profiled(
+            JSValueConst argv[1] = { caps };
+            evaluated = runtime_evaluate_bootstrap_installer(
                 runtime, TILEFINCH_BOOTSTRAP_SOURCE_ARGS(
                              browser_bootstrap_motion,
                              browser_bootstrap_motion_bytecode),
                 "<browser-motion-lazy>",
-                &browser_bootstrap_motion_bytecode, false, trace,
-                &total_us, &compile_us);
+                &browser_bootstrap_motion_bytecode, trace,
+                &total_us, &compile_us, 1, argv, NULL);
+            runtime_take_private_channel_value(
+                runtime->context, channel, "styleFlushed",
+                &runtime->motion_style_flushed);
+        } else {
+            JS_FreeValue(runtime->context, channel);
         }
-        /* Only trusted initialization captures it: a page must not move the
-           clock. It goes too when that fails before its own cleanup. */
-        if (bridge_atom != JS_ATOM_NULL) {
-            (void) JS_DeleteProperty(runtime->context, global, bridge_atom, 0);
-            JS_FreeAtom(runtime->context, bridge_atom);
-        }
-        if (share_atom != JS_ATOM_NULL) {
-            if (JS_DeleteProperty(runtime->context, global, share_atom, 0) <= 0)
-                evaluated = false;
-            JS_FreeAtom(runtime->context, share_atom);
-        }
-        if (bridge_ready
-            && !js_runtime_take_host_channel(runtime, "styleFlushed",
-                                           &runtime->motion_style_flushed))
-            evaluated = false;
-        JS_FreeValue(runtime->context, global);
+        JS_FreeValue(runtime->context, caps);
     } else if (feature == LAZY_BOOTSTRAP_STREAMS) {
         evaluated = runtime_evaluate_bootstrap_profiled(
             runtime, TILEFINCH_BOOTSTRAP_SOURCE_ARGS(
@@ -1370,16 +1394,39 @@ static bool runtime_load_lazy_bootstrap_module(
 #ifdef TILEFINCH_GAME_AUDIO_REFERENCE
         else {
             JSValue global = JS_GetGlobalObject(runtime->context);
+            JSValue exports = JS_UNDEFINED;
             bool ready = !JS_IsException(global)
                 && JS_RT_INSTALL_NATIVES(runtime->context, global,
                                          runtime_game_audio_reference_natives);
-            if (ready) evaluated = runtime_evaluate_bootstrap_profiled(
+            if (ready) evaluated = runtime_evaluate_bootstrap_installer(
                 runtime, TILEFINCH_BOOTSTRAP_SOURCE_ARGS(
                              browser_bootstrap_game_audio,
                              browser_bootstrap_game_audio_bytecode),
                 "<browser-game-audio-lazy>",
-                &browser_bootstrap_game_audio_bytecode, false, trace,
-                &total_us, &compile_us);
+                &browser_bootstrap_game_audio_bytecode, trace,
+                &total_us, &compile_us, 0, NULL, &exports);
+            if (evaluated && JS_IsObject(exports)) {
+                JSValue suspend = JS_GetPropertyStr(
+                    runtime->context, exports, "suspend");
+                JSValue complete = JS_GetPropertyStr(
+                    runtime->context, exports, "complete");
+                if (JS_IsFunction(runtime->context, suspend)
+                    && JS_IsFunction(runtime->context, complete)) {
+                    JS_FreeValue(runtime->context,
+                                 runtime->game_audio_host_suspend);
+                    JS_FreeValue(runtime->context,
+                                 runtime->game_audio_host_complete);
+                    runtime->game_audio_host_suspend = suspend;
+                    runtime->game_audio_host_complete = complete;
+                } else {
+                    JS_FreeValue(runtime->context, suspend);
+                    JS_FreeValue(runtime->context, complete);
+                    evaluated = false;
+                }
+            } else if (evaluated) {
+                evaluated = false;
+            }
+            JS_FreeValue(runtime->context, exports);
             if (!runtime->test_probes) {
                 for (size_t i = 0;
                      !JS_IsException(global)
@@ -1415,49 +1462,9 @@ static bool runtime_load_lazy_bootstrap_module(
             false, trace, &total_us, &compile_us);
 #endif
     } else if (feature == LAZY_BOOTSTRAP_WORKER) {
-        /* worker.js stores its installer in this slot, and the installer
-           receives natives no author code may hold (create_worker_realm
-           evaluates a string, so it would bypass a CSP without
-           'unsafe-eval'). The slot must be the loader's own data property:
-           only TRUE counts as defined (a page-owned non-configurable name
-           answers FALSE and fails the load), the installer is read from
-           the own data descriptor without running any accessor, and the
-           slot is deleted before author code resumes. */
-        JSValue global = JS_GetGlobalObject(runtime->context);
-        JSAtom slot_atom = JS_NewAtom(
-            runtime->context, "__tilefinchInstallWorker");
-        bool slot_ready = !JS_IsException(global)
-            && slot_atom != JS_ATOM_NULL
-            && JS_DefinePropertyValue(
-                   runtime->context, global, slot_atom, JS_UNDEFINED,
-                   JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE) > 0;
-        if (slot_ready) {
-            evaluated = runtime_evaluate_bootstrap_profiled(
-                runtime, TILEFINCH_BOOTSTRAP_SOURCE_ARGS(
-                             browser_bootstrap_worker,
-                             browser_bootstrap_worker_bytecode),
-                "<browser-worker-lazy>",
-                &browser_bootstrap_worker_bytecode, false, trace,
-                &total_us, &compile_us);
-        }
-        JSValue installer = JS_UNDEFINED;
-        JSPropertyDescriptor slot;
-        if (evaluated
-            && JS_GetOwnProperty(
-                   runtime->context, &slot, global, slot_atom) > 0) {
-            if ((slot.flags & JS_PROP_GETSET) == 0) {
-                installer = slot.value;
-            } else {
-                JS_FreeValue(runtime->context, slot.value);
-            }
-            JS_FreeValue(runtime->context, slot.getter);
-            JS_FreeValue(runtime->context, slot.setter);
-        }
-        bool hidden = slot_ready
-            && JS_DeleteProperty(
-                   runtime->context, global, slot_atom, 0) > 0;
-        if (slot_atom != JS_ATOM_NULL)
-            JS_FreeAtom(runtime->context, slot_atom);
+        /* worker.js returns its installer closure directly, and receives
+           privileged worker/realm capabilities as arguments without ever
+           binding an installer property on globalThis. */
         JSValue run_worker = JS_NewCFunction(
             runtime->context, js_runtime_run_worker,
             "__tilefinchRunWorker", 3);
@@ -1484,9 +1491,7 @@ static bool runtime_load_lazy_bootstrap_module(
             runtime->context, creator_origin);
         JSValue creator_secure_context = JS_NewBool(
             runtime->context,
-            runtime->bridge.document_url != NULL
-                && tilefinch_url_potentially_trustworthy(
-                    runtime->bridge.document_url));
+            js_rt_bridge_is_secure_context(&runtime->bridge));
         /* new URL() rejects an empty base even for an absolute input, so
            a realm with no document URL resolves workers against
            about:blank (absolute blob: and https: workers still load). */
@@ -1494,9 +1499,7 @@ static bool runtime_load_lazy_bootstrap_module(
             runtime->context, runtime->bridge.document_url == NULL
                     || runtime->bridge.document_url[0] == '\0'
                 ? "about:blank" : runtime->bridge.document_url);
-        bool installed = hidden
-            && JS_IsFunction(runtime->context, installer)
-            && JS_IsFunction(runtime->context, runtime->host_trusted_event)
+        bool ready = JS_IsFunction(runtime->context, runtime->host_trusted_event)
             && JS_IsObject(runtime->dom_share)
             && !JS_IsException(run_worker)
             && !JS_IsException(trace_worker_message)
@@ -1506,17 +1509,19 @@ static bool runtime_load_lazy_bootstrap_module(
             && !JS_IsException(creator_origin_value)
             && !JS_IsException(creator_secure_context)
             && !JS_IsException(creator_url_value);
-        if (installed) {
-            JSValue arguments[10] = {
+        if (ready) {
+            JSValueConst arguments[10] = {
                 run_worker, trace_worker_message, create_realm,
                 destroy_realm, creator_origin_value,
                 creator_secure_context, creator_url_value,
                 runtime->host_trusted_event, runtime->dom_share, font_shorthand};
-            JSValue result = JS_Call(
-                runtime->context, installer, JS_UNDEFINED,
-                10, arguments);
-            installed = !JS_IsException(result);
-            JS_FreeValue(runtime->context, result);
+            evaluated = runtime_evaluate_bootstrap_installer(
+                runtime, TILEFINCH_BOOTSTRAP_SOURCE_ARGS(
+                             browser_bootstrap_worker,
+                             browser_bootstrap_worker_bytecode),
+                "<browser-worker-lazy>",
+                &browser_bootstrap_worker_bytecode, trace,
+                &total_us, &compile_us, 10, arguments, NULL);
         }
         JS_FreeValue(runtime->context, creator_url_value);
         JS_FreeValue(runtime->context, creator_secure_context);
@@ -1526,9 +1531,6 @@ static bool runtime_load_lazy_bootstrap_module(
         JS_FreeValue(runtime->context, create_realm);
         JS_FreeValue(runtime->context, trace_worker_message);
         JS_FreeValue(runtime->context, run_worker);
-        JS_FreeValue(runtime->context, installer);
-        JS_FreeValue(runtime->context, global);
-        evaluated = evaluated && installed;
 #ifndef TILEFINCH_DISABLE_WASM
     } else if (feature == LAZY_BOOTSTRAP_WASM) {
         evaluated = runtime_evaluate_bootstrap_profiled(
@@ -1539,71 +1541,48 @@ static bool runtime_load_lazy_bootstrap_module(
             false, trace, &total_us, &compile_us);
 #endif
     } else if (feature == LAZY_BOOTSTRAP_CAPABILITIES) {
-        JSValue global = JS_GetGlobalObject(runtime->context);
+        JSValue caps = JS_NewObjectProto(runtime->context, JS_NULL);
         const JsRtNative font = {"__tilefinchCanvasAuthorFont",
             js_canvas_author_font, 1, JS_RT_NATIVE_TRANSIENT};
-        bool font_ready = !JS_IsException(global)
-            && js_rt_install_natives(runtime->context, global, &font, 1);
-        if (font_ready) evaluated = runtime_evaluate_bootstrap_profiled(
-            runtime, TILEFINCH_BOOTSTRAP_SOURCE_ARGS(
-                         browser_bootstrap_capabilities,
-                         browser_bootstrap_capabilities_bytecode),
-            "<browser-capabilities-lazy>",
-            &browser_bootstrap_capabilities_bytecode,
-            false, trace, &total_us, &compile_us);
-        if (!JS_IsException(global)) {
-            JSAtom atom = JS_NewAtom(runtime->context, font.name);
-            if (atom != JS_ATOM_NULL)
-                (void) JS_DeleteProperty(runtime->context, global, atom, 0);
-            JS_FreeAtom(runtime->context, atom);
+        bool font_ready = !JS_IsException(caps)
+            && js_rt_install_natives(runtime->context, caps, &font, 1);
+        if (font_ready) {
+            JSValueConst argv[1] = { caps };
+            evaluated = runtime_evaluate_bootstrap_installer(
+                runtime, TILEFINCH_BOOTSTRAP_SOURCE_ARGS(
+                             browser_bootstrap_capabilities,
+                             browser_bootstrap_capabilities_bytecode),
+                "<browser-capabilities-lazy>",
+                &browser_bootstrap_capabilities_bytecode,
+                trace, &total_us, &compile_us, 1, argv, NULL);
         }
-        JS_FreeValue(runtime->context, global);
+        JS_FreeValue(runtime->context, caps);
     } else if (feature == LAZY_BOOTSTRAP_INTL) {
-        /* Hand intl.js its collation natives, and the time zone Date's local
-           time uses, through temporary globals deleted as soon as the module
-           has captured them.
-           Only TRUE counts: a page's non-configurable binding of the name
-           refuses the definition, and the module would read the page's
-           value (or call its getter) in its place. */
         char time_zone[64];
         js_rt_default_time_zone(&runtime->bridge, time_zone,
                                 sizeof(time_zone));
-        JSValue global = JS_GetGlobalObject(runtime->context);
-        JSAtom zone_atom = JS_NewAtom(
-            runtime->context, "__tilefinchDefaultTimeZone");
+        JSValue caps = JS_NewObjectProto(runtime->context, JS_NULL);
         static const JsRtNative collation[] = {
             { "__tilefinchCollationSettings", js_collation_settings, 2,
               JS_RT_NATIVE_TRANSIENT },
             { "__tilefinchCollationCompare", js_collation_compare, 3,
               JS_RT_NATIVE_TRANSIENT | JS_RT_NATIVE_UNPROFILED },
         };
-        bool zone_ready = !JS_IsException(global)
-            && JS_RT_INSTALL_NATIVES(runtime->context, global, collation)
-            && zone_atom != JS_ATOM_NULL
-            && JS_DefinePropertyValue(
-                   runtime->context, global, zone_atom,
-                   JS_NewString(runtime->context, time_zone),
-                   JS_PROP_CONFIGURABLE) > 0;
+        bool zone_ready = !JS_IsException(caps)
+            && JS_RT_INSTALL_NATIVES(runtime->context, caps, collation)
+            && js_rt_define_prop_flags(
+                   runtime->context, caps, "defaultTimeZone",
+                   JS_NewString(runtime->context, time_zone), 0) > 0;
         if (zone_ready) {
-            evaluated = runtime_evaluate_bootstrap_profiled(
+            JSValueConst argv[1] = { caps };
+            evaluated = runtime_evaluate_bootstrap_installer(
                 runtime, TILEFINCH_BOOTSTRAP_SOURCE_ARGS(
                              browser_bootstrap_intl,
                              browser_bootstrap_intl_bytecode),
                 "<browser-intl-lazy>", &browser_bootstrap_intl_bytecode,
-                false, trace, &total_us, &compile_us);
-            (void) JS_DeleteProperty(
-                runtime->context, global, zone_atom, 0);
+                trace, &total_us, &compile_us, 1, argv, NULL);
         }
-        for (size_t i = 0; !JS_IsException(global)
-                 && i < sizeof(collation) / sizeof(collation[0]); i++) {
-            JSAtom atom = JS_NewAtom(runtime->context, collation[i].name);
-            if (atom != JS_ATOM_NULL)
-                (void) JS_DeleteProperty(runtime->context, global, atom, 0);
-            JS_FreeAtom(runtime->context, atom);
-        }
-        if (zone_atom != JS_ATOM_NULL)
-            JS_FreeAtom(runtime->context, zone_atom);
-        JS_FreeValue(runtime->context, global);
+        JS_FreeValue(runtime->context, caps);
     } else if (feature == LAZY_BOOTSTRAP_TRAVERSAL) {
         evaluated = runtime_evaluate_bootstrap_profiled(
             runtime, TILEFINCH_BOOTSTRAP_SOURCE_ARGS(
@@ -1716,25 +1695,36 @@ static bool runtime_load_lazy_bootstrap_module(
     } else if (feature == LAZY_BOOTSTRAP_EVENT_SOURCE
                || feature == LAZY_BOOTSTRAP_FILE_READER) {
         bool reader = feature == LAZY_BOOTSTRAP_FILE_READER;
-        if (runtime_lazy_privileges(runtime, true, true)) {
+        JSValue caps = JS_NewObjectProto(runtime->context, JS_NULL);
+        bool ready = !JS_IsException(caps)
+            && JS_IsObject(runtime->dom_share)
+            && JS_IsFunction(runtime->context, runtime->host_trusted_event)
+            && js_rt_define_prop_flags(
+                   runtime->context, caps, "domShared",
+                   JS_DupValue(runtime->context, runtime->dom_share), 0) > 0
+            && js_rt_define_prop_flags(
+                   runtime->context, caps, "trustedEvent",
+                   JS_DupValue(runtime->context, runtime->host_trusted_event),
+                   0) > 0;
+        if (ready) {
+            JSValueConst argv[1] = { caps };
             evaluated = reader
-                ? runtime_evaluate_bootstrap_profiled(
+                ? runtime_evaluate_bootstrap_installer(
                       runtime, TILEFINCH_BOOTSTRAP_SOURCE_ARGS(
                                    browser_bootstrap_file_reader,
                                    browser_bootstrap_file_reader_bytecode),
                       "<browser-file-reader-lazy>",
-                      &browser_bootstrap_file_reader_bytecode, false, trace,
-                      &total_us, &compile_us)
-                : runtime_evaluate_bootstrap_profiled(
+                      &browser_bootstrap_file_reader_bytecode, trace,
+                      &total_us, &compile_us, 1, argv, NULL)
+                : runtime_evaluate_bootstrap_installer(
                       runtime, TILEFINCH_BOOTSTRAP_SOURCE_ARGS(
                                    browser_bootstrap_event_source,
                                    browser_bootstrap_event_source_bytecode),
                       "<browser-event-source-lazy>",
-                      &browser_bootstrap_event_source_bytecode, false, trace,
-                      &total_us, &compile_us);
+                      &browser_bootstrap_event_source_bytecode, trace,
+                      &total_us, &compile_us, 1, argv, NULL);
         }
-        if (!runtime_lazy_privileges(runtime, true, false))
-            evaluated = false;
+        JS_FreeValue(runtime->context, caps);
 #ifndef TILEFINCH_LIBRARY
     } else if (feature == LAZY_BOOTSTRAP_MULTIPLAYER) {
         evaluated = runtime_evaluate_bootstrap_profiled(
@@ -1761,75 +1751,63 @@ static bool runtime_load_lazy_bootstrap_module(
             &browser_bootstrap_websocket_bytecode, false, trace,
             &total_us, &compile_us);
     } else if (feature == LAZY_BOOTSTRAP_RANGE) {
-        if (runtime_lazy_privileges(runtime, false, true)) {
-            evaluated = runtime_evaluate_bootstrap_profiled(
+        JSValue caps = JS_NewObjectProto(runtime->context, JS_NULL);
+        bool ready = !JS_IsException(caps)
+            && JS_IsObject(runtime->dom_share)
+            && js_rt_define_prop_flags(
+                   runtime->context, caps, "domShared",
+                   JS_DupValue(runtime->context, runtime->dom_share), 0) > 0;
+        if (ready) {
+            JSValueConst argv[1] = { caps };
+            evaluated = runtime_evaluate_bootstrap_installer(
                 runtime, TILEFINCH_BOOTSTRAP_SOURCE_ARGS(
                              browser_bootstrap_range,
                              browser_bootstrap_range_bytecode),
                 "<browser-range-lazy>",
-                &browser_bootstrap_range_bytecode, false, trace,
-                &total_us, &compile_us);
+                &browser_bootstrap_range_bytecode, trace,
+                &total_us, &compile_us, 1, argv, NULL);
         }
-        if (!runtime_lazy_privileges(runtime, false, false))
-            evaluated = false;
+        JS_FreeValue(runtime->context, caps);
     } else if (feature == LAZY_BOOTSTRAP_CSSOM_RULES) {
-        JSValue global = JS_GetGlobalObject(runtime->context);
-        JSAtom open_atom = JS_NewAtom(
-            runtime->context, "__tilefinchCssRuleOpen");
-        bool open_ready = !JS_IsException(global) && open_atom != JS_ATOM_NULL
+        JSValue caps = JS_NewObjectProto(runtime->context, JS_NULL);
+        bool open_ready = !JS_IsException(caps)
             && js_rt_install_native(
-                runtime->context, global, &runtime_css_rule_open);
+                runtime->context, caps, &runtime_css_rule_open);
         if (open_ready) {
-            evaluated = runtime_evaluate_bootstrap_profiled(
+            JSValueConst argv[1] = { caps };
+            evaluated = runtime_evaluate_bootstrap_installer(
                 runtime, TILEFINCH_BOOTSTRAP_SOURCE_ARGS(
                              browser_bootstrap_cssom_rules,
                              browser_bootstrap_cssom_rules_bytecode),
                 "<browser-cssom-rules-lazy>",
-                &browser_bootstrap_cssom_rules_bytecode, false, trace,
-                &total_us, &compile_us);
+                &browser_bootstrap_cssom_rules_bytecode, trace,
+                &total_us, &compile_us, 1, argv, NULL);
         }
-        if (open_atom != JS_ATOM_NULL) {
-            (void) JS_DeleteProperty(runtime->context, global, open_atom, 0);
-            JS_FreeAtom(runtime->context, open_atom);
-        }
-        JS_FreeValue(runtime->context, global);
+        JS_FreeValue(runtime->context, caps);
 #ifndef TILEFINCH_DISABLE_MEDIA_CAPTURE
     } else if (feature == LAZY_BOOTSTRAP_MEDIA_CAPTURE) {
-        /* The module captures its command bridge; native code captures its
-           host event and stream-track resolver. No global survives the
-           load. */
-        JSValue global = JS_GetGlobalObject(runtime->context);
-        JSAtom command_atom = JS_NewAtom(
-            runtime->context, "__tilefinchMediaCaptureCommand");
-        JSAtom event_atom = JS_NewAtom(
-            runtime->context, "__tilefinchMediaCaptureHostEvent");
-        JSAtom track_atom = JS_NewAtom(
-            runtime->context, "__tilefinchMediaCaptureStreamTrack");
-        bool bridge_ready = !JS_IsException(global)
-            && command_atom != JS_ATOM_NULL && event_atom != JS_ATOM_NULL
-            && track_atom != JS_ATOM_NULL
+        JSValue caps = JS_NewObjectProto(runtime->context, JS_NULL);
+        JSValue exports = JS_UNDEFINED;
+        bool bridge_ready = !JS_IsException(caps)
             && js_rt_install_native(
-                runtime->context, global, &runtime_media_capture_command);
+                runtime->context, caps, &runtime_media_capture_command);
         if (bridge_ready) {
-            evaluated = runtime_evaluate_bootstrap_profiled(
+            JSValueConst argv[1] = { caps };
+            evaluated = runtime_evaluate_bootstrap_installer(
                 runtime, TILEFINCH_BOOTSTRAP_SOURCE_ARGS(
                              browser_bootstrap_media_capture,
                              browser_bootstrap_media_capture_bytecode),
                 "<browser-media-capture-lazy>",
-                &browser_bootstrap_media_capture_bytecode, false, trace,
-                &total_us, &compile_us);
+                &browser_bootstrap_media_capture_bytecode, trace,
+                &total_us, &compile_us, 1, argv, &exports);
         }
-        if (evaluated) {
-            JSValue event = JS_GetProperty(runtime->context, global,
-                                           event_atom);
-            JSValue track = JS_GetProperty(runtime->context, global,
-                                           track_atom);
+        if (evaluated && JS_IsObject(exports)) {
+            JSValue event = JS_GetPropertyStr(runtime->context, exports,
+                                              "hostEvent");
+            JSValue track = JS_GetPropertyStr(runtime->context, exports,
+                                              "streamTrack");
             if (JS_IsFunction(runtime->context, event)
-                && JS_IsFunction(runtime->context, track)
-                && JS_DeleteProperty(runtime->context, global, event_atom, 0)
-                       > 0
-                && JS_DeleteProperty(runtime->context, global, track_atom, 0)
-                       > 0) {
+                && JS_IsFunction(runtime->context, track)) {
                 JS_FreeValue(runtime->context,
                              runtime->media_capture_host_event);
                 JS_FreeValue(runtime->context,
@@ -1841,111 +1819,40 @@ static bool runtime_load_lazy_bootstrap_module(
                 JS_FreeValue(runtime->context, track);
                 evaluated = false;
             }
+        } else if (evaluated) {
+            evaluated = false;
         }
-        if (command_atom != JS_ATOM_NULL) {
-            (void) JS_DeleteProperty(
-                runtime->context, global, command_atom, 0);
-            JS_FreeAtom(runtime->context, command_atom);
-        }
-        if (event_atom != JS_ATOM_NULL)
-            JS_FreeAtom(runtime->context, event_atom);
-        if (track_atom != JS_ATOM_NULL)
-            JS_FreeAtom(runtime->context, track_atom);
-        JS_FreeValue(runtime->context, global);
+        JS_FreeValue(runtime->context, exports);
+        JS_FreeValue(runtime->context, caps);
 #endif
     } else if (feature == LAZY_BOOTSTRAP_OPFS) {
-        JSValue global = JS_GetGlobalObject(runtime->context);
-        JSAtom bridge_atom = JS_NewAtom(
-            runtime->context, "__tilefinchOpfsCommand");
-        JSAtom storage_atom = JS_NewAtom(
-            runtime->context, "__tilefinchOpfsStorageManager");
-        JSAtom writable_atom = JS_NewAtom(
-            runtime->context, "__tilefinchOpfsWritableStream");
-        bool bridge_ready = prerequisites && !JS_IsException(global)
+        JSValue caps = JS_NewObjectProto(runtime->context, JS_NULL);
+        bool bridge_ready = prerequisites && !JS_IsException(caps)
             && JS_IsFunction(runtime->context,
                              runtime->streams_writable_stream)
-            && bridge_atom != JS_ATOM_NULL
-            && storage_atom != JS_ATOM_NULL
-            && writable_atom != JS_ATOM_NULL
+            && JS_IsObject(runtime->opfs_storage_manager)
             && js_rt_install_native(
-                runtime->context, global, &runtime_opfs_command)
-            && JS_DefinePropertyValue(
-                   runtime->context, global, storage_atom,
+                runtime->context, caps, &runtime_opfs_command)
+            && js_rt_define_prop_flags(
+                   runtime->context, caps, "storageManager",
                    JS_DupValue(runtime->context,
-                               runtime->opfs_storage_manager),
-                   JS_PROP_CONFIGURABLE) > 0
-            && JS_DefinePropertyValue(
-                   runtime->context, global, writable_atom,
+                               runtime->opfs_storage_manager), 0) > 0
+            && js_rt_define_prop_flags(
+                   runtime->context, caps, "WritableStream",
                    JS_DupValue(runtime->context,
-                               runtime->streams_writable_stream),
-                   JS_PROP_CONFIGURABLE) > 0;
+                               runtime->streams_writable_stream), 0) > 0;
         if (bridge_ready) {
-            evaluated = runtime_evaluate_bootstrap_profiled(
+            JSValueConst argv[1] = { caps };
+            evaluated = runtime_evaluate_bootstrap_installer(
                 runtime, TILEFINCH_BOOTSTRAP_SOURCE_ARGS(
                              browser_bootstrap_opfs,
                              browser_bootstrap_opfs_bytecode),
                 "<browser-opfs-lazy>", &browser_bootstrap_opfs_bytecode,
-                false, trace, &total_us, &compile_us);
+                trace, &total_us, &compile_us, 1, argv, NULL);
         }
-        if (bridge_atom != JS_ATOM_NULL) {
-            (void) JS_DeleteProperty(
-                runtime->context, global, bridge_atom, 0);
-            JS_FreeAtom(runtime->context, bridge_atom);
-        }
-        if (storage_atom != JS_ATOM_NULL) {
-            (void) JS_DeleteProperty(
-                runtime->context, global, storage_atom, 0);
-            JS_FreeAtom(runtime->context, storage_atom);
-        }
-        if (writable_atom != JS_ATOM_NULL) {
-            (void) JS_DeleteProperty(
-                runtime->context, global, writable_atom, 0);
-            JS_FreeAtom(runtime->context, writable_atom);
-        }
-        JS_FreeValue(runtime->context, global);
+        JS_FreeValue(runtime->context, caps);
     }
     if (!runtime_lazy_test_probes(runtime, false)) evaluated = false;
-#ifdef TILEFINCH_GAME_AUDIO_REFERENCE
-    if (evaluated && feature == LAZY_BOOTSTRAP_GAME_AUDIO
-        && !runtime->game_audio_internal_slots) {
-        JSValue global = JS_GetGlobalObject(runtime->context);
-        runtime->game_audio_host_suspend = JS_GetPropertyStr(
-            runtime->context, global,
-            "__tilefinchSuspendGameAudioFromHost");
-        runtime->game_audio_host_complete = JS_GetPropertyStr(
-            runtime->context, global,
-            "__tilefinchCompleteGameAudioVoice");
-        JSAtom suspend_atom = JS_NewAtom(
-            runtime->context, "__tilefinchSuspendGameAudioFromHost");
-        JSAtom complete_atom = JS_NewAtom(
-            runtime->context, "__tilefinchCompleteGameAudioVoice");
-        bool functions_ok = JS_IsFunction(
-                runtime->context, runtime->game_audio_host_suspend)
-            && JS_IsFunction(
-                runtime->context, runtime->game_audio_host_complete);
-        bool suspend_deleted = suspend_atom != JS_ATOM_NULL
-            && JS_DeleteProperty(
-                   runtime->context, global, suspend_atom, 0) > 0;
-        bool complete_deleted = complete_atom != JS_ATOM_NULL
-            && JS_DeleteProperty(
-                   runtime->context, global, complete_atom, 0) > 0;
-        bool captured = functions_ok && suspend_deleted && complete_deleted;
-        if (suspend_atom != JS_ATOM_NULL)
-            JS_FreeAtom(runtime->context, suspend_atom);
-        if (complete_atom != JS_ATOM_NULL)
-            JS_FreeAtom(runtime->context, complete_atom);
-        JS_FreeValue(runtime->context, global);
-        if (!captured) {
-            JS_FreeValue(runtime->context,
-                         runtime->game_audio_host_suspend);
-            runtime->game_audio_host_suspend = JS_UNDEFINED;
-            JS_FreeValue(runtime->context,
-                         runtime->game_audio_host_complete);
-            runtime->game_audio_host_complete = JS_UNDEFINED;
-            evaluated = false;
-        }
-    }
-#endif
     runtime->lazy_loading_feature = outer_loading;
     runtime->lazy_hook_claimed = outer_claimed;
     *state = evaluated ? 2 : 3;
@@ -2376,12 +2283,14 @@ static JSValue js_runtime_create_worker_realm(
     if (initializer != NULL) JS_FreeCString(context, initializer);
     if (!ok) {
         JSValue exception = JS_IsException(initializer_result)
+            || JS_HasException(realm)
             ? JS_GetException(realm) : JS_UNDEFINED;
         JS_FreeValue(realm, initializer_result);
         JS_FreeValue(realm, global);
         JS_FreeContext(realm);
-        return JS_IsUndefined(exception)
-            ? JS_EXCEPTION : JS_Throw(context, exception);
+        if (!JS_IsUndefined(exception)) return JS_Throw(context, exception);
+        return JS_HasException(context)
+            ? JS_EXCEPTION : JS_ThrowOutOfMemory(context);
     }
     JS_FreeValue(realm, initializer_result);
     host->worker_realms[slot].context = realm;
@@ -2427,11 +2336,16 @@ static JSValue js_runtime_run_worker(
         return JS_ThrowTypeError(context, "invalid worker invocation");
     size_t source_length = 0;
     const char *source = JS_ToCStringLen(context, &source_length, argv[1]);
+    if (source == NULL) return JS_EXCEPTION;
     const char *url = JS_ToCString(context, argv[2]);
+    if (url == NULL) {
+        JS_FreeCString(context, source);
+        return JS_EXCEPTION;
+    }
     int32_t operation = 0;
     if (argc > 3 && JS_ToInt32(context, &operation, argv[3]) < 0) {
-        if (source != NULL) JS_FreeCString(context, source);
-        if (url != NULL) JS_FreeCString(context, url);
+        JS_FreeCString(context, source);
+        JS_FreeCString(context, url);
         return JS_EXCEPTION;
     }
     TilefinchCredentialsMode module_credentials =
@@ -2439,8 +2353,8 @@ static JSValue js_runtime_run_worker(
     if (operation == 1 && argc > 4 && !JS_IsUndefined(argv[4])) {
         const char *credentials = JS_ToCString(context, argv[4]);
         if (credentials == NULL) {
-            if (source != NULL) JS_FreeCString(context, source);
-            if (url != NULL) JS_FreeCString(context, url);
+            JS_FreeCString(context, source);
+            JS_FreeCString(context, url);
             return JS_EXCEPTION;
         }
         if (strcmp(credentials, "omit") == 0) {
@@ -2449,26 +2363,25 @@ static JSValue js_runtime_run_worker(
             module_credentials = TILEFINCH_CREDENTIALS_INCLUDE;
         } else if (strcmp(credentials, "same-origin") != 0) {
             JS_FreeCString(context, credentials);
-            if (source != NULL) JS_FreeCString(context, source);
-            if (url != NULL) JS_FreeCString(context, url);
+            JS_FreeCString(context, source);
+            JS_FreeCString(context, url);
             return JS_ThrowTypeError(
                 context, "invalid module Worker credentials mode");
         }
         JS_FreeCString(context, credentials);
     }
-    if (source == NULL || url == NULL) {
-        if (source != NULL) JS_FreeCString(context, source);
-        if (url != NULL) JS_FreeCString(context, url);
-        return JS_EXCEPTION;
-    }
     const TilefinchContentSecurityPolicy *csp =
         &bridge->document->content_security_policy;
-    bool allowed = operation == 3
-        || (operation == 4 && bridge->dynamic_code_allowed)
-        || (operation == 2
-            ? tilefinch_csp_allows_request(
-                  csp, TILEFINCH_DESTINATION_SCRIPT, url)
-            : tilefinch_csp_allows_worker(csp, url));
+    bool allowed = operation == 3 ? true
+        : operation == 4
+            ? tilefinch_security_gate_eval_allowed(
+                  csp, TILEFINCH_SECURITY_EVAL_WORKER_TIMER,
+                  bridge->dynamic_code_allowed)
+        : operation == 2
+            ? tilefinch_csp_allows_request_granted(
+                  csp, TILEFINCH_DESTINATION_SCRIPT, url,
+                  TILEFINCH_CSP_GRANT_PARSER_INSERTED)
+            : tilefinch_csp_allows_worker(csp, url);
     if (!allowed || source_length > bridge->maximum_script_file_bytes) {
         JS_FreeCString(context, source);
         JS_FreeCString(context, url);
@@ -2497,12 +2410,14 @@ static JSValue js_runtime_run_worker(
     /* Classic scripts use the worker global directly. Module workers compile
        as actual modules: tokens in strings/comments are never rewritten, the
        top-level this value is undefined, and import.meta comes from QuickJS. */
-    JSContext *realm = js_runtime_worker_realm_context(bridge->host, argv[0]);
-    if (realm == NULL) {
+    JSContext *found_realm = js_runtime_worker_realm_context(
+        bridge->host, argv[0]);
+    if (found_realm == NULL) {
         JS_FreeCString(context, source);
         JS_FreeCString(context, url);
         return JS_ThrowTypeError(context, "worker realm is not active");
     }
+    JSContext *realm = JS_DupContext(found_realm);
 #if defined(CONFIG_PROPERTY_FAULT_TRACE)
     js_runtime_configure_property_fault_trace(JS_GetRuntime(realm));
 #endif
@@ -2529,6 +2444,10 @@ static JSValue js_runtime_run_worker(
             JS_FreeValue(realm, result);
             result = JS_Throw(realm, reason);
         }
+    } else if (operation == 3) {
+        result = JS_Eval(
+            realm, source, source_length, url,
+            JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_TRUSTED);
     } else {
         result = JS_Eval(
             realm, source, source_length, url, JS_EVAL_TYPE_GLOBAL);
@@ -2537,8 +2456,10 @@ static JSValue js_runtime_run_worker(
     JS_FreeCString(context, url);
     if (JS_IsException(result)) {
         JSValue exception = JS_GetException(realm);
+        JS_FreeContext(realm);
         return JS_Throw(context, exception);
     }
+    JS_FreeContext(realm);
     return result;
 }
 
@@ -2861,7 +2782,7 @@ bool js_runtime_evaluate_bootstrap_sequence(
                 host, (LazyBootstrapFeature) step->lazy);
             break;
         case RUNTIME_BOOTSTRAP_HOST_CHANNEL:
-            ok = runtime_define_host_channel(host, true);
+            ok = runtime_define_host_channel(host, true, NULL);
             break;
         case RUNTIME_BOOTSTRAP_EVALUATE:
         default:
@@ -2929,6 +2850,8 @@ static const char *const runtime_promise_operations[] = {
     "Permissions\0query",
     "ReadableStream\0cancel",
     "ReadableStream\0pipeTo",
+    "ReadableStreamBYOBReader\0cancel",
+    "ReadableStreamBYOBReader\0read",
     "ReadableStreamDefaultReader\0cancel",
     "ReadableStreamDefaultReader\0read",
     "Request\0arrayBuffer",
@@ -3050,9 +2973,8 @@ JSValue js_rt_unresolved_promise_operations(JSContext *context,
         char name[96];
         snprintf(name, sizeof(name), "%s.%s", interface,
                  interface + strlen(interface) + 1u);
-        if (JS_DefinePropertyValueUint32(context, unresolved, count++,
-                                         JS_NewString(context, name),
-                                         JS_PROP_C_W_E) < 0) {
+        if (js_rt_define_index(context, unresolved, count++,
+                               JS_NewString(context, name)) < 0) {
             JS_FreeValue(context, unresolved);
             unresolved = JS_EXCEPTION;
         }

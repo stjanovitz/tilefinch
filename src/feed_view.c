@@ -1,4 +1,5 @@
 #include "tilefinch/feed_view.h"
+#include "tilefinch/fetch.h"
 #include "tilefinch/session.h"
 #ifndef TILEFINCH_LIBRARY
 #include "tilefinch/ui_language.h"
@@ -310,7 +311,8 @@ static bool address(const char *base, char *s, char *out)
     Span a = trim((Span){s, strlen(s)});
     if (!a.n || *a.s == '#') return false;
     s[(a.s - s) + a.n] = 0;
-    return tilefinch_url_resolve(base, a.s, out, TILEFINCH_URL_SERIALIZED_LIMIT);
+    return tilefinch_url_resolve(base, a.s, out, TILEFINCH_URL_SERIALIZED_LIMIT)
+        && !fetch_origin_blocked(out);
 }
 
 static bool entry(Writer *w, const char *url)

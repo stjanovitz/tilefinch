@@ -177,10 +177,8 @@ bool script_runtime_inline_data_candidate(
 }
 
 ScriptInlineDataEvaluation script_runtime_evaluate_inline_data(
-    ScriptRuntime *runtime, lxb_dom_node_t *script_node,
-    size_t *source_bytes)
+    ScriptRuntime *runtime, lxb_dom_node_t *script_node)
 {
-    if (source_bytes != NULL) *source_bytes = 0;
     if (runtime == NULL || script_node == NULL) {
         return SCRIPT_INLINE_DATA_FAILED;
     }
@@ -234,12 +232,16 @@ ScriptInlineDataEvaluation script_runtime_evaluate_inline_data(
     ScriptCurrentScriptScope previous_current_script = {
         .value = JS_UNDEFINED
     };
-    bool evaluated = js_rt_current_script_scope_begin(
+    bool scoped = js_rt_current_script_scope_begin(
         runtime->context, script_node, false, &previous_current_script,
         &runtime->result);
+    bool evaluated = scoped;
     JSValue global = evaluated
         ? JS_GetGlobalObject(runtime->context) : JS_UNDEFINED;
-    if (evaluated && JS_IsException(global)) evaluated = false;
+    if (evaluated && JS_IsException(global)) {
+        js_rt_record_exception(runtime->context, &runtime->result);
+        evaluated = false;
+    }
     for (size_t i = 0; i < item_count; i++) {
         if (!evaluated) {
             JS_FreeValue(runtime->context, values[i]);
@@ -248,11 +250,14 @@ ScriptInlineDataEvaluation script_runtime_evaluate_inline_data(
         int set = JS_SetPropertyStr(
             runtime->context, global, items[i].property, values[i]);
         values[i] = JS_UNDEFINED;
-        if (set < 0) evaluated = false;
+        if (set < 0) {
+            js_rt_record_exception(runtime->context, &runtime->result);
+            evaluated = false;
+        }
     }
     JS_FreeValue(runtime->context, global);
     if (evaluated) evaluated = js_rt_runtime_run_jobs(runtime);
-    if (!js_rt_current_script_scope_end(
+    if (scoped && !js_rt_current_script_scope_end(
             runtime->context, &previous_current_script,
             &runtime->result)) evaluated = false;
     budget_free(runtime->budget, copy);
@@ -261,7 +266,6 @@ ScriptInlineDataEvaluation script_runtime_evaluate_inline_data(
     if (evaluated) runtime->result.scripts_evaluated++;
     runtime->result.success = evaluated;
     js_rt_runtime_finish_slice_state(runtime);
-    if (source_bytes != NULL) *source_bytes = source_length;
     return evaluated ? SCRIPT_INLINE_DATA_APPLIED
                      : SCRIPT_INLINE_DATA_FAILED;
 }

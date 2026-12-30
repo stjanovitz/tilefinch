@@ -336,6 +336,15 @@ static void style_apply_modern_properties(const Stylesheet *sheet,
 
     if ((mask & STYLE_MODERN_TYPOGRAPHY) != 0) {
         uint8_t typography = sheet->modern_typography_mask;
+        if ((typography & STYLE_MODERN_TYPOGRAPHY_NUMERIC) != 0
+            && retained_modern_value(sheet, lookup, "font-variant-numeric", value)
+            && !modern_keyword(value, "inherit") && !modern_keyword(value, "unset")) {
+            style->word_break_mode &= (uint8_t) ~(STYLE_TABULAR_NUMS | STYLE_PROPORTIONAL_NUMS);
+            if (modern_keyword(value, "tabular-nums"))
+                style->word_break_mode |= STYLE_TABULAR_NUMS;
+            else if (modern_keyword(value, "proportional-nums"))
+                style->word_break_mode |= STYLE_PROPORTIONAL_NUMS;
+        }
         if ((typography & STYLE_MODERN_TYPOGRAPHY_HYPHENS) != 0
             && retained_modern_value(sheet, lookup, "hyphens", value)) {
             if (modern_keyword(value, "none")) {
@@ -1655,6 +1664,21 @@ static TILEFINCH_OUT_OF_LINE void style_default_disabled(
 static void style_record_logical_axes(const Stylesheet *sheet,
                                       const ComputedStyle *style);
 
+static void style_inherit_row_group(ComputedStyle *style, const ComputedStyle *parent)
+{
+    if (parent != NULL
+        && (parent->display == DISPLAY_TABLE_ROW_GROUP
+            || parent->display == DISPLAY_TABLE_HEADER_GROUP
+            || parent->display == DISPLAY_TABLE_FOOTER_GROUP)) {
+        style->order = parent->order;
+        if (parent->has_background) {
+            style->has_background = true;
+            style->background = parent->background;
+            style->background_alpha = parent->background_alpha;
+        }
+    }
+}
+
 static ComputedStyle default_style(const Stylesheet *sheet,
                                    lxb_dom_node_t *node,
                                    const ComputedStyle *parent)
@@ -1666,18 +1690,7 @@ static ComputedStyle default_style(const Stylesheet *sheet,
         || tag == LXB_TAG_SELECT || tag == LXB_TAG_BUTTON) {
         style.appearance = APPEARANCE_AUTO;
     }
-    if (parent != NULL) {
-        if (parent->display == DISPLAY_TABLE_ROW_GROUP
-            || parent->display == DISPLAY_TABLE_HEADER_GROUP
-            || parent->display == DISPLAY_TABLE_FOOTER_GROUP) {
-            style.order = parent->order;
-            if (parent->has_background) {
-                style.has_background = true;
-                style.background = parent->background;
-                style.background_alpha = parent->background_alpha;
-            }
-        }
-    }
+    style_inherit_row_group(&style, parent);
     if (style_element_is_ua_block(tag)) {
         style.display = DISPLAY_BLOCK;
         style.list_item = tag == LXB_TAG_LI;
@@ -5266,6 +5279,8 @@ static void style_apply_animations(const Stylesheet *sheet,
         : style_animation_layer(sheet, node, pseudo, &length);
     scratch->animation_ready = true;
     if (text == NULL) return;
+    /* The modern properties read this text after the style attribute's. */
+    if (pseudo == PSEUDO_NONE) scratch->inline_modern_present = true;
     if (style_text_has_logical_property(text, length))
         style_record_logical_axes(sheet, style);
     if (style_text_has_font_relative_unit(text, length)) {
@@ -5744,12 +5759,57 @@ static void style_materialize_generated_scalar(
     if (style->generated_text == NULL) style->generated_text_length = 0;
 }
 
+static void style_finish_node_paint(const Stylesheet *sheet, ComputedStyle *style,
+                                    const ComputedStyle *parent, bool box)
+{
+    if (style->border_color == UINT32_MAX) {
+        style->border_color = style->color;
+        style->border_alpha = style->color_alpha;
+    }
+    if (box && style->background_current_color) {
+        style->background = style->color;
+        style->background_alpha = style->color_alpha;
+        style->has_background = style->color_alpha != 0;
+    }
+    if (computed_style_paint_stack_id(style) != 0)
+        style_finish_text_paint((Stylesheet *) sheet, style, parent);
+    if ((style->text_decoration_state & STYLE_TEXT_OFFSET_EM) != 0)
+        style_finish_underline_offset(style);
+}
+
+/* Fast inherited style for non-element (text) nodes: no CSS selector or
+   presentational attribute can match them, so computing inherited fields
+   directly avoids rule-index setup and keeps them out of L1/L2 style caches. */
+ComputedStyle style_for_non_element(const Stylesheet *sheet,
+                                    lxb_dom_node_t *node,
+                                    const ComputedStyle *parent)
+{
+    ComputedStyle style = style_initial_inherited(sheet, parent);
+    style_inherit_row_group(&style, parent);
+    resolve_font_size(&style, parent, false);
+    if (sheet != NULL && node != NULL && sheet->modern_property_mask != 0) {
+        StyleModernLookup lookup = {0};
+        style_apply_modern_properties(
+            sheet, node, &lookup, parent, &style, false);
+    }
+    resolve_overflow_axes(&style);
+    resolve_relative_line_height(&style);
+    style_finish_node_paint(sheet, &style, parent, false);
+    return style;
+}
+
 /* The whole resolution (cascade, retained modern properties, var() walks)
    is one class-token scope: those later steps test the same class lists
    against hundreds of candidate rules. */
 ComputedStyle style_for_node(const Stylesheet *sheet, lxb_dom_node_t *node,
                              const ComputedStyle *parent)
 {
+#ifdef TILEFINCH_TEST_FAULTS
+    tilefinch_test_faults()->style_for_node_calls++;
+#endif
+    if (node == NULL || node->type != LXB_DOM_NODE_TYPE_ELEMENT) {
+        return style_for_non_element(sheet, node, parent);
+    }
     style_class_tokens_scope_begin(sheet);
     ComputedStyle style = style_for_node_scoped(sheet, node, parent);
     style_materialize_generated_scalar(sheet, &style);
@@ -5946,19 +6006,7 @@ static ComputedStyle style_for_node_scoped(const Stylesheet *sheet,
     /* Negative gap values retain an integral percentage until layout has
        the appropriate inline/block percentage basis. */
     style_finish_border_widths(&style);
-    if (style.border_color == UINT32_MAX) {
-        style.border_color = style.color;
-        style.border_alpha = style.color_alpha;
-    }
-    if (style.background_current_color) {
-        style.background = style.color;
-        style.background_alpha = style.color_alpha;
-        style.has_background = style.color_alpha != 0;
-    }
-    if (computed_style_paint_stack_id(&style) != 0)
-        style_finish_text_paint((Stylesheet *) sheet, &style, parent);
-    if ((style.text_decoration_state & STYLE_TEXT_OFFSET_EM) != 0)
-        style_finish_underline_offset(&style);
+    style_finish_node_paint(sheet, &style, parent, true);
     /* Shadow composition: a host's light child that the flat tree leaves
        out (unassigned, or assigned to a slot that does not render) has no
        box. Like closed <details> content this is a rendering constraint,
@@ -6216,17 +6264,29 @@ static ComputedStyle style_resolve_pseudo(const Stylesheet *sheet, lxb_dom_node_
     bool saved_layer_valid = had_layer_base && sheet->layer_base->key != 0;
     if (saved_layer_valid) saved_layer_base = *sheet->layer_base;
     if (had_layer_base) sheet->layer_base->key = 0;
+    const ComputedStyle initial_style = style;
     sheet->resolve_scratch->animation_seen = false;
     sheet->resolve_scratch->animation_ready = false;
-    for (size_t phase = 0; phase < 4; phase++) {
-        if (phase == CASCADE_AUTHOR_IMPORTANT && sheet->has_motion_keyframes
-            && sheet->resolve_scratch->animation_seen)
-            style_apply_animations(sheet, node, pseudo, &style, parent,
-                                   false);
-        style_apply_matching_range(
-            sheet, parent, node, &subject, &index_plan, pseudo,
-            sheet->cascade_starts[phase], sheet->cascade_ends[phase],
-            &style, false, retained, record, shadow_contexts, NULL);
+    for (unsigned pass = 0; pass < 2u; pass++) {
+        if (pass != 0) {
+            style = initial_style;
+            if (had_layer_base) sheet->layer_base->key = 0;
+        }
+        for (size_t phase = 0; phase < 4; phase++) {
+            if (phase == CASCADE_AUTHOR_IMPORTANT && sheet->has_motion_keyframes
+                && sheet->resolve_scratch->animation_seen)
+                style_apply_animations(sheet, node, pseudo, &style, parent,
+                                       false);
+            style_apply_matching_range(
+                sheet, parent, node, &subject, &index_plan, pseudo,
+                sheet->cascade_starts[phase], sheet->cascade_ends[phase],
+                &style, false, retained, pass == 0 && record, shadow_contexts,
+                NULL);
+        }
+        if (!(sheet->has_motion_keyframes
+              && sheet->resolve_scratch->animation_seen
+              && !sheet->resolve_scratch->animation_ready))
+            break;
     }
     if (record) style_retained_commit(sheet, node, pseudo);
     if (sheet->color_basis_reads != color_basis_reads
@@ -6264,19 +6324,7 @@ static ComputedStyle style_resolve_pseudo(const Stylesheet *sheet, lxb_dom_node_
     }
     style_finish_border_widths(&style);
     style_resolve_stretches(sheet, parent, &style);
-    if (style.border_color == UINT32_MAX) {
-        style.border_color = style.color;
-        style.border_alpha = style.color_alpha;
-    }
-    if (style.background_current_color) {
-        style.background = style.color;
-        style.background_alpha = style.color_alpha;
-        style.has_background = style.color_alpha != 0;
-    }
-    if (computed_style_paint_stack_id(&style) != 0)
-        style_finish_text_paint((Stylesheet *) sheet, &style, parent);
-    if ((style.text_decoration_state & STYLE_TEXT_OFFSET_EM) != 0)
-        style_finish_underline_offset(&style);
+    style_finish_node_paint(sheet, &style, parent, true);
     if (text_decoration_propagation_boundary(NULL, &style)) {
         style_set_ancestor_text_decoration(&style, false, 0);
         style.text_decoration_state &= ~STYLE_TEXT_STRUCK_ANCESTOR;

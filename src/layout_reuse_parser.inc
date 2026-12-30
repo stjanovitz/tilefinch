@@ -208,6 +208,20 @@ static bool layout_frontier_was_nonempty(lxb_dom_node_t *last)
    `moved` when a node may have moved in from elsewhere this period: the
    new children's subtrees then go too. False when a :has() note reset the
    cache. */
+static bool layout_reuse_inside_text_control(const lxb_dom_node_t *node)
+{
+    size_t depth = 0;
+    for (const lxb_dom_node_t *at = node;
+         at != NULL && depth++ < 64u;
+         at = at->parent) {
+        if (at->type == LXB_DOM_NODE_TYPE_ELEMENT
+            && (at->local_name == LXB_TAG_TEXTAREA
+                || at->local_name == LXB_TAG_OPTION))
+            return true;
+    }
+    return false;
+}
+
 static bool layout_reuse_parser_appended(LayoutReuseCache *cache,
                                          const LayoutSheetFacts *facts,
                                          lxb_dom_node_t *parent,
@@ -217,6 +231,22 @@ static bool layout_reuse_parser_appended(LayoutReuseCache *cache,
     bool was_nonempty = last != NULL && layout_frontier_was_nonempty(last);
     bool element = false, nonempty = was_nonempty;
     size_t notes = 0;
+    /* A control changes its form's, its fieldset's and its radio group's
+       state wherever they are, which no key or ancestor of it tells.
+       Applies whenever any rule reads control validity/choice state (e.g.
+       form:invalid), even without :has(). */
+    if (layout_reuse_reads_controls(cache)) {
+        bool controls = layout_reuse_inside_text_control(parent);
+        for (lxb_dom_node_t *child = first; child != NULL && !controls;
+             child = child->next)
+            controls = child->type == LXB_DOM_NODE_TYPE_ELEMENT
+                && style_tree_holds_controls(child, false, 512u);
+        if (controls) {
+            lxb_dom_node_t *anywhere = NULL;
+            layout_reuse_cache_invalidate_checked(cache, &anywhere, 1);
+            if (cache->sheet == NULL) return false;
+        }
+    }
     for (lxb_dom_node_t *child = first; child != NULL; child = child->next) {
         bool is_element = child->type == LXB_DOM_NODE_TYPE_ELEMENT;
         /* Text is visible to selectors only through :empty: the first
@@ -391,6 +421,14 @@ static void layout_reuse_parser_advance(LayoutReuseCache *cache,
             /* Text that was empty: the parent's :empty. */
             if (frontier->text_length == 0 && grown != NULL)
                 kept = layout_reuse_parser_disordered(cache, grown);
+            /* Streaming text growth inside <textarea>/<option> updates form
+               control value/validity even when no new DOM node was appended. */
+            if (kept && layout_reuse_reads_controls(cache)
+                && layout_reuse_inside_text_control(grown)) {
+                lxb_dom_node_t *anywhere = NULL;
+                layout_reuse_cache_invalidate_checked(cache, &anywhere, 1);
+                kept = cache->sheet != NULL;
+            }
             break;
         }
         if (!leaf) {

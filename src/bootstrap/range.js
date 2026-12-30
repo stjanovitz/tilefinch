@@ -3,24 +3,20 @@
    module; see Module boundaries in README.md). The host lends the dom.js
    share for this evaluation only so live range mutation hooks install on
    first Range construction. */
-(() => {
+((caps) => {
   const { defineProperty, push, Node, Element, DOMRect, DOMException,
-    TypeError, Set, Array } = globalThis.__tilefinchEventInterfaces;
-  const domShared = globalThis.__tilefinchDomShared;
-  delete globalThis.__tilefinchDomShared;
+    TypeError, Set, Array, arrayIndexOf: indexOf,
+    nodeCompareDocumentPosition: domPosition, nodeContains: contains,
+    setHas: has, setAdd: add } = globalThis.__tilefinchEventInterfaces;
+  const { domShared } = caps;
   const { document } = globalThis,
     ancestorLimit = globalThis.__tilefinchAncestorLimit,
     TrustedWeakRef = domShared.trustedWeakRef,
     trustedWeakRefDeref = domShared.trustedWeakRefDeref,
-    indexOf = Function.call.bind(Array.prototype.indexOf),
-    domPosition = Function.call.bind(Node.prototype.compareDocumentPosition),
-    contains = Function.call.bind(Node.prototype.contains),
-    has = Function.call.bind(Set.prototype.has),
-    add = Function.call.bind(Set.prototype.add),
     rangeTag = Symbol.toStringTag;
-  /* Past the limit the oldest ranges stop following mutations (their
-     boundaries keep their last values) instead of a new one throwing. */
-  const liveRanges = [], liveRangeLimit = 4096, liveRangeDrop = 256;
+  // A new Range at (document, 0) cannot move on mutation. Only enlist
+  // it when setting a boundary, never evict another live selection.
+  const liveRanges = [], liveRangeLimit = 4096;
   const visitRanges = (visit) => {
     let kept = 0;
     for (let i = 0; i < liveRanges.length; i++) {
@@ -140,13 +136,11 @@
   const nodeExtent = (node) => isCharacterDataNode(node)
     ? node.data.length : node?.childNodes?.length || 0;
   const boundedOffset = (node, value) => {
-    value = Number(value);
-    if (
-      !node ||
-      !Number.isInteger(value) ||
-      value < 0 ||
-      value > nodeExtent(node)
-    )
+    if (!(node instanceof Node)) throw new TypeError("Node required");
+    value = value >>> 0;
+    if (node.nodeType === Node.DOCUMENT_TYPE_NODE)
+      throw new DOMException("Invalid range container", "InvalidNodeTypeError");
+    if (value > nodeExtent(node))
       throw new DOMException("Invalid range offset", "IndexSizeError");
     return value;
   };
@@ -385,19 +379,20 @@
     };
   class Range {
     #points;
+    #live = false;
     constructor() {
-      if (liveRanges.length >= liveRangeLimit) visitRanges(null);
-      if (liveRanges.length >= liveRangeLimit) {
-        const kept = liveRanges.length - liveRangeDrop;
-        for (let i = 0; i < kept; i++)
-          liveRanges[i] = liveRanges[i + liveRangeDrop];
-        liveRanges.length = kept;
-      }
       this.#points = {
         start: { node: document, offset: 0 },
         end: { node: document, offset: 0 },
       };
+    }
+    #track() {
+      if (this.#live) return;
+      if (liveRanges.length >= liveRangeLimit) visitRanges(null);
+      if (liveRanges.length >= liveRangeLimit)
+        throw new DOMException("Live range limit reached", "QuotaExceededError");
       push(liveRanges, new TrustedWeakRef(this.#points));
+      this.#live = true;
       domShared.rangeMutation = adjustRanges;
       domShared.rangeSplit = splitRanges;
       domShared.rangeMerge = mergeRanges;
@@ -408,10 +403,12 @@
     get endContainer() { return this.#points.end.node; }
     get endOffset() { return this.#points.end.offset; }
     #setStart(node, offset) {
+      this.#track();
       this.#points.start.node = node;
       this.#points.start.offset = offset;
     }
     #setEnd(node, offset) {
+      this.#track();
       this.#points.end.node = node;
       this.#points.end.offset = offset;
     }
@@ -476,7 +473,7 @@
       }
     }
     selectNodeContents(node) {
-      if (!(node instanceof Node)) throw new TypeError("Node required");
+      boundedOffset(node, 0);
       this.#setStart(node, 0);
       this.#setEnd(node, nodeExtent(node));
     }
@@ -649,8 +646,9 @@
     toString() {
       const start = this.startContainer, end = this.endContainer,
         startOffset = this.startOffset, endOffset = this.endOffset;
-      if (start === end && isTextNode(start))
-        return start.data.substring(startOffset, endOffset);
+      if (start === end && isCharacterDataNode(start))
+        return isTextNode(start)
+          ? start.data.substring(startOffset, endOffset) : "";
       let text = isTextNode(start) ? start.data.substring(startOffset) : "",
         at = isCharacterDataNode(start)
           ? followingNode(start)
@@ -665,44 +663,66 @@
       return text;
     }
     getBoundingClientRect() {
-      const boxes = this.getClientRects();
-      if (!boxes.length) return new DOMRect();
+      let first;
       let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
-      for (const box of boxes) {
-        if (!box.width || !box.height) continue;
+      this.#visitRects(box => {
+        first ??= box;
+        if (!box.width && !box.height) return;
         left = Math.min(left, box.left);
         top = Math.min(top, box.top);
         right = Math.max(right, box.right);
         bottom = Math.max(bottom, box.bottom);
-      }
-      return left === Infinity ? boxes[0] : new DOMRect(left, top, right - left, bottom - top);
+      });
+      return left === Infinity ? first ?? new DOMRect()
+        : new DOMRect(left, top, right - left, bottom - top);
     }
     getClientRects() {
-      const start = this.startContainer, end = this.endContainer, boxes = [];
-      if (!start.isConnected || !end.isConnected) return domShared.rectList(null);
+      const boxes = [];
+      this.#visitRects(box => {
+        if (boxes.length >= 4096 || (boxes.length >= 256 && !(boxes.length % 128)
+            && !domShared.mayGrow(boxes.length)))
+          throw new DOMException("Range rectangle limit reached", "QuotaExceededError");
+        push(boxes, box);
+      });
+      return domShared.rectList(null, null, boxes);
+    }
+    #visitRects(emit) {
+      const start = this.startContainer, end = this.endContainer;
+      if (!start.isConnected || !end.isConnected) return;
       let at = isCharacterDataNode(start) ? start :
         start.childNodes[this.startOffset] ?? followingNode(start);
       const stop = isCharacterDataNode(end) ? followingNode(end) :
         end.childNodes[this.endOffset] ?? followingNode(end);
-      for (let visits = 0; at && at !== stop && visits < 512 && boxes.length < 256; visits++) {
+      for (let visits = 0; at && at !== stop; visits++) {
+        if (visits >= 65536)
+          throw new DOMException("Range traversal limit reached", "QuotaExceededError");
         if (isTextNode(at)) {
-          const fields = domShared.rangeText(at, at === start ? this.startOffset : 0,
-            at === end ? this.endOffset : 0xffffffff);
-          for (let i = 0; fields && i < fields.length && boxes.length < 256; i += 4) {
-            const [x, y, w, h] = [fields[i], fields[i + 1], fields[i + 2], fields[i + 3]],
-              previous = boxes[boxes.length - 1];
-            if (previous && previous.y === y && previous.height === h &&
-                x >= previous.right && x - previous.right <= h)
-              previous.width = x + w - previous.x;
-            else boxes.push(new DOMRect(x, y, w, h));
+          let previous, resume = 0;
+          for (;;) {
+            const fields = domShared.rangeText(at, at === start ? this.startOffset : 0,
+              at === end ? this.endOffset : 0xffffffff, resume);
+            if (!fields) break;
+            const endIndex = fields.length - fields.length % 4;
+            for (let i = 0; i < endIndex; i += 4) {
+              const x = fields[i], y = fields[i + 1], w = fields[i + 2], h = fields[i + 3];
+              if (previous && previous.y === y && previous.height === h &&
+                  x >= previous.right && x - previous.right <= h)
+                previous.width = x + w - previous.x;
+              else {
+                if (previous) emit(previous);
+                previous = new DOMRect(x, y, w, h);
+              }
+            }
+            if (endIndex === fields.length || fields[endIndex] <= resume) break;
+            resume = fields[endIndex];
           }
-        } else if (at instanceof Element && !at.contains(end)) {
-          for (const rect of at.getClientRects())
-            if (boxes.length < 256) boxes.push(rect);
+          if (previous) emit(previous);
+        } else if (at instanceof Element && !contains(at, end) && at.parentNode &&
+                   (contains(at.parentNode, start) || contains(at.parentNode, end))) {
+          for (const rect of at.getClientRects()) emit(rect);
         }
         at = at.firstChild || followingNode(at);
       }
-      return domShared.rectList(null, null, boxes);
     }
     detach() {}
   }
@@ -717,4 +737,4 @@
   }
   domShared._rangeInterface = Range;
   globalThis.Range = Range;
-})();
+});

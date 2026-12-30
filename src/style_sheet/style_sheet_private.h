@@ -334,6 +334,9 @@ bool style_rule_subject_attribute_bloom(const char *compound,
     size_t compound_length, StyleTokenBloom *bloom);
 void stylesheet_suffix_state_begin(Stylesheet *sheet);
 void stylesheet_suffix_state_finish(Stylesheet *sheet, bool parsed);
+uint64_t style_gate_element_slots(lxb_dom_node_t *node,
+                                  const StyleMatchSubject *subject,
+                                  const uint64_t *gate, uint32_t *slots);
 bool stylesheet_custom_rule_gate_key(const StyleCustomRule *rule,
     uint32_t *hash);
 void stylesheet_prepare_shadow_carriers(Stylesheet *sheet);

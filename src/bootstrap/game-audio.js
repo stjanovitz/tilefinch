@@ -16,6 +16,11 @@
     { EventTarget } = globalThis.__tilefinchEventInterfaces,
     nativeCommand = globalThis.__tilefinchGameAudioCommand;
   delete globalThis.__tilefinchGameAudioDecode;
+  let keepTestAudioCommand = false;
+  //#if TEST_PROBES
+  keepTestAudioCommand = !!globalThis.__tilefinchTestProbes;
+  //#endif
+  if (!keepTestAudioCommand) delete globalThis.__tilefinchGameAudioCommand;
   const nodeLimit = 16,
     contextStates = new WeakMap(),
     nodeMixSources = new WeakMap(),
@@ -517,56 +522,59 @@
       activeContext = this;
     }
   }
-  globalThis.AudioBuffer = AudioBuffer;
-  globalThis.AudioBufferSourceNode = AudioBufferSourceNode;
-  globalThis.AudioContext = AudioContext;
-  globalThis.AudioDestinationNode = AudioDestinationNode;
-  globalThis.AudioNode = AudioNode;
-  globalThis.AudioParam = AudioParam;
-  globalThis.BaseAudioContext = BaseAudioContext;
-  globalThis.GainNode = GainNode;
-  globalThis.OscillatorNode = OscillatorNode;
-  globalThis.StereoPannerNode = StereoPannerNode;
-  globalThis.webkitAudioContext = AudioContext;
+  for (const [name, value] of [
+    ["AudioBuffer", AudioBuffer],
+    ["AudioBufferSourceNode", AudioBufferSourceNode],
+    ["AudioContext", AudioContext],
+    ["AudioDestinationNode", AudioDestinationNode],
+    ["AudioNode", AudioNode],
+    ["AudioParam", AudioParam],
+    ["BaseAudioContext", BaseAudioContext],
+    ["GainNode", GainNode],
+    ["OscillatorNode", OscillatorNode],
+    ["StereoPannerNode", StereoPannerNode],
+    ["webkitAudioContext", AudioContext],
+  ]) {
+    defineProperty(globalThis, name, {
+      __proto__: null,
+      configurable: true,
+      enumerable: false,
+      writable: true,
+      value,
+    });
+  }
   /* Native media and PSP suspend release the audio channel without running
      author callbacks on a lifecycle deadline. Keep the observable state in
      sync; a later trusted resume still dispatches the normal statechange. */
-  defineProperty(globalThis, "__tilefinchSuspendGameAudioFromHost", { __proto__: null,
-    configurable: true,
-    writable: false,
-    value: () => {
-      const context = activeContext;
-      if (!context) return;
-      const state = stateFor(context);
-      if (state.state === "running")
-        state.elapsed +=
-          (performance.now() - state.runningStarted) / 1000;
-      state.state = "suspended";
-    },
-  });
+  const suspendFromHost = () => {
+    const context = activeContext;
+    if (!context) return;
+    const state = stateFor(context);
+    if (state.state === "running")
+      state.elapsed +=
+        (performance.now() - state.runningStarted) / 1000;
+    state.state = "suspended";
+  };
   /* The audio worker publishes only an integer generation token. Native code
      invokes this captured bridge later on the browser thread, where author
      callbacks and microtasks are safe. */
-  defineProperty(globalThis, "__tilefinchCompleteGameAudioVoice", { __proto__: null,
-    configurable: true,
-    writable: false,
-    value: (handle) => {
-      handle = Number(handle) >>> 0;
-      const source = sourcesByVoice.get(handle);
-      if (!source) return false;
-      sourcesByVoice.delete(handle);
-      source._voice = 0;
-      stateFor(source.context).mixGraphRevision++;
-      const event = createEvent("ended"), handler = source.onended;
-      source.dispatchEvent(event);
-      if (typeof handler === "function")
-        try {
-          globalThis.__tilefinchRunTask(
-            "game-audio-ended", handler, source, [event]);
-        } catch (error) {
-          globalThis.__tilefinchReportUncaught(error, "game audio ended");
-        }
-      return true;
-    },
-  });
-})();
+  const completeVoice = (handle) => {
+    handle = Number(handle) >>> 0;
+    const source = sourcesByVoice.get(handle);
+    if (!source) return false;
+    sourcesByVoice.delete(handle);
+    source._voice = 0;
+    stateFor(source.context).mixGraphRevision++;
+    const event = createEvent("ended"), handler = source.onended;
+    source.dispatchEvent(event);
+    if (typeof handler === "function")
+      try {
+        globalThis.__tilefinchRunTask(
+          "game-audio-ended", handler, source, [event]);
+      } catch (error) {
+        globalThis.__tilefinchReportUncaught(error, "game audio ended");
+      }
+    return true;
+  };
+  return { __proto__: null, suspend: suspendFromHost, complete: completeVoice };
+})

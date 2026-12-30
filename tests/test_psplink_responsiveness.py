@@ -123,6 +123,15 @@ tilefinch-focus-feedback: action=4 shown=1 visible=1 elapsed=900us rect=10,10,20
         self.assertEqual(data["noop"], 1)
         self.assertEqual(data["superseded"], 2)
 
+    def test_paired_superseded_scroll_counts_once(self):
+        data = tool["feedback"]("""
+tilefinch-focus-feedback-incomplete: action=17 reason=superseded
+tilefinch-scroll-feedback: action=17 elapsed=700us first-visible=300us y=8/10
+tilefinch-scroll-feedback: action=17 elapsed=800us first-visible=500us superseded=1 visible-source=replacement
+""")
+        self.assertEqual(data["scroll"], [[300, 700]])
+        self.assertEqual(data["superseded"], 1)
+
     def test_offscreen_focus_is_not_visible_feedback(self):
         data = tool["feedback"]("""
 tilefinch-focus-feedback: action=4 shown=1 visible=1 elapsed=10us rect=-10000,0,1,1

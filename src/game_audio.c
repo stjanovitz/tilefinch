@@ -295,6 +295,7 @@ struct TilefinchGameAudio {
     SceUID event;
     SceUID thread;
     int channel;
+    bool dma_abandoned;
     _Atomic bool worker_exited;
     int16_t output_block[TILEFINCH_GAME_AUDIO_OUTPUT_FRAMES * 2u]
         __attribute__((aligned(64)));
@@ -338,9 +339,9 @@ TilefinchGameAudio *tilefinch_game_audio_create(Budget *budget)
     audio->budget = budget;
     /* Optional fixed scratch, immutable after construction. Allocation refusal
        keeps the ordinary mixer available; mixing never allocates. */
-    audio->constant_accum = budget_malloc_category(
+    audio->constant_accum = budget_alloc_array_category(
         budget, BUDGET_CATEGORY_JAVASCRIPT,
-        TILEFINCH_GAME_AUDIO_OUTPUT_FRAMES * 2u * sizeof(int32_t));
+        TILEFINCH_GAME_AUDIO_OUTPUT_FRAMES * 2u, sizeof(int32_t));
     atomic_init(&audio->suspended, true);
     atomic_init(&audio->stop, false);
     atomic_init(&audio->output_frame, 0u);
@@ -1999,6 +2000,11 @@ void tilefinch_game_audio_destroy(TilefinchGameAudio *audio)
     Budget *budget = audio->budget;
     budget_free(budget, audio->scratch);
     budget_free(budget, audio->constant_accum);
+#if defined(__PSP__)
+    /* If sceAudioChRelease failed after a stalled worker thread was killed,
+       hardware DMA may still reference output_block; quarantine the struct. */
+    if (audio->dma_abandoned) return;
+#endif
     budget_free(budget, audio);
 }
 
@@ -2012,8 +2018,8 @@ static TilefinchGameAudio *game_audio_probe_create(Budget *budget, uint32_t hand
     buffer->sample_rate = 44100u;
     buffer->channels = 1u;
     buffer->generation = 1u;
-    buffer->samples = budget_malloc_category(budget, BUDGET_CATEGORY_JAVASCRIPT,
-                                             buffer->frames * sizeof(int16_t));
+    buffer->samples = budget_alloc_array_category(
+        budget, BUDGET_CATEGORY_JAVASCRIPT, buffer->frames, sizeof(int16_t));
     if (buffer->samples == NULL) goto fail;
     audio->pcm_bytes = buffer->frames * sizeof(int16_t);
     for (size_t at = 0; at < buffer->frames; at++)
@@ -2394,8 +2400,9 @@ bool tilefinch_game_audio_validation_analyser_probe(TilefinchGameAudioAnalyserPr
     budget_init(&budget, 512u * 1024u);
     int16_t pcm[TILEFINCH_GAME_AUDIO_OUTPUT_FRAMES * 2u];
     float feed[TILEFINCH_GAME_AUDIO_OUTPUT_FRAMES];
-    float *work = budget_malloc_category(&budget, BUDGET_CATEGORY_JAVASCRIPT,
-        (TILEFINCH_GAME_AUDIO_FFT_SIZE_MAX * 7u / 2u) * sizeof(float));
+    float *work = budget_alloc_array_category(
+        &budget, BUDGET_CATEGORY_JAVASCRIPT,
+        TILEFINCH_GAME_AUDIO_FFT_SIZE_MAX * 7u / 2u, sizeof(float));
     bool okay = work != NULL;
     uint32_t phase = 0;
     for (size_t run = 0; okay && run < 6u; run++) {

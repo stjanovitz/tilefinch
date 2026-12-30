@@ -450,8 +450,10 @@ void script_runtime_clear_form_submission_body(
 {
     if (runtime == NULL) return;
     JSValue global = JS_GetGlobalObject(runtime->context);
-    (void) JS_SetPropertyStr(runtime->context, global,
-                             form_submission_body_slot(native_dispatch), JS_NULL);
+    if (JS_SetPropertyStr(runtime->context, global,
+                          form_submission_body_slot(native_dispatch),
+                          JS_NULL) < 0)
+        JS_FreeValue(runtime->context, JS_GetException(runtime->context));
     JS_FreeValue(runtime->context, global);
 }
 
@@ -490,7 +492,8 @@ ScriptFormBodyTake script_runtime_take_form_submission_body(
         else if (!binary) JS_FreeCString(runtime->context, bytes);
     }
     JS_FreeValue(runtime->context, body);
-    (void) JS_SetPropertyStr(runtime->context, global, slot, JS_NULL);
+    if (JS_SetPropertyStr(runtime->context, global, slot, JS_NULL) < 0)
+        JS_FreeValue(runtime->context, JS_GetException(runtime->context));
     JS_FreeValue(runtime->context, global);
     return taken;
 }
@@ -503,9 +506,17 @@ bool script_runtime_take_form_submission(
     if (submitter != NULL) *submitter = NULL;
     if (runtime == NULL || form == NULL || submitter == NULL) return false;
     JSValue global = JS_GetGlobalObject(runtime->context);
+    if (JS_IsException(global)) {
+        JS_FreeValue(runtime->context, JS_GetException(runtime->context));
+        return false;
+    }
     JSValue queued = JS_GetPropertyStr(
         runtime->context, global, "__tilefinchSubmitted");
-    bool pending = JS_ToBool(runtime->context, queued) > 0;
+    bool pending = !JS_IsException(queued)
+        && JS_ToBool(runtime->context, queued) > 0;
+    if (JS_HasException(runtime->context)) {
+        JS_FreeValue(runtime->context, JS_GetException(runtime->context));
+    }
     JS_FreeValue(runtime->context, queued);
     if (!pending) {
         JS_FreeValue(runtime->context, global);
@@ -513,23 +524,36 @@ bool script_runtime_take_form_submission(
     }
     JSValue form_value = JS_GetPropertyStr(
         runtime->context, global, "__tilefinchSubmittedFormHandle");
-    JSValue submitter_value = JS_GetPropertyStr(
-        runtime->context, global, "__tilefinchSubmittedSubmitterHandle");
+    JSValue submitter_value = JS_IsException(form_value)
+        ? JS_UNDEFINED
+        : JS_GetPropertyStr(runtime->context, global,
+                            "__tilefinchSubmittedSubmitterHandle");
     int64_t form_handle = 0, submitter_handle = 0;
-    bool converted = JS_ToInt64(
-        runtime->context, &form_handle, form_value) == 0
-        && JS_ToInt64(
-               runtime->context, &submitter_handle, submitter_value) == 0;
+    bool converted = !JS_IsException(form_value)
+        && !JS_IsException(submitter_value)
+        && JS_ToInt64(runtime->context, &form_handle, form_value) == 0
+        && JS_ToInt64(runtime->context, &submitter_handle, submitter_value) == 0;
+    if (JS_HasException(runtime->context)) {
+        JS_FreeValue(runtime->context, JS_GetException(runtime->context));
+    }
     JS_FreeValue(runtime->context, form_value);
     JS_FreeValue(runtime->context, submitter_value);
-    (void) JS_SetPropertyStr(runtime->context, global, "__tilefinchSubmitted",
-                             JS_FALSE);
-    (void) JS_SetPropertyStr(
-        runtime->context, global, "__tilefinchSubmittedFormHandle",
-        JS_NewInt32(runtime->context, 0));
-    (void) JS_SetPropertyStr(
-        runtime->context, global, "__tilefinchSubmittedSubmitterHandle",
-        JS_NewInt32(runtime->context, 0));
+    if (JS_SetPropertyStr(runtime->context, global, "__tilefinchSubmitted",
+                          JS_FALSE) < 0 && JS_HasException(runtime->context)) {
+        JS_FreeValue(runtime->context, JS_GetException(runtime->context));
+    }
+    if (JS_SetPropertyStr(runtime->context, global,
+                          "__tilefinchSubmittedFormHandle",
+                          JS_NewInt32(runtime->context, 0)) < 0
+        && JS_HasException(runtime->context)) {
+        JS_FreeValue(runtime->context, JS_GetException(runtime->context));
+    }
+    if (JS_SetPropertyStr(runtime->context, global,
+                          "__tilefinchSubmittedSubmitterHandle",
+                          JS_NewInt32(runtime->context, 0)) < 0
+        && JS_HasException(runtime->context)) {
+        JS_FreeValue(runtime->context, JS_GetException(runtime->context));
+    }
     JS_FreeValue(runtime->context, global);
     runtime->result.form_submission_requested = false;
     if (!converted || form_handle <= 0) {

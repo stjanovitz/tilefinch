@@ -862,11 +862,6 @@ void script_runtime_offer_source_release(ScriptRuntime *runtime,
     runtime->source_released = false;
 }
 
-bool script_runtime_source_released(const ScriptRuntime *runtime)
-{
-    return runtime != NULL && runtime->source_released;
-}
-
 bool script_runtime_withdraw_source_release(ScriptRuntime *runtime)
 {
     if (runtime == NULL) return false;
@@ -1423,11 +1418,6 @@ void script_runtime_last_allocation_refusal(const ScriptRuntime *runtime,
     if (old_bytes != NULL) *old_bytes = activity.rejected_old_bytes;
     if (new_bytes != NULL) *new_bytes = activity.rejected_new_bytes;
     if (live_bytes != NULL) *live_bytes = activity.rejected_live_bytes;
-}
-
-bool script_runtime_last_slice_interrupted(const ScriptRuntime *runtime)
-{
-    return runtime != NULL && runtime->result.interrupted;
 }
 
 bool script_runtime_last_script_author_error(const ScriptRuntime *runtime)

@@ -545,8 +545,8 @@ per analyser per 512-frame block however often the page polls. Read the
 per-size analysis time as the cost a page pays once per block for each
 analyser it polls.
 
-Presentation and WebGL A/B marks select the same binary's previous path for
-a device comparison. Validation builds start on the shipping path, and
+Presentation and WebGL A/B marks switch the same binary to a comparison path
+for a device comparison. Validation builds start on the shipping path, and
 ordinary builds have no switch:
 
 - `canvas-ge-off` (or `canvas-cpu`) publishes canvas frames through the CPU
@@ -976,11 +976,7 @@ site weighted by host time; the report drops those samples, the idle thread
 and validation display waits. Each sample is weighted by the emulated cycles
 since the previous one (`--weight ticks`, the default; at most 3x the median
 step), so samples taken while the emulated clock stood still count for
-nothing, unlike unweighted counting (`--weight samples`).
-`tools/code_layout_order.py` turns report
-JSON into a link order, such as the hot-function order experiment
-`cmake/PspHotOrder.ld` ([CODE_LAYOUT.md](CODE_LAYOUT.md));
-`tools/icache_conflicts.py` compares layouts statically. The report's
+nothing, unlike unweighted counting (`--weight samples`). The report's
 `--lines FN` option counts how many 64-byte I-cache lines hold a function's
 samples.
 

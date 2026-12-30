@@ -1,8 +1,9 @@
 void navigation_frame_presentation_note_retired(
     void *opaque, const lxb_dom_node_t *root)
 {
-    (void) root;
     NavigationFramePresentation *presentation = opaque;
+    if (presentation == NULL) return;
+    stylesheet_retire_subtree(&presentation->stylesheet, root);
     presentation->nodes_retired = true;
 }
 
@@ -897,9 +898,20 @@ static void navigation_seed_history(NavigationSession *session,
         if (length > session->history_capacity)
             length = session->history_capacity;
     }
+    const NavigationEntry *source = entry;
+    if (visit == SCRIPT_VISIT_TRAVERSE) {
+        unsigned previous = session->traversal_source_plus_one;
+        source = previous && previous <= session->history_count
+            ? &session->history[previous - 1u] : NULL;
+    }
+    const char *from = source && source->history_document_id
+        ? navigation_entry_effective_url(source) : NULL;
+    if (!url || !from || !tilefinch_url_same_origin(from, url)) from = NULL;
     script_runtime_seed_history(runtime, visit, (unsigned) length,
                                 same ? entry->script_history_position : 0,
-                                same ? entry->script_state : NULL);
+                                same ? entry->script_state : NULL, from,
+                                session->history_replace_generation != 0 &&
+                                session->history_replace_generation == session->generation);
     if (same)
         script_runtime_bind_history(runtime, NULL, navigation_restored_target, session);
 }
@@ -1171,6 +1183,7 @@ void navigation_attach_layout(NavigationSession *session)
         }
         script_runtime_set_images(session->page.runtime,
                                   &session->page.images);
+        navigation_bind_page_images_moved(session);
         /* The observer pass a commit queues reads its targets' geometry. A
            truncated (bounded focus) layout would be completed by that read
            at once, paying the complete build the bounding deferred; the
@@ -2226,6 +2239,7 @@ void navigation_clear_image_targets(Budget *budget, NavigationPage *page)
     page->deferred_image_targets = NULL;
     page->deferred_image_count = 0;
     page->deferred_image_cursor = 0;
+    page->deferred_image_sheet_generation = 0;
     page->deferred_image_eligible_end = 0;
     page->deferred_image_rank_scroll_y = 0;
     page->deferred_image_rank_valid = false;
@@ -2273,13 +2287,17 @@ void navigation_page_destroy_value(NavigationSession *session,
         budget_free(session->budget, page->frame_sources[i].request);
     budget_free(session->budget, page->frame_sources);
     navigation_end_page_jobs(session, page, PAGE_JOBS_RETIRE, NULL);
+    /* Detach all page-owned pointers and callbacks before releasing layout,
+       images, and stylesheet so runtime teardown cannot write into a freed
+       or newly committed page's stylesheet or repopulate dead image tables. */
+    script_runtime_set_node_retirement_callback(page->runtime, NULL, NULL);
+    script_runtime_set_synchronous_layout_callback(page->runtime, NULL, NULL);
+    script_runtime_set_layout(page->runtime, NULL, 0);
+    script_runtime_set_stylesheet(page->runtime, NULL);
+    script_runtime_set_images(page->runtime, NULL);
     layout_destroy(&page->layout);
     layout_reuse_cache_destroy(page->layout_reuse);
     page->layout_reuse = NULL;
-    /* A queued canvas/WebGL microtask belongs to the dying realm. Detach its
-       publication target before releasing page images so runtime teardown
-       cannot repopulate a resource table whose owner is already gone. */
-    script_runtime_set_images(page->runtime, NULL);
     images_destroy(&page->images);
     stylesheet_destroy(&page->stylesheet);
     stylesheet_document_resources_destroy(&page->stylesheet_resources);

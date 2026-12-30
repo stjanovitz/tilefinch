@@ -10,6 +10,7 @@ const __tilefinchTimerCapacity = [null, null, null, null, 0, null];
 /* Whether the page has the memory to go past the count of a kind any page may
    have (js_may_grow). */
 const __tilefinchMayGrow = __tilefinchRealmGlobal.__tilefinchHeapRoom;
+const __tilefinchResourceScale = __tilefinchMayGrow();
 /* Object as it is before author code: its statics (create, defineProperty
    and the rest) copied onto a frozen function that calls the realm's own
    Object. Each eager module binds its `Object` to it first thing, so a page
@@ -405,6 +406,7 @@ const __tilefinchObject = (() => {
           context.nodeType === Node.ELEMENT_NODE ? context.__handle : 0))
         throw new Error("innerHTML mutation failed");
       exposeParsedIds(fragment.__handle, true);
+      domShared.groupsInserted?.(fragment, true);
       return fragment;
     }
     const space = context.namespaceURI,
@@ -2572,8 +2574,8 @@ const __tilefinchObject = (() => {
     return list;
   };
   domShared.rectList = rectList;
-  domShared.rangeText = (node, from, to) =>
-    __tilefinchGeometry(node.__handle, undefined, -5, from, to);
+  domShared.rangeText = (node, from, to, resume) =>
+    __tilefinchGeometry(node.__handle, undefined, -5, from, to, resume);
   let createLiveCollection;
   /* Lists read from the native DOM, memoized: `memoList(owner, read)`
      returns `read(owner)`'s result, reused for the same owner while the DOM
@@ -3416,9 +3418,11 @@ const __tilefinchObject = (() => {
         if (!named || !(host instanceof Element) || shadowRootForHost(host) ||
             (!host.localName.includes("-") && !shadowHostNames.has(host.localName)))
           continue;
-        attachDeclaredShadow(host, mode,
+        const declared = attachDeclaredShadow(host, mode,
           template.hasAttribute("shadowrootdelegatesfocus"),
-          template.hasAttribute("shadowrootclonable")).appendChild(template.content);
+          template.hasAttribute("shadowrootclonable"));
+        declared.appendChild(template.content);
+        domShared.groupsInserted?.(declared, true);
         template.remove();
       }
       return parsed;
@@ -3623,21 +3627,32 @@ const __tilefinchObject = (() => {
     return this === other;
   };
   Node.prototype.isEqualNode = function isEqualNode(other) {
+    if (other != null && !(other instanceof Node))
+      throw new TypeError("Expected a Node");
     if (
       other === null ||
       other === undefined ||
       this.nodeType !== other.nodeType ||
-      this.nodeName !== other.nodeName
+      (this.nodeType !== Node.ATTRIBUTE_NODE && this.nodeType !== Node.ELEMENT_NODE &&
+       this.nodeName !== other.nodeName)
     )
       return false;
-    if (this.nodeType === Node.TEXT_NODE || this.nodeType === Node.COMMENT_NODE)
+    if (this.nodeType === Node.DOCUMENT_TYPE_NODE)
+      return this.publicId === other.publicId && this.systemId === other.systemId;
+    if (this.nodeType === Node.ATTRIBUTE_NODE)
+      return this.namespaceURI === other.namespaceURI && this.localName === other.localName &&
+        this.value === other.value;
+    if (this.nodeType === Node.TEXT_NODE || this.nodeType === Node.COMMENT_NODE ||
+        this.nodeType === Node.CDATA_SECTION_NODE || this.nodeType === Node.PROCESSING_INSTRUCTION_NODE)
       return this.data === other.data;
     if (this instanceof Element) {
+      if (this.namespaceURI !== other.namespaceURI || this.prefix !== other.prefix ||
+          this.localName !== other.localName) return false;
       const left = this.attributes,
         right = other.attributes;
       if (!right || left.length !== right.length) return false;
       for (const attribute of left)
-        if (other.getAttribute(attribute.name) !== attribute.value)
+        if (other.getAttributeNS(attribute.namespaceURI, attribute.localName) !== attribute.value)
           return false;
     }
     const leftContainer =
@@ -4016,19 +4031,26 @@ const __tilefinchObject = (() => {
       const flattened = [], append = (list, more) => {
         for (let at = 0; at < more.length; at++) list.push(more[at]);
       };
-      for (const node of direct) {
-        if (node instanceof HTMLSlotElement)
-          append(flattened, assignedNodesInternal(node, true, seen));
-        else flattened.push(node);
+      try {
+        if (direct.length) {
+          for (const node of direct) {
+            if (node instanceof HTMLSlotElement)
+              append(flattened, assignedNodesInternal(node, true, seen));
+            else flattened.push(node);
+          }
+          return flattened;
+        }
+        for (const child of slot.childNodes) {
+          if (child instanceof HTMLSlotElement)
+            append(flattened, assignedNodesInternal(child, true, seen));
+          else if (child.nodeType === Node.ELEMENT_NODE ||
+                   child.nodeType === Node.TEXT_NODE)
+            flattened.push(child);
+        }
+        return flattened;
+      } finally {
+        seen.delete(slot);
       }
-      seen.delete(slot);
-      if (flattened.length) return flattened;
-      for (const child of slot.childNodes) {
-        if (child instanceof HTMLSlotElement)
-          append(flattened, assignedNodesInternal(child, true, seen));
-        else flattened.push(child);
-      }
-      return flattened;
     },
     removedSignalledSlotsByRoot = new WeakMap(),
     pendingSlotRoots = new Set(),
@@ -5090,7 +5112,9 @@ const __tilefinchObject = (() => {
       }
       return value;
     },
-    set() {},
+    set(value) {
+      this.classList.value = value;
+    },
   };
   const installClassList = (node) => {
     // Preserve the old lazy closure's owner cycle until collection: native
@@ -6663,23 +6687,21 @@ const __tilefinchObject = (() => {
     set innerHTML(value) {
       const nativeReceiver = this;
       value = value === null ? "" : String(value);
-      const shadow = shadowRootForHost(this),
-        customLifecycle =
-          __tilefinchRealmGlobal.__tilefinchCustomElementLifecycleNeeded?.(this) ||
-          false,
+      const isTemplate = String(this.tagName).toLowerCase() === "template",
+        mutationTarget = isTemplate ? this.content : this,
+        shadow = shadowRootForHost(this),
+        customLifecycle = !isTemplate &&
+          (__tilefinchRealmGlobal.__tilefinchCustomElementLifecycleNeeded?.(this) ||
+          false),
         removedNodes = customLifecycle
-          ? __tilefinchArrayFrom(this.childNodes).slice(0, 256)
-          : mutationChildSnapshot(this),
-        target =
-          String(this.tagName).toLowerCase() === "template"
+          ? __tilefinchArrayFrom(mutationTarget.childNodes).slice(0, 256)
+          : mutationChildSnapshot(mutationTarget),
+        target = isTemplate
             ? __tilefinchContent(nativeReceiver.__handle)
             : nativeReceiver.__handle;
-      domShared.rangeReplace?.(this);
+      domShared.rangeReplace?.(mutationTarget);
       let shadowMutation = false;
-      if (
-        shadow &&
-        String(this.tagName).toLowerCase() !== "template"
-      ) {
+      if (shadow && !isTemplate) {
         /* Parsing directly into the host would delete the internal node
            which owns its ShadowRoot. Parse elsewhere and replace only the
            light children. Dynamic script preparation stays suppressed,
@@ -6697,6 +6719,7 @@ const __tilefinchObject = (() => {
           for (const child of replacements) {
             this.appendChild(child);
             exposeParsedIds(child.__handle, true);
+            domShared.groupsInserted?.(child, true);
           }
         } finally {
           dynamicPreparationSuppressed--;
@@ -6707,16 +6730,12 @@ const __tilefinchObject = (() => {
         if (!__tilefinchSetInnerHTML(target, value))
           throw new Error("innerHTML mutation failed");
         exposeParsedIds(target, true);
-        domShared.groupsInserted?.(this, true);
+        domShared.groupsInserted?.(mutationTarget, true);
       }
       const addedNodes = customLifecycle
-        ? __tilefinchArrayFrom(this.childNodes).slice(0, 256)
-        : mutationChildSnapshot(this);
-      if (
-        customLifecycle &&
-        !shadowMutation &&
-        String(this.tagName).toLowerCase() !== "template"
-      ) {
+        ? __tilefinchArrayFrom(mutationTarget.childNodes).slice(0, 256)
+        : mutationChildSnapshot(mutationTarget);
+      if (customLifecycle && !shadowMutation) {
         for (const node of removedNodes)
           __tilefinchRealmGlobal.__tilefinchCustomElementDisconnected?.(node);
         /* Fragment parsing creates elements in an inert document: they are
@@ -6729,7 +6748,7 @@ const __tilefinchObject = (() => {
             __tilefinchRealmGlobal.__tilefinchCustomElementConnected?.(node, true);
       }
       __tilefinchRealmGlobal.__tilefinchNotifyMutation?.(
-        this,
+        mutationTarget,
         "childList",
         null,
         addedNodes,
@@ -6917,6 +6936,9 @@ const __tilefinchObject = (() => {
           ? __tilefinchGetAttribute(nativeReceiver.__handle, name)
           : matching?.value ?? null;
       let result = false;
+      if (html && (name === "multiple" || name === "size") &&
+          this instanceof HTMLSelectElement)
+        domShared.selectKeepsChoice?.(this);
       /* Attributes on non-HTML elements keep the qualified name the author
          wrote, which the host DOM cannot store, so they are mirrored in a
          namespace-aware list.  They must still be written through: layout,
@@ -6966,9 +6988,7 @@ const __tilefinchObject = (() => {
         if (lowerName === "open") domShared.detailsOpenChanged?.(this, true);
         enforceDetailsGroup(this, lowerName === "open");
       }
-      if (html && result &&
-          (name === "type" || name === "name" || name === "form" || name === "checked") &&
-          this instanceof HTMLInputElement)
+      if (html && result && (this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement))
         domShared.inputAttributeChanged?.(this, name, oldValue, value);
       return result;
     },
@@ -7059,8 +7079,7 @@ const __tilefinchObject = (() => {
           domShared.dialogClosed?.(this);
         if (html && result && name === "multiple" && this instanceof HTMLSelectElement)
           domShared.selectMultipleRemoved?.(this);
-        if (html && result && this instanceof HTMLInputElement &&
-            (name === "type" || name === "name" || name === "form"))
+        if (html && result && (this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement))
           domShared.inputAttributeChanged?.(this, name, oldValue, null);
       }
       return result;
@@ -7120,8 +7139,7 @@ const __tilefinchObject = (() => {
           domShared.dialogClosed?.(this);
         if (namespace === null && name === "multiple" && this instanceof HTMLSelectElement)
           domShared.selectMultipleRemoved?.(this);
-        if (namespace === null && this instanceof HTMLInputElement &&
-            (name === "type" || name === "name" || name === "form"))
+        if (namespace === null && (this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement))
           domShared.inputAttributeChanged?.(this, name, removed.value, null);
         return;
       }
@@ -7747,17 +7765,33 @@ const __tilefinchObject = (() => {
         });
       };
     define(Node.prototype, {
-      /* The node document's base URL. Another document of this realm has
-         no <base> handling of its own: a frame's answers its URL (the
-         page's base while it is about:blank), one made by script its
-         about:blank. */
+      /* Secondary documents use their own first HTML base, not the
+         embedding document's base element. Resolve against the fallback
+         directly: reading base.href here would recurse. */
       get baseURI() {
-        const owner = this.ownerDocument;
+        const owner = this.nodeType === Node.DOCUMENT_NODE ? this : this.ownerDocument;
         if (!owner || owner === document) return document.baseURI;
         const url = owner.URL;
-        return typeof url !== "string" ? document.baseURI
+        const fallback = typeof url !== "string" ? document.baseURI
           : url === "about:blank" && owner.defaultView ? document.baseURI
           : url;
+        let base = owner.querySelector?.("base[href]");
+        if (base && base.namespaceURI !== "http://www.w3.org/1999/xhtml") {
+          base = null;
+          for (const candidate of owner.querySelectorAll("base[href]")) {
+            if (candidate.namespaceURI === "http://www.w3.org/1999/xhtml") {
+              base = candidate;
+              break;
+            }
+          }
+        }
+        if (base) {
+          try {
+            const resolved = domShared.resolveLink(base.getAttribute("href"), fallback);
+            if (!/^(?:data|javascript):/i.test(resolved)) return resolved;
+          } catch (_) {}
+        }
+        return fallback;
       },
       lookupPrefix(namespace) {
         namespace = nullable(namespace);
@@ -8924,7 +8958,8 @@ const __tilefinchObject = (() => {
            refusal before charging the live-registration count. */
         const added = !state.targets.has(target);
         if (added &&
-            (state.targets.size >= 128 || resizeTargets >= resizeTargetLimit))
+            (state.targets.size >= 128 * __tilefinchResourceScale || resizeTargets >= resizeTargetLimit ||
+              (state.targets.size >= 128 && !__tilefinchMayGrow(resizeTargets))))
           throw new RangeError("ResizeObserver target limit reached");
         const wasActive = observers.has(this);
         observers.add(this);

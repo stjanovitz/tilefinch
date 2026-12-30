@@ -125,8 +125,10 @@ option(TILEFINCH_PSP_VALIDATION_LOG
 option(TILEFINCH_PSP_MEDIA_PICTURE_TRACE
        "Emit per-picture PSP media traces in validation builds (large; aggregate telemetry remains available when disabled)" OFF)
 option(TILEFINCH_PSP_COMPILER_HARDENING
-       "Build PSP C sources with stack-protector-strong and newlib fortification (candidate until device-qualified)" OFF)
-if(TILEFINCH_PSP_COMPILER_HARDENING)
+       "Build all PSP C sources with stack-protector-strong, trivial-auto-var-init=zero, and newlib fortification (adds ~166 KiB .text)" OFF)
+option(TILEFINCH_PSP_AIRLOCK_HARDENING
+       "Build PSP launcher and untrusted-input airlock parsers with stack-protector-strong, trivial-auto-var-init=zero, and newlib fortification" ON)
+if(TILEFINCH_PSP_COMPILER_HARDENING OR (PSP AND TILEFINCH_PSP_AIRLOCK_HARDENING))
     if(NOT PSP)
         message(FATAL_ERROR
             "TILEFINCH_PSP_COMPILER_HARDENING is meaningful only for PSP builds")
@@ -139,6 +141,8 @@ if(TILEFINCH_PSP_COMPILER_HARDENING)
         message(FATAL_ERROR
             "The selected PSP compiler does not support -fstack-protector-strong")
     endif()
+    check_c_compiler_flag(-ftrivial-auto-var-init=zero
+        TILEFINCH_PSP_HAS_TRIVIAL_AUTO_VAR_INIT)
 
     include(CheckCSourceCompiles)
     set(_tilefinch_saved_required_flags "${CMAKE_REQUIRED_FLAGS}")
@@ -158,11 +162,52 @@ if(TILEFINCH_PSP_COMPILER_HARDENING)
             "The selected PSP libc/compiler cannot provide _FORTIFY_SOURCE=2")
     endif()
 
-    add_compile_options(
-        "$<$<COMPILE_LANGUAGE:C>:-fstack-protector-strong>")
-    add_compile_definitions(_FORTIFY_SOURCE=2)
-    message(STATUS
-        "PSP compiler-hardening candidate: stack-protector-strong + fortify level 2")
+    set(TILEFINCH_PSP_HARDENING_FLAGS -fstack-protector-strong)
+    if(TILEFINCH_PSP_HAS_TRIVIAL_AUTO_VAR_INIT)
+        list(APPEND TILEFINCH_PSP_HARDENING_FLAGS -ftrivial-auto-var-init=zero)
+    endif()
+
+    if(TILEFINCH_PSP_COMPILER_HARDENING)
+        add_compile_options(
+            "$<$<COMPILE_LANGUAGE:C>:${TILEFINCH_PSP_HARDENING_FLAGS}>")
+        add_compile_definitions(_FORTIFY_SOURCE=2)
+        message(STATUS
+            "PSP full compiler hardening: ${TILEFINCH_PSP_HARDENING_FLAGS} + _FORTIFY_SOURCE=2")
+    else()
+        # Apply stack-protector-strong + zero stack init + fortify level 2 to
+        # the highest-risk untrusted-input airlock parsers (network, cookies,
+        # storage, updater, ZIP, media demux, image decode, CSP, URL, QR).
+        set(TILEFINCH_PSP_AIRLOCK_SOURCES
+            src/clip_shape.c
+            src/content_security_policy.c
+            src/diagnostic_qr.c
+            src/fetch/fetch_policy.c
+            src/image_decode.c
+            src/media_hls.c
+            src/media_mp3.c
+            src/media_mp4.c
+            src/multiplayer_protocol.c
+            src/psp_boot_config.c
+            src/psp_multiplayer.c
+            src/session_cookies.c
+            src/session_persistence.c
+            src/session_site_storage.c
+            src/update_client.c
+            src/update_journal.c
+            src/update_manifest.c
+            src/update_package.c
+            src/update_slot.c
+            src/update_state.c
+            src/update_storage.c
+            src/url.c
+            src/zip_install.c)
+        set_property(SOURCE ${TILEFINCH_PSP_AIRLOCK_SOURCES} APPEND PROPERTY
+            COMPILE_OPTIONS ${TILEFINCH_PSP_HARDENING_FLAGS})
+        set_property(SOURCE ${TILEFINCH_PSP_AIRLOCK_SOURCES} APPEND PROPERTY
+            COMPILE_DEFINITIONS _FORTIFY_SOURCE=2)
+        message(STATUS
+            "PSP airlock compiler hardening: ${TILEFINCH_PSP_HARDENING_FLAGS} + _FORTIFY_SOURCE=2 (23 airlocks + launcher)")
+    endif()
 endif()
 if(PSP)
     set(TILEFINCH_STRIP_RELEASE_EBOOT_DEFAULT ON)
@@ -172,15 +217,13 @@ endif()
 option(TILEFINCH_STRIP_RELEASE_EBOOT
        "Strip the packaged PSP EBOOT while retaining an unstripped ELF sidecar"
        ${TILEFINCH_STRIP_RELEASE_EBOOT_DEFAULT})
-option(PSP_BROWSER_CURL_STUB
-       "On PSP, satisfy fetch.c's curl references with a no-op stub instead of linking the SDK libcurl stack (hermetic replay only)" OFF)
-if(PSP AND NOT TILEFINCH_PSP_VALIDATION_LOG AND NOT PSP_BROWSER_CURL_STUB)
+if(PSP AND NOT TILEFINCH_PSP_VALIDATION_LOG)
     set(tilefinch_fetch_trace_default OFF)
 else()
     set(tilefinch_fetch_trace_default ON)
 endif()
 option(PSP_BROWSER_ENABLE_FETCH_TRACE
-    "Include HTTP capture/replay (host labs, validation and hermetic replay builds)"
+    "Include HTTP capture/replay (host labs and validation builds)"
     ${tilefinch_fetch_trace_default})
 include(cmake/PspOwnedTransport.cmake)
 set(PSP_BROWSER_PSP_CA_BUNDLE
@@ -287,6 +330,13 @@ if(PSP_BROWSER_TRANSPORT_SOURCE STREQUAL
         src/fetch/fetch_transfer.c)
     if(TILEFINCH_LIBRARY_ONLY AND NOT TILEFINCH_LIBRARY_CURL)
         find_path(TILEFINCH_CURL_HEADERS curl/curl.h REQUIRED)
+        file(STRINGS "${TILEFINCH_CURL_HEADERS}/curl/curlver.h" _curl_version
+            REGEX "^#define LIBCURL_VERSION \"")
+        string(REGEX MATCH "[0-9]+[.][0-9]+[.][0-9]+" _curl_version "${_curl_version}")
+        if(_curl_version VERSION_LESS 7.85)
+            message(FATAL_ERROR "libtilefinch needs libcurl 7.85 or later headers; "
+                "${TILEFINCH_CURL_HEADERS} has '${_curl_version}'")
+        endif()
     elseif(NOT PSP)
         find_package(CURL 7.85 REQUIRED)
     endif()
@@ -418,7 +468,7 @@ endif()
 # updates the two pins in the same commit.
 set(tilefinch_quickjs_vendor_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/quickjs")
 set(tilefinch_quickjs_vendor_c_sha256
-        "55541e26143f53f519bcd0d7aa965f617081129e2000b838c0336038b399e630")
+        "ee5611fe544f88b0a960a976cd7f0dcfacd63234d0fae790ddf3ebd5f52f13ed")
 set(tilefinch_quickjs_vendor_h_sha256
         "e98619e6b42afc21b895cfd5cf7aadc1174875cafa42963d6c3597e3e9549eb6")
 file(SHA256 "${tilefinch_quickjs_vendor_dir}/quickjs.c" tilefinch_quickjs_c_sha256)
@@ -444,7 +494,7 @@ set(tilefinch_quickjs_bytecode_sources
     libregexp-opcode.h libunicode.c libunicode.h libunicode-table.h
     dtoa.c dtoa.h cutils.h)
 set(tilefinch_quickjs_vendor_bytecode_sources_sha256
-    "ab61d60fe24836e3a8b9c491709fba5b8796850edb98b6dd88d44ba032618487")
+    "31da14df87186fc12a562ced10819beab7540ea9dee5f264091a7fd301009aa3")
 set(tilefinch_quickjs_bytecode_source_hashes "")
 foreach(source IN LISTS tilefinch_quickjs_bytecode_sources)
     file(SHA256 "${tilefinch_quickjs_vendor_dir}/${source}"
@@ -733,12 +783,9 @@ elseif(PSP_BROWSER_QUICKJS_PGO_USE)
     # -fno-reorder-functions: no .text.hot/.text.unlikely function
     # grouping. The EBOOT's default link script would gather those
     # sections but the PSPLink PRX's linkfile.prx does not, so the two
-    # would get different layouts. Whole-function ordering was measured
-    # and rejected twice, by heat alone and as the tiered hot order
-    # (.private-investigations/PERFORMANCE_LEDGER.md, "Profile-ordered
-    # code layout" and "Tiered hot-function order";
-    # docs/engineering/CODE_LAYOUT.md). Blocks inside each function are
-    # still laid out by the profile.
+    # would get different layouts. Whole-function ordering by profile was
+    # measured and rejected (docs/engineering/CODE_LAYOUT.md). Blocks
+    # inside each function are still laid out by the profile.
     #
     # -fno-unroll-loops: -fprofile-use enables unrolling for every loop,
     # including functions the training never ran. That cost about 86 KB

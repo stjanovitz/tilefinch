@@ -260,8 +260,8 @@ static bool table_build_placements(LayoutContext *context,
             size_t row_span = table_cell_row_span(cell);
             if (count == capacity) {
                 size_t next = capacity == 0 ? 32 : capacity * 2;
-                TableCellPlacement *grown = budget_realloc(
-                    budget, placements, next * sizeof(*grown));
+                TableCellPlacement *grown = budget_realloc_array(
+                    budget, placements, next, sizeof(*grown));
                 if (grown == NULL) goto failed;
                 placements = grown;
                 capacity = next;
@@ -277,8 +277,8 @@ static bool table_build_placements(LayoutContext *context,
             if (row_span > 1) {
                 tracks->has_row_spans = true;
                 if (cursor > tracked) {
-                    uint32_t *grown = budget_realloc(
-                        budget, free_from, cursor * sizeof(*grown));
+                    uint32_t *grown = budget_realloc_array(
+                        budget, free_from, cursor, sizeof(*grown));
                     if (grown == NULL) goto failed;
                     memset(grown + tracked, 0,
                            (cursor - tracked) * sizeof(*grown));
@@ -390,9 +390,9 @@ static bool table_columns_reserve(LayoutContext *context,
     if (count <= columns->capacity) return true;
     size_t capacity = columns->capacity == 0 ? 8 : columns->capacity * 2;
     if (capacity < count) capacity = count;
-    TableColumn *grown = budget_realloc(context->layout->budget,
-                                        columns->column,
-                                        capacity * sizeof(*grown));
+    TableColumn *grown = budget_realloc_array(context->layout->budget,
+                                              columns->column,
+                                              capacity, sizeof(*grown));
     if (grown == NULL) return false;
     memset(grown + columns->capacity, 0,
            (capacity - columns->capacity) * sizeof(*grown));
@@ -426,9 +426,9 @@ static bool table_note_span(LayoutContext *context, TableColumns *columns,
     if (columns->span_count == columns->span_capacity) {
         size_t capacity = columns->span_capacity == 0
             ? 8 : columns->span_capacity * 2;
-        TableSpanCell *grown = budget_realloc(
+        TableSpanCell *grown = budget_realloc_array(
             context->layout->budget, columns->spans,
-            capacity * sizeof(*grown));
+            capacity, sizeof(*grown));
         if (grown == NULL) return false;
         columns->spans = grown;
         columns->span_capacity = capacity;
@@ -451,6 +451,7 @@ static bool table_width_points(const Stylesheet *sheet,
     int twice = resolve_declared_length(sheet, style->width, true, 20000);
     int linear = twice - 2 * at;
     if (linear < -1 || linear > 1) return false;
+    if (at < 0) at = 0;
     *points = at > 65535 ? 65535 : (uint16_t) at;
     return true;
 }
@@ -849,18 +850,23 @@ static int table_row_span_order(const void *left, const void *right)
 static void table_grow_spanned_rows(TableRowSize *rows,
                                     const TableRowSpan *cell)
 {
-    int missing = cell->height;
+    int64_t missing64 = cell->height;
     int kind = 3;
     for (uint32_t i = cell->first; i <= cell->last; i++) {
         const TableRowSize *row = &rows[i];
-        missing -= row->height;
-        if (i != cell->first)
-            missing -= row->top - rows[i - 1].top - rows[i - 1].height;
+        missing64 -= row->height;
+        if (i != cell->first) {
+            missing64 -= (int64_t) row->top - rows[i - 1].top
+                - rows[i - 1].height;
+        }
+        if (missing64 <= 0) return;
         int own = row->spans && i != cell->first ? 0
             : row->height == 0 ? 3 : row->declared ? 2 : 1;
         if (own < kind) kind = own;
     }
-    if (missing <= 0) return;
+    if (missing64 <= 0) return;
+    int missing = missing64 > LAYOUT_COORDINATE_LIMIT
+        ? LAYOUT_COORDINATE_LIMIT : (int) missing64;
     int64_t total = 0, seen = 0;
     for (uint32_t i = cell->first; i <= cell->last; i++) {
         TableRowSize *row = &rows[i];
@@ -870,6 +876,7 @@ static void table_grow_spanned_rows(TableRowSize *rows,
         row->weight = !member ? -1 : kind == 1 || kind == 2 ? row->height : 1;
         if (member) total += row->weight;
     }
+    if (total <= 0) return;
     int given = 0;
     for (uint32_t i = cell->first; i <= cell->last; i++) {
         TableRowSize *row = &rows[i];
@@ -877,7 +884,10 @@ static void table_grow_spanned_rows(TableRowSize *rows,
         row->top = layout_add_coordinate(row->top, given);
         if (row->weight < 0) continue;
         seen += row->weight;
-        int part = (int) ((missing * seen + total / 2) / total);
+        int part = (int) (((double) missing * (double) seen + (double) total * 0.5)
+                          / (double) total);
+        if (part < given) part = given;
+        if (part > missing) part = missing;
         row->height = layout_add_coordinate(row->height, part - given);
         given = part;
     }
@@ -901,7 +911,8 @@ int table_settle_row_spans(LayoutContext *context, lxb_dom_node_t *table,
     }
     Budget *budget = context->layout->budget;
     TableRowSize *rows = budget_calloc(budget, capacity, sizeof(*rows));
-    TableRowSpan *spans = budget_malloc(budget, span_count * sizeof(*spans));
+    TableRowSpan *spans = budget_alloc_array(budget, span_count,
+                                             sizeof(*spans));
     size_t count = 0, used = 0;
     int moved = 0;
     if (rows == NULL || spans == NULL) goto out;
@@ -917,8 +928,9 @@ int table_settle_row_spans(LayoutContext *context, lxb_dom_node_t *table,
             if (box == NULL) continue;
             if (!layout_cooperate(context, row.node)) goto out;
             if (count == capacity) {
-                TableRowSize *grown = budget_realloc(
-                    budget, rows, (capacity + 32u) * sizeof(*rows));
+                if (capacity > SIZE_MAX - 32u) goto out;
+                TableRowSize *grown = budget_realloc_array(
+                    budget, rows, capacity + 32u, sizeof(*rows));
                 if (grown == NULL) goto out;
                 rows = grown;
                 capacity += 32u;
@@ -1284,6 +1296,7 @@ static void table_distribute(TableColumn *columns, size_t count, int target)
         reached += column->minimum;
         any[column->percentage ? 0 : column->constrained ? 1 : 2] = true;
     }
+    if ((int64_t) target <= reached) return;
     for (int kind = 0; kind < 3; kind++) {
         int64_t asked = 0;
         for (size_t i = 0; i < count; i++) {
@@ -1295,8 +1308,10 @@ static void table_distribute(TableColumn *columns, size_t count, int target)
                 : wanted > column->minimum ? wanted - column->minimum : 0;
             if (own == kind) asked += column->weight;
         }
-        if (target <= reached + asked) {
-            table_spread(columns, count, (int) (target - reached));
+        if ((int64_t) target <= reached + asked) {
+            int64_t extra = (int64_t) target - reached;
+            table_spread(columns, count,
+                         extra > INT_MAX ? INT_MAX : (int) extra);
             return;
         }
         for (size_t i = 0; i < count; i++)
@@ -1310,7 +1325,10 @@ static void table_distribute(TableColumn *columns, size_t count, int target)
         column->weight = own != last ? -1
             : own == 0 ? column->points : column->width;
     }
-    table_spread(columns, count, (int) (target - reached));
+    if ((int64_t) target > reached) {
+        int64_t extra = (int64_t) target - reached;
+        table_spread(columns, count, extra > INT_MAX ? INT_MAX : (int) extra);
+    }
 }
 
 /* Spanning cells after the single-column ones, as in Chromium: smallest
@@ -1799,8 +1817,9 @@ TableTracks *table_tracks_for_table(
         goto failed;
     if (!(table_style->table_layout_fixed && table_style->has_width))
         table_distribute(columns.column, columns.count, grid_available);
-    tracks->widths = budget_malloc(context->layout->budget,
-                                   columns.count * sizeof(*tracks->widths));
+    tracks->widths = budget_alloc_array(context->layout->budget,
+                                        columns.count,
+                                        sizeof(*tracks->widths));
     if (tracks->widths == NULL) goto failed;
     tracks->count = columns.count;
     for (size_t i = 0; i < columns.count; i++)

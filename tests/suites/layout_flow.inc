@@ -3289,6 +3289,17 @@ static int test_reclaim_ends_geometry_proof_coverage(Budget *budget)
     CHECK(layout_build_context_reuse(&layout, budget, &document, &sheet,
         NULL, NULL, &viewport, reuse));
     CHECK(layout_reuse_proof_covers(reuse, &layout));
+    /* A form state or a new sheet can empty the table while a proof holds
+       the style of an element that changed: nothing is left to prove with,
+       and the held style must not return to the emptied table. */
+    CHECK(layout_reuse_proof_begin(reuse, &layout));
+    layout_reuse_cache_invalidate_node(reuse, find_id(
+        lxb_dom_interface_node(document.html), "a"), false);
+    layout_reuse_cache_flush_invalidations(reuse);
+    layout_reuse_cache_drop_styles_within(reuse, NULL, 0);
+    CHECK(layout_reuse_proof_finish(reuse, &sheet, NULL)
+          != LAYOUT_REUSE_PROOF_HOLDS);
+    CHECK(!layout_reuse_proof_covers(reuse, &layout));
     layout_destroy(&layout);
     layout_reuse_cache_destroy(reuse);
     stylesheet_destroy(&sheet);
@@ -4599,12 +4610,13 @@ static int has_fuzz_run(Budget *budget, const HasFuzzConfig *config)
     }
     LayoutReuseStats end;
     layout_reuse_cache_stats(reuse, &end);
-    /* Every change stayed scoped and most styles were reused. */
+    /* Every change stayed scoped and element styles were meaningfully reused
+       (non-element text nodes bypass the cache directly). */
+    size_t build_hits = end.style_hits - start.style_hits - check_hits;
+    size_t build_misses = end.style_misses - start.style_misses - check_misses;
     if (end.full_resets != start.full_resets || end.has_fallbacks != 0
         || end.has_scoped <= start.has_scoped
-        || (!config->wide_subjects
-            && end.style_hits - start.style_hits - check_hits
-                   <= end.style_misses - start.style_misses - check_misses)) {
+        || (!config->wide_subjects && build_hits * 2u <= build_misses)) {
         printf("has fuzz resets=%zu/%zu fallbacks=%zu scoped=%zu "
                "styles=%zu/%zu dropped=%zu scans=%zu\n", start.full_resets,
                end.full_resets, end.has_fallbacks, end.has_scoped,
@@ -5519,6 +5531,66 @@ static int test_has_key_set_scope(Budget *budget)
     layout_reuse_cache_destroy(reuse);
     stylesheet_destroy(&sheet);
     document_destroy(&document);
+    CHECK(budget->current == 0);
+    return 0;
+}
+
+/* A mark that selects no element keeps the measured sizes, also when the
+   table could not keep every style; one that selects an element whose style
+   was not kept drops them. */
+static int test_has_mark_without_subject_keeps_sizes(Budget *budget)
+{
+    static const char html[] =
+        "<!doctype html><style>.r{display:flex}.r p{flex:none}"
+        "body:has(.on) .drawer{padding-left:9px}</style><body>"
+        "<i id=mark>m</i><div class=r><p>one</p><p>two</p></div>"
+        "<div class=r><p id=subject>three</p><p>four</p></div></body>";
+    for (int with_subject = 0; with_subject < 2; with_subject++) {
+        PocDocument document = {0};
+        Stylesheet sheet = {0};
+        ViewportContext viewport;
+        CHECK(document_parse(&document, budget, html, sizeof(html) - 1, 19)
+            && viewport_context_init(&viewport, 480, 272, 480, 272));
+        lxb_dom_node_t *body = document_body_node(&document);
+        lxb_dom_node_t *mark = find_id(body, "mark");
+        lxb_dom_node_t *subject = find_id(body, "subject");
+        CHECK(mark != NULL && subject != NULL);
+        if (with_subject) {
+            BudgetAllocationOwner previous =
+                document_allocation_owner_enter(&document);
+            CHECK(lxb_dom_element_set_attribute(
+                lxb_dom_interface_element(subject),
+                (const lxb_char_t *) "class", 5,
+                (const lxb_char_t *) "drawer", 6) != NULL);
+            document_allocation_owner_leave(&document, previous);
+        }
+        CHECK(stylesheet_build_context(&sheet, budget, &document, &viewport));
+        LayoutReuseCache *reuse = layout_reuse_cache_create(budget);
+        CHECK(reuse != NULL);
+        layout_reuse_cache_enable_retained_matches(reuse);
+        LayoutDocument retained = {0};
+        CHECK(layout_build_context_reuse(&retained, budget, &document, &sheet,
+            NULL, NULL, &viewport, reuse));
+        layout_destroy(&retained);
+        /* As after an eviction: the subject's style is gone, its size not. */
+        for (size_t i = 0; i <= reuse->style_mask; i++)
+            if (reuse->styles[i].node == subject)
+                memset(&reuse->styles[i], 0, sizeof(reuse->styles[i]));
+        reuse->style_unkept = true;
+        CHECK(reuse->intrinsic_count != 0);
+        CHECK(has_anchor_toggle_class(&sheet, reuse, mark, "on"));
+        layout_reuse_cache_flush_invalidations(reuse);
+        size_t kept = 0;
+        for (size_t i = 0; i <= reuse->intrinsic_mask; i++)
+            kept += reuse->intrinsic[i].node != NULL
+                && reuse->intrinsic[i].node != mark
+                && document_node_within(reuse->intrinsic[i].node,
+                                         subject->parent);
+        CHECK((kept != 0) == !with_subject);
+        layout_reuse_cache_destroy(reuse);
+        stylesheet_destroy(&sheet);
+        document_destroy(&document);
+    }
     CHECK(budget->current == 0);
     return 0;
 }

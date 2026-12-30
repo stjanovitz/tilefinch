@@ -2643,9 +2643,9 @@ static bool browser_engine_do_commit(BrowserEngine *engine,
         load->record_history);
 }
 
-bool browser_engine_commit_html(BrowserEngine *engine, const char *url,
-                                const char *html, size_t html_length,
-                                bool record_history)
+static bool commit_supplied_html(BrowserEngine *engine, const char *url,
+                                 const char *html, size_t html_length,
+                                 bool record_history, bool static_local)
 {
     if (url == NULL || html == NULL) return browser_engine_set_error_code(
         engine, TILEFINCH_SUBSYSTEM_PARSER, TILEFINCH_DIAGNOSTIC_INVALID_INPUT,
@@ -2654,7 +2654,7 @@ bool browser_engine_commit_html(BrowserEngine *engine, const char *url,
         .url = url,
         .html = html,
         .html_length = html_length,
-        .record_history = record_history
+        .record_history = record_history, .static_local = static_local
     };
     if (record_history && engine != NULL && engine->navigation.page.loaded) {
         (void) browser_engine_capture_page_view(engine);
@@ -2662,6 +2662,13 @@ bool browser_engine_commit_html(BrowserEngine *engine, const char *url,
     return browser_engine_run_load(
         engine, browser_engine_do_commit, &load, TILEFINCH_SUBSYSTEM_PARSER,
         TILEFINCH_DIAGNOSTIC_PARSE_FAILED);
+}
+
+bool browser_engine_commit_html(BrowserEngine *engine, const char *url,
+                                const char *html, size_t html_length,
+                                bool record_history)
+{
+    return commit_supplied_html(engine, url, html, html_length, record_history, false);
 }
 
 bool browser_engine_commit_empty_document(BrowserEngine *engine,
@@ -2700,8 +2707,8 @@ bool browser_engine_commit_empty_document(BrowserEngine *engine,
     return loaded;
 }
 
-bool browser_engine_commit_history_html(BrowserEngine *engine, const char *url,
-                                        const char *html, size_t html_length)
+static bool commit_history_html(BrowserEngine *engine, const char *url,
+                                const char *html, size_t html_length, bool static_local)
 {
     if (engine == NULL || browser_engine_navigation_pending(engine)
         || engine->navigation_work.history_move) return false;
@@ -2715,7 +2722,7 @@ bool browser_engine_commit_history_html(BrowserEngine *engine, const char *url,
         work->history_move = true;
         browser_engine_history_view_from_entry(&work->restore, entry);
     }
-    bool loaded = browser_engine_commit_html(engine, url, html, html_length, false);
+    bool loaded = commit_supplied_html(engine, url, html, html_length, false, static_local);
     if (loaded && restore_view) {
         (void) browser_engine_navigation_restore_view(engine, work);
         loaded = engine->navigation.page.loaded;
@@ -2725,6 +2732,21 @@ bool browser_engine_commit_history_html(BrowserEngine *engine, const char *url,
     work->history_move = false;
     work->restore.control_count = 0;
     return loaded;
+}
+
+bool browser_engine_commit_history_html(BrowserEngine *engine, const char *url,
+                                        const char *html, size_t html_length)
+{
+    return commit_history_html(engine, url, html, html_length, false);
+}
+
+bool browser_engine_commit_generated_html(BrowserEngine *engine, const char *url,
+                                          const char *html, size_t length,
+                                          bool record_history)
+{
+    return record_history
+        ? commit_supplied_html(engine, url, html, length, true, true)
+        : commit_history_html(engine, url, html, length, true);
 }
 
 typedef struct {

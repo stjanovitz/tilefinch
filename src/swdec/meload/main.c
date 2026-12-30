@@ -30,7 +30,24 @@ int swdec_me_boot(unsigned entry, unsigned arg, unsigned stack_top)
 {
     volatile unsigned *ba = (volatile unsigned *) 0xBFC00000u;
     unsigned k1 = pspSdkSetK1(0);
+    /* Validate entry and stack lie in PSP main user RAM (0x08800000..0x0C000000,
+       up to 64 MiB on Slim/2000+) and are properly aligned before patching the
+       ME boot vector. Never allow booting into boot ROM, scratchpad, or MMIO. */
+    unsigned entry_phys = entry & 0x1FFFFFFFu;
+    unsigned stack_phys = stack_top & 0x1FFFFFFFu;
+    unsigned arg_phys = arg & 0x1FFFFFFFu;
+    if ((entry_phys & 3u) != 0u
+        || entry_phys < 0x08800000u || entry_phys >= 0x0C000000u
+        || (stack_phys & 15u) != 0u
+        || stack_phys < 0x08804000u || stack_phys > 0x0C000000u
+        || (arg != 0u
+            && ((arg_phys & 3u) != 0u
+                || arg_phys < 0x08800000u || arg_phys >= 0x0C000000u))) {
+        pspSdkSetK1(k1);
+        return -1;
+    }
     entry = KSEG0(entry);
+    stack_top = KSEG0(stack_top);
     /* sanity: the preamble must still be the firmware's (li t1,2 at +0x60 or our restored one; jr ra at +0x10c) */
     if (ba[0x43] != 0x03e00008u) { pspSdkSetK1(k1); return -1; }
     if (!me_boot_saved) {
@@ -105,8 +122,16 @@ int swdec_me_fault(unsigned *cause, unsigned *epc)
     unsigned fault_epc = b->fault_epc;
     int f = (int) b->fault;
     pspSdkSetK1(k1);
-    if (cause && (uintptr_t) cause < 0x80000000u) *cause = fault_cause;
-    if (epc && (uintptr_t) epc < 0x80000000u) *epc = fault_epc;
+    if (cause && (((uintptr_t) cause & 3u) == 0u)
+        && (uintptr_t) cause >= 0x08800000u
+        && (uintptr_t) cause <= 0x0C000000u - sizeof(*cause)) {
+        *cause = fault_cause;
+    }
+    if (epc && (((uintptr_t) epc & 3u) == 0u)
+        && (uintptr_t) epc >= 0x08800000u
+        && (uintptr_t) epc <= 0x0C000000u - sizeof(*epc)) {
+        *epc = fault_epc;
+    }
     return f;
 }
 

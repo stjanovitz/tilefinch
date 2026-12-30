@@ -139,7 +139,6 @@ static void tf_probe_fetch_background_start_curl_global_failed(
             budget_remaining(budget));
 }
 
-#ifdef TILEFINCH_FETCH_CA_BLOB
 static void tf_probe_fetch_background_start_ca_blob_failed(
     const Budget *budget)
 {
@@ -151,7 +150,6 @@ static void tf_probe_fetch_background_start_ca_blob_failed(
             (unsigned) sceKernelMaxFreeMemSize(),
             budget_remaining(budget));
 }
-#endif
 
 static void tf_probe_fetch_background_start_ready(const Budget *budget)
 {

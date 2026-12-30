@@ -119,6 +119,7 @@ bool tilefinch_csp_parse_response_headers(
                               sizeof(csp->document_origin))
         || security_headers_truncated) {
         csp->valid = false;
+        csp->failed = true;
         return false;
     }
     size_t offset = 0;
@@ -163,7 +164,8 @@ bool tilefinch_csp_parse_response_headers(
 
 static bool csp_active(const TilefinchContentSecurityPolicy *csp)
 {
-    return csp != NULL && (csp->header_present || csp->policy_count != 0);
+    return csp != NULL
+        && (csp->header_present || csp->policy_count != 0 || csp->failed);
 }
 
 bool tilefinch_csp_enforced(const TilefinchContentSecurityPolicy *csp)
@@ -219,6 +221,7 @@ bool tilefinch_csp_add_meta_policy(
             changed = true;
             if (!parse_one_policy(csp, part, length, true)) {
                 csp->valid = false;
+                csp->failed = true;
                 break;
             }
         }
@@ -661,9 +664,11 @@ bool tilefinch_csp_allows_worker(
         if (!policy->directives[directive].present) {
             directive = TILEFINCH_CSP_SCRIPT_SRC;
         }
-        /* A worker is always script-initiated: 'strict-dynamic' admits it. */
+        /* CSP3 §4.2.2: 'strict-dynamic' applies only to non-parser-inserted
+           <script> elements, never to worker creation (worker-src or its
+           fallback to script-src). */
         if (!policy_allows_request(csp, i, directive, true, target_url, 0,
-                                   true)) return false;
+                                   false)) return false;
     }
     return true;
 }
@@ -877,6 +882,13 @@ static bool unsafe_eval_token(const char *token, size_t length, void *opaque)
     return span_equal_ci(token, length, "'unsafe-eval'");
 }
 
+static bool wasm_eval_token(const char *token, size_t length, void *opaque)
+{
+    (void) opaque;
+    return span_equal_ci(token, length, "'unsafe-eval'")
+        || span_equal_ci(token, length, "'wasm-unsafe-eval'");
+}
+
 static bool csp_allows_dynamic_code(
     const TilefinchContentSecurityPolicy *csp);
 
@@ -886,6 +898,22 @@ bool tilefinch_csp_allows_dynamic_code(
     /* A policy query made once per realm, not an attempted eval: the
        engine's own refusal surfaces as an EvalError the ledger records. */
     return csp_census("policy-no-eval", "", csp_allows_dynamic_code(csp));
+}
+
+bool tilefinch_csp_allows_wasm_eval(
+    const TilefinchContentSecurityPolicy *csp)
+{
+    if (!csp_active(csp)) return true;
+    if (!csp->valid) return false;
+    for (size_t i = 0; i < csp->policy_count; i++) {
+        const TilefinchCspDirectiveValue *value = directive_for(
+            &csp->policies[i], TILEFINCH_CSP_SCRIPT_SRC, true);
+        if (value == NULL) continue;
+        size_t count = 0;
+        if (!visit_tokens(csp, value, wasm_eval_token, NULL, &count))
+            return false;
+    }
+    return true;
 }
 
 static bool csp_allows_dynamic_code(
@@ -1172,9 +1200,11 @@ bool tilefinch_frame_embedding_allowed(
                              "x-frame-options")) {
             const char *at = colon + 1;
             const char *end = line + line_length;
+            bool line_has_token = false;
             while (at < end) {
                 while (at < end
                        && (isspace((unsigned char) *at) || *at == ',')) at++;
+                if (at >= end) break;
                 const char *token_end = at;
                 while (token_end < end && *token_end != ',') token_end++;
                 const char *trimmed_end = token_end;
@@ -1183,12 +1213,18 @@ bool tilefinch_frame_embedding_allowed(
                     trimmed_end--;
                 }
                 size_t length = (size_t) (trimmed_end - at);
+                line_has_token = true;
                 if (span_equal_ci(at, length, "deny")) return false;
                 if (span_equal_ci(at, length, "sameorigin")) {
                     saw_same_origin = true;
+                } else {
+                    /* Fail closed on malformed or unsupported directives
+                       (including legacy ALLOW-FROM). */
+                    return false;
                 }
                 at = token_end < end ? token_end + 1 : end;
             }
+            if (!line_has_token) return false;
         }
         offset += line_length + (newline == NULL ? 0u : 1u);
     }

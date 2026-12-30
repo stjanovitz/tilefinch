@@ -813,9 +813,10 @@ static void image_note_failure(ImageResources *images, Budget *budget,
     if (images == NULL || budget == NULL || node == NULL || is_mask
         || is_background || pseudo != PSEUDO_NONE
         || node->type != LXB_DOM_NODE_TYPE_ELEMENT
-        || node->ns != LXB_NS_HTML
-        || (node->local_name != LXB_TAG_IMG
-            && !image_noscript_placeholder_empty(node)))
+        || (document_node_is_tag(node, LXB_TAG_SVG) ? source_hash == 0
+            : node->ns != LXB_NS_HTML
+              || (node->local_name != LXB_TAG_IMG
+                  && !image_noscript_placeholder_empty(node))))
         return;
     for (size_t i = 0; i < images->failure_count; i++) {
         /* Updated in place; a rollback keeps the newer failure. */
@@ -833,8 +834,9 @@ static void image_note_failure(ImageResources *images, Budget *budget,
         if (capacity <= images->failure_capacity
             || budget_pressure_required(
                    budget, capacity * sizeof(*images->failures), 0)) return;
-        struct ImageFailure *grown = budget_realloc(
-            budget, images->failures, capacity * sizeof(*grown));
+        struct ImageFailure *grown = budget_realloc_array_category(
+            budget, BUDGET_CATEGORY_RESOURCE, images->failures,
+            capacity, sizeof(*grown));
         if (grown == NULL) return;
         images->failures = grown;
         images->failure_capacity = capacity;
@@ -1055,6 +1057,17 @@ static size_t image_table_limit(const ImageResources *images)
     return MAX_TRACKED_IMAGE_NODES;
 }
 
+/* Layouts borrow this table's entries: whoever holds one follows the move. */
+static void image_table_moved(ImageResources *images, uintptr_t previous_base,
+                              size_t previous_count)
+{
+    if (previous_base != 0 && previous_count != 0
+        && (uintptr_t) images->items != previous_base
+        && images->items_moved != NULL)
+        images->items_moved(images->items_moved_opaque, previous_base,
+                            previous_count);
+}
+
 static bool image_add(ImageResources *images, ImageResource resource)
 {
     size_t limit = image_table_limit(images);
@@ -1063,13 +1076,16 @@ static bool image_add(ImageResources *images, ImageResource resource)
         return true;
     }
     if (images->count == images->capacity) {
+        uintptr_t previous_base = (uintptr_t) images->items;
         size_t capacity = images->capacity == 0 ? 16 : images->capacity * 2;
         if (capacity > limit) capacity = limit;
-        ImageResource *items = budget_realloc(images->budget, images->items,
-                                              capacity * sizeof(*items));
+        ImageResource *items = budget_realloc_array_category(
+            images->budget, BUDGET_CATEGORY_RESOURCE, images->items,
+            capacity, sizeof(*items));
         if (items == NULL) return false;
         images->items = items;
         images->capacity = capacity;
+        image_table_moved(images, previous_base, images->count);
     }
     resource.recovered_failure = image_failure_recover(images, &resource);
     images->items[images->count++] = resource;
@@ -1085,12 +1101,15 @@ bool images_reserve_capacity(ImageResources *images, Budget *budget,
     }
     if (capacity <= images->capacity) return true;
     if (images->budget != NULL && images->budget != budget) return false;
-    ImageResource *items = budget_realloc(
-        budget, images->items, capacity * sizeof(*items));
+    uintptr_t previous_base = (uintptr_t) images->items;
+    ImageResource *items = budget_realloc_array_category(
+        budget, BUDGET_CATEGORY_RESOURCE, images->items,
+        capacity, sizeof(*items));
     if (items == NULL) return false;
     images->items = items;
     images->capacity = capacity;
     images->budget = budget;
+    image_table_moved(images, previous_base, images->count);
     return true;
 }
 
@@ -3151,8 +3170,12 @@ uint64_t image_current_source_hash(const Stylesheet *stylesheet,
 {
     size_t length = 0;
     /* Read-only: lexbor's attribute getters are not const-qualified. */
-    const char *source = image_select_source(
-        stylesheet, (lxb_dom_node_t *) node, &length);
+    lxb_dom_node_t *element = (lxb_dom_node_t *) node;
+    const char *source = NULL;
+    if (document_node_is_tag(element, LXB_TAG_SVG)) {
+        source = inline_svg_external_use_href(element, &length);
+        if (source == NULL) source = inline_svg_linked_picture(element, &length);
+    } else source = image_select_source(stylesheet, element, &length);
     return source == NULL ? 0 : image_hash_bytes(source, length);
 }
 
@@ -3247,8 +3270,9 @@ static bool pending_add_target(ImageLoadContext *context,
         if (capacity > MAX_TRACKED_IMAGE_NODES) {
             capacity = MAX_TRACKED_IMAGE_NODES;
         }
-        PendingImageTarget *targets = budget_realloc(
-            context->budget, pending->targets, capacity * sizeof(*targets));
+        PendingImageTarget *targets = budget_realloc_array_category(
+            context->budget, BUDGET_CATEGORY_RESOURCE, pending->targets,
+            capacity, sizeof(*targets));
         if (targets == NULL) return false;
         pending->targets = targets;
         pending->target_capacity = capacity;
@@ -3785,10 +3809,12 @@ static bool image_pending_raster_publish(
     /* The encoded bytes stay with the resource (usually a lease on the HTTP
        cache's copy): display retargeting decodes from them again if a
        reduced surface is later painted larger. */
-    if (!image_add(images, *resource)) {
+    size_t count_before = images->count;
+    bool added = image_add(images, *resource);
+    if (!added || images->count == count_before) {
         image_resource_release_owned_pixels(context->budget, resource);
         image_pending_raster_release(context);
-        return false;
+        return added;
     }
     /* The primary entry now owns the surface and the encoded bytes. The
        pending transaction keeps only metadata so rollback can release
@@ -4741,8 +4767,9 @@ static bool image_alias_add(ImageResources *images, ImageResource resource,
             capacity = MAX_TRACKED_IMAGE_NODES;
         ImageResource *items = NULL;
         if (result->previous_items == NULL) {
-            items = budget_malloc(
-                images->budget, capacity * sizeof(*items));
+            items = budget_alloc_array_category(
+                images->budget, BUDGET_CATEGORY_RESOURCE,
+                capacity, sizeof(*items));
             if (items != NULL && images->count != 0) {
                 memcpy(items, images->items,
                        images->count * sizeof(*items));
@@ -4754,9 +4781,9 @@ static bool image_alias_add(ImageResources *images, ImageResource resource,
             /* No retained layout can point into this intermediate table: its
                pointers still target previous_items until the caller rebinds
                them after aliasing completes. */
-            items = budget_realloc(
-                images->budget, images->items,
-                capacity * sizeof(*items));
+            items = budget_realloc_array_category(
+                images->budget, BUDGET_CATEGORY_RESOURCE, images->items,
+                capacity, sizeof(*items));
         }
         if (items == NULL) return false;
         images->items = items;
@@ -5497,8 +5524,9 @@ static bool image_traversal_push(
         }
         if (next <= *capacity
             || next > SIZE_MAX / sizeof(**entries)) return false;
-        ImageTraversalEntry *grown = budget_realloc(
-            context->budget, *entries, next * sizeof(**entries));
+        ImageTraversalEntry *grown = budget_realloc_array_category(
+            context->budget, BUDGET_CATEGORY_RESOURCE, *entries,
+            next, sizeof(**entries));
         if (grown == NULL) return false;
         *entries = grown;
         *capacity = next;
@@ -6132,7 +6160,7 @@ static void images_rollback_optional_suffix(
     size_t adopted_bytes = 0;
     for (size_t i = retained_count; i < images->count; i++) {
         ImageResource *item = &images->items[i];
-        if (item->adopted_surface) {
+        if (item->adopted_surface || item->is_canvas) {
             adopted_bytes += (size_t) item->width * (size_t) item->height * 4u;
             /* Every slot before i past write was released already. */
             images->items[write++] = *item;
@@ -6317,9 +6345,9 @@ static bool images_load_external_impl(
             if (at->type == LXB_DOM_NODE_TYPE_ELEMENT) capacity++;
         }
         if (capacity != 0) {
-            style_scope.refresh_ancestors = budget_malloc_category(
+            style_scope.refresh_ancestors = budget_alloc_array_category(
                 budget, BUDGET_CATEGORY_RESOURCE,
-                capacity * sizeof(*style_scope.refresh_ancestors));
+                capacity, sizeof(*style_scope.refresh_ancestors));
             if (style_scope.refresh_ancestors != NULL) {
                 context.refresh_ancestors = style_scope.refresh_ancestors;
                 context.refresh_ancestor_capacity = capacity;
@@ -7412,14 +7440,17 @@ bool images_refresh_external_nodes_reusing_layout_styles(
             if (grown <= capacity) break;
             capacity = grown;
         }
-        ImageResource *grown = budget_realloc(
-            budget, images->items, capacity * sizeof(*grown));
+        uintptr_t previous_base = (uintptr_t) images->items;
+        ImageResource *grown = budget_realloc_array_category(
+            budget, BUDGET_CATEGORY_RESOURCE, images->items,
+            capacity, sizeof(*grown));
         if (grown == NULL) {
             images_destroy(&replacement);
             return false;
         }
         images->items = grown;
         images->capacity = capacity;
+        image_table_moved(images, previous_base, images->count);
     }
 
     for (size_t i = 0; i < images->count; i++) {
@@ -8002,8 +8033,13 @@ bool images_node_failed(const ImageResources *images,
                         const lxb_dom_node_t *node)
 {
     if (images == NULL || node == NULL) return false;
+    /* An SVG's source is its child's attribute, whose change nothing notes
+       on the record: compare it. */
     for (size_t i = 0; i < images->failure_count; i++)
-        if (images->failures[i].node == node) return true;
+        if (images->failures[i].node == node)
+            return !document_node_is_tag((lxb_dom_node_t *) node, LXB_TAG_SVG)
+                || images->failures[i].source_hash
+                    == image_current_source_hash(NULL, node);
     return false;
 }
 

@@ -1392,6 +1392,11 @@ bool psp_present_internal(
         }
         psp_vprobe_phase_base_bytes(
             &phase, PSP_SCREEN_WIDTH * PSP_SCREEN_HEIGHT * sizeof(*vram));
+    } else if (!media_replaces_page && !native_surface && ui && ui->portrait) {
+        /* The deferred 3:2 canvas path cannot admit a 272-pixel row.
+           Preview and owner callbacks only read the supplied snapshot. */
+        psp_ui_copy_portrait(frame, vram, PSP_VRAM_STRIDE);
+        psp_vprobe_phase_copied_rows(&phase, 0, PSP_SCREEN_HEIGHT);
     } else if (!media_replaces_page && !native_surface) {
         unsigned opaque_top = 0u, opaque_bottom = 0u;
         psp_ui_opaque_chrome_rows(ui, &opaque_top, &opaque_bottom);
@@ -1785,8 +1790,10 @@ bool psp_platform_present(
     PspNavigationCooperate *cooperate = context;
     if (cooperate == NULL || cooperate->active == 0
         || cooperate->ui == NULL || pixels == NULL
-        || width != PSP_SCREEN_WIDTH || height != PSP_SCREEN_HEIGHT
-        || stride_pixels != PSP_SCREEN_WIDTH) {
+        || stride_pixels != width
+        || !((width == PSP_SCREEN_WIDTH && height == PSP_SCREEN_HEIGHT)
+            || (cooperate->ui->portrait && width == PSP_SCREEN_HEIGHT
+                && height == PSP_SCREEN_WIDTH))) {
         return false;
     }
     if (!__sync_bool_compare_and_swap(
@@ -2787,8 +2794,7 @@ static void psp_work_ui_tick(bool owner_thread)
         bool toolbar_tracking = toolbar != NULL && (toolbar->gesture.held
             || ((native_input.held & PSP_UI_BUTTON_TOOLBAR) != 0
                 && cooperate->supervisor_ui.screen == PSP_UI_SCREEN_PAGE));
-        if (psp_ui_filter_toolbar_input(toolbar, &native_input,
-                cooperate->supervisor_ui.screen == PSP_UI_SCREEN_PAGE,
+        if (psp_ui_page_toolbar(toolbar, &native_input, &cooperate->supervisor_ui,
                 scripted && toolbar != NULL ? toolbar->sample_ms + 16u : now_us / 1000u))
             toolbar->reader_pending = true;
         uint8_t queued_before = cooperate->pending_page_input_count;
@@ -2997,7 +3003,11 @@ static void psp_work_ui_tick(bool owner_thread)
                 cooperate->pending_page_input_count++] = ui_pressed;
             cooperate->input_acknowledgements++;
             acknowledgement_started_us = sceKernelGetSystemTimeWide();
-            if (owner_thread && !cooperate->page_input_yield_boundary) {
+            bool will_yield = cooperate->page_input_yield_boundary
+                && (!cooperate->page_input_yield_scroll_only
+                    || (cooperate->pending_page_input[0]
+                        & ~PSP_INPUT_ROUTE_SCROLL_BUTTONS) == 0);
+            if (owner_thread && !will_yield) {
                 psp_ui_show_status(&cooperate->supervisor_ui,
                                   "PAGE UPDATE - INPUT QUEUED", 120);
                 urgent_present = true;
@@ -3034,7 +3044,10 @@ static void psp_work_ui_tick(bool owner_thread)
        block that receiver on vblank, even though no page work remains owed. */
     if (!urgent_present && owner_thread
         && cooperate->page_input_yield_boundary
-        && cooperate->pending_page_input_count != 0) {
+        && cooperate->pending_page_input_count != 0
+        && (!cooperate->page_input_yield_scroll_only
+            || (cooperate->pending_page_input[0]
+                & ~PSP_INPUT_ROUTE_SCROLL_BUTTONS) == 0)) {
         goto release;
     }
     if (!urgent_present && !cooperate->periodic_present) {
@@ -3379,8 +3392,11 @@ bool psp_platform_cooperate(
             psp_runtime_cooperate.last_poll_us = now;
             cooperate->page_input_yield_boundary =
                 (boundary & PSP_COOPERATE_YIELD_BOUNDARY) != 0;
+            cooperate->page_input_yield_scroll_only =
+                (boundary & TILEFINCH_COOPERATE_PAGE_JOB) != 0;
             psp_work_ui_tick(true);
             cooperate->page_input_yield_boundary = false;
+            cooperate->page_input_yield_scroll_only = false;
         }
         bool scroll_served = psp_runtime_cooperate.completion
             && psp_runtime_cooperate.view != NULL;
@@ -3580,7 +3596,7 @@ bool psp_platform_cooperate(
     }
     bool running = !tilefinch_cancellation_requested(&cooperate->cancellation);
     /* Input/presentation above wins first. This never raises transport
-       priority and does nothing unless its setup call is still active. */
+       priority and does nothing while the network worker has no work. */
     if (running) fetch_background_transport_cooperate(now_us);
 #ifdef TILEFINCH_PSP_LIVE_NETWORK
     psp_network_dns_guard();

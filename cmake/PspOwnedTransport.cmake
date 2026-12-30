@@ -39,44 +39,33 @@ set(TILEFINCH_PSP_TRANSPORT_CACHE
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cache" CACHE PATH
     "Offline cache populated by scripts/fetch-psp-transport-deps.sh")
 
-set(TILEFINCH_PSP_TRANSPORT_IS_OWNED OFF)
-set(TILEFINCH_PSP_ZLIB_LIBRARY z)
-set(TILEFINCH_PSP_TRANSPORT_LIBRARIES
-    curl mbedtls mbedx509 mbedcrypto z)
-set(TILEFINCH_PSP_CRYPTO_LIBRARIES mbedcrypto)
-set(TILEFINCH_PSP_TRANSPORT_DEPENDENCY "")
-
-# The PSP entropy source (docs/engineering/PSP_TRANSPORT.md "Entropy"). It is
-# built for every PSP transport mode because the DNS stub draws its query IDs
-# from it; only the owned mbed TLS build below also registers it as the TLS
-# RNG's strong source. It carries its own SHA-256 object: it is linked after
-# libmbedcrypto, whose entropy module is what pulls it in, and an archive
-# scanned earlier (tilefinch_core) cannot satisfy a reference made that late.
-# Both copies define exactly the same symbols, so the linker takes whichever
-# it reaches first and never needs the other.
-if(PSP)
-    add_library(tilefinch_psp_entropy STATIC
-        src/psp_entropy.c
-        src/psp_entropy_pool.c
-        src/sha256.c)
-    target_include_directories(tilefinch_psp_entropy PUBLIC
-        "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/internal/include"
-        PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_compile_options(tilefinch_psp_entropy PRIVATE -Wall -Wextra)
-    # Validation builds only: the raw-sample hooks for the capture recorder
-    # (src/psp_entropy_capture.h, src/psp_app/psp_app_validation_entropy.c)
-    # and the status lines on stdout when no report sink is installed.
-    if(TILEFINCH_PSP_VALIDATION_LOG)
-        target_compile_definitions(tilefinch_psp_entropy PRIVATE
-            TILEFINCH_PSP_ENTROPY_CAPTURE=1 TILEFINCH_PSP_VALIDATION_LOG=1)
-    endif()
-endif()
-
-if(NOT PSP OR PSP_BROWSER_CURL_STUB)
+if(NOT PSP)
     return()
 endif()
 
-set(TILEFINCH_PSP_TRANSPORT_IS_OWNED ON)
+# The PSP entropy source (docs/engineering/PSP_TRANSPORT.md "Entropy"). The
+# DNS stub draws its query IDs from it, and the mbed TLS build below registers
+# it as the TLS RNG's strong source. It carries its own SHA-256 object: it is
+# linked after libmbedcrypto, whose entropy module is what pulls it in, and an
+# archive scanned earlier (tilefinch_core) cannot satisfy a reference made
+# that late. Both copies define exactly the same symbols, so the linker takes
+# whichever it reaches first and never needs the other.
+add_library(tilefinch_psp_entropy STATIC
+    src/psp_entropy.c
+    src/psp_entropy_pool.c
+    src/sha256.c)
+target_include_directories(tilefinch_psp_entropy PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/internal/include"
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_options(tilefinch_psp_entropy PRIVATE -Wall -Wextra)
+# Validation builds only: the raw-sample hooks for the capture recorder
+# (src/psp_entropy_capture.h, src/psp_app/psp_app_validation_entropy.c)
+# and the status lines on stdout when no report sink is installed.
+if(TILEFINCH_PSP_VALIDATION_LOG)
+    target_compile_definitions(tilefinch_psp_entropy PRIVATE
+        TILEFINCH_PSP_ENTROPY_CAPTURE=1 TILEFINCH_PSP_VALIDATION_LOG=1)
+endif()
+
 set(_transport_prefix "${CMAKE_CURRENT_BINARY_DIR}/psp-transport/prefix")
 set(_transport_mbedtls_config
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/psp_transport/mbedtls_user_config.h")
@@ -176,6 +165,7 @@ endif()
 # Clear explicit archive/header paths on a switch back to the SDK; the
 # nested CMake cache otherwise remembers arguments removed by the parent.
 set(_curl_zlib_args "-UZLIB_INCLUDE_DIR" "-UZLIB_LIBRARY")
+set(TILEFINCH_PSP_ZLIB_LIBRARY z)
 if(TILEFINCH_PSP_SECTIONED_ZLIB)
     # Match zlib 1.3.1-8 from PSPDEV, including Release optimization, but
     # for the compressor (PspZlibEncoderSize.cmake) and section placement;
@@ -544,6 +534,5 @@ target_link_libraries(tilefinch_psp_crypto INTERFACE
 
 set(TILEFINCH_PSP_TRANSPORT_LIBRARIES tilefinch_psp_transport)
 set(TILEFINCH_PSP_CRYPTO_LIBRARIES tilefinch_psp_crypto)
-set(TILEFINCH_PSP_TRANSPORT_DEPENDENCY tilefinch_psp_curl)
 message(STATUS
     "PSP transport: project-owned curl 8.22.0 + Mbed TLS 3.6.7, HTTP/2=${TILEFINCH_PSP_HTTP2}")

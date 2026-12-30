@@ -29,6 +29,7 @@
  *    BROWSER_SCRIPT_DISK_WRITE_SLICE bytes per idle turn, to a temporary
  *    name that is renamed into place when complete.
  */
+#include "tilefinch/security_gate.h"
 #include "tilefinch/session.h"
 #include "store_io.h"
 #include "tilefinch_test_faults.h"
@@ -43,6 +44,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "hex_encode.h"
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -255,15 +257,10 @@ static bool site_hash(const char *partition, uint8_t site[8])
 static bool disk_path(const BrowserScriptDisk *disk, const uint8_t name[16],
                       const char *suffix, char *path, size_t capacity)
 {
-    static const char hex[] = "0123456789abcdef";
     char prefix[SCRIPT_DISK_ENGINE_PREFIX + 1u];
     engine_prefix(prefix);
     char text[33];
-    for (size_t i = 0; i < 16; i++) {
-        text[2 * i] = hex[name[i] >> 4];
-        text[2 * i + 1] = hex[name[i] & 15u];
-    }
-    text[32] = '\0';
+    tilefinch_hex_encode_lower(text, name, 16);
     int written = snprintf(path, capacity, "%s/%s-%s%s", disk->directory,
                            prefix, text, suffix);
     return written > 0 && (size_t) written < capacity;
@@ -886,14 +883,8 @@ static void disk_release(BrowserSession *session)
    test and lab tiers live in host directories only. */
 static bool directory_allowed(const char *directory)
 {
-#if !defined(__PSP__)
-    const char *colon = strchr(directory, ':');
-    const char *slash = strchr(directory, '/');
-    if (colon != NULL && (slash == NULL || colon < slash)) return false;
-#else
-    (void) directory;
-#endif
-    return true;
+    return tilefinch_security_gate_safe_path(
+        directory, TILEFINCH_SAFE_PATH_STORAGE_DIR);
 }
 
 bool browser_session_script_disk_configure(BrowserSession *session,
@@ -1500,6 +1491,13 @@ static bool job_start(BrowserSession *session)
     if (!disk_path(disk, job->group, SCRIPT_DISK_SUFFIX ".tmp",
                    job->temporary, sizeof(job->temporary))) return false;
     ensure_directory(disk);
+    uint64_t available = 0;
+    if (tilefinch_platform_query_free_space(disk->directory, &available)
+        && available < (uint64_t) (1024u * 1024u) + bytes) {
+        disk->stats.skipped++;
+        job_give_up(session, kind, member, queued);
+        return true;
+    }
     job->file = store_open(job->temporary, "wb");
     if (job->file == NULL) {
         disk->stats.write_failures++;

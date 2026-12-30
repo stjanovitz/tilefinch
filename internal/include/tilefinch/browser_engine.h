@@ -432,6 +432,7 @@ bool browser_config_validate(const BrowserConfig *config,
  */
 BrowserEngine *browser_engine_create(const BrowserConfig *config,
                                      char *error, size_t error_capacity);
+bool browser_engine_transpose_view(BrowserEngine *engine);
 #ifdef TILEFINCH_HOST_VIEWS
 bool browser_engine_resize_view(BrowserEngine *engine, int width, int height);
 /* Adapter-only. Up to two owner-thread engines with one long-lived Budget. */
@@ -489,6 +490,10 @@ BrowserNavigationPhase browser_navigation_job_phase(
 bool browser_engine_commit_html(BrowserEngine *engine, const char *url,
                                 const char *html, size_t html_length,
                                 bool record_history);
+/* Script-free browser templates only. Never use for installed app HTML. */
+bool browser_engine_commit_generated_html(BrowserEngine *engine, const char *url,
+                                          const char *html, size_t length,
+                                          bool record_history);
 /* Initial backing document for a native frontend surface, before any page
    is committed. Creates neither an author realm nor resource transport and
    preserves the configured policies for the next ordinary navigation. */
@@ -1091,6 +1096,7 @@ bool browser_engine_page_fullscreen_active(BrowserEngine *engine);
 bool browser_engine_exit_page_fullscreen(BrowserEngine *engine);
 /* See script_runtime_take_page_controls_notice(); true without a page. */
 bool browser_engine_take_page_controls_notice(BrowserEngine *engine);
+bool browser_engine_page_controls_requested(const BrowserEngine *engine);
 /* Release page-owned presentation devices before a platform suspend while
    retaining the document and decoded, budget-owned game assets. */
 void browser_engine_suspend_page_presentations(BrowserEngine *engine);

@@ -171,6 +171,13 @@ Two things in this program matter in every host:
 
 ## 4. Turn it into a frontend
 
+Set `TilefinchViewConfig.media_preferences` before creating a view. A mouse
+host can use `TILEFINCH_MEDIA_POINTER_FINE | TILEFINCH_MEDIA_HOVER`; add
+`TILEFINCH_MEDIA_ADDITIONAL_COARSE` for a secondary touchscreen. The
+`TILEFINCH_MEDIA_ALLOW_MOTION` flag reports no reduced-motion preference.
+Zero keeps coarse input, no hover and reduced motion. These flags affect
+CSS and `matchMedia()`, not which input events the host can send.
+
 | In these programs | In a windowed frontend |
 |---|---|
 | Check `TILEFINCH_COMPATIBLE(0)`, initialize the config, create a view | Specify the features you require. Keep view calls on one owner thread. |

@@ -361,6 +361,20 @@ bool navigation_exit_page_fullscreen(NavigationSession *session)
     return navigation_complete_dispatch(session, dispatched) && dispatched;
 }
 
+void navigation_suspend_game_audio(NavigationSession *session)
+{
+    if (session == NULL || !session->page.loaded) return;
+    if (session->page.runtime != NULL)
+        script_runtime_suspend_game_audio(session->page.runtime);
+    for (size_t i = 0; i < session->page.frame_count; i++) {
+        NavigationFrame *frame = session->page.frames[i];
+        if (frame != NULL && !frame->retired && frame->loaded
+            && frame->runtime != NULL) {
+            script_runtime_suspend_game_audio(frame->runtime);
+        }
+    }
+}
+
 bool navigation_update_media_state(
     NavigationSession *session, int64_t node_handle, ScriptMediaState state,
     double current_time, double duration)

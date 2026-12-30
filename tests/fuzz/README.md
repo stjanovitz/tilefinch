@@ -28,7 +28,20 @@ invokes.
 | bidi | `fuzz_bidi.c` | `src/text_bidi.c` paragraph analysis and line reordering |
 | misc | `fuzz_misc.c` | web app manifest JSON, WebVTT captions, multiplayer packets, YouTube player-response JSON |
 
-Every harness uses a fresh `Budget` per input and aborts if it is not
+A second set of targets lives in [`fuzz/`](../../fuzz/) and covers paths the
+table does not reach on its own: page script and the DOM, a stateful mix of
+DOM, style, layout and garbage collection, WebAssembly modules, WebGL, Reader
+mode, clip shapes, and update packages and records, besides CSS, HTML, images,
+cookies, CSP, media and multiplayer packets. Despite its name,
+`fuzz_storage_zip_update.c` reaches neither the ZIP installer nor site
+storage; no fuzz target does. `scripts/run-airlock-fuzz.sh [RUNS] [BUILD_DIR]
+[CORPUS_DIR]` builds and runs them all, with seeds from this directory's
+`make_seeds.py`; like `run.sh`, it is for a runner. RUNS counts per target.
+The corpus is kept only when CORPUS_DIR is given; otherwise it is deleted at
+the end. The ordinary test suite passes fixed seeds through the same targets
+(`tilefinch-airlock-fuzz-smoke-tests`).
+
+Every harness in the table uses a fresh `Budget` per input and aborts if it is not
 balanced afterwards, so budget leaks are reported as crashes.
 
 ## Requirements
